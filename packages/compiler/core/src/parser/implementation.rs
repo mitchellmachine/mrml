@@ -1438,7 +1438,7 @@ impl<'source> BodyParser<'source> {
             self.take()?;
         }
         let name = self.take()?;
-        let Some(name) = name.filter(|token| token.kind == TokenKind::Identifier) else {
+        let Some(name) = name.and_then(Token::identifier) else {
             return Err(self.error(ParseErrorKind::ExpectedIdentifier, name));
         };
         if mutable && name.text == "_" {
@@ -1535,24 +1535,21 @@ impl<'source> BodyParser<'source> {
         let Some(first) = self.peek()? else {
             return Ok(false);
         };
-        if first.kind != TokenKind::Identifier && first.text != "*" {
+        if first.identifier().is_none() && first.text != "*" {
             return Ok(false);
         }
         let mut probe = self.clone();
         probe.take()?;
         let (name, dereference) = if first.text == "*" {
-            let Some(name) = probe.take()? else {
+            let Some(name) = probe.take()?.and_then(Token::identifier) else {
                 return Ok(false);
             };
-            if name.kind != TokenKind::Identifier {
-                return Ok(false);
-            }
             (name, true)
         } else {
             if matches!(first.text, "if" | "while" | "loop" | "let") {
                 return Ok(false);
             }
-            (first, false)
+            (first.identifier().unwrap(), false)
         };
         let (projection, target_end, invalid_projection) = if dereference {
             (
@@ -1608,21 +1605,18 @@ impl<'source> BodyParser<'source> {
         let Some(first) = self.peek()? else {
             return Ok(None);
         };
-        if first.kind != TokenKind::Identifier && first.text != "*" {
+        if first.identifier().is_none() && first.text != "*" {
             return Ok(None);
         }
         let mut probe = self.clone();
         probe.take()?;
         let (name, dereference) = if first.text == "*" {
-            let Some(name) = probe.take()? else {
+            let Some(name) = probe.take()?.and_then(Token::identifier) else {
                 return Ok(None);
             };
-            if name.kind != TokenKind::Identifier {
-                return Ok(None);
-            }
             (name, true)
         } else {
-            (first, false)
+            (first.identifier().unwrap(), false)
         };
         let (projection, target_end, invalid_projection) = if dereference {
             (
@@ -2287,7 +2281,7 @@ impl<'source> BodyParser<'source> {
                 return Ok(true);
             }
         }
-        if first.kind == TokenKind::Identifier {
+        if first.identifier().is_some() {
             let mut assignment_probe = self.clone();
             let name = assignment_probe.take()?.unwrap();
             assignment_probe.assignment_projection(name.span.end)?;
@@ -3215,6 +3209,13 @@ impl<'source> Parser<'source> {
         }
     }
 
+    fn value_identifier(&mut self) -> Result<Token<'source>, ParseError> {
+        let token = self.take()?;
+        token
+            .and_then(Token::identifier)
+            .ok_or_else(|| self.error(ParseErrorKind::ExpectedIdentifier, token))
+    }
+
     fn expect_kind(
         &mut self,
         kind: TokenKind,
@@ -3609,7 +3610,7 @@ impl<'source> Parser<'source> {
         no_mangle: bool,
         naked: bool,
     ) -> Result<Function<'source, MAX_PARAMETERS>, ParseError> {
-        let name = self.identifier()?;
+        let name = self.value_identifier()?;
         self.expect_kind(
             TokenKind::OpenParen,
             ParseErrorKind::ExpectedParameterSeparator,
@@ -3625,7 +3626,7 @@ impl<'source> Parser<'source> {
                     let token = self.peek()?;
                     return Err(self.error(ParseErrorKind::TooManyParameters, token));
                 }
-                let parameter_name = self.identifier()?;
+                let parameter_name = self.value_identifier()?;
                 self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedParameterSeparator)?;
                 let ty = self.type_until(&[TokenKind::Comma, TokenKind::CloseParen])?;
                 parameters[parameter_count] = Some(Parameter {
@@ -3864,7 +3865,7 @@ impl<'source> Parser<'source> {
     }
 
     fn const_item(&mut self, public: bool) -> Result<ConstItem<'source>, ParseError> {
-        let name = self.identifier()?;
+        let name = self.value_identifier()?;
         self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedType)?;
         let ty = self.type_until_text("=")?;
         if self.take_text("=")?.is_none() {

@@ -2308,8 +2308,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             Some(token) if token.kind == TokenKind::Operator && token.text == "|" => {
                 let parameter = self.take()?;
-                let Some(parameter) = parameter.filter(|value| value.kind == TokenKind::Identifier)
-                else {
+                let Some(parameter) = parameter.and_then(Token::identifier) else {
                     return Err(self.error(ExpressionErrorKind::ExpectedExpression, parameter));
                 };
                 let close = self.take()?;
@@ -2365,8 +2364,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             Some(token) if token.text == "const" => self.const_block_expression(token, depth + 1),
             Some(token) if token.text == "unsafe" => self.unsafe_block_expression(token, depth + 1),
-            Some(token) if token.kind == TokenKind::Identifier => {
-                if let Some(integer_type) = IntegerType::from_name(token.text)
+            Some(token) if token.identifier().is_some() => {
+                let name = token.identifier().unwrap().text;
+                if let Some(integer_type) = IntegerType::from_name(name)
                     && self
                         .peek()?
                         .is_some_and(|next| next.kind == TokenKind::PathSeparator)
@@ -2469,7 +2469,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                         },
                     });
                 }
-                if token.text == "Default"
+                if name == "Default"
                     && self
                         .peek()?
                         .is_some_and(|next| next.kind == TokenKind::PathSeparator)
@@ -2510,7 +2510,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                     .is_some_and(|next| next.kind == TokenKind::OpenParen)
                 {
                     return self.push(Expr {
-                        kind: ExprKind::Identifier(token.text),
+                        kind: ExprKind::Identifier(name),
                         span: token.span,
                     });
                 }
@@ -2551,7 +2551,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 };
                 self.push(Expr {
                     kind: ExprKind::Call {
-                        callee: token.text,
+                        callee: name,
                         arguments,
                         argument_count,
                     },
@@ -2879,7 +2879,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             false
         };
         let name = self.take()?;
-        let Some(name) = name.filter(|token| token.kind == TokenKind::Identifier) else {
+        let Some(name) = name.and_then(Token::identifier) else {
             return Err(self.error(ExpressionErrorKind::ExpectedIdentifier, name));
         };
         let annotation = if self
@@ -2953,10 +2953,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
     ) -> Result<bool, ExpressionError> {
         let saved_lexer = self.lexer.clone();
         let saved_lookahead = self.lookahead;
-        let Some(name) = self
-            .take()?
-            .filter(|token| token.kind == TokenKind::Identifier)
-        else {
+        let Some(name) = self.take()?.and_then(Token::identifier) else {
             self.lexer = saved_lexer;
             self.lookahead = saved_lookahead;
             return Ok(false);
@@ -3563,12 +3560,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 span: token.span,
             }),
             Some(token)
-                if token.kind == TokenKind::Identifier
-                    && token.text != "_"
-                    && token.text != "mut" =>
+                if token.identifier().is_some() && token.text != "_" && token.text != "mut" =>
             {
                 self.push(Expr {
-                    kind: ExprKind::Identifier(token.text),
+                    kind: ExprKind::Identifier(token.identifier().unwrap().text),
                     span: token.span,
                 })
             }
@@ -3782,7 +3777,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             let candidate = self.take()?;
             let at = self.take()?;
             let grouped_binding = candidate
-                .filter(|token| token.kind == TokenKind::Identifier && token.text != "_")
+                .and_then(Token::identifier)
+                .filter(|token| token.text != "_")
                 .filter(|_| {
                     at.is_some_and(|token| token.kind == TokenKind::Operator && token.text == "@")
                 })

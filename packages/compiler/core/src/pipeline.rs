@@ -791,6 +791,52 @@ mod tests {
     }
 
     #[test]
+    fn raw_value_identifiers_reach_both_object_formats() {
+        for (name, source) in [
+            (
+                "gen",
+                r#"#[unsafe(no_mangle)] pub extern "C" fn r#gen() -> i32 { 42 }"#,
+            ),
+            (
+                "probe",
+                r#"fn r#gen(r#type: i32) -> i32 { r#type + 2 }
+                #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { return r#gen(40); }"#,
+            ),
+            (
+                "probe",
+                r#"const r#type: i32 = 40;
+                #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                    let mut r#answer: i32 = r#type;
+                    answer += 2;
+                    r#answer
+                }"#,
+            ),
+            (
+                "probe",
+                r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                    let r#true: i32 = 42;
+                    r#true
+                }"#,
+            ),
+        ] {
+            for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+                compile_wide(source, name, format).unwrap();
+            }
+        }
+
+        for source in [
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { let gen: i32 = 42; gen }"#,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { let r#gen: i32 = 42; gen }"#,
+            r#"const VALUE: i32 = 42; const r#VALUE: i32 = 0;
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { VALUE }"#,
+        ] {
+            for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+                assert!(compile_wide(source, "probe", format).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn emits_rust_string_escapes_with_literal_specific_byte_ranges() {
         for (source, expected) in [
             (
