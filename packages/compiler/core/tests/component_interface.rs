@@ -71,6 +71,28 @@ fn compound_boolean_expression_compiles_with_public_frontend_capacities() {
 }
 
 #[test]
+fn scalar_helper_call_compiles_with_public_frontend_capacities() {
+    let source = r#"
+        fn add_two(value: i32) -> i32 { value + 2 }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn probe() -> i32 {
+            return add_two(40);
+        }
+    "#;
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+            source,
+            "probe",
+            format,
+            TargetLayout::X86_64,
+        )
+        .expect("public frontend capacities accommodate the scalar helper call");
+        assert!(!object.is_empty());
+    }
+}
+
+#[test]
 fn char_casts_compile_in_constant_and_runtime_paths() {
     for source in [
         r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { '*' as i32 }"#,
