@@ -1029,6 +1029,8 @@ pub enum ExpressionErrorKind {
     UnsupportedInlineConstType,
     ExpectedElse,
     ExpectedMatchPattern,
+    UnsupportedIfLetPattern,
+    IfLetDisjunction,
     ExpectedFatArrow,
     ExpectedComma,
     ExpectedWildcardPattern,
@@ -3490,7 +3492,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         if depth == MAX_EXPRESSION_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(if_token)));
         }
-        let condition = self.expression(0, depth + 1)?;
+        let mut has_let = false;
+        let mut disjunction = None;
+        let condition = self.if_condition(0, depth + 1, &mut has_let, &mut disjunction)?;
         let open = self.take()?;
         if !open.is_some_and(|token| token.kind == TokenKind::OpenBrace) {
             return Err(self.error(ExpressionErrorKind::ExpectedOpenBrace, open));
@@ -3535,6 +3539,90 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 end,
             },
         })
+    }
+
+    fn if_condition(
+        &mut self,
+        minimum_precedence: u8,
+        depth: usize,
+        has_let: &mut bool,
+        disjunction: &mut Option<Span>,
+    ) -> Result<ExprId, ExpressionError> {
+        if depth == MAX_EXPRESSION_DEPTH {
+            return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, self.lookahead));
+        }
+        // Parse each clause above the binding powers of logical AND and OR.
+        const CLAUSE_PRECEDENCE: u8 = 3;
+        let mut left = if let Some(keyword) = self.peek()?.filter(|token| token.text == "let") {
+            if let Some(span) = *disjunction {
+                return Err(ExpressionError {
+                    kind: ExpressionErrorKind::IfLetDisjunction,
+                    span,
+                });
+            }
+            *has_let = true;
+            self.take()?;
+            let pattern = self.match_pattern_bound(depth + 1)?;
+            if matches!(
+                self.nodes[pattern.index()].map(|expression| expression.kind),
+                Some(ExprKind::Identifier(_))
+            ) {
+                return Err(ExpressionError {
+                    kind: ExpressionErrorKind::UnsupportedIfLetPattern,
+                    span: self.node_span(pattern)?,
+                });
+            }
+            let equals = self.take()?;
+            if !equals.is_some_and(|token| token.text == "=") {
+                return Err(self.error(ExpressionErrorKind::ExpectedEquals, equals));
+            }
+            let scrutinee = self.expression(CLAUSE_PRECEDENCE, depth + 1)?;
+            self.push(Expr {
+                kind: ExprKind::Binary {
+                    operator: BinaryOperator::Equal,
+                    left: scrutinee,
+                    right: pattern,
+                },
+                span: Span {
+                    start: keyword.span.start,
+                    end: self.node_span(scrutinee)?.end,
+                },
+            })?
+        } else {
+            self.expression(CLAUSE_PRECEDENCE, depth)?
+        };
+        while let Some(token) = self.peek()? {
+            let Some((
+                operator @ (BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr),
+                precedence,
+            )) = binary_operator(token.text)
+            else {
+                break;
+            };
+            if precedence < minimum_precedence {
+                break;
+            }
+            if operator == BinaryOperator::LogicalOr {
+                if *has_let {
+                    return Err(self.error(ExpressionErrorKind::IfLetDisjunction, Some(token)));
+                }
+                *disjunction = Some(token.span);
+            }
+            self.take()?;
+            let right = self.if_condition(precedence + 1, depth + 1, has_let, disjunction)?;
+            left = self.push(Expr {
+                kind: ExprKind::Binary {
+                    operator,
+                    left,
+                    right,
+                },
+                span: Span {
+                    start: self.node_span(left)?.start,
+                    end: self.node_span(right)?.end,
+                },
+            })?;
+        }
+        Ok(left)
     }
 
     fn match_pattern_bound(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
