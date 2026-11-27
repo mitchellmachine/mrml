@@ -159,6 +159,35 @@ fn let_patterns_in_statement_conditions_reach_the_object_pipeline() {
 }
 
 #[test]
+fn conditional_assignment_before_exhaustive_return_reaches_the_object_pipeline() {
+    let source = r#"
+        #[unsafe(no_mangle)]
+        pub extern "C" fn probe() -> i32 {
+            let state: i32 = 7;
+            let mut answer: i32 = 40;
+            if state == 7 { answer += 2; }
+            if state == 8 {
+                return 0;
+            } else if state == 7 {
+                return answer;
+            } else {
+                return 0;
+            }
+        }
+    "#;
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+            source,
+            "probe",
+            format,
+            TargetLayout::X86_64,
+        )
+        .expect("the exhaustive conditional return follows the assignment");
+        assert!(!object.is_empty());
+    }
+}
+
+#[test]
 fn scalar_helper_call_compiles_with_public_frontend_capacities() {
     let source = r#"
         fn add_two(value: i32) -> i32 { value + 2 }

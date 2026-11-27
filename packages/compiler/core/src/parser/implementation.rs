@@ -2340,6 +2340,22 @@ impl<'source> BodyParser<'source> {
         Ok(true)
     }
 
+    fn parse_non_loop_statements<const MAX_LOCALS: usize>(
+        &mut self,
+        body: &mut FunctionBody<'source, MAX_LOCALS>,
+    ) -> Result<(), ParseError> {
+        // Restart at the more specific forms after each statement.
+        while self.parse_local(body)?
+            || self.parse_assignment(body)?
+            || self.parse_conditional_return_else(body)?
+            || self.parse_conditional_return(body)?
+            || self.parse_conditional_assignment(body)?
+            || self.parse_return(body)?
+            || self.parse_expression_statement(body)?
+        {}
+        Ok(())
+    }
+
     fn parse<const MAX_LOCALS: usize, const MAX_EXPRESSION_NODES: usize>(
         mut self,
     ) -> Result<FunctionBody<'source, MAX_LOCALS>, ParseError> {
@@ -2367,19 +2383,7 @@ impl<'source> BodyParser<'source> {
             implicit_unit: false,
             tail_diverges: false,
         };
-        loop {
-            let before = body.statement_count;
-            while self.parse_local(&mut body)? {}
-            while self.parse_assignment(&mut body)? {}
-            while self.parse_conditional_return_else(&mut body)? {}
-            while self.parse_conditional_return(&mut body)? {}
-            while self.parse_conditional_assignment(&mut body)? {}
-            while self.parse_return(&mut body)? {}
-            while self.parse_expression_statement(&mut body)? {}
-            if body.statement_count == before {
-                break;
-            }
-        }
+        self.parse_non_loop_statements(&mut body)?;
         let mut tail = self.peek()?;
         if let Some(tail_token) =
             tail.filter(|token| token.text == "loop" || token.kind == TokenKind::Lifetime)
@@ -3069,19 +3073,7 @@ impl<'source> BodyParser<'source> {
             self = probe;
         }
         if body.while_loop_count != 0 {
-            loop {
-                let before = body.statement_count;
-                while self.parse_local(&mut body)? {}
-                while self.parse_assignment(&mut body)? {}
-                while self.parse_conditional_return_else(&mut body)? {}
-                while self.parse_conditional_return(&mut body)? {}
-                while self.parse_conditional_assignment(&mut body)? {}
-                while self.parse_return(&mut body)? {}
-                while self.parse_expression_statement(&mut body)? {}
-                if body.statement_count == before {
-                    break;
-                }
-            }
+            self.parse_non_loop_statements(&mut body)?;
             tail = self.peek()?;
         }
         let tail_end = self.source.trim_end().len();
