@@ -7096,8 +7096,15 @@ fn preanalyze_runtime_return_array_reads<
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SourceExpressionUse {
+    Value,
+    ControlCondition,
+    Return,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn preanalyze_runtime_source_expression_reads_with_expected_return<
+fn preanalyze_runtime_source_reads<
     'source,
     R: ConstantResolver,
     const MAX_PARAMETERS: usize,
@@ -7110,14 +7117,17 @@ fn preanalyze_runtime_source_expression_reads_with_expected_return<
     expression: &'source str,
     expression_span: Span,
     body_start: usize,
-    expected_return: bool,
+    expression_use: SourceExpressionUse,
 ) -> Result<(), CodegenError> {
-    let tree = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(expression)
-        .parse()
-        .map_err(|error| CodegenError {
-            kind: CodegenErrorKind::Expression(error.kind),
-            span: translate_span(body_start + expression_span.start, error.span),
-        })?;
+    let parser = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(expression);
+    let tree = match expression_use {
+        SourceExpressionUse::ControlCondition => parser.parse_condition(),
+        SourceExpressionUse::Value | SourceExpressionUse::Return => parser.parse(),
+    }
+    .map_err(|error| CodegenError {
+        kind: CodegenErrorKind::Expression(error.kind),
+        span: translate_span(body_start + expression_span.start, error.span),
+    })?;
     let ty = runtime_expression_type_with_locals(function, resolver, locals, &tree, tree.root(), 0)
         .map_err(|kind| CodegenError {
             kind,
@@ -7204,7 +7214,7 @@ fn preanalyze_runtime_source_expression_reads_with_expected_return<
             span: translate_span(body_start, expression_span),
         })?
         .is_some();
-    let expected_reborrow = if expected_return
+    let expected_reborrow = if expression_use == SourceExpressionUse::Return
         && (direct_place
             || matches!(
                 tree.expression(tree.root())
@@ -7268,11 +7278,7 @@ fn preanalyze_runtime_source_expression_reads<
     expression_span: Span,
     body_start: usize,
 ) -> Result<(), CodegenError> {
-    preanalyze_runtime_source_expression_reads_with_expected_return::<
-        R,
-        MAX_PARAMETERS,
-        MAX_EXPRESSION_NODES,
-    >(
+    preanalyze_runtime_source_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
         facts,
         locals,
         function,
@@ -7280,7 +7286,7 @@ fn preanalyze_runtime_source_expression_reads<
         expression,
         expression_span,
         body_start,
-        false,
+        SourceExpressionUse::Value,
     )
 }
 
@@ -7298,11 +7304,7 @@ fn preanalyze_runtime_return_expression_reads<
     expression_span: Span,
     body_start: usize,
 ) -> Result<(), CodegenError> {
-    preanalyze_runtime_source_expression_reads_with_expected_return::<
-        R,
-        MAX_PARAMETERS,
-        MAX_EXPRESSION_NODES,
-    >(
+    preanalyze_runtime_source_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
         facts,
         locals,
         function,
@@ -7310,7 +7312,7 @@ fn preanalyze_runtime_return_expression_reads<
         expression,
         expression_span,
         body_start,
-        true,
+        SourceExpressionUse::Return,
     )
 }
 
@@ -8131,7 +8133,7 @@ fn preanalyze_runtime_loop_declarations<
     if let Some(condition) = loop_statement.condition {
         facts.current_ownership_event_location =
             RuntimeOwnershipEventLocation::LoopHeader { statement_index };
-        preanalyze_runtime_source_expression_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+        preanalyze_runtime_source_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
             facts,
             &locals[..local_count],
             function,
@@ -8139,6 +8141,7 @@ fn preanalyze_runtime_loop_declarations<
             condition,
             loop_statement.condition_span,
             body_start,
+            SourceExpressionUse::ControlCondition,
         )?;
     }
     for (operation_index, operation) in loop_statement.operations().iter().flatten().enumerate() {

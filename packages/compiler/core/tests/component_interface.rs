@@ -96,6 +96,30 @@ fn scalar_let_chains_compile_with_public_frontend_capacities() {
 }
 
 #[test]
+fn scalar_while_let_compiles_with_public_frontend_capacities() {
+    let source = r#"
+        #[unsafe(no_mangle)]
+        pub extern "C" fn probe() -> i32 {
+            let mut count: i32 = 0;
+            while count < 3 && let false = count == 3 {
+                count += 1;
+            }
+            if count == 3 { 42 } else { 0 }
+        }
+    "#;
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+            source,
+            "probe",
+            format,
+            TargetLayout::X86_64,
+        )
+        .expect("public frontend accepts a scalar literal pattern in a while condition");
+        assert!(!object.is_empty());
+    }
+}
+
+#[test]
 fn scalar_helper_call_compiles_with_public_frontend_capacities() {
     let source = r#"
         fn add_two(value: i32) -> i32 { value + 2 }

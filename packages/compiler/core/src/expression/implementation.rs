@@ -6470,7 +6470,20 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         Ok(left)
     }
 
-    pub fn parse(mut self) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
+    pub fn parse(self) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
+        self.parse_root(false)
+    }
+
+    pub(crate) fn parse_condition(
+        self,
+    ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
+        self.parse_root(true)
+    }
+
+    fn parse_root(
+        mut self,
+        condition: bool,
+    ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
         let root = if self.peek()?.is_some_and(|token| token.text == "return") {
             let keyword = self.take()?.ok_or_else(|| {
                 self.error(ExpressionErrorKind::ExpectedExpression, self.lookahead)
@@ -6490,6 +6503,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                     end,
                 },
             })?
+        } else if condition {
+            self.if_condition(0, 0, &mut false, &mut None)?
         } else {
             self.expression(0, 0)?
         };
