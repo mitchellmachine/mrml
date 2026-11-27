@@ -2,8 +2,8 @@ use crate::expression::{
     MAX_CALL_ARGUMENTS, ascribe_integer, cast_integer, evaluate_binary, negate_signed_magnitude,
 };
 use crate::{
-    BinaryOperator, ConstEvalError, ConstantResolver, ExprId, ExprKind, ExpressionTree, Span,
-    UnaryOperator,
+    BinaryOperator, ConstEvalError, ConstantResolver, ExprId, ExprKind, ExpressionTree,
+    IntegerType, Span, UnaryOperator,
 };
 
 const MAX_LOWERING_DEPTH: usize = 64;
@@ -11,6 +11,7 @@ const MAX_LOWERING_DEPTH: usize = 64;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Instruction<'source> {
     PushInteger(u128),
+    PushTypedInteger(u128, IntegerType),
     LoadConstant(&'source str),
     CallConstant(&'source str, usize),
     Unary(UnaryOperator),
@@ -56,6 +57,19 @@ pub enum ExecutionError {
 pub struct IrProgram<'source, const MAX_INSTRUCTIONS: usize> {
     instructions: [Option<Instruction<'source>>; MAX_INSTRUCTIONS],
     instruction_count: usize,
+    pointer_bits: u8,
+}
+
+#[derive(Clone, Copy)]
+struct StackValue {
+    bits: u128,
+    ty: Option<IntegerType>,
+}
+
+impl From<u128> for StackValue {
+    fn from(bits: u128) -> Self {
+        Self { bits, ty: None }
+    }
 }
 
 impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS> {
@@ -75,7 +89,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         &self,
         resolver: &R,
     ) -> Result<u128, ExecutionError> {
-        let mut stack = [0u128; MAX_STACK];
+        let mut stack = [StackValue::from(0u128); MAX_STACK];
         let mut stack_len = 0usize;
         let mut program_counter = 0usize;
         while program_counter < self.instruction_count {
@@ -83,11 +97,25 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                 self.instructions[program_counter].ok_or(ExecutionError::InvalidBranch)?;
             match instruction {
                 Instruction::PushInteger(value) => push(&mut stack, &mut stack_len, value)?,
+                Instruction::PushTypedInteger(bits, ty) => {
+                    push(
+                        &mut stack,
+                        &mut stack_len,
+                        StackValue { bits, ty: Some(ty) },
+                    )?;
+                }
                 Instruction::LoadConstant(name) => {
-                    let value = resolver
+                    let bits = resolver
                         .resolve(name)
                         .ok_or(ExecutionError::UnknownConstant)?;
-                    push(&mut stack, &mut stack_len, value)?;
+                    push(
+                        &mut stack,
+                        &mut stack_len,
+                        StackValue {
+                            bits,
+                            ty: resolver.resolve_type(name),
+                        },
+                    )?;
                 }
                 Instruction::CallConstant(name, argument_count) => {
                     if argument_count > MAX_CALL_ARGUMENTS {
@@ -97,10 +125,17 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     for index in (0..argument_count).rev() {
                         arguments[index] = pop(&stack, &mut stack_len)?;
                     }
-                    let value = resolver
+                    let bits = resolver
                         .resolve_call(name, &arguments[..argument_count])
                         .ok_or(ExecutionError::UnknownConstant)?;
-                    push(&mut stack, &mut stack_len, value)?;
+                    push(
+                        &mut stack,
+                        &mut stack_len,
+                        StackValue {
+                            bits,
+                            ty: resolver.resolve_call_type(name, argument_count),
+                        },
+                    )?;
                 }
                 Instruction::Unary(operator) => {
                     let value = pop(&stack, &mut stack_len)?;
@@ -125,26 +160,47 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                 }
                 Instruction::SignedLiteralNegate(target, pointer_bits) => {
                     let magnitude = pop(&stack, &mut stack_len)?;
-                    let value = negate_signed_magnitude(magnitude, target, pointer_bits)
+                    let bits = negate_signed_magnitude(magnitude, target, pointer_bits)
                         .map_err(ExecutionError::Arithmetic)?;
-                    push(&mut stack, &mut stack_len, value)?;
+                    push(
+                        &mut stack,
+                        &mut stack_len,
+                        StackValue {
+                            bits,
+                            ty: Some(target),
+                        },
+                    )?;
                 }
                 Instruction::Cast(target, pointer_bits) => {
                     let value = pop(&stack, &mut stack_len)?;
-                    let value = cast_integer(value, target, pointer_bits)
+                    let bits = cast_integer(value, target, pointer_bits)
                         .map_err(ExecutionError::Arithmetic)?;
-                    push(&mut stack, &mut stack_len, value)?;
+                    push(
+                        &mut stack,
+                        &mut stack_len,
+                        StackValue {
+                            bits,
+                            ty: Some(target),
+                        },
+                    )?;
                 }
                 Instruction::AscribeInteger(target, pointer_bits) => {
                     let value = pop(&stack, &mut stack_len)?;
-                    let value = ascribe_integer(value, target, pointer_bits)
+                    let bits = ascribe_integer(value, target, pointer_bits)
                         .map_err(ExecutionError::Arithmetic)?;
-                    push(&mut stack, &mut stack_len, value)?;
+                    push(
+                        &mut stack,
+                        &mut stack_len,
+                        StackValue {
+                            bits,
+                            ty: Some(target),
+                        },
+                    )?;
                 }
                 Instruction::Binary(operator) => {
-                    let right = pop(&stack, &mut stack_len)?;
-                    let left = pop(&stack, &mut stack_len)?;
-                    let value = evaluate_binary(operator, left, right)
+                    let right = pop_typed(&stack, &mut stack_len)?;
+                    let left = pop_typed(&stack, &mut stack_len)?;
+                    let value = evaluate_stack_binary(operator, left, right, self.pointer_bits)
                         .map_err(ExecutionError::Arithmetic)?;
                     push(&mut stack, &mut stack_len, value)?;
                 }
@@ -159,7 +215,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     let value = pop(&stack, &mut stack_len)?;
                     if value == 0 {
                         validate_branch(program_counter, target, self.instruction_count)?;
-                        push(&mut stack, &mut stack_len, 0)?;
+                        push(&mut stack, &mut stack_len, 0u128)?;
                         program_counter = target;
                         continue;
                     }
@@ -168,7 +224,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     let value = pop(&stack, &mut stack_len)?;
                     if value != 0 {
                         validate_branch(program_counter, target, self.instruction_count)?;
-                        push(&mut stack, &mut stack_len, 1)?;
+                        push(&mut stack, &mut stack_len, 1u128)?;
                         program_counter = target;
                         continue;
                     }
@@ -192,8 +248,40 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         if stack_len != 1 {
             return Err(ExecutionError::InvalidFinalStack);
         }
-        Ok(stack[0])
+        Ok(stack[0].bits)
     }
+}
+
+fn evaluate_stack_binary(
+    operator: BinaryOperator,
+    left: StackValue,
+    right: StackValue,
+    pointer_bits: u8,
+) -> Result<u128, ConstEvalError> {
+    if matches!(
+        operator,
+        BinaryOperator::Equal
+            | BinaryOperator::NotEqual
+            | BinaryOperator::Less
+            | BinaryOperator::LessEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterEqual
+    ) && let Some(ty) = left
+        .ty
+        .filter(|ty| ty.is_signed())
+        .or(right.ty.filter(|ty| ty.is_signed()))
+    {
+        let operand = |value: StackValue| match value.ty {
+            Some(actual) if actual == ty => cast_integer(value.bits, ty, pointer_bits),
+            Some(_) => Err(ConstEvalError::InvalidCast),
+            None => ascribe_integer(value.bits, ty, pointer_bits),
+        };
+        // Sign extension and a common sign-bit bias let the unsigned evaluator
+        // reuse its existing comparison operators for signed operands.
+        let sign = 1u128 << 127;
+        return evaluate_binary(operator, operand(left)? ^ sign, operand(right)? ^ sign);
+    }
+    evaluate_binary(operator, left.bits, right.bits)
 }
 
 fn validate_branch(current: usize, target: usize, length: usize) -> Result<(), ExecutionError> {
@@ -205,22 +293,29 @@ fn validate_branch(current: usize, target: usize, length: usize) -> Result<(), E
 }
 
 fn push<const MAX_STACK: usize>(
-    stack: &mut [u128; MAX_STACK],
+    stack: &mut [StackValue; MAX_STACK],
     length: &mut usize,
-    value: u128,
+    value: impl Into<StackValue>,
 ) -> Result<(), ExecutionError> {
     let slot = stack
         .get_mut(*length)
         .ok_or(ExecutionError::StackOverflow)?;
-    *slot = value;
+    *slot = value.into();
     *length += 1;
     Ok(())
 }
 
 fn pop<const MAX_STACK: usize>(
-    stack: &[u128; MAX_STACK],
+    stack: &[StackValue; MAX_STACK],
     length: &mut usize,
 ) -> Result<u128, ExecutionError> {
+    pop_typed(stack, length).map(|value| value.bits)
+}
+
+fn pop_typed<const MAX_STACK: usize>(
+    stack: &[StackValue; MAX_STACK],
+    length: &mut usize,
+) -> Result<StackValue, ExecutionError> {
     *length = length
         .checked_sub(1)
         .ok_or(ExecutionError::StackUnderflow)?;
@@ -314,7 +409,13 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                     crate::expression::IntegerAssociatedConstant::Maximum => mask,
                     crate::expression::IntegerAssociatedConstant::Bits => u128::from(bits),
                 };
-                self.push(Instruction::PushInteger(value), expression.span)?;
+                let instruction = if constant == crate::expression::IntegerAssociatedConstant::Bits
+                {
+                    Instruction::PushInteger(value)
+                } else {
+                    Instruction::PushTypedInteger(value, integer_type)
+                };
+                self.push(instruction, expression.span)?;
             }
             ExprKind::Array { .. }
             | ExprKind::ArrayRepeat { .. }
@@ -748,6 +849,7 @@ pub fn lower_expression_with_pointer_bits<
         program: IrProgram {
             instructions: [None; MAX_INSTRUCTIONS],
             instruction_count: 0,
+            pointer_bits,
         },
     };
     lowerer.lower(tree.root(), 0)?;
@@ -869,6 +971,37 @@ mod tests {
             program.instructions()[2],
             Some(Instruction::CallConstant("combine", 2))
         ));
+    }
+
+    #[test]
+    fn comparisons_use_signed_constant_types_and_target_pointer_width() {
+        struct Resolver;
+        impl ConstantResolver for Resolver {
+            fn resolve(&self, name: &str) -> Option<u128> {
+                (name == "OFFSET").then_some(u128::from(u32::MAX))
+            }
+
+            fn resolve_type(&self, name: &str) -> Option<IntegerType> {
+                (name == "OFFSET").then_some(IntegerType::Isize)
+            }
+        }
+
+        for source in [
+            "OFFSET < 0isize",
+            "OFFSET == -1isize",
+            "-1isize < 0isize",
+            "i64::MIN < 0i64",
+        ] {
+            let tree = ExpressionParser::<16>::new(source).parse().unwrap();
+            let program = lower_expression_with_pointer_bits::<32, 16>(&tree, 32).unwrap();
+            assert_eq!(program.execute::<_, 16>(&Resolver), Ok(1), "{source}");
+        }
+        let tree = ExpressionParser::<16>::new("OFFSET > 0isize")
+            .parse()
+            .unwrap();
+        let program = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
+        assert_eq!(program.execute::<_, 16>(&Resolver), Ok(1));
+        assert_eq!(execute("0xffu8 > 0u8"), Ok(1));
     }
 
     #[test]
