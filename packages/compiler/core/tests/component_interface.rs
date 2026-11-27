@@ -71,6 +71,31 @@ fn compound_boolean_expression_compiles_with_public_frontend_capacities() {
 }
 
 #[test]
+fn scalar_let_chains_compile_with_public_frontend_capacities() {
+    let source = r#"
+        #[unsafe(no_mangle)]
+        pub extern "C" fn probe() -> i32 {
+            let value: i32 = 7;
+            return if value > 0 && let 7 = value && let false = false {
+                42
+            } else {
+                0
+            };
+        }
+    "#;
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+            source,
+            "probe",
+            format,
+            TargetLayout::X86_64,
+        )
+        .expect("public frontend accepts literal scalar conditions in a let chain");
+        assert!(!object.is_empty());
+    }
+}
+
+#[test]
 fn scalar_helper_call_compiles_with_public_frontend_capacities() {
     let source = r#"
         fn add_two(value: i32) -> i32 { value + 2 }
