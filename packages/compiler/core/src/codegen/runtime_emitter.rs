@@ -5816,6 +5816,24 @@ impl<
                     depth + 1,
                 )
                 .map_err(|kind| self.error(kind))?;
+                if target == crate::CastType::Char {
+                    match operand_type {
+                        RuntimeExpressionType::Char => {
+                            return self.emit_expression(tree, operand, depth + 1);
+                        }
+                        RuntimeExpressionType::Integer(Some(crate::IntegerType::U8) | None) => {
+                            let width = runtime_width("u8")
+                                .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?;
+                            let previous_width = self.width;
+                            self.width = width;
+                            let result = self.emit_expression(tree, operand, depth + 1);
+                            self.width = previous_width;
+                            result?;
+                            return self.emit_normalize_width(width);
+                        }
+                        _ => return Err(self.error(CodegenErrorKind::RuntimeTypeMismatch)),
+                    }
+                }
                 let wide_integer = matches!(
                     operand_type,
                     RuntimeExpressionType::Integer(Some(
