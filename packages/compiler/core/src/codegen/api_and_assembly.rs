@@ -270,8 +270,7 @@ pub struct CodegenError {
     pub span: Span,
 }
 
-// The scalar constant IR does not carry the types needed for all comparisons
-// after a character cast. Use the typed emitter for these expressions.
+// Character casts need the typed emitter for operand checks and comparisons.
 fn require_scalar_constant_casts<
     R: ConstantResolver,
     const MAX_PARAMETERS: usize,
@@ -283,13 +282,21 @@ fn require_scalar_constant_casts<
     source_start: usize,
 ) -> Result<(), CodegenError> {
     for expression in tree.nodes().iter().flatten() {
-        if let ExprKind::Cast {
-            operand,
-            target: crate::CastType::Integer(_),
-        } = expression.kind
-            && runtime_expression_type(function, resolver, tree, operand, 1)
-                == Ok(RuntimeExpressionType::Char)
-        {
+        let needs_runtime = match expression.kind {
+            ExprKind::Cast {
+                target: crate::CastType::Char,
+                ..
+            } => true,
+            ExprKind::Cast {
+                operand,
+                target: crate::CastType::Integer(_),
+            } => {
+                runtime_expression_type(function, resolver, tree, operand, 1)
+                    == Ok(RuntimeExpressionType::Char)
+            }
+            _ => false,
+        };
+        if needs_runtime {
             return Err(CodegenError {
                 kind: CodegenErrorKind::RuntimeCharacterCastRequired,
                 span: translate_span(source_start, expression.span),
