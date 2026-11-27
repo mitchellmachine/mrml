@@ -264,6 +264,7 @@ impl CallArrayElement {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CastType {
     Integer(IntegerType),
+    Char,
     RawPointer {
         pointee: PointerPointee,
         mutable: bool,
@@ -1601,7 +1602,9 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 let value = self.evaluate_node(operand, resolver, depth + 1)?;
                 match target {
                     CastType::Integer(target) => cast_integer(value, target, 64),
-                    CastType::RawPointer { .. } => Err(ConstEvalError::InvalidCast),
+                    CastType::Char | CastType::RawPointer { .. } => {
+                        Err(ConstEvalError::InvalidCast)
+                    }
                 }
             }
             ExprKind::Ascribe { operand, target } => {
@@ -6385,7 +6388,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             let Some(first) = target else {
                 return Err(self.error(ExpressionErrorKind::ExpectedCastType, None));
             };
-            let (target, end) = if first.kind == TokenKind::Identifier {
+            let (target, end) = if first.text == "char" {
+                (CastType::Char, first.span.end)
+            } else if first.kind == TokenKind::Identifier {
                 let Some(integer_type) = IntegerType::from_name(first.text) else {
                     return Err(self.error(ExpressionErrorKind::UnsupportedCastType, Some(first)));
                 };

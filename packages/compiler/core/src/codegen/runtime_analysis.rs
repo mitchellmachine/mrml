@@ -19227,6 +19227,23 @@ fn runtime_non_binary_expression_type<
                     }
                     Ok(RuntimeExpressionType::Integer(Some(target)))
                 }
+                crate::CastType::Char => match operand_type {
+                    RuntimeExpressionType::Char
+                    | RuntimeExpressionType::Integer(Some(crate::IntegerType::U8)) => {
+                        Ok(RuntimeExpressionType::Char)
+                    }
+                    RuntimeExpressionType::Integer(None) => {
+                        let Some(ExprKind::Integer(literal)) =
+                            tree.expression(operand).map(|expression| expression.kind)
+                        else {
+                            return Err(CodegenErrorKind::RuntimeTypeMismatch);
+                        };
+                        u8::try_from(literal.value)
+                            .map_err(|_| CodegenErrorKind::ValueOutOfRange)?;
+                        Ok(RuntimeExpressionType::Char)
+                    }
+                    _ => Err(CodegenErrorKind::RuntimeTypeMismatch),
+                },
                 crate::CastType::RawPointer { pointee, mutable } => {
                     if !matches!(
                         operand_type,

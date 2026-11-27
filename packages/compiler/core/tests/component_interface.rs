@@ -210,6 +210,52 @@ fn scalar_helper_call_compiles_with_public_frontend_capacities() {
 }
 
 #[test]
+fn byte_to_character_casts_preserve_rust_operand_types() {
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        for source in [
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if (b'*' as char) == '*' { 42 } else { 0 }
+            }"#,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                let byte: u8 = 255;
+                let value: char = byte as char;
+                if value == '\u{ff}' { 42 } else { 0 }
+            }"#,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if (65 as char) == 'A' { 42 } else { 0 }
+            }"#,
+        ] {
+            compile_source_function::<4096, 1024, 4, 4, 4, 48>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            )
+            .expect("Rust byte-to-character cast reaches object generation");
+        }
+
+        for source in [
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if (65u16 as char) == 'A' { 42 } else { 0 }
+            }"#,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if (256 as char) == 'A' { 42 } else { 0 }
+            }"#,
+        ] {
+            assert!(
+                compile_source_function::<4096, 1024, 4, 4, 4, 48>(
+                    source,
+                    "probe",
+                    format,
+                    TargetLayout::X86_64,
+                )
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn char_casts_compile_in_constant_and_runtime_paths() {
     for source in [
         r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { '*' as i32 }"#,
