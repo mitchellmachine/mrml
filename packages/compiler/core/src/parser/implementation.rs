@@ -741,7 +741,7 @@ impl<'source> WhileLoop<'source> {
         &self,
     ) -> Result<Option<ExpressionTree<'source, MAX_NODES>>, ExpressionError> {
         self.condition
-            .map(|condition| ExpressionParser::new(condition).parse())
+            .map(|condition| ExpressionParser::new(condition).parse_condition())
             .transpose()
     }
 
