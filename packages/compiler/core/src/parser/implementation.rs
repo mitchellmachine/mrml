@@ -332,7 +332,7 @@ impl<'source> ConditionalAssignmentBranch<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 }
 
@@ -365,7 +365,7 @@ impl<'source> ConditionalReturn<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 
     pub fn parse_value<const MAX_NODES: usize>(
@@ -417,7 +417,7 @@ impl<'source> ConditionalLoopArm<'source> {
         &self,
     ) -> Result<Option<ExpressionTree<'source, MAX_NODES>>, ExpressionError> {
         self.condition
-            .map(|condition| ExpressionParser::new(condition).parse())
+            .map(|condition| ExpressionParser::new(condition).parse_condition())
             .transpose()
     }
 }
@@ -504,7 +504,7 @@ impl<'source> NestedLoopConditionalBlock<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 }
 
@@ -521,8 +521,7 @@ impl<'source> NestedLoopConditionalArm<'source> {
         &self,
     ) -> Result<Option<ExpressionTree<'source, MAX_NODES>>, ExpressionError> {
         self.condition
-            .map(ExpressionParser::new)
-            .map(|parser| parser.parse())
+            .map(|condition| ExpressionParser::new(condition).parse_condition())
             .transpose()
     }
 
@@ -650,7 +649,7 @@ impl<'source> ConditionalLoopBlock<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 }
 
@@ -672,7 +671,7 @@ impl<'source> ConditionalLoopControl<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 }
 

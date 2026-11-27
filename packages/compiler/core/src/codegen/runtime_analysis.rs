@@ -7264,7 +7264,7 @@ fn preanalyze_runtime_source_reads<
     )
 }
 
-fn preanalyze_runtime_source_expression_reads<
+fn preanalyze_runtime_condition_reads<
     'source,
     R: ConstantResolver,
     const MAX_PARAMETERS: usize,
@@ -7286,7 +7286,7 @@ fn preanalyze_runtime_source_expression_reads<
         expression,
         expression_span,
         body_start,
-        SourceExpressionUse::Value,
+        SourceExpressionUse::ControlCondition,
     )
 }
 
@@ -7658,7 +7658,7 @@ fn preanalyze_runtime_nested_loop_block<
             statement_index,
             operation_index,
         };
-        preanalyze_runtime_source_expression_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+        preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
             facts,
             &locals[..local_count],
             function,
@@ -7701,11 +7701,7 @@ fn preanalyze_runtime_nested_loop_block<
                         operation_index,
                         branch_index,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -7811,7 +7807,7 @@ fn preanalyze_runtime_nested_loop_block<
                                 branch_index,
                                 alternative_index,
                             };
-                        preanalyze_runtime_source_expression_reads::<
+                        preanalyze_runtime_condition_reads::<
                             R,
                             MAX_PARAMETERS,
                             MAX_EXPRESSION_NODES,
@@ -7961,11 +7957,7 @@ fn preanalyze_runtime_nested_loop_block<
                             action_index,
                             control_order,
                         };
-                    preanalyze_runtime_source_expression_reads::<
-                        R,
-                        MAX_PARAMETERS,
-                        MAX_EXPRESSION_NODES,
-                    >(
+                    preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                         facts,
                         &locals[..local_count],
                         function,
@@ -8013,11 +8005,7 @@ fn preanalyze_runtime_nested_loop_block<
                         action_index,
                         control_order,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_source_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -8025,6 +8013,7 @@ fn preanalyze_runtime_nested_loop_block<
                     conditional.value,
                     conditional.value_span,
                     body_start,
+                    SourceExpressionUse::Value,
                 )?;
             }
             for ((condition, stored_action_index), stored_order) in block
@@ -8042,11 +8031,7 @@ fn preanalyze_runtime_nested_loop_block<
                             action_index,
                             control_order,
                         };
-                    preanalyze_runtime_source_expression_reads::<
-                        R,
-                        MAX_PARAMETERS,
-                        MAX_EXPRESSION_NODES,
-                    >(
+                    preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                         facts,
                         &locals[..local_count],
                         function,
@@ -8133,7 +8118,7 @@ fn preanalyze_runtime_loop_declarations<
     if let Some(condition) = loop_statement.condition {
         facts.current_ownership_event_location =
             RuntimeOwnershipEventLocation::LoopHeader { statement_index };
-        preanalyze_runtime_source_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+        preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
             facts,
             &locals[..local_count],
             function,
@@ -8141,7 +8126,6 @@ fn preanalyze_runtime_loop_declarations<
             condition,
             loop_statement.condition_span,
             body_start,
-            SourceExpressionUse::ControlCondition,
         )?;
     }
     for (operation_index, operation) in loop_statement.operations().iter().flatten().enumerate() {
@@ -8200,11 +8184,7 @@ fn preanalyze_runtime_loop_declarations<
                         operation_index,
                         arm_index: 0,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -8263,7 +8243,7 @@ fn preanalyze_runtime_loop_declarations<
                                     operation_index,
                                     arm_index,
                                 };
-                            preanalyze_runtime_source_expression_reads::<
+                            preanalyze_runtime_condition_reads::<
                                 R,
                                 MAX_PARAMETERS,
                                 MAX_EXPRESSION_NODES,
@@ -8334,11 +8314,7 @@ fn preanalyze_runtime_loop_declarations<
             }
             crate::LoopOperation::ConditionalBreak(control)
             | crate::LoopOperation::ConditionalContinue(control) => {
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -8354,11 +8330,7 @@ fn preanalyze_runtime_loop_declarations<
                         statement_index,
                         operation_index,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -8460,11 +8432,7 @@ fn preanalyze_runtime_top_level_statement<
                         statement_index,
                         branch_index,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..*local_count],
                     function,
@@ -8536,7 +8504,7 @@ fn preanalyze_runtime_top_level_statement<
                     statement_index,
                     branch_index: 0,
                 };
-            preanalyze_runtime_source_expression_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+            preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                 facts,
                 &locals[..*local_count],
                 function,
@@ -8571,11 +8539,7 @@ fn preanalyze_runtime_top_level_statement<
                         statement_index,
                         branch_index,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..*local_count],
                     function,

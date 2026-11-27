@@ -120,6 +120,45 @@ fn scalar_while_let_compiles_with_public_frontend_capacities() {
 }
 
 #[test]
+fn let_patterns_in_statement_conditions_reach_the_object_pipeline() {
+    for source in [
+        r#"
+            #[unsafe(no_mangle)]
+            pub extern "C" fn probe() -> i32 {
+                let state: i32 = 7;
+                let mut answer: i32 = 40;
+                if let 7 = state { answer += 2; }
+                answer
+            }
+        "#,
+        r#"
+            #[unsafe(no_mangle)]
+            pub extern "C" fn probe() -> i32 {
+                let state: i32 = 7;
+                if let 8 = state {
+                    return 0;
+                } else if let 7 = state {
+                    return 42;
+                } else {
+                    return 0;
+                }
+            }
+        "#,
+    ] {
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            )
+            .expect("statement condition accepts a scalar let pattern");
+            assert!(!object.is_empty());
+        }
+    }
+}
+
+#[test]
 fn scalar_helper_call_compiles_with_public_frontend_capacities() {
     let source = r#"
         fn add_two(value: i32) -> i32 { value + 2 }
