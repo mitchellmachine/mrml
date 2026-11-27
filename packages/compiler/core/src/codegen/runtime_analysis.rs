@@ -5218,10 +5218,13 @@ fn preanalyze_runtime_expression_at_reads_with_tuple<
                         | crate::ScalarType::SliceReference { .. }
                         | crate::ScalarType::StrReference { .. }
                 );
-                let result_origin_parameter = runtime_reference_call_origin_parameter::<
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(target);
+                let result_origin_parameter = if result_may_carry_reference {
+                    runtime_reference_call_origin_parameter::<MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+                        target,
+                    )
+                } else {
+                    None
+                };
                 for (parameter_index, (parameter, argument)) in target.parameters
                     [..target.parameter_count]
                     .iter()
