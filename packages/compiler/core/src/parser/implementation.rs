@@ -2383,28 +2383,29 @@ impl<'source> BodyParser<'source> {
             implicit_unit: false,
             tail_diverges: false,
         };
-        self.parse_non_loop_statements(&mut body)?;
-        let mut tail = self.peek()?;
-        if let Some(tail_token) =
-            tail.filter(|token| token.text == "loop" || token.kind == TokenKind::Lifetime)
-        {
-            let tail_end = self.source.trim_end().len();
-            let candidate = &self.source[tail_token.span.start..tail_end];
-            if ExpressionParser::<MAX_EXPRESSION_NODES>::new(candidate)
-                .parse()
-                .is_ok()
-            {
-                body.tail_span = Span {
-                    start: tail_token.span.start,
-                    end: tail_end,
-                };
-                body.tail_expression = candidate;
-                return Ok(body);
+        let tail = loop {
+            self.parse_non_loop_statements(&mut body)?;
+            let tail = self.peek()?;
+            let Some(header) = tail.filter(|token| {
+                matches!(token.text, "while" | "loop") || token.kind == TokenKind::Lifetime
+            }) else {
+                break tail;
+            };
+            if header.text == "loop" || header.kind == TokenKind::Lifetime {
+                let tail_end = self.source.trim_end().len();
+                let candidate = &self.source[header.span.start..tail_end];
+                if ExpressionParser::<MAX_EXPRESSION_NODES>::new(candidate)
+                    .parse()
+                    .is_ok()
+                {
+                    body.tail_span = Span {
+                        start: header.span.start,
+                        end: tail_end,
+                    };
+                    body.tail_expression = candidate;
+                    return Ok(body);
+                }
             }
-        }
-        while self.peek()?.is_some_and(|token| {
-            matches!(token.text, "while" | "loop") || token.kind == TokenKind::Lifetime
-        }) {
             let mut probe = self.clone();
             let label = if probe
                 .peek()?
@@ -3071,11 +3072,7 @@ impl<'source> BodyParser<'source> {
             body.while_loops[body.while_loop_count] = Some(loop_statement);
             body.while_loop_count += 1;
             self = probe;
-        }
-        if body.while_loop_count != 0 {
-            self.parse_non_loop_statements(&mut body)?;
-            tail = self.peek()?;
-        }
+        };
         let tail_end = self.source.trim_end().len();
         if let Some(tail) = tail {
             body.tail_span = Span {
