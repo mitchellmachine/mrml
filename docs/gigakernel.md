@@ -422,8 +422,11 @@ the installer can now fill four reserved ranges in an inactive hierarchy
 with preallocated table paths. It rejects an occupied slot, missing table
 path, or backing-frame alias before any leaf write, allocates no new table
 frames, and checks the completed root before returning it. A late store
-failure leaves no returned root to activate. Normal boot does not call
-this installer yet. It still needs to establish live translations,
+failure leaves no returned root to activate. A fresh-window path can also
+build the empty leaf tables in a detached branch under a single unused
+high-half root slot. It leaves that slot untouched if allocation runs out,
+and never writes into any other branch. Normal boot does not call these
+paths yet. It still needs to establish live translations,
 write-back cache policy, exclusive access and DMA containment before any
 backing writes or VM entry.
 

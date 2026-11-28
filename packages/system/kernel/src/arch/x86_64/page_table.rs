@@ -583,6 +583,51 @@ impl<S: PageTableStore> PageTableBuilder<S> {
         verify_boot_private_mappings_from_store(&self.store, self.root, self.root, mappings)
     }
 
+    /// Create only the empty leaf-table paths for a boot window inside one
+    /// unused high-half PML4 slot. The store must be separate from all guest
+    /// backing and exclusively owned by this inactive builder. An allocation
+    /// failure leaves the slot untouched; the caller discards the builder.
+    pub(crate) fn prepare_fresh_boot_private_paths(
+        &mut self,
+        mappings: [Mapping; 4],
+    ) -> Result<(), PageTableBuildError> {
+        let slot = mappings[0].virtual_start().pml4_index();
+        if slot < 256 {
+            return Err(PageTableBuildError::MappingMismatch);
+        }
+        for mapping in mappings {
+            let (last, _) = mapping_page(mapping, mapping.pages() - 1)?;
+            if mapping.permissions() != PagePermissions::KERNEL_READ_WRITE
+                || mapping.virtual_start().pml4_index() != slot
+                || last.pml4_index() != slot
+            {
+                return Err(PageTableBuildError::MappingMismatch);
+            }
+        }
+        if self.store.read(self.root, slot)? != 0 {
+            return Err(PageTableBuildError::AlreadyMapped);
+        }
+        let pdpt = self.store.allocate_zeroed()?;
+        let root_entry = PageTableEntry::table(pdpt, false).map_err(PageTableBuildError::Page)?;
+        // One path per 2 MiB of virtual space, not one walk per backing page.
+        const LEAF_SPAN: u64 = PAGE_SIZE * 512;
+        for mapping in mappings {
+            let mut address = mapping.virtual_start();
+            let (last, _) = mapping_page(mapping, mapping.pages() - 1)?;
+            loop {
+                let directory = self.descend(pdpt, address.pdpt_index(), false)?;
+                self.descend(directory, address.directory_index(), false)?;
+                let block = address.get() / LEAF_SPAN;
+                if block == last.get() / LEAF_SPAN {
+                    break;
+                }
+                address = VirtAddr::new((block + 1) * LEAF_SPAN)
+                    .map_err(PageTableBuildError::Page)?;
+            }
+        }
+        self.store.write(self.root, slot, root_entry.bits())
+    }
+
     /// Replaces leaf permissions only when every page still matches the exact
     /// expected physical frame and old permissions. Logical validation is
     /// completed for the full range before the first write.
@@ -2944,6 +2989,60 @@ mod tests {
                 sentinel,
             );
         }
+    }
+
+    #[test]
+    fn supervisor_fresh_window_prepares_only_a_detached_empty_branch() {
+        let rw = PagePermissions::KERNEL_READ_WRITE;
+        let base = 0xffff_9000_001f_f000;
+        let va = |at| VirtAddr::new(at).unwrap();
+        let plan = |start| {
+            core::array::from_fn(|index| {
+                let offset = index as u64 * 2 * PAGE_SIZE;
+                Mapping::new(
+                    va(start + offset),
+                    PhysAddr::new(0x400000 + offset).unwrap(),
+                    2,
+                    rw,
+                ).unwrap()
+            })
+        };
+        let new_builder = || PageTableBuilder::new(Tables { pages: [[0; 512]; 8], used: 0 }).unwrap();
+        let mut builder = new_builder();
+        let slot = va(base).pml4_index();
+        let root = builder.root();
+        let mappings = plan(base);
+        let sentinel = PhysAddr::new(0x700000).unwrap();
+        let neighbor = va(base + (1 << 39));
+        builder.map_page(neighbor, sentinel, PagePermissions::KERNEL_READ).unwrap();
+        let neighbor_entry = builder.store().read(root, neighbor.pml4_index()).unwrap();
+        let before = builder.store().used;
+        builder.prepare_fresh_boot_private_paths(mappings).unwrap();
+        assert_eq!(builder.store().used - before, 4); // PDPT, PD and two leaf tables.
+        for mapping in mappings {
+            for page in 0..mapping.pages() {
+                let (address, _) = mapping_page(mapping, page).unwrap();
+                let (table, entry) = builder.leaf_location(address).unwrap();
+                assert_eq!(builder.store().read(table, entry).unwrap(), 0);
+            }
+        }
+        builder.install_boot_private_mappings(mappings).unwrap();
+        assert_eq!(builder.store().read(root, neighbor.pml4_index()).unwrap(), neighbor_entry);
+        assert_eq!(
+            builder.prepare_fresh_boot_private_paths(mappings),
+            Err(PageTableBuildError::AlreadyMapped)
+        );
+
+        let mut short = new_builder();
+        short.store.used = 7; // Only one arena page remains: no complete branch can be built.
+        assert_eq!(short.prepare_fresh_boot_private_paths(mappings), Err(PageTableBuildError::Storage));
+        assert_eq!(short.store().read(short.root(), slot).unwrap(), 0);
+
+        let mut crossed = new_builder();
+        let next_slot = base & !((1u64 << 39) - 1);
+        let start = next_slot + (1 << 39) - PAGE_SIZE;
+        assert_eq!(crossed.prepare_fresh_boot_private_paths(plan(start)), Err(PageTableBuildError::MappingMismatch));
+        assert_eq!(crossed.store().used, 1);
     }
 
     #[test]
