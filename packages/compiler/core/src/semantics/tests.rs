@@ -110,19 +110,17 @@ mod tests {
             (
                 "const A: i32 = identity(B); const B: u32 = 42; \
                     const fn identity(value: i32) -> i32 { value }",
-                SemanticErrorKind::Execution(ExecutionError::Arithmetic(
-                    ConstEvalError::InvalidCast,
-                )),
+                SemanticErrorKind::ScalarConstCallArgumentTypeMismatch,
             ),
             (
                 "const A: i32 = identity(B, 0); const B: i32 = 42; \
                     const fn identity(value: i32) -> i32 { value }",
-                SemanticErrorKind::UnsupportedConstCall,
+                SemanticErrorKind::ScalarConstCallArityMismatch,
             ),
             (
                 "const A: i32 = identity(B); const B: i32 = 42; \
                     fn identity(value: i32) -> i32 { value }",
-                SemanticErrorKind::UnsupportedConstCall,
+                SemanticErrorKind::InvalidScalarConstCallTarget,
             ),
         ] {
             let module = Parser::new(source).parse_module::<4, 2>().unwrap();
@@ -326,6 +324,45 @@ mod tests {
                 analyze_constants::<2, 24, 4, 2>(&module, TargetLayout::X86_64).unwrap_err();
             assert_eq!(error.kind, SemanticErrorKind::CyclicConstant);
         }
+    }
+
+    #[test]
+    fn checks_scalar_const_call_targets_and_arguments_before_evaluation() {
+        for (source, span, expected) in [
+            (
+                "const A: u16 = if true { 42 } else { ordinary() }; fn ordinary() -> u16 { 0 }",
+                "ordinary",
+                SemanticErrorKind::InvalidScalarConstCallTarget,
+            ),
+            (
+                "const A: u16 = if true { 42 } else { step() }; const fn step(value: u16) -> u16 { value }",
+                "step()",
+                SemanticErrorKind::ScalarConstCallArityMismatch,
+            ),
+            (
+                "const A: u16 = if true { 42 } else { step(1u32) }; const fn step(value: u16) -> u16 { value }",
+                "1u32",
+                SemanticErrorKind::ScalarConstCallArgumentTypeMismatch,
+            ),
+            (
+                "const A: bool = true || is_ready(1); const fn is_ready(value: bool) -> bool { value }",
+                "1",
+                SemanticErrorKind::ScalarConstCallArgumentTypeMismatch,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+            let error =
+                analyze_constants::<2, 16, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, expected);
+            assert_eq!(&source[error.span.start..error.span.end], span);
+        }
+
+        let source = "const A: u16 = if true { self::add(40, 2) } else { divide(0) }; \
+            const fn divide(denominator: u16) -> u16 { 1 / denominator } \
+            const fn add(left: u16, right: u16) -> u16 { left + right }";
+        let module = Parser::new(source).parse_module::<3, 2>().unwrap();
+        let table = analyze_constants::<3, 16, 3, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("A"), Some(42));
     }
 
     #[test]
@@ -581,17 +618,26 @@ mod tests {
         let values = analyze_constants::<4, 32, 4, 4>(&module, TargetLayout::X86_64).unwrap();
         assert_eq!(values.resolve("SUM"), Some(42));
 
-        for source in [
-            "fn add(a: usize, b: usize) -> usize { a + b } const BAD: usize = add(1, 2);",
-            "const fn add(a: usize, b: usize) -> usize { a + b } const BAD: usize = add(1);",
-            "const fn signed(a: i32) -> i32 { a } const BAD: i64 = signed(1);",
+        for (source, expected) in [
+            (
+                "fn add(a: usize, b: usize) -> usize { a + b } const BAD: usize = add(1, 2);",
+                SemanticErrorKind::InvalidScalarConstCallTarget,
+            ),
+            (
+                "const fn add(a: usize, b: usize) -> usize { a + b } const BAD: usize = add(1);",
+                SemanticErrorKind::ScalarConstCallArityMismatch,
+            ),
+            (
+                "const fn signed(a: i32) -> i32 { a } const BAD: i64 = signed(1);",
+                SemanticErrorKind::UnsupportedConstCall,
+            ),
         ] {
             let module = Parser::new(source).parse_module::<4, 4>().unwrap();
             assert_eq!(
                 analyze_constants::<4, 32, 4, 4>(&module, TargetLayout::X86_64)
                     .unwrap_err()
                     .kind,
-                SemanticErrorKind::UnsupportedConstCall
+                expected
             );
         }
 
@@ -699,7 +745,7 @@ mod tests {
             const unsafe fn identity(value: i32) -> i32 { value }";
         let module = Parser::new(source).parse_module::<4, 2>().unwrap();
         let error = analyze_constants::<4, 32, 4, 2>(&module, TargetLayout::X86_64).unwrap_err();
-        assert_eq!(error.kind, SemanticErrorKind::UnsupportedConstCall);
+        assert_eq!(error.kind, SemanticErrorKind::InvalidScalarConstCallTarget);
     }
 
     #[test]
@@ -1271,9 +1317,7 @@ mod tests {
             ),
             (
                 "const fn boolean(value: bool) -> bool { value } const BAD: bool = boolean(1);",
-                SemanticErrorKind::Execution(ExecutionError::Arithmetic(
-                    ConstEvalError::InvalidCast,
-                )),
+                SemanticErrorKind::ScalarConstCallArgumentTypeMismatch,
             ),
         ] {
             let module = Parser::new(source).parse_module::<4, 2>().unwrap();
