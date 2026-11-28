@@ -1,8 +1,8 @@
 //! Release-policy entry. This path must never dispatch a bring-up fixture.
 
-use mrml_kernel::{BootHandoff, BootPolicy};
+use mrml_kernel::{BootHandoff, BootPolicy, PhysAddr, arch::x86_64::ActivePageTables};
 
-pub(super) fn enter(handoff: &BootHandoff) -> ! {
+pub(super) fn enter(handoff: &BootHandoff, active: &ActivePageTables, expected_root: PhysAddr) -> ! {
     // The decoder already checks the evidence, ACPI pointer and memory map.
     // Preserve the early recovery precondition without building the probe
     // context or copying memory regions this entry never uses.
@@ -35,6 +35,13 @@ pub(super) fn enter(handoff: &BootHandoff) -> ! {
         check_retained_service(handoff);
         super::halt();
     }
+    if !handoff.boot_host_tables().is_some_and(|arena| {
+        active.verify_boot_host_table_arena(expected_root, arena).is_ok()
+    }) {
+        observe(b"MRML:BOOT:HOST-TABLES:REJECTED\n");
+        super::halt();
+    }
+    observe(b"MRML:BOOT:HOST-TABLES:CHECKED\n");
     if check_retained_service(handoff) {
         observe(b"MRML:BOOT:SUPERVISOR:CHECKED\n");
     } else {

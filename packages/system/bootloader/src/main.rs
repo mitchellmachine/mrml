@@ -3289,12 +3289,16 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 /// W^X image mappings, a writable kernel stack, and a read-only handoff mapping.
 /// Both privilege-stack tops must be canonical, 16-byte aligned addresses in
 /// distinct writable supervisor mappings whose guard pages are absent.
+/// Normal boot also requires the loader's constructed root as the fifth
+/// argument, with interrupts disabled and BSP-exclusive, identity-mapped
+/// supervisor page tables until the entry's structural preflight completes.
 #[unsafe(export_name = "efi_main")]
 pub unsafe extern "efiapi" fn kernel_entry(
     bytes: *const u8,
     length: usize,
     entry_stack_top: u64,
     double_fault_stack_top: u64,
+    #[cfg(feature = "production-policy")] expected_root: u64,
 ) -> usize {
     unsafe { install_descriptor_tables(entry_stack_top, double_fault_stack_top) };
     #[cfg(feature = "fault-probe")]
@@ -3313,17 +3317,36 @@ pub unsafe extern "efiapi" fn kernel_entry(
             halt();
         }
         // SAFETY: the entry contract supplies the readable handoff mapping.
-        let encoded = unsafe { core::slice::from_raw_parts(bytes, length) };
+        // On the normal path it also supplies the live, BSP-exclusive
+        // table hierarchy with interrupts disabled.
+        let (encoded, boot_tables) = unsafe {
+            #[cfg(feature = "production-policy")]
+            let boot_tables = {
+                let root = mrml_kernel::PhysAddr::new(expected_root).unwrap_or_else(|_| halt());
+                let active = mrml_kernel::arch::x86_64::ActivePageTables::current()
+                    .unwrap_or_else(|_| halt());
+                if active.root() != root {
+                    halt();
+                }
+                (active, root)
+            };
+            #[cfg(not(feature = "production-policy"))]
+            let boot_tables = ();
+            (core::slice::from_raw_parts(bytes, length), boot_tables)
+        };
         #[cfg(feature = "production-policy")]
         {
             let handoff = BootHandoff::decode_envelope(encoded).unwrap_or_else(|_| halt());
-            normal_boot::enter(&handoff)
+            normal_boot::enter(&handoff, &boot_tables.0, boot_tables.1)
         }
         #[cfg(not(feature = "production-policy"))]
-        with_early_context(encoded, |handoff, regions, early| {
-            // SAFETY: this is the BSP at the original boot entry.
-            unsafe { run_bringup(encoded, handoff, regions, early) }
-        })
+        {
+            let () = boot_tables;
+            with_early_context(encoded, |handoff, regions, early| {
+                // SAFETY: this is the BSP at the original boot entry.
+                unsafe { run_bringup(encoded, handoff, regions, early) }
+            })
+        }
     }
 }
 
