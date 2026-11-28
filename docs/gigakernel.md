@@ -256,6 +256,15 @@ diagnostic builds. The same Windows-hosted normal release now measures
 24,909 executable bytes and a 36,352-byte PE, with 8,192 virtual bytes of
 writable data.
 
+The normal entry now checks that a single reserved or kernel memory region
+covers the entire retained envelope during the existing memory-map scan.
+It does not replay the map when there is no region consumer. The signed
+container decoder also computes the payload hash once; the kernel compares
+that same computed hash against both the container declaration and the
+independently authenticated handoff measurement. No check was moved out of
+the kernel. With the same Windows-hosted release build, the result is
+24,445 executable bytes and a 35,840-byte PE, with writable data unchanged.
+
 The next boundary now has a tested owner selection record for exactly one
 release manifest and one measured service image. Its fixed 152-byte format
 starts with the supervisor role tag, followed by the little-endian release

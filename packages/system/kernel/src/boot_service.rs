@@ -54,14 +54,15 @@ impl<'a> BootServiceImage<'a> {
         if u64::try_from(bytes.len()).ok() != Some(envelope.artifact_length()) {
             return Err(BootServiceImageError::LayoutMismatch);
         }
-        let artifact = SignedArtifact::decode(bytes).map_err(BootServiceImageError::Container)?;
+        let (artifact, measurement) =
+            SignedArtifact::decode_measured(bytes).map_err(BootServiceImageError::Container)?;
         if artifact.kind() != ArtifactKind::ServiceImage {
             return Err(BootServiceImageError::WrongKind);
         }
         if artifact.version() != accepted_release || envelope.version() != accepted_release {
             return Err(BootServiceImageError::ReleaseMismatch);
         }
-        if Sha3_512::digest(artifact.payload()) != envelope.measurement() {
+        if measurement != envelope.measurement() {
             return Err(BootServiceImageError::MeasurementMismatch);
         }
         let image = PeImage::parse_with_limit(artifact.payload(), MAX_SERVICE_IMAGE_BYTES)
@@ -69,7 +70,7 @@ impl<'a> BootServiceImage<'a> {
         Ok(Self {
             image,
             release: accepted_release,
-            measurement: envelope.measurement(),
+            measurement,
         })
     }
 
