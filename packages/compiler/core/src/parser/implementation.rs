@@ -1219,6 +1219,14 @@ pub struct TypeAlias<'source> {
     pub target: TypeRef<'source>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StructDeclaration<'source> {
+    pub public: bool,
+    pub name: &'source str,
+    pub name_span: Span,
+    pub has_value_constructor: bool,
+}
+
 pub(crate) fn is_primitive_type_name(name: &str) -> bool {
     matches!(name, "bool" | "char" | "str" | "f16" | "f32" | "f64" | "f128")
         || crate::IntegerType::from_name(name).is_some()
@@ -1247,6 +1255,7 @@ pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
 pub enum Item<'source, const MAX_PARAMETERS: usize> {
     UseAlias(UseAlias<'source>),
     TypeAlias(TypeAlias<'source>),
+    Struct(StructDeclaration<'source>),
     Function(Function<'source, MAX_PARAMETERS>),
     Const(ConstItem<'source>),
     Static(ConstItem<'source>),
@@ -1468,7 +1477,7 @@ impl ParseErrorKind {
             Self::ExpectedStructBody => Some("expected `{`, `(`, or `;` after the struct name"),
             Self::ExpectedEnumBody => Some("expected `{` after the enum name"),
             Self::UnsupportedStructDeclaration => Some(
-                "struct declarations are unsupported by the experimental MRML compiler. Use the upstream Rust compiler for this source",
+                "the experimental MRML compiler supports zero-field, non-generic structs with ordinary type names",
             ),
             Self::UnsupportedEnumDeclaration => Some(
                 "enum declarations are unsupported by the experimental MRML compiler. Use the upstream Rust compiler for this source",
@@ -4644,25 +4653,56 @@ impl<'source> Parser<'source> {
         })
     }
 
-    fn unsupported_aggregate_declaration(
+    fn aggregate_declaration(
         &mut self,
         keyword: Token<'source>,
-    ) -> Result<ParseError, ParseError> {
+        public: bool,
+    ) -> Result<StructDeclaration<'source>, ParseError> {
         let is_struct = keyword.text == "struct";
         let name = self.take()?;
-        let Some(name) = name.filter(|token| {
-            token.kind == TokenKind::Identifier
-                && !matches!(token.text, "_" | "fn" | "struct" | "enum" | "pub" | "where")
-        }) else {
+        let Some(identifier) = name
+            .and_then(Token::value_identifier)
+            .filter(|token| token.text != "_")
+        else {
             let kind = if is_struct {
                 ParseErrorKind::ExpectedStructName
             } else {
                 ParseErrorKind::ExpectedEnumName
             };
-            return Ok(self.error(kind, name));
+            return Err(self.error(kind, name));
         };
 
         let next = self.peek()?;
+        if is_struct && !is_primitive_type_name(identifier.text) {
+            let has_value_constructor = match next.map(|token| token.kind) {
+                Some(TokenKind::Semicolon) => {
+                    self.take()?;
+                    Some(true)
+                }
+                Some(TokenKind::OpenBrace) => {
+                    self.take()?;
+                    self.take_text("}")?.map(|_| false)
+                }
+                Some(TokenKind::OpenParen) => {
+                    self.take()?;
+                    if self.take_text(")")?.is_some() {
+                        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(has_value_constructor) = has_value_constructor {
+                return Ok(StructDeclaration {
+                    public,
+                    name: identifier.text,
+                    name_span: identifier.span,
+                    has_value_constructor,
+                });
+            }
+        }
         let has_body_start = next.is_some_and(|token| {
             matches!(token.text, "{" | "<" | "where")
                 || (is_struct && matches!(token.kind, TokenKind::OpenParen | TokenKind::Semicolon))
@@ -4675,12 +4715,12 @@ impl<'source> Parser<'source> {
             };
             let span = next.map_or(
                 Span {
-                    start: name.span.end,
-                    end: name.span.end,
+                    start: identifier.span.end,
+                    end: identifier.span.end,
                 },
                 |token| token.span,
             );
-            return Ok(ParseError { kind, span });
+            return Err(ParseError { kind, span });
         }
 
         let kind = if is_struct {
@@ -4688,11 +4728,11 @@ impl<'source> Parser<'source> {
         } else {
             ParseErrorKind::UnsupportedEnumDeclaration
         };
-        Ok(ParseError {
+        Err(ParseError {
             kind,
             span: Span {
                 start: keyword.span.start,
-                end: name.span.end,
+                end: identifier.span.end,
             },
         })
     }
@@ -4824,7 +4864,10 @@ impl<'source> Parser<'source> {
                 && !naked
                 && export_abi.is_none()
             {
-                return Err(self.unsupported_aggregate_declaration(keyword)?);
+                let declaration = self.aggregate_declaration(keyword, public)?;
+                module.items[module.item_count] = Some(Item::Struct(declaration));
+                module.item_count += 1;
+                continue;
             }
             let item = match keyword.map(|token| token.text) {
                 Some("fn") => Item::Function(self.function(

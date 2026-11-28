@@ -198,6 +198,14 @@ pub fn analyze_constants<
             }
             Item::Trait(declaration) => (declaration.name, declaration.name_span, TYPE_NAMESPACE),
             Item::TypeAlias(alias) => (alias.name, alias.name_span, TYPE_NAMESPACE),
+            Item::Struct(declaration) => {
+                let namespaces = if declaration.has_value_constructor {
+                    TYPE_NAMESPACE | VALUE_NAMESPACE
+                } else {
+                    TYPE_NAMESPACE
+                };
+                (declaration.name, declaration.name_span, namespaces)
+            }
             Item::UseAlias(alias) => {
                 let targets = module.import_targets(item_index);
                 if targets.value.is_none() && targets.scalar_type.is_none() {
@@ -251,6 +259,7 @@ pub fn analyze_constants<
             }
             Item::Function(_)
             | Item::UseAlias(_)
+            | Item::Struct(_)
             | Item::Trait(_)
             | Item::TraitImplementation(_) => {
                 continue;
