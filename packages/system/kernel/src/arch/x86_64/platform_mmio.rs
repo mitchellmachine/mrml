@@ -76,7 +76,7 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
         Ok(Self { mappings, slot })
     }
 
-    pub fn mappings(&self) -> impl Iterator<Item = Mapping> + '_ {
+    pub fn mappings(&self) -> impl Iterator<Item = Mapping> + Clone + '_ {
         self.mappings.iter().flatten().copied()
     }
 
