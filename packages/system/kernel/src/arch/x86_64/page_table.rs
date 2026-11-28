@@ -513,7 +513,9 @@ impl<S: PageTableStore> PageTableBuilder<S> {
         &mut self,
         plan: &BootEcamReadPlan<WINDOWS>,
     ) -> Result<DetachedBootEcamBranch, PageTableBuildError> {
-        self.prepare_boot_ecam_mappings(plan.slot(), || plan.mappings())
+        let branch = self.prepare_boot_ecam_mappings(plan.slot(), || plan.mappings())?;
+        self.check_boot_ecam_branch(plan, &branch)?;
+        Ok(branch)
     }
 
     /// Verify the complete unlinked subtree in this store against the exact
