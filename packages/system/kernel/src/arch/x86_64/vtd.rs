@@ -632,6 +632,51 @@ pub struct BootPciRequester {
     pub remapper: PhysAddr,
 }
 
+const BOOT_PCI_POLICY_TAG: &[u8] = b"MRML-BOOT-PCI-POLICY-v1\0";
+const BOOT_PCI_WINDOW_BYTES: usize = 12;
+const BOOT_PCI_REQUESTER_BYTES: usize = 16;
+const MAX_BOOT_PCI_ENTRIES: usize = 256;
+
+fn boot_pci_window_record(window: &McfgAllocation) -> [u8; BOOT_PCI_WINDOW_BYTES] {
+    let mut record = [0; BOOT_PCI_WINDOW_BYTES];
+    record[..2].copy_from_slice(&window.segment.to_le_bytes());
+    record[2..4].copy_from_slice(&[window.start_bus, window.end_bus]);
+    record[4..].copy_from_slice(&window.base.get().to_le_bytes());
+    record
+}
+
+impl BootPciRequester {
+    fn key(self) -> (u16, u8, u8) {
+        (
+            self.address.segment(),
+            self.address.bus(),
+            self.address.device() << 3 | self.address.function(),
+        )
+    }
+
+    fn encode_record(self) -> [u8; BOOT_PCI_REQUESTER_BYTES] {
+        let (segment, bus, rid) = self.key();
+        let mut record = [0; BOOT_PCI_REQUESTER_BYTES];
+        record[..2].copy_from_slice(&segment.to_le_bytes());
+        record[2..4].copy_from_slice(&[bus, rid]);
+        record[4..8].copy_from_slice(&self.vendor_device.to_le_bytes());
+        record[8..].copy_from_slice(&self.remapper.get().to_le_bytes());
+        record
+    }
+
+    fn decode_record(record: &[u8; BOOT_PCI_REQUESTER_BYTES]) -> Result<Self, BootVtdInventoryError> {
+        use BootVtdInventoryError::InvalidRequesterInventory as Invalid;
+        Ok(Self {
+            address: DeviceAddress::new(
+                u16::from_le_bytes([record[0], record[1]]), record[2], record[3] >> 3, record[3] & 7,
+            ).map_err(|_| Invalid)?,
+            vendor_device: u32::from_le_bytes(record[4..8].try_into().unwrap()),
+            remapper: PhysAddr::new(u64::from_le_bytes(record[8..].try_into().unwrap()))
+                .map_err(|_| Invalid)?,
+        })
+    }
+}
+
 /// Exact ECAM geometry and expected PCI routes matched against a pin from
 /// independently authenticated owner policy. This does not attest the live
 /// platform and cannot grant register access, DMA authority, or exclusivity.
@@ -649,11 +694,18 @@ impl<'a, const ALLOCATIONS: usize> PinnedBootPciPolicy<'a, ALLOCATIONS> {
         mcfg: &McfgTopology<ALLOCATIONS>,
         expected: &[BootPciRequester],
     ) -> Result<[u8; 64], BootVtdInventoryError> {
+        Self::validate_encoding(mcfg, expected)?;
+        let mut hash = mrml_crypto::Sha3_512::new();
+        Self::emit(mcfg, expected, |bytes| hash.update(bytes));
+        Ok(hash.finalize())
+    }
+
+    fn validate_encoding(
+        mcfg: &McfgTopology<ALLOCATIONS>,
+        expected: &[BootPciRequester],
+    ) -> Result<(), BootVtdInventoryError> {
         use BootVtdInventoryError::InvalidRequesterInventory;
         validate_boot_pci_requesters(mcfg, expected)?;
-        let mut hash = mrml_crypto::Sha3_512::new();
-        hash.update(b"MRML-BOOT-PCI-POLICY-v1\0");
-        hash.update(&(mcfg.count as u16).to_le_bytes());
         let mut previous = None;
         for window in mcfg.allocations() {
             let key = (window.segment, window.start_bus);
@@ -661,26 +713,109 @@ impl<'a, const ALLOCATIONS: usize> PinnedBootPciPolicy<'a, ALLOCATIONS> {
                 return Err(InvalidRequesterInventory);
             }
             previous = Some(key);
-            hash.update(&window.segment.to_le_bytes());
-            hash.update(&[window.start_bus, window.end_bus]);
-            hash.update(&window.base.get().to_le_bytes());
         }
-        hash.update(&(expected.len() as u16).to_le_bytes());
         let mut previous = None;
         for record in expected {
-            let address = record.address;
-            let rid = address.device() << 3 | address.function();
-            let key = (address.segment(), address.bus(), rid);
+            let key = record.key();
             if previous.is_some_and(|item| item >= key) || record.remapper.get() == 0 {
                 return Err(InvalidRequesterInventory);
             }
             previous = Some(key);
-            hash.update(&address.segment().to_le_bytes());
-            hash.update(&[address.bus(), rid]);
-            hash.update(&record.vendor_device.to_le_bytes());
-            hash.update(&record.remapper.get().to_le_bytes());
         }
-        Ok(hash.finalize())
+        Ok(())
+    }
+
+    fn emit(
+        mcfg: &McfgTopology<ALLOCATIONS>,
+        expected: &[BootPciRequester],
+        mut write: impl FnMut(&[u8]),
+    ) {
+        write(BOOT_PCI_POLICY_TAG);
+        write(&(mcfg.count as u16).to_le_bytes());
+        for window in mcfg.allocations() {
+            write(&boot_pci_window_record(window));
+        }
+        write(&(expected.len() as u16).to_le_bytes());
+        for requester in expected {
+            write(&requester.encode_record());
+        }
+    }
+
+    /// Encode the exact bytes whose digest is matched to the owner pin.
+    /// Validation and length checks precede all writes.
+    pub fn encode(
+        mcfg: &McfgTopology<ALLOCATIONS>,
+        expected: &[BootPciRequester],
+        output: &mut [u8],
+    ) -> Result<usize, BootVtdInventoryError> {
+        Self::validate_encoding(mcfg, expected)?;
+        let length = BOOT_PCI_POLICY_TAG.len() + 4
+            + mcfg.count * BOOT_PCI_WINDOW_BYTES + expected.len() * BOOT_PCI_REQUESTER_BYTES;
+        if length > output.len() {
+            return Err(BootVtdInventoryError::InvalidRequesterInventory);
+        }
+        let mut cursor = 0;
+        Self::emit(mcfg, expected, |bytes| {
+            output[cursor..cursor + bytes.len()].copy_from_slice(bytes);
+            cursor += bytes.len();
+        });
+        Ok(length)
+    }
+
+    /// Reconcile the encoded owner policy with the firmware's exact window
+    /// geometry. No record is emitted into scratch on any validation failure.
+    /// The pin comes from independently authenticated owner policy.
+    pub fn decode_pinned(
+        owner_pin: [u8; 64],
+        mcfg: &'a McfgTopology<ALLOCATIONS>,
+        wire: &[u8],
+        scratch: &'a mut [BootPciRequester],
+    ) -> Result<Self, BootVtdInventoryError> {
+        use BootVtdInventoryError::InvalidRequesterInventory as Invalid;
+        validate_boot_pci_windows(mcfg)?;
+        let fields = wire.strip_prefix(BOOT_PCI_POLICY_TAG).ok_or(Invalid)?;
+        let (count, fields) = fields.split_first_chunk::<2>().ok_or(Invalid)?;
+        if usize::from(u16::from_le_bytes(*count)) != mcfg.count {
+            return Err(Invalid);
+        }
+        let (windows, fields) = fields.split_at_checked(mcfg.count * BOOT_PCI_WINDOW_BYTES)
+            .ok_or(Invalid)?;
+        let mut previous = None;
+        for (window, record) in mcfg.allocations().zip(windows.as_chunks::<BOOT_PCI_WINDOW_BYTES>().0) {
+            let key = (window.segment, window.start_bus);
+            if previous.is_some_and(|item| item >= key) || boot_pci_window_record(window) != *record {
+                return Err(Invalid);
+            }
+            previous = Some(key);
+        }
+        let (count, fields) = fields.split_first_chunk::<2>().ok_or(Invalid)?;
+        let count = usize::from(u16::from_le_bytes(*count));
+        if count == 0 || count > MAX_BOOT_PCI_ENTRIES || count > scratch.len()
+            || fields.len() != count * BOOT_PCI_REQUESTER_BYTES
+        {
+            return Err(Invalid);
+        }
+        if owner_pin == [0; 64] || mrml_crypto::Sha3_512::digest(wire) != owner_pin {
+            return Err(BootVtdInventoryError::PolicyPinMismatch);
+        }
+        let records = fields.as_chunks::<BOOT_PCI_REQUESTER_BYTES>().0;
+        let mut previous = None;
+        for record in records {
+            let requester = BootPciRequester::decode_record(record)?;
+            let key = requester.key();
+            if previous.is_some_and(|item| item >= key)
+                || !mcfg.covers(requester.address)
+                || matches!(requester.vendor_device as u16, 0 | u16::MAX)
+                || requester.remapper.get() == 0
+            {
+                return Err(Invalid);
+            }
+            previous = Some(key);
+        }
+        for (slot, record) in scratch.iter_mut().zip(records) {
+            *slot = BootPciRequester::decode_record(record)?;
+        }
+        Ok(Self { mcfg, expected: &scratch[..count] })
     }
 
     /// The pin must come from authenticated owner policy, not from the supplied
@@ -697,20 +832,25 @@ impl<'a, const ALLOCATIONS: usize> PinnedBootPciPolicy<'a, ALLOCATIONS> {
     }
 }
 
+fn validate_boot_pci_windows<const ALLOCATIONS: usize>(
+    mcfg: &McfgTopology<ALLOCATIONS>,
+) -> Result<(), BootVtdInventoryError> {
+    let mut buses = 0usize;
+    for allocation in mcfg.allocations() {
+        buses = buses.checked_add(usize::from(allocation.end_bus - allocation.start_bus) + 1)
+            .filter(|&count| count <= MAX_BOOT_PCI_ENTRIES)
+            .ok_or(BootVtdInventoryError::InvalidRequesterInventory)?;
+    }
+    Ok(())
+}
+
 fn validate_boot_pci_requesters<const ALLOCATIONS: usize>(
     mcfg: &McfgTopology<ALLOCATIONS>,
     expected: &[BootPciRequester],
 ) -> Result<(), BootVtdInventoryError> {
     use BootVtdInventoryError::InvalidRequesterInventory;
-    const MAX_BUSES: usize = 256;
-    const MAX_REQUESTERS: usize = 256;
-    let mut buses = 0usize;
-    for allocation in mcfg.allocations() {
-        buses = buses.checked_add(usize::from(allocation.end_bus - allocation.start_bus) + 1)
-            .filter(|&count| count <= MAX_BUSES)
-            .ok_or(InvalidRequesterInventory)?;
-    }
-    if expected.is_empty() || expected.len() > MAX_REQUESTERS {
+    validate_boot_pci_windows(mcfg)?;
+    if expected.is_empty() || expected.len() > MAX_BOOT_PCI_ENTRIES {
         return Err(InvalidRequesterInventory);
     }
     for (i, function) in expected.iter().enumerate() {
@@ -2152,6 +2292,52 @@ mod tests {
             PinnedBootPciPolicy::digest(&windows, &[requester, requester]),
             Err(InvalidRequesterInventory),
         );
+    }
+
+    #[test]
+    fn boot_pci_policy_wire_is_canonical_and_failures_leave_scratch_untouched() {
+        use BootVtdInventoryError::*;
+        let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
+        let requester = BootPciRequester {
+            address: DeviceAddress::new(0, 0x20, 3, 7).unwrap(),
+            vendor_device: 0x1234_8086,
+            remapper: PhysAddr::new(0xfed9_0000).unwrap(),
+        };
+        let later = BootPciRequester {
+            address: DeviceAddress::new(0, 0x20, 4, 0).unwrap(), ..requester
+        };
+        let expected = [requester, later];
+        let mut output = [0xa5; 128];
+        let length = PinnedBootPciPolicy::encode(&mcfg, &expected, &mut output).unwrap();
+        let pin = PinnedBootPciPolicy::digest(&mcfg, &expected).unwrap();
+        assert_eq!(mrml_crypto::Sha3_512::digest(&output[..length]), pin);
+        assert!(output[length..].iter().all(|&byte| byte == 0xa5));
+        let mut scratch = [later; 3];
+        for end in 0..length {
+            assert!(PinnedBootPciPolicy::decode_pinned(pin, &mcfg, &output[..end], &mut scratch).is_err());
+        }
+        assert!(PinnedBootPciPolicy::decode_pinned(pin, &mcfg, &output[..length + 1], &mut scratch).is_err());
+        assert_eq!(
+            PinnedBootPciPolicy::decode_pinned([1; 64], &mcfg, &output[..length], &mut scratch)
+                .unwrap_err(),
+            PolicyPinMismatch,
+        );
+        let mut bad = output;
+        bad[length - 8] |= 1; // Invalid remapper address in the final record.
+        let bad_pin = mrml_crypto::Sha3_512::digest(&bad[..length]);
+        assert_eq!(
+            PinnedBootPciPolicy::decode_pinned(bad_pin, &mcfg, &bad[..length], &mut scratch)
+                .unwrap_err(),
+            InvalidRequesterInventory,
+        );
+        assert_eq!(scratch, [later; 3]);
+        let checked = PinnedBootPciPolicy::decode_pinned(pin, &mcfg, &output[..length], &mut scratch)
+            .unwrap();
+        assert_eq!(checked.expected, &expected);
+        assert_eq!(scratch[2], later);
+        let before = output;
+        assert!(PinnedBootPciPolicy::encode(&mcfg, &expected, &mut output[..length - 1]).is_err());
+        assert_eq!(output, before);
     }
 
     #[test]

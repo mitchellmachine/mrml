@@ -505,6 +505,12 @@ The versioned digest binds window geometry and each function's identity and
 remapper address. The kernel has no normal-boot source for that pin yet.
 Neither a matching pin nor a matching PCI scan proves live DMA exclusion.
 
+The same versioned bytes can now carry an owner PCI policy. The decoder
+checks the exact MCFG windows, bounded record counts, canonical order, and
+the independently supplied pin before copying any requester into the
+caller's storage. There is still no normal-boot policy transport or live
+register access enabled by this format.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.
