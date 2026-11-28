@@ -919,6 +919,22 @@ but normal BSP IDT verification requires the placement record. The record
 conveys placement only. It cannot authorize mapping changes or a guest
 launch and does not seal the IDT.
 
+At `b25c1846`, the signed v4 fixture under enrolled QEMU 11.1.3
+q35/TCG accepted the coherent release and checked the retained source
+mapping. With an Intel IOMMU it ended at `HOST-DMA:INVENTORY-REJECTED`,
+matching the pre-placement trace byte for byte. Without an IOMMU it
+ended at `HOST-DMA:INVENTORY-MISSING`. Both initial boots extended
+PCR 11 seven times and wrote one journal slot and advanced its counter
+once. A cold boot from the committed IOMMU journal repeated the same
+trace and PCR extensions without a journal write or counter advance.
+The signed unenrolled control passed the IDT check and stopped at
+`POLICY:SECURE-BOOT`. None of these boots launched a supervisor.
+
+Against the matching `1db2b341` release build, executable bytes
+increased from 36,445 to 36,989. The file stayed at 49,152 bytes and
+the mapped image increased from 61,440 to 65,536 bytes. The change
+ties the expected frame to the verified loader's image placement.
+
 ## Kernel address layout randomization
 
 The x86-64 UEFI loader uses a fresh boot RNG sample, separate from its
