@@ -516,6 +516,13 @@ accounted for or blocked. A later gate must verify live remapper ownership,
 block translations and drain stale device traffic before handing out any
 writable arena view.
 
+A separate read-only remapper plan requires every scoped and include-all
+unit's fixed register page to be independently classified as MMIO in the
+final boot map. It plans one exact supervisor read-only, non-executable
+page per unit and can check the existing mappings for aliases in the
+expected CPU root. The plan is not wired into normal boot and does not
+read registers, establish ownership, or cover extended register offsets.
+
 The enrolled QEMU control without an IOMMU stopped at
 `HOST-DMA:INVENTORY-MISSING`. With the default QEMU 11.1.3 q35 machine and
 an emulated Intel IOMMU, the kernel received the copied inventory and
