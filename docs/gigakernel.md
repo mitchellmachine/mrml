@@ -456,6 +456,20 @@ was `5548f634ae6956be1c6d43ffafb5af357ed0a4da8d111a3f4f41631fd2c3f5f8`.
 This verifies the structural check on the authenticated boot path in an
 emulator. The kernel did not write the arena or launch a guest.
 
+After the structural check, the selected-supervisor path now also requires
+write-back caching across the entire arena on the boot CPU. It reads the CPU
+cache controls, PAT entry and variable MTRRs without changing them. It
+rejects unproven ranges, including any overlap with a non-write-back range.
+This check does not establish device DMA exclusion, prove cache policy on
+other CPUs, or enable arena writes.
+
+On enrolled QEMU q35/TCG, the signed cache-check fixture emitted
+`HOST-CACHE:CHECKED` after `HOST-TABLES:CHECKED` and before the retained
+service check. Its 187-byte trace has SHA-256
+`d118172252783dadd3b9e427d8bb0bb929876f9cfc6dcd690b18a5c3c8866639`.
+Hosted tests cover a full 256-page range above 4 GiB and reject missing
+write-back coverage and a non-write-back overlap on the final page.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.

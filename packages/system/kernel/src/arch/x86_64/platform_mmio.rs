@@ -1003,10 +1003,10 @@ const CACHE_WB: u8 = 6;
 const MAX_BOOT_VARIABLE_MTRRS: u8 = 16;
 const MTRR_ENABLE: u64 = 1 << 11;
 
-/// Checks the architectural WB subset needed by the boot DMA fixture. This
+/// Checks the architectural WB subset for bounded boot RAM. This
 /// is not a general MTRR interpreter: fixed ranges and mixed-type overlaps
 /// are not accepted. It does not establish RAM ownership or device authority.
-fn boot_dma_write_back(
+fn boot_ram_write_back(
     physical: core::ops::Range<u64>,
     physical_bits: u8,
     cr0: u64,
@@ -1024,15 +1024,15 @@ fn boot_dma_write_back(
         || !matches!(default_type as u8, 0 | 1 | 4 | 5 | CACHE_WB)
         || physical.start < 0x10_0000
         || physical.start >= physical.end
-        || physical.end > 1 << 32
-        || physical.end - physical.start > 16 * PAGE_SIZE
+        || physical.end > 1u64 << physical_bits
+        || physical.end - physical.start > 256 * PAGE_SIZE
         || (physical.start | physical.end) & (PAGE_SIZE - 1) != 0
     {
         return false;
     }
 
     let address_mask = ((1u64 << physical_bits) - 1) & !(PAGE_SIZE - 1);
-    let mut covered = 0u32;
+    let mut covered = [0u64; 4];
     for index in 0..count {
         let (base, mask) = range(index);
         if mask & MTRR_ENABLE == 0 {
@@ -1056,19 +1056,21 @@ fn boot_dma_write_back(
             return false;
         }
         for page in (start - physical.start) / PAGE_SIZE..(end - physical.start) / PAGE_SIZE {
-            covered |= 1 << page;
+            covered[(page / 64) as usize] |= 1 << (page % 64);
         }
     }
     default_type as u8 == CACHE_WB
-        || covered == (1 << ((physical.end - physical.start) / PAGE_SIZE)) - 1
+        || (0..(physical.end - physical.start) / PAGE_SIZE)
+            .all(|page| covered[(page / 64) as usize] & (1 << (page % 64)) != 0)
 }
 
-/// Reads only BSP cache policy for the exact boot allocation.
+/// Reads only BSP cache policy for an exact boot allocation mapped with PAT
+/// index zero. Does not check page tables, acquire memory, or exclude DMA.
 ///
 /// # Safety
 /// The caller holds the BSP at CPL0 with interrupts disabled, before APs
 /// start. It excludes cache-policy changes through subsequent use.
-pub(super) unsafe fn check_boot_dma_write_back(physical: core::ops::Range<u64>) -> bool {
+pub unsafe fn check_boot_ram_write_back(physical: core::ops::Range<u64>) -> bool {
     use core::arch::{asm, x86_64::__cpuid};
 
     const REQUIRED: u32 = (1 << 5) | (1 << 12) | (1 << 16);
@@ -1093,7 +1095,7 @@ pub(super) unsafe fn check_boot_dma_write_back(physical: core::ops::Range<u64>) 
     let cr0: u64;
     // SAFETY: CPL0 read only; this changes neither the CPU nor table state.
     unsafe { asm!("mov {}, cr0", out(reg) cr0, options(nostack, preserves_flags)) };
-    boot_dma_write_back(
+    boot_ram_write_back(
         physical,
         width,
         cr0,
@@ -1226,7 +1228,7 @@ mod tests {
         };
         let pages = 0x201000..0x205000;
         let check = |default_type, pairs: &[(u64, u64)]| {
-            boot_dma_write_back(
+            boot_ram_write_back(
                 pages.clone(),
                 36,
                 0,
@@ -1263,7 +1265,7 @@ mod tests {
             (0, 6, MTRR_ENABLE | 6, 53, 0),
             (0, 6, MTRR_ENABLE | 6, 36, 17),
         ] {
-            assert!(!boot_dma_write_back(
+            assert!(!boot_ram_write_back(
                 range.clone(),
                 width,
                 cr0,
@@ -1275,12 +1277,12 @@ mod tests {
         }
         for range in [
             0xff000..0x100000,
-            0x100000..0x111000,
+            0x100000..0x201000,
             0x100001..0x110000,
             0x100000..0x100000,
-            0x1_0000_0000..0x1_0000_1000,
+            (1 << 36)..((1 << 36) + PAGE_SIZE),
         ] {
-            assert!(!boot_dma_write_back(
+            assert!(!boot_ram_write_back(
                 range,
                 36,
                 0,
@@ -1290,6 +1292,30 @@ mod tests {
                 |_| unreachable!()
             ));
         }
+    }
+
+    #[test]
+    fn boot_ram_checks_every_page_in_a_full_arena_above_four_gib() {
+        const BASE: u64 = 0x1_0000_0000;
+        const HALF: u64 = 128 * PAGE_SIZE;
+        const END: u64 = BASE + 2 * HALF;
+        let pair = |base: u64, bytes: u64, ty: u64| {
+            (base | ty, (0xf_ffff_f000 & !(bytes - 1)) | MTRR_ENABLE)
+        };
+        let first = pair(BASE, HALF, 6);
+        let second = pair(BASE + HALF, HALF, 6);
+        let last_uc = pair(END - PAGE_SIZE, PAGE_SIZE, 0);
+        let check = |default_type, pairs: &[(u64, u64)]| {
+            boot_ram_write_back(
+                BASE..END, 36, 0, 6, MTRR_ENABLE | default_type,
+                pairs.len() as u8, |i| pairs[usize::from(i)],
+            )
+        };
+        assert!(check(0, &[second, first]));
+        assert!(!check(0, &[first]));
+        assert!(!check(0, &[second]));
+        assert!(!check(6, &[first, second, last_uc]));
+        assert!(check(6, &[pair(END, PAGE_SIZE, 0)]));
     }
 
     #[test]
