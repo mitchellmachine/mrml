@@ -2795,7 +2795,7 @@ fn prepare_transition(
         {
             return Err(LOAD_ERROR);
         }
-        map_identity(&mut tables, base, u64::from(BOOT_HOST_TABLE_PAGES), PagePermissions::KERNEL_READ_WRITE)?;
+        map_identity(&mut tables, base, u64::from(BOOT_HOST_TABLE_PAGES), PagePermissions::KERNEL_LOW_READ_WRITE)?;
         Some(base)
     } else {
         None
