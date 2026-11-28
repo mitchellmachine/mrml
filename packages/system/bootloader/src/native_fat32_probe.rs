@@ -208,7 +208,7 @@ pub(super) unsafe fn dma_fixture_register_snapshot(
         u8,
     )>,
 ) {
-    use mrml_kernel::arch::x86_64::{VtdRegisterLayout, sample_stable_xhci_pci_header};
+    use mrml_kernel::arch::x86_64::{VtdRegisterLayout, sample_boot_vtd_fixed, sample_stable_xhci_pci_header};
     let [Some(drhd), Some(ecam), bridge, xhci] =
         mappings.map(|mapping| mapping.map(|page| page.virtual_start().get() as usize))
     else {
@@ -254,13 +254,28 @@ pub(super) unsafe fn dma_fixture_register_snapshot(
             }
             (0x000d_1b36, sample.command, 0x0c03_3001, sample.header_type, sample.bar0, sample.bar1)
         };
-        (
-            pci,
-            core::ptr::read_volatile(drhd as *const u32),
-            core::ptr::read_volatile((drhd + 0x08) as *const u64),
-            core::ptr::read_volatile((drhd + 0x10) as *const u64),
-            core::ptr::read_volatile((drhd + 0x1c) as *const u32),
-        )
+        let version = core::ptr::read_volatile(drhd as *const u32);
+        let (cap, ecap, status) = if shutdown {
+            (
+                core::ptr::read_volatile((drhd + 0x08) as *const u64),
+                core::ptr::read_volatile((drhd + 0x10) as *const u64),
+                core::ptr::read_volatile((drhd + 0x1c) as *const u32),
+            )
+        } else {
+            let Ok(observation) = sample_boot_vtd_fixed(|register| {
+                let (offset, bytes) = register.location();
+                match bytes {
+                    4 => Some(u64::from(core::ptr::read_volatile((drhd + offset) as *const u32))),
+                    8 => Some(core::ptr::read_volatile((drhd + offset) as *const u64)),
+                    _ => None,
+                }
+            }) else {
+                trace(0xdb);
+                return;
+            };
+            (observation.capability, observation.extended_capability, observation.global_status)
+        };
+        (pci, version, cap, ecap, status)
     };
     if version != 0x10
         || VtdRegisterLayout::from_capabilities(cap, ecap)
