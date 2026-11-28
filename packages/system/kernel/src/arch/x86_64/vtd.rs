@@ -279,6 +279,13 @@ impl<const ALLOCATIONS: usize> McfgTopology<ALLOCATIONS> {
     pub fn allocations(&self) -> impl Iterator<Item = &McfgAllocation> {
         self.allocations[..self.count].iter().flatten()
     }
+
+    fn covers(&self, address: DeviceAddress) -> bool {
+        self.allocations().any(|allocation| {
+            allocation.segment == address.segment()
+                && (allocation.start_bus..=allocation.end_bus).contains(&address.bus())
+        })
+    }
 }
 
 fn bus_ranges_overlap(left: &McfgAllocation, right: &McfgAllocation) -> bool {
@@ -296,6 +303,22 @@ fn read_mcfg_u32(bytes: &[u8], offset: usize) -> Result<u32, McfgError> {
 
 pub trait PciConfigSpace {
     fn read_u32(&mut self, address: DeviceAddress, offset: u16) -> Option<u32>;
+}
+
+struct McfgBoundedReader<'a, C, const ALLOCATIONS: usize> {
+    mcfg: &'a McfgTopology<ALLOCATIONS>,
+    config: &'a mut C,
+}
+
+impl<C: PciConfigSpace, const ALLOCATIONS: usize> PciConfigSpace
+    for McfgBoundedReader<'_, C, ALLOCATIONS>
+{
+    fn read_u32(&mut self, address: DeviceAddress, offset: u16) -> Option<u32> {
+        if !self.mcfg.covers(address) {
+            return None;
+        }
+        self.config.read_u32(address, offset)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -593,6 +616,19 @@ pub enum BootVtdInventoryError {
     SegmentMismatch,
     UncoveredSegment,
     ArenaOverlap,
+    InvalidRequesterInventory,
+    ConfigUnavailable,
+    RequesterMismatch,
+    RouteNotVerified(DmarError),
+}
+
+/// One expected PCI function and remapper binding from a platform inventory
+/// independent of the DMAR scopes and the config reads being checked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootPciRequester {
+    pub address: DeviceAddress,
+    pub vendor_device: u32,
+    pub remapper: PhysAddr,
 }
 
 /// Firmware-described remappers that a later deny-all transition would
@@ -692,6 +728,20 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
         mcfg: &McfgTopology<ALLOCATIONS>,
         arena: MemoryRegion,
     ) -> Result<BootVtdInventory<'_>, BootVtdInventoryError> {
+        let inventory = self.check_boot_vtd_metadata(mcfg, arena)?;
+        if mcfg.allocations().any(|allocation| {
+            !self.units().any(|unit| unit.include_all && unit.segment == allocation.segment)
+        }) {
+            return Err(BootVtdInventoryError::UncoveredSegment);
+        }
+        Ok(inventory)
+    }
+
+    fn check_boot_vtd_metadata<const ALLOCATIONS: usize>(
+        &self,
+        mcfg: &McfgTopology<ALLOCATIONS>,
+        arena: MemoryRegion,
+    ) -> Result<BootVtdInventory<'_>, BootVtdInventoryError> {
         use BootVtdInventoryError::*;
         let limit = 1u64 << self.host_address_width;
         let start = arena.start().get();
@@ -717,11 +767,6 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
         {
             return Err(SegmentMismatch);
         }
-        if mcfg.allocations().any(|allocation| {
-            !self.units().any(|unit| unit.include_all && unit.segment == allocation.segment)
-        }) {
-            return Err(UncoveredSegment);
-        }
         let overlaps = |base, top| start < top && base < end;
         if self.reserved_regions().any(|region| overlaps(region.base.get(), region.end_exclusive))
             || self.units().any(|unit| {
@@ -739,6 +784,73 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
             arena,
             units: &self.units[..self.unit_count],
         })
+    }
+
+    /// Compare all conventional requester IDs in bounded admitted ECAM
+    /// windows with an independent expected inventory. This can check
+    /// explicit-only DMAR routing; it cannot prove the input windows were
+    /// exhaustive, hardware requester aliases, non-PCI traffic, or that
+    /// translation is enabled. No register or configuration writes occur.
+    /// The caller must hold topology stable across the observation.
+    pub fn check_boot_pci_requesters<C: PciConfigSpace, const ALLOCATIONS: usize>(
+        &self,
+        mcfg: &McfgTopology<ALLOCATIONS>,
+        arena: MemoryRegion,
+        expected: &[BootPciRequester],
+        config: &mut C,
+    ) -> Result<(), BootVtdInventoryError> {
+        use BootVtdInventoryError::*;
+        const MAX_BUSES: usize = 256;
+        const MAX_REQUESTERS: usize = 256;
+        self.check_boot_vtd_metadata(mcfg, arena)?;
+        let mut buses = 0usize;
+        for allocation in mcfg.allocations() {
+            buses = buses.checked_add(usize::from(allocation.end_bus - allocation.start_bus) + 1)
+                .filter(|&count| count <= MAX_BUSES)
+                .ok_or(InvalidRequesterInventory)?;
+        }
+        if expected.is_empty() || expected.len() > MAX_REQUESTERS {
+            return Err(InvalidRequesterInventory);
+        }
+        for (i, function) in expected.iter().enumerate() {
+            if matches!(function.vendor_device as u16, 0 | u16::MAX)
+                || expected[..i].iter().any(|prior| prior.address == function.address)
+                || !mcfg.covers(function.address)
+            {
+                return Err(InvalidRequesterInventory);
+            }
+        }
+        let mut route_reads = McfgBoundedReader { mcfg, config };
+        let mut seen = 0usize;
+        for allocation in mcfg.allocations() {
+            for bus in allocation.start_bus..=allocation.end_bus {
+                for id in 0..=u8::MAX {
+                    let address = DeviceAddress::new(allocation.segment, bus, id >> 3, id & 7)
+                        .map_err(|_| InvalidRequesterInventory)?;
+                    let identity = route_reads.config.read_u32(address, 0).ok_or(ConfigUnavailable)?;
+                    if identity == u32::MAX {
+                        continue;
+                    }
+                    let wanted = expected.iter().find(|wanted| wanted.address == address)
+                        .ok_or(RequesterMismatch)?;
+                    if identity != wanted.vendor_device {
+                        return Err(RequesterMismatch);
+                    }
+                    let unit = self.unit_for_requester(address, &mut route_reads).map_err(RouteNotVerified)?;
+                    if unit.register_base != wanted.remapper {
+                        return Err(RequesterMismatch);
+                    }
+                    if route_reads.config.read_u32(address, 0).ok_or(ConfigUnavailable)? != identity {
+                        return Err(RequesterMismatch);
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        if seen != expected.len() {
+            return Err(RequesterMismatch);
+        }
+        Ok(())
     }
 
     pub fn scopes(&self, unit: &DmarUnit) -> impl Iterator<Item = &DmarDeviceScope> {
@@ -1912,6 +2024,77 @@ mod tests {
 
     fn host_arena(base: u64, pages: u64) -> MemoryRegion {
         MemoryRegion::new(PhysAddr::new(base).unwrap(), pages, MemoryKind::BootHostTables).unwrap()
+    }
+
+    #[test]
+    fn boot_requester_census_checks_explicit_scope_and_all_functions() {
+        use BootVtdInventoryError::*;
+        struct Census {
+            ids: [Option<u32>; 2],
+            reads: usize,
+            replacement: Option<u32>,
+        }
+        impl PciConfigSpace for Census {
+            fn read_u32(&mut self, address: DeviceAddress, offset: u16) -> Option<u32> {
+                assert_eq!(offset, 0);
+                if address.bus() == 0x20 && address.device() == 3 && address.function() == 7 {
+                    self.reads += 1;
+                    if self.reads == 3 && self.replacement.is_some() {
+                        return self.replacement;
+                    }
+                    self.ids[0]
+                } else if address.bus() == 0x2f && address.device() == 31 && address.function() == 7 {
+                    self.ids[1]
+                } else {
+                    Some(u32::MAX)
+                }
+            }
+        }
+        let mut table = dmar();
+        table[52] = 0;
+        table[64..72].copy_from_slice(&[1, 8, 0, 0, 0, 0x20, 3, 7]);
+        finalize_table(&mut table);
+        let dmar = DmarTopology::<1, 1>::parse(&table).unwrap();
+        let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
+        let arena = host_arena(0x20_0000, 256);
+        assert_eq!(dmar.boot_vtd_inventory(&mcfg, arena).unwrap_err(), UncoveredSegment);
+        let expected = BootPciRequester {
+            address: DeviceAddress::new(0, 0x20, 3, 7).unwrap(),
+            vendor_device: 0x1234_8086,
+            remapper: PhysAddr::new(0xfed9_0000).unwrap(),
+        };
+        let check = |expected: &[BootPciRequester], observed, extra, replacement| {
+            dmar.check_boot_pci_requesters(
+                &mcfg, arena, expected, &mut Census {
+                    ids: [observed, extra], reads: 0, replacement,
+                },
+            )
+        };
+        let absent = Some(u32::MAX);
+        let identity = Some(expected.vendor_device);
+        assert_eq!(check(&[expected], identity, absent, None), Ok(()));
+        assert_eq!(check(&[expected], absent, absent, None), Err(RequesterMismatch));
+        assert_eq!(check(&[expected], identity, identity, None), Err(RequesterMismatch));
+        assert_eq!(check(&[expected], identity, None, None), Err(ConfigUnavailable));
+        assert_eq!(check(&[expected], identity, absent, absent), Err(RequesterMismatch));
+        assert_eq!(check(&[expected, expected], identity, absent, None), Err(InvalidRequesterInventory));
+        let wrong = BootPciRequester { remapper: PhysAddr::new(0xfeda_0000).unwrap(), ..expected };
+        assert_eq!(check(&[wrong], identity, absent, None), Err(RequesterMismatch));
+        let extra = BootPciRequester {
+            address: DeviceAddress::new(0, 0x2f, 31, 7).unwrap(), ..expected
+        };
+        assert_eq!(
+            check(&[expected, extra], identity, identity, None),
+            Err(RouteNotVerified(DmarError::NoRemappingUnit)),
+        );
+        table[69] = 0x1f;
+        finalize_table(&mut table);
+        let outside = DmarTopology::<1, 1>::parse(&table).unwrap();
+        let mut source = Census { ids: [identity, absent], reads: 0, replacement: None };
+        assert_eq!(
+            outside.check_boot_pci_requesters(&mcfg, arena, &[expected], &mut source),
+            Err(RouteNotVerified(DmarError::ConfigReadFailed)),
+        );
     }
 
     #[test]
