@@ -64,6 +64,7 @@ pub use page_table::{
 };
 pub use pe_mapping::{PeMappingError, map_pe_image};
 pub use platform_mmio::{
+    BootEcamReadPlan,
     DxeObservationError, PASSIVE_DXE_RECORD_BYTES, PassiveDxeObservation, PassivePciPage, PassivePciPageError,
     PlatformMmioError, PlatformMmioManifest,
     PlatformMmioPurpose, PlatformMmioRequirement,

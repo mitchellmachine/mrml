@@ -525,6 +525,15 @@ DMAR inventory. A separately signed build with a mismatching pin stopped at
 normal boot policy check; they say
 nothing about live PCI identity, remapping state, or guest launch.
 
+There is now a separate, read-only ECAM mapping plan for the pinned PCI
+windows. It requires the final memory map to cover every window as MMIO,
+including all buses of a nonzero-start window. A gap or a conflicting
+memory type rejects the whole plan. The page-table check requires the
+expected root and exact supervisor-only, read-only, non-executable mappings
+with the device PAT index and no physical aliases in that root. It does not
+install mappings, verify the CPU's live memory type or retired translations,
+or read device registers. Normal boot does not use this plan yet.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.
