@@ -1154,6 +1154,7 @@ mrml_exception_common:
     ud2
     .endif
 
+    .if {probe_interrupt_entries}
     .global mrml_timer_interrupt
 mrml_timer_interrupt:
     cld
@@ -1271,6 +1272,7 @@ mrml_user_call:
     pop rax
     iretq
     ud2
+    .endif
 
     .if {probe_exception_frames}
     .section .rdata
@@ -1288,6 +1290,24 @@ mrml_exception_table:
     .endif
     "#,
     probe_exception_frames = const cfg!(any(not(feature = "production-policy"), feature = "fault-probe")) as u8,
+    // Keep the shared assembly intact for diagnostic builds. Normal boot
+    // never installs these probe-specific interrupt and user-call gates.
+    probe_interrupt_entries = const cfg!(any(
+        not(feature = "production-policy"),
+        feature = "application-probe",
+        feature = "user-probe",
+        feature = "service-probe",
+        feature = "smp-service-migration-probe",
+        feature = "timer-probe",
+        feature = "deadline-receive-probe",
+        feature = "preemption-probe",
+        feature = "service-preemption-probe",
+        feature = "smp-scheduler-probe",
+        feature = "smp-periodic-balance-probe",
+        feature = "smp-ipi-probe",
+        feature = "block-guest-driver-probe",
+        feature = "pci-configuration-probe",
+    )) as u8,
 );
 
 unsafe extern "C" {
