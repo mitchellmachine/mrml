@@ -265,6 +265,12 @@ independently authenticated handoff measurement. No check was moved out of
 the kernel. With the same Windows-hosted release build, the result is
 24,445 executable bytes and a 35,840-byte PE, with writable data unchanged.
 
+The PE reader checks fixed-size header records before reading their fields.
+It retains a bounded slice of section records rather than recomputing each
+record's byte range. Image limits, overlap, page permissions, entry points
+and relocations are still checked. This brings the same normal release to
+23,965 executable bytes and a 35,328-byte PE, with writable data unchanged.
+
 The next boundary now has a tested owner selection record for exactly one
 release manifest and one measured service image. Its fixed 152-byte format
 starts with the supervisor role tag, followed by the little-endian release
