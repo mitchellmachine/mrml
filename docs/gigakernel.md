@@ -540,6 +540,16 @@ This is a positive control for firmware metadata and retained-image
 validation, not for IOMMU programming, live protection, or guest entry.
 The unmodified boot path halted without writing its host arena.
 
+The native rejection was independently reproduced from the actual
+enrolled guest's memory. The checksummed XSDT pointed to a 120-byte DMAR
+and 60-byte MCFG, each byte-identical to the corresponding copy in the
+kernel's strict v3 handoff. Using that handoff's exact 256-page arena,
+the hosted kernel parser returned `UncoveredSegment`, not a malformed
+table or range collision. MCFG described buses 0–255 in segment zero,
+but DMAR described only six PCI endpoint scopes and one I/O APIC scope,
+with no include-all remapper. The captured tables are now a regression
+test for that verdict. Normal admission still requires segment coverage.
+
 On enrolled QEMU q35/TCG, the signed cache-check fixture emitted
 `HOST-CACHE:CHECKED` after `HOST-TABLES:CHECKED` and before the retained
 service check. Its 187-byte trace has SHA-256
