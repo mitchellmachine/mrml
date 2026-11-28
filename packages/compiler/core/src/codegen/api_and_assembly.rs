@@ -320,6 +320,10 @@ impl<R: ConstantResolver> ConstantResolver for ConstantComparisonTypes<'_, '_, R
         self.outer.resolve_type_size(name, pointer_bits)
     }
 
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_type_alignment(name, pointer_bits)
+    }
+
     fn resolves_external_core(&self) -> bool {
         self.outer.resolves_external_core()
     }
@@ -423,6 +427,10 @@ impl<R: ConstantResolver, const MAX_LOCALS: usize> ConstantResolver
 
     fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
         self.outer.resolve_type_size(name, pointer_bits)
+    }
+
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_type_alignment(name, pointer_bits)
     }
 
     fn resolves_external_core(&self) -> bool {

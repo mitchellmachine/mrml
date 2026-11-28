@@ -41,6 +41,14 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         )
     }
 
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        crate::semantics::resolve_module_type_alignment(
+            self.module,
+            name,
+            self.target.for_pointer_bits(pointer_bits)?,
+        )
+    }
+
     fn resolves_external_core(&self) -> bool {
         self.module.resolves_external_core()
     }
@@ -312,7 +320,10 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedSizeOfType) => {
                 "unknown or unsupported type in size_of"
             }
-            CompileErrorKind::Semantic(SemanticErrorKind::ShadowedCoreSizeOfPath) => {
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedAlignOfType) => {
+                "unknown or unsupported type in align_of"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ShadowedCoreLayoutPath) => {
                 "local type name `core` shadows this path. Use `::core` for the external crate"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType) => {

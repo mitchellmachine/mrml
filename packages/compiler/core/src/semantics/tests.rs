@@ -1880,7 +1880,7 @@ mod tests {
         );
         let module = Parser::new(SHADOWED).parse_module::<3, 1>().unwrap();
         let error = analyze_constants::<1, 8, 3, 1>(&module, TargetLayout::X86_64).unwrap_err();
-        assert_eq!(error.kind, SemanticErrorKind::ShadowedCoreSizeOfPath);
+        assert_eq!(error.kind, SemanticErrorKind::ShadowedCoreLayoutPath);
         assert_eq!(&SHADOWED[error.span.start..error.span.end], "core");
         assert_eq!(error.span.start, SHADOWED.rfind("core").unwrap());
     }
@@ -1911,6 +1911,32 @@ mod tests {
             .parse_module::<1, 1>()
             .unwrap_err();
         assert_eq!(misplaced.kind, crate::ParseErrorKind::CRepresentationRequiresStruct);
+    }
+
+    #[test]
+    fn evaluates_align_of_with_the_same_native_layout_as_size_of() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] struct Header(u8, u128); ",
+            "const HEADER_ALIGN: usize = core::mem::align_of::<Header>(); ",
+            "const HEADER_SIZE: usize = ::core::mem::size_of::<Header>(); ",
+            "const ARRAY_ALIGN: usize = ::core::mem::align_of::<[usize; 0]>(); ",
+            "const UNIT_ALIGN: usize = core::mem::align_of::<()>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 8, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        for (name, value) in [
+            ("HEADER_ALIGN", 16),
+            ("HEADER_SIZE", 32),
+            ("ARRAY_ALIGN", 8),
+            ("UNIT_ALIGN", 1),
+        ] {
+            assert_eq!(values.resolve(name), Some(value));
+            assert_eq!(values.resolve_type(name), Some(crate::IntegerType::Usize));
+        }
+        let target = TargetLayout::new(64).unwrap();
+        let error = analyze_constants::<4, 8, 5, 1>(&module, target).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedAlignOfType);
     }
 
     #[test]

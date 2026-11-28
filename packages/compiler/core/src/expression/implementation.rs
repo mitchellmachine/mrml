@@ -798,8 +798,8 @@ pub enum ExprKind<'source> {
         integer_type: IntegerType,
         constant: IntegerAssociatedConstant,
     },
-    TypeSize {
-        query: TypeSizeQuery<'source>,
+    TypeLayout {
+        query: TypeLayoutQuery<'source>,
     },
     IntegerWrappingShift {
         base: ExprId,
@@ -956,20 +956,27 @@ impl IntegerAssociatedConstant {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TypeSizeOperand<'source> {
-    Fixed(u128),
+enum TypeLayoutOperand<'source> {
+    Fixed { name: &'static str, size: u128 },
     Integer(IntegerType, IntegerAssociatedConstant),
     Named(crate::TypeRef<'source>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TypeSizeQuery<'source> {
-    operand: TypeSizeOperand<'source>,
+pub(crate) enum LayoutQueryKind {
+    Size,
+    Alignment,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypeLayoutQuery<'source> {
+    operand: TypeLayoutOperand<'source>,
+    pub(crate) kind: LayoutQueryKind,
     pub(crate) type_span: Span,
     pub(crate) relative_core: Option<Span>,
 }
 
-impl TypeSizeQuery<'_> {
+impl TypeLayoutQuery<'_> {
     pub(crate) fn value<R: ConstantResolver>(
         self,
         resolver: &R,
@@ -978,10 +985,23 @@ impl TypeSizeQuery<'_> {
         if self.relative_core.is_some() && !resolver.resolves_external_core() {
             return None;
         }
-        match self.operand {
-            TypeSizeOperand::Fixed(bytes) => Some(bytes),
-            TypeSizeOperand::Integer(ty, constant) => constant.value(ty, pointer_bits),
-            TypeSizeOperand::Named(ty) => resolver.resolve_type_size(ty.text, pointer_bits),
+        match self.kind {
+            LayoutQueryKind::Size => match self.operand {
+                TypeLayoutOperand::Fixed { size, .. } => Some(size),
+                TypeLayoutOperand::Integer(ty, constant) => constant.value(ty, pointer_bits),
+                TypeLayoutOperand::Named(ty) => resolver.resolve_type_size(ty.text, pointer_bits),
+            },
+            LayoutQueryKind::Alignment => {
+                let name = match self.operand {
+                    TypeLayoutOperand::Fixed { name, .. } => name,
+                    TypeLayoutOperand::Integer(ty, constant) => {
+                        constant.value(ty, pointer_bits)?;
+                        ty.name()
+                    }
+                    TypeLayoutOperand::Named(ty) => ty.text,
+                };
+                resolver.resolve_type_alignment(name, pointer_bits)
+            }
         }
     }
 }
@@ -1319,7 +1339,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             | ExprKind::IntegerFromBytes { .. }
             | ExprKind::IntegerToBytes { .. }
             | ExprKind::IntegerAssociatedConstant { .. }
-            | ExprKind::TypeSize { .. }
+            | ExprKind::TypeLayout { .. }
             | ExprKind::IntegerWrappingShift { .. }
             | ExprKind::IntegerWrappingPower { .. }
             | ExprKind::IntegerBitTransform { .. }
@@ -1653,7 +1673,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             ExprKind::IntegerEndianFrom { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerFromBytes { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerToBytes { .. } => Err(ConstEvalError::InvalidExpressionTree),
-            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeSize { .. } => {
+            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => {
                 Err(ConstEvalError::InvalidExpressionTree)
             }
             ExprKind::IntegerWrappingShift { .. } => Err(ConstEvalError::InvalidExpressionTree),
@@ -2015,7 +2035,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 integer_type,
                 constant,
             } => Some(constant.result_type(integer_type)),
-            ExprKind::TypeSize { .. } => Some(IntegerType::Usize),
+            ExprKind::TypeLayout { .. } => Some(IntegerType::Usize),
             ExprKind::Unary { operand, .. }
             | ExprKind::InlineConst { operand }
             | ExprKind::UnsafeBlock { operand }
@@ -2036,6 +2056,10 @@ pub trait ConstantResolver {
     }
 
     fn resolve_type_size(&self, _: &str, _: u8) -> Option<u128> {
+        None
+    }
+
+    fn resolve_type_alignment(&self, _: &str, _: u8) -> Option<u128> {
         None
     }
 
@@ -2466,20 +2490,20 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         })
     }
 
-    fn expect_size_of_token(&mut self, text: &str) -> Result<Token<'source>, ExpressionError> {
+    fn expect_layout_token(&mut self, text: &str) -> Result<Token<'source>, ExpressionError> {
         let token = self.take()?;
         token
             .filter(|token| token.identifier().unwrap_or(*token).text == text)
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))
     }
 
-    fn integer_array_size_of(&mut self) -> Result<TypeSizeOperand<'source>, ExpressionError> {
+    fn integer_array_layout_operand(&mut self) -> Result<TypeLayoutOperand<'source>, ExpressionError> {
         let element = self.take()?;
         let integer_type = element
             .and_then(Token::identifier)
             .and_then(|token| IntegerType::from_name(token.text))
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, element))?;
-        self.expect_size_of_token(";")?;
+        self.expect_layout_token(";")?;
         let length = self.take()?;
         let token = length
             .filter(|token| token.kind == TokenKind::Integer)
@@ -2488,8 +2512,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         if length.suffix.is_some_and(|suffix| suffix != "usize") {
             return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
         }
-        self.expect_size_of_token("]")?;
-        Ok(TypeSizeOperand::Integer(
+        self.expect_layout_token("]")?;
+        Ok(TypeLayoutOperand::Integer(
             integer_type,
             IntegerAssociatedConstant::ArraySizeOf {
                 elements: length.value,
@@ -2497,12 +2521,12 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         ))
     }
 
-    fn named_type_size(
+    fn named_layout_operand(
         &mut self,
         first: Token<'source>,
-    ) -> Result<TypeSizeOperand<'source>, ExpressionError> {
+    ) -> Result<TypeLayoutOperand<'source>, ExpressionError> {
         let member = if matches!(first.text, "self" | "crate") {
-            self.expect_size_of_token("::")?;
+            self.expect_layout_token("::")?;
             self.take()?
         } else {
             Some(first)
@@ -2519,69 +2543,78 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             kind: ExpressionErrorKind::InvalidExpressionTree,
             span,
         })?;
-        Ok(TypeSizeOperand::Named(crate::TypeRef { text, span }))
+        Ok(TypeLayoutOperand::Named(crate::TypeRef { text, span }))
     }
 
-    fn size_of(
+    fn layout_query(
         &mut self,
         start: usize,
         relative_core: Option<Span>,
     ) -> Result<ExprId, ExpressionError> {
         if relative_core.is_none() {
-            self.expect_size_of_token("core")?;
+            self.expect_layout_token("core")?;
         }
-        for text in ["::", "mem", "::", "size_of", "::", "<"] {
-            self.expect_size_of_token(text)?;
+        for text in ["::", "mem", "::"] {
+            self.expect_layout_token(text)?;
         }
+        let function = self.take()?;
+        let kind = match function.and_then(Token::identifier).map(|token| token.text) {
+            Some("size_of") => LayoutQueryKind::Size,
+            Some("align_of") => LayoutQueryKind::Alignment,
+            _ => return Err(self.error(ExpressionErrorKind::ExpectedExpression, function)),
+        };
+        self.expect_layout_token("::")?;
+        self.expect_layout_token("<")?;
         let ty = self.take()?;
         let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
         let operand = match token.kind {
-            TokenKind::OpenBracket => self.integer_array_size_of()?,
+            TokenKind::OpenBracket => self.integer_array_layout_operand()?,
             TokenKind::OpenParen => {
-                self.expect_size_of_token(")")?;
-                TypeSizeOperand::Fixed(0)
+                self.expect_layout_token(")")?;
+                TypeLayoutOperand::Fixed { name: "()", size: 0 }
             }
             _ => {
                 let name = token
                     .identifier()
                     .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
                 match name.text {
-                    "bool" => TypeSizeOperand::Fixed(1),
-                    "char" => TypeSizeOperand::Fixed(4),
+                    "bool" => TypeLayoutOperand::Fixed { name: "bool", size: 1 },
+                    "char" => TypeLayoutOperand::Fixed { name: "char", size: 4 },
                     name => match IntegerType::from_name(name) {
                         Some(integer_type) => {
-                            TypeSizeOperand::Integer(integer_type, IntegerAssociatedConstant::SizeOf)
+                            TypeLayoutOperand::Integer(integer_type, IntegerAssociatedConstant::SizeOf)
                         }
-                        None => self.named_type_size(token)?,
+                        None => self.named_layout_operand(token)?,
                     },
                 }
             }
         };
-        let kind = match operand {
-            TypeSizeOperand::Fixed(value) if relative_core.is_none() => {
-                ExprKind::Integer(IntegerLiteral { value, suffix: Some("usize") })
+        let fold_size = kind == LayoutQueryKind::Size && relative_core.is_none();
+        let expression = match operand {
+            TypeLayoutOperand::Fixed { size, .. } if fold_size => {
+                ExprKind::Integer(IntegerLiteral { value: size, suffix: Some("usize") })
             }
-            TypeSizeOperand::Integer(integer_type, constant) if relative_core.is_none() => {
+            TypeLayoutOperand::Integer(integer_type, constant) if fold_size => {
                 ExprKind::IntegerAssociatedConstant { integer_type, constant }
             }
             _ => {
                 let type_span = match operand {
-                    TypeSizeOperand::Named(ty) => ty.span,
+                    TypeLayoutOperand::Named(ty) => ty.span,
                     _ => token.span,
                 };
-                ExprKind::TypeSize {
-                    query: TypeSizeQuery { operand, type_span, relative_core },
+                ExprKind::TypeLayout {
+                    query: TypeLayoutQuery { operand, kind, type_span, relative_core },
                 }
             }
         };
         if self.peek()?.is_some_and(|token| token.kind == TokenKind::Comma) {
             self.take()?;
         }
-        self.expect_size_of_token(">")?;
-        self.expect_size_of_token("(")?;
-        let close = self.expect_size_of_token(")")?;
+        self.expect_layout_token(">")?;
+        self.expect_layout_token("(")?;
+        let close = self.expect_layout_token(")")?;
         self.push(Expr {
-            kind,
+            kind: expression,
             span: Span { start, end: close.span.end },
         })
     }
@@ -2593,13 +2626,13 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let token = self.take()?;
         match token {
             Some(token) if token.kind == TokenKind::PathSeparator => {
-                self.size_of(token.span.start, None)
+                self.layout_query(token.span.start, None)
             }
             Some(token)
                 if token.identifier().is_some_and(|token| token.text == "core")
                     && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator) =>
             {
-                self.size_of(token.span.start, Some(token.span))
+                self.layout_query(token.span.start, Some(token.span))
             }
             Some(token) if token.text == "break" => {
                 if self
@@ -3720,7 +3753,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             ExprKind::IntegerToBytes { base, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
             }
-            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeSize { .. } => {}
+            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => {}
             ExprKind::IntegerWrappingShift { base, distance, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
                 self.substitute_identifier(distance, name, replacement, depth + 1)?;

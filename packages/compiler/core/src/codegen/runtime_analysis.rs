@@ -15946,7 +15946,7 @@ fn validate_runtime_inline_const<
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value)?,
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes)?,
         ExprKind::IntegerToBytes { base, .. } => recurse(base)?,
-        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeSize { .. } => {}
+        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => {}
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             recurse(base)?;
             recurse(distance)?;
@@ -18668,7 +18668,7 @@ fn runtime_non_binary_expression_type<
         } => Ok(RuntimeExpressionType::Integer(Some(
             constant.result_type(integer_type),
         ))),
-        ExprKind::TypeSize { query } => {
+        ExprKind::TypeLayout { query } => {
             query
                 .value(resolver, crate::TargetLayout::X86_64.pointer_bits())
                 .ok_or(CodegenErrorKind::UnsupportedRuntimeType)?;
