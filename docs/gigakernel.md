@@ -521,6 +521,25 @@ These tests verify the source mapping on the admitted boot path, not the
 later content check, guest entry, or physical DMA isolation. Neither
 machine reached any supervisor execution or host arena writes by the kernel.
 
+The same owner-pinned image and kernel also reached the accepted inventory
+and supervisor-content paths with a synthetic firmware table in a
+disposable enrolled QEMU boot. QEMU supplied its own MCFG; the two runs
+supplied separate checksummed 64-byte DMAR tables via `-acpitable`, with
+no emulated Intel remapper attached. Each table described one segment-zero
+DRHD; only the coverage flag and corresponding checksum differed. The
+include-all specimen reached `HOST-DMA:INVENTORY-CHECKED`,
+`SERVICE:CHECKED`, and `SUPERVISOR:CHECKED`. The uncovered control
+stopped at `HOST-DMA:INVENTORY-REJECTED`, without either content marker.
+Both used fresh copies of the same provisioned software TPM state.
+
+- Include-all DMAR SHA-256: `35d5073e08ed4a3d560b93bc563abd325344985bab4229c16a3fb75598886709`.
+- Uncovered DMAR SHA-256: `0f7ca81b6f2e1ac7b59dcbd5d11bf73c5cdae130851b606699c75f6b5a5d4403`.
+- Accepted trace SHA-256: `cd1c468d23a599af2f644efcf828cc152c2272aa48d0d8968a2de48c0f57234c`.
+
+This is a positive control for firmware metadata and retained-image
+validation, not for IOMMU programming, live protection, or guest entry.
+The unmodified boot path halted without writing its host arena.
+
 On enrolled QEMU q35/TCG, the signed cache-check fixture emitted
 `HOST-CACHE:CHECKED` after `HOST-TABLES:CHECKED` and before the retained
 service check. Its 187-byte trace has SHA-256
