@@ -3337,7 +3337,7 @@ pub unsafe extern "efiapi" fn kernel_entry(
         #[cfg(feature = "production-policy")]
         {
             let handoff = BootHandoff::decode_envelope(encoded).unwrap_or_else(|_| halt());
-            normal_boot::enter(&handoff, &boot_tables.0, boot_tables.1)
+            normal_boot::enter(&handoff, encoded, &boot_tables.0, boot_tables.1)
         }
         #[cfg(not(feature = "production-policy"))]
         {

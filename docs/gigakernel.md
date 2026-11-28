@@ -474,11 +474,22 @@ The VT-d inventory preflight now compares the firmware DMAR and PCIe
 configuration descriptions against the exact host-table arena. It retains
 both scoped and segment-wide units, rejects missing segment coverage or
 unhandled remapping records, and rejects overlap with reserved DMA memory
-or a declared register/configuration window. This is a hosted-tested
-candidate inventory, not evidence that all DMA requesters are accounted for
-or blocked. Normal boot does not consume it yet. A later gate must verify
-live remapper ownership, block translations and drain stale device traffic
-before handing out any writable arena view.
+or a declared register/configuration window. For an owner-selected supervisor,
+the loader now retains the bounded DMAR and MCFG snapshots together with the
+selection in its v3 handoff, without allocating a diagnostic DMA buffer.
+Normal boot checks the copied inventory after the arena's mapping and cache
+checks. It stops if either table is missing, malformed, or inconsistent with
+the arena. A passing inventory is not evidence that all DMA requesters are
+accounted for or blocked. A later gate must verify live remapper ownership,
+block translations and drain stale device traffic before handing out any
+writable arena view.
+
+The enrolled QEMU control without an IOMMU stopped at
+`HOST-DMA:INVENTORY-MISSING`. With the default QEMU 11.1.3 q35 machine and
+an emulated Intel IOMMU, the kernel received the copied inventory and
+stopped at `HOST-DMA:INVENTORY-REJECTED`. That machine reported only an
+explicitly scoped remapping unit, not an include-all fallback. Neither
+control started a guest or modified the arena.
 
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real

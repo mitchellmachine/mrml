@@ -2,10 +2,15 @@
 
 use mrml_kernel::{
     BootHandoff, BootPolicy, PhysAddr,
-    arch::x86_64::{ActivePageTables, check_boot_ram_write_back},
+    arch::x86_64::{ActivePageTables, DmarTopology, McfgTopology, check_boot_ram_write_back},
 };
 
-pub(super) fn enter(handoff: &BootHandoff, active: &ActivePageTables, expected_root: PhysAddr) -> ! {
+pub(super) fn enter(
+    handoff: &BootHandoff,
+    encoded: &[u8],
+    active: &ActivePageTables,
+    expected_root: PhysAddr,
+) -> ! {
     // The decoder already checks the evidence, ACPI pointer and memory map.
     // Preserve the early recovery precondition without building the probe
     // context or copying memory regions this entry never uses.
@@ -54,13 +59,28 @@ pub(super) fn enter(handoff: &BootHandoff, active: &ActivePageTables, expected_r
         super::halt();
     }
     observe(b"MRML:BOOT:HOST-CACHE:CHECKED\n");
+    let Some((dmar, mcfg)) = handoff.dma_acpi(encoded) else {
+        observe(b"MRML:BOOT:HOST-DMA:INVENTORY-MISSING\n");
+        super::halt();
+    };
+    let (Ok(dmar), Ok(mcfg)) = (DmarTopology::<8, 32>::parse(dmar), McfgTopology::<16>::parse(mcfg))
+    else {
+        observe(b"MRML:BOOT:HOST-DMA:INVENTORY-REJECTED\n");
+        super::halt();
+    };
+    if dmar.boot_vtd_inventory(&mcfg, arena).is_err() {
+        observe(b"MRML:BOOT:HOST-DMA:INVENTORY-REJECTED\n");
+        super::halt();
+    }
+    observe(b"MRML:BOOT:HOST-DMA:INVENTORY-CHECKED\n");
     if check_retained_service(handoff) {
         observe(b"MRML:BOOT:SUPERVISOR:CHECKED\n");
     } else {
         observe(b"MRML:BOOT:SUPERVISOR:REJECTED\n");
     }
 
-    // Checking the selection does not install guest mappings or start a VM.
+    // Inventory is not proof of live DMA exclusion. Do not write the arena,
+    // install guest mappings, or start a VM.
     super::halt()
 }
 

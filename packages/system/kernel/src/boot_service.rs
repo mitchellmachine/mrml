@@ -1367,6 +1367,37 @@ mod tests {
             7, [1; 32], [2; 64], true, true, true, true, 0x9000, framebuffer, &regions,
             0x8000, 0x40_0000, metadata.envelope(), None, None, None, None, &madt, &mut wire,
         ).unwrap();
+        let table = |signature: &[u8; 4], bytes: &mut [u8]| {
+            let length = (bytes.len() as u32).to_le_bytes();
+            bytes[..4].copy_from_slice(signature);
+            bytes[4..8].copy_from_slice(&length);
+            bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)));
+        };
+        let (mut dmar, mut mcfg) = ([0; 48], [0; 44]);
+        table(b"DMAR", &mut dmar);
+        table(b"MCFG", &mut mcfg);
+        let rejected = crate::HandoffError::NonCanonical;
+        let mut inventory_wire = wire;
+        assert!(crate::BootHandoff::decode_envelope(&wire[..length]).unwrap().dma_acpi(&wire).is_none());
+        assert_eq!(crate::append_boot_dma_acpi(length, &dmar, &mcfg, &mut inventory_wire), Err(rejected));
+        let mut corrupt = dmar;
+        corrupt[9] ^= 1;
+        assert_eq!(crate::append_boot_supervisor_inventory(
+            length, selection, &corrupt, &mcfg, &mut inventory_wire,
+        ), Err(rejected));
+        assert_eq!(inventory_wire, wire);
+        let inventory_end = crate::append_boot_supervisor_inventory(
+            length, selection, &dmar, &mcfg, &mut inventory_wire,
+        ).unwrap();
+        let checked = crate::BootHandoff::decode_envelope(&inventory_wire[..inventory_end]).unwrap();
+        assert_eq!(checked.dma_acpi(&inventory_wire), Some((&dmar[..], &mcfg[..])));
+        assert_eq!(checked.supervisor_selection(), Some(selection));
+        assert_eq!(checked.boot_dma(), None);
+        assert_eq!(checked.boot_host_tables(), Some(regions[4]));
+        let arena_tag = crate::HANDOFF_HEADER_BYTES + 4 * crate::HANDOFF_REGION_BYTES + 16;
+        inventory_wire[arena_tag] = MemoryKind::Reserved as u8;
+        assert_eq!(crate::BootHandoff::decode_envelope(&inventory_wire[..inventory_end]).err(), Some(rejected));
+
         let length = crate::append_boot_supervisor_selection(length, selection, &mut wire).unwrap();
         let mut scratch = [regions[0]; crate::MAX_HANDOFF_REGIONS];
         let (handoff, map) = crate::BootHandoff::decode_envelope_memory(&wire[..length], &mut scratch).unwrap();
