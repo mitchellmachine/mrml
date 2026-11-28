@@ -39,6 +39,17 @@ pub enum BootEcamReservationError {
     Overlap,
 }
 
+fn boot_host_table_extent(memory: &MemoryMap<'_>, extent: MemoryRegion) -> bool {
+    extent.kind() == MemoryKind::BootHostTables
+        && extent.start().get() >= 0x10000
+        && extent.end() <= 1 << 47
+        && memory.regions().iter().any(|region| {
+            region.kind() == MemoryKind::BootHostTables
+                && region.start() <= extent.start()
+                && region.end() >= extent.end()
+        })
+}
+
 /// Candidate CPU mappings for the exact PCI windows in a pinned owner policy.
 /// The final firmware memory map must independently classify every page as
 /// MMIO. The plan installs nothing and grants no register or DMA access.
@@ -135,17 +146,7 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
         use BootEcamReservationError::{InvalidExtent, OutsideHostTables, Overlap};
         let candidate = MemoryRegion::new(base, self.table_frames, MemoryKind::BootHostTables)
             .map_err(|_| InvalidExtent)?;
-        let is_host_table_extent = |extent: MemoryRegion| {
-            extent.kind() == MemoryKind::BootHostTables
-                && extent.start().get() >= 0x10000
-                && extent.end() <= 1 << 47
-                && memory.regions().iter().any(|region| {
-                    region.kind() == MemoryKind::BootHostTables
-                        && region.start() <= extent.start()
-                        && region.end() >= extent.end()
-                })
-        };
-        if !is_host_table_extent(candidate) || !is_host_table_extent(supervisor) {
+        if !boot_host_table_extent(memory, candidate) || !boot_host_table_extent(memory, supervisor) {
             return Err(OutsideHostTables);
         }
         if (candidate.start().get() < supervisor.end()
@@ -306,6 +307,49 @@ impl<const UNITS: usize> BootVtdReadPlan<UNITS> {
 
     pub fn mappings(&self) -> impl Iterator<Item = (u16, Mapping)> + Clone + '_ {
         self.mappings.iter().flatten().copied()
+    }
+
+    /// Exact number of detached page-table frames, excluding the existing
+    /// parent. The mapping window is contiguous even when device pages are not.
+    pub fn required_table_frames(&self) -> u64 {
+        let mut mappings = self.mappings();
+        let Some((_, first)) = mappings.next() else { return 0 };
+        let start = first.virtual_start().get();
+        let last = mappings.last().map_or(first, |(_, mapping)| mapping).virtual_start().get();
+        3 + (last >> 30) - (start >> 30) + (last >> 21) - (start >> 21)
+    }
+
+    /// Validate an exact separately chosen scratch slice for the detached
+    /// branch. The two supplied slices are already assigned to supervisor
+    /// and ECAM tables. Even a valid reservation is not writable authority.
+    pub fn check_table_reservation(
+        &self,
+        memory: &MemoryMap<'_>,
+        base: PhysAddr,
+        supervisor: MemoryRegion,
+        ecam: MemoryRegion,
+    ) -> Result<MemoryRegion, BootEcamReservationError> {
+        use BootEcamReservationError::{InvalidExtent, OutsideHostTables, Overlap};
+
+        let slice = MemoryRegion::new(base, self.required_table_frames(), MemoryKind::BootHostTables)
+            .map_err(|_| InvalidExtent)?;
+        let overlaps = |a: MemoryRegion, b: MemoryRegion| {
+            a.start().get() < b.end() && b.start().get() < a.end()
+        };
+        for region in [slice, supervisor, ecam] {
+            if !boot_host_table_extent(memory, region) {
+                return Err(OutsideHostTables);
+            }
+            if self.mappings().any(|(_, mapping)| {
+                (region.start().get()..region.end()).contains(&mapping.physical_start().get())
+            }) {
+                return Err(Overlap);
+            }
+        }
+        if overlaps(slice, supervisor) || overlaps(slice, ecam) || overlaps(supervisor, ecam) {
+            return Err(Overlap);
+        }
+        Ok(slice)
     }
 
     /// Collect only a complete set of fixed observations, in inventory
