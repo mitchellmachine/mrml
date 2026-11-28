@@ -134,7 +134,10 @@ the declared types, cycles produce an error, and the table is in source order.
 Const helper arguments are evaluated in the caller's scope and participate
 in the same dependency worklist, including arguments of nested calls.
 Each helper body starts with the available module constants and its own
-parameters. References inside those bodies do not contribute worklist edges.
+parameters. The worklist follows supported scalar references in a helper's
+tail expression and straight-line local initializers, including nested
+calls and references in unselected branches. Each helper is visited once
+per dependency scan, and local bindings enter scope after their initializer.
 Value expressions can read a scalar module value or alias as `self::NAME`
 or `crate::NAME`. The qualifier selects the flat module's value namespace,
 including for raw identifiers and paths with trivia between tokens.

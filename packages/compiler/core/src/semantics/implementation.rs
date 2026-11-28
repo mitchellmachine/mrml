@@ -262,6 +262,29 @@ pub fn analyze_constants<
     Ok(table)
 }
 
+fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {
+    matches!(
+        kind,
+        ExprKind::Identifier(_)
+            | ExprKind::Call { .. }
+            | ExprKind::Integer(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::ByteChar(_)
+            | ExprKind::IntegerAssociatedConstant { .. }
+            | ExprKind::Unary {
+                operator: UnaryOperator::Negate | UnaryOperator::Not,
+                ..
+            }
+            | ExprKind::Binary { .. }
+            | ExprKind::Cast {
+                target: crate::CastType::Integer(_),
+                ..
+            }
+            | ExprKind::If { .. }
+    )
+}
+
 fn check_scalar_const_dependencies<
     'source,
     const MAX_CONSTANTS: usize,
@@ -286,21 +309,7 @@ fn check_scalar_const_dependencies<
                     end: expression.span.start + callee.len(),
                 },
             ),
-            ExprKind::Integer(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Char(_)
-            | ExprKind::ByteChar(_)
-            | ExprKind::IntegerAssociatedConstant { .. }
-            | ExprKind::Unary {
-                operator: UnaryOperator::Negate | UnaryOperator::Not,
-                ..
-            }
-            | ExprKind::Binary { .. }
-            | ExprKind::Cast {
-                target: crate::CastType::Integer(_),
-                ..
-            }
-            | ExprKind::If { .. } => continue,
+            kind if scalar_dependency_shape(kind) => continue,
             // Other expression forms may require their own lexical scopes.
             _ => return Ok(None),
         };
@@ -328,7 +337,132 @@ fn check_scalar_const_dependencies<
         });
     }
     check_scalar_constant_types(tree, module, result_type)?;
-    Ok(pending)
+    Ok(pending.or_else(|| unavailable_scalar_const_helper_dependency(tree, module, table)))
+}
+
+fn scan_scalar_const_references<
+    'module,
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    tree: &ExpressionTree<'source, MAX_NODES>,
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    table: &ConstantTable<'source, MAX_CONSTANTS>,
+    is_local: impl Fn(&str) -> bool,
+    functions: &mut [Option<&'module crate::Function<'source, MAX_PARAMETERS>>; MAX_ITEMS],
+) -> Option<&'source str> {
+    let expressions = tree.nodes().iter().flatten();
+    if !expressions
+        .clone()
+        .all(|expression| scalar_dependency_shape(expression.kind))
+    {
+        return None;
+    }
+    for expression in expressions {
+        match expression.kind {
+            ExprKind::Identifier(name) if !is_local(name) => {
+                if let Some(Item::Const(constant)) = module
+                    .value_name(name)
+                    .and_then(|name| module.value_item(name))
+                    && table.get(constant.name).is_none()
+                {
+                    return Some(constant.name);
+                }
+            }
+            ExprKind::Call { callee, .. } if !is_local(callee) => {
+                if let Some(function) = find_declared_const_function(module, callee)
+                    && functions
+                        .iter()
+                        .flatten()
+                        .all(|queued| queued.name != function.name)
+                    && let Some(slot) = functions.iter_mut().find(|slot| slot.is_none())
+                {
+                    *slot = Some(function);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unavailable_scalar_const_helper_dependency<
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    tree: &ExpressionTree<'source, MAX_NODES>,
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    table: &ConstantTable<'source, MAX_CONSTANTS>,
+) -> Option<&'source str> {
+    // A helper is inspected once per pass. Calls may be recursive even when
+    // the constants they read form an acyclic dependency graph.
+    let mut functions = [None; MAX_ITEMS];
+    if let Some(dependency) =
+        scan_scalar_const_references(tree, module, table, |_| false, &mut functions)
+    {
+        return Some(dependency);
+    }
+    for index in 0..functions.len() {
+        let Some(function) = functions[index] else {
+            break;
+        };
+        let Ok(body) = function.parse_body::<MAX_PARAMETERS>() else {
+            continue;
+        };
+        if !body
+            .statements()
+            .iter()
+            .flatten()
+            .all(|statement| matches!(statement, crate::BodyStatement::Local(_)))
+        {
+            continue;
+        }
+        let locals = body.locals();
+        let is_local = |visible: usize, name: &str| {
+            function
+                .parameters()
+                .iter()
+                .flatten()
+                .any(|parameter| parameter.name == name)
+                || locals[..visible]
+                    .iter()
+                    .flatten()
+                    .any(|local| local.name == name)
+        };
+        for (index, local) in locals.iter().enumerate() {
+            if let Some(local) = local
+                && let Ok(initializer) =
+                    local.parse_initializer::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
+                && let Some(dependency) = scan_scalar_const_references(
+                    &initializer,
+                    module,
+                    table,
+                    |name| is_local(index, name),
+                    &mut functions,
+                )
+            {
+                return Some(dependency);
+            }
+        }
+        if let Ok(tail) = body.parse_tail::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
+            && let Some(dependency) = scan_scalar_const_references(
+                &tail,
+                module,
+                table,
+                |name| is_local(locals.len(), name),
+                &mut functions,
+            )
+        {
+            return Some(dependency);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -890,23 +1024,31 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         if constants.has_nonconstant_binding(name) {
             return None;
         }
-        let name = self.module.value_name(name)?;
-        self.module
-            .items()
-            .iter()
-            .flatten()
-            .find_map(|item| match item {
-                Item::Function(function)
-                    if function.name == name
-                        && function.constant
-                        && !function.unsafe_function
-                        && function.abi == crate::FunctionAbi::Rust =>
-                {
-                    Some(function)
-                }
-                _ => None,
-            })
+        find_declared_const_function(self.module, name)
     }
+}
+
+fn find_declared_const_function<
+    'module,
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+) -> Option<&'module crate::Function<'source, MAX_PARAMETERS>> {
+    let name = module.value_name(name)?;
+    module.items().iter().flatten().find_map(|item| match item {
+        Item::Function(function)
+            if function.name == name
+                && function.constant
+                && !function.unsafe_function
+                && function.abi == crate::FunctionAbi::Rust =>
+        {
+            Some(function)
+        }
+        _ => None,
+    })
 }
 
 pub(crate) fn evaluate_scalar_const_function<
