@@ -138,8 +138,23 @@ mod tests {
             ),
             (
                 "#[inline(quick)] fn add_one() {}",
-                ParseErrorKind::ExpectedAttributeDelimiter,
-                "(",
+                ParseErrorKind::InvalidInlineMode,
+                "quick",
+            ),
+            (
+                "#[inline(always, never)] fn add_one() {}",
+                ParseErrorKind::InvalidInlineMode,
+                "never",
+            ),
+            (
+                "#[inline()] fn add_one() {}",
+                ParseErrorKind::InvalidInlineMode,
+                ")",
+            ),
+            (
+                "#[inline(never)] const VALUE: i32 = 42;",
+                ParseErrorKind::InlineRequiresFunction,
+                "inline",
             ),
             (
                 "#[unsafe(naked)] #[inline] pub unsafe extern \"C\" fn marker() {}",
