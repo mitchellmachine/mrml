@@ -120,7 +120,7 @@ pub use parser::{
     MAX_NESTED_LOOP_CONDITIONAL_RETURNS, MAX_NESTED_LOOP_UNCONDITIONAL_CONTROLS,
     MAX_SOURCE_TRAIT_ARGUMENTS, MAX_TRAIT_ASSOCIATED_TYPES, MAX_TRAIT_SUPERTRAITS, Module,
     NestedLoopBlock, NestedLoopControlTarget, NestedLoopUnconditionalControl, Parameter,
-    ParseError, ParseErrorKind, Parser, TraitAssociatedTypeDeclaration,
+    ParseError, ParseErrorKind, Parser, StructDeclaration, TraitAssociatedTypeDeclaration,
     TraitAssociatedTypeImplementation, TraitDeclaration, TraitImplementation,
     TraitImplementationWherePredicate, TraitProjectionTypeRef, TraitSupertrait, TypeAlias, TypeRef,
     UseAlias, WhileLoop,
