@@ -516,6 +516,68 @@ impl<S: PageTableStore> PageTableBuilder<S> {
         self.prepare_boot_ecam_mappings(plan.slot(), || plan.mappings())
     }
 
+    /// Verify the complete unlinked subtree in this store against the exact
+    /// plan, including empty entries outside the requested virtual range.
+    /// This does not publish the branch or establish lifetime, ownership, or
+    /// live CPU/DMA isolation.
+    pub fn check_boot_ecam_branch<const WINDOWS: usize>(
+        &self,
+        plan: &BootEcamReadPlan<WINDOWS>,
+        branch: &DetachedBootEcamBranch,
+    ) -> Result<(), PageTableBuildError> {
+        self.check_boot_ecam_mappings(plan.slot(), plan.mappings(), branch)
+    }
+
+    fn check_boot_ecam_mappings(
+        &self,
+        slot: usize,
+        mappings: impl Iterator<Item = Mapping> + Clone,
+        branch: &DetachedBootEcamBranch,
+    ) -> Result<(), PageTableBuildError> {
+        use PageTableBuildError::MappingMismatch;
+        if branch.parent != self.root || branch.slot != slot {
+            return Err(MappingMismatch);
+        }
+        verify_vacant_boot_window_from_store(
+            &self.store, self.root, self.root, slot, mappings.clone(),
+        )?;
+        const SLOT_BYTES: u64 = 1 << 39;
+        let relative = |mapping: Mapping| mapping.virtual_start().get() & (SLOT_BYTES - 1);
+        let start = relative(mappings.clone().next().ok_or(MappingMismatch)?);
+        let mut end = start;
+        for mapping in mappings.clone() {
+            if mapping.virtual_start().pml4_index() != slot
+                || mapping.permissions() != PagePermissions::KERNEL_MMIO_READ
+                || relative(mapping) != end
+            {
+                return Err(MappingMismatch);
+            }
+            end = end.checked_add(mapping.pages() * PAGE_SIZE)
+                .filter(|&end| end <= SLOT_BYTES && end - start <= (256 << 20))
+                .ok_or(MappingMismatch)?;
+        }
+        let expected_leaf = |offset| {
+            let physical = mappings.clone().find_map(|mapping| {
+                let delta = u64::checked_sub(offset, relative(mapping))?;
+                (delta < mapping.pages() * PAGE_SIZE)
+                    .then(|| mapping.physical_start().get() + delta)
+            }).ok_or(MappingMismatch)?;
+            let frame = PhysAddr::new(physical).map_err(|_| MappingMismatch)?;
+            PageTableEntry::leaf(frame, PagePermissions::KERNEL_MMIO_READ)
+                .map(|entry| entry.bits())
+                .map_err(PageTableBuildError::Page)
+        };
+        let table_outside_ecam = |frame: PhysAddr| {
+            frame != self.root && !mappings.clone().any(|mapping| {
+                frame.get().checked_sub(mapping.physical_start().get())
+                    .is_some_and(|offset| offset < mapping.pages() * PAGE_SIZE)
+            })
+        };
+        check_detached_ecam_table(
+            &self.store, branch.pdpt, 3, 0, &(start..end), &expected_leaf, &table_outside_ecam,
+        )
+    }
+
     fn prepare_boot_ecam_mappings<I: Iterator<Item = Mapping>>(
         &mut self,
         slot: usize,
@@ -1875,6 +1937,46 @@ fn verify_active_mapping_from_store<S: PageTableStore>(
 }
 
 const BOOT_ALIAS_MAX_TABLES: usize = 1024;
+
+fn check_detached_ecam_table(
+    store: &impl PageTableStore,
+    table: PhysAddr,
+    level: u32,
+    prefix: u64,
+    range: &core::ops::Range<u64>,
+    expected_leaf: &impl Fn(u64) -> Result<u64, PageTableBuildError>,
+    table_outside_ecam: &impl Fn(PhysAddr) -> bool,
+) -> Result<(), PageTableBuildError> {
+    use PageTableBuildError::{MappingMismatch, PhysicalAlias};
+    if !table_outside_ecam(table) {
+        return Err(PhysicalAlias);
+    }
+    let span = 1 << (12 + (level - 1) * 9);
+    for index in 0..512 {
+        let start = prefix + index as u64 * span;
+        let entry = store.read(table, index)?;
+        if start >= range.end || start + span <= range.start {
+            if entry != 0 {
+                return Err(MappingMismatch);
+            }
+        } else if level == 1 {
+            if entry != expected_leaf(start)? {
+                return Err(MappingMismatch);
+            }
+        } else {
+            let child = PhysAddr::new(entry & ADDRESS_MASK).map_err(|_| MappingMismatch)?;
+            if child.get() == 0 || entry != PageTableEntry::table(child, false)
+                .map_err(PageTableBuildError::Page)?.bits()
+            {
+                return Err(MappingMismatch);
+            }
+            check_detached_ecam_table(
+                store, child, level - 1, start, range, expected_leaf, table_outside_ecam,
+            )?;
+        }
+    }
+    Ok(())
+}
 
 fn verify_vacant_boot_window_from_store<S: PageTableStore>(
     store: &S,
@@ -3248,6 +3350,50 @@ mod tests {
         );
         assert_eq!(builder.store().pages[0], unchanged);
         assert_eq!(builder.store().used, 8);
+    }
+
+    #[test]
+    fn detached_ecam_verifier_rejects_extra_missing_and_changed_entries() {
+        let mut builder = PageTableBuilder::new(Tables {
+            pages: [[0; 512]; 8],
+            used: 0,
+        }).unwrap();
+        let va = VirtAddr::new(0xffff_d900_0000_1000).unwrap();
+        let slot = va.pml4_index();
+        let mapping = Mapping::new(
+            va, PhysAddr::new(0xe000_0000).unwrap(), 2, PagePermissions::KERNEL_MMIO_READ,
+        ).unwrap();
+        let branch = builder.prepare_boot_ecam_mappings(slot, || [mapping].into_iter()).unwrap();
+        let verify = |builder: &PageTableBuilder<Tables>| {
+            builder.check_boot_ecam_mappings(slot, [mapping].into_iter(), &branch)
+        };
+        let child = |store: &Tables, parent, index| {
+            PhysAddr::new(store.read(parent, index).unwrap() & ADDRESS_MASK).unwrap()
+        };
+        let directory = child(builder.store(), branch.pdpt(), va.pdpt_index());
+        let table = child(builder.store(), directory, va.directory_index());
+        let index = va.table_index();
+        let exact = builder.store().read(table, index).unwrap();
+        let second = builder.store().read(table, index + 1).unwrap();
+        let root_page = builder.store().pages[0];
+        assert_eq!(verify(&builder), Ok(()));
+        for (frame, key, incorrect) in [
+            (table, index, 0),
+            (table, index, exact | 2),
+            (table, index, exact ^ (1 << 63)),
+            (table, index, exact ^ (1 << 4)),
+            (table, index, second),
+            (table, index - 1, exact),
+            (table, index - 1, 1 << 9),
+            (directory, va.directory_index() + 1, PageTableEntry::table(table, false).unwrap().bits()),
+        ] {
+            let prior = builder.store().read(frame, key).unwrap();
+            builder.store.write(frame, key, incorrect).unwrap();
+            assert_eq!(verify(&builder), Err(PageTableBuildError::MappingMismatch));
+            assert_eq!(builder.store().pages[0], root_page);
+            builder.store.write(frame, key, prior).unwrap();
+        }
+        assert_eq!(verify(&builder), Ok(()));
     }
 
     #[test]

@@ -545,6 +545,11 @@ and leaves the owner root unmodified even on success. An allocation failure
 leaves only unlinked scratch tables. No normal-boot publication or register
 access is wired up.
 
+The detached verifier inspects the complete unlinked subtree before any
+future attachment. It rejects missing or extra entries, altered frames or
+permissions, and table frames inside ECAM. It still does not establish table
+ownership, DMA exclusion, or live CPU state.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.
