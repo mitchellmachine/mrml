@@ -131,6 +131,14 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         &self,
         resolver: &R,
     ) -> Result<u128, ExecutionError> {
+        self.execute_with_expected_integer::<R, MAX_STACK>(resolver, None)
+    }
+
+    pub(crate) fn execute_with_expected_integer<R: ConstantResolver, const MAX_STACK: usize>(
+        &self,
+        resolver: &R,
+        expected_type: Option<IntegerType>,
+    ) -> Result<u128, ExecutionError> {
         let mut stack = [StackValue::from(0u128); MAX_STACK];
         let mut stack_len = 0usize;
         let mut program_counter = 0usize;
@@ -318,9 +326,12 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         if stack_len != 1 {
             return Err(ExecutionError::InvalidFinalStack);
         }
-        stack[0]
-            .bits_without_type()
-            .map_err(ExecutionError::Arithmetic)
+        let result = stack[0];
+        match (result.ty, expected_type) {
+            (StackType::NegatedLiteral, Some(ty)) => integer_operand(result, ty, self.pointer_bits),
+            _ => result.bits_without_type(),
+        }
+        .map_err(ExecutionError::Arithmetic)
     }
 }
 
@@ -1275,6 +1286,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn typed_constant_results_resolve_unsuffixed_negative_literals() {
+        for (source, ty, expected) in [
+            ("-128", IntegerType::I8, Ok((-128i128) as u128)),
+            ("-32768", IntegerType::I16, Ok((-32768i128) as u128)),
+            (
+                "if true { -2147483648 } else { 0 }",
+                IntegerType::I32,
+                Ok(i32::MIN as i128 as u128),
+            ),
+            (
+                "-170141183460469231731687303715884105728",
+                IntegerType::I128,
+                Ok(i128::MIN as u128),
+            ),
+            (
+                "-170141183460469231731687303715884105729",
+                IntegerType::I128,
+                Err(ExecutionError::Arithmetic(ConstEvalError::Overflow)),
+            ),
+            (
+                "-9223372036854775808",
+                IntegerType::I64,
+                Ok(i64::MIN as i128 as u128),
+            ),
+            (
+                "-129",
+                IntegerType::I8,
+                Err(ExecutionError::Arithmetic(ConstEvalError::Overflow)),
+            ),
+            (
+                "-0",
+                IntegerType::U8,
+                Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast)),
+            ),
+        ] {
+            let tree = ExpressionParser::<16>::new(source).parse().unwrap();
+            let program = lower_expression::<32, 16>(&tree).unwrap();
+            assert_eq!(
+                program.execute_with_expected_integer::<_, 16>(&NoConstants, Some(ty)),
+                expected,
+                "{source}"
+            );
+        }
+
+        let tree = ExpressionParser::<16>::new("-2147483649").parse().unwrap();
+        let narrow = lower_expression_with_pointer_bits::<32, 16>(&tree, 32).unwrap();
+        let wide = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
+        assert_eq!(
+            narrow.execute_with_expected_integer::<_, 16>(&NoConstants, Some(IntegerType::Isize)),
+            Err(ExecutionError::Arithmetic(ConstEvalError::Overflow))
+        );
+        assert_eq!(
+            wide.execute_with_expected_integer::<_, 16>(&NoConstants, Some(IntegerType::Isize)),
+            Ok((-2147483649i128) as u128)
+        );
     }
 
     #[test]

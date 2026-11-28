@@ -2522,6 +2522,11 @@ the other operand's concrete type. The existing signed range check validates
 the literal before evaluation, including target-sized `isize`. Unsigned
 operands reject negation, including `-0`.
 
+A declared integer return type or explicit integer local type also supplies
+this context when the result of constant IR evaluation is a negative literal.
+This checks standalone literals and selected branch results, including signed
+minima. IR-backed unsigned constant and const helper results reject `-0`.
+
 ### Checked typed integer arithmetic in constant IR
 
 The constant IR uses the concrete operand type for integer addition,
