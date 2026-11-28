@@ -617,6 +617,7 @@ pub enum BootVtdInventoryError {
     UncoveredSegment,
     ArenaOverlap,
     InvalidRequesterInventory,
+    PolicyPinMismatch,
     ConfigUnavailable,
     RequesterMismatch,
     RouteNotVerified(DmarError),
@@ -629,6 +630,98 @@ pub struct BootPciRequester {
     pub address: DeviceAddress,
     pub vendor_device: u32,
     pub remapper: PhysAddr,
+}
+
+/// Exact ECAM geometry and expected PCI routes matched against a pin from
+/// independently authenticated owner policy. This does not attest the live
+/// platform and cannot grant register access, DMA authority, or exclusivity.
+#[derive(Debug)]
+pub struct PinnedBootPciPolicy<'a, const ALLOCATIONS: usize> {
+    mcfg: &'a McfgTopology<ALLOCATIONS>,
+    expected: &'a [BootPciRequester],
+}
+
+impl<'a, const ALLOCATIONS: usize> PinnedBootPciPolicy<'a, ALLOCATIONS> {
+    /// Canonical SHA3-512 pin. Window order is (segment, first bus); devices
+    /// are ordered by (segment, bus, device, function). Hash fields are
+    /// fixed-width and little-endian, never Rust struct memory.
+    pub fn digest(
+        mcfg: &McfgTopology<ALLOCATIONS>,
+        expected: &[BootPciRequester],
+    ) -> Result<[u8; 64], BootVtdInventoryError> {
+        use BootVtdInventoryError::InvalidRequesterInventory;
+        validate_boot_pci_requesters(mcfg, expected)?;
+        let mut hash = mrml_crypto::Sha3_512::new();
+        hash.update(b"MRML-BOOT-PCI-POLICY-v1\0");
+        hash.update(&(mcfg.count as u16).to_le_bytes());
+        let mut previous = None;
+        for window in mcfg.allocations() {
+            let key = (window.segment, window.start_bus);
+            if previous.is_some_and(|item| item >= key) {
+                return Err(InvalidRequesterInventory);
+            }
+            previous = Some(key);
+            hash.update(&window.segment.to_le_bytes());
+            hash.update(&[window.start_bus, window.end_bus]);
+            hash.update(&window.base.get().to_le_bytes());
+        }
+        hash.update(&(expected.len() as u16).to_le_bytes());
+        let mut previous = None;
+        for record in expected {
+            let address = record.address;
+            let rid = address.device() << 3 | address.function();
+            let key = (address.segment(), address.bus(), rid);
+            if previous.is_some_and(|item| item >= key) || record.remapper.get() == 0 {
+                return Err(InvalidRequesterInventory);
+            }
+            previous = Some(key);
+            hash.update(&address.segment().to_le_bytes());
+            hash.update(&[address.bus(), rid]);
+            hash.update(&record.vendor_device.to_le_bytes());
+            hash.update(&record.remapper.get().to_le_bytes());
+        }
+        Ok(hash.finalize())
+    }
+
+    /// The pin must come from authenticated owner policy, not from the supplied
+    /// inventory, firmware topology, or a live configuration scan.
+    pub fn bind(
+        owner_pin: [u8; 64],
+        mcfg: &'a McfgTopology<ALLOCATIONS>,
+        expected: &'a [BootPciRequester],
+    ) -> Result<Self, BootVtdInventoryError> {
+        if owner_pin == [0; 64] || Self::digest(mcfg, expected)? != owner_pin {
+            return Err(BootVtdInventoryError::PolicyPinMismatch);
+        }
+        Ok(Self { mcfg, expected })
+    }
+}
+
+fn validate_boot_pci_requesters<const ALLOCATIONS: usize>(
+    mcfg: &McfgTopology<ALLOCATIONS>,
+    expected: &[BootPciRequester],
+) -> Result<(), BootVtdInventoryError> {
+    use BootVtdInventoryError::InvalidRequesterInventory;
+    const MAX_BUSES: usize = 256;
+    const MAX_REQUESTERS: usize = 256;
+    let mut buses = 0usize;
+    for allocation in mcfg.allocations() {
+        buses = buses.checked_add(usize::from(allocation.end_bus - allocation.start_bus) + 1)
+            .filter(|&count| count <= MAX_BUSES)
+            .ok_or(InvalidRequesterInventory)?;
+    }
+    if expected.is_empty() || expected.len() > MAX_REQUESTERS {
+        return Err(InvalidRequesterInventory);
+    }
+    for (i, function) in expected.iter().enumerate() {
+        if matches!(function.vendor_device as u16, 0 | u16::MAX)
+            || expected[..i].iter().any(|prior| prior.address == function.address)
+            || !mcfg.covers(function.address)
+        {
+            return Err(InvalidRequesterInventory);
+        }
+    }
+    Ok(())
 }
 
 /// Firmware-described remappers that a later deny-all transition would
@@ -792,7 +885,7 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
     /// exhaustive, hardware requester aliases, non-PCI traffic, or that
     /// translation is enabled. No register or configuration writes occur.
     /// The caller must hold topology stable across the observation.
-    pub fn check_boot_pci_requesters<C: PciConfigSpace, const ALLOCATIONS: usize>(
+    fn check_boot_pci_requesters<C: PciConfigSpace, const ALLOCATIONS: usize>(
         &self,
         mcfg: &McfgTopology<ALLOCATIONS>,
         arena: MemoryRegion,
@@ -800,26 +893,8 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
         config: &mut C,
     ) -> Result<(), BootVtdInventoryError> {
         use BootVtdInventoryError::*;
-        const MAX_BUSES: usize = 256;
-        const MAX_REQUESTERS: usize = 256;
         self.check_boot_vtd_metadata(mcfg, arena)?;
-        let mut buses = 0usize;
-        for allocation in mcfg.allocations() {
-            buses = buses.checked_add(usize::from(allocation.end_bus - allocation.start_bus) + 1)
-                .filter(|&count| count <= MAX_BUSES)
-                .ok_or(InvalidRequesterInventory)?;
-        }
-        if expected.is_empty() || expected.len() > MAX_REQUESTERS {
-            return Err(InvalidRequesterInventory);
-        }
-        for (i, function) in expected.iter().enumerate() {
-            if matches!(function.vendor_device as u16, 0 | u16::MAX)
-                || expected[..i].iter().any(|prior| prior.address == function.address)
-                || !mcfg.covers(function.address)
-            {
-                return Err(InvalidRequesterInventory);
-            }
-        }
+        validate_boot_pci_requesters(mcfg, expected)?;
         let mut route_reads = McfgBoundedReader { mcfg, config };
         let mut seen = 0usize;
         for allocation in mcfg.allocations() {
@@ -851,6 +926,18 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
             return Err(RequesterMismatch);
         }
         Ok(())
+    }
+
+    /// Reconcile a bounded, read-only PCI scan with the same immutable inputs that matched the
+    /// owner's pin. The configuration adapter must map those exact windows,
+    /// and the caller must exclude topology changes for the observation.
+    pub fn check_pinned_boot_pci_requesters<C: PciConfigSpace, const ALLOCATIONS: usize>(
+        &self,
+        policy: &PinnedBootPciPolicy<'_, ALLOCATIONS>,
+        arena: MemoryRegion,
+        config: &mut C,
+    ) -> Result<(), BootVtdInventoryError> {
+        self.check_boot_pci_requesters(policy.mcfg, arena, policy.expected, config)
     }
 
     pub fn scopes(&self, unit: &DmarUnit) -> impl Iterator<Item = &DmarDeviceScope> {
@@ -2027,6 +2114,47 @@ mod tests {
     }
 
     #[test]
+    fn boot_pci_policy_pin_binds_exact_windows_and_requesters() {
+        use BootVtdInventoryError::*;
+        let mut wire = mcfg();
+        let windows = McfgTopology::<1>::parse(&wire).unwrap();
+        let requester = BootPciRequester {
+            address: DeviceAddress::new(0, 0x20, 3, 7).unwrap(),
+            vendor_device: 0x1234_8086,
+            remapper: PhysAddr::new(0xfed9_0000).unwrap(),
+        };
+        let records = [requester];
+        let pin = PinnedBootPciPolicy::digest(&windows, &records).unwrap();
+        assert!(PinnedBootPciPolicy::bind(pin, &windows, &records).is_ok());
+        assert_eq!(PinnedBootPciPolicy::bind([0; 64], &windows, &records).unwrap_err(), PolicyPinMismatch);
+        for changed in [
+            BootPciRequester { vendor_device: 0x1235_8086, ..requester },
+            BootPciRequester { remapper: PhysAddr::new(0xfeda_0000).unwrap(), ..requester },
+            BootPciRequester { address: DeviceAddress::new(0, 0x20, 3, 6).unwrap(), ..requester },
+        ] {
+            assert_eq!(PinnedBootPciPolicy::bind(pin, &windows, &[changed]).unwrap_err(), PolicyPinMismatch);
+        }
+        wire[44..52].copy_from_slice(&0xd000_0000u64.to_le_bytes());
+        finalize_table(&mut wire);
+        let changed_windows = McfgTopology::<1>::parse(&wire).unwrap();
+        assert_eq!(
+            PinnedBootPciPolicy::bind(pin, &changed_windows, &records).unwrap_err(),
+            PolicyPinMismatch,
+        );
+        let earlier = BootPciRequester {
+            address: DeviceAddress::new(0, 0x20, 3, 6).unwrap(), ..requester
+        };
+        assert_eq!(
+            PinnedBootPciPolicy::digest(&windows, &[requester, earlier]),
+            Err(InvalidRequesterInventory),
+        );
+        assert_eq!(
+            PinnedBootPciPolicy::digest(&windows, &[requester, requester]),
+            Err(InvalidRequesterInventory),
+        );
+    }
+
+    #[test]
     fn boot_requester_census_checks_explicit_scope_and_all_functions() {
         use BootVtdInventoryError::*;
         struct Census {
@@ -2073,6 +2201,11 @@ mod tests {
         let absent = Some(u32::MAX);
         let identity = Some(expected.vendor_device);
         assert_eq!(check(&[expected], identity, absent, None), Ok(()));
+        let records = [expected];
+        let pin = PinnedBootPciPolicy::digest(&mcfg, &records).unwrap();
+        let policy = PinnedBootPciPolicy::bind(pin, &mcfg, &records).unwrap();
+        let mut source = Census { ids: [identity, absent], reads: 0, replacement: None };
+        assert_eq!(dmar.check_pinned_boot_pci_requesters(&policy, arena, &mut source), Ok(()));
         assert_eq!(check(&[expected], absent, absent, None), Err(RequesterMismatch));
         assert_eq!(check(&[expected], identity, identity, None), Err(RequesterMismatch));
         assert_eq!(check(&[expected], identity, None, None), Err(ConfigUnavailable));
