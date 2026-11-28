@@ -118,6 +118,7 @@ pub enum SemanticErrorKind {
     CyclicImport,
     CyclicConstant,
     UnresolvedConstantName,
+    ExpectedBooleanOperand,
     TooManyConstants,
     UnsupportedConstantType,
     ConstantOutOfRange,
@@ -256,7 +257,7 @@ pub fn analyze_constants<
     Ok(table)
 }
 
-fn unavailable_scalar_const_dependency<
+fn check_scalar_const_dependencies<
     'source,
     const MAX_CONSTANTS: usize,
     const MAX_EXPRESSION_NODES: usize,
@@ -266,7 +267,7 @@ fn unavailable_scalar_const_dependency<
     tree: &ExpressionTree<'source, MAX_EXPRESSION_NODES>,
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     table: &ConstantTable<'source, MAX_CONSTANTS>,
-) -> Result<Option<&'source str>, Span> {
+) -> Result<Option<&'source str>, SemanticError> {
     let mut pending = None;
     let mut unresolved = None;
     for expression in tree.nodes().iter().flatten() {
@@ -314,7 +315,68 @@ fn unavailable_scalar_const_dependency<
             }
         }
     }
-    unresolved.map_or(Ok(pending), Err)
+    if let Some(span) = unresolved {
+        return Err(SemanticError {
+            kind: SemanticErrorKind::UnresolvedConstantName,
+            span,
+        });
+    }
+    check_scalar_logical_operands(tree, &ModuleBooleanTypes { module })?;
+    Ok(pending)
+}
+
+struct ModuleBooleanTypes<'module, 'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> {
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+}
+
+impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ConstantResolver
+    for ModuleBooleanTypes<'_, '_, MAX_ITEMS, MAX_PARAMETERS>
+{
+    fn resolve(&self, _: &str) -> Option<u128> {
+        None
+    }
+
+    fn resolves_bool(&self, name: &str) -> bool {
+        matches!(
+            self.module.value_name(name).and_then(|name| self.module.value_item(name)),
+            Some(Item::Const(constant) | Item::Static(constant)) if constant.ty.text == "bool"
+        )
+    }
+
+    fn call_resolves_bool(&self, name: &str, _: usize) -> bool {
+        matches!(
+            self.module.value_name(name).and_then(|name| self.module.value_item(name)),
+            Some(Item::Function(function))
+                if function.return_type.is_some_and(|ty| ty.text == "bool")
+        )
+    }
+}
+
+fn check_scalar_logical_operands<R: ConstantResolver, const MAX_NODES: usize>(
+    tree: &ExpressionTree<'_, MAX_NODES>,
+    types: &R,
+) -> Result<(), SemanticError> {
+    for expression in tree.nodes().iter().flatten() {
+        let ExprKind::Binary {
+            operator: BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr,
+            left,
+            right,
+        } = expression.kind
+        else {
+            continue;
+        };
+        for operand in [left, right] {
+            if !tree.is_boolean_expression_with_resolver(operand, 0, types) {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::ExpectedBooleanOperand,
+                    span: tree
+                        .expression(operand)
+                        .map_or(expression.span, |node| node.span),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 enum ModuleConstantEvaluation<'source> {
@@ -355,13 +417,11 @@ fn evaluate_module_constant<
             },
         })?;
     if allow_deferral
-        && let Some(dependency) = unavailable_scalar_const_dependency(&tree, module, table)
-            .map_err(|span| SemanticError {
-                kind: SemanticErrorKind::UnresolvedConstantName,
-                span: Span {
-                    start: constant.initializer_span.start + span.start,
-                    end: constant.initializer_span.start + span.end,
-                },
+        && let Some(dependency) =
+            check_scalar_const_dependencies(&tree, module, table).map_err(|mut error| {
+                error.span.start += constant.initializer_span.start;
+                error.span.end += constant.initializer_span.start;
+                error
             })?
     {
         return Ok(ModuleConstantEvaluation::Awaiting(dependency));
