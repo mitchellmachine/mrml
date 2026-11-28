@@ -548,6 +548,13 @@ Observations retain their PCI segment and physical base, so an extra or
 different remapper cannot substitute for a missing unit by array position.
 This binds the supplied data to the planned keys, not to live hardware.
 
+The fixed VT-d register plan can now use the same detached subtree
+builder and exact leaf verifier as ECAM. The builder checks the expected
+inactive parent, rejects occupied virtual slots and physical aliases,
+and leaves the parent unlinked on success or allocation failure. This
+does not modify the active root or establish permission to write tables
+on hardware.
+
 The same sampler passed against QEMU 11.1.3's q35 Intel IOMMU model in
 Arch WSL. The CPU was paused, with no disk, USB controller or physical
 device passed through. The fixture uses independently constructed DMAR, MCFG and memory

@@ -1,7 +1,7 @@
 use core::arch::asm;
 
 use super::{
-    ADDRESS_MASK, BootEcamReadPlan, Mapping, PageError, PagePermissions, PageTableEntry, PassivePciPage, UserBufferAccess,
+    ADDRESS_MASK, BootEcamReadPlan, BootVtdReadPlan, Mapping, PageError, PagePermissions, PageTableEntry, PassivePciPage, UserBufferAccess,
     UserBufferError, VirtAddr,
 };
 use crate::{
@@ -378,16 +378,18 @@ pub struct PageTableBuilder<S> {
     root: PhysAddr,
 }
 
-/// An unlinked ECAM subtree built in the caller's page-table store. This
+/// An unlinked boot MMIO subtree built in the caller's page-table store. This
 /// descriptor neither publishes the branch nor confers register authority.
 #[derive(Debug, Eq, PartialEq)]
-pub struct DetachedBootEcamBranch {
+pub struct DetachedBootMmioBranch {
     parent: PhysAddr,
     slot: usize,
     pdpt: PhysAddr,
 }
 
-impl DetachedBootEcamBranch {
+pub type DetachedBootEcamBranch = DetachedBootMmioBranch;
+
+impl DetachedBootMmioBranch {
     pub const fn parent(&self) -> PhysAddr {
         self.parent
     }
@@ -513,7 +515,7 @@ impl<S: PageTableStore> PageTableBuilder<S> {
         &mut self,
         plan: &BootEcamReadPlan<WINDOWS>,
     ) -> Result<DetachedBootEcamBranch, PageTableBuildError> {
-        let branch = self.prepare_boot_ecam_mappings(plan.slot(), || plan.mappings())?;
+        let branch = self.prepare_detached_mmio_mappings(plan.slot(), || plan.mappings())?;
         self.check_boot_ecam_branch(plan, &branch)?;
         Ok(branch)
     }
@@ -527,10 +529,33 @@ impl<S: PageTableStore> PageTableBuilder<S> {
         plan: &BootEcamReadPlan<WINDOWS>,
         branch: &DetachedBootEcamBranch,
     ) -> Result<(), PageTableBuildError> {
-        self.check_boot_ecam_mappings(plan.slot(), plan.mappings(), branch)
+        self.check_detached_mmio_mappings(plan.slot(), plan.mappings(), branch)
     }
 
-    fn check_boot_ecam_mappings(
+    /// Build and verify an unlinked VT-d fixed-register subtree for the
+    /// expected inactive root. Uses the same exact RO/NX leaf verifier as
+    /// ECAM. The caller supplies fresh approved page-table RAM; this does
+    /// not publish a mapping, read a register, or prove DMA isolation.
+    pub fn prepare_boot_vtd_branch<const UNITS: usize>(
+        &mut self,
+        plan: &BootVtdReadPlan<UNITS>,
+        expected_root: PhysAddr,
+    ) -> Result<DetachedBootMmioBranch, PageTableBuildError> {
+        if self.root != expected_root {
+            return Err(PageTableBuildError::MappingMismatch);
+        }
+        let mappings = || plan.mappings().map(|(_, mapping)| mapping);
+        let slot = mappings()
+            .next()
+            .ok_or(PageTableBuildError::MappingMismatch)?
+            .virtual_start()
+            .pml4_index();
+        let branch = self.prepare_detached_mmio_mappings(slot, mappings)?;
+        self.check_detached_mmio_mappings(slot, mappings(), &branch)?;
+        Ok(branch)
+    }
+
+    fn check_detached_mmio_mappings(
         &self,
         slot: usize,
         mappings: impl Iterator<Item = Mapping> + Clone,
@@ -569,18 +594,18 @@ impl<S: PageTableStore> PageTableBuilder<S> {
                 .map(|entry| entry.bits())
                 .map_err(PageTableBuildError::Page)
         };
-        let table_outside_ecam = |frame: PhysAddr| {
+        let table_outside_mmio = |frame: PhysAddr| {
             frame != self.root && !mappings.clone().any(|mapping| {
                 frame.get().checked_sub(mapping.physical_start().get())
                     .is_some_and(|offset| offset < mapping.pages() * PAGE_SIZE)
             })
         };
-        check_detached_ecam_table(
-            &self.store, branch.pdpt, 3, 0, &(start..end), &expected_leaf, &table_outside_ecam,
+        check_detached_mmio_table(
+            &self.store, branch.pdpt, 3, 0, &(start..end), &expected_leaf, &table_outside_mmio,
         )
     }
 
-    fn prepare_boot_ecam_mappings<I: Iterator<Item = Mapping>>(
+    fn prepare_detached_mmio_mappings<I: Iterator<Item = Mapping>>(
         &mut self,
         slot: usize,
         mappings: impl Fn() -> I,
@@ -603,7 +628,7 @@ impl<S: PageTableStore> PageTableBuilder<S> {
                 self.store.write(table, index, leaf.bits())?;
             }
         }
-        Ok(DetachedBootEcamBranch { parent: self.root, slot, pdpt })
+        Ok(DetachedBootMmioBranch { parent: self.root, slot, pdpt })
     }
 
     /// Installs the boot DMA reservation into an exclusively owned inactive
@@ -1967,17 +1992,17 @@ fn verify_ecam_table_backing_from_store(
     Ok(())
 }
 
-fn check_detached_ecam_table(
+fn check_detached_mmio_table(
     store: &impl PageTableStore,
     table: PhysAddr,
     level: u32,
     prefix: u64,
     range: &core::ops::Range<u64>,
     expected_leaf: &impl Fn(u64) -> Result<u64, PageTableBuildError>,
-    table_outside_ecam: &impl Fn(PhysAddr) -> bool,
+    table_outside_mmio: &impl Fn(PhysAddr) -> bool,
 ) -> Result<(), PageTableBuildError> {
     use PageTableBuildError::{MappingMismatch, PhysicalAlias};
-    if !table_outside_ecam(table) {
+    if !table_outside_mmio(table) {
         return Err(PhysicalAlias);
     }
     let span = 1 << (12 + (level - 1) * 9);
@@ -1999,8 +2024,8 @@ fn check_detached_ecam_table(
             {
                 return Err(MappingMismatch);
             }
-            check_detached_ecam_table(
-                store, child, level - 1, start, range, expected_leaf, table_outside_ecam,
+            check_detached_mmio_table(
+                store, child, level - 1, start, range, expected_leaf, table_outside_mmio,
             )?;
         }
     }
@@ -3373,6 +3398,62 @@ mod tests {
     }
 
     #[test]
+    fn detached_vtd_branch_preserves_parent_and_maps_only_checked_register_pages() {
+        use crate::{MemoryMap, arch::x86_64::{DmarTopology, McfgTopology}};
+
+        let checksum = |bytes: &mut [u8]| {
+            bytes[9] = 0u8.wrapping_sub(bytes.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)));
+        };
+        let base = PhysAddr::new(0xfed9_0000).unwrap();
+        let mut dmar = [0u8; 64];
+        dmar[..4].copy_from_slice(b"DMAR");
+        dmar[4..8].copy_from_slice(&64u32.to_le_bytes());
+        dmar[36] = 47;
+        dmar[50] = 16;
+        dmar[52] = 1;
+        dmar[56..64].copy_from_slice(&base.get().to_le_bytes());
+        checksum(&mut dmar);
+        let mut mcfg = [0u8; 60];
+        mcfg[..4].copy_from_slice(b"MCFG");
+        mcfg[4..8].copy_from_slice(&60u32.to_le_bytes());
+        mcfg[44..52].copy_from_slice(&0xe000_0000u64.to_le_bytes());
+        checksum(&mut mcfg);
+        let dmar = DmarTopology::<1, 0>::parse(&dmar).unwrap();
+        let mcfg = McfgTopology::<1>::parse(&mcfg).unwrap();
+        let arena = MemoryRegion::new(PhysAddr::new(0x20_0000).unwrap(), 1, MemoryKind::BootHostTables).unwrap();
+        let inventory = dmar.boot_vtd_inventory(&mcfg, arena).unwrap();
+        let regions = [arena, MemoryRegion::new(base, 1, MemoryKind::Mmio).unwrap()];
+        let memory = MemoryMap::new(&regions).unwrap();
+        let start = VirtAddr::new(0xffff_d900_001f_f000).unwrap();
+        let plan = BootVtdReadPlan::<1>::new(&inventory, &memory, start).unwrap();
+
+        let new_builder = || PageTableBuilder::new(Tables { pages: [[0; 512]; 8], used: 0 }).unwrap();
+        let mut builder = new_builder();
+        let root = builder.root();
+        let unchanged = builder.store().pages[0];
+        assert_eq!(builder.prepare_boot_vtd_branch(&plan, base), Err(PageTableBuildError::MappingMismatch));
+        assert_eq!(builder.store().used, 1);
+        let branch = builder.prepare_boot_vtd_branch(&plan, root).unwrap();
+        assert_eq!(builder.store().pages[0], unchanged);
+        assert_eq!(active_leaf_from_store(builder.store(), root, start).unwrap(), None);
+        // Only the disposable model links the verified test subtree.
+        let entry = PageTableEntry::table(branch.pdpt(), false).unwrap();
+        builder.store.write(root, branch.slot(), entry.bits()).unwrap();
+        let (_, mapping) = plan.mappings().next().unwrap();
+        assert_eq!(verify_read_only_mmio_from_store(builder.store(), root, mapping), Ok(()));
+        let adjacent = VirtAddr::new(start.get() + PAGE_SIZE).unwrap();
+        assert_eq!(active_leaf_from_store(builder.store(), root, adjacent).unwrap(), None);
+
+        let mut builder = new_builder();
+        for _ in 0..5 {
+            builder.store.allocate_zeroed().unwrap();
+        }
+        let unchanged = builder.store().pages[0];
+        assert_eq!(builder.prepare_boot_vtd_branch(&plan, builder.root()), Err(PageTableBuildError::Storage));
+        assert_eq!(builder.store().pages[0], unchanged);
+    }
+
+    #[test]
     fn boot_ecam_build_leaves_root_unlinked_on_success_and_storage_failure() {
         let create = || {
             PageTableBuilder::new(Tables {
@@ -3391,7 +3472,7 @@ mod tests {
         let mut builder = create();
         let root = builder.root();
         let unchanged = builder.store().pages[0];
-        let branch = builder.prepare_boot_ecam_mappings(slot, || [mapping].into_iter()).unwrap();
+        let branch = builder.prepare_detached_mmio_mappings(slot, || [mapping].into_iter()).unwrap();
         assert_eq!(branch.parent(), root);
         assert_eq!(branch.slot(), slot);
         assert_eq!(builder.store().pages[0], unchanged);
@@ -3413,7 +3494,7 @@ mod tests {
         }
         let unchanged = builder.store().pages[0];
         assert_eq!(
-            builder.prepare_boot_ecam_mappings(slot, || [mapping].into_iter()),
+            builder.prepare_detached_mmio_mappings(slot, || [mapping].into_iter()),
             Err(PageTableBuildError::Storage),
         );
         assert_eq!(builder.store().pages[0], unchanged);
@@ -3431,9 +3512,9 @@ mod tests {
         let mapping = Mapping::new(
             va, PhysAddr::new(0xe000_0000).unwrap(), 2, PagePermissions::KERNEL_MMIO_READ,
         ).unwrap();
-        let branch = builder.prepare_boot_ecam_mappings(slot, || [mapping].into_iter()).unwrap();
+        let branch = builder.prepare_detached_mmio_mappings(slot, || [mapping].into_iter()).unwrap();
         let verify = |builder: &PageTableBuilder<Tables>| {
-            builder.check_boot_ecam_mappings(slot, [mapping].into_iter(), &branch)
+            builder.check_detached_mmio_mappings(slot, [mapping].into_iter(), &branch)
         };
         let child = |store: &Tables, parent, index| {
             PhysAddr::new(store.read(parent, index).unwrap() & ADDRESS_MASK).unwrap()
