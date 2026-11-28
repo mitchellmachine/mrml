@@ -2572,6 +2572,11 @@ this context when the result of constant IR evaluation is a negative literal.
 This checks standalone literals and selected branch results, including signed
 minima. IR-backed unsigned constant and const helper results reject `-0`.
 
+A module constant initializer evaluated through integer IR checks its result
+against the declared integer type when the value already has an integer or
+Boolean type. An explicit cast can supply the declared result type. Matching
+typed results retain their existing bit representation.
+
 ### Typed integer comparisons in constant IR
 
 A constant integer comparison uses the concrete integer type supplied by

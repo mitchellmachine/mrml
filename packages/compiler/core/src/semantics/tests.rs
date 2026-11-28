@@ -85,6 +85,31 @@ mod tests {
     }
 
     #[test]
+    fn checks_declared_integer_types_of_constant_results() {
+        let source = "const BASE: u8 = 42; const EXACT: u8 = BASE; \
+            const WIDE: u16 = BASE as u16; const FROM_BOOL: u16 = true as u16 + 41;";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let table = analyze_constants::<4, 16, 4, 2>(&module, TargetLayout::X86_64).unwrap();
+        for name in ["EXACT", "WIDE", "FROM_BOOL"] {
+            assert_eq!(table.resolve(name), Some(42));
+        }
+
+        for source in [
+            "const BAD: u16 = 42u8;",
+            "const BASE: u8 = 42; use self::BASE as source; const BAD: u16 = source;",
+            "const BAD: u16 = true;",
+        ] {
+            let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+            let error =
+                analyze_constants::<4, 16, 4, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch)
+            );
+        }
+    }
+
+    #[test]
     fn evaluates_signed_constant_arithmetic_in_the_declared_type() {
         let module = Parser::new(
             "const A: isize = -4 + 3; const B: isize = 3 - 4; const C: isize = -3 * 3; const D: isize = 3 / -1; const E: isize = 1024 >> 4; const F: i8 = -8 | 3;",

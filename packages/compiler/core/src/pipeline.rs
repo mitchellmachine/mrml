@@ -228,6 +228,11 @@ impl CompileError {
             | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
                 crate::ExpressionErrorKind::InvalidIntegerRadixPrefix,
             )) => "use a lowercase integer base prefix: `0x`, `0o`, or `0b`",
+            CompileErrorKind::Semantic(SemanticErrorKind::Execution(
+                crate::ExecutionError::IntegerResultTypeMismatch,
+            )) => {
+                "constant result must match the declared integer type. Use an explicit cast to convert it"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
                 "import target is not a local function, constant, or static"
             }
