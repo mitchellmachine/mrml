@@ -123,9 +123,10 @@ and conditionals can wait for values declared later. The worklist tracks
 references across conditional and short-circuit branches, while evaluation
 executes the selected operands and branches. Deferred references use the
 declared types, cycles produce an error, and the table is in source order.
-Const helper arguments are evaluated in the caller's scope.
+Const helper arguments are evaluated in the caller's scope and participate
+in the same dependency worklist, including arguments of nested calls.
 Each helper body starts with the available module constants and its own
-parameters.
+parameters. References inside those bodies do not contribute worklist edges.
 Value expressions can read a scalar module value or alias as `self::NAME`
 or `crate::NAME`. The qualifier selects the flat module's value namespace,
 including for raw identifiers and paths with trivia between tokens.
