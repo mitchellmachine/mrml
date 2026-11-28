@@ -1219,12 +1219,30 @@ pub struct TypeAlias<'source> {
     pub target: TypeRef<'source>,
 }
 
+pub const MAX_STRUCT_FIELDS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StructField<'source> {
+    pub public: bool,
+    pub name: Option<&'source str>,
+    pub name_span: Option<Span>,
+    pub ty: TypeRef<'source>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StructDeclaration<'source> {
     pub public: bool,
     pub name: &'source str,
     pub name_span: Span,
     pub has_value_constructor: bool,
+    fields: [Option<StructField<'source>>; MAX_STRUCT_FIELDS],
+    field_count: usize,
+}
+
+impl<'source> StructDeclaration<'source> {
+    pub fn fields(&self) -> &[Option<StructField<'source>>] {
+        &self.fields[..self.field_count]
+    }
 }
 
 pub(crate) fn is_primitive_type_name(name: &str) -> bool {
@@ -1409,6 +1427,10 @@ pub enum ParseErrorKind {
     ExpectedStructName,
     ExpectedEnumName,
     ExpectedStructBody,
+    ExpectedStructFieldColon,
+    ExpectedStructFieldSeparator,
+    DuplicateStructField,
+    TooManyStructFields,
     ExpectedEnumBody,
     UnsupportedStructDeclaration,
     UnsupportedEnumDeclaration,
@@ -1477,7 +1499,7 @@ impl ParseErrorKind {
             Self::ExpectedStructBody => Some("expected `{`, `(`, or `;` after the struct name"),
             Self::ExpectedEnumBody => Some("expected `{` after the enum name"),
             Self::UnsupportedStructDeclaration => Some(
-                "the experimental MRML compiler supports zero-field, non-generic structs with ordinary type names",
+                "the experimental MRML compiler supports non-generic struct declarations with ordinary type names",
             ),
             Self::UnsupportedEnumDeclaration => Some(
                 "enum declarations are unsupported by the experimental MRML compiler. Use the upstream Rust compiler for this source",
@@ -4653,6 +4675,76 @@ impl<'source> Parser<'source> {
         })
     }
 
+    // A restricted visibility is explicit, but does not create a public export.
+    fn visibility(&mut self) -> Result<Option<bool>, ParseError> {
+        if self.take_text("pub")?.is_none() {
+            return Ok(None);
+        }
+        if self.take_text("(")?.is_none() {
+            return Ok(Some(true));
+        }
+        self.take_text("in")?;
+        let scope = self.take()?;
+        if !scope.is_some_and(|token| matches!(token.text, "crate" | "self")) {
+            return Err(self.error(ParseErrorKind::UnsupportedVisibilityScope, scope));
+        }
+        self.expect_kind(
+            TokenKind::CloseParen,
+            ParseErrorKind::ExpectedVisibilityDelimiter,
+        )?;
+        Ok(Some(false))
+    }
+
+    fn struct_fields(
+        &mut self,
+        declaration: &mut StructDeclaration<'source>,
+        named: bool,
+    ) -> Result<(), ParseError> {
+        let (closing_kind, closing_text) = if named {
+            (TokenKind::CloseBrace, "}")
+        } else {
+            (TokenKind::CloseParen, ")")
+        };
+        while self.take_text(closing_text)?.is_none() {
+            if declaration.field_count == MAX_STRUCT_FIELDS {
+                let field = self.peek()?;
+                return Err(self.error(ParseErrorKind::TooManyStructFields, field));
+            }
+            let public = self.visibility()?.unwrap_or(false);
+            let name = if named {
+                let name = self.value_identifier()?;
+                if name.text == "_" {
+                    return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(name)));
+                }
+                self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedStructFieldColon)?;
+                if declaration
+                    .fields()
+                    .iter()
+                    .flatten()
+                    .any(|prior| prior.name == Some(name.text))
+                {
+                    return Err(self.error(ParseErrorKind::DuplicateStructField, Some(name)));
+                }
+                Some(name)
+            } else {
+                None
+            };
+            let ty = self.type_until(&[TokenKind::Comma, closing_kind])?;
+            declaration.fields[declaration.field_count] = Some(StructField {
+                public,
+                name: name.map(|name| name.text),
+                name_span: name.map(|name| name.span),
+                ty,
+            });
+            declaration.field_count += 1;
+            if self.take_text(closing_text)?.is_some() {
+                return Ok(());
+            }
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedStructFieldSeparator)?;
+        }
+        Ok(())
+    }
+
     fn aggregate_declaration(
         &mut self,
         keyword: Token<'source>,
@@ -4673,35 +4765,32 @@ impl<'source> Parser<'source> {
         };
 
         let next = self.peek()?;
-        if is_struct && !is_primitive_type_name(identifier.text) {
-            let has_value_constructor = match next.map(|token| token.kind) {
-                Some(TokenKind::Semicolon) => {
-                    self.take()?;
-                    Some(true)
-                }
-                Some(TokenKind::OpenBrace) => {
-                    self.take()?;
-                    self.take_text("}")?.map(|_| false)
-                }
-                Some(TokenKind::OpenParen) => {
-                    self.take()?;
-                    if self.take_text(")")?.is_some() {
-                        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
-                        Some(true)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
+        if is_struct
+            && !is_primitive_type_name(identifier.text)
+            && let Some(opening) = next
+            && matches!(
+                opening.kind,
+                TokenKind::Semicolon | TokenKind::OpenBrace | TokenKind::OpenParen
+            )
+        {
+            let mut declaration = StructDeclaration {
+                public,
+                name: identifier.text,
+                name_span: identifier.span,
+                has_value_constructor: opening.kind != TokenKind::OpenBrace,
+                fields: [None; MAX_STRUCT_FIELDS],
+                field_count: 0,
             };
-            if let Some(has_value_constructor) = has_value_constructor {
-                return Ok(StructDeclaration {
-                    public,
-                    name: identifier.text,
-                    name_span: identifier.span,
-                    has_value_constructor,
-                });
+            self.take()?;
+            match opening.kind {
+                TokenKind::OpenBrace => self.struct_fields(&mut declaration, true)?,
+                TokenKind::OpenParen => {
+                    self.struct_fields(&mut declaration, false)?;
+                    self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+                }
+                _ => {}
             }
+            return Ok(declaration);
         }
         let has_body_start = next.is_some_and(|token| {
             matches!(token.text, "{" | "<" | "where")
@@ -4820,22 +4909,9 @@ impl<'source> Parser<'source> {
                 export_name,
                 inline_hint,
             } = self.function_attributes()?;
-            let visibility = self.take_text("pub")?;
-            let restricted = visibility.is_some() && self.take_text("(")?.is_some();
-            if restricted {
-                self.take_text("in")?;
-                let scope = self.take()?;
-                if !scope.is_some_and(|token| matches!(token.text, "crate" | "self")) {
-                    return Err(self.error(ParseErrorKind::UnsupportedVisibilityScope, scope));
-                }
-                self.expect_kind(
-                    TokenKind::CloseParen,
-                    ParseErrorKind::ExpectedVisibilityDelimiter,
-                )?;
-            }
-            // Both restrictions admit the item throughout this flat source module.
+            let visibility = self.visibility()?;
             // Only unqualified pub satisfies the public export checks.
-            let public = visibility.is_some() && !restricted;
+            let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
             if let Some(hint) = inline_hint
                 && keyword.is_some_and(|token| {
