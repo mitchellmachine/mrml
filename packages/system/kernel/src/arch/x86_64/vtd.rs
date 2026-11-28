@@ -616,6 +616,7 @@ pub enum BootVtdInventoryError {
     SegmentMismatch,
     UncoveredSegment,
     ArenaOverlap,
+    ApertureOverlap,
     InvalidRequesterInventory,
     PolicyPinMismatch,
     ConfigUnavailable,
@@ -1019,6 +1020,29 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
             })
         {
             return Err(ArenaOverlap);
+        }
+        // Different platform apertures must never describe the same
+        // physical bytes, even across PCI segments.
+        for allocation in mcfg.allocations() {
+            let base = allocation.physical_start();
+            let bytes = allocation.bytes() as u64;
+            if self.units().any(|unit| {
+                ranges_overlap(base, bytes, unit.register_base.get(), PAGE_SIZE)
+            }) || self.reserved_regions().any(|region| {
+                let start = region.base.get();
+                ranges_overlap(base, bytes, start, region.end_exclusive - start)
+            }) {
+                return Err(ApertureOverlap);
+            }
+        }
+        if self.reserved_regions().any(|region| {
+            let base = region.base.get();
+            let bytes = region.end_exclusive - base;
+            self.units().any(|unit| {
+                ranges_overlap(base, bytes, unit.register_base.get(), PAGE_SIZE)
+            })
+        }) {
+            return Err(ApertureOverlap);
         }
         Ok(BootVtdInventory {
             arena,
@@ -2468,6 +2492,37 @@ mod tests {
             topology.boot_vtd_inventory(&mcfg, host_arena(0x20_0000, 1)).unwrap_err(),
             UnsupportedTopology,
         );
+    }
+
+    #[test]
+    fn boot_inventory_rejects_conflicting_apertures_outside_the_host_arena() {
+        use BootVtdInventoryError::ApertureOverlap;
+
+        let arena = host_arena(0x20_0000, 1);
+        let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
+        let mut table = [0u8; 104];
+        table[..72].copy_from_slice(&dmar());
+        table[4..8].copy_from_slice(&104u32.to_le_bytes());
+        table[72..76].copy_from_slice(&[1, 0, 32, 0]);
+        table[96..].copy_from_slice(&[1, 8, 0, 0, 0, 2, 4, 0]);
+        let mut check = |register: u64, reserved: u64, pages: u64| {
+            table[56..64].copy_from_slice(&register.to_le_bytes());
+            table[80..88].copy_from_slice(&reserved.to_le_bytes());
+            table[88..96].copy_from_slice(&(reserved + pages * PAGE_SIZE - 1).to_le_bytes());
+            finalize_table(&mut table);
+            let topology = DmarTopology::<1, 2>::parse(&table).unwrap();
+            topology.boot_vtd_inventory(&mcfg, arena).map(|_| ())
+        };
+
+        // A nonzero start bus makes the actual ECAM range e200_0000..e300_0000.
+        assert_eq!(check(0xe1ff_f000, 0xe300_0000, 1), Ok(()));
+        assert_eq!(check(0xe300_0000, 0xe1ff_f000, 1), Ok(()));
+        assert_eq!(check(0xe200_0000, 0x30_0000, 1), Err(ApertureOverlap));
+        assert_eq!(check(0xe2ff_f000, 0x30_0000, 1), Err(ApertureOverlap));
+        assert_eq!(check(0xfed9_0000, 0xe1ff_f000, 2), Err(ApertureOverlap));
+        assert_eq!(check(0xfed9_0000, 0xe2ff_f000, 1), Err(ApertureOverlap));
+        assert_eq!(check(0xfed9_0000, 0xfed8_f000, 2), Err(ApertureOverlap));
+        assert_eq!(check(0xfed9_0000, 0xfed8_f000, 1), Ok(()));
     }
 
     #[test]
