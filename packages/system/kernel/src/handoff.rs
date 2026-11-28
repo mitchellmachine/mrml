@@ -957,7 +957,7 @@ impl BootHandoff {
             if region.kind() == MemoryKind::BootHostTables {
                 if !envelope_only
                     || boot_host_tables.is_some()
-                    || region.start().get() == 0
+                    || region.start().get() < 0x10000
                     || region.pages() > 256
                     || region.end() > (1 << 47)
                 {

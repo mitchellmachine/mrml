@@ -7,7 +7,7 @@ use super::{
 use crate::{
     BootDmaReservation, Capability, CapabilitySpace, GuestMappingRevoker, MemoryBackingKind,
     MemoryMappingBackend, MemoryMappingBackendRequest, MemoryMappingRevocationBackend,
-    MemoryObjectId, MemoryPoolId, MemoryPoolTable, MemoryRegion, MemoryResourceError, ObjectId,
+    MemoryKind, MemoryObjectId, MemoryPoolId, MemoryPoolTable, MemoryRegion, MemoryResourceError, ObjectId,
     PAGE_SIZE, PhysAddr, Rights,
 };
 
@@ -1429,6 +1429,19 @@ impl ActivePageTables {
         )
     }
 
+    /// Check the exact loader-reserved table arena in the trusted current root.
+    /// Reads page tables only. This does not acquire writable references,
+    /// establish the RAM cache type, exclude DMA, or allow a root switch.
+    pub fn verify_boot_host_table_arena(
+        &self,
+        expected_root: PhysAddr,
+        arena: MemoryRegion,
+    ) -> Result<(), PageTableBuildError> {
+        verify_boot_host_table_arena_from_store(
+            &IdentityMappedPageTables, self.root, expected_root, arena,
+        )
+    }
+
     /// Verify the exact boot-private CPU mappings as one preflight. This
     /// reads page-table entries only. It does not prove cache type, stale
     /// translation retirement, exclusive Rust references, or DMA exclusion.
@@ -1824,6 +1837,30 @@ fn verify_exclusive_mapping_from_store<S: PageTableStore>(
 ) -> Result<(), PageTableBuildError> {
     verify_physical_coverage_from_store(store, root, mapping.physical_start(), mapping.pages(), Some(mapping))?;
     verify_active_mapping_from_store(store, root, root, mapping)
+}
+
+fn verify_boot_host_table_arena_from_store<S: PageTableStore>(
+    store: &S,
+    root: PhysAddr,
+    expected_root: PhysAddr,
+    arena: MemoryRegion,
+) -> Result<(), PageTableBuildError> {
+    if root != expected_root
+        || arena.kind() != MemoryKind::BootHostTables
+        || arena.start().get() < 0x10000
+        || arena.pages() > 256
+        || arena.end() > (1 << 47)
+    {
+        return Err(PageTableBuildError::MappingMismatch);
+    }
+    let mapping = Mapping::new(
+        VirtAddr::new(arena.start().get()).map_err(PageTableBuildError::Page)?,
+        arena.start(),
+        arena.pages(),
+        PagePermissions::KERNEL_LOW_READ_WRITE,
+    )
+    .map_err(|_| PageTableBuildError::MappingMismatch)?;
+    verify_exclusive_mapping_from_store(store, root, mapping)
 }
 
 fn verify_boot_private_mappings_from_store<S: PageTableStore>(
@@ -2989,6 +3026,47 @@ mod tests {
                 sentinel,
             );
         }
+    }
+
+    #[test]
+    fn host_table_arena_checks_the_trusted_root_exact_extent_and_aliases() {
+        let mut builder = PageTableBuilder::new(Tables {
+            pages: [[0; 512]; 8],
+            used: 0,
+        }).unwrap();
+        let root = builder.root();
+        let phys = PhysAddr::new(0x400000).unwrap();
+        let va = VirtAddr::new(phys.get()).unwrap();
+        let rw = PagePermissions::KERNEL_LOW_READ_WRITE;
+        let exact = Mapping::new(va, phys, 2, rw).unwrap();
+        let arena = MemoryRegion::new(phys, 2, MemoryKind::BootHostTables).unwrap();
+        let check = |builder: &PageTableBuilder<Tables>, expected, region| {
+            verify_boot_host_table_arena_from_store(builder.store(), root, expected, region)
+        };
+        builder.map(Mapping::new(va, phys, 1, rw).unwrap()).unwrap();
+        assert_eq!(check(&builder, root, arena), Err(PageTableBuildError::MappingMismatch));
+        builder.map_page(
+            VirtAddr::new(va.get() + PAGE_SIZE).unwrap(),
+            PhysAddr::new(phys.get() + PAGE_SIZE).unwrap(),
+            rw,
+        ).unwrap();
+        assert_eq!(check(&builder, root, arena), Ok(()));
+        assert_eq!(check(&builder, phys, arena), Err(PageTableBuildError::MappingMismatch));
+        let free = MemoryRegion::new(phys, 2, MemoryKind::Free).unwrap();
+        assert_eq!(check(&builder, root, free), Err(PageTableBuildError::MappingMismatch));
+
+        let rx = PagePermissions::KERNEL_LOW_READ_EXECUTE;
+        builder.protect(exact, rx).unwrap();
+        assert_eq!(check(&builder, root, arena), Err(PageTableBuildError::MappingMismatch));
+        builder.protect(Mapping::new(va, phys, 2, rx).unwrap(), rw).unwrap();
+        builder.map_page(
+            VirtAddr::new(0xffff_9000_0000_0000).unwrap(),
+            phys,
+            PagePermissions::KERNEL_READ,
+        ).unwrap();
+        let before = builder.store().pages;
+        assert_eq!(check(&builder, root, arena), Err(PageTableBuildError::PhysicalAlias));
+        assert_eq!(builder.store().pages, before);
     }
 
     #[test]
