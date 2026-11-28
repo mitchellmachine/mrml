@@ -1221,15 +1221,29 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         self.item_count
     }
 
-    pub(crate) fn value_name<'name>(&'name self, name: &'name str) -> &'name str {
-        self.items()
-            .iter()
-            .flatten()
-            .find_map(|item| match item {
+    pub(crate) fn declares_value(&self, name: &str) -> bool {
+        self.items().iter().flatten().any(|item| match item {
+            Item::Function(function) => function.name == name,
+            Item::Const(constant) | Item::Static(constant) => constant.name == name,
+            _ => false,
+        })
+    }
+
+    pub(crate) fn value_name<'name>(&'name self, mut name: &'name str) -> Option<&'name str> {
+        for _ in 0..=self.item_count {
+            let Some(target) = self.items().iter().flatten().find_map(|item| match item {
                 Item::UseAlias(alias) if alias.name == name => Some(alias.target),
                 _ => None,
-            })
-            .unwrap_or(name)
+            }) else {
+                return Some(name);
+            };
+            // The duplicate-name check diagnoses a declaration colliding with its alias.
+            if self.declares_value(name) {
+                return Some(name);
+            }
+            name = target;
+        }
+        None
     }
 }
 
