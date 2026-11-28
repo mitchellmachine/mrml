@@ -543,6 +543,39 @@ mod tests {
     }
 
     #[test]
+    fn const_tail_locals_receive_the_declared_integer_type() {
+        let source = "const fn value() -> u8 { let mut result = 41; result += 1; \
+            let result = result; result } \
+            const fn shifted() -> u8 { let first = 21 << 1u32; let second = first; second } \
+            const RESULT: u8 = value(); const SHIFTED: u8 = shifted();";
+        let module = Parser::new(source).parse_module::<4, 4>().unwrap();
+        let table = analyze_constants::<4, 32, 4, 4>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("RESULT"), Some(42));
+        assert_eq!(table.resolve("SHIFTED"), Some(42));
+
+        for source in [
+            "const fn value() -> u8 { let mut result = 255; result += 1; \
+                result -= 1; result } const RESULT: u8 = value();",
+            "const fn value() -> u8 { let mut first = 255; first += 1; \
+                first -= 1; let second = first; second } const RESULT: u8 = value();",
+        ] {
+            let module = Parser::new(source).parse_module::<4, 4>().unwrap();
+            let error =
+                analyze_constants::<4, 32, 4, 4>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::ConstantOutOfRange);
+        }
+
+        let source = "const fn value() -> u8 { let result = 42u16; result } \
+            const RESULT: u8 = value();";
+        let module = Parser::new(source).parse_module::<4, 4>().unwrap();
+        let error = analyze_constants::<4, 32, 4, 4>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch)
+        );
+    }
+
+    #[test]
     fn evaluates_conditional_const_assignments_lazily() {
         let module = Parser::new(
             "const fn choose(value: u8) -> u8 { let mut result = value; if value == 0 { result = 40; value + 1; result += 2; return result; } else if value == 1 { result = 40; 84 / value; result += 2; return result; } else if value == 2 { result = 40; 42 / value; result += 2; return result; } else { result = 40; value + 10; result += 2; return result; } 1 / value } const FIRST: u8 = choose(0); const MIDDLE: u8 = choose(1); const LATER: u8 = choose(2); const FALLBACK: u8 = choose(3); const fn optional(value: u8) -> u8 { let mut result = 40; if value == 0 { result += 1; value + 1; result += 1; } else if value == 1 { result += 3; value + 1; result -= 1; } result } const UNSELECTED: u8 = optional(2);",
