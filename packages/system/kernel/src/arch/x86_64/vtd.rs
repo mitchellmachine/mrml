@@ -711,10 +711,33 @@ pub struct BootPciRequester {
     pub remapper: PhysAddr,
 }
 
+/// Read-only result for one endpoint after a complete pinned census. This
+/// observation carries no authority and does not establish posted-write drain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootPciePendingObservation {
+    requester: BootPciRequester,
+    requester_count: usize,
+    capability_offset: u16,
+}
+
+impl BootPciePendingObservation {
+    pub const fn requester(&self) -> BootPciRequester {
+        self.requester
+    }
+
+    pub const fn requester_count(&self) -> usize {
+        self.requester_count
+    }
+
+    pub const fn capability_offset(&self) -> u16 {
+        self.capability_offset
+    }
+}
+
 fn check_selected_pcie_device_status<C: PciConfigSpace>(
     requester: BootPciRequester,
     config: &mut C,
-) -> Result<(), BootVtdInventoryError> {
+) -> Result<u16, BootVtdInventoryError> {
     use BootVtdInventoryError::*;
     let address = requester.address;
     let unverified = PciePendingStatusUnverified(address);
@@ -778,7 +801,7 @@ fn check_selected_pcie_device_status<C: PciConfigSpace>(
     if first != sample()? {
         return Err(unverified);
     }
-    Ok(())
+    Ok(first.0)
 }
 
 const BOOT_PCI_POLICY_TAG: &[u8] = b"MRML-BOOT-PCI-POLICY-v1\0";
@@ -1369,11 +1392,16 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
         arena: MemoryRegion,
         selected: DeviceAddress,
         config: &mut C,
-    ) -> Result<(), BootVtdInventoryError> {
-        let requester = policy.expected.iter().find(|entry| entry.address == selected)
+    ) -> Result<BootPciePendingObservation, BootVtdInventoryError> {
+        let requester = *policy.expected.iter().find(|entry| entry.address == selected)
             .ok_or(BootVtdInventoryError::RequesterMismatch)?;
         self.check_pinned_boot_pci_bus_master_off(policy, arena, config)?;
-        check_selected_pcie_device_status(*requester, config)
+        let capability_offset = check_selected_pcie_device_status(requester, config)?;
+        Ok(BootPciePendingObservation {
+            requester,
+            requester_count: policy.expected.len(),
+            capability_offset,
+        })
     }
 
     pub fn scopes(&self, unit: &DmarUnit) -> impl Iterator<Item = &DmarDeviceScope> {
@@ -2781,25 +2809,36 @@ mod tests {
     }
 
     #[test]
-    fn boot_bus_master_preflight_rejects_enabled_changed_or_unavailable_command() {
+    fn boot_pcie_observation_requires_complete_census_and_endpoint_samples() {
         use BootVtdInventoryError::*;
         struct Census {
             address: DeviceAddress,
             commands: [Option<u32>; 2],
             command_reads: usize,
+            absent_identity: Option<u32>,
+            capability_header: u32,
+            device_status: Option<u32>,
+            status_reads: usize,
         }
         impl PciConfigSpace for Census {
             fn read_u32(&mut self, address: DeviceAddress, offset: u16) -> Option<u32> {
                 if address != self.address {
                     assert_eq!(offset, 0);
-                    return Some(u32::MAX);
+                    return self.absent_identity;
                 }
                 match offset {
                     0 => Some(0x1234_8086),
                     4 => {
-                        let command = self.commands[self.command_reads];
+                        let index = self.command_reads;
                         self.command_reads += 1;
-                        command
+                        self.commands.get(index).copied().unwrap_or(Some(1 << 20))
+                    }
+                    0x0c => Some(0),
+                    0x34 => Some(0x40),
+                    0x40 => Some(self.capability_header),
+                    0x48 => {
+                        self.status_reads += 1;
+                        self.device_status
                     }
                     _ => panic!("unexpected configuration access"),
                 }
@@ -2828,9 +2867,49 @@ mod tests {
             ([Some(0), None], Err(ConfigUnavailable), 2),
             ([Some(u32::MAX), Some(0)], Err(ConfigUnavailable), 1),
         ] {
-            let mut config = Census { address, commands, command_reads: 0 };
+            let mut config = Census {
+                address,
+                commands,
+                command_reads: 0,
+                absent_identity: Some(u32::MAX),
+                capability_header: 0x0002_0010,
+                device_status: Some(0),
+                status_reads: 0,
+            };
             assert_eq!(dmar.check_pinned_boot_pci_bus_master_off(&policy, arena, &mut config), result);
             assert_eq!(config.command_reads, reads);
+            assert_eq!(config.status_reads, 0);
+        }
+
+        // All configuration and routing inputs here are synthetic. A missing
+        // config read never substitutes for the all-ones absent identity.
+        let observed = BootPciePendingObservation {
+            requester: expected[0],
+            requester_count: 1,
+            capability_offset: 0x40,
+        };
+        for (absent_identity, command, header, status, verdict, status_reads) in [
+            (Some(u32::MAX), 0, 0x0002_0010, Some(0), Ok(observed), 2),
+            (None, 0, 0x0002_0010, Some(0), Err(ConfigUnavailable), 0),
+            (Some(u32::MAX), 4, 0x0002_0010, Some(0), Err(BusMasterEnabled(address)), 0),
+            (Some(u32::MAX), 0, 0x0092_0010, Some(0), Err(PciePendingStatusUnverified(address)), 0),
+            (Some(u32::MAX), 0, 0x0002_0010, None, Err(ConfigUnavailable), 1),
+            (Some(u32::MAX), 0, 0x0002_0010, Some(1 << 21), Err(PcieTransactionsPending(address)), 1),
+        ] {
+            let mut config = Census {
+                address,
+                commands: [Some(command); 2],
+                command_reads: 0,
+                absent_identity,
+                capability_header: header,
+                device_status: status,
+                status_reads: 0,
+            };
+            assert_eq!(
+                dmar.check_selected_boot_pcie_pending_clear(&policy, arena, address, &mut config),
+                verdict
+            );
+            assert_eq!(config.status_reads, status_reads);
         }
     }
 
@@ -2887,7 +2966,7 @@ mod tests {
             (0xf8, 0, 0, [None; 2], false, unverified, 0),
         ] {
             let mut config = Config { ptr, header, next, values, reads: 0, status_reads: 0, enable_after_status: enable };
-            assert_eq!(check_selected_pcie_device_status(requester, &mut config), verdict);
+            assert_eq!(check_selected_pcie_device_status(requester, &mut config).map(|_| ()), verdict);
             assert_eq!(config.status_reads, samples);
         }
     }
