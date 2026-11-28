@@ -229,6 +229,12 @@ impl CompileError {
                 crate::ExpressionErrorKind::InvalidIntegerRadixPrefix,
             )) => "use a lowercase integer base prefix: `0x`, `0o`, or `0b`",
             CompileErrorKind::Semantic(SemanticErrorKind::Execution(
+                crate::ExecutionError::BooleanOperandTypeMismatch,
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::Execution(
+                crate::ExecutionError::BooleanOperandTypeMismatch,
+            )) => "conditions and logical operands must have type `bool`",
+            CompileErrorKind::Semantic(SemanticErrorKind::Execution(
                 crate::ExecutionError::IntegerResultTypeMismatch,
             )) => {
                 "constant result must match the declared integer type. Use an explicit cast to convert it"

@@ -143,6 +143,30 @@ mod tests {
     }
 
     #[test]
+    fn integer_constant_ir_checks_boolean_operands() {
+        let source = "const FLAG: bool = true; \
+            const SELECTED: u16 = if FLAG && 'b' == 'b' { 42 } else { 0 };";
+        let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+        let table = analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("SELECTED"), Some(42));
+
+        for source in [
+            "const FLAG: u8 = 1; const BAD: u16 = if FLAG { 42 } else { 0 };",
+            "const BAD: u16 = if '*' { 42 } else { 0 };",
+            "const BAD: u16 = (1u8 && true) as u16 + 41;",
+            "const BAD: u16 = (true && '*') as u16 + 41;",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+            let error =
+                analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SemanticErrorKind::Execution(ExecutionError::BooleanOperandTypeMismatch)
+            );
+        }
+    }
+
+    #[test]
     fn evaluates_signed_constant_arithmetic_in_the_declared_type() {
         let module = Parser::new(
             "const A: isize = -4 + 3; const B: isize = 3 - 4; const C: isize = -3 * 3; const D: isize = 3 / -1; const E: isize = 1024 >> 4; const F: i8 = -8 | 3;",

@@ -2585,6 +2585,9 @@ typed results retain their existing bit representation. Character literals
 carry their `char` type through IR evaluation. Character comparisons use
 Unicode scalar ordering, and an integer initializer can use a character
 through an explicit cast. Byte literals carry `u8`.
+Constant IR Boolean instructions reject known integer and character operands
+when evaluating a condition, logical operand, or Boolean negation. Untyped
+resolver inputs remain available to the standalone IR interface.
 
 ### Typed integer comparisons in constant IR
 

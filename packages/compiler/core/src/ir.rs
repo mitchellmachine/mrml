@@ -54,6 +54,7 @@ pub enum ExecutionError {
     StackUnderflow,
     InvalidBranch,
     InvalidFinalStack,
+    BooleanOperandTypeMismatch,
     IntegerResultTypeMismatch,
     Arithmetic(ConstEvalError),
 }
@@ -338,8 +339,8 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     )?;
                 }
                 Instruction::BooleanNot => {
-                    let value = pop(&stack, &mut stack_len)?;
-                    push(&mut stack, &mut stack_len, value == 0)?;
+                    let value = pop_boolean(&stack, &mut stack_len)?;
+                    push(&mut stack, &mut stack_len, !value)?;
                 }
                 Instruction::SignedLiteralNegate(target, pointer_bits) => {
                     let magnitude = pop(&stack, &mut stack_len)?;
@@ -402,15 +403,15 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     push(&mut stack, &mut stack_len, value)?;
                 }
                 Instruction::NormalizeBool => {
-                    let value = pop(&stack, &mut stack_len)?;
-                    push(&mut stack, &mut stack_len, value != 0)?;
+                    let value = pop_boolean(&stack, &mut stack_len)?;
+                    push(&mut stack, &mut stack_len, value)?;
                 }
                 Instruction::Pop => {
                     pop(&stack, &mut stack_len)?;
                 }
                 Instruction::BranchIfFalse(target) => {
-                    let value = pop(&stack, &mut stack_len)?;
-                    if value == 0 {
+                    let value = pop_boolean(&stack, &mut stack_len)?;
+                    if !value {
                         validate_branch(program_counter, target, self.instruction_count)?;
                         push(&mut stack, &mut stack_len, false)?;
                         program_counter = target;
@@ -418,8 +419,8 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     }
                 }
                 Instruction::BranchIfTrue(target) => {
-                    let value = pop(&stack, &mut stack_len)?;
-                    if value != 0 {
+                    let value = pop_boolean(&stack, &mut stack_len)?;
+                    if value {
                         validate_branch(program_counter, target, self.instruction_count)?;
                         push(&mut stack, &mut stack_len, true)?;
                         program_counter = target;
@@ -427,8 +428,8 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     }
                 }
                 Instruction::JumpIfFalse(target) => {
-                    let value = pop(&stack, &mut stack_len)?;
-                    if value == 0 {
+                    let value = pop_boolean(&stack, &mut stack_len)?;
+                    if !value {
                         validate_branch(program_counter, target, self.instruction_count)?;
                         program_counter = target;
                         continue;
@@ -707,6 +708,17 @@ fn pop<const MAX_STACK: usize>(
     pop_typed(stack, length)?
         .bits_without_type()
         .map_err(ExecutionError::Arithmetic)
+}
+
+fn pop_boolean<const MAX_STACK: usize>(
+    stack: &[StackValue; MAX_STACK],
+    length: &mut usize,
+) -> Result<bool, ExecutionError> {
+    let value = pop_typed(stack, length)?;
+    match value.ty {
+        StackType::Boolean | StackType::Untyped => Ok(value.bits != 0),
+        _ => Err(ExecutionError::BooleanOperandTypeMismatch),
+    }
 }
 
 fn pop_typed<const MAX_STACK: usize>(
