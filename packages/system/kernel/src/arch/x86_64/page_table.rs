@@ -1572,9 +1572,12 @@ impl ActivePageTables {
         let end = start
             .checked_add(dma.reservation().bytes())
             .ok_or(PlatformMmioError::InvalidRange)?;
+        if end > 1 << 32 || end - start > 16 * PAGE_SIZE {
+            return Err(PlatformMmioError::CpuProtection);
+        }
         // SAFETY: caller holds the current BSP root and excludes cache
         // policy changes. The cache check reads registers, not DMA memory.
-        if !unsafe { super::platform_mmio::check_boot_dma_write_back(start..end) } {
+        if !unsafe { super::platform_mmio::check_boot_ram_write_back(start..end) } {
             return Err(PlatformMmioError::CpuProtection);
         }
         Ok(())
