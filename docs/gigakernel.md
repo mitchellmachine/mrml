@@ -586,9 +586,11 @@ check does not open the memory for writing or prove DMA exclusion.
 A separate read-only preflight checks both RAM slices in the expected
 active root. Each page must be identity-mapped supervisor RW/NX with no
 other mapping of its frame, and the planned ECAM slot and device ranges
-must still be vacant. This is a CPU page-table check, not proof of live
-cache type or DMA exclusion. Normal boot does not perform the split or
-open either reservation for this purpose yet.
+must still be vacant. The live BSP preflight additionally requires the
+expected paging controls and effective write-back cache type for every page
+of each exact slice. It reuses the bounded PAT/MTRR policy check and does not
+require the unreserved gap between slices to be write-back. This still does
+not prove DMA exclusion, authorize writes, or run on the normal boot path.
 
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real

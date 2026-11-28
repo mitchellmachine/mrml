@@ -186,6 +186,29 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
         self.check_vacant(active, expected_root)
     }
 
+    /// Read-only BSP preflight for both exact reserved slices and the vacant
+    /// ECAM branch. This does not establish ownership, exclude device DMA,
+    /// or permit either reservation to be initialized or published.
+    ///
+    /// # Safety
+    /// The caller must hold this root current at CPL0 on the BSP, with
+    /// interrupts and APs off. The loader must have retired stale firmware
+    /// translations. Active tables and CPU cache policy must remain stable
+    /// through any use of this observation.
+    pub unsafe fn check_live_table_backing(
+        &self,
+        reservation: &BootEcamTableReservation,
+        active: &ActivePageTables,
+        expected_root: PhysAddr,
+    ) -> Result<(), PlatformMmioError> {
+        // SAFETY: the caller holds the boot CPU and excludes policy changes.
+        unsafe { check_boot_mmio_cpu_policy()? };
+        self.check_active_table_backing(reservation, active, expected_root)?;
+        // The verified 4 KiB identity leaves select PAT index zero.
+        // SAFETY: the same BSP/cache-policy preconditions apply to both reads.
+        check_ecam_table_cache(reservation, |range| unsafe { check_boot_ram_write_back(range) })
+    }
+
     /// Verify that the exact boot root has an unused slot for a detached
     /// branch and no existing leaf or table frame in any planned ECAM range.
     /// No branch is allocated or published by this check.
@@ -1202,6 +1225,18 @@ fn validate_boot_mmio_cpu(
     Ok(())
 }
 
+fn check_ecam_table_cache(
+    reservation: &BootEcamTableReservation,
+    mut is_write_back: impl FnMut(core::ops::Range<u64>) -> bool,
+) -> Result<(), PlatformMmioError> {
+    for region in [reservation.region, reservation.supervisor] {
+        if !is_write_back(region.start().get()..region.end()) {
+            return Err(PlatformMmioError::CpuProtection);
+        }
+    }
+    Ok(())
+}
+
 const CACHE_WB: u8 = 6;
 const MAX_BOOT_VARIABLE_MTRRS: u8 = 16;
 const MTRR_ENABLE: u64 = 1 << 11;
@@ -1532,6 +1567,24 @@ mod tests {
                 PlatformMmioError::InvalidRange,
             );
         }
+    }
+
+    #[test]
+    fn ecam_cache_preflight_requires_both_exact_slices_but_not_the_gap() {
+        let reservation = BootEcamTableReservation {
+            region: MemoryRegion::new(PhysAddr::new(0x200000).unwrap(), 3, MemoryKind::BootHostTables).unwrap(),
+            supervisor: MemoryRegion::new(PhysAddr::new(0x204000).unwrap(), 2, MemoryKind::BootHostTables).unwrap(),
+        };
+        let check = |uncacheable| {
+            check_ecam_table_cache(&reservation, |physical| {
+                boot_ram_write_back(physical, 36, 0, 6, MTRR_ENABLE | 6, 1, |_| {
+                    (uncacheable, 0xf_ffff_f000 | MTRR_ENABLE)
+                })
+            })
+        };
+        assert_eq!(check(0x203000), Ok(()));
+        assert_eq!(check(0x202000), Err(PlatformMmioError::CpuProtection));
+        assert_eq!(check(0x205000), Err(PlatformMmioError::CpuProtection));
     }
 
     #[test]
