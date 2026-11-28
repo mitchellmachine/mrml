@@ -429,9 +429,13 @@ and never writes into any other branch. The strict v3 decoder can now
 capture its complete checked memory map for the monotonic allocator.
 Hosted tests use that map to reserve supervisor backing from free regions
 only; malformed handoff bytes leave the map scratch storage untouched.
-Normal boot does not call these paths yet. It still needs to establish
-live translations, write-back cache policy, exclusive access and DMA
-containment before any backing writes or VM entry.
+When the normal UEFI loader admits an owner-selected supervisor, it now
+reserves a separate 256-page host-table arena before ExitBootServices.
+The loader maps it supervisor-only, writable, and non-executable, then
+checks the final LoaderData extent and tags those pages non-Free in the
+strict v3 handoff. Unpinned boot does not reserve this arena. The tag is
+not proof of active translations, cache policy, or DMA containment. Normal
+kernel entry does not use the arena or start a VM yet.
 
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real

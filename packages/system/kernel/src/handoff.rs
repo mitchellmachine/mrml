@@ -503,6 +503,7 @@ pub struct BootHandoff {
     framebuffer: FramebufferInfo,
     region_count: usize,
     boot_dma: Option<MemoryRegion>,
+    boot_host_tables: Option<MemoryRegion>,
     madt_offset: usize,
     madt_length: usize,
     dma_acpi_lengths: Option<(usize, usize)>,
@@ -535,6 +536,12 @@ impl BootHandoff {
 
     pub const fn boot_dma(&self) -> Option<MemoryRegion> {
         self.boot_dma
+    }
+
+    /// Loader-reserved host table storage, not proof of a usable mapping,
+    /// zeroed contents, DMA isolation, or permission to change CR3.
+    pub const fn boot_host_tables(&self) -> Option<MemoryRegion> {
+        self.boot_host_tables
     }
 
     pub const fn framebuffer(&self) -> FramebufferInfo {
@@ -943,9 +950,21 @@ impl BootHandoff {
         let mut framebuffer_is_mmio = false;
         let mut retained_envelope_covered = envelope.is_none();
         let mut boot_dma = None;
+        let mut boot_host_tables = None;
         for record in regions {
             let region = decode_region_record(record)?;
             record_boot_dma(&mut boot_dma, region)?;
+            if region.kind() == MemoryKind::BootHostTables {
+                if !envelope_only
+                    || boot_host_tables.is_some()
+                    || region.start().get() == 0
+                    || region.pages() > 256
+                    || region.end() > (1 << 47)
+                {
+                    return Err(HandoffError::NonCanonical);
+                }
+                boot_host_tables = Some(region);
+            }
             let start = region.start().get();
             if start < previous_start {
                 return Err(HandoffError::InvalidMemoryMap(MemoryError::Unsorted));
@@ -1047,6 +1066,7 @@ impl BootHandoff {
             framebuffer,
             region_count,
             boot_dma,
+            boot_host_tables,
             madt_offset,
             madt_length,
             dma_acpi_lengths,
@@ -2626,6 +2646,7 @@ fn decode_kind(value: u8) -> Result<MemoryKind, HandoffError> {
         4 => Ok(MemoryKind::Acpi),
         5 => Ok(MemoryKind::Reserved),
         6 => Ok(MemoryKind::BootDma),
+        7 => Ok(MemoryKind::BootHostTables),
         _ => Err(HandoffError::NonCanonical),
     }
 }
