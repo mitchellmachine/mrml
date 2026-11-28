@@ -502,14 +502,28 @@ windows still need independent evidence.
 The expected list and exact ECAM windows can now be matched to an
 independently authenticated owner pin before use by the requester check.
 The versioned digest binds window geometry and each function's identity and
-remapper address. The kernel has no normal-boot source for that pin yet.
-Neither a matching pin nor a matching PCI scan proves live DMA exclusion.
+remapper address. Neither a matching pin nor a matching PCI scan proves
+live DMA exclusion.
 
 The same versioned bytes can now carry an owner PCI policy. The decoder
 checks the exact MCFG windows, bounded record counts, canonical order, and
 the independently supplied pin before copying any requester into the
-caller's storage. There is still no normal-boot policy transport or live
-register access enabled by this format.
+caller's storage. The optional `normal_boot_owner_pci` build profile
+embeds the approved file (`MRML_OWNER_PCI_POLICY_FILE`, absolute path) and
+its independently supplied SHA3-512 pin (`MRML_OWNER_PCI_POLICY_PIN_HEX`)
+in the release kernel. The trusted build and release process must obtain
+these inputs from the owner, not from the firmware scan. The authenticated
+normal boot then checks the pin and the firmware MCFG before the existing
+strict inventory check. The observation counterpart is
+`normal_boot_owner_pci_observed`; neither profile enables live PCI reads,
+arena writes or guest launch. The ordinary profile is unchanged.
+
+In enrolled QEMU, a signed kernel carrying a matching synthetic policy
+reported `OWNER-POLICY:CHECKED` before rejecting the explicitly scoped-only
+DMAR inventory. A separately signed build with a mismatching pin stopped at
+`OWNER-POLICY:REJECTED`, before the inventory check. These runs verify the
+normal boot policy check; they say
+nothing about live PCI identity, remapping state, or guest launch.
 
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
