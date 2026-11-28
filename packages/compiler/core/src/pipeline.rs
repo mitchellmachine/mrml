@@ -537,6 +537,39 @@ mod tests {
     }
 
     #[test]
+    fn scalar_constant_initializers_can_read_imported_values() {
+        let sources = [
+            concat!(
+                "use self::BASE as SEED; use crate::SEED as SECOND; ",
+                "const BASE: i32 = 40; const VALUE: i32 = SECOND + 2; ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+            ),
+            concat!(
+                "use self::BASE as SEED; const BASE: u8 = 40; const VALUE: u8 = SEED + 2; ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE as i32 }",
+            ),
+            concat!(
+                "use self::BASE as SEED; const BASE: bool = true; const FLAG: bool = SEED; ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+                "{ if FLAG { 42 } else { 0 } }",
+            ),
+        ];
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(control, "answer", format).unwrap();
+            for source in sources {
+                let object = compile(source, "answer", format).unwrap();
+                assert_eq!(object.bytes(), control.bytes(), "{source}");
+            }
+        }
+        let mismatched = concat!(
+            "use self::BASE as SEED; const BASE: i32 = 40; const VALUE: i8 = SEED + 2; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE as i32 }",
+        );
+        assert!(compile(mismatched, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
     fn chained_module_imports_resolve_forward_and_reject_cycles() {
         let source = concat!(
             "use crate::MIDDLE as FINAL; use self::BASE as MIDDLE; const BASE: i32 = 40; ",
