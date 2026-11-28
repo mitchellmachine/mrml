@@ -1258,6 +1258,7 @@ pub enum ParseErrorKind {
     UnsupportedStructDeclaration,
     UnsupportedEnumDeclaration,
     UnsupportedUsePath,
+    ExpectedUseSeparator,
     UnsupportedAttribute,
     UnsupportedAbi,
     ExpectedAttributeDelimiter,
@@ -4530,24 +4531,48 @@ impl<'source> Parser<'source> {
     }
 
     fn use_alias(&mut self) -> Result<UseAlias<'source>, ParseError> {
-        let root = self.take()?;
-        if !root.is_some_and(|token| matches!(token.text, "self" | "crate")) {
-            return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
-        }
-        self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
         let target = self.use_identifier()?;
         let as_keyword = self.take()?;
         if !as_keyword.is_some_and(|token| token.text == "as") {
             return Err(self.error(ParseErrorKind::UnsupportedUsePath, as_keyword));
         }
         let name = self.use_identifier()?;
-        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
         Ok(UseAlias {
             target: target.text,
             target_span: target.span,
             name: name.text,
             name_span: name.span,
         })
+    }
+
+    fn use_declaration<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        &mut self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    ) -> Result<(), ParseError> {
+        let root = self.take()?;
+        if !root.is_some_and(|token| matches!(token.text, "self" | "crate")) {
+            return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
+        }
+        self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+        let grouped = self.take_text("{")?.is_some();
+        loop {
+            if grouped && self.take_text("}")?.is_some() {
+                break;
+            }
+            if module.item_count == MAX_ITEMS {
+                let token = self.peek()?;
+                return Err(self.error(ParseErrorKind::TooManyItems, token));
+            }
+            let alias = self.use_alias()?;
+            module.items[module.item_count] = Some(Item::UseAlias(alias));
+            module.item_count += 1;
+            if !grouped || self.take_text("}")?.is_some() {
+                break;
+            }
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedUseSeparator)?;
+        }
+        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+        Ok(())
     }
 
     pub fn parse_module<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
@@ -4568,6 +4593,13 @@ impl<'source> Parser<'source> {
             let (no_mangle, naked, export_abi) = self.function_attributes()?;
             let public = self.take_text("pub")?.is_some();
             let keyword = self.take()?;
+            if keyword.is_some_and(|token| token.text == "use") {
+                if public || no_mangle || naked || export_abi.is_some() {
+                    return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
+                }
+                self.use_declaration(&mut module)?;
+                continue;
+            }
             if let Some(keyword) = keyword
                 && matches!(keyword.text, "struct" | "enum")
                 && !no_mangle
@@ -4716,12 +4748,6 @@ impl<'source> Parser<'source> {
                         }
                         _ => return Err(self.error(ParseErrorKind::ExpectedItem, qualifier)),
                     }
-                }
-                Some("use") if !public && !no_mangle && !naked && export_abi.is_none() => {
-                    Item::UseAlias(self.use_alias()?)
-                }
-                Some("use") => {
-                    return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
                 }
                 Some("static") if !no_mangle && !naked => Item::Static(self.const_item(public)?),
                 Some("trait") if !no_mangle && !naked => {
