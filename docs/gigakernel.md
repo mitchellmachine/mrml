@@ -596,6 +596,15 @@ shared detached builder with real UEFI table pages and emulated devices,
 not a production scratch reservation, live root modification, or DMA
 containment. Writable and no-mapping specimens stay on their separate paths.
 
+After the last successful passive read, the signed fixture checks the
+entire active subtree again, allows only the CPU's accessed bits to
+differ, and clears its top-level entry. The boot CPU invalidates every
+page in the former window and checks that no mapping of those device
+frames remains in its root before emitting the result. The table frames
+are retained until shutdown; this is not a general reclamation or
+multicore shootdown mechanism. It does not affect normal boot or the
+separately gated writable fixtures.
+
 The enrolled QEMU control without an IOMMU stopped at
 `HOST-DMA:INVENTORY-MISSING`. With the default QEMU 11.1.3 q35 machine and
 an emulated Intel IOMMU, the kernel received the copied inventory and

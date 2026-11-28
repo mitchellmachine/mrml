@@ -563,17 +563,8 @@ impl<S: PageTableStore> PageTableBuilder<S> {
         &mut self,
         mappings: [Option<Mapping>; 4],
     ) -> Result<(), PageTableBuildError> {
-        use super::Q35FixtureTopology::{Control, Isolated};
-        if ![
-            super::q35_fixture_probe_mappings(Control),
-            super::q35_fixture_probe_mappings(Isolated),
-            super::q35_fixture_bar_preflight_mappings(),
-        ].into_iter().any(|expected| expected.is_ok_and(|expected| expected == mappings)) {
-            return Err(PageTableBuildError::MappingMismatch);
-        }
+        let slot = q35_passive_fixture_slot(mappings)?;
         let iter = || mappings.into_iter().flatten();
-        let slot = iter().next().ok_or(PageTableBuildError::MappingMismatch)?
-            .virtual_start().pml4_index();
         let branch = self.prepare_detached_mmio_mappings(slot, iter)?;
         self.check_detached_mmio_mappings(slot, iter(), &branch)?;
         let entry = PageTableEntry::table(branch.pdpt, false).map_err(PageTableBuildError::Page)?;
@@ -588,13 +579,23 @@ impl<S: PageTableStore> PageTableBuilder<S> {
         mappings: impl Iterator<Item = Mapping> + Clone,
         branch: &DetachedBootEcamBranch,
     ) -> Result<(), PageTableBuildError> {
+        verify_vacant_boot_window_from_store(
+            &self.store, self.root, self.root, slot, mappings.clone(),
+        )?;
+        self.check_boot_mmio_subtree(slot, mappings, branch, 0)
+    }
+
+    fn check_boot_mmio_subtree(
+        &self,
+        slot: usize,
+        mappings: impl Iterator<Item = Mapping> + Clone,
+        branch: &DetachedBootMmioBranch,
+        accessed: u64,
+    ) -> Result<(), PageTableBuildError> {
         use PageTableBuildError::MappingMismatch;
         if branch.parent != self.root || branch.slot != slot {
             return Err(MappingMismatch);
         }
-        verify_vacant_boot_window_from_store(
-            &self.store, self.root, self.root, slot, mappings.clone(),
-        )?;
         const SLOT_BYTES: u64 = 1 << 39;
         let relative = |mapping: Mapping| mapping.virtual_start().get() & (SLOT_BYTES - 1);
         let start = relative(mappings.clone().next().ok_or(MappingMismatch)?);
@@ -629,7 +630,36 @@ impl<S: PageTableStore> PageTableBuilder<S> {
         };
         check_detached_mmio_table(
             &self.store, branch.pdpt, 3, 0, &(start..end), &expected_leaf, &table_outside_mmio,
+            accessed,
         )
+    }
+
+    fn retire_q35_passive(
+        &mut self,
+        mappings: [Option<Mapping>; 4],
+        mut invalidate: impl FnMut(Mapping) -> Result<(), PageTableBuildError>,
+    ) -> Result<(), PageTableBuildError> {
+        use PageTableBuildError::MappingMismatch;
+        const ACCESSED: u64 = 1 << 5;
+        let slot = q35_passive_fixture_slot(mappings)?;
+        let iter = || mappings.into_iter().flatten();
+        let entry = self.store.read(self.root, slot)?;
+        let pdpt = PhysAddr::new(entry & ADDRESS_MASK).map_err(|_| MappingMismatch)?;
+        if pdpt.get() == 0 || entry & !ACCESSED != PageTableEntry::table(pdpt, false)
+            .map_err(PageTableBuildError::Page)?.bits()
+        {
+            return Err(MappingMismatch);
+        }
+        let branch = DetachedBootMmioBranch { parent: self.root, slot, pdpt };
+        self.check_boot_mmio_subtree(slot, iter(), &branch, ACCESSED)?;
+        for mapping in iter() {
+            verify_read_only_mmio_from_store(&self.store, self.root, mapping)?;
+        }
+        self.store.write(self.root, slot, 0)?;
+        for mapping in iter() {
+            invalidate(mapping)?;
+        }
+        verify_vacant_boot_window_from_store(&self.store, self.root, self.root, slot, iter())
     }
 
     fn prepare_detached_mmio_mappings<I: Iterator<Item = Mapping>>(
@@ -1655,6 +1685,38 @@ impl ActivePageTables {
         verify_read_only_mmio_from_store(&IdentityMappedPageTables, self.root, mapping)
     }
 
+    /// Retire the exact passive Q35 mapping after its last read. Invalidate
+    /// each mapped page on this BSP. This does not reclaim table pages or
+    /// change any device state.
+    ///
+    /// # Safety
+    /// The signed fixture exclusively owns the loader's identity-mapped
+    /// hierarchy. No AP, guest, interrupt handler or later code may use the
+    /// window. The caller must halt on any error.
+    pub unsafe fn retire_q35_passive_fixture(
+        &self,
+        expected_root: PhysAddr,
+        mappings: [Option<Mapping>; 4],
+    ) -> Result<(), PageTableBuildError> {
+        if self.root != expected_root {
+            return Err(PageTableBuildError::MappingMismatch);
+        }
+        // SAFETY: the caller holds exclusive ownership of the loader root
+        // and its supervisor-writable identity mappings on this BSP.
+        let current = unsafe { Self::current()? };
+        if current.root != expected_root {
+            return Err(PageTableBuildError::MappingMismatch);
+        }
+        // SAFETY: current() checked IF; the caller also excludes CPU policy
+        // reconfiguration and any other users of the fixture hierarchy.
+        let cpu_policy = unsafe { super::check_boot_mmio_cpu_policy() };
+        if cpu_policy.is_err() {
+            return Err(PageTableBuildError::MappingMismatch);
+        }
+        PageTableBuilder::from_existing_root(IdentityMappedPageTables, expected_root)
+            .retire_q35_passive(mappings, invalidate_mapping)
+    }
+
     /// Scan the trusted boot root for any leaf or page-table frame in this
     /// physical range. This only checks current CPU page-table structure.
     pub fn verify_no_physical_mapping(
@@ -2019,6 +2081,19 @@ fn verify_ecam_table_backing_from_store(
     Ok(())
 }
 
+fn q35_passive_fixture_slot(mappings: [Option<Mapping>; 4]) -> Result<usize, PageTableBuildError> {
+    use super::Q35FixtureTopology::{Control, Isolated};
+    use PageTableBuildError::MappingMismatch;
+    if ![
+        super::q35_fixture_probe_mappings(Control),
+        super::q35_fixture_probe_mappings(Isolated),
+        super::q35_fixture_bar_preflight_mappings(),
+    ].into_iter().any(|expected| expected.is_ok_and(|expected| expected == mappings)) {
+        return Err(MappingMismatch);
+    }
+    Ok(mappings[0].ok_or(MappingMismatch)?.virtual_start().pml4_index())
+}
+
 fn check_detached_mmio_table(
     store: &impl PageTableStore,
     table: PhysAddr,
@@ -2027,6 +2102,7 @@ fn check_detached_mmio_table(
     range: &core::ops::Range<u64>,
     expected_leaf: &impl Fn(u64) -> Result<u64, PageTableBuildError>,
     table_outside_mmio: &impl Fn(PhysAddr) -> bool,
+    accessed: u64,
 ) -> Result<(), PageTableBuildError> {
     use PageTableBuildError::{MappingMismatch, PhysicalAlias};
     if !table_outside_mmio(table) {
@@ -2041,18 +2117,18 @@ fn check_detached_mmio_table(
                 return Err(MappingMismatch);
             }
         } else if level == 1 {
-            if entry != expected_leaf(start)? {
+            if entry & !accessed != expected_leaf(start)? {
                 return Err(MappingMismatch);
             }
         } else {
             let child = PhysAddr::new(entry & ADDRESS_MASK).map_err(|_| MappingMismatch)?;
-            if child.get() == 0 || entry != PageTableEntry::table(child, false)
+            if child.get() == 0 || entry & !accessed != PageTableEntry::table(child, false)
                 .map_err(PageTableBuildError::Page)?.bits()
             {
                 return Err(MappingMismatch);
             }
             check_detached_mmio_table(
-                store, child, level - 1, start, range, expected_leaf, table_outside_mmio,
+                store, child, level - 1, start, range, expected_leaf, table_outside_mmio, accessed,
             )?;
         }
     }
@@ -3471,6 +3547,55 @@ mod tests {
         }
         assert_eq!(builder.install_q35_passive_fixture(passive), Err(PageTableBuildError::Storage));
         assert_eq!(builder.store().pages[0], before);
+    }
+
+    #[test]
+    fn q35_passive_retirement_preserves_scratch_and_rejects_unexpected_entries() {
+        let mappings = super::super::q35_fixture_bar_preflight_mappings().unwrap();
+        let first = mappings[0].unwrap().virtual_start();
+        let slot = first.pml4_index();
+        let scratch = VirtAddr::new(super::super::BOOT_DMA_VIRTUAL_START).unwrap();
+        let mut builder =
+            PageTableBuilder::new(Tables { pages: [[0; 512]; 8], used: 0 }).unwrap();
+        let root = builder.root();
+        builder.map_page(
+            scratch, PhysAddr::new(0x20_0000).unwrap(), PagePermissions::KERNEL_READ_WRITE,
+        ).unwrap();
+        let scratch_before = active_leaf_from_store(builder.store(), root, scratch).unwrap();
+        builder.install_q35_passive_fixture(mappings).unwrap();
+        let parent = builder.store.read(root, slot).unwrap();
+        let parent = parent | (1 << 5);
+        builder.store.write(root, slot, parent).unwrap();
+        let pdpt = PhysAddr::new(parent & ADDRESS_MASK).unwrap();
+        let address = first.pdpt_index();
+        let link = builder.store.read(pdpt, address).unwrap();
+        builder.store.write(pdpt, address, link | (1 << 5)).unwrap();
+        let directory = PhysAddr::new(link & ADDRESS_MASK).unwrap();
+        let link = builder.store.read(directory, first.directory_index()).unwrap();
+        let table = PhysAddr::new(link & ADDRESS_MASK).unwrap();
+        let index = first.table_index();
+        let leaf = builder.store.read(table, index).unwrap() | (1 << 5);
+        builder.store.write(table, index, leaf | (1 << 6)).unwrap();
+        assert_eq!(
+            builder.retire_q35_passive(mappings, |_| panic!("invalidated before validation")),
+            Err(PageTableBuildError::MappingMismatch)
+        );
+        assert_eq!(builder.store.read(root, slot), Ok(parent));
+        builder.store.write(table, index, leaf).unwrap();
+        let mut remaining = mappings.into_iter().flatten();
+        builder.retire_q35_passive(mappings, |mapping| {
+            assert_eq!(remaining.next(), Some(mapping));
+            Ok(())
+        }).unwrap();
+        assert_eq!(remaining.next(), None);
+        assert_eq!(builder.store.read(root, slot), Ok(0));
+        assert_eq!(active_leaf_from_store(builder.store(), root, first).unwrap(), None);
+        assert_eq!(active_leaf_from_store(builder.store(), root, scratch).unwrap(), scratch_before);
+        assert_eq!(builder.store.read(table, index), Ok(leaf));
+        assert_eq!(
+            builder.retire_q35_passive(mappings, |_| panic!("already retired")),
+            Err(PageTableBuildError::MappingMismatch)
+        );
     }
 
     #[test]

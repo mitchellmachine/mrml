@@ -4529,6 +4529,7 @@ unsafe fn run_bringup(
             unsafe {
                 native_fat32_probe::dma_fixture_register_snapshot(
                     mappings, matches!(release, 0xa7 | 0xa8), release == 0xa9, boot_bar,
+                    (!writable_fixture).then_some((&active, dma.root())),
                     (release == 0xa8).then_some((&active, dma, dmar, accepted)),
                 )
             };

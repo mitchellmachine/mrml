@@ -201,6 +201,7 @@ pub(super) unsafe fn dma_fixture_register_snapshot(
     shutdown: bool,
     bar_preflight: bool,
     boot_bar: Option<u64>,
+    passive_retirement: Option<(&ActivePageTables, PhysAddr)>,
     cold: Option<(
         &ActivePageTables,
         &mrml_kernel::arch::x86_64::InitializedBootDma,
@@ -429,6 +430,15 @@ pub(super) unsafe fn dma_fixture_register_snapshot(
     } else {
         (0u16, 0u16)
     };
+    if let Some((active, root)) = passive_retirement {
+        // SAFETY: the signed fixture's sole boot CPU owns this loader root.
+        // All valid passive reads have completed, and only copied scalars
+        // are used below. The caller halts rather than launching services.
+        if unsafe { active.retire_q35_passive_fixture(root, mappings) }.is_err() {
+            trace(0xdb);
+            return;
+        }
+    }
     for bytes in [
         &version.to_le_bytes()[..],
         &cap.to_le_bytes(),
