@@ -1644,6 +1644,7 @@ impl ActivePageTables {
         &self,
         expected_root: PhysAddr,
         expected_idt: VirtAddr,
+        expected_frame: PhysAddr,
     ) -> Result<(), PageTableBuildError> {
         let mut idtr = [0u8; 10];
         // SAFETY: SIDT writes the ten-byte long-mode descriptor into this buffer.
@@ -1651,7 +1652,7 @@ impl ActivePageTables {
             asm!("sidt [{}]", in(reg) idtr.as_mut_ptr(), options(nostack, preserves_flags));
         }
         verify_boot_idt_from_store(
-            &IdentityMappedPageTables, self.root, expected_root, expected_idt, idtr,
+            &IdentityMappedPageTables, self.root, expected_root, expected_idt, expected_frame, idtr,
         )
     }
 
@@ -2231,6 +2232,7 @@ fn verify_boot_idt_from_store(
     root: PhysAddr,
     expected_root: PhysAddr,
     expected_idt: VirtAddr,
+    expected_frame: PhysAddr,
     idtr: [u8; 10],
 ) -> Result<(), PageTableBuildError> {
     let limit = u16::from_le_bytes([idtr[0], idtr[1]]);
@@ -2243,9 +2245,7 @@ fn verify_boot_idt_from_store(
     {
         return Err(PageTableBuildError::MappingMismatch);
     }
-    let leaf = active_leaf_from_store(store, root, expected_idt)?
-        .ok_or(PageTableBuildError::MappingMismatch)?;
-    let mapping = Mapping::new(expected_idt, leaf.physical(), 1, PagePermissions::KERNEL_READ_WRITE)
+    let mapping = Mapping::new(expected_idt, expected_frame, 1, PagePermissions::KERNEL_READ_WRITE)
         .map_err(|_| PageTableBuildError::MappingMismatch)?;
     verify_exclusive_mapping_from_store(store, root, mapping)
 }
@@ -3588,7 +3588,7 @@ mod tests {
         idtr[..2].copy_from_slice(&4095u16.to_le_bytes());
         idtr[2..].copy_from_slice(&idt.get().to_le_bytes());
         let check = |builder: &PageTableBuilder<Tables>, expected_root, idtr| {
-            verify_boot_idt_from_store(builder.store(), root, expected_root, idt, idtr)
+            verify_boot_idt_from_store(builder.store(), root, expected_root, idt, frame, idtr)
         };
         let mismatch = Err(PageTableBuildError::MappingMismatch);
         assert_eq!(check(&builder, root, idtr), mismatch);
@@ -3598,6 +3598,8 @@ mod tests {
         builder.protect(initial, PagePermissions::KERNEL_READ_WRITE).unwrap();
         assert_eq!(check(&builder, root, idtr), Ok(()));
         assert_eq!(check(&builder, frame, idtr), mismatch);
+        let wrong_frame = PhysAddr::new(frame.get() + PAGE_SIZE).unwrap();
+        assert_eq!(verify_boot_idt_from_store(builder.store(), root, root, idt, wrong_frame, idtr), mismatch);
         for index in [0, 2] {
             let mut changed = idtr;
             changed[index] ^= 1;
