@@ -39,16 +39,35 @@ mod tests {
     }
 
     #[test]
-    fn rejects_forward_references_and_unsupported_types() {
-        let forward = Parser::new("const A: usize = B; const B: usize = 1;")
-            .parse_module::<4, 2>()
-            .unwrap();
-        let error = analyze_constants::<4, 8, 4, 2>(&forward, TargetLayout::X86_64).unwrap_err();
-        assert_eq!(
-            error.kind,
-            SemanticErrorKind::Execution(ExecutionError::UnknownConstant)
-        );
+    fn resolves_direct_forward_constant_dependencies_in_source_order() {
+        let source = "const FIRST: usize = self::SECOND; const SECOND: usize = LAST; \
+            const BASE: usize = 40; const LAST: usize = BASE + 2; \
+            const DOWNSTREAM: usize = FIRST + 1;";
+        let module = Parser::new(source).parse_module::<6, 2>().unwrap();
+        let table = analyze_constants::<6, 16, 6, 2>(&module, TargetLayout::X86_64).unwrap();
+        for (entry, (name, value)) in table.constants().iter().zip([
+            ("FIRST", 42),
+            ("SECOND", 42),
+            ("BASE", 40),
+            ("LAST", 42),
+            ("DOWNSTREAM", 43),
+        ]) {
+            let entry = entry.unwrap();
+            assert_eq!((entry.name, entry.value), (name, value));
+        }
+        assert_eq!(table.len(), 5);
+        let error = analyze_constants::<2, 16, 6, 2>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::TooManyConstants);
 
+        let cycle = Parser::new("const A: usize = B; const B: usize = A;")
+            .parse_module::<2, 2>()
+            .unwrap();
+        let error = analyze_constants::<2, 8, 2, 2>(&cycle, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::CyclicConstant);
+    }
+
+    #[test]
+    fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()
             .unwrap();
