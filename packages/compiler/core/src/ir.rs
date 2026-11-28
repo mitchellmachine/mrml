@@ -370,7 +370,36 @@ fn evaluate_stack_binary(
     right: StackValue,
     pointer_bits: u8,
 ) -> Result<StackValue, ConstEvalError> {
-    let operand_type = left.ty.integer().or(right.ty.integer());
+    let left_type = left.ty.integer();
+    if operator == BinaryOperator::ShiftRight
+        && let Some(ty) = left_type
+            .or_else(|| matches!(left.ty, StackType::NegatedLiteral).then_some(IntegerType::I32))
+    {
+        let distance = match right.ty {
+            StackType::Integer(ty) => integer_operand(right, ty, pointer_bits)?,
+            StackType::Boolean => return Err(ConstEvalError::InvalidCast),
+            StackType::NegatedLiteral if right.bits != 0 => {
+                return Err(ConstEvalError::InvalidShift);
+            }
+            StackType::NegatedLiteral | StackType::Untyped => right.bits,
+        };
+        let width = ty.bits(pointer_bits).ok_or(ConstEvalError::InvalidCast)?;
+        if distance >= u128::from(width) {
+            return Err(ConstEvalError::InvalidShift);
+        }
+        let left = integer_operand(left, ty, pointer_bits)?;
+        let bits = if ty.is_signed() {
+            ((left as i128) >> distance) as u128
+        } else {
+            left >> distance
+        };
+        return Ok(StackValue {
+            bits,
+            ty: StackType::Integer(ty),
+        });
+    }
+
+    let operand_type = left_type.or(right.ty.integer());
     let signed_default = matches!(
         (left.ty, right.ty),
         (StackType::NegatedLiteral, _) | (_, StackType::NegatedLiteral)
@@ -890,7 +919,12 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
             } => {
                 let operand_type =
                     expected_type.filter(|_| uses_checked_integer_arithmetic(operator));
-                self.lower_with_expected_integer(left, depth + 1, operand_type, true)?;
+                let left_type = if operator == BinaryOperator::ShiftRight {
+                    expected_type
+                } else {
+                    operand_type
+                };
+                self.lower_with_expected_integer(left, depth + 1, left_type, true)?;
                 self.lower_with_expected_integer(right, depth + 1, operand_type, true)?;
                 self.push(Instruction::Binary(operator), expression.span)?;
             }
@@ -1493,6 +1527,55 @@ mod tests {
                     "{source}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn constant_right_shift_uses_the_left_integer_type() {
+        for (source, expected) in [
+            ("-8 >> 2", Ok(-2i128 as u128)),
+            ("-8i32 >> 2", Ok(-2i128 as u128)),
+            ("-128i8 >> 7u16", Ok(-1i128 as u128)),
+            ("i128::MIN >> 127u16", Ok(-1i128 as u128)),
+            ("-8i32 >> -0", Ok(-8i128 as u128)),
+            ("u8::MAX >> 7u128", Ok(1)),
+            ("(-8i8 >> 2) + 1", Ok(-1i128 as u128)),
+            ("1i8 >> 8", Err(ConstEvalError::InvalidShift)),
+            ("-8i8 >> -1", Err(ConstEvalError::InvalidShift)),
+            ("-8i8 >> -1i8", Err(ConstEvalError::InvalidShift)),
+            ("-8 >> 32", Err(ConstEvalError::InvalidShift)),
+            ("1u8 >> 4294967296u128", Err(ConstEvalError::InvalidShift)),
+            ("1i8 >> true", Err(ConstEvalError::InvalidCast)),
+        ] {
+            assert_eq!(
+                execute(source),
+                expected.map_err(ExecutionError::Arithmetic),
+                "{source}"
+            );
+        }
+
+        let tree = ExpressionParser::<16>::new("1isize >> 32").parse().unwrap();
+        let narrow = lower_expression_with_pointer_bits::<32, 16>(&tree, 32).unwrap();
+        let wide = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
+        assert_eq!(
+            narrow.execute::<_, 16>(&NoConstants),
+            Err(ExecutionError::Arithmetic(ConstEvalError::InvalidShift))
+        );
+        assert_eq!(wide.execute::<_, 16>(&NoConstants), Ok(0));
+
+        for (source, expected) in [
+            ("-8 >> 2u16", Ok(-2i128 as u128)),
+            ("1 >> 8", Err(ConstEvalError::InvalidShift)),
+        ] {
+            let tree = ExpressionParser::<16>::new(source).parse().unwrap();
+            let program =
+                lower_expression_with_expected_integer::<32, 16>(&tree, 64, Some(IntegerType::I8))
+                    .unwrap();
+            assert_eq!(
+                program.execute::<_, 16>(&NoConstants),
+                expected.map_err(ExecutionError::Arithmetic),
+                "{source}"
+            );
         }
     }
 

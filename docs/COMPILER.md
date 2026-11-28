@@ -2559,6 +2559,13 @@ default to `i32` when neither operand supplies an integer type. The default
 has the same 32-bit range on both target pointer widths. An explicit or
 declared integer type takes precedence.
 
+A constant right shift retains the left operand's type. It extends the sign
+for signed values and shifts in zeros for unsigned values. A declared result
+type can supply the left operand's type, and a directly negated unsuffixed
+left operand defaults to `i32` when no type is available. The shift distance
+may have its own integer type and must be nonnegative and smaller than the
+left operand's width, including the target width for `isize` and `usize`.
+
 Integer casts in constant IR first interpret integer values using the source
 type's width and signedness, including the target width of `isize` and `usize`.
 This preserves sign extension when widening negative values from primitive
