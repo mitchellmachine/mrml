@@ -211,7 +211,7 @@ pub fn analyze_constants<
             }
             Item::UseAlias(alias) => {
                 let targets = module.import_targets(item_index);
-                if targets.value.is_none() && targets.type_alias.is_none() {
+                if targets.value.is_none() && targets.type_index.is_none() {
                     let kind = if module.value_name(alias.target).is_none() {
                         SemanticErrorKind::CyclicImport
                     } else {
@@ -222,7 +222,7 @@ pub fn analyze_constants<
                         span: alias.target_span,
                     });
                 }
-                if targets.type_alias.is_some() && crate::parser::is_primitive_type_name(alias.name)
+                if targets.type_index.is_some() && crate::parser::is_primitive_type_name(alias.name)
                 {
                     return Err(SemanticError {
                         kind: SemanticErrorKind::PrimitiveTypeImportShadow,
@@ -230,7 +230,7 @@ pub fn analyze_constants<
                     });
                 }
                 let namespaces = (u8::from(targets.value.is_some()) * VALUE_NAMESPACE)
-                    | (u8::from(targets.type_alias.is_some()) * TYPE_NAMESPACE);
+                    | (u8::from(targets.type_index.is_some()) * TYPE_NAMESPACE);
                 (alias.name, alias.name_span, namespaces)
             }
             Item::TraitImplementation(_) => continue,
@@ -401,24 +401,13 @@ pub(crate) fn resolve_module_type_name<
         if !qualified && is_primitive(identifier) {
             return Ok(ResolvedSourceType::Scalar(identifier));
         }
-        if let Some(structure) = module
-            .items()
-            .iter()
-            .enumerate()
-            .find_map(|(index, item)| match item {
-                Some(Item::Struct(declaration)) if declaration.name == identifier => {
-                    Some(ResolvedSourceType::Struct { index, declaration })
-                }
-                _ => None,
-            })
-        {
-            return Ok(structure);
+        match module.type_item(identifier) {
+            Some((index, Item::Struct(declaration))) => {
+                return Ok(ResolvedSourceType::Struct { index, declaration });
+            }
+            Some((_, Item::TypeAlias(alias))) => name = alias.target.text,
+            _ => return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget),
         }
-        name = module
-            .type_alias(identifier)
-            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?
-            .target
-            .text;
     }
     Err(SemanticErrorKind::CyclicTypeAlias)
 }

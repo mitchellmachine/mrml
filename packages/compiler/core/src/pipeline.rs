@@ -283,10 +283,10 @@ impl CompileError {
                 "name already defined in this namespace"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
-                "expected a local function, constant, static, or type alias as import target"
+                "expected a local function, constant, static, type alias, or struct as import target"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::PrimitiveTypeImportShadow) => {
-                "importing a type alias under a primitive type name is unsupported"
+                "importing a type under a primitive type name is unsupported"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicImport) => {
                 "cycle in local import aliases"
@@ -871,6 +871,70 @@ mod tests {
             let span = error.span.unwrap();
             assert_eq!(&source[span.start..span.end], "Alias");
         }
+    }
+
+    #[test]
+    fn struct_imports_keep_type_and_constructor_names() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const BRACED: &str = concat!(
+            "struct Label { code: u8 } const VALUE: i32 = 42; ",
+            "use self::Label as Tag; use self::VALUE as Tag; ",
+            "struct Holder { label: Tag } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { Tag }",
+        );
+        const FORWARD: &str = concat!(
+            "use crate::Middle as Tail; use self::Marker as Middle; ",
+            "struct Holder(Tail); struct Marker; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "answer", format).unwrap();
+            for source in [BRACED, FORWARD] {
+                assert_eq!(
+                    compile(source, "answer", format).unwrap().bytes(),
+                    control.bytes()
+                );
+            }
+        }
+
+        for source in [
+            "struct Marker; use self::Marker as Tag; const Tag: i32 = 42;",
+            "struct Marker(); use self::Marker as Tag; const Tag: i32 = 42;",
+            "struct Label {} use self::Label as Tag; type Tag = u8;",
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition)
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], "Tag");
+        }
+
+        let constructor_value = concat!(
+            "struct Marker; use self::Marker as Tag; ",
+            "const VALUE: i32 = if false { Tag } else { 42 };",
+        );
+        let error = compile(constructor_value, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::UnresolvedConstantName)
+        );
+
+        const OVERLAP: &str = concat!(
+            "struct r#type; use self::r#type as Tag; trait Tagged {} ",
+            "impl Tagged for r#type {} impl Tagged for Tag {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(OVERLAP, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            CompileErrorKind::TraitImplementation(error)
+                if error.kind
+                    == crate::SourceTraitImplementationErrorKind::Goal(
+                        crate::TraitGoalError::OverlappingImplementation
+                    )
+        ));
     }
 
     #[test]

@@ -1284,7 +1284,7 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ImportTargets<'source> {
     pub(crate) value: Option<&'source str>,
-    pub(crate) type_alias: Option<&'source str>,
+    pub(crate) type_index: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1321,11 +1321,11 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         self.import_targets[item_index]
     }
 
-    fn imported_name(
+    fn imported_target<T>(
         &self,
         name: &str,
-        target: impl Fn(ImportTargets<'source>) -> Option<&'source str>,
-    ) -> Option<&'source str> {
+        target: impl Fn(ImportTargets<'source>) -> Option<T>,
+    ) -> Option<T> {
         self.items()
             .iter()
             .zip(self.import_targets.iter().copied())
@@ -1335,18 +1335,19 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             })
     }
 
-    fn declared_type_alias(&self, name: &str) -> Option<&TypeAlias<'source>> {
-        self.items().iter().flatten().find_map(|item| match item {
-            Item::TypeAlias(alias) if alias.name == name => Some(alias),
-            _ => None,
+    fn declared_type_index(&self, name: &str) -> Option<usize> {
+        self.items().iter().position(|item| match item {
+            Some(Item::TypeAlias(alias)) => alias.name == name,
+            Some(Item::Struct(declaration)) => declaration.name == name,
+            _ => false,
         })
     }
 
-    pub(crate) fn type_alias(&self, name: &str) -> Option<&TypeAlias<'source>> {
-        self.declared_type_alias(name).or_else(|| {
-            let name = self.imported_name(name, |targets| targets.type_alias)?;
-            self.declared_type_alias(name)
-        })
+    pub(crate) fn type_item(&self, name: &str) -> Option<(usize, &Item<'source, MAX_PARAMETERS>)> {
+        let index = self
+            .declared_type_index(name)
+            .or_else(|| self.imported_target(name, |targets| targets.type_index))?;
+        Some((index, self.items[index].as_ref()?))
     }
 
     fn resolve_import_targets(&mut self) {
@@ -1358,19 +1359,26 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     continue;
                 };
                 let previous = self.import_targets[index];
+                let direct_type = self.declared_type_index(alias.target);
+                let constructor = direct_type.and_then(|index| match &self.items[index] {
+                    Some(Item::Struct(declaration)) if declaration.has_value_constructor => {
+                        Some(declaration.name)
+                    }
+                    _ => None,
+                });
                 let current = ImportTargets {
+                    // Constructor names participate in import binding and duplicate checks.
+                    // The scalar evaluator still only looks up functions, constants, and statics.
                     value: previous.value.or_else(|| {
                         self.declares_value(alias.target)
                             .then_some(alias.target)
-                            .or_else(|| self.imported_name(alias.target, |targets| targets.value))
+                            .or(constructor)
+                            .or_else(|| self.imported_target(alias.target, |targets| targets.value))
                     }),
-                    type_alias: previous.type_alias.or_else(|| {
-                        self.declared_type_alias(alias.target)
-                            .map(|declaration| declaration.name)
-                            .or_else(|| {
-                                self.imported_name(alias.target, |targets| targets.type_alias)
-                            })
-                    }),
+                    type_index: previous
+                        .type_index
+                        .or(direct_type)
+                        .or_else(|| self.imported_target(alias.target, |targets| targets.type_index)),
                 };
                 changed |= current != previous;
                 self.import_targets[index] = current;
@@ -1399,7 +1407,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         if self.declares_value(name) {
             return Some(name);
         }
-        if let Some(target) = self.imported_name(name, |targets| targets.value) {
+        if let Some(target) = self.imported_target(name, |targets| targets.value) {
             return Some(target);
         }
         // Retain the unresolved path for missing-target and cycle diagnostics.

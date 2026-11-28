@@ -101,11 +101,12 @@ research.
 
 The experimental source pipeline supports private `use self::name as alias;`
 and `use crate::name as alias;` declarations for functions, constants,
-statics, and type aliases in its flat module. Each import binds in the
+statics, type aliases, and structs in its flat module. Each import binds in the
 namespaces of its target. A type binding can share a name with a value
 binding, and duplicate definitions are checked within each namespace.
 Functions and constants use the original declaration through either name.
-Imported type aliases retain their underlying type identity. Imports produce
+Imported structs and type aliases retain their underlying type identity.
+Tuple and unit struct imports also bind their constructor names. Imports produce
 no object symbols. Local aliases can target another import declared before
 or after them. Resolution is bounded by the item count and diagnoses cycles.
 Importing traits or shadowing primitive type names with type imports is outside
@@ -203,8 +204,8 @@ by value and reports the field type that closes the cycle. A type alias to a
 local struct retains the original struct identity in fields and trait
 implementations, including through a local import of the alias. Named field
 identifiers must be unique. The parser accepts the flat visibility forms on
-fields and preserves their source order and type spans. Generic structs,
-struct imports, and runtime construction remain outside this subset.
+fields and preserves their source order and type spans. Generic structs
+and runtime construction remain outside this subset.
 
 ## Post-Rust-2024 gap analysis
 
