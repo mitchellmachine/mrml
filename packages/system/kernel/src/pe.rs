@@ -502,6 +502,35 @@ impl<'a> PeImage<'a> {
             characteristics: u32::from_le_bytes(record[36..40].try_into().unwrap()),
         })
     }
+    const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
+
+    /// Check the linked PE entry landing instruction, not the presence of
+    /// ENDBR64 somewhere in the image. This proves neither coverage of
+    /// other indirect targets nor processor IBT or shadow-stack enforcement.
+    pub fn has_ibt_entry(&self) -> bool {
+        for index in 0..self.section_count() {
+            let Ok(section) = self.section(index) else { return false };
+            if !section.executable() || section.writable() {
+                continue;
+            }
+            let Some(offset) = self.entry_rva().checked_sub(section.virtual_address()) else {
+                continue;
+            };
+            let Ok(data) = self.section_data(section) else { return false };
+            if data.get(offset as usize..).is_some_and(|tail| tail.starts_with(&Self::ENDBR64)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Recheck the execution bytes after any load-time fixups.
+    pub fn has_materialized_ibt_entry(&self, image: &[u8]) -> bool {
+        image.len() == self.image_size() as usize
+            && image.get(self.entry_rva() as usize..)
+                .is_some_and(|tail| tail.starts_with(&Self::ENDBR64))
+    }
+
     pub fn section_data(&self, section: PeSection) -> Result<&'a [u8], PeError> {
         let start = section.file_offset as usize;
         let end = start
@@ -709,6 +738,30 @@ pub(crate) mod tests {
         pe[0x404..0x408].copy_from_slice(&12u32.to_le_bytes());
         pe[0x408..0x40a].copy_from_slice(&0xa000u16.to_le_bytes());
         pe
+    }
+
+    #[test]
+    fn ibt_landing_pad_must_start_at_the_exact_linked_entry() {
+        let mut pe = valid_pe();
+        let endbr64 = [0xf3, 0x0f, 0x1e, 0xfa];
+        pe[0x204..0x208].copy_from_slice(&endbr64);
+        assert!(!PeImage::parse(&pe).unwrap().has_ibt_entry());
+        pe[0x200..0x204].copy_from_slice(&endbr64);
+        assert!(PeImage::parse(&pe).unwrap().has_ibt_entry());
+        {
+            let image = PeImage::parse(&pe).unwrap();
+            let mut loaded = [0; 8192];
+            image.materialize(&mut loaded).unwrap();
+            assert!(image.has_materialized_ibt_entry(&loaded));
+            assert!(!image.has_materialized_ibt_entry(&loaded[..8191]));
+            loaded[0x1000] ^= 1;
+            assert!(!image.has_materialized_ibt_entry(&loaded));
+        }
+        pe[0x200 + 3] = 0xfb; // ENDBR32 is not a 64-bit landing pad.
+        assert!(!PeImage::parse(&pe).unwrap().has_ibt_entry());
+        pe[0x98 + 16..0x98 + 20].copy_from_slice(&0x11feu32.to_le_bytes());
+        pe[0x3fe..].copy_from_slice(&endbr64[..2]);
+        assert!(!PeImage::parse(&pe).unwrap().has_ibt_entry());
     }
 
     #[test]

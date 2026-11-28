@@ -895,6 +895,13 @@ unsafe fn boot(
             )
             .map_err(|_| LOAD_ERROR)?
     };
+    #[cfg(feature = "kernel-ibt-entry-check")]
+    {
+        trace.at("verify linked kernel IBT entry");
+        if !verified.image().has_ibt_entry() {
+            return Err(LOAD_ERROR);
+        }
+    }
     loader_trace(0xa1);
     if verified.image().image_size() == 0 {
         return Err(LOAD_ERROR);
@@ -921,6 +928,18 @@ unsafe fn boot(
         .image()
         .materialize_at(image_destination, image_address)
         .map_err(|_| LOAD_ERROR)?;
+    #[cfg(feature = "kernel-ibt-entry-check")]
+    {
+        trace.at("verify materialized kernel IBT entry");
+        if !verified.image().has_materialized_ibt_entry(image_destination) {
+            return Err(LOAD_ERROR);
+        }
+        let cet = mrml_kernel::arch::x86_64::CetCapabilities::current();
+        trace.line(format_args!(
+            "Kernel IBT landing pad checked; CPU advertises IBT={} shadow-stack={}; enforcement not enabled by this check",
+            cet.indirect_branch_tracking, cet.shadow_stack
+        ));
+    }
     loader_trace(0xa2);
     trace.at("load service from boot volume");
     let service_file = unsafe {

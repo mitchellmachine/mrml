@@ -766,6 +766,39 @@ See [UEFI and Chromebook evidence](platform/UEFI_BOOT_MANAGEMENT.md#read-only-xh
 and the [roadmap](ROADMAP.md#current-priority) for implementation detail and
 current gates.
 
+## Experimental CET and IBT build
+
+The opt-in UEFI loader profile `package_boot_normal_ibt_check` requires
+`ENDBR64` at the authenticated kernel PE's exact entry point and verifies it
+again after materialization and relocations. The profile separately reports
+the boot CPU's IBT and shadow-stack feature bits. It does not set CR4.CET
+or program supervisor or guest CET state. The ordinary loader profile is
+unchanged.
+
+Oracle 5.1 (`8fc6d5e72fbf92a69b40d7d5382b9e58ce6decf3`) was used for an
+experimental Gigakernel UEFI release build on Arch. The packaged Linux
+compiler does not ship UEFI libraries. Rebuild the UEFI `core`, `alloc`,
+and `compiler_builtins` with that compiler, using
+`-Zcf-protection=branch -Cembed-bitcode=yes` for the target libraries
+and explicit `-Zcf-protection=branch` for the Gigakernel build. Use an
+isolated sysroot and keep the standard release ThinLTO settings. The
+linked Oracle image emitted `ENDBR64` at RVA `0x90a0` and measured
+48,128 bytes versus 47,616 bytes for the baseline. Both mapped to
+61,440 bytes. The ordinary build does not require Oracle 5.1.
+
+In QEMU 11.1.3 q35/TCG, the opt-in loader accepted the Oracle kernel
+after both checks, and rejected a separately signed baseline kernel
+before allocating or materializing it. The emulator's `max` CPU model
+advertised neither CET feature in this run. Oracle PE SHA-256:
+`db1608f8b0af141aa274ee48f39b67216b3db9eb988c1ab161600ba758d4e78b`.
+
+An entry landing pad is not an audit of all indirect targets or evidence
+that a processor enforces IBT. Before enforcing CET, separately verify
+handwritten transition targets and exception entry, provide supervisor
+shadow-stack backing and restore state, and verify the VM entry/exit
+policy on a CET-capable test machine. See the
+[Intel architecture manuals](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+
 ## Historical evidence
 
 The [full dated engineering ledger](https://github.com/mitchellmachine/mrml/blob/0d898ca0cb8efe215c23413d6928ed85232e6531/docs/GIGAKERNEL.md)
