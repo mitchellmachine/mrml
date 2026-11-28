@@ -651,20 +651,18 @@ impl BootHandoff {
     where
         F: FnMut(MemoryRegion),
     {
-        if input.len() < HANDOFF_HEADER_BYTES {
-            return Err(HandoffError::Truncated);
-        }
-        let v3 = &input[..16] == ENVELOPE_HANDOFF_MAGIC;
-        let legacy_supervisor = LEGACY && &input[..16] == SUPERVISOR_HANDOFF_MAGIC;
+        let header = input.first_chunk::<HANDOFF_HEADER_BYTES>().ok_or(HandoffError::Truncated)?;
+        let v3 = &header[..16] == ENVELOPE_HANDOFF_MAGIC;
+        let legacy_supervisor = LEGACY && &header[..16] == SUPERVISOR_HANDOFF_MAGIC;
         let envelope_only = !LEGACY || (!DIAGNOSTICS && v3);
         if (!LEGACY && !v3)
-            || (LEGACY && !legacy_supervisor && !envelope_only && &input[..16] != b"MRML-HANDOFF-v1\0")
+            || (LEGACY && !legacy_supervisor && !envelope_only && &header[..16] != b"MRML-HANDOFF-v1\0")
         {
             return Err(HandoffError::BadMagic);
         }
-        let encoded_length = read_u32(input, 16) as usize;
-        let region_count = read_u16(input, 20) as usize;
-        let flags = read_u16(input, 22);
+        let encoded_length = read_u32(header, 16) as usize;
+        let region_count = read_u16(header, 20) as usize;
+        let flags = read_u16(header, 22);
         let has_supervisor = flags & FLAG_SUPERVISOR_SELECTION != 0;
         if !DIAGNOSTICS && flags & (FLAG_USB_PCI_DIAGNOSTIC | FLAG_DXE_DIAGNOSTIC) != 0 {
             return Err(HandoffError::UnknownFlags);
@@ -690,12 +688,12 @@ impl BootHandoff {
                     .ok_or(HandoffError::NonCanonical)?,
             )
             .ok_or(HandoffError::NonCanonical)?;
-        let madt_length = read_u16(input, 165) as usize;
+        let madt_length = read_u16(header, 165) as usize;
         if (flags & FLAG_MADT_SNAPSHOT != 0) != (madt_length != 0)
             || (flags & FLAG_AP_TRAMPOLINE != 0 && madt_length == 0)
             || madt_length > MAX_HANDOFF_MADT_BYTES
             || (madt_length != 0 && madt_length < 44)
-            || input[167] != 0
+            || header[167] != 0
         {
             return Err(HandoffError::NonCanonical);
         }
@@ -771,6 +769,7 @@ impl BootHandoff {
         if encoded_length != expected_length || input.len() != expected_length {
             return Err(HandoffError::NonCanonical);
         }
+        let regions = input[HANDOFF_HEADER_BYTES..regions_end].as_chunks::<HANDOFF_REGION_BYTES>().0;
         let usb_pci_record = if usb_bytes != 0 {
             let record: [u8; BOOT_USB_PCI_RECORD_BYTES] = input[acpi_end..usb_end]
                 .try_into()
@@ -807,10 +806,10 @@ impl BootHandoff {
             }
         }
 
-        let image_version = read_u64(input, 24);
-        let entropy = input[32..64].try_into().unwrap();
-        let image_measurement = input[64..128].try_into().unwrap();
-        let acpi_address = read_u64(input, 128);
+        let image_version = read_u64(header, 24);
+        let entropy = header[32..64].try_into().unwrap();
+        let image_measurement = header[64..128].try_into().unwrap();
+        let acpi_address = read_u64(header, 128);
         if acpi_address == 0 {
             return Err(HandoffError::MissingAcpiRoot);
         }
@@ -903,7 +902,7 @@ impl BootHandoff {
         }
         let isolation_override = (flags & FLAG_TOTAL_MICROVM_ONCE != 0)
             .then_some(BootIsolationOverride::TotalMicrovmOnce);
-        let pixel_format = match input[164] {
+        let pixel_format = match header[164] {
             0 => PixelFormat::RedGreenBlueReserved,
             1 => PixelFormat::BlueGreenRedReserved,
             _ => {
@@ -913,11 +912,11 @@ impl BootHandoff {
             }
         };
         let framebuffer = FramebufferInfo::new(
-            read_u64(input, 136),
-            read_u64(input, 144),
-            read_u32(input, 152),
-            read_u32(input, 156),
-            read_u32(input, 160),
+            read_u64(header, 136),
+            read_u64(header, 144),
+            read_u32(header, 152),
+            read_u32(header, 156),
+            read_u32(header, 160),
             pixel_format,
         )
         .map_err(HandoffError::InvalidFramebuffer)?;
@@ -927,14 +926,14 @@ impl BootHandoff {
         let mut framebuffer_is_mmio = false;
         let mut retained_envelope_covered = envelope.is_none();
         let mut boot_dma = None;
-        for index in 0..region_count {
-            let region = decode_region(input, index)?;
+        for record in regions {
+            let region = decode_region_record(record)?;
             record_boot_dma(&mut boot_dma, region)?;
             let start = region.start().get();
-            if index != 0 && start < previous_start {
+            if start < previous_start {
                 return Err(HandoffError::InvalidMemoryMap(MemoryError::Unsorted));
             }
-            if index != 0 && start < previous_end {
+            if start < previous_end {
                 return Err(HandoffError::InvalidMemoryMap(MemoryError::Overlap));
             }
             previous_start = start;
@@ -972,8 +971,8 @@ impl BootHandoff {
                 (service.table_physical(), service.table_pages()),
             ] {
                 let end = start.get() + pages * crate::PAGE_SIZE;
-                let contained = (0..region_count).any(|index| {
-                    decode_region(input, index).is_ok_and(|region| {
+                let contained = regions.iter().any(|record| {
+                    decode_region_record(record).is_ok_and(|region| {
                         matches!(region.kind(), MemoryKind::Kernel | MemoryKind::Reserved)
                             && region.start().get() <= start.get()
                             && region.end() >= end
@@ -987,8 +986,8 @@ impl BootHandoff {
         if let Some(application) = application {
             for (start, pages) in launch_storage(application.0) {
                 let end = start.get() + pages * crate::PAGE_SIZE;
-                let contained = (0..region_count).any(|index| {
-                    decode_region(input, index).is_ok_and(|region| {
+                let contained = regions.iter().any(|record| {
+                    decode_region_record(record).is_ok_and(|region| {
                         matches!(region.kind(), MemoryKind::Kernel | MemoryKind::Reserved)
                             && region.start().get() <= start.get()
                             && region.end() >= end
@@ -1021,8 +1020,8 @@ impl BootHandoff {
         // Never emit a partial map for an invalid handoff. Entry points
         // without a region sink do not need to decode the same map again.
         if EMIT_REGIONS {
-            for index in 0..region_count {
-                emit(decode_region(input, index)?);
+            for record in regions {
+                emit(decode_region_record(record)?);
             }
         }
         Ok(Self {
@@ -2567,15 +2566,17 @@ fn physical_ranges_overlap(a: PhysAddr, a_pages: u64, b: PhysAddr, b_pages: u64)
     ranges_overlap(a.get(), a_end, b.get(), b_end)
 }
 
+#[cfg(test)]
 fn decode_region(input: &[u8], index: usize) -> Result<MemoryRegion, HandoffError> {
     let offset = HANDOFF_HEADER_BYTES + index * HANDOFF_REGION_BYTES;
-    let start = read_u64(input, offset);
-    let pages = read_u64(input, offset + 8);
-    let kind = decode_kind(input[offset + 16])?;
-    if input[offset + 17..offset + HANDOFF_REGION_BYTES]
-        .iter()
-        .any(|byte| *byte != 0)
-    {
+    decode_region_record(input[offset..].first_chunk().ok_or(HandoffError::Truncated)?)
+}
+
+fn decode_region_record(record: &[u8; HANDOFF_REGION_BYTES]) -> Result<MemoryRegion, HandoffError> {
+    let start = read_u64(record, 0);
+    let pages = read_u64(record, 8);
+    let kind = decode_kind(record[16])?;
+    if record[17..] != [0; 7] {
         return Err(HandoffError::NonCanonical);
     }
     MemoryRegion::new(
