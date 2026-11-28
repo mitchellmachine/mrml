@@ -2327,6 +2327,223 @@ mod tests {
     }
 
     #[test]
+    fn scalar_tuple_payload_enums_use_integer_tags_and_checked_variant_layout() {
+        let module = Parser::new(concat!(
+            "#[repr(u8)] enum Small { Word(u16), Empty } ",
+            "#[repr(i8)] enum Wide { Data(u128) = -2, Next } ",
+            "#[repr(u16)] enum Zero { Data(()), Empty } ",
+            "const SMALL: usize = core::mem::size_of::<Small>(); ",
+            "const WIDE: usize = core::mem::size_of::<Wide>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Wide>(); ",
+            "const ZERO: usize = core::mem::size_of::<Zero>();",
+        ))
+        .parse_module::<7, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 12, 7, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SMALL"), Some(4));
+        assert_eq!(values.resolve("WIDE"), Some(32));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(16));
+        assert_eq!(values.resolve("ZERO"), Some(2));
+
+        const INVALID: &str = concat!(
+            "#[repr(u8)] enum Data { Word(u16), Empty } ",
+            "const VALUE: u8 = Data::Empty as u8;",
+        );
+        let module = Parser::new(INVALID).parse_module::<2, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::EnumVariantCastRequiresFieldlessEnum);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "Data::Empty");
+    }
+
+    #[test]
+    fn c_enum_scalar_payloads_use_the_hosted_tag_and_implicit_discriminants() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] enum Payload { Small(u8), Wide(u64), Empty } ",
+            "#[repr(C)] enum Marker { Unit(()) } ",
+            "#[repr(C)] struct Record { tag: u8, payload: Payload } ",
+            "const SIZE: usize = core::mem::size_of::<Payload>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Payload>(); ",
+            "const MARKER: usize = core::mem::size_of::<Marker>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Record, payload);",
+        ))
+        .parse_module::<7, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 12, 7, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(16));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(8));
+        assert_eq!(values.resolve("MARKER"), Some(4));
+        assert_eq!(values.resolve("OFFSET"), Some(8));
+
+        for source in [
+            "#[repr(C)] enum Payload { Word(u16) = 7, Empty }",
+            "#[repr(C)] enum Payload { Empty = 7, Word(u16) }",
+            "#[repr(C)] enum Payload { Word(u16), Empty = 7 }",
+        ] {
+            let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(
+                error.kind,
+                crate::ParseErrorKind::ExplicitEnumDiscriminantRequiresIntegerRepresentation,
+            );
+            assert_eq!(&source[error.span.start..error.span.end], "=");
+        }
+    }
+
+    #[test]
+    fn named_scalar_enum_fields_use_the_same_layout_as_tuple_fields() {
+        let module = Parser::new(concat!(
+            "#[repr(u8)] enum Mixed { Word { r#type: u16, }, Small(u8), Empty } ",
+            "#[repr(C)] enum Wide { Word { value: u64 }, Empty } ",
+            "#[repr(C)] struct Outer { tag: u8, payload: Wide } ",
+            "const SIZE: usize = core::mem::size_of::<Mixed>(); ",
+            "const OUTER: usize = core::mem::size_of::<Outer>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Outer, payload);",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 12, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(4));
+        assert_eq!(values.resolve("OUTER"), Some(24));
+        assert_eq!(values.resolve("OFFSET"), Some(8));
+
+        const INVALID: &str = "#[repr(u8)] enum Bad { Word { value u16 }, Empty }";
+        let error = Parser::new(INVALID).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::ExpectedStructFieldColon);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "u16");
+    }
+
+    #[test]
+    fn combined_c_and_integer_enum_repr_uses_the_explicit_tag_for_payloads() {
+        let module = Parser::new(concat!(
+            "#[repr(C, u8)] enum Narrow { Empty = 0u8, Word(u16) = 255u8 } ",
+            "#[repr(u16)] #[repr(C)] enum Wide { Letter { value: char }, Empty } ",
+            "const NARROW: usize = core::mem::size_of::<Narrow>(); ",
+            "const WIDE: usize = core::mem::size_of::<Wide>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Wide>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 12, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("NARROW"), Some(4));
+        assert_eq!(values.resolve("WIDE"), Some(8));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(4));
+
+        const INVALID: &str = "#[repr(C, u8)] enum Fieldless { A, B }";
+        let error = Parser::new(INVALID).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::ConflictingEnumRepresentation);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "u8");
+    }
+
+    #[test]
+    fn represented_enum_layouts_align_each_scalar_field_and_pad_the_union() {
+        let module = Parser::new(concat!(
+            "#[repr(u8)] enum Integer { Pair(u8, u16), Empty } ",
+            "#[repr(C, u8)] enum Combined { Pair(u8, u16), Empty } ",
+            "#[repr(C)] enum COnly { Pair(u8, u16), Empty } ",
+            "#[repr(u8)] enum Mixed { Wide(u64), Row { a:u32, b:u32, c:u32, d:u32 }, Empty } ",
+            "const INTEGER: usize = core::mem::size_of::<Integer>(); ",
+            "const COMBINED: usize = core::mem::size_of::<Combined>(); ",
+            "const C_ONLY: usize = core::mem::size_of::<COnly>(); ",
+            "const MIXED: usize = core::mem::size_of::<Mixed>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Mixed>();",
+        ))
+        .parse_module::<9, 1>()
+        .unwrap();
+        let values = analyze_constants::<5, 12, 9, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("INTEGER"), Some(4));
+        assert_eq!(values.resolve("COMBINED"), Some(6));
+        assert_eq!(values.resolve("C_ONLY"), Some(8));
+        assert_eq!(values.resolve("MIXED"), Some(24));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(8));
+
+        for (source, expected) in [
+            (
+                "#[repr(u8)] enum Bad { Row { value:u8, r#value:u16 } }",
+                crate::ParseErrorKind::DuplicateStructField,
+            ),
+            (
+                "#[repr(C)] enum Bad { Row(u8,u8,u8,u8,u8,u8,u8,u8,u8) }",
+                crate::ParseErrorKind::TooManyStructFields,
+            ),
+            (
+                "#[repr(u16)] enum Bad { Row(u8,Unknown) }",
+                crate::ParseErrorKind::UnsupportedEnumPayload,
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(error.kind, expected);
+        }
+    }
+
+    #[test]
+    fn enum_minimum_alignment_preserves_tags_and_raises_outer_stride() {
+        let module = Parser::new(concat!(
+            "#[repr(align(16))] enum Fieldless { A, B } ",
+            "#[repr(u8, align(8))] enum Integer { Row(u8, u16) = 14, Empty } ",
+            "#[repr(C, u8, align(32))] enum Combined { Row(u8, u16), Empty } ",
+            "#[repr(C)] struct Outer { first:u8, payload:Combined, last:u16 } ",
+            "#[repr(C, packed)] struct Packed { first:u8, payload:Fieldless } ",
+            "const FIELDLESS: usize = core::mem::size_of::<Fieldless>(); ",
+            "const TAG: isize = Fieldless::B as isize; ",
+            "const INTEGER: usize = core::mem::align_of::<Integer>(); ",
+            "const ARRAY: usize = core::mem::size_of::<[Combined;2]>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Outer, last); ",
+            "const PACKED_SIZE: usize = core::mem::size_of::<Packed>(); ",
+            "const PACKED_OFFSET: usize = core::mem::offset_of!(Packed, payload);",
+        ))
+        .parse_module::<12, 1>()
+        .unwrap();
+        let values = analyze_constants::<7, 12, 12, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("FIELDLESS"), Some(16));
+        assert_eq!(values.resolve("TAG"), Some(1));
+        assert_eq!(values.resolve("INTEGER"), Some(8));
+        assert_eq!(values.resolve("ARRAY"), Some(64));
+        assert_eq!(values.resolve("OFFSET"), Some(64));
+
+        assert_eq!(values.resolve("PACKED_SIZE"), Some(17));
+        assert_eq!(values.resolve("PACKED_OFFSET"), Some(1));
+
+        const INVALID: &str = "#[repr(align(8))] enum Empty {}";
+        let error = Parser::new(INVALID).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::EmptyRepresentedEnum);
+    }
+
+    #[test]
+    fn transparent_enum_layout_comes_from_its_single_variant() {
+        let module = Parser::new(concat!(
+            "#[repr(transparent)] enum Word { Value { first: (), field: u32, last: () } } ",
+            "#[repr(transparent)] enum Marker { Only = 7 } ",
+            "#[repr(C)] struct Outer { tag: u8, value: Word } ",
+            "const SIZE: usize = core::mem::size_of::<[Word;3]>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Word>(); ",
+            "const MARKER: usize = core::mem::size_of::<Marker>(); ",
+            "const TAG: isize = Marker::Only as isize; ",
+            "const OFFSET: usize = core::mem::offset_of!(Outer, value);",
+        ))
+        .parse_module::<8, 1>()
+        .unwrap();
+        let values = analyze_constants::<5, 8, 8, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(12));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(4));
+        assert_eq!(values.resolve("MARKER"), Some(0));
+        assert_eq!(values.resolve("TAG"), Some(7));
+        assert_eq!(values.resolve("OFFSET"), Some(4));
+
+        for (source, expected) in [
+            (
+                "#[repr(transparent)] enum Bad { First, Second }",
+                crate::ParseErrorKind::TransparentEnumRequiresOneVariant,
+            ),
+            (
+                "#[repr(transparent)] enum Bad { Pair(u8, (), u16) }",
+                crate::ParseErrorKind::TooManyTransparentEnumFields,
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(error.kind, expected);
+        }
+    }
+
+    #[test]
     fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
         let module = Parser::new(concat!(
             "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",

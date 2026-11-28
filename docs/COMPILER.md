@@ -250,6 +250,18 @@ size and alignment when all discriminants fit one C `int` or C
 `unsigned int` range. Literals use the Rust `isize` discriminant type.
 Wider discriminants require an explicit integer representation, following
 rustc's future-compatibility lint `repr_c_enums_larger_than_int`.
+On hosted x86-64, an enum with an integer or C representation can have
+up to eight primitive scalar or unit fields in each tuple or named-field variant.
+An integer representation puts its tag first in each variant. A C
+representation puts a tag before the aligned union of the variant payloads.
+Combined C and integer hints use the explicit integer for that tag and allow
+explicit discriminants. A payload enum using only the C representation uses
+implicit discriminants. The layout can be used in queries, arrays, and C
+struct fields. On supported enum forms, `repr(align(N))` raises the outer
+alignment and rounds the enum size. A packed struct caps placement alignment
+for an enum field and uses the full enum size. A supported transparent enum
+has one variant. Up to one primitive scalar field contributes to its layout,
+and any unit fields occupy zero bytes.
 Constant initializers and ordinary native expressions use the same value
 and result type. A type argument can name a local alias of a supported
 integer or Boolean type, or a zero-field struct, including imported names.

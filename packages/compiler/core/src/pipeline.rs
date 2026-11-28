@@ -347,6 +347,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownEnumVariant) => {
                 "enum variant is not declared"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::EnumVariantCastRequiresFieldlessEnum) => {
+                "an enum-to-integer cast requires a fieldless enum"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedOffsetOfField) => {
                 "unknown field or unsupported struct layout in offset_of"
             }
