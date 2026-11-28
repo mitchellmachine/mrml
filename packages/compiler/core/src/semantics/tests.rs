@@ -110,6 +110,39 @@ mod tests {
     }
 
     #[test]
+    fn preserves_character_types_in_constant_integer_ir() {
+        let source = "const SCALAR: u32 = '\u{03BB}' as u32; const BYTE: u8 = b'*'; \
+            const COMPARED: u16 = ('b' == 'b') as u16 + 41;";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let table = analyze_constants::<4, 24, 4, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("SCALAR"), Some(955));
+        assert_eq!(table.resolve("BYTE"), Some(42));
+        assert_eq!(table.resolve("COMPARED"), Some(42));
+
+        for source in [
+            "const BAD: u16 = '*';",
+            "const BAD: u16 = if true { '*' } else { '+' };",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+            let error =
+                analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch)
+            );
+        }
+
+        let module = Parser::new("const BAD: u16 = '*' + 0u16;")
+            .parse_module::<2, 2>()
+            .unwrap();
+        let error = analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SemanticErrorKind::Execution(ExecutionError::Arithmetic(ConstEvalError::InvalidCast))
+        );
+    }
+
+    #[test]
     fn evaluates_signed_constant_arithmetic_in_the_declared_type() {
         let module = Parser::new(
             "const A: isize = -4 + 3; const B: isize = 3 - 4; const C: isize = -3 * 3; const D: isize = 3 / -1; const E: isize = 1024 >> 4; const F: i8 = -8 | 3;",
