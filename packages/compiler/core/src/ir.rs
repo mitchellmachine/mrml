@@ -403,11 +403,13 @@ fn evaluate_stack_binary(
             | BinaryOperator::Greater
             | BinaryOperator::GreaterEqual
     );
+    let left_negated = matches!(left.ty, StackType::NegatedLiteral);
+    let right_negated = matches!(right.ty, StackType::NegatedLiteral);
     let bits = if comparison
         && let Some(ty) = left_type
-            .filter(|ty| ty.is_signed() || matches!(right.ty, StackType::NegatedLiteral))
-            .or(right_type
-                .filter(|ty| ty.is_signed() || matches!(left.ty, StackType::NegatedLiteral)))
+            .filter(|ty| ty.is_signed() || right_negated)
+            .or(right_type.filter(|ty| ty.is_signed() || left_negated))
+            .or((left_negated || right_negated).then_some(IntegerType::I32))
     {
         // Sign extension and a common sign-bit bias let the unsigned evaluator
         // reuse its existing comparison operators for signed operands.
@@ -1254,6 +1256,34 @@ mod tests {
         let program = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
         assert_eq!(program.execute::<_, 16>(&Resolver), Ok(1));
         assert_eq!(execute("0xffu8 > 0u8"), Ok(1));
+    }
+
+    #[test]
+    fn untyped_comparisons_with_negative_literals_default_to_i32() {
+        for (source, expected) in [
+            ("-2 < -1", 1),
+            ("-2 < 1", 1),
+            ("-2147483648 < 0", 1),
+            ("2147483647 > -1", 1),
+            ("-0 >= 0", 1),
+            ("-1 >= 0", 0),
+            ("-2147483649i64 < -1", 1),
+        ] {
+            assert_eq!(execute(source), Ok(expected), "{source}");
+        }
+
+        for (source, error) in [
+            ("-2147483649 < 0", ConstEvalError::Overflow),
+            ("2147483648 > -1", ConstEvalError::Overflow),
+            ("-1 < true", ConstEvalError::InvalidCast),
+            ("-0 == 0u16", ConstEvalError::InvalidCast),
+        ] {
+            assert_eq!(
+                execute(source),
+                Err(ExecutionError::Arithmetic(error)),
+                "{source}"
+            );
+        }
     }
 
     #[test]

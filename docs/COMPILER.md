@@ -2520,7 +2520,9 @@ Constant IR retains the magnitude of a directly negated unsuffixed integer
 literal until a comparison, addition, subtraction, or multiplication can use
 the other operand's concrete type. The existing signed range check validates
 the literal before evaluation, including target-sized `isize`. Unsigned
-operands reject negation, including `-0`.
+operands reject negation, including `-0`. If neither operand supplies an
+integer type, a comparison with a directly negated unsuffixed literal uses
+the Rust default `i32`. Both values must fit that type.
 
 A declared integer return type or explicit integer local type also supplies
 this context when the result of constant IR evaluation is a negative literal.
