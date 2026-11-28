@@ -292,7 +292,10 @@ impl CompileError {
                 "cycle in local import aliases"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType) => {
-                "unknown or unsupported scalar struct field type"
+                "unknown or unsupported struct field type"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::RecursiveStructFieldType) => {
+                "recursive struct field would give the type infinite size"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownScalarTypeAliasTarget) => {
                 "unknown scalar type alias target"
@@ -783,6 +786,41 @@ mod tests {
         );
         let span = error.span.unwrap();
         assert_eq!(&UNKNOWN[span.start..span.end], "Missing");
+    }
+
+    #[test]
+    fn nested_struct_fields_require_finite_types() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const FORWARD: &str = concat!(
+            "struct Outer { leaf: crate::Leaf } struct Leaf { tag: char } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        const SHARED: &str = concat!(
+            "struct Pair(Marker, Marker); struct Marker; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "answer", format).unwrap();
+            for source in [FORWARD, SHARED] {
+                assert_eq!(
+                    compile(source, "answer", format).unwrap().bytes(),
+                    control.bytes()
+                );
+            }
+        }
+        for (source, name) in [
+            ("struct Node { next: Node }", "Node"),
+            ("struct Left(Right); struct Right { left: Left }", "Left"),
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::RecursiveStructFieldType)
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], name);
+            assert_eq!(span.start, source.rfind(name).unwrap());
+        }
     }
 
     #[test]

@@ -196,7 +196,10 @@ The semicolon and tuple forms also reserve a constructor name in the value
 namespace. The braced form can share its name with a scalar value declaration.
 This support covers declarations with ordinary or raw identifiers. Named and
 tuple structs can declare up to eight fields. Field types include integers,
-`bool`, `char`, and the supported local scalar type aliases. Named field
+`bool`, `char`, local scalar type aliases, and other supported structs.
+Direct struct fields can refer to declarations later in the same module.
+The compiler identifies fields that make a struct recursively contain itself
+by value and reports the field type that closes the cycle. Named field
 identifiers must be unique. The parser accepts the flat visibility forms on
 fields and preserves their source order and type spans. Generic structs,
 struct imports, and runtime construction remain outside this subset.
