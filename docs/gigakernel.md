@@ -531,6 +531,11 @@ address. Hosted tests use modeled values, not hardware reads. Matching
 samples are not evidence that translation is active, that the advertised
 aperture is mapped, or that DMA is contained.
 
+The plan can also sample all inventory units in order through that supplied
+source. A missing or unstable observation rejects the entire set and
+identifies the exact unit that failed. A successful set still does not
+establish read authority, ownership or containment.
+
 The same sampler passed against QEMU 11.1.3's q35 Intel IOMMU model in
 Arch WSL. The CPU was paused, with no disk, USB controller or physical
 device passed through. The fixture issued exactly eight fixed register
