@@ -963,16 +963,17 @@ enum TypeLayoutOperand<'source> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LayoutQueryKind {
+pub(crate) enum LayoutQueryKind<'source> {
     Size,
     Alignment,
+    FieldOffset(&'source str),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TypeLayoutQuery<'source> {
     operand: TypeLayoutOperand<'source>,
-    pub(crate) kind: LayoutQueryKind,
-    pub(crate) type_span: Span,
+    pub(crate) kind: LayoutQueryKind<'source>,
+    pub(crate) operand_span: Span,
     pub(crate) relative_core: Option<Span>,
 }
 
@@ -1001,6 +1002,12 @@ impl TypeLayoutQuery<'_> {
                     TypeLayoutOperand::Named(ty) => ty.text,
                 };
                 resolver.resolve_type_alignment(name, pointer_bits)
+            }
+            LayoutQueryKind::FieldOffset(fields) => {
+                let TypeLayoutOperand::Named(ty) = self.operand else {
+                    return None;
+                };
+                resolver.resolve_field_offset(ty.text, fields, pointer_bits)
             }
         }
     }
@@ -2063,6 +2070,10 @@ pub trait ConstantResolver {
         None
     }
 
+    fn resolve_field_offset(&self, _: &str, _: &str, _: u8) -> Option<u128> {
+        None
+    }
+
     fn resolves_external_core(&self) -> bool {
         true
     }
@@ -2521,10 +2532,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         ))
     }
 
-    fn named_layout_operand(
+    fn layout_type_name(
         &mut self,
         first: Token<'source>,
-    ) -> Result<TypeLayoutOperand<'source>, ExpressionError> {
+    ) -> Result<crate::TypeRef<'source>, ExpressionError> {
         let member = if matches!(first.text, "self" | "crate") {
             self.expect_layout_token("::")?;
             self.take()?
@@ -2543,7 +2554,67 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             kind: ExpressionErrorKind::InvalidExpressionTree,
             span,
         })?;
-        Ok(TypeLayoutOperand::Named(crate::TypeRef { text, span }))
+        Ok(crate::TypeRef { text, span })
+    }
+
+    fn offset_field_token(&mut self) -> Result<Token<'source>, ExpressionError> {
+        let field = self.take()?;
+        if let Some(token) = field {
+            if token.kind == TokenKind::Integer {
+                if token.tuple_field_index().is_some() {
+                    return Ok(token);
+                }
+                return Err(self.error(ExpressionErrorKind::InvalidTupleField, field));
+            }
+            if token.value_identifier().is_some_and(|name| name.text != "_") {
+                return Ok(token);
+            }
+        }
+        Err(self.error(ExpressionErrorKind::ExpectedExpression, field))
+    }
+
+    fn offset_of(
+        &mut self,
+        start: usize,
+        relative_core: Option<Span>,
+    ) -> Result<ExprId, ExpressionError> {
+        self.expect_layout_token("!")?;
+        let delimiter = self.take()?;
+        let close_text = match delimiter.map(|token| token.kind) {
+            Some(TokenKind::OpenParen) => ")",
+            Some(TokenKind::OpenBracket) => "]",
+            Some(TokenKind::OpenBrace) => "}",
+            _ => return Err(self.error(ExpressionErrorKind::ExpectedExpression, delimiter)),
+        };
+        let first = self.take()?;
+        let first = first.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, first))?;
+        let ty = self.layout_type_name(first)?;
+        self.expect_layout_token(",")?;
+        let field = self.offset_field_token()?;
+        let mut fields = field.span;
+        while self.peek()?.is_some_and(|token| token.kind == TokenKind::Dot) {
+            self.take()?;
+            fields.end = self.offset_field_token()?.span.end;
+        }
+        let path = self.lexer.source_text(fields).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span: fields,
+        })?;
+        if self.peek()?.is_some_and(|token| token.kind == TokenKind::Comma) {
+            self.take()?;
+        }
+        let close = self.expect_layout_token(close_text)?;
+        self.push(Expr {
+            kind: ExprKind::TypeLayout {
+                query: TypeLayoutQuery {
+                    operand: TypeLayoutOperand::Named(ty),
+                    kind: LayoutQueryKind::FieldOffset(path),
+                    operand_span: fields,
+                    relative_core,
+                },
+            },
+            span: Span { start, end: close.span.end },
+        })
     }
 
     fn layout_query(
@@ -2561,6 +2632,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let kind = match function.and_then(Token::identifier).map(|token| token.text) {
             Some("size_of") => LayoutQueryKind::Size,
             Some("align_of") => LayoutQueryKind::Alignment,
+            Some("offset_of") => return self.offset_of(start, relative_core),
             _ => return Err(self.error(ExpressionErrorKind::ExpectedExpression, function)),
         };
         self.expect_layout_token("::")?;
@@ -2584,7 +2656,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                         Some(integer_type) => {
                             TypeLayoutOperand::Integer(integer_type, IntegerAssociatedConstant::SizeOf)
                         }
-                        None => self.named_layout_operand(token)?,
+                        None => TypeLayoutOperand::Named(self.layout_type_name(token)?),
                     },
                 }
             }
@@ -2603,7 +2675,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                     _ => token.span,
                 };
                 ExprKind::TypeLayout {
-                    query: TypeLayoutQuery { operand, kind, type_span, relative_core },
+                    query: TypeLayoutQuery { operand, kind, operand_span: type_span, relative_core },
                 }
             }
         };

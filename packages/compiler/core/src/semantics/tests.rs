@@ -1940,6 +1940,32 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_offset_of_for_nested_and_tuple_c_fields() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] struct Inner { tag: u8, value: u32 } ",
+            "#[repr(C)] struct Outer { tag: u8, inner: Inner } ",
+            "#[repr(C)] struct Pair(u8, u64); type Alias = Outer; ",
+            "const NESTED: usize = core::mem::offset_of!{Alias, inner.value,}; ",
+            "const TUPLE: usize = ::core::mem::offset_of![Pair, 1];",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("NESTED"), Some(8));
+        assert_eq!(values.resolve("TUPLE"), Some(8));
+        assert_eq!(values.resolve_type("NESTED"), Some(crate::IntegerType::Usize));
+
+        const MISSING: &str = concat!(
+            "#[repr(C)] struct Header { tag: u8 } ",
+            "const OFFSET: usize = core::mem::offset_of!(Header, missing);",
+        );
+        let module = Parser::new(MISSING).parse_module::<2, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedOffsetOfField);
+        assert_eq!(&MISSING[error.span.start..error.span.end], "missing");
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",
