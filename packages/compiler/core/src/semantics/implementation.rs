@@ -120,6 +120,8 @@ pub enum SemanticErrorKind {
     UnresolvedConstantName,
     ExpectedBooleanOperand,
     ExpectedBooleanCondition,
+    ExpectedIntegerBinaryOperand,
+    IncompatibleScalarBinaryOperands,
     ConditionalConstantTypeMismatch,
     ConditionalConstantResultTypeMismatch,
     TooManyConstants,
@@ -355,6 +357,78 @@ impl ScalarConstantType {
     }
 }
 
+fn check_scalar_binary_operator(
+    operator: BinaryOperator,
+    left: Option<ScalarConstantType>,
+    left_span: Span,
+    right: Option<ScalarConstantType>,
+    right_span: Span,
+) -> Result<Option<ScalarConstantType>, SemanticError> {
+    let operands = [(left, left_span), (right, right_span)];
+    if matches!(
+        operator,
+        BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr
+    ) {
+        for (operand, span) in operands {
+            if operand != Some(ScalarConstantType::Bool) {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::ExpectedBooleanOperand,
+                    span,
+                });
+            }
+        }
+        return Ok(Some(ScalarConstantType::Bool));
+    }
+    let comparison = matches!(
+        operator,
+        BinaryOperator::Equal
+            | BinaryOperator::NotEqual
+            | BinaryOperator::Less
+            | BinaryOperator::LessEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterEqual
+    );
+    let bitwise = matches!(
+        operator,
+        BinaryOperator::BitAnd | BinaryOperator::BitOr | BinaryOperator::BitXor
+    );
+    for (operand, span) in operands {
+        let permitted = match operand {
+            None | Some(ScalarConstantType::Integer(_)) => true,
+            Some(ScalarConstantType::Bool) => comparison || bitwise,
+            Some(ScalarConstantType::Char) => comparison,
+        };
+        if !permitted {
+            return Err(SemanticError {
+                kind: if comparison || bitwise {
+                    SemanticErrorKind::IncompatibleScalarBinaryOperands
+                } else {
+                    SemanticErrorKind::ExpectedIntegerBinaryOperand
+                },
+                span,
+            });
+        }
+    }
+    if matches!(
+        operator,
+        BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight
+    ) {
+        return Ok(left);
+    }
+    let common_type = match left.zip(right) {
+        Some((left, right)) => Some(left.common_type(right).ok_or(SemanticError {
+            kind: SemanticErrorKind::IncompatibleScalarBinaryOperands,
+            span: right_span,
+        })?),
+        None => None,
+    };
+    Ok(if comparison {
+        Some(ScalarConstantType::Bool)
+    } else {
+        common_type
+    })
+}
+
 fn check_scalar_constant_types<
     const MAX_NODES: usize,
     const MAX_ITEMS: usize,
@@ -423,43 +497,13 @@ fn check_scalar_constant_types<
                 operator,
                 left,
                 right,
-            } => match operator {
-                BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr => {
-                    for operand in [left, right] {
-                        if type_of(operand) != Some(ScalarConstantType::Bool) {
-                            return Err(SemanticError {
-                                kind: SemanticErrorKind::ExpectedBooleanOperand,
-                                span: operand_span(operand),
-                            });
-                        }
-                    }
-                    Some(ScalarConstantType::Bool)
-                }
-                BinaryOperator::Equal
-                | BinaryOperator::NotEqual
-                | BinaryOperator::Less
-                | BinaryOperator::LessEqual
-                | BinaryOperator::Greater
-                | BinaryOperator::GreaterEqual => Some(ScalarConstantType::Bool),
-                BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
-                    type_of(left).filter(|ty| matches!(ty, ScalarConstantType::Integer(_)))
-                }
-                _ => {
-                    let common_type = type_of(left)
-                        .zip(type_of(right))
-                        .and_then(|(left, right)| left.common_type(right));
-                    common_type.filter(|ty| {
-                        matches!(ty, ScalarConstantType::Integer(_))
-                            || (*ty == ScalarConstantType::Bool
-                                && matches!(
-                                    operator,
-                                    BinaryOperator::BitAnd
-                                        | BinaryOperator::BitOr
-                                        | BinaryOperator::BitXor
-                                ))
-                    })
-                }
-            },
+            } => check_scalar_binary_operator(
+                operator,
+                type_of(left),
+                operand_span(left),
+                type_of(right),
+                operand_span(right),
+            )?,
             ExprKind::If {
                 condition,
                 then_branch,

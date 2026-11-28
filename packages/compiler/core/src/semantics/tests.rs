@@ -162,7 +162,6 @@ mod tests {
     fn checks_both_operands_of_scalar_constant_short_circuit_operators() {
         for (source, operand) in [
             ("const A: bool = true || 1u8;", "1u8"),
-            ("const A: bool = true || (true + false);", "true + false"),
             (
                 "const A: bool = false && crate::NUMBER; const NUMBER: u8 = 1;",
                 "crate::NUMBER",
@@ -262,6 +261,50 @@ mod tests {
     }
 
     #[test]
+    fn checks_scalar_binary_types_inside_unevaluated_branches() {
+        let incompatible = SemanticErrorKind::IncompatibleScalarBinaryOperands;
+        let integer = SemanticErrorKind::ExpectedIntegerBinaryOperand;
+        for (source, span, expected) in [
+            (
+                "const A: u16 = if true { 42 } else { 1u8 + 2u16 };",
+                "2u16",
+                incompatible,
+            ),
+            ("const A: bool = true || (true + false);", "true", integer),
+            (
+                "const A: bool = true || (false == 1u8);",
+                "1u8",
+                incompatible,
+            ),
+            (
+                "const A: u16 = if true { 42 } else { 8u16 >> true };",
+                "true",
+                integer,
+            ),
+            (
+                "const A: u16 = if true { 42 } else { true & 1u16 };",
+                "1u16",
+                incompatible,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<1, 2>().unwrap();
+            let error =
+                analyze_constants::<1, 16, 1, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, expected);
+            assert_eq!(&source[error.span.start..error.span.end], span);
+        }
+
+        let source = "const A: u16 = if true { 42 } else { 8u16 >> 1u8 }; \
+            const B: bool = true || (false & true); \
+            const C: bool = true || ('a' < 'b');";
+        let module = Parser::new(source).parse_module::<3, 2>().unwrap();
+        let table = analyze_constants::<3, 16, 3, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("A"), Some(42));
+        assert_eq!(table.resolve("B"), Some(1));
+        assert_eq!(table.resolve("C"), Some(1));
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()
@@ -353,10 +396,7 @@ mod tests {
             .parse_module::<2, 2>()
             .unwrap();
         let error = analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
-        assert_eq!(
-            error.kind,
-            SemanticErrorKind::Execution(ExecutionError::Arithmetic(ConstEvalError::InvalidCast))
-        );
+        assert_eq!(error.kind, SemanticErrorKind::ExpectedIntegerBinaryOperand);
     }
 
     #[test]
@@ -493,7 +533,7 @@ mod tests {
             analyze_constants::<2, 8, 2, 2>(&mixed, TargetLayout::X86_64)
                 .unwrap_err()
                 .kind,
-            SemanticErrorKind::Execution(ExecutionError::Arithmetic(ConstEvalError::InvalidCast))
+            SemanticErrorKind::IncompatibleScalarBinaryOperands
         );
 
         let overflow = Parser::new("const BAD: bool = 255u8 + 1 > 0;")

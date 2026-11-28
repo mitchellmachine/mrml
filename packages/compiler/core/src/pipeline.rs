@@ -257,6 +257,12 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::ExpectedBooleanCondition) => {
                 "expected a Boolean condition in scalar constant"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::ExpectedIntegerBinaryOperand) => {
+                "expected an integer binary operand in scalar constant"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::IncompatibleScalarBinaryOperands) => {
+                "incompatible scalar binary operands"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::ConditionalConstantTypeMismatch) => {
                 "incompatible branch types in scalar constant"
             }
