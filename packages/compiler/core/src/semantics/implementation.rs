@@ -1100,6 +1100,10 @@ struct ConstCallContext<'module, 'source, const MAX_ITEMS: usize, const MAX_PARA
 impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>
 {
+    fn scalar_type_name(&self, name: &'source str) -> Option<&'source str> {
+        resolve_module_scalar_type_name(self.module, name).ok()
+    }
+
     fn find_const_function(
         &self,
         name: &str,
@@ -1154,13 +1158,14 @@ pub(crate) fn evaluate_scalar_const_function<
         return None;
     }
     for (parameter, value) in function.parameters().iter().flatten().zip(arguments) {
-        let (ty, value) = if parameter.ty.text == "bool" {
+        let parameter_type = context.scalar_type_name(parameter.ty.text)?;
+        let (ty, value) = if parameter_type == "bool" {
             if *value > 1 {
                 return None;
             }
             (ConstCallType::Bool, *value)
         } else {
-            let ty = crate::IntegerType::from_name(parameter.ty.text)?;
+            let ty = crate::IntegerType::from_name(parameter_type)?;
             let bits = ty.bits(target.pointer_bits())?;
             let mask = signed_mask(bits);
             let raw = *value;
@@ -1188,10 +1193,8 @@ pub(crate) fn evaluate_scalar_const_function<
             })
             .ok()?;
     }
-    if function
-        .return_type
-        .is_some_and(|return_type| return_type.text == "bool")
-    {
+    let return_type = context.scalar_type_name(function.return_type?.text)?;
+    if return_type == "bool" {
         let value = evaluate_boolean_const_function_body(
             &context,
             function,
@@ -1201,9 +1204,7 @@ pub(crate) fn evaluate_scalar_const_function<
         .ok()?;
         return Some(u128::from(value));
     }
-    let ty = function
-        .return_type
-        .and_then(|return_type| crate::IntegerType::from_name(return_type.text))?;
+    let ty = crate::IntegerType::from_name(return_type)?;
     let value = evaluate_integer_const_function_body(
         &context,
         function,
@@ -1280,7 +1281,8 @@ fn evaluate_integer_const_call<
         .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
     let return_type = function
         .return_type
-        .and_then(|return_type| crate::IntegerType::from_name(return_type.text))
+        .and_then(|return_type| context.scalar_type_name(return_type.text))
+        .and_then(crate::IntegerType::from_name)
         .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
     if function.parameter_count() != argument_count || return_type != declared_type {
         return Err(SemanticErrorKind::UnsupportedConstCall);
@@ -1288,12 +1290,15 @@ fn evaluate_integer_const_call<
     let mut values = [None; MAX_PARAMETERS];
     for (index, parameter) in function.parameters().iter().flatten().enumerate() {
         let argument = arguments[index].ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-        let (ty, value, in_range) = if parameter.ty.text == "bool" {
+        let parameter_type = context
+            .scalar_type_name(parameter.ty.text)
+            .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
+        let (ty, value, in_range) = if parameter_type == "bool" {
             let value =
                 evaluate_boolean_const_expression(context, call_tree, argument, constants, depth)?;
             (ConstCallType::Bool, u128::from(value), true)
         } else {
-            let ty = crate::IntegerType::from_name(parameter.ty.text)
+            let ty = crate::IntegerType::from_name(parameter_type)
                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
             let value = evaluate_integer_const_expression(
                 context, call_tree, argument, ty, constants, depth,
@@ -1364,16 +1369,20 @@ fn evaluate_boolean_const_call<
         .find_const_function(callee, constants)
         .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
     if function.parameter_count() != argument_count
-        || !function
+        || function
             .return_type
-            .is_some_and(|return_type| return_type.text == "bool")
+            .and_then(|return_type| context.scalar_type_name(return_type.text))
+            != Some("bool")
     {
         return Err(SemanticErrorKind::UnsupportedConstCall);
     }
     let mut values = [None; MAX_PARAMETERS];
     for (index, parameter) in function.parameters().iter().flatten().enumerate() {
         let argument = arguments[index].ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-        let (ty, value) = if parameter.ty.text == "bool" {
+        let parameter_type = context
+            .scalar_type_name(parameter.ty.text)
+            .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
+        let (ty, value) = if parameter_type == "bool" {
             (
                 ConstCallType::Bool,
                 u128::from(evaluate_boolean_const_expression(
@@ -1381,7 +1390,7 @@ fn evaluate_boolean_const_call<
                 )?),
             )
         } else {
-            let ty = crate::IntegerType::from_name(parameter.ty.text)
+            let ty = crate::IntegerType::from_name(parameter_type)
                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
             let value = evaluate_integer_const_expression(
                 context, call_tree, argument, ty, constants, depth,
@@ -3821,7 +3830,8 @@ fn integer_expression_type<
             let function = context.find_const_function(callee, constants)?;
             function
                 .return_type
-                .and_then(|return_type| crate::IntegerType::from_name(return_type.text))
+                .and_then(|return_type| context.scalar_type_name(return_type.text))
+                .and_then(crate::IntegerType::from_name)
         }
         _ => expression_integer_type(tree, id, constants),
     }

@@ -1,4 +1,4 @@
-use crate::semantics::evaluate_scalar_const_function;
+use crate::semantics::{evaluate_scalar_const_function, resolve_module_scalar_type_name};
 use crate::{
     CodegenErrorKind, CodegenOptions, ConstantResolver, ConstantTable, Item, Module, ObjectError,
     ObjectFile, ParseErrorKind, Parser, SemanticErrorKind, SourceTraitDeclarationError,
@@ -65,7 +65,10 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                 {
                     function
                         .return_type
-                        .and_then(|return_type| crate::IntegerType::from_name(return_type.text))
+                        .and_then(|return_type| {
+                            resolve_module_scalar_type_name(self.module, return_type.text).ok()
+                        })
+                        .and_then(crate::IntegerType::from_name)
                 }
                 _ => None,
             })
@@ -95,7 +98,10 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                         .get(parameter_index)
                         .copied()
                         .flatten()
-                        .and_then(|parameter| crate::IntegerType::from_name(parameter.ty.text))
+                        .and_then(|parameter| {
+                            resolve_module_scalar_type_name(self.module, parameter.ty.text).ok()
+                        })
+                        .and_then(crate::IntegerType::from_name)
                 }
                 _ => None,
             })
@@ -112,7 +118,9 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                     && !function.unsafe_function
                     && function.abi == crate::FunctionAbi::Rust
                     && function.parameter_count() == argument_count
-                    && function.return_type.is_some_and(|return_type| return_type.text == "bool"))
+                    && function.return_type.and_then(|return_type| {
+                        resolve_module_scalar_type_name(self.module, return_type.text).ok()
+                    }) == Some("bool"))
         })
     }
 
