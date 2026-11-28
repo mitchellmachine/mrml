@@ -106,6 +106,9 @@ original declaration's type and value through either name. Aliases share
 the module's duplicate-name check and do not create object symbols. A local
 alias can target another alias, including one declared later. The resolver
 bounds the chain by the number of source items and diagnoses cycles.
+A single-level group such as `use self::{BASE as seed, step as advance};`
+uses the same local alias rules. Each member counts toward the module item
+limit, and the group supports a trailing comma.
 External paths and unsupported import forms produce errors at the source.
 
 In zero-argument exported functions, a supported non-const helper in a

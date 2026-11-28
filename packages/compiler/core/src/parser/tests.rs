@@ -2408,6 +2408,35 @@ mod tests {
     }
 
     #[test]
+    fn grouped_use_aliases_share_the_module_item_bound() {
+        let source = "use self::{BASE as first, helper as second,}; use crate::{};";
+        let module = Parser::new(source).parse_module::<3, 2>().unwrap();
+        assert_eq!(module.item_count(), 2);
+        for (item, (target, name)) in module
+            .items()
+            .iter()
+            .zip([("BASE", "first"), ("helper", "second")])
+        {
+            let Some(Item::UseAlias(alias)) = item else {
+                panic!("expected import alias");
+            };
+            assert_eq!(alias.target, target);
+            assert_eq!(alias.name, name);
+            assert_eq!(&source[alias.name_span.start..alias.name_span.end], name);
+        }
+        let error = Parser::new(source).parse_module::<1, 2>().unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::TooManyItems);
+        assert_eq!(&source[error.span.start..error.span.end], "helper");
+
+        let missing_comma = "use self::{BASE as first helper as second};";
+        let error = Parser::new(missing_comma)
+            .parse_module::<2, 2>()
+            .unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::ExpectedUseSeparator);
+        assert_eq!(&missing_comma[error.span.start..error.span.end], "helper");
+    }
+
+    #[test]
     fn rejects_unsupported_import_paths_and_missing_types() {
         let item = Parser::new("use module::Value;")
             .parse_module::<2, 2>()

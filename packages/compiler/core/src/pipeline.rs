@@ -199,6 +199,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
                 "import requires `use self::name as alias;` or `use crate::name as alias;`"
             }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedUseSeparator) => {
+                "expected `,` or `}` after an import alias"
+            }
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",
