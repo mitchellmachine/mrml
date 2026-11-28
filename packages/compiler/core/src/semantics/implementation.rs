@@ -196,6 +196,7 @@ pub enum SemanticErrorKind {
     UnsupportedAlignOfType,
     UnsupportedOffsetOfField,
     UnknownEnumVariant,
+    EnumVariantCastRequiresFieldlessEnum,
     ShadowedCoreLayoutPath,
     RecursiveStructFieldType,
     PackedStructContainsAlignedStruct,
@@ -768,13 +769,18 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         ResolvedSourceType::Unit => Some(0),
         ResolvedSourceType::FunctionPointer(_) => Some(u128::from(target.pointer_bits() / 8)),
         ResolvedSourceType::ThinPointer { .. } => thin_pointer_size(module, name, target, constants),
-        ResolvedSourceType::Enum(declaration) => match declaration.representation {
-            crate::EnumRepresentation::Integer(integer) => {
-                scalar_byte_size(integer.name(), target.pointer_bits())
-            }
-            crate::EnumRepresentation::C => None,
-            crate::EnumRepresentation::Native { bytes } => Some(u128::from(bytes)),
-        },
+        ResolvedSourceType::Enum(declaration) if declaration.hosted_data_layout.is_none() => {
+            let size = match declaration.representation {
+                crate::EnumRepresentation::Integer(integer) => {
+                    scalar_byte_size(integer.name(), target.pointer_bits())
+                }
+                crate::EnumRepresentation::C | crate::EnumRepresentation::CWithInteger(_) => None,
+                crate::EnumRepresentation::Transparent => Some(0),
+                crate::EnumRepresentation::Native { bytes } => Some(u128::from(bytes)),
+            }?;
+            align_c_struct_size(size, declaration.minimum_alignment())
+        }
+        ResolvedSourceType::Enum(_) => None,
         ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(0),
         ResolvedSourceType::Array { shape, .. } => {
             let remaining = remaining_arrays.checked_sub(1)?;
@@ -805,13 +811,14 @@ pub(crate) fn resolve_module_type_alignment<
     match leaf {
         ResolvedSourceType::Scalar("bool") | ResolvedSourceType::Unit => Some(1),
         ResolvedSourceType::Enum(declaration)
-            if matches!(
+            if declaration.hosted_data_layout.is_none() && matches!(
                 declaration.representation,
                 crate::EnumRepresentation::Integer(crate::IntegerType::U8 | crate::IntegerType::I8)
                     | crate::EnumRepresentation::Native { bytes: 0 | 1 }
+                    | crate::EnumRepresentation::Transparent
             ) =>
         {
-            Some(1)
+            Some(declaration.minimum_alignment())
         }
         ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => {
             Some(declaration.minimum_alignment())
@@ -947,14 +954,23 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             Some(CStructLayout { size, alignment: size })
         }
         ResolvedSourceType::Enum(declaration) => {
-            let size = match declaration.representation {
-                crate::EnumRepresentation::Integer(integer) => {
-                    scalar_byte_size(integer.name(), TargetLayout::X86_64.pointer_bits())?
-                }
-                crate::EnumRepresentation::C => 4,
-                crate::EnumRepresentation::Native { bytes } => u128::from(bytes),
+            let (size, alignment) = if let Some(layout) = declaration.hosted_data_layout {
+                (u128::from(layout.size), u128::from(layout.alignment))
+            } else {
+                let size = match declaration.representation {
+                    crate::EnumRepresentation::Integer(integer)
+                    | crate::EnumRepresentation::CWithInteger(integer) => {
+                        scalar_byte_size(integer.name(), TargetLayout::X86_64.pointer_bits())?
+                    }
+                    crate::EnumRepresentation::C => 4,
+                    crate::EnumRepresentation::Transparent => 0,
+                    crate::EnumRepresentation::Native { bytes } => u128::from(bytes),
+                };
+                (size, size.max(1))
             };
-            Some(CStructLayout { size, alignment: size.max(1) })
+            let alignment = alignment.max(declaration.minimum_alignment());
+            let size = align_c_struct_size(size, alignment)?;
+            Some(CStructLayout { size, alignment })
         }
         ResolvedSourceType::Array { shape, alias_index, .. } => {
             if let Some(index) = alias_index {
@@ -1556,6 +1572,12 @@ fn resolve_enum_variant_casts<
             start: initializer_span.start + source.span.start,
             end: initializer_span.start + source.span.end,
         };
+        if declaration.hosted_data_layout.is_some() {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::EnumVariantCastRequiresFieldlessEnum,
+                span,
+            });
+        }
         let (integer_type, bits) = declaration
             .variant_discriminant(variant)
             .ok_or(SemanticError { kind: SemanticErrorKind::UnknownEnumVariant, span })?;

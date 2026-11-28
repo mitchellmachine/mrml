@@ -1221,7 +1221,7 @@ pub struct TypeAlias<'source> {
 }
 
 pub const MAX_STRUCT_FIELDS: usize = 8;
-const MAX_STRUCT_ALIGNMENT: u32 = 1 << 29;
+const MAX_REPRESENTATION_ALIGNMENT: u32 = 1 << 29;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StructField<'source> {
@@ -1479,6 +1479,8 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
 pub enum EnumRepresentation {
     Integer(crate::IntegerType),
     C,
+    CWithInteger(crate::IntegerType),
+    Transparent,
     Native { bytes: u8 },
 }
 
@@ -1499,20 +1501,79 @@ fn native_enum_byte_size(discriminants: &[u128], zero: u128) -> u8 {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct HostedEnumLayout {
+    pub(crate) size: u16,
+    pub(crate) alignment: u16,
+}
+
+impl HostedEnumLayout {
+    fn append(&mut self, field: Self) {
+        // A variant has at most MAX_STRUCT_FIELDS primitive fields, each at most 16 bytes.
+        self.size = self.size.next_multiple_of(field.alignment) + field.size;
+        self.alignment = self.alignment.max(field.alignment);
+    }
+
+    fn padded(self) -> Self {
+        Self { size: self.size.next_multiple_of(self.alignment), ..self }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EnumPayloadLayout {
+    Fields { tag_size: u16 },
+    Transparent,
+}
+
+struct ParsedEnumVariant<'source> {
+    name: Token<'source>,
+    value: u128,
+    payload_layout: Option<HostedEnumLayout>,
+    explicit_discriminant: Option<Token<'source>>,
+}
+
+fn hosted_enum_payload_bytes(text: &str) -> Option<u8> {
+    if is_unit_type(text) {
+        return Some(0);
+    }
+    let (name, qualified) = flat_type_name(text)?;
+    if qualified {
+        return None;
+    }
+    match name {
+        "bool" => Some(1),
+        "char" | "f32" => Some(4),
+        "f64" => Some(8),
+        name => Some(crate::IntegerType::from_name(name)?.bits(64)? / 8),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EnumDeclaration<'source> {
     pub public: bool,
     pub name: &'source str,
     pub name_span: Span,
     pub representation: EnumRepresentation,
+    pub(crate) repr_align: Option<u32>,
+    pub(crate) hosted_data_layout: Option<HostedEnumLayout>,
     pub(crate) pointer_width_requirement: Option<(u8, Span)>,
     variants: &'source str,
 }
 
 impl EnumDeclaration<'_> {
+    pub(crate) fn minimum_alignment(&self) -> u128 {
+        u128::from(self.repr_align.unwrap_or(1))
+    }
+
     pub(crate) fn variant_discriminant(&self, name: &str) -> Option<(crate::IntegerType, u128)> {
+        if self.hosted_data_layout.is_some() {
+            return None;
+        }
         let representation = match self.representation {
-            EnumRepresentation::Integer(representation) => representation,
-            EnumRepresentation::C | EnumRepresentation::Native { .. } => crate::IntegerType::Isize,
+            EnumRepresentation::Integer(representation)
+            | EnumRepresentation::CWithInteger(representation) => representation,
+            EnumRepresentation::C
+            | EnumRepresentation::Transparent
+            | EnumRepresentation::Native { .. } => crate::IntegerType::Isize,
         };
         // Replay the declaration parser's width for target-independent discriminants.
         let bits = representation.bits(64)?;
@@ -1521,13 +1582,11 @@ impl EnumDeclaration<'_> {
         let mut parser = Parser::new(self.variants);
         let mut previous = None;
         while parser.peek().ok()?.is_some() {
-            let (variant, value) = parser
-                .fieldless_enum_variant(representation, zero, maximum, previous)
-                .ok()?;
-            if variant.text == name {
-                return Some((representation, value.wrapping_sub(zero)));
+            let variant = parser.enum_variant(representation, zero, maximum, previous, None).ok()?;
+            if variant.name.text == name {
+                return Some((representation, variant.value.wrapping_sub(zero)));
             }
-            previous = Some(value);
+            previous = Some(variant.value);
             if parser.take_text(",").ok()?.is_none() {
                 break;
             }
@@ -1725,8 +1784,12 @@ pub enum ParseErrorKind {
     EnumRepresentationRequiresEnum,
     ConflictingEnumRepresentation,
     EmptyRepresentedEnum,
+    TransparentEnumRequiresOneVariant,
+    TooManyTransparentEnumFields,
     ExpectedEnumVariantName,
     ExpectedEnumVariantSeparator,
+    UnsupportedEnumPayload,
+    ExplicitEnumDiscriminantRequiresIntegerRepresentation,
     InvalidEnumDiscriminant,
     UnsupportedCEnumDiscriminant,
     DuplicateEnumVariant,
@@ -1803,23 +1866,33 @@ impl ParseErrorKind {
                 "the experimental MRML compiler supports non-generic struct declarations with ordinary type names",
             ),
             Self::UnsupportedEnumDeclaration => Some(
-                "the experimental MRML compiler supports non-generic enums with unit variants. Use the upstream Rust compiler for this source",
+                "the experimental MRML compiler supports non-generic enums with unit variants or primitive scalar fields under an integer, C, or transparent representation. Use the upstream Rust compiler for this source",
             ),
             Self::EnumRepresentationRequiresEnum => Some(
                 "an integer representation requires an enum declaration",
             ),
-            Self::ConflictingEnumRepresentation => Some(
-                "a fieldless enum requires a single supported representation",
-            ),
+            Self::ConflictingEnumRepresentation => Some("conflicting enum representation hints"),
             Self::ConflictingTransparentRepresentation => Some(
                 "transparent representation requires a single hint and excludes other representation hints",
             ),
             Self::EmptyRepresentedEnum => Some(
                 "an explicit representation requires at least one enum variant",
             ),
+            Self::TransparentEnumRequiresOneVariant => Some(
+                "transparent representation requires exactly one enum variant",
+            ),
+            Self::TooManyTransparentEnumFields => Some(
+                "a transparent enum can have at most one field with nonzero size or alignment greater than one",
+            ),
             Self::ExpectedEnumVariantName => Some("expected a name for the enum variant"),
             Self::ExpectedEnumVariantSeparator => Some(
-                "expected a comma after a unit enum variant",
+                "expected a comma after an enum variant",
+            ),
+            Self::UnsupportedEnumPayload => Some(
+                "expected a primitive scalar or unit payload field",
+            ),
+            Self::ExplicitEnumDiscriminantRequiresIntegerRepresentation => Some(
+                "explicit discriminants in an enum with payloads require an integer representation",
             ),
             Self::InvalidEnumDiscriminant => Some(
                 "expected an integer literal that fits the enum representation and uses its suffix if present",
@@ -1857,6 +1930,7 @@ struct ItemAttributes<'source> {
     repr_align: Option<u32>,
     repr_pack: Option<u32>,
     enum_repr: Option<(crate::IntegerType, u8)>,
+    combined_enum_repr: Option<Token<'source>>,
 }
 
 fn export_name_literal(token: Token<'_>) -> Option<&str> {
@@ -4364,7 +4438,7 @@ impl<'source> Parser<'source> {
             .and_then(|token| crate::expression::decode_integer(token).ok())
             .filter(|literal| literal.suffix.is_none())
             .and_then(|literal| u32::try_from(literal.value).ok())
-            .filter(|value| value.is_power_of_two() && *value <= MAX_STRUCT_ALIGNMENT)
+            .filter(|value| value.is_power_of_two() && *value <= MAX_REPRESENTATION_ALIGNMENT)
             .ok_or_else(|| self.error(ParseErrorKind::InvalidRepresentationAlignment, token))?;
         self.expect_kind(TokenKind::CloseParen, ParseErrorKind::InvalidRepresentationAlignment)?;
         Ok(value)
@@ -4431,12 +4505,13 @@ impl<'source> Parser<'source> {
             {
                 return Err(self.error(ParseErrorKind::ConflictingTransparentRepresentation, hint));
             }
-            if attributes.enum_repr.is_some()
-                && (attributes.c_repr
-                    || attributes.repr_align.is_some()
-                    || attributes.repr_pack.is_some())
-            {
-                return Err(self.error(ParseErrorKind::ConflictingEnumRepresentation, hint));
+            if attributes.enum_repr.is_some() {
+                if attributes.repr_pack.is_some() {
+                    return Err(self.error(ParseErrorKind::ConflictingEnumRepresentation, hint));
+                }
+                if attributes.c_repr && attributes.combined_enum_repr.is_none() {
+                    attributes.combined_enum_repr = hint;
+                }
             }
             if attributes.repr_align.is_some() && attributes.repr_pack.is_some() {
                 return Err(self.error(
@@ -5213,18 +5288,85 @@ impl<'source> Parser<'source> {
             .ok_or_else(|| self.error(ParseErrorKind::InvalidEnumDiscriminant, token))
     }
 
-    fn fieldless_enum_variant(
+    fn enum_variant_payload(
+        &mut self,
+        opening: Token<'source>,
+        representation: EnumPayloadLayout,
+    ) -> Result<HostedEnumLayout, ParseError> {
+        let tag_size = match representation {
+            EnumPayloadLayout::Fields { tag_size } => tag_size,
+            EnumPayloadLayout::Transparent => 0,
+        };
+        let named = opening.kind == TokenKind::OpenBrace;
+        let (closing_kind, closing_text) = if named {
+            (TokenKind::CloseBrace, "}")
+        } else {
+            (TokenKind::CloseParen, ")")
+        };
+        let mut layout = HostedEnumLayout { size: tag_size, alignment: tag_size.max(1) };
+        let mut names = [None; MAX_STRUCT_FIELDS];
+        for index in 0..MAX_STRUCT_FIELDS {
+            if named {
+                let name = self.value_identifier()?;
+                if name.text == "_" {
+                    return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(name)));
+                }
+                self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedStructFieldColon)?;
+                if names[..index].contains(&Some(name.text)) {
+                    return Err(self.error(ParseErrorKind::DuplicateStructField, Some(name)));
+                }
+                names[index] = Some(name.text);
+            }
+            let ty = self.type_until(&[TokenKind::Comma, closing_kind])?;
+            let size = u16::from(hosted_enum_payload_bytes(ty.text).ok_or(ParseError {
+                kind: ParseErrorKind::UnsupportedEnumPayload,
+                span: ty.span,
+            })?);
+            if matches!(representation, EnumPayloadLayout::Transparent) && layout.size != 0
+                && size != 0
+            {
+                return Err(ParseError {
+                    kind: ParseErrorKind::TooManyTransparentEnumFields,
+                    span: ty.span,
+                });
+            }
+            layout.append(HostedEnumLayout { size, alignment: size.max(1) });
+            if self.take_text(closing_text)?.is_some() {
+                return Ok(layout);
+            }
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedStructFieldSeparator)?;
+            if self.take_text(closing_text)?.is_some() {
+                return Ok(layout);
+            }
+        }
+        let field = self.peek()?;
+        Err(self.error(ParseErrorKind::TooManyStructFields, field))
+    }
+
+    fn enum_variant(
         &mut self,
         representation: crate::IntegerType,
         zero: u128,
         maximum: u128,
         previous: Option<u128>,
-    ) -> Result<(Token<'source>, u128), ParseError> {
+        payload_representation: Option<EnumPayloadLayout>,
+    ) -> Result<ParsedEnumVariant<'source>, ParseError> {
         let variant = self.take()?;
         let variant = variant.and_then(Token::value_identifier)
             .filter(|token| token.text != "_")
             .ok_or_else(|| self.error(ParseErrorKind::ExpectedEnumVariantName, variant))?;
-        let value = if self.take_text("=")?.is_some() {
+        let payload_layout = if let Some(representation) = payload_representation
+            && let Some(opening) = self.peek()?.filter(|token| {
+                matches!(token.kind, TokenKind::OpenParen | TokenKind::OpenBrace)
+            })
+        {
+            self.take()?;
+            Some(self.enum_variant_payload(opening, representation)?)
+        } else {
+            None
+        };
+        let explicit_discriminant = self.take_text("=")?;
+        let value = if explicit_discriminant.is_some() {
             self.enum_discriminant(representation, zero, maximum)?
         } else if let Some(previous) = previous {
             previous
@@ -5234,17 +5376,30 @@ impl<'source> Parser<'source> {
         } else {
             zero
         };
-        Ok((variant, value))
+        Ok(ParsedEnumVariant {
+            name: variant,
+            value,
+            payload_layout,
+            explicit_discriminant,
+        })
     }
 
-    fn fieldless_enum_declaration(
+    fn enum_declaration(
         &mut self,
         keyword: Token<'source>,
         public: bool,
         enum_repr: Option<(crate::IntegerType, u8)>,
-        c_repr: bool,
+        attributes: &ItemAttributes<'source>,
     ) -> Result<EnumDeclaration<'source>, ParseError> {
+        let ItemAttributes {
+            c_repr,
+            combined_enum_repr: combined_repr,
+            repr_align,
+            repr_transparent,
+            ..
+        } = *attributes;
         let native_repr = enum_repr.is_none();
+        let c_only = c_repr && combined_repr.is_none();
         let (representation, bits) = enum_repr.unwrap_or((crate::IntegerType::Isize, 64));
         let name = self.take()?;
         let name = name.and_then(Token::value_identifier)
@@ -5272,17 +5427,54 @@ impl<'source> Parser<'source> {
         let maximum = u128::MAX >> (128 - bits);
         let mut previous: Option<u128> = None;
         let mut pointer_width_requirement = None;
+        let hosted_tag_size = if c_only { 4 } else { u16::from(bits / 8) };
+        // Integer representations put the tag in each variant. C puts it before the union.
+        let payload_representation = if repr_transparent {
+            Some(EnumPayloadLayout::Transparent)
+        } else {
+            let tag_size = if c_repr { 0 } else { hosted_tag_size };
+            (!native_repr).then_some(EnumPayloadLayout::Fields { tag_size })
+        };
+        let mut hosted_data_layout = None;
+        let mut first_explicit_discriminant = None;
         let mut fits_c_int = true;
         let mut fits_c_uint = true;
         let close = loop {
             if let Some(close) = self.take_text("}")? {
-                if count == 0 && !native_repr {
+                if count == 0 && (!native_repr || repr_align.is_some() || repr_transparent) {
                     return Err(self.error(ParseErrorKind::EmptyRepresentedEnum, Some(close)));
                 }
                 break close;
             }
-            let (variant, value) =
-                self.fieldless_enum_variant(representation, zero, maximum, previous)?;
+            let ParsedEnumVariant {
+                name: variant,
+                value,
+                payload_layout,
+                explicit_discriminant,
+            } = self.enum_variant(
+                representation, zero, maximum, previous, payload_representation,
+            )?;
+            if repr_transparent && count != 0 {
+                return Err(self.error(
+                    ParseErrorKind::TransparentEnumRequiresOneVariant,
+                    Some(variant),
+                ));
+            }
+            if let Some(layout) = payload_layout {
+                let union = hosted_data_layout.get_or_insert(layout);
+                union.size = union.size.max(layout.size);
+                union.alignment = union.alignment.max(layout.alignment);
+            }
+            first_explicit_discriminant = first_explicit_discriminant.or(explicit_discriminant);
+            if (c_only || repr_transparent)
+                && hosted_data_layout.is_some()
+                && let Some(discriminant) = first_explicit_discriminant
+            {
+                return Err(self.error(
+                    ParseErrorKind::ExplicitEnumDiscriminantRequiresIntegerRepresentation,
+                    Some(discriminant),
+                ));
+            }
             if self.peek()?.is_some_and(|token| {
                 matches!(token.kind, TokenKind::OpenParen | TokenKind::OpenBrace)
             }) {
@@ -5291,7 +5483,7 @@ impl<'source> Parser<'source> {
             if names[..count].contains(&Some(variant.text)) {
                 return Err(self.error(ParseErrorKind::DuplicateEnumVariant, Some(variant)));
             }
-            if c_repr {
+            if c_only {
                 let signed_half = 1u128 << 31;
                 fits_c_int &= ((zero - signed_half)..(zero + signed_half)).contains(&value);
                 fits_c_uint &= (zero..=zero + u128::from(u32::MAX)).contains(&value);
@@ -5329,12 +5521,32 @@ impl<'source> Parser<'source> {
             }
             self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedEnumVariantSeparator)?;
         };
+        if hosted_data_layout.is_none() && let Some(hint) = combined_repr {
+            return Err(self.error(ParseErrorKind::ConflictingEnumRepresentation, Some(hint)));
+        }
+        let hosted_data_layout = hosted_data_layout.map(|union| {
+            let union = union.padded();
+            if c_repr {
+                let mut tagged = HostedEnumLayout {
+                    size: hosted_tag_size,
+                    alignment: hosted_tag_size,
+                };
+                tagged.append(union);
+                tagged.padded()
+            } else {
+                union
+            }
+        });
         Ok(EnumDeclaration {
             public,
             name: name.text,
             name_span: name.span,
-            representation: if c_repr {
+            representation: if combined_repr.is_some() {
+                EnumRepresentation::CWithInteger(representation)
+            } else if c_only {
                 EnumRepresentation::C
+            } else if repr_transparent {
+                EnumRepresentation::Transparent
             } else if native_repr {
                 EnumRepresentation::Native {
                     bytes: native_enum_byte_size(&discriminants[..count], zero),
@@ -5342,6 +5554,8 @@ impl<'source> Parser<'source> {
             } else {
                 EnumRepresentation::Integer(representation)
             },
+            repr_align,
+            hosted_data_layout,
             pointer_width_requirement,
             variants: &self.source[opening.span.end..close.span.start],
         })
@@ -5494,6 +5708,7 @@ impl<'source> Parser<'source> {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyItems, token));
             }
+            let item_attributes = self.item_attributes()?;
             let ItemAttributes {
                 no_mangle,
                 naked,
@@ -5506,23 +5721,27 @@ impl<'source> Parser<'source> {
                 repr_align,
                 repr_pack,
                 enum_repr,
-            } = self.item_attributes()?;
+                ..
+            } = item_attributes;
             let visibility = self.visibility()?;
             // Only unqualified pub satisfies the public export checks.
             let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
-            let c_enum = c_repr && keyword.is_some_and(|token| token.text == "enum");
-            if c_enum && (repr_align.is_some() || repr_pack.is_some()) {
+            let enum_item = keyword.is_some_and(|token| token.text == "enum");
+            let c_enum = c_repr && enum_item;
+            if c_enum && repr_pack.is_some() {
                 return Err(self.error(ParseErrorKind::ConflictingEnumRepresentation, representation));
             }
             let enum_repr = enum_repr.or_else(|| c_enum.then_some((crate::IntegerType::Isize, 64)));
             if let Some(representation) = representation {
-                let (required, error) = if enum_repr.is_some() {
-                    ("enum", ParseErrorKind::EnumRepresentationRequiresEnum)
+                let (valid, error) = if enum_repr.is_some() {
+                    (enum_item, ParseErrorKind::EnumRepresentationRequiresEnum)
                 } else {
-                    ("struct", ParseErrorKind::RepresentationRequiresStruct)
+                    let valid = keyword.is_some_and(|token| token.text == "struct")
+                        || (enum_item && (repr_align.is_some() || repr_transparent));
+                    (valid, ParseErrorKind::RepresentationRequiresStruct)
                 };
-                if !keyword.is_some_and(|token| token.text == required) {
+                if !valid {
                     return Err(self.error(error, Some(representation)));
                 }
             }
@@ -5554,11 +5773,11 @@ impl<'source> Parser<'source> {
                 && export_abi.is_none()
             {
                 let declaration = if keyword.text == "enum" {
-                    Item::Enum(self.fieldless_enum_declaration(
+                    Item::Enum(self.enum_declaration(
                         keyword,
                         public,
                         enum_repr,
-                        c_enum,
+                        &item_attributes,
                     )?)
                 } else {
                     Item::Struct(
