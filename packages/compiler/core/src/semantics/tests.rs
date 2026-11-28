@@ -1886,6 +1886,34 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_c_struct_size_with_field_alignment_and_padding() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] struct Inner { short: u16, tag: i8 } ",
+            "#[repr(C,)] struct Outer(u8, Inner, u16); ",
+            "#[repr(C)] struct Wide { first: u8, value: u128, last: u8 } ",
+            "type Alias = Outer; ",
+            "const NESTED: usize = core::mem::size_of::<Alias>(); ",
+            "const WIDE: usize = ::core::mem::size_of::<Wide>();",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("NESTED"), Some(8));
+        assert_eq!(values.resolve("WIDE"), Some(48));
+
+        let error = analyze_constants::<2, 8, 6, 1>(&module, TargetLayout::NVPTX64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+        let unspecified = TargetLayout::new(64).unwrap();
+        let error = analyze_constants::<2, 8, 6, 1>(&module, unspecified).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+
+        let misplaced = Parser::new("#[repr(C)] const VALUE: u8 = 0;")
+            .parse_module::<1, 1>()
+            .unwrap_err();
+        assert_eq!(misplaced.kind, crate::ParseErrorKind::CRepresentationRequiresStruct);
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",
