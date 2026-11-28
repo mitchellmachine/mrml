@@ -86,6 +86,7 @@ impl<const MAX_CONSTANTS: usize> ConstantResolver for ConstantTable<'_, MAX_CONS
 pub enum SemanticErrorKind {
     DuplicateDefinition,
     UnknownUseTarget,
+    CyclicImport,
     TooManyConstants,
     UnsupportedConstantType,
     ConstantOutOfRange,
@@ -126,11 +127,11 @@ pub fn analyze_constants<
             }
             Item::Trait(declaration) => Some((declaration.name, declaration.name_span)),
             Item::UseAlias(alias) => {
-                if !module.items().iter().flatten().any(|item| match item {
-                    Item::Function(function) => function.name == alias.target,
-                    Item::Const(constant) | Item::Static(constant) => constant.name == alias.target,
-                    _ => false,
-                }) {
+                let target = module.value_name(alias.target).ok_or(SemanticError {
+                    kind: SemanticErrorKind::CyclicImport,
+                    span: alias.target_span,
+                })?;
+                if !module.declares_value(target) {
                     return Err(SemanticError {
                         kind: SemanticErrorKind::UnknownUseTarget,
                         span: alias.target_span,

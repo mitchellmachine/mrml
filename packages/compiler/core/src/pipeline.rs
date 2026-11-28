@@ -26,15 +26,17 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     ConstantResolver for PipelineResolver<'_, '_, MAX_CONSTANTS, MAX_ITEMS, MAX_PARAMETERS>
 {
     fn resolve(&self, name: &str) -> Option<u128> {
-        self.constants.resolve(self.module.value_name(name))
+        self.constants.resolve(self.module.value_name(name)?)
     }
 
     fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
-        self.constants.resolve_type(self.module.value_name(name))
+        self.constants.resolve_type(self.module.value_name(name)?)
     }
 
     fn resolves_bool(&self, name: &str) -> bool {
-        self.constants.resolves_bool(self.module.value_name(name))
+        self.module
+            .value_name(name)
+            .is_some_and(|name| self.constants.resolves_bool(name))
     }
 
     fn resolve_call(&self, name: &str, arguments: &[u128]) -> Option<u128> {
@@ -42,13 +44,13 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
             self.module,
             self.constants,
             self.target,
-            self.module.value_name(name),
+            self.module.value_name(name)?,
             arguments,
         )
     }
 
     fn resolve_call_type(&self, name: &str, argument_count: usize) -> Option<crate::IntegerType> {
-        let name = self.module.value_name(name);
+        let name = self.module.value_name(name)?;
         self.module
             .items()
             .iter()
@@ -74,7 +76,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         argument_count: usize,
         parameter_index: usize,
     ) -> Option<crate::IntegerType> {
-        let name = self.module.value_name(name);
+        let name = self.module.value_name(name)?;
         self.module
             .items()
             .iter()
@@ -98,7 +100,9 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     }
 
     fn call_resolves_bool(&self, name: &str, argument_count: usize) -> bool {
-        let name = self.module.value_name(name);
+        let Some(name) = self.module.value_name(name) else {
+            return false;
+        };
         self.module.items().iter().flatten().any(|item| {
             matches!(item, Item::Function(function)
                 if function.name == name
@@ -117,7 +121,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         if argument_count > CALL_PARAMETERS {
             return None;
         }
-        let name = self.module.value_name(name);
+        let name = self.module.value_name(name)?;
         let function = self
             .module
             .items()
@@ -207,6 +211,9 @@ impl CompileError {
             )) => "use a lowercase integer base prefix: `0x`, `0o`, or `0b`",
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
                 "import target is not a local function, constant, or static"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::CyclicImport) => {
+                "cycle in local import aliases"
             }
             CompileErrorKind::Semantic(_) => "semantic analysis failed",
             CompileErrorKind::TraitDeclaration(_) => "trait declaration admission failed",
@@ -524,6 +531,47 @@ mod tests {
         );
         let span = error.span.unwrap();
         assert_eq!(&external[span.start..span.end], "core");
+    }
+
+    #[test]
+    fn chained_module_imports_resolve_forward_and_reject_cycles() {
+        let source = concat!(
+            "use crate::MIDDLE as FINAL; use self::BASE as MIDDLE; const BASE: i32 = 40; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { FINAL + 2 }",
+        );
+        let direct = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(source, "answer", format).unwrap().bytes(),
+                compile(direct, "answer", format).unwrap().bytes(),
+            );
+        }
+        for (source, kind) in [
+            (
+                concat!(
+                    "use self::SECOND as FIRST; use crate::FIRST as SECOND; ",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+                ),
+                SemanticErrorKind::CyclicImport,
+            ),
+            (
+                concat!(
+                    "use self::SAME as SAME; ",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+                ),
+                SemanticErrorKind::CyclicImport,
+            ),
+            (
+                concat!(
+                    "use crate::MIDDLE as FINAL; use self::MISSING as MIDDLE; ",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+                ),
+                SemanticErrorKind::UnknownUseTarget,
+            ),
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Semantic(kind));
+        }
     }
 
     #[test]
