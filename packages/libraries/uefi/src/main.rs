@@ -2857,8 +2857,13 @@ fn prepare_transition(
                 loader_trace(0xed);
                 halt();
             });
-        for mapping in mappings.into_iter().flatten() {
-            tables.map(mapping).map_err(|_| LOAD_ERROR)?;
+        if matches!(profile, 2 | 3 | 9) {
+            // Sealed writable and no-mapping specimen paths are separate.
+            for mapping in mappings.into_iter().flatten() {
+                tables.map(mapping).map_err(|_| LOAD_ERROR)?;
+            }
+        } else {
+            tables.install_q35_passive_fixture(mappings).map_err(|_| LOAD_ERROR)?;
         }
         loader_trace(0xea);
         (snapshot, profile)

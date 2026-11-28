@@ -3260,6 +3260,9 @@ halt before mapping if the private QEMU ACPI marker is absent. With the
 marker, the loader admits only the exact q35 topology, rejects conflicts
 with the firmware memory map or framebuffer, and rechecks the complete
 marker, DMAR, and MCFG snapshots against the final map after firmware exit.
+The passive paths build and check their exact window as an unlinked
+subtree before attaching it to the inactive loader root. The writable
+specimens use their separate, explicitly gated construction.
 In the control case, the protected root maps only the remapper's first
 page and the ECAM page of fixture function `00:1b.0`; the BSP independently checks the exclusive
 read-only, non-executable device leaves. The BSP waits at a bounded
@@ -3280,8 +3283,9 @@ Only then does it set the UART scratch byte over private QMP pipes and
 resume. The same signed image rejects the wrong release byte without
 touching either mapped device. With the right byte, it samples only
 fixed VT-d version, capability, extended capability and global status
-registers, and the exact xHCI function's PCI identity, command, class,
-header type and assigned BAR0 pair. The guest BAR base must match the
+registers and root-table address (without following it), and the exact
+xHCI function's PCI identity, command, class, header type and assigned
+BAR0 pair. The guest BAR base must match the
 paused host's observation. Neither side writes a BAR sizing probe, and the
 control guest does not map or read through the BAR. The guest checks the
 capability-derived VT-d arrays against the proven byte extent without reading them. The report
