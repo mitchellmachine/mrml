@@ -2323,13 +2323,22 @@ fn verify_physical_coverage_from_store<S: PageTableStore>(
                 )?;
             } else if physical.contains(&frame) {
                 let canonical = (((va << 16) as i64) >> 16) as u64;
-                let expected = mapping.ok_or(PageTableBuildError::PhysicalAlias)?
-                    .virtual_start()
+                let mapping = mapping.ok_or(PageTableBuildError::PhysicalAlias)?;
+                let expected = mapping.virtual_start()
                     .get()
                     .checked_add(frame - physical.start)
                     .ok_or(PageTableBuildError::AddressOverflow)?;
                 if canonical != expected {
                     return Err(PageTableBuildError::PhysicalAlias);
+                }
+                // The leaf must retain its declared protection even if a
+                // parent permission is subsequently relaxed.
+                let frame = PhysAddr::new(frame).map_err(|_| PageTableBuildError::MappingMismatch)?;
+                let expected = PageTableEntry::leaf(frame, mapping.permissions())
+                    .map_err(PageTableBuildError::Page)?
+                    .bits();
+                if entry & !LEAF_ACCESSED_DIRTY != expected {
+                    return Err(PageTableBuildError::MappingMismatch);
                 }
             }
         }
@@ -3522,6 +3531,33 @@ mod tests {
             VirtAddr::new(0xffff_d900_0000_0000).unwrap(), last, PagePermissions::KERNEL_READ_WRITE,
         ).unwrap();
         assert_eq!(check(&builder, root), Err(PageTableBuildError::PhysicalAlias));
+    }
+
+    #[test]
+    fn exclusive_boot_mapping_requires_leaf_protection_with_restrictive_parent() {
+        let mut builder =
+            PageTableBuilder::new(Tables { pages: [[0; 512]; 8], used: 0 }).unwrap();
+        let root = builder.root();
+        let address = VirtAddr::new(0x40_0000).unwrap();
+        let frame = PhysAddr::new(address.get()).unwrap();
+        let mapping = Mapping::new(address, frame, 1, PagePermissions::KERNEL_LOW_READ).unwrap();
+        builder.map(mapping).unwrap();
+        let (leaf_table, leaf_index) = builder.leaf_location(address).unwrap();
+        let parent_index = address.pml4_index();
+        let parent = builder.store.read(root, parent_index).unwrap();
+        builder.store.write(root, parent_index, (parent & !(1 << 1)) | (1 << 63)).unwrap();
+        let leaf = builder.store.read(leaf_table, leaf_index).unwrap() | LEAF_ACCESSED_DIRTY;
+        builder.store.write(leaf_table, leaf_index, leaf).unwrap();
+        assert_eq!(verify_exclusive_mapping_from_store(builder.store(), root, mapping), Ok(()));
+
+        for broader_leaf in [leaf | (1 << 1), leaf & !(1 << 63), leaf | (1 << 2)] {
+            builder.store.write(leaf_table, leaf_index, broader_leaf).unwrap();
+            assert_eq!(verify_active_mapping_from_store(builder.store(), root, root, mapping), Ok(()));
+            assert_eq!(
+                verify_exclusive_mapping_from_store(builder.store(), root, mapping),
+                Err(PageTableBuildError::MappingMismatch)
+            );
+        }
     }
 
     #[test]
