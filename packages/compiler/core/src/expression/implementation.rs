@@ -916,6 +916,7 @@ pub enum IntegerAssociatedConstant {
     Maximum,
     Bits,
     SizeOf,
+    ArraySizeOf { elements: u128 },
 }
 
 impl IntegerAssociatedConstant {
@@ -923,7 +924,7 @@ impl IntegerAssociatedConstant {
         match self {
             Self::Minimum | Self::Maximum => integer_type,
             Self::Bits => IntegerType::U32,
-            Self::SizeOf => IntegerType::Usize,
+            Self::SizeOf | Self::ArraySizeOf { .. } => IntegerType::Usize,
         }
     }
 
@@ -938,6 +939,15 @@ impl IntegerAssociatedConstant {
             }
             Self::Bits => u128::from(bits),
             Self::SizeOf => u128::from(bits / 8),
+            Self::ArraySizeOf { elements } => {
+                let pointer_bits = IntegerType::Usize.bits(pointer_bits)?;
+                let max_size = (1u128 << (pointer_bits - 1)) - 1;
+                let size = elements.checked_mul(u128::from(bits / 8))?;
+                if size > max_size {
+                    return None;
+                }
+                size
+            }
         })
     }
 }
@@ -2419,6 +2429,30 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))
     }
 
+    fn integer_array_size_of(&mut self) -> Result<ExprKind<'source>, ExpressionError> {
+        let element = self.take()?;
+        let integer_type = element
+            .and_then(Token::identifier)
+            .and_then(|token| IntegerType::from_name(token.text))
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, element))?;
+        self.expect_size_of_token(";")?;
+        let length = self.take()?;
+        let token = length
+            .filter(|token| token.kind == TokenKind::Integer)
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, length))?;
+        let length = decode_integer(token)?;
+        if length.suffix.is_some_and(|suffix| suffix != "usize") {
+            return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
+        }
+        self.expect_size_of_token("]")?;
+        Ok(ExprKind::IntegerAssociatedConstant {
+            integer_type,
+            constant: IntegerAssociatedConstant::ArraySizeOf {
+                elements: length.value,
+            },
+        })
+    }
+
     fn absolute_size_of(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
         for text in ["core", "::", "mem", "::", "size_of", "::", "<"] {
             self.expect_size_of_token(text)?;
@@ -2428,7 +2462,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             value,
             suffix: Some("usize"),
         });
-        let kind = if ty.is_some_and(|token| token.kind == TokenKind::OpenParen) {
+        let kind = if ty.is_some_and(|token| token.kind == TokenKind::OpenBracket) {
+            self.integer_array_size_of()?
+        } else if ty.is_some_and(|token| token.kind == TokenKind::OpenParen) {
             self.expect_size_of_token(")")?;
             usize_literal(0)
         } else {

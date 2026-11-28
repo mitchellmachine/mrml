@@ -210,9 +210,12 @@ and runtime construction remain outside this subset.
 The explicitly absolute `::core::mem::size_of::<T>()` form yields a byte
 size as `usize` for primitive integers, `bool`, `char`, and the unit type
 `()`. Pointer-sized integer queries use the target pointer width.
+The same form accepts an array of primitive integers with an unsuffixed
+or `usize` length literal. The result is the element size times the
+length, checked against the target's maximum object size.
 Constant initializers and ordinary native expressions use the same value
-and result type. Local path resolution for relative `core` names and
-layout queries for aggregate types remain separate compiler work.
+and result type. Relative `core` paths and other aggregate layout queries
+remain separate compiler work.
 
 ## Post-Rust-2024 gap analysis
 
