@@ -426,6 +426,40 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_const_calls_with_scalar_alias_signatures() {
+        let source = "type Number = Later; type Flag = bool; \
+            const READY: Flag = invert(false); const RESULT: Number = choose(READY, 42); \
+            type Later = i32; const fn invert(value: Flag) -> Flag { !value } \
+            const fn choose(ready: Flag, value: crate::Number) -> self::Number { \
+                if ready { value } else { 0 } \
+            }";
+        let module = Parser::new(source).parse_module::<8, 2>().unwrap();
+        let table = analyze_constants::<2, 24, 8, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("READY"), Some(1));
+        assert_eq!(table.resolve("RESULT"), Some(42));
+        assert_eq!(
+            evaluate_scalar_const_function(
+                &module,
+                &table,
+                TargetLayout::X86_64,
+                "choose",
+                &[1, 42]
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            evaluate_scalar_const_function(
+                &module,
+                &table,
+                TargetLayout::X86_64,
+                "choose",
+                &[2, 42]
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()
