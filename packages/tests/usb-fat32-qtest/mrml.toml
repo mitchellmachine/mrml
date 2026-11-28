@@ -29,6 +29,24 @@ package = "org.mrml.interface.storage.block-provider"
 scope = "compile"
 
 [[dependency]]
+alias = "mrml_desktop"
+compile_name = "mrml-desktop"
+package = "org.mrml.service.desktop"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_terminal_probe"
+compile_name = "mrml-terminal-probe"
+package = "org.mrml.app.terminal-probe"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_input_usb_keyboard"
+compile_name = "mrml-input-usb-keyboard"
+package = "org.mrml.service.input-usb-keyboard"
+scope = "compile"
+
+[[dependency]]
 alias = "mrml_kernel"
 compile_name = "mrml-kernel"
 package = "org.mrml.system.kernel"

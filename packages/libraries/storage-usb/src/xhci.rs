@@ -3,6 +3,7 @@
 
 mod activation;
 mod bulk;
+mod interrupt;
 mod ecam_lease;
 pub use activation::{DmaAssignment, PciActivation, VtdActivation};
 pub use ecam_lease::{EcamLeaseError, EcamPciLease, NativePciBacking};
@@ -19,6 +20,7 @@ pub use scratchpad::{ScratchpadError, ScratchpadPlan};
 mod projection;
 pub use projection::{ProjectionError, ScopedXhci};
 pub use bulk::{BulkDma, BulkPipe};
+pub use interrupt::{BootKeyboardEndpoint, InterruptInDma, KeyboardPipe};
 pub use lifecycle::{
     ControllerRetirement, ControllerRetirementPending, Halted, RevocablePlatform,
     RevocationFailure, StartFailure, StopFailure,
@@ -38,6 +40,7 @@ const PORT_RESET: u32 = 1 << 4;
 const PORT_RESET_CHANGE: u32 = 1 << 21;
 const PORT_CONNECT_CHANGE: u32 = 1 << 17;
 const PORT_POWER: u32 = 1 << 9;
+const FULL_SPEED_ID: u8 = 1;
 const HIGH_SPEED_ID: u8 = 3;
 const SUPER_SPEED_ID: u8 = 4;
 const COMMAND_COMPLETION: u32 = 33;
@@ -309,11 +312,48 @@ impl<P: Platform> Controller<P> {
         dma: DeviceDma,
         ticks: u32,
     ) -> Result<AddressedDevice, Error<P::Error>> {
+        self.address_direct_device(port, dma, ticks, false)
+    }
+
+    /// Address a direct full-speed HID candidate with an eight-byte EP0.
+    /// Other packet sizes require Evaluate Context and are not admitted.
+    /// This does not select a configuration or authorize an HID interface.
+    pub fn address_full_speed_ep0_8(
+        &mut self,
+        port: u8,
+        dma: DeviceDma,
+        ticks: u32,
+    ) -> Result<AddressedDevice, Error<P::Error>> {
+        let device = self.address_direct_device(port, dma, ticks, true)?;
+        let mut descriptor = [0; 18];
+        self.read_descriptor(1, 0, &mut descriptor, ticks)?;
+        if descriptor[7] != 8 {
+            self.faulted = true;
+            return Err(Error::Unsupported);
+        }
+        Ok(device)
+    }
+
+    fn address_direct_device(
+        &mut self,
+        port: u8,
+        dma: DeviceDma,
+        ticks: u32,
+        full_speed: bool,
+    ) -> Result<AddressedDevice, Error<P::Error>> {
+        if self.faulted {
+            return Err(Error::Faulted);
+        }
         let status = self.port_status(port)?;
+        let supported = if full_speed {
+            status.speed_id == FULL_SPEED_ID
+        } else {
+            matches!(status.speed_id, HIGH_SPEED_ID | SUPER_SPEED_ID)
+        };
         if self.control.is_some()
             || !status.connected
             || !status.powered
-            || !matches!(status.speed_id, HIGH_SPEED_ID | SUPER_SPEED_ID)
+            || !supported
             || (status.speed_id == SUPER_SPEED_ID && !status.enabled)
         {
             return Err(Error::InvalidPort);
@@ -356,7 +396,7 @@ impl<P: Platform> Controller<P> {
         // Do not echo PORTSC's write-one-to-clear bits or the port-disable bit.
         // Acknowledge a stale reset-change before starting this reset.
         self.write(portsc, PORT_POWER | PORT_RESET_CHANGE | PORT_CONNECT_CHANGE)?;
-        if speed == HIGH_SPEED_ID {
+        if matches!(speed, FULL_SPEED_ID | HIGH_SPEED_ID) {
             self.write(portsc, PORT_POWER | PORT_RESET)?;
             self.wait(
                 portsc,
@@ -378,12 +418,13 @@ impl<P: Platform> Controller<P> {
         slot[..4].copy_from_slice(&((1u32 << 27) | (u32::from(speed) << 20)).to_le_bytes());
         slot[4..8].copy_from_slice(&(u32::from(port) << 16).to_le_bytes());
         let control = &mut input[2 * stride..3 * stride];
-        control[4..8].copy_from_slice(
-            &((u32::from(if speed == SUPER_SPEED_ID { 512u16 } else { 64 }) << 16)
-                | (4 << 3)
-                | (3 << 1))
-                .to_le_bytes(),
-        );
+        let packet = match speed {
+            FULL_SPEED_ID => 8u32,
+            HIGH_SPEED_ID => 64,
+            SUPER_SPEED_ID => 512,
+            _ => return Err(Error::Unsupported),
+        };
+        control[4..8].copy_from_slice(&((packet << 16) | (4 << 3) | (3 << 1)).to_le_bytes());
         control[8..16].copy_from_slice(&(dma.control_ring | 1).to_le_bytes());
         control[16..20].copy_from_slice(&8u32.to_le_bytes());
         // An empty EP0 ring is reserved solely for this slot.

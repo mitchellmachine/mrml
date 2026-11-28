@@ -67,6 +67,7 @@ impl Drop for FixtureDir {
         let _ = fs::remove_file(self.0.join("qtest.sock"));
         let _ = fs::remove_file(self.0.join("qmp.sock"));
         let _ = fs::remove_file(self.0.join("media.img"));
+        let _ = fs::remove_file(self.0.join("halt.rom"));
         let _ = fs::remove_dir(&self.0);
     }
 }
@@ -334,6 +335,21 @@ enum Mode<'a> {
     Bulk(&'a mut dyn FnMut(ProbePipe<'_>)),
     Preflight(&'a mut dyn FnMut(&mut dyn PreflightIo)),
     Command(u8, &'a mut dyn FnMut(&mut dyn CommandIo)),
+    Keyboard(&'a mut Option<[mrml_input_usb_keyboard::KeyPress; 3]>),
+}
+
+#[test]
+#[ignore = "requires a disposable QEMU xHCI and USB keyboard"]
+fn live_qemu_usb_keyboard_reaches_desktop() {
+    assert_eq!(capture_emulated_keyboard().map(|key| key.usage), [0x28, 0x0b, 0x0c]);
+}
+
+/// Return the three decoded presses from the retired disposable USB fixture.
+/// No raw device or controller privileges are transferred to the caller.
+pub fn capture_emulated_keyboard() -> [mrml_input_usb_keyboard::KeyPress; 3] {
+    let mut result = None;
+    exercise_qemu(false, Mode::Keyboard(&mut result));
+    result.expect("exact keyboard fixture output")
 }
 
 pub fn with_emulated_probe_preflight(
@@ -373,6 +389,7 @@ pub fn with_emulated_bulk_write_probe(
 }
 
 fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
+    let keyboard = matches!(external, Mode::Keyboard(_));
     let controller_arg = if super_speed {
         "qemu-xhci,id=xhci,addr=03.0"
     } else {
@@ -389,13 +406,13 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
         .unwrap()
         .write_all(&expected)
         .unwrap();
-    let mut child = Command::new("qemu-system-x86_64")
+    let mut command = Command::new("qemu-system-x86_64");
+    command
         .args([
             "-machine",
-            "q35,accel=tcg",
+            if keyboard { "q35,accel=tcg,i8042=off" } else { "q35,accel=tcg" },
             "-m",
             "64M",
-            "-S",
             "-nodefaults",
             "-display",
             "none",
@@ -405,17 +422,20 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
             "none",
             "-device",
             controller_arg,
-            "-drive",
-        ])
-        .arg(format!(
-            "if=none,format=raw,id=media,file={}",
-            media.display()
-        ))
-        .args([
-            "-device",
-            "usb-storage,id=stick,bus=xhci.0,port=1,drive=media",
-            "-qtest",
-        ])
+        ]);
+    if keyboard {
+        let rom = dir.join("halt.rom");
+        fs::write(&rom, [0xf4; 65536]).unwrap();
+        command.args(["-no-reboot", "-bios"]).arg(rom)
+            .args(["-device", "usb-kbd,id=keyboard,bus=xhci.0,port=1,usb_version=1"]);
+    } else {
+        command
+            .args(["-S", "-drive"])
+            .arg(format!("if=none,format=raw,id=media,file={}", media.display()))
+            .args(["-device", "usb-storage,id=stick,bus=xhci.0,port=1,drive=media"]);
+    }
+    let mut child = command
+        .arg("-qtest")
         .arg(format!("unix:{},server=on,wait=off", sock.display()))
         .arg("-qmp")
         .arg(format!("unix:{},server=on,wait=off", qmp_sock.display()))
@@ -592,6 +612,88 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
         }
         Mode::Hosted(exercise) => (Some(exercise), None),
         Mode::Bulk(exercise) => (None, Some(exercise)),
+        Mode::Keyboard(output) => {
+            let mut controller = Controller::start_pci(projected, assignment, DMA, 100).unwrap();
+            let port = (1..=u8::MAX)
+                .find(|&port| controller.port_status(port).is_ok_and(|status| status.connected))
+                .expect("emulated USB keyboard should be connected");
+            assert_eq!(controller.port_status(port).unwrap().speed_id, 1);
+            let dma = DeviceDma {
+                input_context: 0x10_1000,
+                output_context: 0x10_2000,
+                control_ring: 0x10_3000,
+                control_buffer: 0x10_4000,
+            };
+            assert!(matches!(controller.address_device(port, dma, 100), Err(Error::InvalidPort)));
+            controller.address_full_speed_ep0_8(port, dma, 100).unwrap();
+            let mut header = [0; 9];
+            controller.read_descriptor(2, 0, &mut header, 100).unwrap();
+            let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
+            let mut configuration = [0; 256];
+            let data = configuration.get_mut(..length).expect("bounded emulated configuration");
+            controller.read_descriptor(2, 0, data, 100).unwrap();
+            use mrml_input_usb_keyboard::{UsbKeyboardSpeed, find_keyboard_function};
+            let keyboard = find_keyboard_function(data, UsbKeyboardSpeed::Full).unwrap();
+            assert_eq!(keyboard.packet_bytes(), 8);
+            assert_eq!(keyboard.interrupt_in(), 0x81);
+            use mrml_storage_usb::xhci::{BootKeyboardEndpoint, InterruptInDma};
+            let endpoint = BootKeyboardEndpoint {
+                configuration: keyboard.configuration(),
+                interface: keyboard.interface(),
+                address: keyboard.interrupt_in(),
+                interval_frames: keyboard.interval_frames(),
+            };
+            let ring = InterruptInDma { ring: 0x10_5000, report: 0x10_6000 };
+            assert!(matches!(
+                controller.configure_boot_keyboard(endpoint, InterruptInDma { report: ring.ring, ..ring }, 100),
+                Err(Error::InvalidDma)
+            ));
+            let keys = {
+                let mut pipe = controller.configure_boot_keyboard(endpoint, ring, 500).unwrap();
+                assert!(matches!(pipe.report(), Err(Error::Unsupported)));
+                assert!(matches!(pipe.select_boot_protocol([0; 8]), Err(Error::Unsupported)));
+                let mut stream = keyboard.select_boot(|setup| pipe.select_boot_protocol(setup).is_ok()).unwrap();
+                // No unsolicited report is assumed. Exercise an explicit
+                // press/release to establish the all-released boundary.
+                qmp.keyboard_event("h", true);
+                let mut warmup = pipe.report().unwrap();
+                if warmup == [0; 8] {
+                    assert_eq!(stream.ingest(&warmup).unwrap(), None);
+                    warmup = pipe.report().unwrap();
+                }
+                assert_eq!(warmup[2], 0x0b);
+                let _ = stream.ingest(&warmup).unwrap();
+                qmp.keyboard_event("h", false);
+                assert_eq!(stream.ingest(&pipe.report().unwrap()).unwrap(), None);
+                let mut desktop = mrml_desktop::Desktop::new(480, 280).unwrap();
+                let mut terminal = KeyboardTerminal(None);
+                let mut keys = [None; 3];
+                for (slot, (code, usage)) in keys.iter_mut().zip([("ret", 0x28), ("h", 0x0b), ("i", 0x0c)]) {
+                    qmp.keyboard_event(code, true);
+                    let report = pipe.report().unwrap();
+                    assert_eq!(report[2], usage);
+                    let key = stream.ingest(&report).unwrap().unwrap();
+                    *slot = Some(key);
+                    desktop.event(mrml_desktop::seat::usb_keyboard(key).unwrap(), &mut terminal).unwrap();
+                    qmp.keyboard_event(code, false);
+                    assert_eq!(stream.ingest(&pipe.report().unwrap()).unwrap(), None);
+                }
+                let input = terminal.0.as_ref().unwrap().input();
+                assert_eq!(input, ['h', 'i']);
+                assert_eq!(desktop.diagnostics().keys_delivered, 2);
+                let mut frame = [0; mrml_desktop::boot_frame::MAX_BYTES];
+                let mut blank = frame;
+                let rendered = mrml_desktop::boot_frame::encode(&desktop, input, &mut frame).unwrap();
+                let empty = mrml_desktop::boot_frame::encode(&desktop, &[], &mut blank).unwrap();
+                assert_ne!(&frame[..rendered], &blank[..empty]);
+                keys.map(Option::unwrap)
+            };
+            let mut retirement = ControllerRetirement::new(controller);
+            retirement.withdraw(100).unwrap();
+            retirement.withdraw(100).unwrap();
+            *output = Some(keys);
+            return;
+        }
     };
     let mut controller = Controller::start_pci(projected, assignment, DMA, 100).unwrap();
     let port = (1..=u8::MAX)
@@ -818,11 +920,47 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
     );
 }
 
-/// QEMU's line-based monitor is used only to remove the synthetic USB disk.
-/// No monitor command is constructed from a device path or external input.
+struct KeyboardTerminal(Option<mrml_terminal_probe::CliShell>);
+
+impl mrml_desktop::TerminalRoute for KeyboardTerminal {
+    fn launch_terminal(&mut self) -> Result<core::num::NonZeroU64, mrml_desktop::RouteError> {
+        self.0 = Some(mrml_terminal_probe::CliShell::new());
+        Ok(core::num::NonZeroU64::MIN)
+    }
+
+    fn send_key(&mut self, route: core::num::NonZeroU64, key: mrml_desktop::Key) -> Result<(), mrml_desktop::RouteError> {
+        if route != core::num::NonZeroU64::MIN {
+            return Err(mrml_desktop::RouteError::Retired);
+        }
+        self.0.as_mut().ok_or(mrml_desktop::RouteError::Retired)?.key(key);
+        Ok(())
+    }
+
+    fn retire_terminal(&mut self, _: core::num::NonZeroU64) -> Result<(), mrml_desktop::RouteError> {
+        self.0 = None;
+        Ok(())
+    }
+}
+
+/// QEMU's line-based monitor talks only to the disposable private machine.
 struct Qmp(BufReader<UnixStream>);
 
 impl Qmp {
+    fn keyboard_event(&mut self, code: &str, down: bool) {
+        assert!(matches!(code, "ret" | "h" | "i"));
+        writeln!(self.0.get_mut(),
+            "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"key\",\"data\":{{\"down\":{down},\"key\":{{\"type\":\"qcode\",\"data\":\"{code}\"}}}}}}]}},\"id\":1}}"
+        ).unwrap();
+        for _ in 0..8 {
+            let reply = self.line();
+            if !reply.contains("\"event\"") {
+                assert!(reply.contains("\"return\"") && reply.contains("\"id\": 1"), "{reply}");
+                return;
+            }
+        }
+        panic!("no QMP keyboard reply");
+    }
+
     fn open(path: &std::path::Path) -> Self {
         let stream = UnixStream::connect(path).unwrap();
         stream
