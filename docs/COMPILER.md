@@ -123,6 +123,9 @@ starts with the available module constants and its own parameters.
 Value expressions can read a scalar module value or alias as `self::NAME`
 or `crate::NAME`. The qualifier selects the flat module's value namespace,
 including for raw identifiers and paths with trivia between tokens.
+The same qualifiers select supported scalar const and runtime helpers in
+calls. Qualified calls use the module namespace and the existing argument
+checks.
 
 In zero-argument exported functions, a supported non-const helper in a
 local initializer or tail expression selects the typed runtime emitter.

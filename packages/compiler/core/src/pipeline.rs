@@ -514,6 +514,29 @@ mod tests {
     }
 
     #[test]
+    fn resolves_root_qualified_helper_calls_without_local_capture() {
+        const PLAIN: &str = "const RESULT: i32 = compute(); \
+            const fn compute() -> i32 { advance(41) } \
+            const fn advance(value: i32) -> i32 { value + 1 } \
+            fn identity(value: i32) -> i32 { value } use self::identity as finish; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { finish(RESULT) }";
+        const QUALIFIED: &str = "const RESULT: i32 = crate::compute(); \
+            const fn compute() -> i32 { let advance = 0; crate::advance(41) } \
+            const fn advance(value: i32) -> i32 { value + 1 } \
+            fn identity(value: i32) -> i32 { value } use self::identity as finish; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { self::finish(RESULT) }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let expected = compile(PLAIN, "answer", format).unwrap();
+            let actual = compile(QUALIFIED, "answer", format).unwrap();
+            assert_eq!(actual.bytes(), expected.bytes());
+        }
+
+        let source = "const VALUE: i32 = 42; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { self::VALUE() }";
+        assert!(compile(source, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
     fn bare_inline_hints_preserve_supported_function_object_bytes() {
         const PLAIN: &str = "fn add_one(value: i32) -> i32 { value + 1 } \
             #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
