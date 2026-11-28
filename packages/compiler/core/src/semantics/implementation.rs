@@ -327,9 +327,9 @@ pub fn analyze_constants<
                 },
             })?;
             program
-                .execute_with_expected_integer::<_, MAX_CONSTANT_STACK_VALUES>(
+                .execute_with_declared_integer::<_, MAX_CONSTANT_STACK_VALUES>(
                     &values,
-                    Some(integer_type),
+                    integer_type,
                 )
                 .map_err(|error| SemanticError {
                     kind: SemanticErrorKind::Execution(error),
