@@ -1635,6 +1635,26 @@ impl ActivePageTables {
         )
     }
 
+    /// Verify the installed BSP IDT's exact supervisor RW/NX mapping.
+    ///
+    /// # Safety
+    /// The BSP must hold this root and IDTR current at CPL0, with interrupts
+    /// disabled and with no concurrent descriptor or page-table changes.
+    pub unsafe fn verify_boot_idt(
+        &self,
+        expected_root: PhysAddr,
+        expected_idt: VirtAddr,
+    ) -> Result<(), PageTableBuildError> {
+        let mut idtr = [0u8; 10];
+        // SAFETY: SIDT writes the ten-byte long-mode descriptor into this buffer.
+        unsafe {
+            asm!("sidt [{}]", in(reg) idtr.as_mut_ptr(), options(nostack, preserves_flags));
+        }
+        verify_boot_idt_from_store(
+            &IdentityMappedPageTables, self.root, expected_root, expected_idt, idtr,
+        )
+    }
+
     /// Check the exact loader-reserved table arena in the trusted current root.
     /// Reads page tables only. This does not acquire writable references,
     /// establish the RAM cache type, exclude DMA, or allow a root switch.
@@ -2204,6 +2224,30 @@ fn verify_exclusive_mapping_from_store<S: PageTableStore>(
 ) -> Result<(), PageTableBuildError> {
     verify_physical_coverage_from_store(store, root, mapping.physical_start(), mapping.pages(), Some(mapping))?;
     verify_active_mapping_from_store(store, root, root, mapping)
+}
+
+fn verify_boot_idt_from_store(
+    store: &impl PageTableStore,
+    root: PhysAddr,
+    expected_root: PhysAddr,
+    expected_idt: VirtAddr,
+    idtr: [u8; 10],
+) -> Result<(), PageTableBuildError> {
+    let limit = u16::from_le_bytes([idtr[0], idtr[1]]);
+    let base = u64::from_le_bytes(idtr[2..].try_into().unwrap());
+    if root != expected_root
+        || base != expected_idt.get()
+        || !base.is_multiple_of(PAGE_SIZE)
+        || u64::from(limit) + 1 != PAGE_SIZE
+        || base < 0xffff_8000_0000_0000
+    {
+        return Err(PageTableBuildError::MappingMismatch);
+    }
+    let leaf = active_leaf_from_store(store, root, expected_idt)?
+        .ok_or(PageTableBuildError::MappingMismatch)?;
+    let mapping = Mapping::new(expected_idt, leaf.physical(), 1, PagePermissions::KERNEL_READ_WRITE)
+        .map_err(|_| PageTableBuildError::MappingMismatch)?;
+    verify_exclusive_mapping_from_store(store, root, mapping)
 }
 
 fn verify_boot_host_table_arena_from_store<S: PageTableStore>(
@@ -3531,6 +3575,37 @@ mod tests {
             VirtAddr::new(0xffff_d900_0000_0000).unwrap(), last, PagePermissions::KERNEL_READ_WRITE,
         ).unwrap();
         assert_eq!(check(&builder, root), Err(PageTableBuildError::PhysicalAlias));
+    }
+
+    #[test]
+    fn boot_idt_requires_exact_register_and_exclusive_supervisor_mapping() {
+        let mut builder =
+            PageTableBuilder::new(Tables { pages: [[0; 512]; 8], used: 0 }).unwrap();
+        let root = builder.root();
+        let idt = VirtAddr::new(0xffff_e000_0000_0000).unwrap();
+        let frame = PhysAddr::new(0x40_0000).unwrap();
+        let mut idtr = [0; 10];
+        idtr[..2].copy_from_slice(&4095u16.to_le_bytes());
+        idtr[2..].copy_from_slice(&idt.get().to_le_bytes());
+        let check = |builder: &PageTableBuilder<Tables>, expected_root, idtr| {
+            verify_boot_idt_from_store(builder.store(), root, expected_root, idt, idtr)
+        };
+        let mismatch = Err(PageTableBuildError::MappingMismatch);
+        assert_eq!(check(&builder, root, idtr), mismatch);
+        let initial = Mapping::new(idt, frame, 1, PagePermissions::KERNEL_READ).unwrap();
+        builder.map(initial).unwrap();
+        assert_eq!(check(&builder, root, idtr), mismatch);
+        builder.protect(initial, PagePermissions::KERNEL_READ_WRITE).unwrap();
+        assert_eq!(check(&builder, root, idtr), Ok(()));
+        assert_eq!(check(&builder, frame, idtr), mismatch);
+        for index in [0, 2] {
+            let mut changed = idtr;
+            changed[index] ^= 1;
+            assert_eq!(check(&builder, root, changed), mismatch);
+        }
+        builder.map_page(VirtAddr::new(frame.get()).unwrap(), frame, PagePermissions::KERNEL_LOW_READ)
+            .unwrap();
+        assert_eq!(check(&builder, root, idtr), Err(PageTableBuildError::PhysicalAlias));
     }
 
     #[test]

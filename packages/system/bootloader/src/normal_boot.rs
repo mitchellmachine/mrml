@@ -18,6 +18,16 @@ pub(super) fn enter(
         super::halt();
     }
     observe(b"MRML:BOOT:HANDOFF:ENVELOPE\n");
+    let idt = mrml_kernel::arch::x86_64::VirtAddr::new(
+        core::ptr::addr_of!(super::CPU0_DESCRIPTORS) as u64,
+    ).unwrap_or_else(|_| super::halt());
+    // SAFETY: normal entry is the sole BSP at CPL0 after installing the
+    // dedicated IDT and checking the loader root, with interrupts disabled.
+    if unsafe { active.verify_boot_idt(expected_root, idt) }.is_err() {
+        observe(b"MRML:BOOT:IDT:REJECTED\n");
+        super::halt();
+    }
+    observe(b"MRML:BOOT:IDT:CHECKED\n");
     let Some(minimum_version) = embedded_minimum_version() else {
         observe(b"MRML:BOOT:FLOOR:INVALID\n");
         super::halt();
