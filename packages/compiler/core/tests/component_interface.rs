@@ -159,6 +159,41 @@ fn let_patterns_in_statement_conditions_reach_the_object_pipeline() {
 }
 
 #[test]
+fn scalar_const_helpers_compile_with_public_frontend_capacities() {
+    for source in [
+        r#"
+            const fn base() -> i32 { 40 }
+            const fn answer() -> i32 { base() + 2 }
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { answer() }
+        "#,
+        r#"
+            const fn ready() -> bool { true }
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if ready() { 42 } else { 0 }
+            }
+        "#,
+        r#"
+            const fn answer() -> i32 {
+                let value: i32 = 40;
+                value + 2
+            }
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { answer() }
+        "#,
+    ] {
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            )
+            .expect("a scalar const helper compiles within the normal frontend capacity");
+            assert!(!object.is_empty());
+        }
+    }
+}
+
+#[test]
 fn string_literal_methods_reach_the_object_pipeline() {
     for (source, accepted) in [
         (

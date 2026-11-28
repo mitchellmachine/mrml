@@ -736,37 +736,14 @@ pub fn compile_x86_64_function_with_options<
     Ok(output.code)
 }
 
-pub fn compile_x86_64_runtime_function_with_options<
-    'source,
+fn body_requires_runtime_emission<
     R: ConstantResolver,
-    const MAX_BYTES: usize,
     const MAX_PARAMETERS: usize,
     const MAX_EXPRESSION_NODES: usize,
 >(
-    function: &Function<'source, MAX_PARAMETERS>,
+    function: &Function<'_, MAX_PARAMETERS>,
     resolver: &R,
-    abi: X86_64Abi,
-    options: CodegenOptions,
-) -> Result<X86_64RuntimeMachineCode<MAX_BYTES>, CodegenError> {
-    if function.naked {
-        let output = compile_x86_64_naked_relocatable(function)?;
-        if !output.relocations().is_empty() {
-            return Err(CodegenError {
-                kind: CodegenErrorKind::InvalidNakedAssembly,
-                span: function.body_expression_span,
-            });
-        }
-        return Ok(X86_64RuntimeMachineCode {
-            code: output.code,
-            readonly_data: [0; MAX_X86_64_READONLY_DATA_BYTES],
-            readonly_data_length: 0,
-            readonly_relocations: [X86_64ReadonlyDataRelocation {
-                offset: 0,
-                data_offset: 0,
-            }; MAX_X86_64_READONLY_RELOCATIONS],
-            readonly_relocation_count: 0,
-        });
-    }
+) -> Result<bool, CodegenError> {
     let parsed_body = function
         .parse_body::<MAX_PARAMETERS>()
         .map_err(|error| CodegenError {
@@ -835,7 +812,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                 .flatten()
                 .any(|expression| matches!(expression.kind, ExprKind::CStrToBytes { .. }))
     };
-    let body_requires_runtime = locals_require_runtime
+    Ok(locals_require_runtime
         || tail_requires_runtime
         || parsed_body.assignment_count() != 0
         || parsed_body.conditional_return_count() != 0
@@ -843,7 +820,46 @@ pub fn compile_x86_64_runtime_function_with_options<
         || parsed_body.conditional_assignment_count() != 0
         || parsed_body.while_loop_count() != 0
         || parsed_body.expression_statement_count() != 0
-        || parsed_body.return_count() != 0;
+        || parsed_body.return_count() != 0)
+}
+
+pub fn compile_x86_64_runtime_function_with_options<
+    'source,
+    R: ConstantResolver,
+    const MAX_BYTES: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    function: &Function<'source, MAX_PARAMETERS>,
+    resolver: &R,
+    abi: X86_64Abi,
+    options: CodegenOptions,
+) -> Result<X86_64RuntimeMachineCode<MAX_BYTES>, CodegenError> {
+    if function.naked {
+        let output = compile_x86_64_naked_relocatable(function)?;
+        if !output.relocations().is_empty() {
+            return Err(CodegenError {
+                kind: CodegenErrorKind::InvalidNakedAssembly,
+                span: function.body_expression_span,
+            });
+        }
+        return Ok(X86_64RuntimeMachineCode {
+            code: output.code,
+            readonly_data: [0; MAX_X86_64_READONLY_DATA_BYTES],
+            readonly_data_length: 0,
+            readonly_relocations: [X86_64ReadonlyDataRelocation {
+                offset: 0,
+                data_offset: 0,
+            }; MAX_X86_64_READONLY_RELOCATIONS],
+            readonly_relocation_count: 0,
+        });
+    }
+    // Classify the body in its own frame before the constant emitter can
+    // recursively evaluate a const helper's body.
+    let body_requires_runtime =
+        body_requires_runtime_emission::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+            function, resolver,
+        )?;
     if function.abi != FunctionAbi::MrmlV1
         && function.parameter_count() == 0
         && !body_requires_runtime
@@ -871,6 +887,23 @@ pub fn compile_x86_64_runtime_function_with_options<
             Err(error) => return Err(error),
         }
     }
+    compile_x86_64_typed_runtime_body::<R, MAX_BYTES, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+        function, resolver, abi, options,
+    )
+}
+
+fn compile_x86_64_typed_runtime_body<
+    'source,
+    R: ConstantResolver,
+    const MAX_BYTES: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    function: &Function<'source, MAX_PARAMETERS>,
+    resolver: &R,
+    abi: X86_64Abi,
+    options: CodegenOptions,
+) -> Result<X86_64RuntimeMachineCode<MAX_BYTES>, CodegenError> {
     validate_stable_export(function, abi)?;
     if function.parameter_count() > MAX_X86_64_ABI_PARAMETERS {
         return Err(CodegenError {
