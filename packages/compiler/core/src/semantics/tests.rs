@@ -1784,6 +1784,25 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_size_of_for_bool_char_and_unit() {
+        let module = Parser::new(concat!(
+            "const BYTES_BOOL: usize = ::core::mem::size_of::<bool>(); ",
+            "const BYTES_CHAR: usize = ::core::mem::size_of::<char>(); ",
+            "const BYTES_UNIT: usize = ::core::mem::size_of::<(),>();",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        for bits in [16, 32, 64] {
+            let target = TargetLayout::new(bits).unwrap();
+            let values = analyze_constants::<3, 8, 3, 1>(&module, target).unwrap();
+            for (name, value) in [("BYTES_BOOL", 1), ("BYTES_CHAR", 4), ("BYTES_UNIT", 0)] {
+                assert_eq!(values.resolve(name), Some(value));
+                assert_eq!(values.resolve_type(name), Some(crate::IntegerType::Usize));
+            }
+        }
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",
