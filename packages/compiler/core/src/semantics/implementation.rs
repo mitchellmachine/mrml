@@ -116,6 +116,7 @@ pub enum SemanticErrorKind {
     DuplicateDefinition,
     UnknownUseTarget,
     CyclicImport,
+    CyclicConstant,
     TooManyConstants,
     UnsupportedConstantType,
     ConstantOutOfRange,
@@ -146,6 +147,23 @@ pub fn analyze_constants<
     let mut table = ConstantTable {
         constants: [None; MAX_CONSTANTS],
         count: 0,
+    };
+    let mut declared_count = 0;
+    let mut deferred: [Option<(&crate::ConstItem<'source>, &str)>; MAX_CONSTANTS] =
+        [None; MAX_CONSTANTS];
+    let mut deferred_count = 0;
+    let append = |constant: &crate::ConstItem<'source>,
+                  table: &mut ConstantTable<'source, MAX_CONSTANTS>|
+     -> Result<(), SemanticError> {
+        let value = evaluate_module_constant::<
+            MAX_CONSTANTS,
+            MAX_EXPRESSION_NODES,
+            MAX_ITEMS,
+            MAX_PARAMETERS,
+        >(module, constant, table, target)?;
+        table.constants[table.count] = Some(value);
+        table.count += 1;
+        Ok(())
     };
 
     for (symbol_count, item) in module.items().iter().flatten().enumerate() {
@@ -191,73 +209,80 @@ pub fn analyze_constants<
                 continue;
             }
         };
-        if table.count == MAX_CONSTANTS {
+        if declared_count == MAX_CONSTANTS {
             return Err(SemanticError {
                 kind: SemanticErrorKind::TooManyConstants,
                 span: constant.name_span,
             });
         }
-        let values = ModuleConstantResolver {
-            module,
-            table: &table,
-        };
-        if constant.ty.text == "bool" {
-            let tree = constant
-                .parse_initializer::<MAX_EXPRESSION_NODES>()
-                .map_err(|error| SemanticError {
-                    kind: SemanticErrorKind::Expression(error.kind),
-                    span: Span {
-                        start: constant.initializer_span.start + error.span.start,
-                        end: constant.initializer_span.start + error.span.end,
-                    },
-                })?;
-            let value = if expression_contains_call(&tree, tree.root(), 0)
-                || expression_requires_typed_integer_evaluation(&tree)
-            {
-                let resolver =
-                    ConstCallResolver::from_constants(&table, module).map_err(|kind| {
-                        SemanticError {
-                            kind,
-                            span: constant.initializer_span,
-                        }
-                    })?;
-                evaluate_call_aware_boolean(
-                    &ConstCallContext { module, target },
-                    &tree,
-                    tree.root(),
-                    &resolver,
-                    ConstEvalDepth::ROOT,
-                )
-                .map_err(|kind| SemanticError {
-                    kind,
-                    span: constant.initializer_span,
-                })?
-            } else {
-                evaluate_boolean_constant(&tree, tree.root(), &values, 0).map_err(|error| {
-                    SemanticError {
-                        kind: SemanticErrorKind::Execution(error),
-                        span: constant.initializer_span,
-                    }
-                })?
-            };
-            table.constants[table.count] = Some(Constant {
-                name: constant.name,
-                ty: constant.ty.text,
-                value: u128::from(value),
-                span: Span {
-                    start: constant.name_span.start,
-                    end: constant.initializer_span.end,
-                },
-            });
-            table.count += 1;
+        declared_count += 1;
+        if matches!(item, Item::Const(_))
+            && let Some(dependency) = direct_module_const_dependency(module, constant)
+            && table.get(dependency).is_none()
+        {
+            deferred[deferred_count] = Some((constant, dependency));
+            deferred_count += 1;
             continue;
         }
-        let Some(integer_type) = crate::IntegerType::from_name(constant.ty.text) else {
+
+        // Newly appended values also serve as the worklist for direct dependents.
+        let mut ready = table.count;
+        append(constant, &mut table)?;
+        while let Some(resolved) = table.constants().get(ready).copied().flatten() {
+            ready += 1;
+            for entry in &mut deferred[..deferred_count] {
+                let Some((dependent, dependency)) = *entry else {
+                    continue;
+                };
+                if resolved.name == dependency {
+                    append(dependent, &mut table)?;
+                    *entry = None;
+                }
+            }
+        }
+    }
+    if deferred_count != 0 {
+        if let Some((constant, _)) = deferred[..deferred_count].iter().flatten().next() {
             return Err(SemanticError {
-                kind: SemanticErrorKind::UnsupportedConstantType,
-                span: constant.ty.span,
+                kind: SemanticErrorKind::CyclicConstant,
+                span: constant.initializer_span,
             });
-        };
+        }
+        table.constants[..table.count]
+            .sort_unstable_by_key(|constant| constant.map(|constant| constant.span.start));
+    }
+    Ok(table)
+}
+
+fn direct_module_const_dependency<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    constant: &crate::ConstItem<'source>,
+) -> Option<&'source str> {
+    let tree = constant.parse_initializer::<1>().ok()?;
+    let ExprKind::Identifier(name) = tree.expression(tree.root())?.kind else {
+        return None;
+    };
+    let name = module.value_name(name)?;
+    module.items().iter().flatten().find_map(|item| match item {
+        Item::Const(dependency) if dependency.name == name => Some(dependency.name),
+        _ => None,
+    })
+}
+
+fn evaluate_module_constant<
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    constant: &crate::ConstItem<'source>,
+    table: &ConstantTable<'source, MAX_CONSTANTS>,
+    target: TargetLayout,
+) -> Result<Constant<'source>, SemanticError> {
+    let values = ModuleConstantResolver { module, table };
+    if constant.ty.text == "bool" {
         let tree = constant
             .parse_initializer::<MAX_EXPRESSION_NODES>()
             .map_err(|error| SemanticError {
@@ -267,104 +292,149 @@ pub fn analyze_constants<
                     end: constant.initializer_span.start + error.span.end,
                 },
             })?;
-        let requires_typed_evaluation = expression_contains_call(&tree, tree.root(), 0)
-            || expression_requires_typed_integer_evaluation(&tree);
-        let call_value = if requires_typed_evaluation {
-            let resolver = ConstCallResolver::from_constants(&table, module).map_err(|kind| {
-                SemanticError {
+        let value = if expression_contains_call(&tree, tree.root(), 0)
+            || expression_requires_typed_integer_evaluation(&tree)
+        {
+            let resolver =
+                ConstCallResolver::from_constants(table, module).map_err(|kind| SemanticError {
                     kind,
                     span: constant.initializer_span,
-                }
-            })?;
-            let context = ConstCallContext { module, target };
-            Some(
-                evaluate_integer_const_expression(
-                    &context,
-                    &tree,
-                    tree.root(),
-                    integer_type,
-                    &resolver,
-                    ConstEvalDepth::ROOT,
-                )
-                .map_err(|kind| SemanticError {
-                    kind: if kind
-                        == SemanticErrorKind::Execution(ExecutionError::Arithmetic(
-                            ConstEvalError::Overflow,
-                        )) {
-                        SemanticErrorKind::ConstantOutOfRange
-                    } else {
-                        kind
-                    },
-                    span: constant.initializer_span,
-                })?,
+                })?;
+            evaluate_call_aware_boolean(
+                &ConstCallContext { module, target },
+                &tree,
+                tree.root(),
+                &resolver,
+                ConstEvalDepth::ROOT,
             )
+            .map_err(|kind| SemanticError {
+                kind,
+                span: constant.initializer_span,
+            })?
         } else {
-            None
-        };
-        let value = if let Some(value) = call_value {
-            value
-        } else if integer_type.is_signed() {
-            evaluate_signed_integer(&tree, tree.root(), integer_type, target, &values, 0).map_err(
-                |error| SemanticError {
-                    kind: if error == ExecutionError::Arithmetic(ConstEvalError::Overflow) {
-                        SemanticErrorKind::ConstantOutOfRange
-                    } else {
-                        SemanticErrorKind::Execution(error)
-                    },
-                    span: constant.initializer_span,
-                },
-            )?
-        } else {
-            let program = lower_expression_with_expected_integer::<
-                MAX_CONSTANT_IR_INSTRUCTIONS,
-                MAX_EXPRESSION_NODES,
-            >(&tree, target.pointer_bits(), Some(integer_type))
-            .map_err(|error| SemanticError {
-                kind: SemanticErrorKind::Lowering(error.kind),
-                span: Span {
-                    start: constant.initializer_span.start + error.span.start,
-                    end: constant.initializer_span.start + error.span.end,
-                },
-            })?;
-            program
-                .execute_with_declared_integer::<_, MAX_CONSTANT_STACK_VALUES>(
-                    &values,
-                    integer_type,
-                )
-                .map_err(|error| SemanticError {
+            evaluate_boolean_constant(&tree, tree.root(), &values, 0).map_err(|error| {
+                SemanticError {
                     kind: SemanticErrorKind::Execution(error),
                     span: constant.initializer_span,
-                })?
+                }
+            })?
         };
-        let in_range = if integer_type.is_signed() {
-            let bits = integer_type
-                .bits(target.pointer_bits())
-                .ok_or(SemanticError {
-                    kind: SemanticErrorKind::UnsupportedConstantType,
-                    span: constant.ty.span,
-                })?;
-            value & signed_mask(bits) == value
-        } else {
-            value <= maximum_unsigned_value(constant.ty.text, target)
-        };
-        if !in_range {
-            return Err(SemanticError {
-                kind: SemanticErrorKind::ConstantOutOfRange,
-                span: constant.initializer_span,
-            });
-        }
-        table.constants[table.count] = Some(Constant {
+        return Ok(Constant {
             name: constant.name,
             ty: constant.ty.text,
-            value,
+            value: u128::from(value),
             span: Span {
                 start: constant.name_span.start,
                 end: constant.initializer_span.end,
             },
         });
-        table.count += 1;
     }
-    Ok(table)
+    let Some(integer_type) = crate::IntegerType::from_name(constant.ty.text) else {
+        return Err(SemanticError {
+            kind: SemanticErrorKind::UnsupportedConstantType,
+            span: constant.ty.span,
+        });
+    };
+    let tree = constant
+        .parse_initializer::<MAX_EXPRESSION_NODES>()
+        .map_err(|error| SemanticError {
+            kind: SemanticErrorKind::Expression(error.kind),
+            span: Span {
+                start: constant.initializer_span.start + error.span.start,
+                end: constant.initializer_span.start + error.span.end,
+            },
+        })?;
+    let requires_typed_evaluation = expression_contains_call(&tree, tree.root(), 0)
+        || expression_requires_typed_integer_evaluation(&tree);
+    let call_value = if requires_typed_evaluation {
+        let resolver =
+            ConstCallResolver::from_constants(table, module).map_err(|kind| SemanticError {
+                kind,
+                span: constant.initializer_span,
+            })?;
+        let context = ConstCallContext { module, target };
+        Some(
+            evaluate_integer_const_expression(
+                &context,
+                &tree,
+                tree.root(),
+                integer_type,
+                &resolver,
+                ConstEvalDepth::ROOT,
+            )
+            .map_err(|kind| SemanticError {
+                kind: if kind
+                    == SemanticErrorKind::Execution(ExecutionError::Arithmetic(
+                        ConstEvalError::Overflow,
+                    )) {
+                    SemanticErrorKind::ConstantOutOfRange
+                } else {
+                    kind
+                },
+                span: constant.initializer_span,
+            })?,
+        )
+    } else {
+        None
+    };
+    let value = if let Some(value) = call_value {
+        value
+    } else if integer_type.is_signed() {
+        evaluate_signed_integer(&tree, tree.root(), integer_type, target, &values, 0).map_err(
+            |error| SemanticError {
+                kind: if error == ExecutionError::Arithmetic(ConstEvalError::Overflow) {
+                    SemanticErrorKind::ConstantOutOfRange
+                } else {
+                    SemanticErrorKind::Execution(error)
+                },
+                span: constant.initializer_span,
+            },
+        )?
+    } else {
+        let program = lower_expression_with_expected_integer::<
+            MAX_CONSTANT_IR_INSTRUCTIONS,
+            MAX_EXPRESSION_NODES,
+        >(&tree, target.pointer_bits(), Some(integer_type))
+        .map_err(|error| SemanticError {
+            kind: SemanticErrorKind::Lowering(error.kind),
+            span: Span {
+                start: constant.initializer_span.start + error.span.start,
+                end: constant.initializer_span.start + error.span.end,
+            },
+        })?;
+        program
+            .execute_with_declared_integer::<_, MAX_CONSTANT_STACK_VALUES>(&values, integer_type)
+            .map_err(|error| SemanticError {
+                kind: SemanticErrorKind::Execution(error),
+                span: constant.initializer_span,
+            })?
+    };
+    let in_range = if integer_type.is_signed() {
+        let bits = integer_type
+            .bits(target.pointer_bits())
+            .ok_or(SemanticError {
+                kind: SemanticErrorKind::UnsupportedConstantType,
+                span: constant.ty.span,
+            })?;
+        value & signed_mask(bits) == value
+    } else {
+        value <= maximum_unsigned_value(constant.ty.text, target)
+    };
+    if !in_range {
+        return Err(SemanticError {
+            kind: SemanticErrorKind::ConstantOutOfRange,
+            span: constant.initializer_span,
+        });
+    }
+    Ok(Constant {
+        name: constant.name,
+        ty: constant.ty.text,
+        value,
+        span: Span {
+            start: constant.name_span.start,
+            end: constant.initializer_span.end,
+        },
+    })
 }
 
 #[derive(Clone, Copy)]
