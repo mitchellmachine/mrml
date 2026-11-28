@@ -71,6 +71,299 @@ fn compound_boolean_expression_compiles_with_public_frontend_capacities() {
 }
 
 #[test]
+fn scalar_let_chains_compile_with_public_frontend_capacities() {
+    let source = r#"
+        #[unsafe(no_mangle)]
+        pub extern "C" fn probe() -> i32 {
+            let value: i32 = 7;
+            return if value > 0 && let 7 = value && let false = false {
+                42
+            } else {
+                0
+            };
+        }
+    "#;
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+            source,
+            "probe",
+            format,
+            TargetLayout::X86_64,
+        )
+        .expect("public frontend accepts literal scalar conditions in a let chain");
+        assert!(!object.is_empty());
+    }
+}
+
+#[test]
+fn scalar_while_let_compiles_with_public_frontend_capacities() {
+    let source = r#"
+        #[unsafe(no_mangle)]
+        pub extern "C" fn probe() -> i32 {
+            let mut count: i32 = 0;
+            while count < 3 && let false = count == 3 {
+                count += 1;
+            }
+            if count == 3 { 42 } else { 0 }
+        }
+    "#;
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+            source,
+            "probe",
+            format,
+            TargetLayout::X86_64,
+        )
+        .expect("public frontend accepts a scalar literal pattern in a while condition");
+        assert!(!object.is_empty());
+    }
+}
+
+#[test]
+fn let_patterns_in_statement_conditions_reach_the_object_pipeline() {
+    for source in [
+        r#"
+            #[unsafe(no_mangle)]
+            pub extern "C" fn probe() -> i32 {
+                let state: i32 = 7;
+                let mut answer: i32 = 40;
+                if let 7 = state { answer += 2; }
+                answer
+            }
+        "#,
+        r#"
+            #[unsafe(no_mangle)]
+            pub extern "C" fn probe() -> i32 {
+                let state: i32 = 7;
+                if let 8 = state {
+                    return 0;
+                } else if let 7 = state {
+                    return 42;
+                } else {
+                    return 0;
+                }
+            }
+        "#,
+    ] {
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            )
+            .expect("statement condition accepts a scalar let pattern");
+            assert!(!object.is_empty());
+        }
+    }
+}
+
+#[test]
+fn scalar_const_helpers_compile_with_public_frontend_capacities() {
+    for source in [
+        r#"
+            const fn base() -> i32 { 40 }
+            const fn answer() -> i32 { base() + 2 }
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { answer() }
+        "#,
+        r#"
+            const fn ready() -> bool { true }
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if ready() { 42 } else { 0 }
+            }
+        "#,
+        r#"
+            const fn answer() -> i32 {
+                let value: i32 = 40;
+                value + 2
+            }
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { answer() }
+        "#,
+    ] {
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            )
+            .expect("a scalar const helper compiles within the normal frontend capacity");
+            assert!(!object.is_empty());
+        }
+    }
+}
+
+#[test]
+fn string_literal_methods_reach_the_object_pipeline() {
+    for (source, accepted) in [
+        (
+            r##"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                let raw_len: usize = r#"a\nb"#.len();
+                if raw_len == 4
+                    && "é\u{1F642}".as_bytes().len() == 6
+                    && b"A\xFF\0".len() == 3
+                    && br"".is_empty()
+                    && !b"\0".is_empty()
+                { 42 } else { 0 }
+            }"##,
+            true,
+        ),
+        (
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if "\xFF".len() == 1 { 42 } else { 0 }
+            }"#,
+            false,
+        ),
+        (
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if b"é".is_empty() { 42 } else { 0 }
+            }"#,
+            false,
+        ),
+    ] {
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            );
+            assert_eq!(object.is_ok(), accepted, "{source}");
+        }
+    }
+}
+
+#[test]
+fn interleaved_statements_preserve_scalar_loops_and_loop_tail_values() {
+    for source in [
+        r#"
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                let mut value: i32 = 0;
+                while value < 1 { value += 1; }
+                let limit: i32 = 3;
+                while value < limit { value += 1; }
+                if value == 3 { 42 } else { 0 }
+            }
+        "#,
+        r#"
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                let mut value: i32 = 0;
+                while value < 1 { value += 1; }
+                loop { break value + 41; }
+            }
+        "#,
+    ] {
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            )
+            .expect("interleaved loops and loop values reach the object pipeline");
+            assert!(!object.is_empty());
+        }
+    }
+}
+
+#[test]
+fn conditional_assignment_before_exhaustive_return_reaches_the_object_pipeline() {
+    let source = r#"
+        #[unsafe(no_mangle)]
+        pub extern "C" fn probe() -> i32 {
+            let state: i32 = 7;
+            let mut answer: i32 = 40;
+            if state == 7 { answer += 2; }
+            if state == 8 {
+                return 0;
+            } else if state == 7 {
+                return answer;
+            } else {
+                return 0;
+            }
+        }
+    "#;
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+            source,
+            "probe",
+            format,
+            TargetLayout::X86_64,
+        )
+        .expect("the exhaustive conditional return follows the assignment");
+        assert!(!object.is_empty());
+    }
+}
+
+#[test]
+fn scalar_helper_call_compiles_with_public_frontend_capacities() {
+    let source = r#"
+        fn add_two(value: i32) -> i32 { value + 2 }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn probe() -> i32 {
+            return add_two(40);
+        }
+    "#;
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+            source,
+            "probe",
+            format,
+            TargetLayout::X86_64,
+        )
+        .expect("public frontend capacities accommodate the scalar helper call");
+        assert!(!object.is_empty());
+    }
+}
+
+#[test]
+fn byte_to_character_casts_preserve_rust_operand_types() {
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        for source in [
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if (b'*' as char) == '*' { 42 } else { 0 }
+            }"#,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                let byte: u8 = 255;
+                let value: char = byte as char;
+                if value == '\u{ff}' { 42 } else { 0 }
+            }"#,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if (65 as char) == 'A' { 42 } else { 0 }
+            }"#,
+        ] {
+            compile_source_function::<4096, 1024, 4, 4, 4, 48>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            )
+            .expect("Rust byte-to-character cast reaches object generation");
+        }
+
+        for source in [
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if (65u16 as char) == 'A' { 42 } else { 0 }
+            }"#,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if (256 as char) == 'A' { 42 } else { 0 }
+            }"#,
+        ] {
+            assert!(
+                compile_source_function::<4096, 1024, 4, 4, 4, 48>(
+                    source,
+                    "probe",
+                    format,
+                    TargetLayout::X86_64,
+                )
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn char_casts_compile_in_constant_and_runtime_paths() {
     for source in [
         r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { '*' as i32 }"#,

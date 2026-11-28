@@ -38,7 +38,7 @@ pub use expression::{
     BinaryOperator, CallArrayElement, CastType, ConstEvalError, ConstantResolver, Expr, ExprId,
     ExprKind, ExpressionError, ExpressionErrorKind, ExpressionParser, ExpressionTree,
     IntegerLiteral, IntegerType, NoConstants, PointerPointee, RuntimeCallParameter,
-    RuntimeCallTarget, ScalarType, UnaryOperator,
+    RuntimeCallTarget, ScalarType, TypeLayoutQuery, UnaryOperator,
 };
 pub use ir::{
     ExecutionError, Instruction, IrError, IrErrorKind, IrProgram, lower_expression,
@@ -118,15 +118,18 @@ pub use parser::{
     MAX_NESTED_LOOP_BLOCKS, MAX_NESTED_LOOP_CONDITIONAL_BREAKS,
     MAX_NESTED_LOOP_CONDITIONAL_CONTINUES, MAX_NESTED_LOOP_CONDITIONAL_ELSE_ARMS,
     MAX_NESTED_LOOP_CONDITIONAL_RETURNS, MAX_NESTED_LOOP_UNCONDITIONAL_CONTROLS,
-    MAX_SOURCE_TRAIT_ARGUMENTS, MAX_TRAIT_ASSOCIATED_TYPES, MAX_TRAIT_SUPERTRAITS, Module,
+    MAX_SOURCE_TRAIT_ARGUMENTS, MAX_STRUCT_FIELDS, MAX_TRAIT_ASSOCIATED_TYPES,
+    MAX_TRAIT_SUPERTRAITS, Module,
     NestedLoopBlock, NestedLoopControlTarget, NestedLoopUnconditionalControl, Parameter,
-    ParseError, ParseErrorKind, Parser, TraitAssociatedTypeDeclaration,
+    ParseError, ParseErrorKind, Parser, StructDeclaration, StructField,
+    TraitAssociatedTypeDeclaration,
     TraitAssociatedTypeImplementation, TraitDeclaration, TraitImplementation,
-    TraitImplementationWherePredicate, TraitProjectionTypeRef, TraitSupertrait, TypeRef, WhileLoop,
+    TraitImplementationWherePredicate, TraitProjectionTypeRef, TraitSupertrait, TypeAlias, TypeRef,
+    UseAlias, WhileLoop,
 };
 pub use pipeline::{
     CompileError, CompileErrorKind, ObjectFormat, compile_source_function,
-    compile_source_function_with_options,
+    compile_source_function_with_options, compile_source_function_with_symbol,
 };
 pub use semantics::{
     Constant, ConstantTable, MAX_CONST_CALL_DEPTH, MAX_CONST_FUNCTION_EXPRESSION_NODES,

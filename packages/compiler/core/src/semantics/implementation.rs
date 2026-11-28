@@ -1,7 +1,7 @@
+use crate::ir::lower_expression_with_expected_integer;
 use crate::{
     BinaryOperator, ConstEvalError, ConstantResolver, ExecutionError, ExprId, ExprKind,
     ExpressionErrorKind, ExpressionTree, IrErrorKind, Item, Module, Span, UnaryOperator,
-    lower_expression_with_pointer_bits,
 };
 
 pub const MAX_CONSTANT_IR_INSTRUCTIONS: usize = 256;
@@ -12,16 +12,32 @@ pub const MAX_CONST_LOOP_ITERATIONS: usize = 65_536;
 const MAX_CONST_CALL_BINDINGS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CDataLayout {
+    Unspecified,
+    X86_64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetLayout {
     pointer_bits: u8,
+    c_data_layout: CDataLayout,
 }
 impl TargetLayout {
-    pub const X86_64: Self = Self { pointer_bits: 64 };
-    pub const NVPTX64: Self = Self { pointer_bits: 64 };
+    pub const X86_64: Self = Self {
+        pointer_bits: 64,
+        c_data_layout: CDataLayout::X86_64,
+    };
+    pub const NVPTX64: Self = Self {
+        pointer_bits: 64,
+        c_data_layout: CDataLayout::Unspecified,
+    };
 
     pub const fn new(pointer_bits: u8) -> Option<Self> {
         if matches!(pointer_bits, 16 | 32 | 64) {
-            Some(Self { pointer_bits })
+            Some(Self {
+                pointer_bits,
+                c_data_layout: CDataLayout::Unspecified,
+            })
         } else {
             None
         }
@@ -29,6 +45,14 @@ impl TargetLayout {
 
     pub const fn pointer_bits(self) -> u8 {
         self.pointer_bits
+    }
+
+    pub(crate) fn for_pointer_bits(self, pointer_bits: u8) -> Option<Self> {
+        if self.pointer_bits == pointer_bits {
+            Some(self)
+        } else {
+            Self::new(pointer_bits)
+        }
     }
 }
 
@@ -82,9 +106,77 @@ impl<const MAX_CONSTANTS: usize> ConstantResolver for ConstantTable<'_, MAX_CONS
     }
 }
 
+struct ModuleConstantResolver<
+    'module,
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+> {
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    table: &'module ConstantTable<'source, MAX_CONSTANTS>,
+    target: TargetLayout,
+}
+
+impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
+    ConstantResolver for ModuleConstantResolver<'_, '_, MAX_CONSTANTS, MAX_ITEMS, MAX_PARAMETERS>
+{
+    fn resolve(&self, name: &str) -> Option<u128> {
+        self.table.resolve(self.module.value_name(name)?)
+    }
+
+    fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
+        self.table.resolve_type(self.module.value_name(name)?)
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        resolve_module_type_size(self.module, name, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        resolve_module_type_alignment(self.module, name, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
+    fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
+        resolve_module_field_offset(self.module, name, fields, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        self.module.resolves_external_core()
+    }
+
+    fn resolves_bool(&self, name: &str) -> bool {
+        self.module
+            .value_name(name)
+            .is_some_and(|name| self.table.resolves_bool(name))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SemanticErrorKind {
     DuplicateDefinition,
+    UnknownUseTarget,
+    PrimitiveTypeImportShadow,
+    CyclicImport,
+    UnknownScalarTypeAliasTarget,
+    UnsupportedStructFieldType,
+    UnsupportedSizeOfType,
+    UnsupportedAlignOfType,
+    UnsupportedOffsetOfField,
+    ShadowedCoreLayoutPath,
+    RecursiveStructFieldType,
+    CyclicTypeAlias,
+    CyclicConstant,
+    UnresolvedConstantName,
+    ExpectedBooleanOperand,
+    ExpectedBooleanCondition,
+    ExpectedIntegerBinaryOperand,
+    IncompatibleScalarBinaryOperands,
+    ConditionalConstantTypeMismatch,
+    ConditionalConstantResultTypeMismatch,
+    InvalidScalarConstCallTarget,
+    ScalarConstCallArityMismatch,
+    ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,
     UnsupportedConstantType,
     ConstantOutOfRange,
@@ -111,201 +203,1145 @@ pub fn analyze_constants<
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     target: TargetLayout,
 ) -> Result<ConstantTable<'source, MAX_CONSTANTS>, SemanticError> {
+    const VALUE_NAMESPACE: u8 = 1;
+    const TYPE_NAMESPACE: u8 = 2;
     let mut symbols = [None; MAX_ITEMS];
+    let mut struct_states = [StructFieldState::Unchecked; MAX_ITEMS];
     let mut table = ConstantTable {
         constants: [None; MAX_CONSTANTS],
         count: 0,
     };
-
-    for (symbol_count, item) in module.items().iter().flatten().enumerate() {
-        let Some((name, name_span)) = (match item {
-            Item::Function(function) => Some((function.name, function.name_span)),
-            Item::Const(constant) | Item::Static(constant) => {
-                Some((constant.name, constant.name_span))
+    let mut declared_count = 0;
+    let mut deferred: [Option<(&crate::ConstItem<'source>, &str)>; MAX_CONSTANTS] =
+        [None; MAX_CONSTANTS];
+    let mut deferred_count = 0;
+    let evaluate = |constant: &crate::ConstItem<'source>,
+                    table: &mut ConstantTable<'source, MAX_CONSTANTS>,
+                    allow_deferral: bool|
+     -> Result<Option<&'source str>, SemanticError> {
+        match evaluate_module_constant::<
+            MAX_CONSTANTS,
+            MAX_EXPRESSION_NODES,
+            MAX_ITEMS,
+            MAX_PARAMETERS,
+        >(module, constant, table, target, allow_deferral)?
+        {
+            ModuleConstantEvaluation::Value(value) => {
+                table.constants[table.count] = Some(value);
+                table.count += 1;
+                Ok(None)
             }
-            Item::Trait(declaration) => Some((declaration.name, declaration.name_span)),
-            Item::TraitImplementation(_) => None,
-        }) else {
+            ModuleConstantEvaluation::Awaiting(dependency) => Ok(Some(dependency)),
+        }
+    };
+
+    for (item_index, item) in module.items().iter().enumerate() {
+        let Some(item) = item else {
             continue;
         };
-        if symbols[..symbol_count].contains(&Some(name)) {
+        let (name, name_span, namespaces) = match item {
+            Item::Function(function) => (function.name, function.name_span, VALUE_NAMESPACE),
+            Item::Const(constant) | Item::Static(constant) => {
+                (constant.name, constant.name_span, VALUE_NAMESPACE)
+            }
+            Item::Trait(declaration) => (declaration.name, declaration.name_span, TYPE_NAMESPACE),
+            Item::TypeAlias(alias) => (alias.name, alias.name_span, TYPE_NAMESPACE),
+            Item::Struct(declaration) => {
+                let namespaces = if declaration.has_value_constructor {
+                    TYPE_NAMESPACE | VALUE_NAMESPACE
+                } else {
+                    TYPE_NAMESPACE
+                };
+                (declaration.name, declaration.name_span, namespaces)
+            }
+            Item::UseAlias(alias) => {
+                let targets = module.import_targets(item_index);
+                if targets.value.is_none() && targets.type_index.is_none() {
+                    let kind = if module.value_name(alias.target).is_none() {
+                        SemanticErrorKind::CyclicImport
+                    } else {
+                        SemanticErrorKind::UnknownUseTarget
+                    };
+                    return Err(SemanticError {
+                        kind,
+                        span: alias.target_span,
+                    });
+                }
+                if targets.type_index.is_some() && crate::parser::is_primitive_type_name(alias.name)
+                {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::PrimitiveTypeImportShadow,
+                        span: alias.name_span,
+                    });
+                }
+                let namespaces = (u8::from(targets.value.is_some()) * VALUE_NAMESPACE)
+                    | (u8::from(targets.type_index.is_some()) * TYPE_NAMESPACE);
+                (alias.name, alias.name_span, namespaces)
+            }
+            Item::TraitImplementation(_) => continue,
+        };
+        if symbols[..item_index]
+            .iter()
+            .flatten()
+            .any(|&(prior_name, prior_namespaces)| {
+                prior_name == name && prior_namespaces & namespaces != 0
+            })
+        {
             return Err(SemanticError {
                 kind: SemanticErrorKind::DuplicateDefinition,
                 span: name_span,
             });
         }
-        symbols[symbol_count] = Some(name);
+        symbols[item_index] = Some((name, namespaces));
 
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
-            Item::Function(_) | Item::Trait(_) | Item::TraitImplementation(_) => continue,
+            Item::TypeAlias(alias) => {
+                resolve_module_type_name(module, alias.target.text).map_err(|kind| {
+                    SemanticError {
+                        kind,
+                        span: alias.target.span,
+                    }
+                })?;
+                continue;
+            }
+            Item::Struct(declaration) => {
+                validate_struct_fields(module, item_index, declaration, target, &mut struct_states)?;
+                continue;
+            }
+            Item::Function(_)
+            | Item::UseAlias(_)
+            | Item::Trait(_)
+            | Item::TraitImplementation(_) => {
+                continue;
+            }
         };
-        if table.count == MAX_CONSTANTS {
+        if declared_count == MAX_CONSTANTS {
             return Err(SemanticError {
                 kind: SemanticErrorKind::TooManyConstants,
                 span: constant.name_span,
             });
         }
-        if constant.ty.text == "bool" {
-            let tree = constant
-                .parse_initializer::<MAX_EXPRESSION_NODES>()
-                .map_err(|error| SemanticError {
-                    kind: SemanticErrorKind::Expression(error.kind),
-                    span: Span {
-                        start: constant.initializer_span.start + error.span.start,
-                        end: constant.initializer_span.start + error.span.end,
-                    },
-                })?;
-            let value = if expression_contains_call(&tree, tree.root(), 0)
-                || expression_requires_typed_integer_evaluation(&tree)
-            {
-                let resolver =
-                    ConstCallResolver::from_constants(&table).map_err(|kind| SemanticError {
-                        kind,
-                        span: constant.initializer_span,
-                    })?;
-                evaluate_call_aware_boolean(
-                    &ConstCallContext { module, target },
-                    symbol_count,
-                    &tree,
-                    tree.root(),
-                    &resolver,
-                    ConstEvalDepth::ROOT,
-                )
-                .map_err(|kind| SemanticError {
-                    kind,
-                    span: constant.initializer_span,
-                })?
-            } else {
-                evaluate_boolean_constant(&tree, tree.root(), &table, 0).map_err(|error| {
-                    SemanticError {
-                        kind: SemanticErrorKind::Execution(error),
-                        span: constant.initializer_span,
-                    }
-                })?
-            };
-            table.constants[table.count] = Some(Constant {
-                name: constant.name,
-                ty: constant.ty.text,
-                value: u128::from(value),
-                span: Span {
-                    start: constant.name_span.start,
-                    end: constant.initializer_span.end,
-                },
-            });
-            table.count += 1;
+        declared_count += 1;
+        // Newly appended values also serve as the worklist for dependents.
+        let mut ready = table.count;
+        if let Some(dependency) = evaluate(constant, &mut table, matches!(item, Item::Const(_)))? {
+            deferred[deferred_count] = Some((constant, dependency));
+            deferred_count += 1;
             continue;
         }
-        let Some(integer_type) = crate::IntegerType::from_name(constant.ty.text) else {
+        while let Some(resolved) = table.constants().get(ready).copied().flatten() {
+            ready += 1;
+            for entry in &mut deferred[..deferred_count] {
+                let Some((dependent, dependency)) = *entry else {
+                    continue;
+                };
+                if resolved.name == dependency {
+                    *entry = evaluate(dependent, &mut table, true)?
+                        .map(|dependency| (dependent, dependency));
+                }
+            }
+        }
+    }
+    if deferred_count != 0 {
+        if let Some((constant, _)) = deferred[..deferred_count].iter().flatten().next() {
             return Err(SemanticError {
-                kind: SemanticErrorKind::UnsupportedConstantType,
-                span: constant.ty.span,
-            });
-        };
-        let tree = constant
-            .parse_initializer::<MAX_EXPRESSION_NODES>()
-            .map_err(|error| SemanticError {
-                kind: SemanticErrorKind::Expression(error.kind),
-                span: Span {
-                    start: constant.initializer_span.start + error.span.start,
-                    end: constant.initializer_span.start + error.span.end,
-                },
-            })?;
-        let requires_typed_evaluation = expression_contains_call(&tree, tree.root(), 0)
-            || expression_requires_typed_integer_evaluation(&tree);
-        let call_value = if requires_typed_evaluation {
-            let resolver =
-                ConstCallResolver::from_constants(&table).map_err(|kind| SemanticError {
-                    kind,
-                    span: constant.initializer_span,
-                })?;
-            let context = ConstCallContext { module, target };
-            Some(
-                evaluate_integer_const_expression(
-                    &context,
-                    symbol_count,
-                    &tree,
-                    tree.root(),
-                    integer_type,
-                    &resolver,
-                    ConstEvalDepth::ROOT,
-                )
-                .map_err(|kind| SemanticError {
-                    kind: if kind
-                        == SemanticErrorKind::Execution(ExecutionError::Arithmetic(
-                            ConstEvalError::Overflow,
-                        )) {
-                        SemanticErrorKind::ConstantOutOfRange
-                    } else {
-                        kind
-                    },
-                    span: constant.initializer_span,
-                })?,
-            )
-        } else {
-            None
-        };
-        let value = if let Some(value) = call_value {
-            value
-        } else if integer_type.is_signed() {
-            evaluate_signed_integer(&tree, tree.root(), integer_type, target, &table, 0).map_err(
-                |error| SemanticError {
-                    kind: if error == ExecutionError::Arithmetic(ConstEvalError::Overflow) {
-                        SemanticErrorKind::ConstantOutOfRange
-                    } else {
-                        SemanticErrorKind::Execution(error)
-                    },
-                    span: constant.initializer_span,
-                },
-            )?
-        } else {
-            let program = lower_expression_with_pointer_bits::<
-                MAX_CONSTANT_IR_INSTRUCTIONS,
-                MAX_EXPRESSION_NODES,
-            >(&tree, target.pointer_bits())
-            .map_err(|error| SemanticError {
-                kind: SemanticErrorKind::Lowering(error.kind),
-                span: Span {
-                    start: constant.initializer_span.start + error.span.start,
-                    end: constant.initializer_span.start + error.span.end,
-                },
-            })?;
-            program
-                .execute::<_, MAX_CONSTANT_STACK_VALUES>(&table)
-                .map_err(|error| SemanticError {
-                    kind: SemanticErrorKind::Execution(error),
-                    span: constant.initializer_span,
-                })?
-        };
-        let in_range = if integer_type.is_signed() {
-            let bits = integer_type
-                .bits(target.pointer_bits())
-                .ok_or(SemanticError {
-                    kind: SemanticErrorKind::UnsupportedConstantType,
-                    span: constant.ty.span,
-                })?;
-            value & signed_mask(bits) == value
-        } else {
-            value <= maximum_unsigned_value(constant.ty.text, target)
-        };
-        if !in_range {
-            return Err(SemanticError {
-                kind: SemanticErrorKind::ConstantOutOfRange,
+                kind: SemanticErrorKind::CyclicConstant,
                 span: constant.initializer_span,
             });
         }
-        table.constants[table.count] = Some(Constant {
+        table.constants[..table.count]
+            .sort_unstable_by_key(|constant| constant.map(|constant| constant.span.start));
+    }
+    Ok(table)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StructFieldState {
+    Unchecked,
+    Checking,
+    Checked,
+}
+
+fn validate_struct_fields<
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    item_index: usize,
+    declaration: &crate::StructDeclaration<'source>,
+    target: TargetLayout,
+    states: &mut [StructFieldState; MAX_ITEMS],
+) -> Result<(), SemanticError> {
+    if states[item_index] == StructFieldState::Checked {
+        return Ok(());
+    }
+    states[item_index] = StructFieldState::Checking;
+    // A declaration is traversed only while its field types are unchecked.
+    for field in declaration.fields().iter().flatten() {
+        let name = if let Some((element, length)) = crate::parser::flat_array_type(field.ty.text) {
+            if length > maximum_unsigned_value("usize", target) {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::UnsupportedStructFieldType,
+                    span: field.ty.span,
+                });
+            }
+            element
+        } else {
+            field.ty.text
+        };
+        if crate::parser::flat_type_name(name) == Some(("char", false)) {
+            continue;
+        }
+        match resolve_module_type_name(module, name) {
+            Ok(ResolvedSourceType::Scalar(_)) => {}
+            Ok(ResolvedSourceType::Struct { index, declaration }) => {
+                if states[index] == StructFieldState::Checking {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::RecursiveStructFieldType,
+                        span: field.ty.span,
+                    });
+                }
+                validate_struct_fields(module, index, declaration, target, states)?;
+            }
+            Err(kind) => {
+                return Err(SemanticError {
+                    kind: if kind == SemanticErrorKind::CyclicTypeAlias {
+                        kind
+                    } else {
+                        SemanticErrorKind::UnsupportedStructFieldType
+                    },
+                    span: field.ty.span,
+                });
+            }
+        }
+    }
+    states[item_index] = StructFieldState::Checked;
+    Ok(())
+}
+
+pub(crate) enum ResolvedSourceType<'module, 'source> {
+    Scalar(&'source str),
+    Struct {
+        index: usize,
+        declaration: &'module crate::StructDeclaration<'source>,
+    },
+}
+
+impl<'source> ResolvedSourceType<'_, 'source> {
+    pub(crate) fn name(&self) -> &'source str {
+        match self {
+            Self::Scalar(name) => name,
+            Self::Struct { declaration, .. } => declaration.name,
+        }
+    }
+}
+
+pub(crate) fn resolve_module_type_name<
+    'module,
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    mut name: &'source str,
+) -> Result<ResolvedSourceType<'module, 'source>, SemanticErrorKind> {
+    let is_primitive =
+        |candidate: &str| candidate == "bool" || crate::IntegerType::from_name(candidate).is_some();
+    for _ in 0..=module.item_count() {
+        if is_primitive(name) {
+            return Ok(ResolvedSourceType::Scalar(name));
+        }
+        let (identifier, qualified) = crate::parser::flat_type_name(name)
+            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
+        if !qualified && is_primitive(identifier) {
+            return Ok(ResolvedSourceType::Scalar(identifier));
+        }
+        match module.type_item(identifier) {
+            Some((index, Item::Struct(declaration))) => {
+                return Ok(ResolvedSourceType::Struct { index, declaration });
+            }
+            Some((_, Item::TypeAlias(alias))) => name = alias.target.text,
+            _ => return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget),
+        }
+    }
+    Err(SemanticErrorKind::CyclicTypeAlias)
+}
+
+pub(crate) fn resolve_module_scalar_type_name<
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &'source str,
+) -> Result<&'source str, SemanticErrorKind> {
+    match resolve_module_type_name(module, name)? {
+        ResolvedSourceType::Scalar(name) => Ok(name),
+        ResolvedSourceType::Struct { .. } => {
+            Err(SemanticErrorKind::UnknownScalarTypeAliasTarget)
+        }
+    }
+}
+
+pub(crate) fn resolve_module_type_size<
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    target: TargetLayout,
+) -> Option<u128> {
+    match resolve_module_type_name(module, name).ok()? {
+        ResolvedSourceType::Scalar(name) => scalar_byte_size(name, target.pointer_bits()),
+        ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(0),
+        ResolvedSourceType::Struct { index, declaration }
+            if target.c_data_layout == CDataLayout::X86_64 =>
+        {
+            let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
+            Some(x86_64_c_struct_layout(module, index, declaration, &mut states)?.size)
+        }
+        ResolvedSourceType::Struct { .. } => None,
+    }
+}
+
+pub(crate) fn resolve_module_type_alignment<
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    target: TargetLayout,
+) -> Option<u128> {
+    if name == "()" {
+        return Some(1);
+    }
+    if target.c_data_layout == CDataLayout::X86_64 {
+        let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
+        return Some(x86_64_c_field_layout(module, name, &mut states)?.alignment);
+    }
+    match resolve_module_type_name(module, name).ok()? {
+        ResolvedSourceType::Scalar("bool") => Some(1),
+        ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => {
+            Some(declaration.minimum_alignment())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    fields: &str,
+    target: TargetLayout,
+) -> Option<u128> {
+    if target.c_data_layout != CDataLayout::X86_64 {
+        return None;
+    }
+    let ResolvedSourceType::Struct { index, mut declaration } =
+        resolve_module_type_name(module, name).ok()?
+    else {
+        return None;
+    };
+    let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
+    x86_64_c_struct_layout(module, index, declaration, &mut states)?;
+    let mut path = crate::Lexer::new(fields);
+    let mut total_offset = 0u128;
+    loop {
+        let member = path.next_token().ok()??;
+        let index = if member.kind == crate::TokenKind::Integer {
+            let index = member.tuple_field_index()?;
+            if declaration.fields().get(index)?.as_ref()?.name.is_some() {
+                return None;
+            }
+            index
+        } else {
+            let name = member.value_identifier()?.text;
+            declaration
+                .fields()
+                .iter()
+                .position(|field| field.is_some_and(|field| field.name == Some(name)))?
+        };
+        let member = declaration.fields().get(index)?.as_ref()?;
+        let mut offset = 0;
+        for earlier in declaration.fields()[..index].iter().flatten() {
+            let layout = x86_64_c_field_layout(module, earlier.ty.text, &mut states)?;
+            offset = align_c_struct_size(offset, layout.alignment)?.checked_add(layout.size)?;
+        }
+        let layout = x86_64_c_field_layout(module, member.ty.text, &mut states)?;
+        total_offset = total_offset.checked_add(align_c_struct_size(offset, layout.alignment)?)?;
+        match path.next_token().ok()? {
+            None => return Some(total_offset),
+            Some(separator) if separator.kind == crate::TokenKind::Dot => {
+                let ResolvedSourceType::Struct { declaration: nested, .. } =
+                    resolve_module_type_name(module, member.ty.text).ok()?
+                else {
+                    return None;
+                };
+                declaration = nested;
+            }
+            Some(_) => return None,
+        }
+    }
+}
+
+fn scalar_byte_size(name: &str, pointer_bits: u8) -> Option<u128> {
+    match name {
+        "bool" => Some(1),
+        "char" => Some(4),
+        _ => Some(u128::from(crate::IntegerType::from_name(name)?.bits(pointer_bits)? / 8)),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CStructLayout {
+    size: u128,
+    alignment: u128,
+}
+
+#[derive(Clone, Copy)]
+enum CLayoutState {
+    Unchecked,
+    Checking,
+    Complete(CStructLayout),
+}
+
+fn align_c_struct_size(size: u128, alignment: u128) -> Option<u128> {
+    let mask = alignment - 1;
+    Some(size.checked_add(mask)? & !mask)
+}
+
+fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    states: &mut [CLayoutState; MAX_ITEMS],
+) -> Option<CStructLayout> {
+    if let Some((element, length)) = crate::parser::flat_array_type(name) {
+        let layout = x86_64_c_field_layout(module, element, states)?;
+        return Some(CStructLayout {
+            size: crate::expression::array_byte_size(
+                layout.size,
+                length,
+                TargetLayout::X86_64.pointer_bits(),
+            )?,
+            alignment: layout.alignment,
+        });
+    }
+    if crate::parser::flat_type_name(name) == Some(("char", false)) {
+        return Some(CStructLayout { size: 4, alignment: 4 });
+    }
+    match resolve_module_type_name(module, name).ok()? {
+        ResolvedSourceType::Scalar(name) => {
+            let size = scalar_byte_size(name, TargetLayout::X86_64.pointer_bits())?;
+            Some(CStructLayout { size, alignment: size })
+        }
+        ResolvedSourceType::Struct { index, declaration } => {
+            x86_64_c_struct_layout(module, index, declaration, states)
+        }
+    }
+}
+
+fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    index: usize,
+    declaration: &crate::StructDeclaration<'_>,
+    states: &mut [CLayoutState; MAX_ITEMS],
+) -> Option<CStructLayout> {
+    if declaration.fields().is_empty() {
+        return Some(CStructLayout {
+            size: 0,
+            alignment: declaration.minimum_alignment(),
+        });
+    }
+    if !declaration.c_repr {
+        return None;
+    }
+    match states[index] {
+        CLayoutState::Checking => return None,
+        CLayoutState::Complete(layout) => return Some(layout),
+        CLayoutState::Unchecked => {}
+    }
+    states[index] = CLayoutState::Checking;
+    let mut layout = CStructLayout {
+        size: 0,
+        alignment: declaration.minimum_alignment(),
+    };
+    for field in declaration.fields().iter().flatten() {
+        let field = x86_64_c_field_layout(module, field.ty.text, states)?;
+        layout.size = align_c_struct_size(layout.size, field.alignment)?.checked_add(field.size)?;
+        layout.alignment = layout.alignment.max(field.alignment);
+    }
+    layout.size = align_c_struct_size(layout.size, layout.alignment)?;
+    if layout.size > i64::MAX as u128 {
+        return None;
+    }
+    states[index] = CLayoutState::Complete(layout);
+    Some(layout)
+}
+
+fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {
+    matches!(
+        kind,
+        ExprKind::Identifier(_)
+            | ExprKind::Call { .. }
+            | ExprKind::Integer(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::ByteChar(_)
+            | ExprKind::IntegerAssociatedConstant { .. }
+            | ExprKind::TypeLayout { .. }
+            | ExprKind::Unary {
+                operator: UnaryOperator::Negate | UnaryOperator::Not,
+                ..
+            }
+            | ExprKind::Binary { .. }
+            | ExprKind::Cast {
+                target: crate::CastType::Integer(_),
+                ..
+            }
+            | ExprKind::If { .. }
+    )
+}
+
+fn check_scalar_const_dependencies<
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    tree: &ExpressionTree<'source, MAX_EXPRESSION_NODES>,
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    table: &ConstantTable<'source, MAX_CONSTANTS>,
+    result_type: ScalarConstantType,
+) -> Result<Option<&'source str>, SemanticError> {
+    let mut pending = None;
+    let mut unresolved = None;
+    for expression in tree.nodes().iter().flatten() {
+        let (name, span) = match expression.kind {
+            ExprKind::Identifier(name) => (name, expression.span),
+            ExprKind::Call { callee, .. } => (
+                callee,
+                Span {
+                    start: expression.span.start,
+                    end: expression.span.start + callee.len(),
+                },
+            ),
+            kind if scalar_dependency_shape(kind) => continue,
+            // Other expression forms may require their own lexical scopes.
+            _ => return Ok(None),
+        };
+        match module
+            .value_name(name)
+            .and_then(|name| module.value_item(name))
+        {
+            Some(Item::Const(dependency))
+                if matches!(expression.kind, ExprKind::Identifier(_))
+                    && pending.is_none()
+                    && table.get(dependency.name).is_none() =>
+            {
+                pending = Some(dependency.name);
+            }
+            Some(_) => {}
+            None => {
+                unresolved.get_or_insert(span);
+            }
+        }
+    }
+    if let Some(span) = unresolved {
+        return Err(SemanticError {
+            kind: SemanticErrorKind::UnresolvedConstantName,
+            span,
+        });
+    }
+    check_scalar_constant_types(tree, module, result_type)?;
+    Ok(pending.or_else(|| unavailable_scalar_const_helper_dependency(tree, module, table)))
+}
+
+fn scan_scalar_const_references<
+    'module,
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    tree: &ExpressionTree<'source, MAX_NODES>,
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    table: &ConstantTable<'source, MAX_CONSTANTS>,
+    is_local: impl Fn(&str) -> bool,
+    functions: &mut [Option<&'module crate::Function<'source, MAX_PARAMETERS>>; MAX_ITEMS],
+) -> Option<&'source str> {
+    let expressions = tree.nodes().iter().flatten();
+    if !expressions
+        .clone()
+        .all(|expression| scalar_dependency_shape(expression.kind))
+    {
+        return None;
+    }
+    for expression in expressions {
+        match expression.kind {
+            ExprKind::Identifier(name) if !is_local(name) => {
+                if let Some(Item::Const(constant)) = module
+                    .value_name(name)
+                    .and_then(|name| module.value_item(name))
+                    && table.get(constant.name).is_none()
+                {
+                    return Some(constant.name);
+                }
+            }
+            ExprKind::Call { callee, .. } if !is_local(callee) => {
+                if let Some(function) = find_declared_const_function(module, callee)
+                    && functions
+                        .iter()
+                        .flatten()
+                        .all(|queued| queued.name != function.name)
+                    && let Some(slot) = functions.iter_mut().find(|slot| slot.is_none())
+                {
+                    *slot = Some(function);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unavailable_scalar_const_helper_dependency<
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    tree: &ExpressionTree<'source, MAX_NODES>,
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    table: &ConstantTable<'source, MAX_CONSTANTS>,
+) -> Option<&'source str> {
+    // A helper is inspected once per pass. Calls may be recursive even when
+    // the constants they read form an acyclic dependency graph.
+    let mut functions = [None; MAX_ITEMS];
+    if let Some(dependency) =
+        scan_scalar_const_references(tree, module, table, |_| false, &mut functions)
+    {
+        return Some(dependency);
+    }
+    for index in 0..functions.len() {
+        let Some(function) = functions[index] else {
+            break;
+        };
+        let Ok(body) = function.parse_body::<MAX_PARAMETERS>() else {
+            continue;
+        };
+        if !body
+            .statements()
+            .iter()
+            .flatten()
+            .all(|statement| matches!(statement, crate::BodyStatement::Local(_)))
+        {
+            continue;
+        }
+        let locals = body.locals();
+        let is_local = |visible: usize, name: &str| {
+            function
+                .parameters()
+                .iter()
+                .flatten()
+                .any(|parameter| parameter.name == name)
+                || locals[..visible]
+                    .iter()
+                    .flatten()
+                    .any(|local| local.name == name)
+        };
+        for (index, local) in locals.iter().enumerate() {
+            if let Some(local) = local
+                && let Ok(initializer) =
+                    local.parse_initializer::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
+                && let Some(dependency) = scan_scalar_const_references(
+                    &initializer,
+                    module,
+                    table,
+                    |name| is_local(index, name),
+                    &mut functions,
+                )
+            {
+                return Some(dependency);
+            }
+        }
+        if let Ok(tail) = body.parse_tail::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
+            && let Some(dependency) = scan_scalar_const_references(
+                &tail,
+                module,
+                table,
+                |name| is_local(locals.len(), name),
+                &mut functions,
+            )
+        {
+            return Some(dependency);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ScalarConstantType {
+    Integer(Option<crate::IntegerType>),
+    Bool,
+    Char,
+}
+
+impl ScalarConstantType {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "bool" => Some(Self::Bool),
+            "char" => Some(Self::Char),
+            _ => crate::IntegerType::from_name(name).map(|ty| Self::Integer(Some(ty))),
+        }
+    }
+
+    fn common_type(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Integer(None), ty @ Self::Integer(_))
+            | (ty @ Self::Integer(_), Self::Integer(None)) => Some(ty),
+            (left, right) if left == right => Some(left),
+            _ => None,
+        }
+    }
+}
+
+fn check_scalar_binary_operator(
+    operator: BinaryOperator,
+    left: Option<ScalarConstantType>,
+    left_span: Span,
+    right: Option<ScalarConstantType>,
+    right_span: Span,
+) -> Result<Option<ScalarConstantType>, SemanticError> {
+    let operands = [(left, left_span), (right, right_span)];
+    if matches!(
+        operator,
+        BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr
+    ) {
+        for (operand, span) in operands {
+            if operand != Some(ScalarConstantType::Bool) {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::ExpectedBooleanOperand,
+                    span,
+                });
+            }
+        }
+        return Ok(Some(ScalarConstantType::Bool));
+    }
+    let comparison = matches!(
+        operator,
+        BinaryOperator::Equal
+            | BinaryOperator::NotEqual
+            | BinaryOperator::Less
+            | BinaryOperator::LessEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterEqual
+    );
+    let bitwise = matches!(
+        operator,
+        BinaryOperator::BitAnd | BinaryOperator::BitOr | BinaryOperator::BitXor
+    );
+    for (operand, span) in operands {
+        let permitted = match operand {
+            None | Some(ScalarConstantType::Integer(_)) => true,
+            Some(ScalarConstantType::Bool) => comparison || bitwise,
+            Some(ScalarConstantType::Char) => comparison,
+        };
+        if !permitted {
+            return Err(SemanticError {
+                kind: if comparison || bitwise {
+                    SemanticErrorKind::IncompatibleScalarBinaryOperands
+                } else {
+                    SemanticErrorKind::ExpectedIntegerBinaryOperand
+                },
+                span,
+            });
+        }
+    }
+    if matches!(
+        operator,
+        BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight
+    ) {
+        return Ok(left);
+    }
+    let common_type = match left.zip(right) {
+        Some((left, right)) => Some(left.common_type(right).ok_or(SemanticError {
+            kind: SemanticErrorKind::IncompatibleScalarBinaryOperands,
+            span: right_span,
+        })?),
+        None => None,
+    };
+    Ok(if comparison {
+        Some(ScalarConstantType::Bool)
+    } else {
+        common_type
+    })
+}
+
+fn check_scalar_constant_types<
+    const MAX_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    tree: &ExpressionTree<'_, MAX_NODES>,
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    result_type: ScalarConstantType,
+) -> Result<(), SemanticError> {
+    use crate::IntegerType;
+
+    let declaration = |name| {
+        module
+            .value_name(name)
+            .and_then(|name| module.value_item(name))
+    };
+    let declared_type = |text| {
+        resolve_module_scalar_type_name(module, text)
+            .ok()
+            .and_then(ScalarConstantType::from_name)
+            .or_else(|| ScalarConstantType::from_name(text))
+    };
+    // In this scalar subset, the parser appends parents after their operands.
+    let mut types: [Option<ScalarConstantType>; MAX_NODES] = [None; MAX_NODES];
+    for (index, expression) in tree.nodes().iter().enumerate() {
+        let Some(expression) = expression else {
+            continue;
+        };
+        let type_of = |id: ExprId| types.get(id.index()).copied().flatten();
+        let operand_span = |id| {
+            tree.expression(id)
+                .map_or(expression.span, |operand| operand.span)
+        };
+        let inferred = match expression.kind {
+            ExprKind::Identifier(name) => match declaration(name) {
+                Some(Item::Const(constant) | Item::Static(constant)) => {
+                    declared_type(constant.ty.text)
+                }
+                _ => None,
+            },
+            ExprKind::Call {
+                callee,
+                arguments,
+                argument_count,
+            } => {
+                let function =
+                    find_declared_const_function(module, callee).ok_or(SemanticError {
+                        kind: SemanticErrorKind::InvalidScalarConstCallTarget,
+                        span: Span {
+                            start: expression.span.start,
+                            end: expression.span.start + callee.len(),
+                        },
+                    })?;
+                if function.parameter_count() != argument_count {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::ScalarConstCallArityMismatch,
+                        span: expression.span,
+                    });
+                }
+                for (argument, parameter) in arguments[..argument_count]
+                    .iter()
+                    .flatten()
+                    .zip(function.parameters().iter().flatten())
+                {
+                    if let Some(actual) = type_of(*argument)
+                        && let Some(expected) = declared_type(parameter.ty.text)
+                        && actual.common_type(expected).is_none()
+                    {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::ScalarConstCallArgumentTypeMismatch,
+                            span: operand_span(*argument),
+                        });
+                    }
+                }
+                function.return_type.and_then(|ty| declared_type(ty.text))
+            }
+            ExprKind::Integer(literal) => Some(ScalarConstantType::Integer(
+                literal.suffix.and_then(IntegerType::from_name),
+            )),
+            ExprKind::Bool(_) => Some(ScalarConstantType::Bool),
+            ExprKind::Char(_) => Some(ScalarConstantType::Char),
+            ExprKind::ByteChar(_) => Some(ScalarConstantType::Integer(Some(IntegerType::U8))),
+            ExprKind::IntegerAssociatedConstant {
+                integer_type,
+                constant,
+            } => Some(ScalarConstantType::Integer(Some(
+                constant.result_type(integer_type),
+            ))),
+            ExprKind::TypeLayout { .. } => Some(ScalarConstantType::Integer(Some(IntegerType::Usize))),
+            ExprKind::Unary { operator, operand } => type_of(operand).filter(|ty| {
+                matches!(ty, ScalarConstantType::Integer(_))
+                    || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
+            }),
+            ExprKind::Cast {
+                target: crate::CastType::Integer(ty),
+                ..
+            } => Some(ScalarConstantType::Integer(Some(ty))),
+            ExprKind::Binary {
+                operator,
+                left,
+                right,
+            } => check_scalar_binary_operator(
+                operator,
+                type_of(left),
+                operand_span(left),
+                type_of(right),
+                operand_span(right),
+            )?,
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                if type_of(condition).is_some_and(|ty| ty != ScalarConstantType::Bool) {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::ExpectedBooleanCondition,
+                        span: operand_span(condition),
+                    });
+                }
+                let arms = type_of(then_branch).zip(type_of(else_branch));
+                match arms {
+                    Some((left, right)) => Some(left.common_type(right).ok_or(SemanticError {
+                        kind: SemanticErrorKind::ConditionalConstantTypeMismatch,
+                        span: operand_span(else_branch),
+                    })?),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        if index == tree.root().index()
+            && matches!(expression.kind, ExprKind::If { .. })
+            && inferred.is_some_and(|ty| ty.common_type(result_type).is_none())
+        {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::ConditionalConstantResultTypeMismatch,
+                span: expression.span,
+            });
+        }
+        types[index] = inferred;
+    }
+    Ok(())
+}
+
+enum ModuleConstantEvaluation<'source> {
+    Value(Constant<'source>),
+    Awaiting(&'source str),
+}
+
+fn evaluate_module_constant<
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    constant: &crate::ConstItem<'source>,
+    table: &ConstantTable<'source, MAX_CONSTANTS>,
+    target: TargetLayout,
+    allow_deferral: bool,
+) -> Result<ModuleConstantEvaluation<'source>, SemanticError> {
+    let ty = resolve_module_scalar_type_name(module, constant.ty.text).map_err(|kind| {
+        SemanticError {
+            kind: if kind == SemanticErrorKind::UnknownScalarTypeAliasTarget {
+                SemanticErrorKind::UnsupportedConstantType
+            } else {
+                kind
+            },
+            span: constant.ty.span,
+        }
+    })?;
+    let integer_type = crate::IntegerType::from_name(ty);
+    let tree = constant
+        .parse_initializer::<MAX_EXPRESSION_NODES>()
+        .map_err(|error| SemanticError {
+            kind: SemanticErrorKind::Expression(error.kind),
+            span: Span {
+                start: constant.initializer_span.start + error.span.start,
+                end: constant.initializer_span.start + error.span.end,
+            },
+        })?;
+    let values = ModuleConstantResolver { module, table, target };
+    for expression in tree.nodes().iter().flatten() {
+        let ExprKind::TypeLayout { query } = expression.kind else {
+            continue;
+        };
+        let (kind, span) = if let Some(span) = query
+            .relative_core
+            .filter(|_| !values.resolves_external_core())
+        {
+            (SemanticErrorKind::ShadowedCoreLayoutPath, span)
+        } else if query.value(&values, target.pointer_bits()).is_none() {
+            let kind = match query.kind {
+                crate::expression::LayoutQueryKind::Size => SemanticErrorKind::UnsupportedSizeOfType,
+                crate::expression::LayoutQueryKind::Alignment => {
+                    SemanticErrorKind::UnsupportedAlignOfType
+                }
+                crate::expression::LayoutQueryKind::FieldOffset(_) => {
+                    SemanticErrorKind::UnsupportedOffsetOfField
+                }
+            };
+            (kind, query.operand_span)
+        } else {
+            continue;
+        };
+        return Err(SemanticError {
+            kind,
+            span: Span {
+                start: constant.initializer_span.start + span.start,
+                end: constant.initializer_span.start + span.end,
+            },
+        });
+    }
+    if allow_deferral
+        && let Some(dependency) = check_scalar_const_dependencies(
+            &tree,
+            module,
+            table,
+            integer_type.map_or(ScalarConstantType::Bool, |ty| {
+                ScalarConstantType::Integer(Some(ty))
+            }),
+        )
+        .map_err(|mut error| {
+            error.span.start += constant.initializer_span.start;
+            error.span.end += constant.initializer_span.start;
+            error
+        })?
+    {
+        return Ok(ModuleConstantEvaluation::Awaiting(dependency));
+    }
+    let Some(integer_type) = integer_type else {
+        let value = if expression_contains_call(&tree, tree.root(), 0)
+            || expression_requires_typed_integer_evaluation(&tree)
+        {
+            let resolver =
+                ConstCallResolver::from_constants(table, module, target).map_err(|kind| SemanticError {
+                    kind,
+                    span: constant.initializer_span,
+                })?;
+            evaluate_call_aware_boolean(
+                &ConstCallContext { module, target },
+                &tree,
+                tree.root(),
+                &resolver,
+                ConstEvalDepth::ROOT,
+            )
+            .map_err(|kind| SemanticError {
+                kind,
+                span: constant.initializer_span,
+            })?
+        } else {
+            evaluate_boolean_constant(&tree, tree.root(), &values, 0).map_err(|error| {
+                SemanticError {
+                    kind: SemanticErrorKind::Execution(error),
+                    span: constant.initializer_span,
+                }
+            })?
+        };
+        return Ok(ModuleConstantEvaluation::Value(Constant {
             name: constant.name,
-            ty: constant.ty.text,
-            value,
+            ty,
+            value: u128::from(value),
             span: Span {
                 start: constant.name_span.start,
                 end: constant.initializer_span.end,
             },
+        }));
+    };
+    let requires_typed_evaluation = expression_contains_call(&tree, tree.root(), 0)
+        || expression_requires_typed_integer_evaluation(&tree);
+    let call_value = if requires_typed_evaluation {
+        let resolver =
+            ConstCallResolver::from_constants(table, module, target).map_err(|kind| SemanticError {
+                kind,
+                span: constant.initializer_span,
+            })?;
+        let context = ConstCallContext { module, target };
+        Some(
+            evaluate_integer_const_expression(
+                &context,
+                &tree,
+                tree.root(),
+                integer_type,
+                &resolver,
+                ConstEvalDepth::ROOT,
+            )
+            .map_err(|kind| SemanticError {
+                kind: if kind
+                    == SemanticErrorKind::Execution(ExecutionError::Arithmetic(
+                        ConstEvalError::Overflow,
+                    )) {
+                    SemanticErrorKind::ConstantOutOfRange
+                } else {
+                    kind
+                },
+                span: constant.initializer_span,
+            })?,
+        )
+    } else {
+        None
+    };
+    let value = if let Some(value) = call_value {
+        value
+    } else if integer_type.is_signed() {
+        evaluate_signed_integer(&tree, tree.root(), integer_type, target, &values, 0).map_err(
+            |error| SemanticError {
+                kind: if error == ExecutionError::Arithmetic(ConstEvalError::Overflow) {
+                    SemanticErrorKind::ConstantOutOfRange
+                } else {
+                    SemanticErrorKind::Execution(error)
+                },
+                span: constant.initializer_span,
+            },
+        )?
+    } else {
+        let program = lower_expression_with_expected_integer::<
+            MAX_CONSTANT_IR_INSTRUCTIONS,
+            MAX_EXPRESSION_NODES,
+        >(&tree, target.pointer_bits(), Some(integer_type))
+        .map_err(|error| SemanticError {
+            kind: SemanticErrorKind::Lowering(error.kind),
+            span: Span {
+                start: constant.initializer_span.start + error.span.start,
+                end: constant.initializer_span.start + error.span.end,
+            },
+        })?;
+        program
+            .execute_with_declared_integer::<_, MAX_CONSTANT_STACK_VALUES>(&values, integer_type)
+            .map_err(|error| SemanticError {
+                kind: SemanticErrorKind::Execution(error),
+                span: constant.initializer_span,
+            })?
+    };
+    let in_range = if integer_type.is_signed() {
+        let bits = integer_type
+            .bits(target.pointer_bits())
+            .ok_or(SemanticError {
+                kind: SemanticErrorKind::UnsupportedConstantType,
+                span: constant.ty.span,
+            })?;
+        value & signed_mask(bits) == value
+    } else {
+        value <= maximum_unsigned_value(ty, target)
+    };
+    if !in_range {
+        return Err(SemanticError {
+            kind: SemanticErrorKind::ConstantOutOfRange,
+            span: constant.initializer_span,
         });
-        table.count += 1;
     }
-    Ok(table)
+    Ok(ModuleConstantEvaluation::Value(Constant {
+        name: constant.name,
+        ty,
+        value,
+        span: Span {
+            start: constant.name_span.start,
+            end: constant.initializer_span.end,
+        },
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -322,18 +1358,67 @@ struct ConstCallArgument<'source> {
     mutable: bool,
 }
 
+trait ModuleValueNames {
+    fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str>;
+    fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool;
+    fn resolve_type_size(&self, name: &str, target: TargetLayout) -> Option<u128>;
+    fn resolve_type_alignment(&self, name: &str, target: TargetLayout) -> Option<u128>;
+    fn resolve_field_offset(&self, name: &str, fields: &str, target: TargetLayout) -> Option<u128>;
+    fn resolves_external_core(&self) -> bool;
+}
+
+impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
+    for Module<'_, MAX_ITEMS, MAX_PARAMETERS>
+{
+    fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str> {
+        Module::value_name(self, name)
+    }
+
+    fn resolve_type_size(&self, name: &str, target: TargetLayout) -> Option<u128> {
+        resolve_module_type_size(self, name, target)
+    }
+
+    fn resolve_type_alignment(&self, name: &str, target: TargetLayout) -> Option<u128> {
+        resolve_module_type_alignment(self, name, target)
+    }
+
+    fn resolve_field_offset(&self, name: &str, fields: &str, target: TargetLayout) -> Option<u128> {
+        resolve_module_field_offset(self, name, fields, target)
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        Module::resolves_external_core(self)
+    }
+
+    fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool {
+        find_declared_const_function(self, name).is_some_and(|function| {
+            function.parameter_count() == argument_count
+                && function
+                    .return_type
+                    .and_then(|ty| resolve_module_scalar_type_name(self, ty.text).ok())
+                    == Some("bool")
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
-struct ConstCallResolver<'source> {
+struct ConstCallResolver<'source, 'module> {
+    module: &'module dyn ModuleValueNames,
+    target: TargetLayout,
     arguments: [Option<ConstCallArgument<'source>>; MAX_CONST_CALL_BINDINGS],
     count: usize,
     constant_count: usize,
 }
 
-impl<'source> ConstCallResolver<'source> {
+impl<'source, 'module> ConstCallResolver<'source, 'module> {
     fn from_constants<const MAX_CONSTANTS: usize>(
         constants: &ConstantTable<'source, MAX_CONSTANTS>,
+        module: &'module dyn ModuleValueNames,
+        target: TargetLayout,
     ) -> Result<Self, SemanticErrorKind> {
         let mut resolver = Self {
+            module,
+            target,
             arguments: [None; MAX_CONST_CALL_BINDINGS],
             count: 0,
             constant_count: 0,
@@ -367,7 +1452,18 @@ impl<'source> ConstCallResolver<'source> {
     }
 
     fn binding(&self, name: &str) -> Option<ConstCallArgument<'source>> {
-        self.arguments[..self.count]
+        self.arguments[self.constant_count..self.count]
+            .iter()
+            .rev()
+            .flatten()
+            .find(|argument| argument.name == name)
+            .copied()
+            .or_else(|| self.module_binding(name))
+    }
+
+    fn module_binding(&self, name: &str) -> Option<ConstCallArgument<'source>> {
+        let name = self.module.value_name(name)?;
+        self.arguments[..self.constant_count]
             .iter()
             .rev()
             .flatten()
@@ -383,11 +1479,7 @@ impl<'source> ConstCallResolver<'source> {
     }
 
     fn has_module_constant(&self, name: &str) -> bool {
-        self.arguments[..self.constant_count]
-            .iter()
-            .rev()
-            .flatten()
-            .any(|argument| argument.name == name)
+        self.module_binding(name).is_some()
     }
 
     fn assign(&mut self, name: &str, value: u128) -> Result<(), SemanticErrorKind> {
@@ -416,41 +1508,90 @@ impl<'source> ConstCallResolver<'source> {
     }
 }
 
-impl ConstantResolver for ConstCallResolver<'_> {
+impl ConstantResolver for ConstCallResolver<'_, '_> {
     fn resolve(&self, name: &str) -> Option<u128> {
-        self.arguments[..self.count]
-            .iter()
-            .rev()
-            .flatten()
-            .find(|argument| argument.name == name)
-            .map(|argument| argument.value)
+        self.binding(name).map(|argument| argument.value)
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.module.resolve_type_size(name, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.module.resolve_type_alignment(name, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
+    fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
+        self.module.resolve_field_offset(name, fields, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        self.module.resolves_external_core()
     }
 
     fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
-        self.arguments[..self.count]
-            .iter()
-            .rev()
-            .flatten()
-            .find(|argument| argument.name == name)
-            .and_then(|argument| match argument.ty {
-                ConstCallType::Integer(ty) => Some(ty),
-                ConstCallType::Bool => None,
-            })
+        self.binding(name).and_then(|argument| match argument.ty {
+            ConstCallType::Integer(ty) => Some(ty),
+            ConstCallType::Bool => None,
+        })
     }
 
     fn resolves_bool(&self, name: &str) -> bool {
-        self.arguments[..self.count]
-            .iter()
-            .rev()
-            .flatten()
-            .find(|argument| argument.name == name)
+        self.binding(name)
             .is_some_and(|argument| matches!(argument.ty, ConstCallType::Bool))
+    }
+
+    fn call_resolves_bool(&self, name: &str, argument_count: usize) -> bool {
+        !self.has_nonconstant_binding(name)
+            && self.module.const_call_returns_bool(name, argument_count)
     }
 }
 
 struct ConstCallContext<'module, 'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> {
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     target: TargetLayout,
+}
+
+impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
+    ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>
+{
+    fn scalar_type_name(&self, name: &'source str) -> Option<&'source str> {
+        resolve_module_scalar_type_name(self.module, name).ok()
+    }
+
+    fn find_const_function(
+        &self,
+        name: &str,
+        constants: &ConstCallResolver<'_, '_>,
+    ) -> Option<&crate::Function<'source, MAX_PARAMETERS>> {
+        if constants.has_nonconstant_binding(name) {
+            return None;
+        }
+        find_declared_const_function(self.module, name)
+    }
+}
+
+fn find_declared_const_function<
+    'module,
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+) -> Option<&'module crate::Function<'source, MAX_PARAMETERS>> {
+    let name = module.value_name(name)?;
+    module.items().iter().flatten().find_map(|item| match item {
+        Item::Function(function)
+            if function.name == name
+                && function.constant
+                && !function.unsafe_function
+                && function.abi == crate::FunctionAbi::Rust =>
+        {
+            Some(function)
+        }
+        _ => None,
+    })
 }
 
 pub(crate) fn evaluate_scalar_const_function<
@@ -465,31 +1606,21 @@ pub(crate) fn evaluate_scalar_const_function<
     name: &str,
     arguments: &[u128],
 ) -> Option<u128> {
-    let (index, function) =
-        module
-            .items()
-            .iter()
-            .enumerate()
-            .find_map(|(index, item)| match item.as_ref()? {
-                Item::Function(function) if function.name == name => Some((index, function)),
-                _ => None,
-            })?;
-    if !function.constant
-        || function.abi != crate::FunctionAbi::Rust
-        || function.parameter_count() != arguments.len()
-    {
+    let context = ConstCallContext { module, target };
+    let mut resolver = ConstCallResolver::from_constants(constants, module, target).ok()?;
+    let function = context.find_const_function(name, &resolver)?;
+    if function.parameter_count() != arguments.len() {
         return None;
     }
-    let context = ConstCallContext { module, target };
-    let mut resolver = ConstCallResolver::from_constants(constants).ok()?;
     for (parameter, value) in function.parameters().iter().flatten().zip(arguments) {
-        let (ty, value) = if parameter.ty.text == "bool" {
+        let parameter_type = context.scalar_type_name(parameter.ty.text)?;
+        let (ty, value) = if parameter_type == "bool" {
             if *value > 1 {
                 return None;
             }
             (ConstCallType::Bool, *value)
         } else {
-            let ty = crate::IntegerType::from_name(parameter.ty.text)?;
+            let ty = crate::IntegerType::from_name(parameter_type)?;
             let bits = ty.bits(target.pointer_bits())?;
             let mask = signed_mask(bits);
             let raw = *value;
@@ -517,14 +1648,10 @@ pub(crate) fn evaluate_scalar_const_function<
             })
             .ok()?;
     }
-    let symbol_count = index.checked_add(1)?;
-    if function
-        .return_type
-        .is_some_and(|return_type| return_type.text == "bool")
-    {
+    let return_type = context.scalar_type_name(function.return_type?.text)?;
+    if return_type == "bool" {
         let value = evaluate_boolean_const_function_body(
             &context,
-            symbol_count,
             function,
             &mut resolver,
             ConstEvalDepth::ROOT.enter_call().ok()?,
@@ -532,12 +1659,9 @@ pub(crate) fn evaluate_scalar_const_function<
         .ok()?;
         return Some(u128::from(value));
     }
-    let ty = function
-        .return_type
-        .and_then(|return_type| crate::IntegerType::from_name(return_type.text))?;
+    let ty = crate::IntegerType::from_name(return_type)?;
     let value = evaluate_integer_const_function_body(
         &context,
-        symbol_count,
         function,
         ty,
         &mut resolver,
@@ -590,11 +1714,10 @@ fn evaluate_integer_const_call<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     call_tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     call_id: ExprId,
     declared_type: crate::IntegerType,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
     let depth = depth.enter_call()?;
@@ -608,49 +1731,32 @@ fn evaluate_integer_const_call<
     else {
         return Err(SemanticErrorKind::UnsupportedConstCall);
     };
-    let (function_index, function) = context.module.items()[..symbol_count]
-        .iter()
-        .enumerate()
-        .find_map(|(index, item)| match item.as_ref()? {
-            Item::Function(function) if function.name == callee => Some((index, function)),
-            _ => None,
-        })
+    let function = context
+        .find_const_function(callee, constants)
         .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
     let return_type = function
         .return_type
-        .and_then(|return_type| crate::IntegerType::from_name(return_type.text))
+        .and_then(|return_type| context.scalar_type_name(return_type.text))
+        .and_then(crate::IntegerType::from_name)
         .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-    if !function.constant
-        || function.abi != crate::FunctionAbi::Rust
-        || function.parameter_count() != argument_count
-        || return_type != declared_type
-    {
+    if function.parameter_count() != argument_count || return_type != declared_type {
         return Err(SemanticErrorKind::UnsupportedConstCall);
     }
     let mut values = [None; MAX_PARAMETERS];
     for (index, parameter) in function.parameters().iter().flatten().enumerate() {
         let argument = arguments[index].ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-        let (ty, value, in_range) = if parameter.ty.text == "bool" {
-            let value = evaluate_boolean_const_expression(
-                context,
-                symbol_count,
-                call_tree,
-                argument,
-                constants,
-                depth,
-            )?;
+        let parameter_type = context
+            .scalar_type_name(parameter.ty.text)
+            .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
+        let (ty, value, in_range) = if parameter_type == "bool" {
+            let value =
+                evaluate_boolean_const_expression(context, call_tree, argument, constants, depth)?;
             (ConstCallType::Bool, u128::from(value), true)
         } else {
-            let ty = crate::IntegerType::from_name(parameter.ty.text)
+            let ty = crate::IntegerType::from_name(parameter_type)
                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
             let value = evaluate_integer_const_expression(
-                context,
-                symbol_count,
-                call_tree,
-                argument,
-                ty,
-                constants,
-                depth,
+                context, call_tree, argument, ty, constants, depth,
             )?;
             let in_range = if ty.is_signed() {
                 let bits = ty
@@ -673,15 +1779,12 @@ fn evaluate_integer_const_call<
         });
     }
     let mut resolver = *constants;
+    resolver.truncate(constants.constant_count)?;
     for value in values[..argument_count].iter().flatten() {
         resolver.push(*value)?;
     }
-    let body_symbol_count = function_index
-        .checked_add(1)
-        .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
     let value = evaluate_integer_const_function_body::<MAX_ITEMS, MAX_PARAMETERS>(
         context,
-        body_symbol_count,
         function,
         return_type,
         &mut resolver,
@@ -701,10 +1804,9 @@ fn evaluate_boolean_const_call<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     call_tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     call_id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<bool, SemanticErrorKind> {
     let depth = depth.enter_call()?;
@@ -718,49 +1820,35 @@ fn evaluate_boolean_const_call<
     else {
         return Err(SemanticErrorKind::UnsupportedConstCall);
     };
-    let (function_index, function) = context.module.items()[..symbol_count]
-        .iter()
-        .enumerate()
-        .find_map(|(index, item)| match item.as_ref()? {
-            Item::Function(function) if function.name == callee => Some((index, function)),
-            _ => None,
-        })
+    let function = context
+        .find_const_function(callee, constants)
         .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-    if !function.constant
-        || function.abi != crate::FunctionAbi::Rust
-        || function.parameter_count() != argument_count
-        || !function
+    if function.parameter_count() != argument_count
+        || function
             .return_type
-            .is_some_and(|return_type| return_type.text == "bool")
+            .and_then(|return_type| context.scalar_type_name(return_type.text))
+            != Some("bool")
     {
         return Err(SemanticErrorKind::UnsupportedConstCall);
     }
     let mut values = [None; MAX_PARAMETERS];
     for (index, parameter) in function.parameters().iter().flatten().enumerate() {
         let argument = arguments[index].ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-        let (ty, value) = if parameter.ty.text == "bool" {
+        let parameter_type = context
+            .scalar_type_name(parameter.ty.text)
+            .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
+        let (ty, value) = if parameter_type == "bool" {
             (
                 ConstCallType::Bool,
                 u128::from(evaluate_boolean_const_expression(
-                    context,
-                    symbol_count,
-                    call_tree,
-                    argument,
-                    constants,
-                    depth,
+                    context, call_tree, argument, constants, depth,
                 )?),
             )
         } else {
-            let ty = crate::IntegerType::from_name(parameter.ty.text)
+            let ty = crate::IntegerType::from_name(parameter_type)
                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
             let value = evaluate_integer_const_expression(
-                context,
-                symbol_count,
-                call_tree,
-                argument,
-                ty,
-                constants,
-                depth,
+                context, call_tree, argument, ty, constants, depth,
             )?;
             let in_range = if ty.is_signed() {
                 let bits = ty
@@ -783,15 +1871,12 @@ fn evaluate_boolean_const_call<
         });
     }
     let mut resolver = *constants;
+    resolver.truncate(constants.constant_count)?;
     for value in values[..argument_count].iter().flatten() {
         resolver.push(*value)?;
     }
-    let body_symbol_count = function_index
-        .checked_add(1)
-        .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
     evaluate_boolean_const_function_body::<MAX_ITEMS, MAX_PARAMETERS>(
         context,
-        body_symbol_count,
         function,
         &mut resolver,
         depth,
@@ -804,10 +1889,9 @@ fn evaluate_integer_const_function_body<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     function: &crate::Function<'source, MAX_PARAMETERS>,
     return_type: crate::IntegerType,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
     let body = function
@@ -815,7 +1899,6 @@ fn evaluate_integer_const_function_body<
         .map_err(|_| SemanticErrorKind::UnsupportedConstCall)?;
     if let Some(value) = evaluate_const_body_statements(
         context,
-        symbol_count,
         &body,
         ConstCallType::Integer(return_type),
         resolver,
@@ -829,15 +1912,7 @@ fn evaluate_integer_const_function_body<
     let tail = body
         .parse_tail::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
-    evaluate_integer_const_expression(
-        context,
-        symbol_count,
-        &tail,
-        tail.root(),
-        return_type,
-        resolver,
-        depth,
-    )
+    evaluate_integer_const_expression(context, &tail, tail.root(), return_type, resolver, depth)
 }
 
 fn evaluate_boolean_const_function_body<
@@ -846,22 +1921,16 @@ fn evaluate_boolean_const_function_body<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     function: &crate::Function<'source, MAX_PARAMETERS>,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<bool, SemanticErrorKind> {
     let body = function
         .parse_body::<MAX_PARAMETERS>()
         .map_err(|_| SemanticErrorKind::UnsupportedConstCall)?;
-    if let Some(value) = evaluate_const_body_statements(
-        context,
-        symbol_count,
-        &body,
-        ConstCallType::Bool,
-        resolver,
-        depth,
-    )? {
+    if let Some(value) =
+        evaluate_const_body_statements(context, &body, ConstCallType::Bool, resolver, depth)?
+    {
         return Ok(value != 0);
     }
     if body.tail_diverges {
@@ -870,30 +1939,99 @@ fn evaluate_boolean_const_function_body<
     let tail = body
         .parse_tail::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
-    evaluate_boolean_const_expression(context, symbol_count, &tail, tail.root(), resolver, depth)
+    evaluate_boolean_const_expression(context, &tail, tail.root(), resolver, depth)
+}
+
+fn const_tail_local_integer_types<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
+    body: &crate::FunctionBody<'source, MAX_PARAMETERS>,
+    return_type: ConstCallType,
+) -> [Option<crate::IntegerType>; MAX_PARAMETERS] {
+    let mut types = [None; MAX_PARAMETERS];
+    let ConstCallType::Integer(ty) = return_type else {
+        return types;
+    };
+    let Ok(tail) = body.parse_tail::<1>() else {
+        return types;
+    };
+    let Some(ExprKind::Identifier(mut name)) = tail
+        .expression(tail.root())
+        .map(|expression| expression.kind)
+    else {
+        return types;
+    };
+    let locals = body.locals();
+    let mut visible = locals.len();
+    while let Some((index, local)) =
+        locals[..visible]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, entry)| {
+                let local = entry.as_ref()?;
+                (local.name == name).then_some((index, local))
+            })
+    {
+        types[index] = Some(ty);
+        if local.ty.is_some_and(|local_ty| {
+            context
+                .scalar_type_name(local_ty.text)
+                .and_then(crate::IntegerType::from_name)
+                != Some(ty)
+        }) {
+            break;
+        }
+        let initializer = local
+            .parse_initializer::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
+            .ok()
+            .and_then(|tree| {
+                let mut id = tree.root();
+                for _ in tree.nodes() {
+                    match tree.expression(id)?.kind {
+                        ExprKind::Binary {
+                            operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+                            left,
+                            ..
+                        } => id = left,
+                        kind => return Some(kind),
+                    }
+                }
+                None
+            });
+        match initializer {
+            Some(ExprKind::Identifier(source)) => {
+                name = source;
+                visible = index;
+            }
+            Some(ExprKind::Integer(_)) => break,
+            _ if local.ty.is_some() => break,
+            _ => return [None; MAX_PARAMETERS],
+        }
+    }
+    types
 }
 
 fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     body: &crate::FunctionBody<'source, MAX_PARAMETERS>,
     return_type: ConstCallType,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<Option<u128>, SemanticErrorKind> {
+    let tail_types = const_tail_local_integer_types(context, body, return_type);
     for statement in body.statements().iter().flatten() {
         match statement {
             crate::BodyStatement::Local(index) => {
                 let local = body.locals()[*index]
                     .as_ref()
                     .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-                evaluate_const_local(context, symbol_count, local, resolver, depth)?;
+                evaluate_const_local(context, local, tail_types[*index], resolver, depth)?;
             }
             crate::BodyStatement::Assignment(index) => {
                 let assignment = body.assignments()[*index]
                     .as_ref()
                     .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-                evaluate_const_assignment(context, symbol_count, assignment, resolver, depth)?;
+                evaluate_const_assignment(context, assignment, resolver, depth)?;
             }
             crate::BodyStatement::ConditionalReturn(index) => {
                 let conditional = body.conditional_returns()[*index]
@@ -904,7 +2042,6 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                     .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
                 if evaluate_boolean_const_expression(
                     context,
-                    symbol_count,
                     &condition,
                     condition.root(),
                     resolver,
@@ -916,7 +2053,6 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                     return Ok(Some(match return_type {
                         ConstCallType::Bool => u128::from(evaluate_boolean_const_expression(
                             context,
-                            symbol_count,
                             &value,
                             value.root(),
                             resolver,
@@ -924,7 +2060,6 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                         )?),
                         ConstCallType::Integer(ty) => evaluate_integer_const_expression(
                             context,
-                            symbol_count,
                             &value,
                             value.root(),
                             ty,
@@ -945,7 +2080,6 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
                     if evaluate_boolean_const_expression(
                         context,
-                        symbol_count,
                         &condition,
                         condition.root(),
                         resolver,
@@ -968,7 +2102,6 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                 return Ok(Some(match return_type {
                     ConstCallType::Bool => u128::from(evaluate_boolean_const_expression(
                         context,
-                        symbol_count,
                         &value,
                         value.root(),
                         resolver,
@@ -976,7 +2109,6 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                     )?),
                     ConstCallType::Integer(ty) => evaluate_integer_const_expression(
                         context,
-                        symbol_count,
                         &value,
                         value.root(),
                         ty,
@@ -996,7 +2128,6 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
                     if evaluate_boolean_const_expression(
                         context,
-                        symbol_count,
                         &condition,
                         condition.root(),
                         resolver,
@@ -1006,36 +2137,21 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                         for action in branch.actions().iter().flatten() {
                             match action {
                                 crate::ConditionalAssignmentAction::Local(local) => {
-                                    evaluate_const_local(
-                                        context,
-                                        symbol_count,
-                                        local,
-                                        resolver,
-                                        depth,
-                                    )?;
+                                    evaluate_const_local(context, local, None, resolver, depth)?;
                                 }
                                 crate::ConditionalAssignmentAction::Assignment(assignment) => {
                                     evaluate_const_assignment(
-                                        context,
-                                        symbol_count,
-                                        assignment,
-                                        resolver,
-                                        depth,
+                                        context, assignment, resolver, depth,
                                     )?;
                                 }
                                 crate::ConditionalAssignmentAction::Expression(statement) => {
                                     evaluate_const_expression_statement(
-                                        context,
-                                        symbol_count,
-                                        statement,
-                                        resolver,
-                                        depth,
+                                        context, statement, resolver, depth,
                                     )?;
                                 }
                                 crate::ConditionalAssignmentAction::Return(return_statement) => {
                                     return Ok(Some(evaluate_const_return_statement(
                                         context,
-                                        symbol_count,
                                         return_statement,
                                         return_type,
                                         resolver,
@@ -1054,36 +2170,19 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                     for action in conditional.else_actions().iter().flatten() {
                         match action {
                             crate::ConditionalAssignmentAction::Local(local) => {
-                                evaluate_const_local(
-                                    context,
-                                    symbol_count,
-                                    local,
-                                    resolver,
-                                    depth,
-                                )?;
+                                evaluate_const_local(context, local, None, resolver, depth)?;
                             }
                             crate::ConditionalAssignmentAction::Assignment(assignment) => {
-                                evaluate_const_assignment(
-                                    context,
-                                    symbol_count,
-                                    assignment,
-                                    resolver,
-                                    depth,
-                                )?;
+                                evaluate_const_assignment(context, assignment, resolver, depth)?;
                             }
                             crate::ConditionalAssignmentAction::Expression(statement) => {
                                 evaluate_const_expression_statement(
-                                    context,
-                                    symbol_count,
-                                    statement,
-                                    resolver,
-                                    depth,
+                                    context, statement, resolver, depth,
                                 )?;
                             }
                             crate::ConditionalAssignmentAction::Return(return_statement) => {
                                 return Ok(Some(evaluate_const_return_statement(
                                     context,
-                                    symbol_count,
                                     return_statement,
                                     return_type,
                                     resolver,
@@ -1099,14 +2198,9 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                 let loop_statement = body.while_loops()[*index]
                     .as_ref()
                     .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-                if let Some(value) = evaluate_const_loop(
-                    context,
-                    symbol_count,
-                    loop_statement,
-                    return_type,
-                    resolver,
-                    depth,
-                )? {
+                if let Some(value) =
+                    evaluate_const_loop(context, loop_statement, return_type, resolver, depth)?
+                {
                     return Ok(Some(value));
                 }
             }
@@ -1114,13 +2208,7 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                 let statement = body.expression_statements()[*index]
                     .as_ref()
                     .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-                evaluate_const_expression_statement(
-                    context,
-                    symbol_count,
-                    statement,
-                    resolver,
-                    depth,
-                )?;
+                evaluate_const_expression_statement(context, statement, resolver, depth)?;
             }
             crate::BodyStatement::Return(index) => {
                 let return_statement = body.returns()[*index]
@@ -1132,7 +2220,6 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                 return Ok(Some(match return_type {
                     ConstCallType::Bool => u128::from(evaluate_boolean_const_expression(
                         context,
-                        symbol_count,
                         &value,
                         value.root(),
                         resolver,
@@ -1140,7 +2227,6 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                     )?),
                     ConstCallType::Integer(ty) => evaluate_integer_const_expression(
                         context,
-                        symbol_count,
                         &value,
                         value.root(),
                         ty,
@@ -1160,9 +2246,8 @@ fn evaluate_const_expression_statement<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     statement: &crate::ExpressionStatement<'source>,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<(), SemanticErrorKind> {
     if statement.expression.is_empty() {
@@ -1172,14 +2257,7 @@ fn evaluate_const_expression_statement<
         .parse::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
     if tree.is_boolean_expression(tree.root(), 0) {
-        evaluate_boolean_const_expression(
-            context,
-            symbol_count,
-            &tree,
-            tree.root(),
-            resolver,
-            depth,
-        )?;
+        evaluate_boolean_const_expression(context, &tree, tree.root(), resolver, depth)?;
     } else if matches!(
         tree.expression(tree.root())
             .map(|expression| expression.kind),
@@ -1188,27 +2266,18 @@ fn evaluate_const_expression_statement<
         tree.evaluate(resolver)
             .map_err(|error| SemanticErrorKind::Execution(ExecutionError::Arithmetic(error)))?;
     } else {
-        let ty = integer_expression_type(context, symbol_count, &tree, tree.root(), resolver)
+        let ty = integer_expression_type(context, &tree, tree.root(), resolver)
             .unwrap_or(crate::IntegerType::I32);
-        evaluate_integer_const_expression(
-            context,
-            symbol_count,
-            &tree,
-            tree.root(),
-            ty,
-            resolver,
-            depth,
-        )?;
+        evaluate_integer_const_expression(context, &tree, tree.root(), ty, resolver, depth)?;
     }
     Ok(())
 }
 
 fn evaluate_const_return_statement<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     return_statement: &crate::LoopReturn<'source>,
     return_type: ConstCallType,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
     let value = return_statement
@@ -1217,62 +2286,72 @@ fn evaluate_const_return_statement<'source, const MAX_ITEMS: usize, const MAX_PA
     match return_type {
         ConstCallType::Bool => Ok(u128::from(evaluate_boolean_const_expression(
             context,
-            symbol_count,
             &value,
             value.root(),
             resolver,
             depth,
         )?)),
-        ConstCallType::Integer(ty) => evaluate_integer_const_expression(
-            context,
-            symbol_count,
-            &value,
-            value.root(),
-            ty,
-            resolver,
-            depth,
-        ),
+        ConstCallType::Integer(ty) => {
+            evaluate_integer_const_expression(context, &value, value.root(), ty, resolver, depth)
+        }
     }
 }
 
 fn evaluate_const_local<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     local: &crate::LocalBinding<'source>,
-    resolver: &mut ConstCallResolver<'source>,
+    expected_integer: Option<crate::IntegerType>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<(), SemanticErrorKind> {
     let tree = local
         .parse_initializer::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
-    let ty = match local.ty.map(|ty| ty.text) {
+    let declared_type = local
+        .ty
+        .map(|ty| {
+            context
+                .scalar_type_name(ty.text)
+                .ok_or(SemanticErrorKind::UnsupportedConstCall)
+        })
+        .transpose()?;
+    let ty = match declared_type {
         Some("bool") => ConstCallType::Bool,
         Some(name) => ConstCallType::Integer(
             crate::IntegerType::from_name(name).ok_or(SemanticErrorKind::UnsupportedConstCall)?,
         ),
-        None if tree.is_boolean_expression(tree.root(), 0) => ConstCallType::Bool,
+        None if tree.is_boolean_expression_with_resolver(tree.root(), 0, resolver) => {
+            ConstCallType::Bool
+        }
         None => ConstCallType::Integer(
-            integer_expression_type(context, symbol_count, &tree, tree.root(), resolver)
+            integer_expression_type(context, &tree, tree.root(), resolver)
+                .or(expected_integer)
                 .unwrap_or(crate::IntegerType::I32),
         ),
     };
+    if let Some(expected) = expected_integer
+        && !matches!(ty, ConstCallType::Integer(actual) if actual == expected)
+    {
+        return Err(SemanticErrorKind::Execution(
+            ExecutionError::IntegerResultTypeMismatch,
+        ));
+    }
     let value = match ty {
         ConstCallType::Bool => u128::from(evaluate_boolean_const_expression(
             context,
-            symbol_count,
             &tree,
             tree.root(),
             resolver,
             depth,
         )?),
-        ConstCallType::Integer(ty) => evaluate_integer_const_expression(
+        ConstCallType::Integer(ty) => evaluate_integer_const_expression_with_result_check(
             context,
-            symbol_count,
             &tree,
             tree.root(),
             ty,
             resolver,
             depth,
+            declared_type.is_some(),
         )?,
     };
     if local.name == "_" {
@@ -1289,9 +2368,8 @@ fn evaluate_const_local<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
 
 fn evaluate_const_assignment<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     assignment: &crate::Assignment<'source>,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<(), SemanticErrorKind> {
     if assignment.index().is_some() {
@@ -1305,26 +2383,11 @@ fn evaluate_const_assignment<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
             .parse_value::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
             .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
         if tree.is_boolean_expression(tree.root(), 0) {
-            evaluate_boolean_const_expression(
-                context,
-                symbol_count,
-                &tree,
-                tree.root(),
-                resolver,
-                depth,
-            )?;
+            evaluate_boolean_const_expression(context, &tree, tree.root(), resolver, depth)?;
         } else {
-            let ty = integer_expression_type(context, symbol_count, &tree, tree.root(), resolver)
+            let ty = integer_expression_type(context, &tree, tree.root(), resolver)
                 .unwrap_or(crate::IntegerType::I32);
-            evaluate_integer_const_expression(
-                context,
-                symbol_count,
-                &tree,
-                tree.root(),
-                ty,
-                resolver,
-                depth,
-            )?;
+            evaluate_integer_const_expression(context, &tree, tree.root(), ty, resolver, depth)?;
         }
         return Ok(());
     }
@@ -1339,14 +2402,8 @@ fn evaluate_const_assignment<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
     let value = match binding.ty {
         ConstCallType::Bool => {
-            let right = evaluate_boolean_const_expression(
-                context,
-                symbol_count,
-                &tree,
-                tree.root(),
-                resolver,
-                depth,
-            )?;
+            let right =
+                evaluate_boolean_const_expression(context, &tree, tree.root(), resolver, depth)?;
             let left = binding.value != 0;
             u128::from(match assignment.operator {
                 crate::AssignmentOperator::Assign => right,
@@ -1361,14 +2418,12 @@ fn evaluate_const_assignment<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
                 assignment.operator,
                 crate::AssignmentOperator::ShiftLeft | crate::AssignmentOperator::ShiftRight
             ) {
-                integer_expression_type(context, symbol_count, &tree, tree.root(), resolver)
-                    .unwrap_or(ty)
+                integer_expression_type(context, &tree, tree.root(), resolver).unwrap_or(ty)
             } else {
                 ty
             };
             let right = evaluate_integer_const_expression(
                 context,
-                symbol_count,
                 &tree,
                 tree.root(),
                 right_type,
@@ -1408,10 +2463,9 @@ fn evaluate_const_assignment<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
 
 fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     loop_statement: &crate::WhileLoop<'source>,
     return_type: ConstCallType,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<Option<u128>, SemanticErrorKind> {
     let condition = loop_statement
@@ -1422,7 +2476,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
         if let Some(condition) = condition.as_ref()
             && !evaluate_boolean_const_expression(
                 context,
-                symbol_count,
                 condition,
                 condition.root(),
                 resolver,
@@ -1443,19 +2496,13 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
         for operation in loop_statement.operations().iter().flatten() {
             match operation {
                 crate::LoopOperation::Local(local) => {
-                    evaluate_const_local(context, symbol_count, local, resolver, depth)?;
+                    evaluate_const_local(context, local, None, resolver, depth)?;
                 }
                 crate::LoopOperation::Assignment(assignment) => {
-                    evaluate_const_assignment(context, symbol_count, assignment, resolver, depth)?;
+                    evaluate_const_assignment(context, assignment, resolver, depth)?;
                 }
                 crate::LoopOperation::Expression(statement) => {
-                    evaluate_const_expression_statement(
-                        context,
-                        symbol_count,
-                        statement,
-                        resolver,
-                        depth,
-                    )?;
+                    evaluate_const_expression_statement(context, statement, resolver, depth)?;
                 }
                 crate::LoopOperation::NestedUnitLoop => {}
                 crate::LoopOperation::NestedBlock(index) => {
@@ -1474,7 +2521,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                 .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
                             if !evaluate_boolean_const_expression(
                                 context,
-                                symbol_count,
                                 &tree,
                                 tree.root(),
                                 resolver,
@@ -1519,7 +2565,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                         })?;
                                     let condition_is_true = evaluate_boolean_const_expression(
                                         context,
-                                        symbol_count,
                                         &condition,
                                         condition.root(),
                                         resolver,
@@ -1540,7 +2585,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                             {
                                                 if !evaluate_boolean_const_expression(
                                                     context,
-                                                    symbol_count,
                                                     &condition,
                                                     condition.root(),
                                                     resolver,
@@ -1564,31 +2608,19 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                         match action {
                                             crate::ConditionalLoopAction::Local(local) => {
                                                 evaluate_const_local(
-                                                    context,
-                                                    symbol_count,
-                                                    local,
-                                                    resolver,
-                                                    depth,
+                                                    context, local, None, resolver, depth,
                                                 )?;
                                             }
                                             crate::ConditionalLoopAction::Assignment(
                                                 assignment,
                                             ) => {
                                                 evaluate_const_assignment(
-                                                    context,
-                                                    symbol_count,
-                                                    assignment,
-                                                    resolver,
-                                                    depth,
+                                                    context, assignment, resolver, depth,
                                                 )?;
                                             }
                                             crate::ConditionalLoopAction::Expression(statement) => {
                                                 evaluate_const_expression_statement(
-                                                    context,
-                                                    symbol_count,
-                                                    statement,
-                                                    resolver,
-                                                    depth,
+                                                    context, statement, resolver, depth,
                                                 )?;
                                             }
                                         }
@@ -1614,7 +2646,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                         crate::NestedLoopUnconditionalControl::Return(value) => {
                                             return Ok(Some(evaluate_const_return_statement(
                                                 context,
-                                                symbol_count,
                                                 &value,
                                                 return_type,
                                                 resolver,
@@ -1655,7 +2686,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                         crate::NestedLoopUnconditionalControl::Return(value) => {
                                             return Ok(Some(evaluate_const_return_statement(
                                                 context,
-                                                symbol_count,
                                                 value,
                                                 return_type,
                                                 resolver,
@@ -1686,7 +2716,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                             })?;
                                         if evaluate_boolean_const_expression(
                                             context,
-                                            symbol_count,
                                             &tree,
                                             tree.root(),
                                             resolver,
@@ -1719,7 +2748,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                             })?;
                                         if evaluate_boolean_const_expression(
                                             context,
-                                            symbol_count,
                                             &condition,
                                             condition.root(),
                                             resolver,
@@ -1731,7 +2759,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                             };
                                             return Ok(Some(evaluate_const_return_statement(
                                                 context,
-                                                symbol_count,
                                                 &value,
                                                 return_type,
                                                 resolver,
@@ -1762,7 +2789,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                             })?;
                                         if evaluate_boolean_const_expression(
                                             context,
-                                            symbol_count,
                                             &tree,
                                             tree.root(),
                                             resolver,
@@ -1785,29 +2811,17 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                 .as_ref()
                                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
                             match action {
-                                crate::ConditionalLoopAction::Local(local) => evaluate_const_local(
-                                    context,
-                                    symbol_count,
-                                    local,
-                                    resolver,
-                                    depth,
-                                )?,
+                                crate::ConditionalLoopAction::Local(local) => {
+                                    evaluate_const_local(context, local, None, resolver, depth)?
+                                }
                                 crate::ConditionalLoopAction::Assignment(assignment) => {
                                     evaluate_const_assignment(
-                                        context,
-                                        symbol_count,
-                                        assignment,
-                                        resolver,
-                                        depth,
+                                        context, assignment, resolver, depth,
                                     )?;
                                 }
                                 crate::ConditionalLoopAction::Expression(statement) => {
                                     evaluate_const_expression_statement(
-                                        context,
-                                        symbol_count,
-                                        statement,
-                                        resolver,
-                                        depth,
+                                        context, statement, resolver, depth,
                                     )?;
                                 }
                             }
@@ -1827,7 +2841,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
                     let condition_selected = evaluate_boolean_const_expression(
                         context,
-                        symbol_count,
                         &condition,
                         condition.root(),
                         resolver,
@@ -1849,7 +2862,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                 {
                                     evaluate_boolean_const_expression(
                                         context,
-                                        symbol_count,
                                         &condition,
                                         condition.root(),
                                         resolver,
@@ -1873,30 +2885,14 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                     for action in actions.iter().flatten() {
                         match action {
                             crate::ConditionalLoopAction::Local(local) => {
-                                evaluate_const_local(
-                                    context,
-                                    symbol_count,
-                                    local,
-                                    resolver,
-                                    depth,
-                                )?;
+                                evaluate_const_local(context, local, None, resolver, depth)?;
                             }
                             crate::ConditionalLoopAction::Assignment(assignment) => {
-                                evaluate_const_assignment(
-                                    context,
-                                    symbol_count,
-                                    assignment,
-                                    resolver,
-                                    depth,
-                                )?;
+                                evaluate_const_assignment(context, assignment, resolver, depth)?;
                             }
                             crate::ConditionalLoopAction::Expression(statement) => {
                                 evaluate_const_expression_statement(
-                                    context,
-                                    symbol_count,
-                                    statement,
-                                    resolver,
-                                    depth,
+                                    context, statement, resolver, depth,
                                 )?;
                             }
                         }
@@ -1907,7 +2903,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                         Some(crate::ConditionalLoopTerminal::Return(return_statement)) => {
                             return Ok(Some(evaluate_const_return_statement(
                                 context,
-                                symbol_count,
                                 &return_statement,
                                 return_type,
                                 resolver,
@@ -1934,7 +2929,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
                     if evaluate_boolean_const_expression(
                         context,
-                        symbol_count,
                         &tree,
                         tree.root(),
                         resolver,
@@ -1952,7 +2946,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
                     if evaluate_boolean_const_expression(
                         context,
-                        symbol_count,
                         &condition,
                         condition.root(),
                         resolver,
@@ -1964,7 +2957,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                         return Ok(Some(match return_type {
                             ConstCallType::Bool => u128::from(evaluate_boolean_const_expression(
                                 context,
-                                symbol_count,
                                 &value,
                                 value.root(),
                                 resolver,
@@ -1972,7 +2964,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                             )?),
                             ConstCallType::Integer(ty) => evaluate_integer_const_expression(
                                 context,
-                                symbol_count,
                                 &value,
                                 value.root(),
                                 ty,
@@ -1989,7 +2980,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                     return Ok(Some(match return_type {
                         ConstCallType::Bool => u128::from(evaluate_boolean_const_expression(
                             context,
-                            symbol_count,
                             &value,
                             value.root(),
                             resolver,
@@ -1997,7 +2987,6 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                         )?),
                         ConstCallType::Integer(ty) => evaluate_integer_const_expression(
                             context,
-                            symbol_count,
                             &value,
                             value.root(),
                             ty,
@@ -2022,10 +3011,9 @@ fn evaluate_boolean_const_expression<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     tree: &ExpressionTree<'_, MAX_NODES>,
     id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<bool, SemanticErrorKind> {
     if inline_const_has_invalid_capture(tree, id, constants, false, 0) {
@@ -2034,7 +3022,7 @@ fn evaluate_boolean_const_expression<
     if expression_contains_call(tree, id, 0)
         || expression_requires_typed_integer_evaluation(tree)
     {
-        evaluate_call_aware_boolean(context, symbol_count, tree, id, constants, depth)
+        evaluate_call_aware_boolean(context, tree, id, constants, depth)
     } else {
         evaluate_boolean_constant(tree, id, constants, 0).map_err(SemanticErrorKind::Execution)
     }
@@ -2046,12 +3034,29 @@ fn evaluate_integer_const_expression<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     id: ExprId,
     ty: crate::IntegerType,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
+) -> Result<u128, SemanticErrorKind> {
+    evaluate_integer_const_expression_with_result_check(
+        context, tree, id, ty, constants, depth, false,
+    )
+}
+
+fn evaluate_integer_const_expression_with_result_check<
+    const MAX_EXPRESSION_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
+    tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
+    id: ExprId,
+    ty: crate::IntegerType,
+    constants: &ConstCallResolver<'_, '_>,
+    depth: ConstEvalDepth,
+    check_result_type: bool,
 ) -> Result<u128, SemanticErrorKind> {
     if inline_const_has_invalid_capture(tree, id, constants, false, 0) {
         return Err(SemanticErrorKind::UnsupportedConstCall);
@@ -2061,20 +3066,14 @@ fn evaluate_integer_const_expression<
         Some(ExprKind::Call { .. })
     ) {
         return evaluate_integer_const_call::<MAX_EXPRESSION_NODES, MAX_ITEMS, MAX_PARAMETERS>(
-            context,
-            symbol_count,
-            tree,
-            id,
-            ty,
-            constants,
-            depth,
+            context, tree, id, ty, constants, depth,
         );
     }
     if expression_contains_call(tree, id, 0) {
-        return evaluate_call_aware_integer(context, symbol_count, tree, id, ty, constants, depth);
+        return evaluate_call_aware_integer(context, tree, id, ty, constants, depth);
     }
     if expression_requires_typed_integer_evaluation(tree) {
-        return evaluate_call_aware_integer(context, symbol_count, tree, id, ty, constants, depth);
+        return evaluate_call_aware_integer(context, tree, id, ty, constants, depth);
     }
     if ty.is_signed() {
         evaluate_signed_integer(tree, id, ty, context.target, constants, 0)
@@ -2083,14 +3082,18 @@ fn evaluate_integer_const_expression<
         tree.evaluate_at(id, constants)
             .map_err(|error| SemanticErrorKind::Execution(ExecutionError::Arithmetic(error)))
     } else {
-        let program = lower_expression_with_pointer_bits::<
+        let program = lower_expression_with_expected_integer::<
             MAX_CONSTANT_IR_INSTRUCTIONS,
             MAX_EXPRESSION_NODES,
-        >(tree, context.target.pointer_bits())
+        >(tree, context.target.pointer_bits(), Some(ty))
         .map_err(|error| SemanticErrorKind::Lowering(error.kind))?;
-        program
-            .execute::<_, MAX_CONSTANT_STACK_VALUES>(constants)
-            .map_err(SemanticErrorKind::Execution)
+        let result = if check_result_type {
+            program.execute_with_declared_integer::<_, MAX_CONSTANT_STACK_VALUES>(constants, ty)
+        } else {
+            program
+                .execute_with_expected_integer::<_, MAX_CONSTANT_STACK_VALUES>(constants, Some(ty))
+        };
+        result.map_err(SemanticErrorKind::Execution)
     }
 }
 
@@ -2114,6 +3117,7 @@ fn expression_requires_typed_integer_evaluation<const MAX_NODES: usize>(
                 | ExprKind::IntegerEndianFrom { .. }
                 | ExprKind::IntegerFromBytes { .. }
                 | ExprKind::IntegerAssociatedConstant { .. }
+                | ExprKind::TypeLayout { .. }
                 | ExprKind::IntegerWrappingShift { .. }
                 | ExprKind::IntegerWrappingPower { .. }
                 | ExprKind::IntegerBitTransform { .. }
@@ -2129,7 +3133,7 @@ fn expression_requires_typed_integer_evaluation<const MAX_NODES: usize>(
 fn inline_const_has_invalid_capture<const MAX_NODES: usize>(
     tree: &ExpressionTree<'_, MAX_NODES>,
     id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     inside_inline_const: bool,
     depth: usize,
 ) -> bool {
@@ -2351,7 +3355,7 @@ fn inline_const_has_invalid_capture<const MAX_NODES: usize>(
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value, inside_inline_const),
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes, inside_inline_const),
         ExprKind::IntegerToBytes { base, .. } => recurse(base, inside_inline_const),
-        ExprKind::IntegerAssociatedConstant { .. } => false,
+        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => false,
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             recurse(base, inside_inline_const) || recurse(distance, inside_inline_const)
         }
@@ -2562,7 +3566,7 @@ fn expression_contains_call<const MAX_NODES: usize>(
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value),
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes),
         ExprKind::IntegerToBytes { base, .. } => recurse(base),
-        ExprKind::IntegerAssociatedConstant { .. } => false,
+        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => false,
         ExprKind::IntegerWrappingShift { base, distance, .. } => recurse(base) || recurse(distance),
         ExprKind::IntegerWrappingPower { base, exponent, .. } => recurse(base) || recurse(exponent),
         ExprKind::IntegerBitTransform { base, .. } => recurse(base),
@@ -2617,11 +3621,10 @@ fn evaluate_call_aware_integer<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     id: ExprId,
     ty: crate::IntegerType,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
     let depth = depth.enter_expression()?;
@@ -2636,9 +3639,8 @@ fn evaluate_call_aware_integer<
                 ConstEvalError::InvalidExpressionTree,
             )))?;
     let arithmetic_error = |error| SemanticErrorKind::Execution(ExecutionError::Arithmetic(error));
-    let recurse = |operand| {
-        evaluate_call_aware_integer(context, symbol_count, tree, operand, ty, constants, depth)
-    };
+    let recurse =
+        |operand| evaluate_call_aware_integer(context, tree, operand, ty, constants, depth);
     let value = match expression.kind {
         ExprKind::Integer(literal) => {
             if literal.suffix.is_some_and(|suffix| suffix != ty.name())
@@ -2658,7 +3660,7 @@ fn evaluate_call_aware_integer<
             ))?
         }
         ExprKind::Call { .. } => {
-            evaluate_integer_const_call(context, symbol_count, tree, id, ty, constants, depth)?
+            evaluate_integer_const_call(context, tree, id, ty, constants, depth)?
         }
         ExprKind::Unary {
             operator: UnaryOperator::Negate,
@@ -2696,17 +3698,9 @@ fn evaluate_call_aware_integer<
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
             let source_type =
-                integer_expression_type(context, symbol_count, tree, operand, constants)
-                    .unwrap_or(ty);
-            let source = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                operand,
-                source_type,
-                constants,
-                depth,
-            )?;
+                integer_expression_type(context, tree, operand, constants).unwrap_or(ty);
+            let source =
+                evaluate_call_aware_integer(context, tree, operand, source_type, constants, depth)?;
             crate::expression::cast_integer(source, ty, context.target.pointer_bits())
                 .map_err(arithmetic_error)?
         }
@@ -2716,14 +3710,7 @@ fn evaluate_call_aware_integer<
             else_branch,
         } => {
             let condition = if expression_contains_call(tree, condition, 0) {
-                evaluate_call_aware_boolean(
-                    context,
-                    symbol_count,
-                    tree,
-                    condition,
-                    constants,
-                    depth,
-                )?
+                evaluate_call_aware_boolean(context, tree, condition, constants, depth)?
             } else {
                 evaluate_boolean_constant(tree, condition, constants, 0)
                     .map_err(SemanticErrorKind::Execution)?
@@ -2747,23 +3734,9 @@ fn evaluate_call_aware_integer<
                 operator,
                 BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight
             ) {
-                let right_type = integer_expression_type(
-                    context,
-                    symbol_count,
-                    tree,
-                    right,
-                    constants,
-                )
-                .unwrap_or(ty);
-                evaluate_call_aware_integer(
-                    context,
-                    symbol_count,
-                    tree,
-                    right,
-                    right_type,
-                    constants,
-                    depth,
-                )?
+                let right_type =
+                    integer_expression_type(context, tree, right, constants).unwrap_or(ty);
+                evaluate_call_aware_integer(context, tree, right, right_type, constants, depth)?
             } else {
                 recurse(right)?
             };
@@ -2784,7 +3757,7 @@ fn evaluate_call_aware_integer<
             strict,
             mixed_signedness,
         } => {
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants);
+            let base_type = integer_expression_type(context, tree, base, constants);
             let argument_type = if mixed_signedness {
                 if ty.is_signed() {
                     ty.unsigned_counterpart()
@@ -2796,7 +3769,7 @@ fn evaluate_call_aware_integer<
             };
             if base_type.is_some_and(|base_type| base_type != ty)
                 || (base_type.is_none() && ty != crate::IntegerType::I32)
-                || integer_expression_type(context, symbol_count, tree, argument, constants)
+                || integer_expression_type(context, tree, argument, constants)
                     .is_some_and(|actual| Some(actual) != argument_type)
             {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
@@ -2804,7 +3777,6 @@ fn evaluate_call_aware_integer<
             let left = recurse(base)?;
             let right = evaluate_call_aware_integer(
                 context,
-                symbol_count,
                 tree,
                 argument,
                 argument_type.ok_or_else(|| arithmetic_error(ConstEvalError::InvalidCast))?,
@@ -2875,7 +3847,7 @@ fn evaluate_call_aware_integer<
             operator,
             mixed_signedness,
         } => {
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants);
+            let base_type = integer_expression_type(context, tree, base, constants);
             let argument_type = if mixed_signedness {
                 if ty.is_signed() {
                     ty.unsigned_counterpart()
@@ -2887,7 +3859,7 @@ fn evaluate_call_aware_integer<
             };
             if base_type.is_some_and(|base_type| base_type != ty)
                 || (base_type.is_none() && ty != crate::IntegerType::I32)
-                || integer_expression_type(context, symbol_count, tree, argument, constants)
+                || integer_expression_type(context, tree, argument, constants)
                     .is_some_and(|actual| Some(actual) != argument_type)
             {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
@@ -2895,7 +3867,6 @@ fn evaluate_call_aware_integer<
             let left = recurse(base)?;
             let right = evaluate_call_aware_integer(
                 context,
-                symbol_count,
                 tree,
                 argument,
                 argument_type.ok_or_else(|| arithmetic_error(ConstEvalError::InvalidCast))?,
@@ -2916,10 +3887,10 @@ fn evaluate_call_aware_integer<
             distance,
             left,
         } => {
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants);
+            let base_type = integer_expression_type(context, tree, base, constants);
             if base_type.is_some_and(|base_type| base_type != ty)
                 || (base_type.is_none() && ty != crate::IntegerType::I32)
-                || integer_expression_type(context, symbol_count, tree, distance, constants)
+                || integer_expression_type(context, tree, distance, constants)
                     .is_some_and(|distance_type| distance_type != crate::IntegerType::U32)
             {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
@@ -2927,7 +3898,6 @@ fn evaluate_call_aware_integer<
             let value = recurse(base)?;
             let distance = evaluate_call_aware_integer(
                 context,
-                symbol_count,
                 tree,
                 distance,
                 crate::IntegerType::U32,
@@ -2943,11 +3913,11 @@ fn evaluate_call_aware_integer<
             left,
         } => {
             if ty.is_signed()
-                || integer_expression_type(context, symbol_count, tree, base, constants)
+                || integer_expression_type(context, tree, base, constants)
                     .is_some_and(|actual| actual != ty)
-                || integer_expression_type(context, symbol_count, tree, other, constants)
+                || integer_expression_type(context, tree, other, constants)
                     .is_some_and(|actual| actual != ty)
-                || integer_expression_type(context, symbol_count, tree, distance, constants)
+                || integer_expression_type(context, tree, distance, constants)
                     .is_some_and(|actual| actual != crate::IntegerType::U32)
             {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
@@ -2956,7 +3926,6 @@ fn evaluate_call_aware_integer<
             let second = recurse(other)? & signed_mask(bits);
             let distance = evaluate_call_aware_integer(
                 context,
-                symbol_count,
                 tree,
                 distance,
                 crate::IntegerType::U32,
@@ -2983,27 +3952,21 @@ fn evaluate_call_aware_integer<
                 ty.signed_counterpart()
             }
             .ok_or_else(|| arithmetic_error(ConstEvalError::InvalidCast))?;
-            if integer_expression_type(context, symbol_count, tree, base, constants)
+            if integer_expression_type(context, tree, base, constants)
                 .is_some_and(|actual| actual != source_type)
             {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
-            let value = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                base,
-                source_type,
-                constants,
-                depth,
-            )? & signed_mask(bits);
+            let value =
+                evaluate_call_aware_integer(context, tree, base, source_type, constants, depth)?
+                    & signed_mask(bits);
             sign_cast_bits(value, bits, signed, saturating, strict).map_err(arithmetic_error)?
         }
         ExprKind::IntegerWidthCast { base, target, mode } => {
             if ty != target {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
-            let source_type = integer_expression_type(context, symbol_count, tree, base, constants)
+            let source_type = integer_expression_type(context, tree, base, constants)
                 .ok_or_else(|| arithmetic_error(ConstEvalError::InvalidCast))?;
             if !source_type.supports_width_cast(target, mode) {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
@@ -3011,15 +3974,8 @@ fn evaluate_call_aware_integer<
             let source_bits = source_type
                 .bits(context.target.pointer_bits())
                 .ok_or_else(|| arithmetic_error(ConstEvalError::InvalidCast))?;
-            let value = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                base,
-                source_type,
-                constants,
-                depth,
-            )?;
+            let value =
+                evaluate_call_aware_integer(context, tree, base, source_type, constants, depth)?;
             width_cast_bits(
                 value,
                 source_bits,
@@ -3037,10 +3993,10 @@ fn evaluate_call_aware_integer<
             unbounded,
             strict,
         } => {
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants);
+            let base_type = integer_expression_type(context, tree, base, constants);
             if base_type.is_some_and(|base_type| base_type != ty)
                 || (base_type.is_none() && ty != crate::IntegerType::I32)
-                || integer_expression_type(context, symbol_count, tree, distance, constants)
+                || integer_expression_type(context, tree, distance, constants)
                     .is_some_and(|distance_type| distance_type != crate::IntegerType::U32)
             {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
@@ -3048,7 +4004,6 @@ fn evaluate_call_aware_integer<
             let value = recurse(base)?;
             let distance = evaluate_call_aware_integer(
                 context,
-                symbol_count,
                 tree,
                 distance,
                 crate::IntegerType::U32,
@@ -3065,10 +4020,10 @@ fn evaluate_call_aware_integer<
             exponent,
             mode,
         } => {
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants);
+            let base_type = integer_expression_type(context, tree, base, constants);
             if base_type.is_some_and(|base_type| base_type != ty)
                 || (base_type.is_none() && ty != crate::IntegerType::I32)
-                || integer_expression_type(context, symbol_count, tree, exponent, constants)
+                || integer_expression_type(context, tree, exponent, constants)
                     .is_some_and(|exponent_type| exponent_type != crate::IntegerType::U32)
             {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
@@ -3076,7 +4031,6 @@ fn evaluate_call_aware_integer<
             let value = recurse(base)?;
             let exponent = evaluate_call_aware_integer(
                 context,
-                symbol_count,
                 tree,
                 exponent,
                 crate::IntegerType::U32,
@@ -3095,20 +4049,13 @@ fn evaluate_call_aware_integer<
             little,
         } => {
             if ty != integer_type
-                || integer_expression_type(context, symbol_count, tree, value, constants)
+                || integer_expression_type(context, tree, value, constants)
                     .is_some_and(|actual| actual != integer_type)
             {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
-            let value = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                value,
-                integer_type,
-                constants,
-                depth,
-            )?;
+            let value =
+                evaluate_call_aware_integer(context, tree, value, integer_type, constants, depth)?;
             transform_integer_bits(
                 value,
                 bits,
@@ -3137,8 +4084,11 @@ fn evaluate_call_aware_integer<
             constant,
         } => integer_associated_constant_value(integer_type, constant, ty, context.target)
             .map_err(arithmetic_error)?,
+        ExprKind::TypeLayout { query } => {
+            type_layout_value(constants, query, ty, context.target).map_err(arithmetic_error)?
+        }
         ExprKind::IntegerBitTransform { base, transform } => {
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants);
+            let base_type = integer_expression_type(context, tree, base, constants);
             if base_type.is_some_and(|base_type| base_type != ty)
                 || (base_type.is_none() && ty != crate::IntegerType::I32)
                 || (matches!(
@@ -3192,7 +4142,7 @@ fn evaluate_call_aware_integer<
             transform_integer_bits(value, bits, transform)
         }
         ExprKind::IntegerUnsignedAbsolute { base } => {
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants)
+            let base_type = integer_expression_type(context, tree, base, constants)
                 .unwrap_or(crate::IntegerType::I32);
             if base_type.unsigned_counterpart() != Some(ty) {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
@@ -3200,15 +4150,8 @@ fn evaluate_call_aware_integer<
             let base_bits = base_type
                 .bits(context.target.pointer_bits())
                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-            let value = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                base,
-                base_type,
-                constants,
-                depth,
-            )?;
+            let value =
+                evaluate_call_aware_integer(context, tree, base, base_type, constants, depth)?;
             if value & (1_u128 << (base_bits - 1)) == 0 {
                 value
             } else {
@@ -3220,9 +4163,9 @@ fn evaluate_call_aware_integer<
             other,
             transform,
         } => {
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants)
+            let base_type = integer_expression_type(context, tree, base, constants)
                 .unwrap_or(crate::IntegerType::I32);
-            if integer_expression_type(context, symbol_count, tree, other, constants)
+            if integer_expression_type(context, tree, other, constants)
                 .is_some_and(|other_type| other_type != base_type)
                 || (matches!(
                     transform,
@@ -3245,24 +4188,10 @@ fn evaluate_call_aware_integer<
             let base_bits = base_type
                 .bits(context.target.pointer_bits())
                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-            let left = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                base,
-                base_type,
-                constants,
-                depth,
-            )?;
-            let right = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                other,
-                base_type,
-                constants,
-                depth,
-            )?;
+            let left =
+                evaluate_call_aware_integer(context, tree, base, base_type, constants, depth)?;
+            let right =
+                evaluate_call_aware_integer(context, tree, other, base_type, constants, depth)?;
             match transform {
                 crate::expression::IntegerPairTransform::Minimum => {
                     if integer_bits_less_than(right, left, base_bits, base_type.is_signed()) {
@@ -3312,43 +4241,22 @@ fn evaluate_call_aware_integer<
             minimum,
             maximum,
         } => {
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants)
+            let base_type = integer_expression_type(context, tree, base, constants)
                 .unwrap_or(crate::IntegerType::I32);
             if base_type != ty
                 || [minimum, maximum].into_iter().any(|bound| {
-                    integer_expression_type(context, symbol_count, tree, bound, constants)
+                    integer_expression_type(context, tree, bound, constants)
                         .is_some_and(|bound_type| bound_type != base_type)
                 })
             {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
-            let value = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                base,
-                base_type,
-                constants,
-                depth,
-            )?;
-            let minimum = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                minimum,
-                base_type,
-                constants,
-                depth,
-            )?;
-            let maximum = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                maximum,
-                base_type,
-                constants,
-                depth,
-            )?;
+            let value =
+                evaluate_call_aware_integer(context, tree, base, base_type, constants, depth)?;
+            let minimum =
+                evaluate_call_aware_integer(context, tree, minimum, base_type, constants, depth)?;
+            let maximum =
+                evaluate_call_aware_integer(context, tree, maximum, base_type, constants, depth)?;
             if integer_bits_less_than(maximum, minimum, bits, base_type.is_signed()) {
                 return Err(arithmetic_error(ConstEvalError::InvalidRangeBounds));
             }
@@ -3364,7 +4272,7 @@ fn evaluate_call_aware_integer<
             if ty != crate::IntegerType::U32 {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants)
+            let base_type = integer_expression_type(context, tree, base, constants)
                 .unwrap_or(crate::IntegerType::I32);
             if count == crate::expression::IntegerBitCount::Width && base_type.is_signed() {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
@@ -3372,15 +4280,8 @@ fn evaluate_call_aware_integer<
             let base_bits = base_type
                 .bits(context.target.pointer_bits())
                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-            let value = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                base,
-                base_type,
-                constants,
-                depth,
-            )?;
+            let value =
+                evaluate_call_aware_integer(context, tree, base, base_type, constants, depth)?;
             u128::from(count_integer_bits(value, base_bits, count))
         }
         ExprKind::IntegerLogarithm {
@@ -3391,36 +4292,21 @@ fn evaluate_call_aware_integer<
             if ty != crate::IntegerType::U32 {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
-            let base_type = integer_expression_type(context, symbol_count, tree, base, constants)
+            let base_type = integer_expression_type(context, tree, base, constants)
                 .unwrap_or(crate::IntegerType::I32);
             let base_bits = base_type
                 .bits(context.target.pointer_bits())
                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
             if radix.is_some_and(|radix| {
-                integer_expression_type(context, symbol_count, tree, radix, constants)
+                integer_expression_type(context, tree, radix, constants)
                     .is_some_and(|radix_type| radix_type != base_type)
             }) {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
-            let value = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                base,
-                base_type,
-                constants,
-                depth,
-            )?;
+            let value =
+                evaluate_call_aware_integer(context, tree, base, base_type, constants, depth)?;
             let radix = if let Some(radix) = radix {
-                evaluate_call_aware_integer(
-                    context,
-                    symbol_count,
-                    tree,
-                    radix,
-                    base_type,
-                    constants,
-                    depth,
-                )?
+                evaluate_call_aware_integer(context, tree, radix, base_type, constants, depth)?
             } else if binary {
                 2
             } else {
@@ -3445,30 +4331,24 @@ fn integer_expression_type<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     tree: &ExpressionTree<'_, MAX_NODES>,
     id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
 ) -> Option<crate::IntegerType> {
     match tree.expression(id)?.kind {
-        ExprKind::InlineConst { operand } => {
-            integer_expression_type(context, symbol_count, tree, operand, constants)
+        ExprKind::InlineConst { operand }
+        | ExprKind::Binary {
+            operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+            left: operand,
+            ..
+        } => integer_expression_type(context, tree, operand, constants),
+        ExprKind::Call { callee, .. } => {
+            let function = context.find_const_function(callee, constants)?;
+            function
+                .return_type
+                .and_then(|return_type| context.scalar_type_name(return_type.text))
+                .and_then(crate::IntegerType::from_name)
         }
-        ExprKind::Call { callee, .. } => context.module.items()[..symbol_count]
-            .iter()
-            .flatten()
-            .find_map(|item| match item {
-                Item::Function(function)
-                    if function.name == callee
-                        && function.constant
-                        && function.abi == crate::FunctionAbi::Rust =>
-                {
-                    function
-                        .return_type
-                        .and_then(|return_type| crate::IntegerType::from_name(return_type.text))
-                }
-                _ => None,
-            }),
         _ => expression_integer_type(tree, id, constants),
     }
 }
@@ -3479,10 +4359,9 @@ fn evaluate_call_aware_boolean<
     const MAX_PARAMETERS: usize,
 >(
     context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
-    symbol_count: usize,
     tree: &ExpressionTree<'_, MAX_NODES>,
     id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<bool, SemanticErrorKind> {
     let depth = depth.enter_expression()?;
@@ -3491,9 +4370,7 @@ fn evaluate_call_aware_boolean<
             .ok_or(SemanticErrorKind::Execution(ExecutionError::Arithmetic(
                 ConstEvalError::InvalidExpressionTree,
             )))?;
-    let recurse = |operand| {
-        evaluate_call_aware_boolean(context, symbol_count, tree, operand, constants, depth)
-    };
+    let recurse = |operand| evaluate_call_aware_boolean(context, tree, operand, constants, depth);
     match expression.kind {
         ExprKind::Bool(value) => Ok(value),
         ExprKind::Identifier(name) if constants.resolves_bool(name) => constants
@@ -3502,9 +4379,7 @@ fn evaluate_call_aware_boolean<
             .ok_or(SemanticErrorKind::Execution(
                 ExecutionError::UnknownConstant,
             )),
-        ExprKind::Call { .. } => {
-            evaluate_boolean_const_call(context, symbol_count, tree, id, constants, depth)
-        }
+        ExprKind::Call { .. } => evaluate_boolean_const_call(context, tree, id, constants, depth),
         ExprKind::InlineConst { operand } => recurse(operand),
         ExprKind::Unary {
             operator: UnaryOperator::Not,
@@ -3563,32 +4438,16 @@ fn evaluate_call_aware_boolean<
                 | BinaryOperator::GreaterEqual
         ) =>
         {
-            let left_type = integer_expression_type(context, symbol_count, tree, left, constants);
-            let right_type = integer_expression_type(context, symbol_count, tree, right, constants);
+            let left_type = integer_expression_type(context, tree, left, constants);
+            let right_type = integer_expression_type(context, tree, right, constants);
             if left_type.is_some() && right_type.is_some() && left_type != right_type {
                 return Err(SemanticErrorKind::Execution(ExecutionError::Arithmetic(
                     ConstEvalError::InvalidCast,
                 )));
             }
             let ty = left_type.or(right_type).unwrap_or(crate::IntegerType::I32);
-            let left = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                left,
-                ty,
-                constants,
-                depth,
-            )?;
-            let right = evaluate_call_aware_integer(
-                context,
-                symbol_count,
-                tree,
-                right,
-                ty,
-                constants,
-                depth,
-            )?;
+            let left = evaluate_call_aware_integer(context, tree, left, ty, constants, depth)?;
+            let right = evaluate_call_aware_integer(context, tree, right, ty, constants, depth)?;
             let ordering = if ty.is_signed() {
                 let bits = ty
                     .bits(context.target.pointer_bits())
@@ -4244,6 +5103,9 @@ fn evaluate_signed_integer<R: ConstantResolver, const MAX_NODES: usize>(
             constant,
         } => integer_associated_constant_value(integer_type, constant, ty, target)
             .map_err(ExecutionError::Arithmetic)?,
+        ExprKind::TypeLayout { query } => {
+            type_layout_value(constants, query, ty, target).map_err(ExecutionError::Arithmetic)?
+        }
         ExprKind::IntegerWrappingShift {
             base,
             distance,
@@ -4443,7 +5305,12 @@ fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usize>(
             target: crate::CastType::RawPointer { .. },
             ..
         } => None,
-        ExprKind::Unary { operand, .. } => expression_integer_type(tree, operand, constants),
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Binary {
+            operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+            left: operand,
+            ..
+        } => expression_integer_type(tree, operand, constants),
         ExprKind::Binary { left, right, .. } => expression_integer_type(tree, left, constants)
             .or_else(|| expression_integer_type(tree, right, constants)),
         ExprKind::WrappingArithmetic { base, .. } => expression_integer_type(tree, base, constants),
@@ -4470,13 +5337,8 @@ fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usize>(
         ExprKind::IntegerAssociatedConstant {
             integer_type,
             constant,
-        } => Some(
-            if constant == crate::expression::IntegerAssociatedConstant::Bits {
-                crate::IntegerType::U32
-            } else {
-                integer_type
-            },
-        ),
+        } => Some(constant.result_type(integer_type)),
+        ExprKind::TypeLayout { .. } => Some(crate::IntegerType::Usize),
         ExprKind::IntegerWrappingShift { base, .. } => {
             expression_integer_type(tree, base, constants)
         }
@@ -5281,35 +6143,32 @@ fn encode_signed(value: i128, bits: u8) -> Result<u128, ExecutionError> {
     Ok(value as u128 & signed_mask(bits))
 }
 
+fn type_layout_value<R: ConstantResolver>(
+    resolver: &R,
+    query: crate::TypeLayoutQuery<'_>,
+    expected_type: crate::IntegerType,
+    target: TargetLayout,
+) -> Result<u128, ConstEvalError> {
+    if expected_type != crate::IntegerType::Usize {
+        return Err(ConstEvalError::InvalidCast);
+    }
+    query
+        .value(resolver, target.pointer_bits())
+        .ok_or(ConstEvalError::UnknownIdentifier)
+}
+
 fn integer_associated_constant_value(
     integer_type: crate::IntegerType,
     constant: crate::expression::IntegerAssociatedConstant,
     expected_type: crate::IntegerType,
     target: TargetLayout,
 ) -> Result<u128, ConstEvalError> {
-    let bits = integer_type
-        .bits(target.pointer_bits())
-        .ok_or(ConstEvalError::InvalidCast)?;
-    let result_type = if constant == crate::expression::IntegerAssociatedConstant::Bits {
-        crate::IntegerType::U32
-    } else {
-        integer_type
-    };
-    if expected_type != result_type {
+    if expected_type != constant.result_type(integer_type) {
         return Err(ConstEvalError::InvalidCast);
     }
-    let mask = signed_mask(bits);
-    Ok(match constant {
-        crate::expression::IntegerAssociatedConstant::Minimum if integer_type.is_signed() => {
-            1u128 << (bits - 1)
-        }
-        crate::expression::IntegerAssociatedConstant::Minimum => 0,
-        crate::expression::IntegerAssociatedConstant::Maximum if integer_type.is_signed() => {
-            mask >> 1
-        }
-        crate::expression::IntegerAssociatedConstant::Maximum => mask,
-        crate::expression::IntegerAssociatedConstant::Bits => u128::from(bits),
-    })
+    constant
+        .value(integer_type, target.pointer_bits())
+        .ok_or(ConstEvalError::InvalidCast)
 }
 
 fn maximum_unsigned_value(ty: &str, target: TargetLayout) -> u128 {

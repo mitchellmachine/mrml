@@ -615,6 +615,7 @@ pub struct SourceTraitImplementationError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceTraitImplementationTable<'source> {
+    type_names: [Option<(&'source str, &'source str)>; MAX_SOURCE_TRAIT_TYPES],
     types: [Option<SourceTraitType<'source>>; MAX_SOURCE_TRAIT_TYPES],
     type_count: usize,
     implementations: TraitImplementationDatabase,
@@ -629,6 +630,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<Self, SourceTraitImplementationError> {
         let mut table = Self {
+            type_names: [None; MAX_SOURCE_TRAIT_TYPES],
             types: [None; MAX_SOURCE_TRAIT_TYPES],
             type_count: 0,
             implementations: TraitImplementationDatabase::EMPTY,
@@ -636,6 +638,49 @@ impl<'source> SourceTraitImplementationTable<'source> {
             generic_implementations: GenericTraitImplementationDatabase::EMPTY,
             generic_associated_types: GenericTraitAssociatedTypeDatabase::EMPTY,
         };
+        let mut slots = table.type_names.iter_mut();
+        for (item_index, item) in module.items().iter().enumerate() {
+            let (name, name_span, definition, target_span) = match item {
+                Some(definition @ Item::Struct(declaration)) => (
+                    declaration.name,
+                    declaration.name_span,
+                    definition,
+                    declaration.name_span,
+                ),
+                Some(definition @ Item::TypeAlias(alias)) => {
+                    (alias.name, alias.name_span, definition, alias.target.span)
+                }
+                Some(Item::UseAlias(alias)) => {
+                    let Some(definition) = module
+                        .import_targets(item_index)
+                        .type_index
+                        .and_then(|index| module.items()[index].as_ref())
+                    else {
+                        continue;
+                    };
+                    (alias.name, alias.name_span, definition, alias.target_span)
+                }
+                _ => continue,
+            };
+            let target = match definition {
+                Item::Struct(declaration) => declaration.name,
+                Item::TypeAlias(alias) => crate::semantics::resolve_module_type_name(
+                    module,
+                    alias.target.text,
+                )
+                .map_err(|_| SourceTraitImplementationError {
+                    kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
+                    span: target_span,
+                })?
+                .name(),
+                _ => continue,
+            };
+            let slot = slots.next().ok_or(SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::TooManyTypes,
+                span: name_span,
+            })?;
+            *slot = Some((name, target));
+        }
         for item in module.items().iter().flatten() {
             match item {
                 Item::TraitImplementation(implementation) => {
@@ -826,7 +871,11 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         }
                     }
                 }
-                Item::Const(_) | Item::Static(_) => {}
+                Item::Const(_)
+                | Item::Static(_)
+                | Item::UseAlias(_)
+                | Item::TypeAlias(_)
+                | Item::Struct(_) => {}
             }
         }
         let mut implementation_count = 0u32;
@@ -1490,7 +1539,19 @@ impl<'source> SourceTraitImplementationTable<'source> {
         &self.types[..self.type_count]
     }
 
+    fn canonical_type_name(&self, name: &str) -> Option<&'source str> {
+        if self.type_names[0].is_none() {
+            return None;
+        }
+        let (name, _) = crate::parser::flat_type_name(name)?;
+        self.type_names
+            .iter()
+            .flatten()
+            .find_map(|(alias, target)| (*alias == name).then_some(*target))
+    }
+
     pub fn get_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
+        let name = self.canonical_type_name(name).unwrap_or(name);
         self.types()
             .iter()
             .flatten()
@@ -1808,13 +1869,16 @@ impl<'source> SourceTraitImplementationTable<'source> {
         &mut self,
         source_type: TypeRef<'source>,
     ) -> Result<TraitTypeId, SourceTraitImplementationError> {
-        if !supported_source_trait_type(source_type.text) {
+        let name = self
+            .canonical_type_name(source_type.text)
+            .unwrap_or(source_type.text);
+        if !supported_source_trait_type(name) {
             return Err(SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
                 span: source_type.span,
             });
         }
-        if let Some(known) = self.get_type(source_type.text) {
+        if let Some(known) = self.get_type(name) {
             return Ok(known.id);
         }
         let slot = self
@@ -1827,7 +1891,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         let id = TraitTypeId::new(self.type_count as u32);
         *slot = Some(SourceTraitType {
             id,
-            name: source_type.text,
+            name,
             span: source_type.span,
         });
         self.type_count += 1;

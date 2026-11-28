@@ -97,6 +97,145 @@ stability justify adoption. Features with unclear dependencies or no MRML use
 are **DEFERRED** roadmap items even when they remain visible as upstream
 research.
 
+## Single-module imports
+
+The experimental source pipeline supports private `use self::name as alias;`
+and `use crate::name as alias;` declarations for functions, constants,
+statics, type aliases, and structs in its flat module. Each import binds in the
+namespaces of its target. A type binding can share a name with a value
+binding, and duplicate definitions are checked within each namespace.
+Functions and constants use the original declaration through either name.
+Imported structs and type aliases retain their underlying type identity.
+Tuple and unit struct imports also bind their constructor names. Imports produce
+no object symbols. Local aliases can target another import declared before
+or after them. Resolution is bounded by the item count and diagnoses cycles.
+Importing traits or shadowing primitive type names with type imports is outside
+the supported subset.
+A single-level group such as `use self::{BASE as seed, step as advance};`
+uses the same local alias rules. Each member counts toward the module item
+limit, and the group supports a trailing comma.
+External paths and unsupported import forms produce errors at the source.
+Boolean and integer constant initializers, const-helper bodies, and inline
+const blocks can read previously evaluated module constants through their
+aliases. Local bindings keep precedence. Initializers can also call
+available const helpers through aliases with the existing const, arity,
+and type checks. Calls to safe scalar const helpers resolve across the flat
+module, including declarations later than the call. The eight-call nesting
+bound applies. Module evaluation begins in source order. Scalar `const`
+initializers built from literals, value references, operators, integer casts,
+and conditionals can wait for values declared later. The worklist tracks
+references across conditional and short-circuit branches, while evaluation
+executes the selected operands and branches. All module value names in these
+scalar initializers resolve before evaluation. An unresolved value or callee
+is diagnosed at its source span even in an unselected branch. Scalar binary
+operators check known operand types, including the skipped operand of a
+short-circuit operator. A shift count has its own integer type.
+Scalar conditionals check known condition types, known types of both arms,
+and the declared result type of a top-level conditional. These checks also
+apply to skipped conditions and arms. Unsuffixed integer arms can infer
+their width from the other arm or the declaration. Deferred references use
+the declared types, cycles produce an error, and the table is in source order.
+Non-generic type aliases in the flat module can name `bool` or a primitive
+integer type, including through forward aliases and `self` or `crate`
+paths. Scalar constant and static declarations use the underlying type.
+The trait type table uses the same identity for the alias and its target.
+Scalar const helpers use the underlying type for parameter, return, and
+local binding annotations, including calls folded from an exported function.
+Explicit integer annotations on const locals require matching result types.
+Unannotated const locals infer Boolean types from visible bindings and known
+Boolean const helper results. A shift result follows the left operand type.
+Returned-local inference can supply that type without changing the count type.
+Scalar runtime signatures also use the underlying type for emitted exports
+and supported helper calls. Primitive-name shadowing and aliases inside compound type annotations
+remain unsupported.
+Scalar initializer calls check their const target, arity, and known
+argument types before evaluation, including calls in unselected branches.
+Arguments are evaluated in the caller's scope and participate in the same
+dependency worklist, including arguments of nested calls.
+Each helper body starts with the available module constants and its own
+parameters. The worklist follows supported scalar references in a helper's
+tail expression and straight-line local initializers, including nested
+calls and references in unselected branches. Each helper is visited once
+per dependency scan, and local bindings enter scope after their initializer.
+Value expressions can read a scalar module value or alias as `self::NAME`
+or `crate::NAME`. The qualifier selects the flat module's value namespace,
+including for raw identifiers and paths with trivia between tokens.
+The same qualifiers select supported scalar const and runtime helpers in
+calls. Qualified calls use the module namespace and the existing argument
+checks.
+
+In zero-argument exported functions, a supported non-const helper in a
+local initializer or tail expression selects the typed runtime emitter.
+A pure const helper can still run through constant evaluation. Inline const
+blocks retain their constant evaluation constraints.
+
+The flat source module also accepts `pub(crate)`, `pub(self)`, `pub(in crate)`,
+and `pub(in self)` on supported functions, constants, statics, and traits.
+These declarations are accessible within the module. Entry functions exported
+with `#[unsafe(no_mangle)]` require unqualified `pub`. Nested module visibility
+and visible imports are outside the current source subset.
+
+Supported functions, including `const fn`, accept `#[inline]`, `#[inline(always)]`,
+and `#[inline(never)]`. The parenthesized modes accept a trailing comma.
+The backend emits the same object bytes with these hints.
+
+Function, constant, static, and parameter names use the reserved keyword
+check shared with value imports. Raw identifiers keep their normalized
+spelling for lookup, and supported parameters can use a wildcard.
+
+For supported C ABI functions, `#[unsafe(export_name = "answer_symbol")]`
+sets the emitted PE/COFF or ELF symbol. The public frontend's `--function`
+argument selects the Rust declaration name. The selected symbol becomes the
+entry when that frontend emits an executable. Private C ABI functions can
+also export an explicit symbol. The current literal subset accepts raw and
+unescaped strings. The versioned MRML ABI retains its prescribed symbol.
+
+The flat module accepts zero-field struct declarations in the forms
+`struct Marker;`, `struct Marker();`, and `struct Marker {}`. All three
+reserve a type name that can appear in a supported trait implementation.
+The semicolon and tuple forms also reserve a constructor name in the value
+namespace. The braced form can share its name with a scalar value declaration.
+This support covers declarations with ordinary or raw identifiers. Named and
+tuple structs can declare up to eight fields. Field types include integers,
+`bool`, `char`, local type aliases, and other supported structs.
+Direct struct fields can refer to declarations later in the same module.
+The compiler identifies fields that make a struct recursively contain itself
+by value and reports the field type that closes the cycle. A type alias to a
+local struct retains the original struct identity in fields and trait
+implementations, including through a local import of the alias. Named field
+identifiers must be unique. The parser accepts the flat visibility forms on
+fields and preserves their source order and type spans. Generic structs
+and runtime construction remain outside this subset.
+
+Both `core::mem::size_of::<T>()` and `::core::mem::size_of::<T>()` yield
+a byte size as `usize` for primitive integers, `bool`, `char`, and the unit type
+`()`. Pointer-sized integer queries use the target pointer width.
+The same form accepts an array of primitive integers with an unsuffixed
+or `usize` length literal. The result is the element size times the
+length, checked against the target's maximum object size.
+Constant initializers and ordinary native expressions use the same value
+and result type. A type argument can name a local alias of a supported
+integer or Boolean type, or a zero-field struct, including imported names.
+Names resolve in the type namespace even when a value shares the spelling.
+Module initializers validate these type arguments in all branches.
+A local type or trait name `core` shadows the relative path. The absolute
+path still selects the external crate. On the native x86-64 targets,
+`#[repr(C)]` struct sizes include field alignment and trailing padding.
+Supported fields include integers, `bool`, `char`, empty structs, and other
+`#[repr(C)]` structs in the local module. Type aliases preserve these layouts.
+Both path forms of `align_of::<T>()` return the hosted x86-64 ABI alignment
+as `usize`. An integer array keeps its element alignment even at length zero.
+The relative and absolute forms of `core::mem::offset_of!` return `usize`
+offsets for named fields and canonical tuple indices in supported
+`#[repr(C)]` structs. A field path can reach into nested C structs.
+`repr(align(N))` supplies a minimum struct alignment for C layouts and
+zero-field structs. The compiler combines split or repeated alignment
+hints by taking the largest value. The hint affects trailing padding and
+the placement of a struct used as a field.
+A struct field can have an array type with a literal `usize` length and
+a supported scalar or local struct element type. The C layout uses the
+element's padded size as its stride and preserves its alignment at length zero.
+
 ## Post-Rust-2024 gap analysis
 
 The following classifications describe the current compiler, not the upstream
@@ -106,7 +245,7 @@ language as a whole.
 | --- | --- | --- |
 | Rust 2024 semantic changes | **PARTIAL** | The workspace uses edition 2024; the parser accepts required unsafe attributes such as `#[unsafe(no_mangle)]` and a bounded unsafe-function/raw-pointer subset. General edition migration rules, unsafe extern/item rules, temporary lifetime changes, and complete 2024 pattern ergonomics are not implemented. |
 | Versioned MRML ABI | **PARTIAL** | The parser recognizes the exact shared-source `#[mrml_abi::export(version = 1)]` facade on an ordinary public function and records a distinct central `FunctionAbi::MrmlV1` identity with an unmangled export name. Unknown versions, duplicates, malformed fields, private/const/naked uses, and explicit-ABI mixing fail closed. A bounded classifier, x86-64 layout, and central System V/Windows call plan define the initial scalar and borrowed-view subset. Machine-code lowering executes one-word parameters/returns, two-word slice/string parameters and returns, and a bounded `u128`/`i128` subset through that plan, with exact dated-rustc differential evidence across register, stack, and direct `rax`/`rdx` return locations. Wide identity, narrowing, widening, same-width casts, closed literals, typed named constants, and bounded typed `const fn` calls with nested calls, checked arithmetic, bitwise operations, shifts with independently typed distances, lazy conditions and sequences, inline const blocks, same-width casts, and multiple typed parameters are covered alongside unary bitwise inversion, checked and strict negation, signed absolute/strict-absolute/unsigned-absolute values, matching-type bitwise binary expressions, checked matching-type addition/subtraction/multiplication, checked binary shifts plus wrapping/strict/unbounded shift methods, signed/unsigned division/remainder, wrapping addition/subtraction/multiplication/division/remainder/negation/absolute value, saturating addition/subtraction/negation/absolute value, rotations, next-power operations, byte-order conversion, bit reversal and isolation, bit-width and population/leading/trailing counts, power-of-two/multiple/sign predicates through explicit scalar casts, equality/inequality, signed/unsigned ordering, lazy conditional values, block sequences, discarded values, bounded inlined helper calls, and typed locals with whole-value, checked arithmetic, shifts, and bitwise assignment; other wide expressions remain fail-closed. Unsupported types, zero-word parameters, linker, dynamic-loader, cross-language, and physical-hardware evidence remain absent. See `docs/compiler/MRML_ABI_V1.md`. |
-| Let chains | **NOT IMPLEMENTED** | Boolean short-circuit expressions exist, but `if let`/`while let` chains and their pattern scopes do not. |
+| Let chains | **PARTIALLY IMPLEMENTED** | Scalar literal patterns in the supported `if let` and `while let` conditions compose with Boolean clauses through short-circuit conjunction. Pattern bindings and destructuring remain unsupported. |
 | Async closures | **NOT IMPLEMENTED** | There is no async/await, generator, future, or async-closure lowering. |
 | Modern borrowing / Polonius | **PARTIAL** | References, explicit and expected-type implicit reborrow ancestry, return coercion-site reborrows, mutable pointee operations, bounded ownership/place/effect facts, fixed-point definite-initialization, direct shared/mutable-loan conflicts, and bounded intermediate-ancestor invalidation across the supported statement/loop CFG exist. Conditional expressions retain bounded program points and canonical nested/sequential edges. General indirect loan identity, regions/outlives reasoning, and complete Polonius-compatible analysis remain unimplemented. |
 | Next-generation trait solving | **PARTIAL** | Method-like built-ins remain recognized directly. Allocation-free goals distinguish concrete types, universe-aware inference variables, explicit bounded universal/existential binders, and rigid placeholders. Exact existential goals recover universe-aware substitutions from exact implementation selection. Flat generic and where-clause existential selection use a bounded symbolic unifier to retain concrete constraints and inference equality classes; one fixed root state recursively composes exact, generic, clause, and projection-equality premises. A 64-entry clause database and 16-frame solver separately prove concrete or skolemized implemented-trait premises. Exact and generic associated values normalize bounded projections after implementation proof; generic values may recursively project through a separate 16-frame visited stack. Bounded existential conjunctions compose implemented-trait and projection-equality predicates in one inference state, deferring and retrying ambiguous predicates after other predicates refine that state. Projection-aware existential and concrete proof evaluate projection premises on clauses and generic implementations, including nested projection proof, while legacy environment-free proof entry points fail closed. Rigid proof checks concrete and placeholder-bearing projection predicates, preserves placeholder identity through generic associated values and nested projections, and recursively proves the selected implementation's trait/projection premises under the existing proof and projection bounds. A 64-node acyclic term arena represents projection-bearing goals under both existential and universal top-level binders; universal instantiation creates a fresh placeholder universe before rigid normalization and proof. Universally bound projection-equality predicates and bounded mixed implemented/projection conjunctions use the same premise-aware rigid normalizer and exact placeholder comparison. Fixed nested universal prefixes advance one universe per binder level, retain level-local placeholder identities, and bound both levels and total parameters. A bounded branch forest assigns independent prefixes disjoint universe segments while globally capping branches, predicates, and binder levels. A fixed 64-trait classification enables opt-in coinductive success only when every goal in a repeated rigid cycle is classified coinductive; rigid projection premises remain mandatory before that cycle may succeed, including within nested universal branch forests. In existential proof, the current substitution is reapplied to every cycle goal and coinduction requires every variable to be resolved to a rigid term. An unresolved classified cycle can be deferred within the existing eight-predicate scheduler while a projection equality refines the state, but returns `Cycle` if no sibling makes progress. Ordinary, mixed, and projection-normalization cycles remain explicit. A coherent 64-entry generic-implementation table rejects flat-head overlap, selects one stable implementation for concrete or rigid queries, and recursively proves instantiated premises while preserving placeholder universes. Symmetric admission checks reject exact/generic overlap in either insertion order. The canonical parser accepts bounded traits with positional type parameters and trailing concrete nominal defaults, supertraits, associated types with flat `Self`/parameter/concrete or projection-valued defaults, and up to eight declaration requirements over flat implemented-trait or projection-equality predicates, including implemented-trait bounds and positional-or-mixed associated bindings desugared from declaration type parameters or explicit declaration `where` bounds; unconditional exact facts; concrete and generic conditional implementations with up to eight implemented-trait or projection-equality premises, including implemented-trait bounds and zero-positional-parameter associated bindings desugared from implementation type parameters; concrete projection obligations; flat generic heads whose parameters occur as complete self or argument positions; and projection-valued generic or exact associated types with flat self/argument positions. Declaration requirements substitute `Self`, complete declaration parameters, and concrete nominal types into every exact, generic, or conditional implementation clause; projection requirements resolve stable source-order-independent associated-type identity and substitute their expected type through the same bounded path. Conditional concrete heads, requirement-bearing exact heads, and exact projection-valued implementations lower as zero-parameter clauses and share exact/generic coherence, recursive projection-aware proof, and generic associated-value normalization. Direct supertraits with `Self`, complete child-parameter, concrete nominal arguments, or positional/mixed associated bindings lower as deduplicated inherited premises on generic and conditional implementations; exact child facts instantiate the same indexed arguments while validating generic or conditional parents through the projection-aware proof environment. Distinct instantiations of one parent trait remain separate required goals, while an exact duplicate requirement—including omitted versus explicitly written default arguments—is rejected. Arbitrary nested parameter constructors, inference in source signatures, parameter-dependent or compound defaults, lifetime/const parameters, compound supertrait arguments, compound associated defaults, associated bounds/generics, general projection types, methods, negative/unsafe/default implementations, inferred operation obligations, higher-ranked or `?Sized` supertraits, specialization, general answer composition, and candidate backtracking remain absent. |
@@ -212,8 +351,9 @@ Local and access facts now live in a standalone fixed-capacity
 code state. Before the prologue is emitted, a bounded analysis pass types the
 supported leading straight-line local-declaration prefix and assigns each named
 binding its stable ID, mutability, type, and translated declaration span. The
-pass mirrors the emitter's complete supported declaration order: pre-loop top-
-level statements, each parsed loop, then post-loop top-level statements. Within
+pass mirrors the emitter by visiting each top-level statement in source order,
+including local declarations and assignments between loops. The parser also
+preserves a final value-yielding loop expression after statement loops. Within
 a loop it retains direct loop locals, copies the active loop environment for
 nested-loop and conditional-arm actions, and restores the outer environment for
 the next loop. The fact-ID sequence remains monotonic across every discarded
@@ -2512,6 +2652,134 @@ coverage accepts the same direct conditional return. Windows and Arch each
 passed 650 unit, 1 component, 10 conformance, and 349 replacement tests (1,010
 total). Byte/raw-byte/C strings, literal pooling, larger data or relocation
 capacities, and general static data remain outside this checkpoint.
+
+### Unsuffixed negative literals with a typed operand
+
+Constant IR retains the magnitude of a directly negated unsuffixed integer
+literal until a comparison or a checked arithmetic operation can use the
+other operand's concrete type. The signed range check validates the literal
+before evaluation, including for target-sized `isize`. Unsigned operands reject
+negation, including `-0`. If neither operand supplies an integer type, a
+comparison with a directly negated unsuffixed literal uses the Rust default
+`i32`. Both values must fit that type.
+
+A declared integer return type or explicit integer local type also supplies
+this context when the result of constant IR evaluation is a negative literal.
+This checks standalone literals and selected branch results, including signed
+minima. IR-backed unsigned constant and const helper results reject `-0`.
+
+In a const function, a direct tail reference can supply the declared integer
+return type to an unannotated integer literal initializer. The constraint
+follows direct local aliases using the binding visible at each initializer.
+Assignments use the resulting width, and conflicting concrete literal or
+declared types produce an error.
+
+A module constant initializer evaluated through integer IR checks its result
+against the declared integer type when the value already has an integer or
+Boolean type. An explicit cast can supply the declared result type. Matching
+typed results retain their existing bit representation. Character literals
+carry their `char` type through IR evaluation. Character comparisons use
+Unicode scalar ordering, and an integer initializer can use a character
+through an explicit cast. Byte literals carry `u8`.
+Constant IR Boolean instructions reject known integer and character operands
+when evaluating a condition, logical operand, or Boolean negation. Untyped
+resolver inputs remain available to the standalone IR interface.
+
+### Typed integer comparisons in constant IR
+
+A constant integer comparison uses the concrete integer type supplied by
+either operand. An unsuffixed operand must fit that type, including the
+target width for `usize` and `isize`. The range check applies to both operand
+orders and to equality and ordering.
+
+### Checked typed integer arithmetic in constant IR
+
+The constant IR uses the concrete operand type for integer addition,
+subtraction, multiplication, division, and remainder. A fitting nonnegative
+literal without a suffix can take the other operand's type. The result carries
+its width into later operations and casts. Mixing explicit integer types or
+exceeding the result type's range causes an error. An out-of-range positive
+integer literal fails at its source span. The directly negated signed minimum
+remains valid. Signed division rounds toward zero, and a nonzero remainder
+keeps the dividend's sign. Division and remainder reject a zero divisor and
+a signed minimum with a divisor of `-1`.
+
+A declared integer type flows into nested checked arithmetic in supported
+constant IR results. Each intermediate operation checks the declared width
+before a later operation can change its value. A conditional result supplies
+the type to both value branches. An explicit cast sets the result type after
+its operand has been evaluated.
+
+Constant division and remainder with a directly negated unsuffixed literal
+default to `i32` when neither operand supplies an integer type. The default
+has the same 32-bit range on both target pointer widths. An explicit or
+declared integer type takes precedence.
+
+A constant right shift retains the left operand's type. It extends the sign
+for signed values and shifts in zeros for unsigned values. A declared result
+type can supply the left operand's type. A nonnegative unsuffixed shift
+retains its original operand and distance bounds until a surrounding
+comparison, arithmetic operation, or const-helper parameter supplies an
+integer type. In the constant function path, a typed assignment or an
+annotated local alias can also supply that type. A shift without a supplied
+type uses the fixed `i32` range. The distance may have its own integer type and must be nonnegative and
+smaller than the left operand's width, including the target width for
+`isize` and `usize`.
+
+In a constant function body, a direct comparison with a known integer
+operand can supply the type of an earlier unannotated local initializer.
+The constraint follows plain local aliases and uses the binding visible
+at the comparison. Conflicting concrete types cause a type mismatch.
+Comparisons can supply this context in the return expression or a later
+local initializer.
+
+Integer casts in constant IR first interpret integer values using the source
+type's width and signedness, including the target width of `isize` and `usize`.
+This preserves sign extension when widening negative values from primitive
+associated constants, named constants, and const helpers to either signed or
+unsigned integers.
+
+A direct unsuffixed integer literal in a cast takes the target integer type.
+This includes directly negated literals. The inferred type checks the literal's
+range and rejects unsigned negation, including `-0`. An explicit literal
+suffix keeps its own type and permits conversions such as `256u16 as u8`.
+
+### Constant Boolean negation
+
+The constant IR retains Boolean types on literals, declared constants,
+const helper results, comparisons, and short-circuit results. Bitwise
+operations on two Boolean operands also retain the type. Negating these
+values produces a Boolean result suitable for conditions, comparisons, and
+integer casts. The expression evaluator uses the existing constant resolver
+to identify Boolean declarations and calls through nested expressions.
+
+### Const helpers under the public compiler stack budget
+
+The x86-64 frontend completes body classification before entering constant
+or typed runtime emission. Constant helper evaluation therefore runs without
+the classification and typed runtime body storage in its caller's stack frame.
+Direct scalar helpers, nested helper calls, and helpers with a local statement
+compile through the debug driver within the configured 32 MiB stack budget.
+
+### Constant integer inversion
+
+Constant IR retains the operand type of explicitly suffixed integers and byte
+literals. Bitwise `!` uses that width for the result, including the target
+width for `usize` and `isize`. Integer `BITS` constants carry `u32`, and the
+same inversion rule handles typed named constants and integer casts. The
+expression evaluator shares the width rule for operands it can resolve.
+Direct character operands and out-of-range suffixed literal operands fail
+at the operand. Boolean negation uses its existing path.
+
+### Direct string and byte-string literal queries
+
+The experimental runtime emitter supports direct literal length and emptiness
+queries on cooked and raw strings and byte strings, including
+`str` literals viewed through `.as_bytes()`. It uses the existing bounded
+decoder to validate escapes, normalize source CRLF, and count the decoded
+bytes. These queries require no read-only object entry or relocation for the
+receiver. The existing 1,024-byte decode capacity applies. This checkpoint
+covers runtime expressions and local initializers.
 
 ### Direct conditional string-literal return checkpoint
 

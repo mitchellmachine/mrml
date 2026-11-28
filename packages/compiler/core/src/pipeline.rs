@@ -1,4 +1,4 @@
-use crate::semantics::evaluate_scalar_const_function;
+use crate::semantics::{evaluate_scalar_const_function, resolve_module_scalar_type_name};
 use crate::{
     CodegenErrorKind, CodegenOptions, ConstantResolver, ConstantTable, Item, Module, ObjectError,
     ObjectFile, ParseErrorKind, Parser, SemanticErrorKind, SourceTraitDeclarationError,
@@ -26,22 +26,60 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     ConstantResolver for PipelineResolver<'_, '_, MAX_CONSTANTS, MAX_ITEMS, MAX_PARAMETERS>
 {
     fn resolve(&self, name: &str) -> Option<u128> {
-        self.constants.resolve(name)
+        self.constants.resolve(self.module.value_name(name)?)
     }
 
     fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
-        self.constants.resolve_type(name)
+        self.constants.resolve_type(self.module.value_name(name)?)
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        crate::semantics::resolve_module_type_size(
+            self.module,
+            name,
+            self.target.for_pointer_bits(pointer_bits)?,
+        )
+    }
+
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        crate::semantics::resolve_module_type_alignment(
+            self.module,
+            name,
+            self.target.for_pointer_bits(pointer_bits)?,
+        )
+    }
+
+    fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
+        crate::semantics::resolve_module_field_offset(
+            self.module,
+            name,
+            fields,
+            self.target.for_pointer_bits(pointer_bits)?,
+        )
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        self.module.resolves_external_core()
     }
 
     fn resolves_bool(&self, name: &str) -> bool {
-        self.constants.resolves_bool(name)
+        self.module
+            .value_name(name)
+            .is_some_and(|name| self.constants.resolves_bool(name))
     }
 
     fn resolve_call(&self, name: &str, arguments: &[u128]) -> Option<u128> {
-        evaluate_scalar_const_function(self.module, self.constants, self.target, name, arguments)
+        evaluate_scalar_const_function(
+            self.module,
+            self.constants,
+            self.target,
+            self.module.value_name(name)?,
+            arguments,
+        )
     }
 
     fn resolve_call_type(&self, name: &str, argument_count: usize) -> Option<crate::IntegerType> {
+        let name = self.module.value_name(name)?;
         self.module
             .items()
             .iter()
@@ -50,12 +88,16 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                 Item::Function(function)
                     if function.name == name
                         && function.constant
+                        && !function.unsafe_function
                         && function.abi == crate::FunctionAbi::Rust
                         && function.parameter_count() == argument_count =>
                 {
                     function
                         .return_type
-                        .and_then(|return_type| crate::IntegerType::from_name(return_type.text))
+                        .and_then(|return_type| {
+                            resolve_module_scalar_type_name(self.module, return_type.text).ok()
+                        })
+                        .and_then(crate::IntegerType::from_name)
                 }
                 _ => None,
             })
@@ -67,6 +109,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         argument_count: usize,
         parameter_index: usize,
     ) -> Option<crate::IntegerType> {
+        let name = self.module.value_name(name)?;
         self.module
             .items()
             .iter()
@@ -75,6 +118,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                 Item::Function(function)
                     if function.name == name
                         && function.constant
+                        && !function.unsafe_function
                         && function.abi == crate::FunctionAbi::Rust
                         && function.parameter_count() == argument_count =>
                 {
@@ -83,20 +127,29 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                         .get(parameter_index)
                         .copied()
                         .flatten()
-                        .and_then(|parameter| crate::IntegerType::from_name(parameter.ty.text))
+                        .and_then(|parameter| {
+                            resolve_module_scalar_type_name(self.module, parameter.ty.text).ok()
+                        })
+                        .and_then(crate::IntegerType::from_name)
                 }
                 _ => None,
             })
     }
 
     fn call_resolves_bool(&self, name: &str, argument_count: usize) -> bool {
+        let Some(name) = self.module.value_name(name) else {
+            return false;
+        };
         self.module.items().iter().flatten().any(|item| {
             matches!(item, Item::Function(function)
                 if function.name == name
                     && function.constant
+                    && !function.unsafe_function
                     && function.abi == crate::FunctionAbi::Rust
                     && function.parameter_count() == argument_count
-                    && function.return_type.is_some_and(|return_type| return_type.text == "bool"))
+                    && function.return_type.and_then(|return_type| {
+                        resolve_module_scalar_type_name(self.module, return_type.text).ok()
+                    }) == Some("bool"))
         })
     }
 
@@ -108,6 +161,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         if argument_count > CALL_PARAMETERS {
             return None;
         }
+        let name = self.module.value_name(name)?;
         let function = self
             .module
             .items()
@@ -125,13 +179,14 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                 }
                 _ => None,
             })?;
-        let return_type = function
+        let return_type_name = function
             .return_type
-            .map_or(Some(crate::ScalarType::Unit), |ty| scalar_type(ty.text))?;
-        let return_type_name = function.return_type.map_or("()", |ty| ty.text);
+            .map_or("()", |ty| runtime_type_name(self.module, ty.text));
+        let return_type = crate::ScalarType::from_name(return_type_name)?;
         let mut parameters = [None; CALL_PARAMETERS];
         for (index, parameter) in function.parameters().iter().flatten().enumerate() {
-            let ty = scalar_type(parameter.ty.text)?;
+            let ty =
+                crate::ScalarType::from_name(runtime_type_name(self.module, parameter.ty.text))?;
             if ty == crate::ScalarType::Never {
                 return None;
             }
@@ -151,8 +206,11 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     }
 }
 
-fn scalar_type(name: &str) -> Option<crate::ScalarType> {
-    crate::ScalarType::from_name(name)
+fn runtime_type_name<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &'source str,
+) -> &'source str {
+    resolve_module_scalar_type_name(module, name).unwrap_or(name)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,6 +240,62 @@ pub struct CompileError {
 impl CompileError {
     pub const fn message(&self) -> &'static str {
         match self.kind {
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedScalarTypeAlias) => {
+                "expected a simple type alias with a non-primitive name"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
+                "import requires `use self::name as alias;` or `use crate::name as alias;`"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedUseSeparator) => {
+                "expected `,` or `}` after an import alias"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedVisibilityScope) => {
+                "expected `crate` or `self` as the visibility scope in the root module"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedVisibilityDelimiter) => {
+                "expected `)` after the root visibility scope"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidInlineMode) => {
+                "expected one inline mode, `always` or `never`"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::InlineRequiresFunction) => {
+                "`#[inline]` requires a function declaration"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::InlineOnNakedFunction) => {
+                "`#[inline]` is incompatible with `#[unsafe(naked)]`"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidExportName) => {
+                "expected `export_name = \"name\"` with a nonempty raw or unescaped string"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExportNameRequiresFunction) => {
+                "`export_name` requires a supported function declaration"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ConflictingExportName) => {
+                "conflicting export name attributes"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedIdentifier) => "expected an identifier",
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedSemicolon) => "expected `;`",
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedStructFieldColon) => {
+                "expected `:` after the struct field name"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedStructFieldSeparator) => {
+                "expected a comma between struct fields"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedStructRepresentation) => {
+                "expected `C` or `align(N)` in the supported repr attribute"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidRepresentationAlignment) => {
+                "expected an unsuffixed power-of-two alignment from 1 to 2^29"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::RepresentationRequiresStruct) => {
+                "the supported repr attribute requires a struct declaration"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateStructField) => {
+                "struct field name already declared"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyStructFields) => {
+                "struct declaration exceeds the supported field count"
+            }
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",
@@ -192,6 +306,89 @@ impl CompileError {
             | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
                 crate::ExpressionErrorKind::InvalidIntegerRadixPrefix,
             )) => "use a lowercase integer base prefix: `0x`, `0o`, or `0b`",
+            CompileErrorKind::Semantic(SemanticErrorKind::Execution(
+                crate::ExecutionError::BooleanOperandTypeMismatch,
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::Execution(
+                crate::ExecutionError::BooleanOperandTypeMismatch,
+            )) => "conditions and logical operands must have type `bool`",
+            CompileErrorKind::Semantic(SemanticErrorKind::Execution(
+                crate::ExecutionError::IntegerResultTypeMismatch,
+            )) => {
+                "constant result must match the declared integer type. Use an explicit cast to convert it"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition) => {
+                "name already defined in this namespace"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
+                "expected a local function, constant, static, type alias, or struct as import target"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::PrimitiveTypeImportShadow) => {
+                "importing a type under a primitive type name is unsupported"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::CyclicImport) => {
+                "cycle in local import aliases"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedSizeOfType) => {
+                "unknown or unsupported type in size_of"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedAlignOfType) => {
+                "unknown or unsupported type in align_of"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedOffsetOfField) => {
+                "unknown field or unsupported struct layout in offset_of"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ShadowedCoreLayoutPath) => {
+                "local type name `core` shadows this path. Use `::core` for the external crate"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType) => {
+                "unknown or unsupported struct field type"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::RecursiveStructFieldType) => {
+                "recursive struct field would give the type infinite size"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnknownScalarTypeAliasTarget) => {
+                "unknown local type alias target"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedConstantType) => {
+                "constant type is outside the supported scalar subset"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::CyclicTypeAlias) => {
+                "cycle in local type aliases"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::CyclicConstant) => {
+                "cycle in module constant dependencies"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnresolvedConstantName) => {
+                "unresolved module value in scalar constant"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ExpectedBooleanOperand) => {
+                "expected a Boolean operand in scalar constant"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ExpectedBooleanCondition) => {
+                "expected a Boolean condition in scalar constant"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ExpectedIntegerBinaryOperand) => {
+                "expected an integer binary operand in scalar constant"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::IncompatibleScalarBinaryOperands) => {
+                "incompatible scalar binary operands"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ConditionalConstantTypeMismatch) => {
+                "incompatible branch types in scalar constant"
+            }
+            CompileErrorKind::Semantic(
+                SemanticErrorKind::ConditionalConstantResultTypeMismatch,
+            ) => "conditional result type does not match the constant declaration",
+            CompileErrorKind::Semantic(SemanticErrorKind::InvalidScalarConstCallTarget) => {
+                "expected a supported const function in scalar constant"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstCallArityMismatch) => {
+                "incorrect number of arguments for scalar const call"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstCallArgumentTypeMismatch) => {
+                "scalar const call argument type does not match the parameter"
+            }
             CompileErrorKind::Semantic(_) => "semantic analysis failed",
             CompileErrorKind::TraitDeclaration(_) => "trait declaration admission failed",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
@@ -256,6 +453,33 @@ pub fn compile_source_function_with_options<
     target: TargetLayout,
     options: CodegenOptions,
 ) -> Result<ObjectFile<MAX_OBJECT_BYTES>, CompileError> {
+    compile_source_function_with_symbol::<
+        MAX_OBJECT_BYTES,
+        MAX_CODE_BYTES,
+        MAX_ITEMS,
+        MAX_PARAMETERS,
+        MAX_CONSTANTS,
+        MAX_EXPRESSION_NODES,
+    >(source, function_name, format, target, options)
+    .map(|(object, _)| object)
+}
+
+/// Compiles the selected Rust function and returns its emitted object symbol.
+pub fn compile_source_function_with_symbol<
+    'source,
+    const MAX_OBJECT_BYTES: usize,
+    const MAX_CODE_BYTES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    source: &'source str,
+    function_name: &str,
+    format: ObjectFormat,
+    target: TargetLayout,
+    options: CodegenOptions,
+) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
     let module = Parser::new(source)
         .parse_module::<MAX_ITEMS, MAX_PARAMETERS>()
         .map_err(|error| CompileError {
@@ -309,6 +533,7 @@ pub fn compile_source_function_with_options<
         constants: &constants,
         target,
     };
+    let symbol = function.object_symbol();
     let object = if function.naked {
         let mut relocations = [X86_64PcRelativeRelocation {
             offset: 0,
@@ -337,26 +562,28 @@ pub fn compile_source_function_with_options<
             relocation_count += 1;
         }
         match (format, relocation_count) {
-            (ObjectFormat::Elf64, 0) => emit_elf64_x86_64(function.name, &output.code),
-            (ObjectFormat::Coff, 0) => emit_x86_64_coff(function.name, &output.code),
+            (ObjectFormat::Elf64, 0) => emit_elf64_x86_64(symbol, &output.code),
+            (ObjectFormat::Coff, 0) => emit_x86_64_coff(symbol, &output.code),
             (ObjectFormat::Elf64, count) => emit_elf64_x86_64_with_relocations(
-                function.name,
+                symbol,
                 &output.code,
                 &relocations[..count],
             ),
             (ObjectFormat::Coff, count) => emit_x86_64_coff_with_relocations(
-                function.name,
+                symbol,
                 &output.code,
                 &relocations[..count],
             ),
         }
     } else {
+        let mut runtime_function = *function;
+        runtime_function.map_signature_type_names(|name| runtime_type_name(&module, name));
         let output = compile_x86_64_runtime_function_with_options::<
             _,
             MAX_CODE_BYTES,
             MAX_PARAMETERS,
             MAX_EXPRESSION_NODES,
-        >(function, &resolver, abi, options)
+        >(&runtime_function, &resolver, abi, options)
         .map_err(|error| CompileError {
             kind: CompileErrorKind::Codegen(error.kind),
             span: Some(error.span),
@@ -373,26 +600,27 @@ pub fn compile_source_function_with_options<
         }
         let relocation_count = output.readonly_relocations().len();
         match (format, relocation_count) {
-            (ObjectFormat::Elf64, 0) => emit_elf64_x86_64(function.name, &output.code),
-            (ObjectFormat::Coff, 0) => emit_x86_64_coff(function.name, &output.code),
+            (ObjectFormat::Elf64, 0) => emit_elf64_x86_64(symbol, &output.code),
+            (ObjectFormat::Coff, 0) => emit_x86_64_coff(symbol, &output.code),
             (ObjectFormat::Elf64, count) => emit_elf64_x86_64_with_readonly_data(
-                function.name,
+                symbol,
                 &output.code,
                 output.readonly_data(),
                 &relocations[..count],
             ),
             (ObjectFormat::Coff, count) => emit_x86_64_coff_with_readonly_data(
-                function.name,
+                symbol,
                 &output.code,
                 output.readonly_data(),
                 &relocations[..count],
             ),
         }
     };
-    object.map_err(|error| CompileError {
+    let object = object.map_err(|error| CompileError {
         kind: CompileErrorKind::Object(error),
         span: Some(function.name_span),
-    })
+    })?;
+    Ok((object, symbol))
 }
 
 #[cfg(test)]
@@ -440,6 +668,338 @@ mod tests {
     }
 
     #[test]
+    fn resolves_root_qualified_values_through_the_module() {
+        const PLAIN: &str = "const r#type: i32 = 42; use self::r#type as answer; \
+            const RESULT: i32 = answer; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer_entry() -> i32 { RESULT }";
+        const QUALIFIED: &str = "const r#type: i32 = 42; use self::r#type as answer; \
+            const RESULT: i32 = crate /* scope */ :: answer; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer_entry() -> i32 { self::RESULT }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let expected = compile(PLAIN, "answer_entry", format).unwrap();
+            let actual = compile(QUALIFIED, "answer_entry", format).unwrap();
+            assert_eq!(actual.bytes(), expected.bytes());
+        }
+        for source in [
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { let value = 42; crate::value }",
+            "const r#type: i32 = 42; #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { self::type }",
+        ] {
+            assert!(compile(source, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
+    fn resolves_root_qualified_helper_calls_without_local_capture() {
+        const PLAIN: &str = "const RESULT: i32 = compute(); \
+            const fn compute() -> i32 { advance(41) } \
+            const fn advance(value: i32) -> i32 { value + 1 } \
+            fn identity(value: i32) -> i32 { value } use self::identity as finish; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { finish(RESULT) }";
+        const QUALIFIED: &str = "const RESULT: i32 = crate::compute(); \
+            const fn compute() -> i32 { let advance = 0; crate::advance(41) } \
+            const fn advance(value: i32) -> i32 { value + 1 } \
+            fn identity(value: i32) -> i32 { value } use self::identity as finish; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { self::finish(RESULT) }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let expected = compile(PLAIN, "answer", format).unwrap();
+            let actual = compile(QUALIFIED, "answer", format).unwrap();
+            assert_eq!(actual.bytes(), expected.bytes());
+        }
+
+        let source = "const VALUE: i32 = 42; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { self::VALUE() }";
+        assert!(compile(source, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn scalar_alias_signatures_preserve_runtime_object_bytes() {
+        const PLAIN: &str = "fn choose(flag: bool, value: u16) -> u16 { if flag { value } else { 0 } } \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { choose(true, 42u16) as i32 }";
+        const ALIASED: &str = "type Flag = bool; type Word = u16; type ExitCode = i32; \
+            fn choose(flag: Flag, value: crate::Word) -> Word { if flag { value } else { 0 } } \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> self::ExitCode { choose(true, 42u16) as i32 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let expected = compile(PLAIN, "answer", format).unwrap();
+            let actual = compile(ALIASED, "answer", format).unwrap();
+            assert_eq!(actual.bytes(), expected.bytes());
+        }
+
+        let source = "type Word = u16; fn read(value: Word) -> Word { value } \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { read(42u32) as i32 }";
+        assert!(compile(source, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn inline_hints_preserve_supported_function_object_bytes() {
+        const PLAIN: &str = "fn add_one(value: i32) -> i32 { value + 1 } \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
+        const BARE: &str = "#[inline] fn add_one(value: i32) -> i32 { value + 1 } \
+            #[inline] #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
+        const MODES: &str = "#[inline(always,)] fn add_one(value: i32) -> i32 { value + 1 } \
+            #[inline(r#never)] #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let expected = compile(PLAIN, "answer", format).unwrap();
+            for source in [BARE, MODES] {
+                let actual = compile(source, "answer", format).unwrap();
+                assert_eq!(actual.bytes(), expected.bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_export_names_select_the_object_symbol() {
+        const CONTROL: &str =
+            "#[unsafe(no_mangle)] pub extern \"C\" fn ordinary_answer() -> i32 { 42 }";
+        const PUBLIC: &str =
+            "#[unsafe(export_name = \"ordinary_answer\")] pub extern \"C\" fn source() -> i32 { 42 }";
+        const PRIVATE: &str = r##"
+            #[unsafe(export_name = r#"ordinary_answer"#)]
+            extern "C" fn source() -> i32 { 42 }
+        "##;
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "ordinary_answer", format).unwrap();
+            for source in [PUBLIC, PRIVATE] {
+                let (object, symbol) =
+                    compile_source_function_with_symbol::<1024, 256, 8, 4, 8, 32>(
+                        source,
+                        "source",
+                        format,
+                        TargetLayout::X86_64,
+                        CodegenOptions::CHECKED,
+                    )
+                    .unwrap();
+                assert_eq!(symbol, "ordinary_answer");
+                assert_eq!(object.bytes(), control.bytes());
+                assert_eq!(
+                    compile(source, symbol, format).unwrap_err().kind,
+                    CompileErrorKind::FunctionNotFound
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_field_structs_reserve_their_rust_namespaces() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const NOMINAL: &str = concat!(
+            "struct Marker; trait Tagged {} impl Tagged for Marker {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        const BRACED: &str = concat!(
+            "struct Marker {} const Marker: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { Marker }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "answer", format).unwrap();
+            for source in [NOMINAL, BRACED] {
+                let object = compile(source, "answer", format).unwrap();
+                assert_eq!(object.bytes(), control.bytes(), "{source}");
+            }
+        }
+        for source in [
+            "struct Marker; type Marker = i32;",
+            "struct Marker; const Marker: i32 = 42;",
+            "struct Marker(); const Marker: i32 = 42;",
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition)
+            );
+            assert_eq!(error.span.unwrap().start, source.rfind("Marker").unwrap());
+        }
+    }
+
+    #[test]
+    fn scalar_struct_field_types_resolve_through_the_module() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const NAMED: &str = concat!(
+            "struct Reading { value: self::Word, tag: char } ",
+            "type Base = u16; use self::Base as Word; const Reading: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { Reading }",
+        );
+        const TUPLE: &str = concat!(
+            "struct Pair(u16, bool); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "answer", format).unwrap();
+            for source in [NAMED, TUPLE] {
+                assert_eq!(
+                    compile(source, "answer", format).unwrap().bytes(),
+                    control.bytes()
+                );
+            }
+        }
+        const UNKNOWN: &str = "struct Reading { value: Missing }";
+        let error = compile(UNKNOWN, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&UNKNOWN[span.start..span.end], "Missing");
+    }
+
+    #[test]
+    fn nested_struct_fields_require_finite_types() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const FORWARD: &str = concat!(
+            "struct Outer { leaf: crate::Leaf } struct Leaf { tag: char } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        const SHARED: &str = concat!(
+            "struct Pair(Marker, Marker); struct Marker; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "answer", format).unwrap();
+            for source in [FORWARD, SHARED] {
+                assert_eq!(
+                    compile(source, "answer", format).unwrap().bytes(),
+                    control.bytes()
+                );
+            }
+        }
+        for (source, name) in [
+            ("struct Node { next: Node }", "Node"),
+            ("struct Left(Right); struct Right { left: Left }", "Left"),
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::RecursiveStructFieldType)
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], name);
+            assert_eq!(span.start, source.rfind(name).unwrap());
+        }
+    }
+
+    #[test]
+    fn local_struct_aliases_preserve_nominal_type_identity() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const ALIASED: &str = concat!(
+            "struct Pack(Member); struct r#type; type Name = self::r#type; ",
+            "use crate::Name as Member; trait Tagged {} impl Tagged for Member {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(ALIASED, "answer", format).unwrap().bytes(),
+                compile(CONTROL, "answer", format).unwrap().bytes()
+            );
+        }
+
+        const OVERLAP: &str = concat!(
+            "struct r#type; type Name = r#type; trait Tagged {} ",
+            "impl Tagged for r#type {} impl Tagged for Name {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(OVERLAP, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            CompileErrorKind::TraitImplementation(error)
+                if error.kind
+                    == crate::SourceTraitImplementationErrorKind::Goal(
+                        crate::TraitGoalError::OverlappingImplementation
+                    )
+        ));
+
+        for (source, expected) in [
+            (
+                "type Alias = Node; struct Node { next: Alias }",
+                SemanticErrorKind::RecursiveStructFieldType,
+            ),
+            (
+                "struct Leaf; type Alias = Leaf; const VALUE: Alias = 42;",
+                SemanticErrorKind::UnsupportedConstantType,
+            ),
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Semantic(expected));
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], "Alias");
+        }
+    }
+
+    #[test]
+    fn struct_imports_keep_type_and_constructor_names() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const BRACED: &str = concat!(
+            "struct Label { code: u8 } const VALUE: i32 = 42; ",
+            "use self::Label as Tag; use self::VALUE as Tag; ",
+            "struct Holder { label: Tag } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { Tag }",
+        );
+        const FORWARD: &str = concat!(
+            "use crate::Middle as Tail; use self::Marker as Middle; ",
+            "struct Holder(Tail); struct Marker; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "answer", format).unwrap();
+            for source in [BRACED, FORWARD] {
+                assert_eq!(
+                    compile(source, "answer", format).unwrap().bytes(),
+                    control.bytes()
+                );
+            }
+        }
+
+        for source in [
+            "struct Marker; use self::Marker as Tag; const Tag: i32 = 42;",
+            "struct Marker(); use self::Marker as Tag; const Tag: i32 = 42;",
+            "struct Label {} use self::Label as Tag; type Tag = u8;",
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition)
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], "Tag");
+        }
+
+        let constructor_value = concat!(
+            "struct Marker; use self::Marker as Tag; ",
+            "const VALUE: i32 = if false { Tag } else { 42 };",
+        );
+        let error = compile(constructor_value, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::UnresolvedConstantName)
+        );
+
+        const OVERLAP: &str = concat!(
+            "struct r#type; use self::r#type as Tag; trait Tagged {} ",
+            "impl Tagged for r#type {} impl Tagged for Tag {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(OVERLAP, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            CompileErrorKind::TraitImplementation(error)
+                if error.kind
+                    == crate::SourceTraitImplementationErrorKind::Goal(
+                        crate::TraitGoalError::OverlappingImplementation
+                    )
+        ));
+    }
+
+    #[test]
+    fn integer_size_of_reaches_native_runtime_expressions() {
+        const SOURCE: &str = concat!(
+            "fn seed(value: i32) -> i32 { value } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+            "let delta = seed(26); ::core::mem::size_of::<u128>() as i32 + delta }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert!(compile(SOURCE, "answer", format).is_ok());
+        }
+    }
+
+    #[test]
     fn no_std_crate_header_preserves_scalar_object_bytes() {
         const FUNCTION: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
         const NO_STD_SOURCE: &str =
@@ -449,6 +1009,303 @@ mod tests {
             let no_std = compile(NO_STD_SOURCE, "answer", format).unwrap();
             assert_eq!(no_std.bytes(), baseline.bytes());
         }
+    }
+
+    #[test]
+    fn module_use_aliases_resolve_without_changing_object_symbols() {
+        let direct = concat!(
+            "const BASE: i32 = 40; fn add_step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { return add_step(BASE); }",
+        );
+        let aliases = concat!(
+            "use self::BASE as r#type; use crate::add_step as lift; ",
+            "const BASE: i32 = 40; fn add_step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { return lift(r#type); }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(direct, "answer", format).unwrap().bytes(),
+                compile(aliases, "answer", format).unwrap().bytes(),
+            );
+            assert_eq!(
+                compile(aliases, "lift", format).unwrap_err().kind,
+                CompileErrorKind::FunctionNotFound,
+            );
+        }
+
+        let missing = concat!(
+            "use self::ABSENT as SEED; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(missing, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&missing[span.start..span.end], "ABSENT");
+        assert_eq!(
+            compile(
+                concat!(
+                    "use self::BASE as BASE; const BASE: i32 = 40; ",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+                ),
+                "answer",
+                ObjectFormat::Elf64,
+            )
+            .unwrap_err()
+            .kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition),
+        );
+        let external = concat!(
+            "use core::ops::Deref; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(external, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&external[span.start..span.end], "core");
+    }
+
+    #[test]
+    fn typed_const_evaluation_can_read_imported_module_values() {
+        let sources = [
+            concat!(
+                "use self::BASE as SEED; const BASE: i32 = 84; ",
+                "const VALUE: i32 = const { SEED >> 1 }; ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+            ),
+            concat!(
+                "use self::BASE as SEED; const BASE: i32 = 40; ",
+                "const fn build(value: i32) -> i32 { SEED + value } ",
+                "const VALUE: i32 = build(2); ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+            ),
+        ];
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(control, "answer", format).unwrap();
+            for source in sources {
+                let object = compile(source, "answer", format).unwrap();
+                assert_eq!(object.bytes(), control.bytes(), "{source}");
+            }
+        }
+        let invalid_capture = concat!(
+            "use self::BASE as SEED; const BASE: i32 = 40; ",
+            "const fn build(value: i32) -> i32 { const { SEED + value } } ",
+            "const VALUE: i32 = build(2); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        assert!(compile(invalid_capture, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn constant_initializers_can_call_imported_const_helpers() {
+        let sources = [
+            concat!(
+                "use crate::step as make; use self::make as build; ",
+                "const fn step(value: i32) -> i32 { value + 2 } ",
+                "const VALUE: i32 = build(40); ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+            ),
+            concat!(
+                "use self::identity as check; const fn identity(value: bool) -> bool { value } ",
+                "const FLAG: bool = check(true); ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+                "{ if FLAG { 42 } else { 0 } }",
+            ),
+        ];
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(control, "answer", format).unwrap();
+            for source in sources {
+                let object = compile(source, "answer", format).unwrap();
+                assert_eq!(object.bytes(), control.bytes(), "{source}");
+            }
+        }
+        let shadowed = concat!(
+            "use self::step as make; const fn step(value: i32) -> i32 { value + 2 } ",
+            "const fn inner(make: i32) -> i32 { make(40) } const VALUE: i32 = inner(1); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        assert!(compile(shadowed, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn scalar_constant_initializers_can_read_imported_values() {
+        let sources = [
+            concat!(
+                "use self::BASE as SEED; use crate::SEED as SECOND; ",
+                "const BASE: i32 = 40; const VALUE: i32 = SECOND + 2; ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+            ),
+            concat!(
+                "use self::BASE as SEED; const BASE: u8 = 40; const VALUE: u8 = SEED + 2; ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE as i32 }",
+            ),
+            concat!(
+                "use self::BASE as SEED; const BASE: bool = true; const FLAG: bool = SEED; ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+                "{ if FLAG { 42 } else { 0 } }",
+            ),
+        ];
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(control, "answer", format).unwrap();
+            for source in sources {
+                let object = compile(source, "answer", format).unwrap();
+                assert_eq!(object.bytes(), control.bytes(), "{source}");
+            }
+        }
+        let mismatched = concat!(
+            "use self::BASE as SEED; const BASE: i32 = 40; const VALUE: i8 = SEED + 2; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE as i32 }",
+        );
+        assert!(compile(mismatched, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn chained_module_imports_resolve_forward_and_reject_cycles() {
+        let source = concat!(
+            "use crate::MIDDLE as FINAL; use self::BASE as MIDDLE; const BASE: i32 = 40; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { FINAL + 2 }",
+        );
+        let direct = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(source, "answer", format).unwrap().bytes(),
+                compile(direct, "answer", format).unwrap().bytes(),
+            );
+        }
+        for (source, kind) in [
+            (
+                concat!(
+                    "use self::SECOND as FIRST; use crate::FIRST as SECOND; ",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+                ),
+                SemanticErrorKind::CyclicImport,
+            ),
+            (
+                concat!(
+                    "use self::SAME as SAME; ",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+                ),
+                SemanticErrorKind::CyclicImport,
+            ),
+            (
+                concat!(
+                    "use crate::MIDDLE as FINAL; use self::MISSING as MIDDLE; ",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+                ),
+                SemanticErrorKind::UnknownUseTarget,
+            ),
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Semantic(kind));
+        }
+    }
+
+    #[test]
+    fn scalar_type_imports_resolve_independently_of_values() {
+        macro_rules! with_export {
+            ($declarations:literal $(,)?) => {
+                concat!(
+                    $declarations,
+                    " #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT as i32 }",
+                )
+            };
+        }
+        let sources = [
+            with_export!(
+                "use crate::Middle as Final; use self::Origin as Middle; type Origin = u16; \
+                const RESULT: self::Final = 42;",
+            ),
+            with_export!(
+                "type Origin = u16; const Origin: u16 = 42; use self::Origin as Word; \
+                const RESULT: Word = Word;",
+            ),
+            with_export!(
+                "type Origin = u16; const BASE: u16 = 42; \
+                use self::BASE as Word; use crate::Origin as Word; \
+                const RESULT: Word = Word;",
+            ),
+            with_export!(
+                "type Origin = u16; use crate::Origin as Word; const Word: u16 = 42; \
+                const RESULT: Word = Word;",
+            ),
+            with_export!("type r#type = u16; use crate::r#type as Word; const RESULT: self::Word = 42;"),
+        ];
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let direct = compile(with_export!("const RESULT: u16 = 42;"), "answer", format).unwrap();
+            for source in sources {
+                let actual = compile(source, "answer", format).unwrap();
+                assert_eq!(actual.bytes(), direct.bytes(), "{source}");
+            }
+        }
+        for (source, kind, token) in [
+            (
+                with_export!("type Origin = u16; type Word = u32; use self::Origin as Word;"),
+                SemanticErrorKind::DuplicateDefinition,
+                "Word",
+            ),
+            (
+                with_export!("use self::u16 as Word;"),
+                SemanticErrorKind::UnknownUseTarget,
+                "u16",
+            ),
+            (
+                with_export!("type Origin = u16; use self::Origin as u8;"),
+                SemanticErrorKind::PrimitiveTypeImportShadow,
+                "u8",
+            ),
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Semantic(kind), "{source}");
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], token);
+        }
+    }
+
+    #[test]
+    fn source_helpers_work_in_tail_calls_and_local_initializers() {
+        for source in [
+            concat!(
+                "fn add_step(value: i32) -> i32 { value + 2 } ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_step(40) }",
+            ),
+            concat!(
+                "use self::add_step as lift; fn add_step(value: i32) -> i32 { value + 2 } ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+                "{ let result: i32 = lift(40); result }",
+            ),
+        ] {
+            for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+                assert!(compile(source, "answer", format).is_ok(), "{source}");
+            }
+        }
+        let inline_const = concat!(
+            "fn add_step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "{ const { add_step(40) } }",
+        );
+        assert!(compile(inline_const, "answer", ObjectFormat::Elf64).is_err());
+
+        let const_call = concat!(
+            "const fn add_step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_step(40) }",
+        );
+        let literal = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        assert_eq!(
+            compile(const_call, "answer", ObjectFormat::Elf64)
+                .unwrap()
+                .bytes(),
+            compile(literal, "answer", ObjectFormat::Elf64)
+                .unwrap()
+                .bytes(),
+        );
     }
 
     #[test]
@@ -786,6 +1643,52 @@ mod tests {
                     error.kind,
                     CompileErrorKind::Codegen(CodegenErrorKind::RuntimeExpressionUnsupported)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_value_identifiers_reach_both_object_formats() {
+        for (name, source) in [
+            (
+                "gen",
+                r#"#[unsafe(no_mangle)] pub extern "C" fn r#gen() -> i32 { 42 }"#,
+            ),
+            (
+                "probe",
+                r#"fn r#gen(r#type: i32) -> i32 { r#type + 2 }
+                #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { return r#gen(40); }"#,
+            ),
+            (
+                "probe",
+                r#"const r#type: i32 = 40;
+                #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                    let mut r#answer: i32 = r#type;
+                    answer += 2;
+                    r#answer
+                }"#,
+            ),
+            (
+                "probe",
+                r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                    let r#true: i32 = 42;
+                    r#true
+                }"#,
+            ),
+        ] {
+            for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+                compile_wide(source, name, format).unwrap();
+            }
+        }
+
+        for source in [
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { let gen: i32 = 42; gen }"#,
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { let r#gen: i32 = 42; gen }"#,
+            r#"const VALUE: i32 = 42; const r#VALUE: i32 = 0;
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 { VALUE }"#,
+        ] {
+            for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+                assert!(compile_wide(source, "probe", format).is_err());
             }
         }
     }

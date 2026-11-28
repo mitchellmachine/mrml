@@ -124,6 +124,154 @@ mod tests {
     }
 
     #[test]
+    fn rejects_inline_hints_on_nonfunctions_and_unknown_arguments() {
+        for (source, kind, token) in [
+            (
+                "#[inline] const VALUE: i32 = 42;",
+                ParseErrorKind::InlineRequiresFunction,
+                "inline",
+            ),
+            (
+                "#[inline] use self::VALUE as ANSWER;",
+                ParseErrorKind::InlineRequiresFunction,
+                "inline",
+            ),
+            (
+                "#[inline(quick)] fn add_one() {}",
+                ParseErrorKind::InvalidInlineMode,
+                "quick",
+            ),
+            (
+                "#[inline(always, never)] fn add_one() {}",
+                ParseErrorKind::InvalidInlineMode,
+                "never",
+            ),
+            (
+                "#[inline()] fn add_one() {}",
+                ParseErrorKind::InvalidInlineMode,
+                ")",
+            ),
+            (
+                "#[inline(never)] const VALUE: i32 = 42;",
+                ParseErrorKind::InlineRequiresFunction,
+                "inline",
+            ),
+            (
+                "#[unsafe(naked)] #[inline] pub unsafe extern \"C\" fn marker() {}",
+                ParseErrorKind::InlineOnNakedFunction,
+                "inline",
+            ),
+            (
+                "#[inline] #[unsafe(naked)] pub unsafe extern \"C\" fn marker() {}",
+                ParseErrorKind::InlineOnNakedFunction,
+                "inline",
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 0>().unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], token);
+        }
+    }
+
+    #[test]
+    fn parses_root_visibility_without_promoting_items_to_public() {
+        let source = "pub(crate) fn step() {} pub(self) const SEED: i32 = 42; \
+                      pub(in crate) static BASE: i32 = 41; pub(in self) trait Shape {}";
+        let module: TestModule<'_> = Parser::new(source).parse_module().unwrap();
+        let [
+            Some(Item::Function(step)),
+            Some(Item::Const(seed)),
+            Some(Item::Static(base)),
+            Some(Item::Trait(shape)),
+        ] = module.items()
+        else {
+            panic!("expected four restricted items");
+        };
+        assert!(!step.public);
+        assert!(!seed.public);
+        assert!(!base.public);
+        assert!(!shape.public);
+        assert_eq!(
+            [step.name, seed.name, base.name, shape.name],
+            ["step", "SEED", "BASE", "Shape"]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_unsupported_root_visibility() {
+        for (source, kind, token) in [
+            (
+                "pub(package) fn step() {}",
+                ParseErrorKind::UnsupportedVisibilityScope,
+                "package",
+            ),
+            (
+                "pub(super) const SEED: i32 = 42;",
+                ParseErrorKind::UnsupportedVisibilityScope,
+                "super",
+            ),
+            (
+                "pub(crate fn step() {}",
+                ParseErrorKind::ExpectedVisibilityDelimiter,
+                "fn",
+            ),
+            (
+                "pub(in crate::sub) fn step() {}",
+                ParseErrorKind::ExpectedVisibilityDelimiter,
+                "::",
+            ),
+            (
+                "pub(self) impl Shape for i32 {}",
+                ParseErrorKind::ExpectedItem,
+                "impl",
+            ),
+            (
+                "pub(crate) use self::step as next;",
+                ParseErrorKind::UnsupportedUsePath,
+                "use",
+            ),
+            (
+                "#[mrml_abi::export(version = 1)] pub(crate) fn step() {}",
+                ParseErrorKind::UnsupportedAttribute,
+                "fn",
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 0>().unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], token);
+        }
+    }
+
+    #[test]
+    fn value_names_reserve_keywords_and_accept_raw_identifiers() {
+        for (source, keyword) in [
+            ("fn match() {}", "match"),
+            ("const abstract: i32 = 1;", "abstract"),
+            ("static async: i32 = 1;", "async"),
+            ("fn ignore(await: i32) {}", "await"),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::ExpectedIdentifier);
+            assert_eq!(&source[error.span.start..error.span.end], keyword);
+        }
+
+        let source = "fn r#match(_: i32) {} const r#type: i32 = 42; fn union() {}";
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let [
+            Some(Item::Function(raw)),
+            Some(Item::Const(value)),
+            Some(Item::Function(weak)),
+        ] = module.items()
+        else {
+            panic!("expected the two functions and a constant");
+        };
+        assert_eq!(raw.name, "match");
+        assert_eq!(raw.parameters()[0].unwrap().name, "_");
+        assert_eq!(value.name, "type");
+        assert_eq!(weak.name, "union");
+    }
+
+    #[test]
     fn parses_bounded_marker_trait_declarations() {
         let source = "pub trait Sendable {} trait Local { /* marker */ }";
         let module: TestModule<'_> = Parser::new(source).parse_module().unwrap();
@@ -791,10 +939,20 @@ mod tests {
 
     #[test]
     fn rejects_unknown_attributes_and_abis() {
-        let attribute = Parser::new("#[unsafe(export_name)] fn answer() {}")
+        let attribute = Parser::new("#[unsafe(unrecognized)] fn answer() {}")
             .parse_module::<2, 2>()
             .unwrap_err();
         assert_eq!(attribute.kind, ParseErrorKind::UnsupportedAttribute);
+
+        const MISSING: &str = "#[unsafe(export_name)] fn answer() {}";
+        let missing = Parser::new(MISSING).parse_module::<2, 2>().unwrap_err();
+        assert_eq!(missing.kind, ParseErrorKind::InvalidExportName);
+        assert_eq!(&MISSING[missing.span.start..missing.span.end], ")");
+
+        const NON_STRING: &str = "#[unsafe(export_name = 17)] fn answer() {}";
+        let non_string = Parser::new(NON_STRING).parse_module::<2, 2>().unwrap_err();
+        assert_eq!(non_string.kind, ParseErrorKind::InvalidExportName);
+        assert_eq!(&NON_STRING[non_string.span.start..non_string.span.end], "17");
         let abi = Parser::new("extern \"system\" fn answer() {}")
             .parse_module::<2, 2>()
             .unwrap_err();
@@ -2355,20 +2513,95 @@ mod tests {
     }
 
     #[test]
+    fn parses_zero_field_struct_declarations() {
+        const SOURCE: &str =
+            "pub struct Marker; struct Empty {} pub(crate) struct r#type();";
+        let module = Parser::new(SOURCE).parse_module::<3, 1>().unwrap();
+        assert_eq!(module.item_count(), 3);
+        for (item, (name, source_name, public, has_value_constructor)) in
+            module.items().iter().zip([
+                ("Marker", "Marker", true, true),
+                ("Empty", "Empty", false, false),
+                ("type", "r#type", false, true),
+            ])
+        {
+            let Some(Item::Struct(declaration)) = item else {
+                panic!("expected a struct declaration");
+            };
+            assert_eq!(declaration.name, name);
+            assert_eq!(declaration.public, public);
+            assert_eq!(declaration.has_value_constructor, has_value_constructor);
+            let span = declaration.name_span;
+            assert_eq!(&SOURCE[span.start..span.end], source_name);
+        }
+        let missing = Parser::new("struct Marker()")
+            .parse_module::<1, 1>()
+            .unwrap_err();
+        assert_eq!(missing.kind, ParseErrorKind::ExpectedSemicolon);
+    }
+
+    #[test]
+    fn parses_struct_fields_and_locates_field_errors() {
+        const SOURCE: &str = concat!(
+            "pub struct Named { pub r#type: u16, pub(crate) ready: bool, } ",
+            "struct Pair(pub u16, char,);",
+        );
+        let module = Parser::new(SOURCE).parse_module::<2, 1>().unwrap();
+        let [Some(Item::Struct(named)), Some(Item::Struct(tuple))] = module.items() else {
+            panic!("expected named and tuple declarations");
+        };
+        assert_eq!(named.fields().len(), 2);
+        let field = named.fields()[0].unwrap();
+        assert!(field.public);
+        assert_eq!(field.name, Some("type"));
+        let span = field.name_span.unwrap();
+        assert_eq!(&SOURCE[span.start..span.end], "r#type");
+        assert_eq!(field.ty.text, "u16");
+        let restricted = named.fields()[1].unwrap();
+        assert!(!restricted.public);
+        assert_eq!(restricted.ty.text, "bool");
+        assert_eq!(tuple.fields().len(), 2);
+        let positional = tuple.fields()[1].unwrap();
+        assert!(positional.name.is_none());
+        assert_eq!(positional.ty.text, "char");
+
+        for (source, kind, token) in [
+            (
+                "struct Named { value: u8, r#value: u16 }",
+                ParseErrorKind::DuplicateStructField,
+                "r#value",
+            ),
+            (
+                "struct Named { value u16 }",
+                ParseErrorKind::ExpectedStructFieldColon,
+                "u16",
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], token);
+        }
+        let overflow = Parser::new("struct Many(u8,u8,u8,u8,u8,u8,u8,u8,u16);")
+            .parse_module::<1, 1>()
+            .unwrap_err();
+        assert_eq!(overflow.kind, ParseErrorKind::TooManyStructFields);
+    }
+
+    #[test]
     fn locates_unsupported_struct_and_enum_headers() {
         for (source, kind, header) in [
             (
-                "struct Point;",
+                "struct Point<T>;",
                 ParseErrorKind::UnsupportedStructDeclaration,
                 "struct Point",
             ),
             (
-                "pub struct Pair(u8, u8);",
+                "pub struct Pair<T>(T, T);",
                 ParseErrorKind::UnsupportedStructDeclaration,
                 "struct Pair",
             ),
             (
-                "struct Point { x: u8 }",
+                "struct Point<T> { x: T }",
                 ParseErrorKind::UnsupportedStructDeclaration,
                 "struct Point",
             ),
@@ -2408,11 +2641,41 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_items_and_missing_types() {
+    fn grouped_use_aliases_share_the_module_item_bound() {
+        let source = "use self::{BASE as first, helper as second,}; use crate::{};";
+        let module = Parser::new(source).parse_module::<3, 2>().unwrap();
+        assert_eq!(module.item_count(), 2);
+        for (item, (target, name)) in module
+            .items()
+            .iter()
+            .zip([("BASE", "first"), ("helper", "second")])
+        {
+            let Some(Item::UseAlias(alias)) = item else {
+                panic!("expected import alias");
+            };
+            assert_eq!(alias.target, target);
+            assert_eq!(alias.name, name);
+            assert_eq!(&source[alias.name_span.start..alias.name_span.end], name);
+        }
+        let error = Parser::new(source).parse_module::<1, 2>().unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::TooManyItems);
+        assert_eq!(&source[error.span.start..error.span.end], "helper");
+
+        let missing_comma = "use self::{BASE as first helper as second};";
+        let error = Parser::new(missing_comma)
+            .parse_module::<2, 2>()
+            .unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::ExpectedUseSeparator);
+        assert_eq!(&missing_comma[error.span.start..error.span.end], "helper");
+    }
+
+    #[test]
+    fn rejects_unsupported_import_paths_and_missing_types() {
         let item = Parser::new("use module::Value;")
             .parse_module::<2, 2>()
             .unwrap_err();
-        assert_eq!(item.kind, ParseErrorKind::ExpectedItem);
+        assert_eq!(item.kind, ParseErrorKind::UnsupportedUsePath);
+        assert_eq!(item.span, Span { start: 4, end: 10 });
         let ty = Parser::new("fn f(value:) {}")
             .parse_module::<2, 2>()
             .unwrap_err();

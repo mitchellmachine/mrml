@@ -1,4 +1,5 @@
 use crate::expression::MAX_CALL_ARGUMENTS;
+use crate::ir::lower_expression_with_expected_integer;
 use crate::{
     ConstantResolver, ExecutionError, ExprKind, ExpressionErrorKind, Function, FunctionAbi,
     IrErrorKind, LoopOperation, ParseErrorKind, Span, lower_expression,
@@ -198,6 +199,205 @@ struct ConstantLocal<'source> {
     value: u128,
     ty: crate::IntegerType,
     mutable: bool,
+    has_inferred_shift_type: bool,
+}
+
+fn annotated_constant_alias_types<const MAX_LOCALS: usize>(
+    body: &crate::FunctionBody<'_, MAX_LOCALS>,
+) -> [Option<crate::IntegerType>; MAX_LOCALS] {
+    let mut types = [None; MAX_LOCALS];
+    let locals = body.locals();
+    for (index, binding) in locals.iter().enumerate().rev() {
+        let Some(binding) = binding else { continue };
+        let Some(ty) = binding
+            .ty
+            .and_then(|ty| crate::IntegerType::from_name(ty.text))
+            .or(types[index])
+        else {
+            continue;
+        };
+        let Ok(initializer) = binding.parse_initializer::<1>() else {
+            continue;
+        };
+        let Some(ExprKind::Identifier(name)) = initializer
+            .expression(initializer.root())
+            .map(|expression| expression.kind)
+        else {
+            continue;
+        };
+        if let Some(source) = locals[..index]
+            .iter()
+            .rposition(|local| local.is_some_and(|local| local.name == name))
+        {
+            types[source] = Some(ty);
+        }
+    }
+    types
+}
+
+struct ConstantComparisonTypes<'state, 'source, R> {
+    outer: &'state R,
+    locals: &'state [Option<crate::LocalBinding<'source>>],
+    origins: &'state [usize],
+    known: &'state [Option<crate::IntegerType>],
+}
+
+impl<R: ConstantResolver> ConstantComparisonTypes<'_, '_, R> {
+    fn local_origin(&self, name: &str) -> Option<usize> {
+        self.locals
+            .iter()
+            .rposition(|local| local.is_some_and(|local| local.name == name))
+            .map(|index| self.origins[index])
+    }
+
+    fn collect<const MAX_NODES: usize>(
+        &self,
+        tree: &crate::ExpressionTree<'_, MAX_NODES>,
+        inferred: &mut [Option<crate::IntegerType>],
+    ) -> Result<(), Span> {
+        // Closures and inline const blocks have their own binding contexts.
+        if tree.nodes().iter().flatten().any(|expression| {
+            matches!(
+                expression.kind,
+                ExprKind::Closure { .. } | ExprKind::InlineConst { .. }
+            )
+        }) {
+            return Ok(());
+        }
+        for expression in tree.nodes().iter().flatten() {
+            let ExprKind::Binary {
+                operator:
+                    crate::BinaryOperator::Equal
+                    | crate::BinaryOperator::NotEqual
+                    | crate::BinaryOperator::Less
+                    | crate::BinaryOperator::LessEqual
+                    | crate::BinaryOperator::Greater
+                    | crate::BinaryOperator::GreaterEqual,
+                left,
+                right,
+            } = expression.kind
+            else {
+                continue;
+            };
+            for (local, peer) in [(left, right), (right, left)] {
+                let Some(ExprKind::Identifier(name)) =
+                    tree.expression(local).map(|operand| operand.kind)
+                else {
+                    continue;
+                };
+                let (Some(origin), Some(ty)) = (
+                    self.local_origin(name),
+                    tree.resolved_integer_type(peer, self, 0),
+                ) else {
+                    continue;
+                };
+                if self.known[origin]
+                    .or(inferred[origin])
+                    .is_some_and(|existing| existing != ty)
+                {
+                    return Err(expression.span);
+                }
+                inferred[origin] = Some(ty);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: ConstantResolver> ConstantResolver for ConstantComparisonTypes<'_, '_, R> {
+    fn resolve(&self, name: &str) -> Option<u128> {
+        self.outer.resolve(name)
+    }
+
+    fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
+        match self.local_origin(name) {
+            Some(origin) => self.known[origin],
+            None => self.outer.resolve_type(name),
+        }
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_type_size(name, pointer_bits)
+    }
+
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_type_alignment(name, pointer_bits)
+    }
+
+    fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_field_offset(name, fields, pointer_bits)
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        self.outer.resolves_external_core()
+    }
+
+    fn resolve_call_type(&self, name: &str, argument_count: usize) -> Option<crate::IntegerType> {
+        self.outer.resolve_call_type(name, argument_count)
+    }
+}
+
+fn compared_constant_local_types<
+    R: ConstantResolver,
+    const MAX_LOCALS: usize,
+    const MAX_NODES: usize,
+>(
+    body: &crate::FunctionBody<'_, MAX_LOCALS>,
+    resolver: &R,
+) -> Result<[Option<crate::IntegerType>; MAX_LOCALS], Span> {
+    let locals = body.locals();
+    let mut origins = [0; MAX_LOCALS];
+    let mut known = [None; MAX_LOCALS];
+    let mut inferred = [None; MAX_LOCALS];
+
+    for (index, binding) in locals.iter().enumerate() {
+        origins[index] = index;
+        let Some(binding) = binding else { continue };
+        let Ok(tree) = binding.parse_initializer::<MAX_NODES>() else {
+            continue;
+        };
+        let context = ConstantComparisonTypes {
+            outer: resolver,
+            locals: &locals[..index],
+            origins: &origins,
+            known: &known,
+        };
+        context
+            .collect(&tree, &mut inferred)
+            .map_err(|span| translate_span(binding.initializer_span.start, span))?;
+        let origin = match tree
+            .expression(tree.root())
+            .map(|expression| expression.kind)
+        {
+            Some(ExprKind::Identifier(name)) => context.local_origin(name).unwrap_or(index),
+            _ => index,
+        };
+        let ty = binding
+            .ty
+            .and_then(|ty| crate::IntegerType::from_name(ty.text))
+            .or_else(|| tree.resolved_integer_type(tree.root(), &context, 0));
+        origins[index] = origin;
+        if let Some(ty) = ty {
+            if inferred[origin].is_some_and(|existing| existing != ty) {
+                return Err(binding.name_span);
+            }
+            known[origin] = known[origin].or(Some(ty));
+        }
+    }
+
+    if let Ok(tree) = body.parse_tail::<MAX_NODES>() {
+        let context = ConstantComparisonTypes {
+            outer: resolver,
+            locals,
+            origins: &origins,
+            known: &known,
+        };
+        context
+            .collect(&tree, &mut inferred)
+            .map_err(|span| translate_span(body.tail_span.start, span))?;
+    }
+
+    Ok(origins.map(|origin| inferred[origin]))
 }
 
 struct LocalResolver<'values, 'source, R, const MAX_LOCALS: usize> {
@@ -227,6 +427,22 @@ impl<R: ConstantResolver, const MAX_LOCALS: usize> ConstantResolver
             .find(|value| value.name == name)
             .map(|value| value.ty)
             .or_else(|| self.outer.resolve_type(name))
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_type_size(name, pointer_bits)
+    }
+
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_type_alignment(name, pointer_bits)
+    }
+
+    fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_field_offset(name, fields, pointer_bits)
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        self.outer.resolves_external_core()
     }
 
     fn resolves_bool(&self, name: &str) -> bool {
@@ -270,8 +486,7 @@ pub struct CodegenError {
     pub span: Span,
 }
 
-// The scalar constant IR does not carry the types needed for all comparisons
-// after a character cast. Use the typed emitter for these expressions.
+// Character casts need the typed emitter for operand checks and comparisons.
 fn require_scalar_constant_casts<
     R: ConstantResolver,
     const MAX_PARAMETERS: usize,
@@ -283,13 +498,21 @@ fn require_scalar_constant_casts<
     source_start: usize,
 ) -> Result<(), CodegenError> {
     for expression in tree.nodes().iter().flatten() {
-        if let ExprKind::Cast {
-            operand,
-            target: crate::CastType::Integer(_),
-        } = expression.kind
-            && runtime_expression_type(function, resolver, tree, operand, 1)
-                == Ok(RuntimeExpressionType::Char)
-        {
+        let needs_runtime = match expression.kind {
+            ExprKind::Cast {
+                target: crate::CastType::Char,
+                ..
+            } => true,
+            ExprKind::Cast {
+                operand,
+                target: crate::CastType::Integer(_),
+            } => {
+                runtime_expression_type(function, resolver, tree, operand, 1)
+                    == Ok(RuntimeExpressionType::Char)
+            }
+            _ => false,
+        };
+        if needs_runtime {
             return Err(CodegenError {
                 kind: CodegenErrorKind::RuntimeCharacterCastRequired,
                 span: translate_span(source_start, expression.span),
@@ -309,7 +532,7 @@ pub fn compile_x86_64_constant_function<
     function: &Function<'source, MAX_PARAMETERS>,
     resolver: &R,
 ) -> Result<MachineCode<MAX_BYTES>, CodegenError> {
-    if !function.public || function.abi != FunctionAbi::C || !function.no_mangle {
+    if function.abi != FunctionAbi::C || !function.has_native_export_name() {
         return Err(CodegenError {
             kind: CodegenErrorKind::StableExportRequired,
             span: function.name_span,
@@ -342,7 +565,15 @@ pub fn compile_x86_64_constant_function<
         })?;
     let mut local_values: [Option<ConstantLocal<'source>>; MAX_PARAMETERS] = [None; MAX_PARAMETERS];
     let mut local_count = 0usize;
-    for local in body.locals().iter().flatten() {
+    let alias_types = annotated_constant_alias_types(&body);
+    let comparison_types =
+        compared_constant_local_types::<_, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(&body, resolver)
+            .map_err(|span| CodegenError {
+            kind: CodegenErrorKind::RuntimeTypeMismatch,
+            span: translate_span(function.body_expression_span.start, span),
+        })?;
+    for (local_index, local) in body.locals().iter().enumerate() {
+        let Some(local) = local else { continue };
         let tree = local
             .parse_initializer::<MAX_EXPRESSION_NODES>()
             .map_err(|error| CodegenError {
@@ -363,6 +594,34 @@ pub fn compile_x86_64_constant_function<
                 kind,
                 span: translate_span(function.body_expression_span.start, local.initializer_span),
             })?;
+        let inferred_shift_type = alias_types[local_index].filter(|_| {
+            if !matches!(expression_type, RuntimeExpressionType::Integer(None)) {
+                return false;
+            }
+            if let Some(ExprKind::Identifier(name)) = tree
+                .expression(tree.root())
+                .map(|expression| expression.kind)
+            {
+                return local_values[..local_count]
+                    .iter()
+                    .rev()
+                    .flatten()
+                    .find(|value| value.name == name)
+                    .is_some_and(|value| value.has_inferred_shift_type);
+            }
+            tree.nodes().iter().flatten().any(|expression| {
+                matches!(
+                    expression.kind,
+                    ExprKind::Binary {
+                        operator: crate::BinaryOperator::ShiftRight,
+                        ..
+                    }
+                )
+            })
+        });
+        let inferred_type = comparison_types[local_index]
+            .filter(|_| matches!(expression_type, RuntimeExpressionType::Integer(None)))
+            .or(inferred_shift_type);
         let local_type = if let Some(ty) = local.ty {
             let integer_type = crate::IntegerType::from_name(ty.text).ok_or(CodegenError {
                 kind: CodegenErrorKind::UnsupportedRuntimeType,
@@ -393,7 +652,9 @@ pub fn compile_x86_64_constant_function<
                     });
                 }
                 RuntimeExpressionType::Integer(Some(ty)) => ty,
-                RuntimeExpressionType::Integer(None) => return_integer_type,
+                RuntimeExpressionType::Integer(None) => {
+                    inferred_type.unwrap_or(return_integer_type)
+                }
                 RuntimeExpressionType::Bool | RuntimeExpressionType::Char => {
                     return Err(CodegenError {
                         kind: CodegenErrorKind::RuntimeTypeMismatch,
@@ -414,21 +675,28 @@ pub fn compile_x86_64_constant_function<
                 span: translate_span(function.body_expression_span.start, local.initializer_span),
             });
         }
-        let program = lower_expression::<MAX_FUNCTION_IR_INSTRUCTIONS, MAX_EXPRESSION_NODES>(&tree)
-            .map_err(|error| CodegenError {
-                kind: CodegenErrorKind::Lowering(error.kind),
-                span: translate_span(
-                    function.body_expression_span.start + local.initializer_span.start,
-                    error.span,
-                ),
-            })?;
+        let expected_integer = local.ty.map(|_| local_type).or(inferred_type);
+        let program = lower_expression_with_expected_integer::<
+            MAX_FUNCTION_IR_INSTRUCTIONS,
+            MAX_EXPRESSION_NODES,
+        >(&tree, 64, expected_integer)
+        .map_err(|error| CodegenError {
+            kind: CodegenErrorKind::Lowering(error.kind),
+            span: translate_span(
+                function.body_expression_span.start + local.initializer_span.start,
+                error.span,
+            ),
+        })?;
         let resolver = LocalResolver {
             outer: resolver,
             values: &local_values,
             count: local_count,
         };
         let value = program
-            .execute::<_, MAX_FUNCTION_STACK_VALUES>(&resolver)
+            .execute_with_expected_integer::<_, MAX_FUNCTION_STACK_VALUES>(
+                &resolver,
+                expected_integer,
+            )
             .map_err(|error| CodegenError {
                 kind: CodegenErrorKind::Execution(error),
                 span: translate_span(function.body_expression_span.start, local.initializer_span),
@@ -445,6 +713,7 @@ pub fn compile_x86_64_constant_function<
                 value,
                 ty: local_type,
                 mutable: local.mutable,
+                has_inferred_shift_type: inferred_shift_type.is_some(),
             });
             local_count += 1;
         }
@@ -565,8 +834,13 @@ pub fn compile_x86_64_constant_function<
             values: &local_values,
             count: local_count,
         };
+        let expected_type =
+            (assignment.operator == crate::AssignmentOperator::Assign).then_some(target.ty);
         let right = program
-            .execute::<_, MAX_FUNCTION_STACK_VALUES>(&local_resolver)
+            .execute_with_expected_integer::<_, MAX_FUNCTION_STACK_VALUES>(
+                &local_resolver,
+                expected_type,
+            )
             .map_err(|error| CodegenError {
                 kind: CodegenErrorKind::Execution(error),
                 span: translate_span(function.body_expression_span.start, assignment.value_span),
@@ -623,18 +897,24 @@ pub fn compile_x86_64_constant_function<
             span: function.body_expression_span,
         });
     }
-    let program = lower_expression::<MAX_FUNCTION_IR_INSTRUCTIONS, MAX_EXPRESSION_NODES>(&tree)
-        .map_err(|error| CodegenError {
-            kind: CodegenErrorKind::Lowering(error.kind),
-            span: translate_span(function.body_expression_span.start, error.span),
-        })?;
+    let program = lower_expression_with_expected_integer::<
+        MAX_FUNCTION_IR_INSTRUCTIONS,
+        MAX_EXPRESSION_NODES,
+    >(&tree, 64, Some(return_integer_type))
+    .map_err(|error| CodegenError {
+        kind: CodegenErrorKind::Lowering(error.kind),
+        span: translate_span(function.body_expression_span.start, error.span),
+    })?;
     let resolver = LocalResolver {
         outer: resolver,
         values: &local_values,
         count: local_count,
     };
     let value = program
-        .execute::<_, MAX_FUNCTION_STACK_VALUES>(&resolver)
+        .execute_with_expected_integer::<_, MAX_FUNCTION_STACK_VALUES>(
+            &resolver,
+            Some(return_integer_type),
+        )
         .map_err(|error| CodegenError {
             kind: CodegenErrorKind::Execution(error),
             span: function.body_expression_span,
@@ -650,8 +930,11 @@ pub fn compile_x86_64_constant_function<
             integer_type,
             constant,
         }) => {
-            constant != crate::expression::IntegerAssociatedConstant::Bits
-                && integer_type == return_integer_type
+            matches!(
+                constant,
+                crate::expression::IntegerAssociatedConstant::Minimum
+                    | crate::expression::IntegerAssociatedConstant::Maximum
+            ) && integer_type == return_integer_type
         }
         _ => false,
     };
@@ -729,6 +1012,126 @@ pub fn compile_x86_64_function_with_options<
     Ok(output.code)
 }
 
+fn has_runtime_helper_call<R: ConstantResolver, const MAX_NODES: usize>(
+    tree: &crate::ExpressionTree<'_, MAX_NODES>,
+    resolver: &R,
+) -> bool {
+    let nodes = tree.nodes();
+    if nodes.iter().flatten().any(|expression| {
+        matches!(
+            expression.kind,
+            ExprKind::InlineConst { .. } | ExprKind::Closure { .. }
+        )
+    }) {
+        return false;
+    }
+    nodes.iter().flatten().any(|expression| {
+        let ExprKind::Call {
+            callee,
+            argument_count,
+            ..
+        } = expression.kind
+        else {
+            return false;
+        };
+        resolver
+            .resolve_runtime_call::<MAX_CALL_ARGUMENTS>(callee, argument_count)
+            .is_some()
+    })
+}
+
+fn body_requires_runtime_emission<
+    R: ConstantResolver,
+    const MAX_PARAMETERS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    function: &Function<'_, MAX_PARAMETERS>,
+    resolver: &R,
+) -> Result<bool, CodegenError> {
+    let parsed_body = function
+        .parse_body::<MAX_PARAMETERS>()
+        .map_err(|error| CodegenError {
+            kind: CodegenErrorKind::Body(error.kind),
+            span: translate_span(function.body_expression_span.start, error.span),
+        })?;
+    let check_runtime_helpers = !function.constant
+        && function.parameter_count() == 0
+        && function.abi != FunctionAbi::MrmlV1;
+    let mut locals_require_runtime = false;
+    for local in parsed_body.locals().iter().flatten() {
+        if local.ty.is_some_and(|ty| ty.text == "char") {
+            locals_require_runtime = true;
+            break;
+        }
+        if local
+            .ty
+            .and_then(|ty| runtime_array_type(ty.text))
+            .is_some()
+        {
+            locals_require_runtime = true;
+            break;
+        }
+        if local
+            .ty
+            .and_then(|ty| runtime_tuple_type(ty.text))
+            .is_some()
+        {
+            locals_require_runtime = true;
+            break;
+        }
+        if local.initializer.as_bytes().contains(&b'[') {
+            locals_require_runtime = true;
+            break;
+        }
+        if let Ok(tree) = local.parse_initializer::<MAX_EXPRESSION_NODES>()
+            && (has_literal_slice_query(&tree)
+                || (check_runtime_helpers && has_runtime_helper_call(&tree, resolver))
+                || runtime_expression_type(function, resolver, &tree, tree.root(), 0).is_ok_and(
+                    |ty| {
+                        matches!(
+                            ty,
+                            RuntimeExpressionType::Array { .. }
+                                | RuntimeExpressionType::Tuple { .. }
+                                | RuntimeExpressionType::Char
+                        )
+                    },
+                ))
+        {
+            locals_require_runtime = true;
+            break;
+        }
+    }
+    let tail_requires_runtime = if parsed_body.tail_span.start == parsed_body.tail_span.end {
+        false
+    } else {
+        let tree = parsed_body
+            .parse_tail::<MAX_EXPRESSION_NODES>()
+            .map_err(|error| CodegenError {
+                kind: CodegenErrorKind::Expression(error.kind),
+                span: translate_span(
+                    function.body_expression_span.start + parsed_body.tail_span.start,
+                    error.span,
+                ),
+            })?;
+        has_literal_slice_query(&tree)
+            || (check_runtime_helpers && has_runtime_helper_call(&tree, resolver))
+            || tree
+                .nodes()
+                .iter()
+                .flatten()
+                .any(|expression| matches!(expression.kind, ExprKind::CStrToBytes { .. }))
+    };
+    Ok(locals_require_runtime
+        || tail_requires_runtime
+        || parsed_body.assignment_count() != 0
+        || parsed_body.conditional_return_count() != 0
+        || parsed_body.conditional_return_else_count() != 0
+        || parsed_body.conditional_assignment_count() != 0
+        || parsed_body.while_loop_count() != 0
+        || parsed_body.expression_statement_count() != 0
+        || parsed_body.return_count() != 0)
+}
+
 pub fn compile_x86_64_runtime_function_with_options<
     'source,
     R: ConstantResolver,
@@ -760,78 +1163,12 @@ pub fn compile_x86_64_runtime_function_with_options<
             readonly_relocation_count: 0,
         });
     }
-    let parsed_body = function
-        .parse_body::<MAX_PARAMETERS>()
-        .map_err(|error| CodegenError {
-            kind: CodegenErrorKind::Body(error.kind),
-            span: translate_span(function.body_expression_span.start, error.span),
-        })?;
-    let mut locals_require_runtime = false;
-    for local in parsed_body.locals().iter().flatten() {
-        if local.ty.is_some_and(|ty| ty.text == "char") {
-            locals_require_runtime = true;
-            break;
-        }
-        if local
-            .ty
-            .and_then(|ty| runtime_array_type(ty.text))
-            .is_some()
-        {
-            locals_require_runtime = true;
-            break;
-        }
-        if local
-            .ty
-            .and_then(|ty| runtime_tuple_type(ty.text))
-            .is_some()
-        {
-            locals_require_runtime = true;
-            break;
-        }
-        if local.initializer.as_bytes().contains(&b'[') {
-            locals_require_runtime = true;
-            break;
-        }
-        if let Ok(tree) = local.parse_initializer::<MAX_EXPRESSION_NODES>()
-            && runtime_expression_type(function, resolver, &tree, tree.root(), 0).is_ok_and(|ty| {
-                matches!(
-                    ty,
-                    RuntimeExpressionType::Array { .. }
-                        | RuntimeExpressionType::Tuple { .. }
-                        | RuntimeExpressionType::Char
-                )
-            })
-        {
-            locals_require_runtime = true;
-            break;
-        }
-    }
-    let tail_requires_runtime = if parsed_body.tail_span.start == parsed_body.tail_span.end {
-        false
-    } else {
-        parsed_body
-            .parse_tail::<MAX_EXPRESSION_NODES>()
-            .map_err(|error| CodegenError {
-                kind: CodegenErrorKind::Expression(error.kind),
-                span: translate_span(
-                    function.body_expression_span.start + parsed_body.tail_span.start,
-                    error.span,
-                ),
-            })?
-            .nodes()
-            .iter()
-            .flatten()
-            .any(|expression| matches!(expression.kind, ExprKind::CStrToBytes { .. }))
-    };
-    let body_requires_runtime = locals_require_runtime
-        || tail_requires_runtime
-        || parsed_body.assignment_count() != 0
-        || parsed_body.conditional_return_count() != 0
-        || parsed_body.conditional_return_else_count() != 0
-        || parsed_body.conditional_assignment_count() != 0
-        || parsed_body.while_loop_count() != 0
-        || parsed_body.expression_statement_count() != 0
-        || parsed_body.return_count() != 0;
+    // Classify the body in its own frame before the constant emitter can
+    // recursively evaluate a const helper's body.
+    let body_requires_runtime =
+        body_requires_runtime_emission::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+            function, resolver,
+        )?;
     if function.abi != FunctionAbi::MrmlV1
         && function.parameter_count() == 0
         && !body_requires_runtime
@@ -859,6 +1196,23 @@ pub fn compile_x86_64_runtime_function_with_options<
             Err(error) => return Err(error),
         }
     }
+    compile_x86_64_typed_runtime_body::<R, MAX_BYTES, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+        function, resolver, abi, options,
+    )
+}
+
+fn compile_x86_64_typed_runtime_body<
+    'source,
+    R: ConstantResolver,
+    const MAX_BYTES: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    function: &Function<'source, MAX_PARAMETERS>,
+    resolver: &R,
+    abi: X86_64Abi,
+    options: CodegenOptions,
+) -> Result<X86_64RuntimeMachineCode<MAX_BYTES>, CodegenError> {
     validate_stable_export(function, abi)?;
     if function.parameter_count() > MAX_X86_64_ABI_PARAMETERS {
         return Err(CodegenError {
@@ -1164,8 +1518,8 @@ pub fn compile_x86_64_runtime_function_with_options<
     };
     emitter.emit_prologue(validated_body)?;
     for statement in body.statements().iter().flatten() {
-        match statement {
-            crate::BodyStatement::Loop(_) => break,
+        let loop_index = match statement {
+            crate::BodyStatement::Loop(index) => *index,
             crate::BodyStatement::Local(index) => {
                 let local = body.locals()[*index].unwrap();
                 emitter.emit_local::<MAX_EXPRESSION_NODES>(
@@ -1173,6 +1527,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     operand_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::Assignment(index) => {
                 let assignment = body.assignments()[*index].unwrap();
@@ -1180,6 +1535,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     &assignment,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::ConditionalReturn(index) => {
                 let conditional = body.conditional_returns()[*index].unwrap();
@@ -1188,6 +1544,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     expected_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::ConditionalReturnElse(index) => {
                 let conditional = body.conditional_return_elses()[*index].unwrap();
@@ -1196,6 +1553,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     expected_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::ConditionalAssignment(index) => {
                 let conditional = body.conditional_assignments()[*index].unwrap();
@@ -1205,6 +1563,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     operand_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::Expression(index) => {
                 let statement = body.expression_statements()[*index].unwrap();
@@ -1212,6 +1571,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     &statement,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::Return(index) => {
                 let return_statement = body.returns()[*index].unwrap();
@@ -1220,10 +1580,14 @@ pub fn compile_x86_64_runtime_function_with_options<
                     expected_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
-        }
-    }
-    for loop_statement in body.while_loops().iter().flatten() {
+        };
+        let loop_statement = body
+            .while_loops()
+            .get(loop_index)
+            .and_then(Option::as_ref)
+            .ok_or(emitter.error(CodegenErrorKind::InvalidRuntimePlaceFacts))?;
         let condition_tree = loop_statement
             .parse_condition::<MAX_EXPRESSION_NODES>()
             .map_err(|error| CodegenError {
@@ -2162,68 +2526,6 @@ pub fn compile_x86_64_runtime_function_with_options<
         emitter.truncate_scoped_locals(local_checkpoint)?;
         for patch in exit_patches[..exit_count].iter().flatten().copied() {
             emitter.patch_forward_branch(patch)?;
-        }
-    }
-    let mut saw_loop_statement = false;
-    for statement in body.statements().iter().flatten() {
-        match statement {
-            crate::BodyStatement::Loop(_) => saw_loop_statement = true,
-            crate::BodyStatement::Local(index) if saw_loop_statement => {
-                let local = body.locals()[*index].unwrap();
-                emitter.emit_local::<MAX_EXPRESSION_NODES>(
-                    &local,
-                    operand_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::Assignment(index) if saw_loop_statement => {
-                let assignment = body.assignments()[*index].unwrap();
-                emitter.emit_assignment::<MAX_EXPRESSION_NODES>(
-                    &assignment,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::ConditionalReturn(index) if saw_loop_statement => {
-                let conditional = body.conditional_returns()[*index].unwrap();
-                emitter.emit_conditional_return::<MAX_EXPRESSION_NODES>(
-                    &conditional,
-                    expected_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::ConditionalReturnElse(index) if saw_loop_statement => {
-                let conditional = body.conditional_return_elses()[*index].unwrap();
-                emitter.emit_conditional_return_else::<MAX_EXPRESSION_NODES>(
-                    &conditional,
-                    expected_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::ConditionalAssignment(index) if saw_loop_statement => {
-                let conditional = body.conditional_assignments()[*index].unwrap();
-                emitter.emit_conditional_assignment::<MAX_EXPRESSION_NODES>(
-                    &conditional,
-                    expected_type,
-                    operand_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::Expression(index) if saw_loop_statement => {
-                let statement = body.expression_statements()[*index].unwrap();
-                emitter.emit_expression_statement::<MAX_EXPRESSION_NODES>(
-                    &statement,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::Return(index) if saw_loop_statement => {
-                let return_statement = body.returns()[*index].unwrap();
-                emitter.emit_return::<MAX_EXPRESSION_NODES>(
-                    &return_statement,
-                    expected_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            _ => {}
         }
     }
     if x86_64_body_tail_diverges(&body) {

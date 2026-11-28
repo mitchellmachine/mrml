@@ -264,6 +264,7 @@ impl CallArrayElement {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CastType {
     Integer(IntegerType),
+    Char,
     RawPointer {
         pointee: PointerPointee,
         mutable: bool,
@@ -797,6 +798,9 @@ pub enum ExprKind<'source> {
         integer_type: IntegerType,
         constant: IntegerAssociatedConstant,
     },
+    TypeLayout {
+        query: TypeLayoutQuery<'source>,
+    },
     IntegerWrappingShift {
         base: ExprId,
         distance: ExprId,
@@ -850,8 +854,10 @@ pub enum ExprKind<'source> {
         binding: ExprId,
         target: Option<ClosureParameterTarget>,
     },
+    /// A value identifier or the source spelling of a flat-module value path.
     Identifier(&'source str),
     Call {
+        /// A helper name or the source spelling of its flat-module value path.
         callee: &'source str,
         arguments: [Option<ExprId>; MAX_CALL_ARGUMENTS],
         argument_count: usize,
@@ -912,6 +918,102 @@ pub enum IntegerAssociatedConstant {
     Minimum,
     Maximum,
     Bits,
+    SizeOf,
+    ArraySizeOf { elements: u128 },
+}
+
+impl IntegerAssociatedConstant {
+    pub(crate) const fn result_type(self, integer_type: IntegerType) -> IntegerType {
+        match self {
+            Self::Minimum | Self::Maximum => integer_type,
+            Self::Bits => IntegerType::U32,
+            Self::SizeOf | Self::ArraySizeOf { .. } => IntegerType::Usize,
+        }
+    }
+
+    pub(crate) fn value(self, integer_type: IntegerType, pointer_bits: u8) -> Option<u128> {
+        let bits = integer_type.bits(pointer_bits)?;
+        Some(match self {
+            Self::Minimum if integer_type.is_signed() => 1u128 << (bits - 1),
+            Self::Minimum => 0,
+            Self::Maximum => {
+                let mask = u128::MAX >> (128 - bits);
+                if integer_type.is_signed() { mask >> 1 } else { mask }
+            }
+            Self::Bits => u128::from(bits),
+            Self::SizeOf => u128::from(bits / 8),
+            Self::ArraySizeOf { elements } => {
+                array_byte_size(u128::from(bits / 8), elements, pointer_bits)?
+            }
+        })
+    }
+}
+
+pub(crate) fn array_byte_size(element_size: u128, elements: u128, pointer_bits: u8) -> Option<u128> {
+    let width = IntegerType::Usize.bits(pointer_bits)?;
+    if elements >= (1u128 << width) {
+        return None;
+    }
+    let size = element_size.checked_mul(elements)?;
+    (size < (1u128 << (width - 1))).then_some(size)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TypeLayoutOperand<'source> {
+    Fixed { name: &'static str, size: u128 },
+    Integer(IntegerType, IntegerAssociatedConstant),
+    Named(crate::TypeRef<'source>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LayoutQueryKind<'source> {
+    Size,
+    Alignment,
+    FieldOffset(&'source str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypeLayoutQuery<'source> {
+    operand: TypeLayoutOperand<'source>,
+    pub(crate) kind: LayoutQueryKind<'source>,
+    pub(crate) operand_span: Span,
+    pub(crate) relative_core: Option<Span>,
+}
+
+impl TypeLayoutQuery<'_> {
+    pub(crate) fn value<R: ConstantResolver>(
+        self,
+        resolver: &R,
+        pointer_bits: u8,
+    ) -> Option<u128> {
+        if self.relative_core.is_some() && !resolver.resolves_external_core() {
+            return None;
+        }
+        match self.kind {
+            LayoutQueryKind::Size => match self.operand {
+                TypeLayoutOperand::Fixed { size, .. } => Some(size),
+                TypeLayoutOperand::Integer(ty, constant) => constant.value(ty, pointer_bits),
+                TypeLayoutOperand::Named(ty) => resolver.resolve_type_size(ty.text, pointer_bits),
+            },
+            LayoutQueryKind::Alignment => {
+                let name = match self.operand {
+                    TypeLayoutOperand::Fixed { name, .. } => name,
+                    TypeLayoutOperand::Integer(ty, constant) => {
+                        constant.value(ty, pointer_bits)?;
+                        ty.name()
+                    }
+                    TypeLayoutOperand::Named(ty) => ty.text,
+                };
+                resolver.resolve_type_alignment(name, pointer_bits)
+            }
+            LayoutQueryKind::FieldOffset(fields) => {
+                let TypeLayoutOperand::Named(ty) = self.operand else {
+                    return None;
+                };
+                resolver.resolve_field_offset(ty.text, fields, pointer_bits)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1029,6 +1131,8 @@ pub enum ExpressionErrorKind {
     UnsupportedInlineConstType,
     ExpectedElse,
     ExpectedMatchPattern,
+    UnsupportedIfLetPattern,
+    IfLetDisjunction,
     ExpectedFatArrow,
     ExpectedComma,
     ExpectedWildcardPattern,
@@ -1169,6 +1273,15 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
     }
 
     pub(crate) fn is_boolean_expression(&self, id: ExprId, depth: usize) -> bool {
+        self.is_boolean_expression_with_resolver(id, depth, &NoConstants)
+    }
+
+    pub(crate) fn is_boolean_expression_with_resolver<R: ConstantResolver>(
+        &self,
+        id: ExprId,
+        depth: usize,
+        resolver: &R,
+    ) -> bool {
         if depth == MAX_EXPRESSION_DEPTH {
             return false;
         }
@@ -1236,6 +1349,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             | ExprKind::IntegerFromBytes { .. }
             | ExprKind::IntegerToBytes { .. }
             | ExprKind::IntegerAssociatedConstant { .. }
+            | ExprKind::TypeLayout { .. }
             | ExprKind::IntegerWrappingShift { .. }
             | ExprKind::IntegerWrappingPower { .. }
             | ExprKind::IntegerBitTransform { .. }
@@ -1252,9 +1366,13 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             | ExprKind::CString(_)
             | ExprKind::Closure { .. }
             | ExprKind::ClosureParameter { .. }
-            | ExprKind::Identifier(_)
-            | ExprKind::Call { .. }
             | ExprKind::Cast { .. } => false,
+            ExprKind::Identifier(name) => resolver.resolves_bool(name),
+            ExprKind::Call {
+                callee,
+                argument_count,
+                ..
+            } => resolver.call_resolves_bool(callee, argument_count),
             ExprKind::SliceIsEmpty { .. }
             | ExprKind::UnsignedIntegerPredicate { .. }
             | ExprKind::SignedIntegerPredicate { .. }
@@ -1262,7 +1380,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             ExprKind::Ascribe {
                 operand,
                 target: ScalarType::Bool,
-            } => self.is_boolean_expression(operand, depth + 1),
+            } => self.is_boolean_expression_with_resolver(operand, depth + 1, resolver),
             ExprKind::Ascribe {
                 target:
                     ScalarType::Never
@@ -1278,7 +1396,9 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                     | ScalarType::StrReference { .. },
                 ..
             } => false,
-            ExprKind::Sequence { then, .. } => self.is_boolean_expression(then, depth + 1),
+            ExprKind::Sequence { then, .. } => {
+                self.is_boolean_expression_with_resolver(then, depth + 1, resolver)
+            }
             ExprKind::If {
                 then_branch,
                 else_branch,
@@ -1289,19 +1409,19 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 else_branch,
                 ..
             } => {
-                self.is_boolean_expression(then_branch, depth + 1)
-                    && self.is_boolean_expression(else_branch, depth + 1)
+                self.is_boolean_expression_with_resolver(then_branch, depth + 1, resolver)
+                    && self.is_boolean_expression_with_resolver(else_branch, depth + 1, resolver)
             }
             ExprKind::Return { operand } | ExprKind::LoopBreak { operand } => {
-                self.is_boolean_expression(operand, depth + 1)
+                self.is_boolean_expression_with_resolver(operand, depth + 1, resolver)
             }
             ExprKind::InlineConst { operand } | ExprKind::UnsafeBlock { operand } => {
-                self.is_boolean_expression(operand, depth + 1)
+                self.is_boolean_expression_with_resolver(operand, depth + 1, resolver)
             }
             ExprKind::Unary {
                 operator: UnaryOperator::Not,
                 operand,
-            } => self.is_boolean_expression(operand, depth + 1),
+            } => self.is_boolean_expression_with_resolver(operand, depth + 1, resolver),
             ExprKind::Unary {
                 operator:
                     UnaryOperator::Negate
@@ -1310,6 +1430,14 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                     | UnaryOperator::AddressOfMut,
                 ..
             } => false,
+            ExprKind::Binary {
+                operator: BinaryOperator::BitAnd | BinaryOperator::BitOr | BinaryOperator::BitXor,
+                left,
+                right,
+            } => {
+                self.is_boolean_expression_with_resolver(left, depth + 1, resolver)
+                    && self.is_boolean_expression_with_resolver(right, depth + 1, resolver)
+            }
             ExprKind::Binary { operator, .. } => matches!(
                 operator,
                 BinaryOperator::LogicalOr
@@ -1555,7 +1683,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             ExprKind::IntegerEndianFrom { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerFromBytes { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerToBytes { .. } => Err(ConstEvalError::InvalidExpressionTree),
-            ExprKind::IntegerAssociatedConstant { .. } => {
+            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => {
                 Err(ConstEvalError::InvalidExpressionTree)
             }
             ExprKind::IntegerWrappingShift { .. } => Err(ConstEvalError::InvalidExpressionTree),
@@ -1599,14 +1727,22 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 let value = self.evaluate_node(operand, resolver, depth + 1)?;
                 match target {
                     CastType::Integer(target) => cast_integer(value, target, 64),
-                    CastType::RawPointer { .. } => Err(ConstEvalError::InvalidCast),
+                    CastType::Char | CastType::RawPointer { .. } => {
+                        Err(ConstEvalError::InvalidCast)
+                    }
                 }
             }
             ExprKind::Ascribe { operand, target } => {
                 let value = self.evaluate_node(operand, resolver, depth + 1)?;
                 match target {
                     ScalarType::Integer(target) => ascribe_integer(value, target, 64),
-                    ScalarType::Bool if self.is_boolean_expression(operand, depth + 1) => {
+                    ScalarType::Bool
+                        if self.is_boolean_expression_with_resolver(
+                            operand,
+                            depth + 1,
+                            resolver,
+                        ) =>
+                    {
                         Ok(u128::from(value != 0))
                     }
                     ScalarType::Bool => Err(ConstEvalError::InvalidCast),
@@ -1655,10 +1791,27 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                     UnaryOperator::Negate => {
                         0u128.checked_sub(value).ok_or(ConstEvalError::Overflow)
                     }
-                    UnaryOperator::Not if self.is_boolean_expression(operand, depth + 1) => {
+                    UnaryOperator::Not
+                        if self.is_boolean_expression_with_resolver(
+                            operand,
+                            depth + 1,
+                            resolver,
+                        ) =>
+                    {
                         Ok(u128::from(value == 0))
                     }
-                    UnaryOperator::Not => Ok(!value),
+                    UnaryOperator::Not => {
+                        let operand_kind = self
+                            .expression(operand)
+                            .ok_or(ConstEvalError::InvalidExpressionTree)?
+                            .kind;
+                        validate_not_literal(operand_kind, 64)?;
+                        invert_integer(
+                            value,
+                            self.resolved_integer_type(operand, resolver, depth + 1),
+                            64,
+                        )
+                    }
                     UnaryOperator::Dereference
                     | UnaryOperator::AddressOf
                     | UnaryOperator::AddressOfMut => Err(ConstEvalError::InvalidExpressionTree),
@@ -1860,7 +2013,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
         Ok(value)
     }
 
-    fn resolved_integer_type<R: ConstantResolver>(
+    pub(crate) fn resolved_integer_type<R: ConstantResolver>(
         &self,
         id: ExprId,
         resolver: &R,
@@ -1871,7 +2024,13 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
         }
         match self.expression(id)?.kind {
             ExprKind::Integer(literal) => literal.suffix.and_then(IntegerType::from_name),
+            ExprKind::ByteChar(_) => Some(IntegerType::U8),
             ExprKind::Identifier(name) => resolver.resolve_type(name),
+            ExprKind::Call {
+                callee,
+                argument_count,
+                ..
+            } => resolver.resolve_call_type(callee, argument_count),
             ExprKind::Cast {
                 target: CastType::Integer(integer_type),
                 ..
@@ -1880,9 +2039,13 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 target: ScalarType::Integer(integer_type),
                 ..
             }
-            | ExprKind::IntegerAssociatedConstant { integer_type, .. }
             | ExprKind::IntegerEndianFrom { integer_type, .. }
             | ExprKind::IntegerFromBytes { integer_type, .. } => Some(integer_type),
+            ExprKind::IntegerAssociatedConstant {
+                integer_type,
+                constant,
+            } => Some(constant.result_type(integer_type)),
+            ExprKind::TypeLayout { .. } => Some(IntegerType::Usize),
             ExprKind::Unary { operand, .. }
             | ExprKind::InlineConst { operand }
             | ExprKind::UnsafeBlock { operand }
@@ -1900,6 +2063,22 @@ pub trait ConstantResolver {
 
     fn resolve_type(&self, _: &str) -> Option<IntegerType> {
         None
+    }
+
+    fn resolve_type_size(&self, _: &str, _: u8) -> Option<u128> {
+        None
+    }
+
+    fn resolve_type_alignment(&self, _: &str, _: u8) -> Option<u128> {
+        None
+    }
+
+    fn resolve_field_offset(&self, _: &str, _: &str, _: u8) -> Option<u128> {
+        None
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        true
     }
 
     fn resolves_bool(&self, _: &str) -> bool {
@@ -1957,6 +2136,30 @@ pub enum ConstEvalError {
     ArrayIndexOutOfBounds,
     InvalidRangeType,
     InvalidRangeBounds,
+}
+
+pub(crate) fn validate_not_literal(
+    operand: ExprKind<'_>,
+    pointer_bits: u8,
+) -> Result<(), ConstEvalError> {
+    match operand {
+        ExprKind::Integer(literal) => {
+            if let Some(ty) = literal.suffix.and_then(IntegerType::from_name) {
+                ascribe_integer(literal.value, ty, pointer_bits)?;
+            }
+            Ok(())
+        }
+        ExprKind::Char(_) => Err(ConstEvalError::InvalidExpressionTree),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn invert_integer(
+    value: u128,
+    ty: Option<IntegerType>,
+    pointer_bits: u8,
+) -> Result<u128, ConstEvalError> {
+    ty.map_or(Ok(!value), |ty| cast_integer(!value, ty, pointer_bits))
 }
 
 pub(crate) fn cast_integer(
@@ -2240,12 +2443,272 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }
     }
 
+    fn identifier_or_call(
+        &mut self,
+        name: &'source str,
+        span: Span,
+        depth: usize,
+    ) -> Result<ExprId, ExpressionError> {
+        if !self
+            .peek()?
+            .is_some_and(|next| next.kind == TokenKind::OpenParen)
+        {
+            return self.push(Expr {
+                kind: ExprKind::Identifier(name),
+                span,
+            });
+        }
+        self.take()?;
+        let mut arguments = [None; MAX_CALL_ARGUMENTS];
+        let mut argument_count = 0usize;
+        if !self
+            .peek()?
+            .is_some_and(|next| next.kind == TokenKind::CloseParen)
+        {
+            loop {
+                if argument_count == MAX_CALL_ARGUMENTS {
+                    let token = self.peek()?;
+                    return Err(self.error(ExpressionErrorKind::TooManyCallArguments, token));
+                }
+                arguments[argument_count] = Some(self.expression(0, depth + 1)?);
+                argument_count += 1;
+                if !self
+                    .peek()?
+                    .is_some_and(|next| next.kind == TokenKind::Comma)
+                {
+                    break;
+                }
+                self.take()?;
+                if self
+                    .peek()?
+                    .is_some_and(|next| next.kind == TokenKind::CloseParen)
+                {
+                    break;
+                }
+            }
+        }
+        let close = self.take()?;
+        let Some(close) = close.filter(|close| close.kind == TokenKind::CloseParen) else {
+            return Err(self.error(ExpressionErrorKind::ExpectedCloseParen, close));
+        };
+        self.push(Expr {
+            kind: ExprKind::Call {
+                callee: name,
+                arguments,
+                argument_count,
+            },
+            span: Span {
+                start: span.start,
+                end: close.span.end,
+            },
+        })
+    }
+
+    fn expect_layout_token(&mut self, text: &str) -> Result<Token<'source>, ExpressionError> {
+        let token = self.take()?;
+        token
+            .filter(|token| token.identifier().unwrap_or(*token).text == text)
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))
+    }
+
+    fn integer_array_layout_operand(&mut self) -> Result<TypeLayoutOperand<'source>, ExpressionError> {
+        let element = self.take()?;
+        let integer_type = element
+            .and_then(Token::identifier)
+            .and_then(|token| IntegerType::from_name(token.text))
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, element))?;
+        self.expect_layout_token(";")?;
+        let length = self.take()?;
+        let token = length
+            .filter(|token| token.kind == TokenKind::Integer)
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, length))?;
+        let length = decode_integer(token)?;
+        if length.suffix.is_some_and(|suffix| suffix != "usize") {
+            return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
+        }
+        self.expect_layout_token("]")?;
+        Ok(TypeLayoutOperand::Integer(
+            integer_type,
+            IntegerAssociatedConstant::ArraySizeOf {
+                elements: length.value,
+            },
+        ))
+    }
+
+    fn layout_type_name(
+        &mut self,
+        first: Token<'source>,
+    ) -> Result<crate::TypeRef<'source>, ExpressionError> {
+        let member = if matches!(first.text, "self" | "crate") {
+            self.expect_layout_token("::")?;
+            self.take()?
+        } else {
+            Some(first)
+        };
+        let name = member
+            .and_then(Token::value_identifier)
+            .filter(|name| name.text != "_")
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, member))?;
+        let span = Span {
+            start: first.span.start,
+            end: name.span.end,
+        };
+        let text = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        Ok(crate::TypeRef { text, span })
+    }
+
+    fn offset_field_token(&mut self) -> Result<Token<'source>, ExpressionError> {
+        let field = self.take()?;
+        if let Some(token) = field {
+            if token.kind == TokenKind::Integer {
+                if token.tuple_field_index().is_some() {
+                    return Ok(token);
+                }
+                return Err(self.error(ExpressionErrorKind::InvalidTupleField, field));
+            }
+            if token.value_identifier().is_some_and(|name| name.text != "_") {
+                return Ok(token);
+            }
+        }
+        Err(self.error(ExpressionErrorKind::ExpectedExpression, field))
+    }
+
+    fn offset_of(
+        &mut self,
+        start: usize,
+        relative_core: Option<Span>,
+    ) -> Result<ExprId, ExpressionError> {
+        self.expect_layout_token("!")?;
+        let delimiter = self.take()?;
+        let close_text = match delimiter.map(|token| token.kind) {
+            Some(TokenKind::OpenParen) => ")",
+            Some(TokenKind::OpenBracket) => "]",
+            Some(TokenKind::OpenBrace) => "}",
+            _ => return Err(self.error(ExpressionErrorKind::ExpectedExpression, delimiter)),
+        };
+        let first = self.take()?;
+        let first = first.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, first))?;
+        let ty = self.layout_type_name(first)?;
+        self.expect_layout_token(",")?;
+        let field = self.offset_field_token()?;
+        let mut fields = field.span;
+        while self.peek()?.is_some_and(|token| token.kind == TokenKind::Dot) {
+            self.take()?;
+            fields.end = self.offset_field_token()?.span.end;
+        }
+        let path = self.lexer.source_text(fields).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span: fields,
+        })?;
+        if self.peek()?.is_some_and(|token| token.kind == TokenKind::Comma) {
+            self.take()?;
+        }
+        let close = self.expect_layout_token(close_text)?;
+        self.push(Expr {
+            kind: ExprKind::TypeLayout {
+                query: TypeLayoutQuery {
+                    operand: TypeLayoutOperand::Named(ty),
+                    kind: LayoutQueryKind::FieldOffset(path),
+                    operand_span: fields,
+                    relative_core,
+                },
+            },
+            span: Span { start, end: close.span.end },
+        })
+    }
+
+    fn layout_query(
+        &mut self,
+        start: usize,
+        relative_core: Option<Span>,
+    ) -> Result<ExprId, ExpressionError> {
+        if relative_core.is_none() {
+            self.expect_layout_token("core")?;
+        }
+        for text in ["::", "mem", "::"] {
+            self.expect_layout_token(text)?;
+        }
+        let function = self.take()?;
+        let kind = match function.and_then(Token::identifier).map(|token| token.text) {
+            Some("size_of") => LayoutQueryKind::Size,
+            Some("align_of") => LayoutQueryKind::Alignment,
+            Some("offset_of") => return self.offset_of(start, relative_core),
+            _ => return Err(self.error(ExpressionErrorKind::ExpectedExpression, function)),
+        };
+        self.expect_layout_token("::")?;
+        self.expect_layout_token("<")?;
+        let ty = self.take()?;
+        let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
+        let operand = match token.kind {
+            TokenKind::OpenBracket => self.integer_array_layout_operand()?,
+            TokenKind::OpenParen => {
+                self.expect_layout_token(")")?;
+                TypeLayoutOperand::Fixed { name: "()", size: 0 }
+            }
+            _ => {
+                let name = token
+                    .identifier()
+                    .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
+                match name.text {
+                    "bool" => TypeLayoutOperand::Fixed { name: "bool", size: 1 },
+                    "char" => TypeLayoutOperand::Fixed { name: "char", size: 4 },
+                    name => match IntegerType::from_name(name) {
+                        Some(integer_type) => {
+                            TypeLayoutOperand::Integer(integer_type, IntegerAssociatedConstant::SizeOf)
+                        }
+                        None => TypeLayoutOperand::Named(self.layout_type_name(token)?),
+                    },
+                }
+            }
+        };
+        let fold_size = kind == LayoutQueryKind::Size && relative_core.is_none();
+        let expression = match operand {
+            TypeLayoutOperand::Fixed { size, .. } if fold_size => {
+                ExprKind::Integer(IntegerLiteral { value: size, suffix: Some("usize") })
+            }
+            TypeLayoutOperand::Integer(integer_type, constant) if fold_size => {
+                ExprKind::IntegerAssociatedConstant { integer_type, constant }
+            }
+            _ => {
+                let type_span = match operand {
+                    TypeLayoutOperand::Named(ty) => ty.span,
+                    _ => token.span,
+                };
+                ExprKind::TypeLayout {
+                    query: TypeLayoutQuery { operand, kind, operand_span: type_span, relative_core },
+                }
+            }
+        };
+        if self.peek()?.is_some_and(|token| token.kind == TokenKind::Comma) {
+            self.take()?;
+        }
+        self.expect_layout_token(">")?;
+        self.expect_layout_token("(")?;
+        let close = self.expect_layout_token(")")?;
+        self.push(Expr {
+            kind: expression,
+            span: Span { start, end: close.span.end },
+        })
+    }
+
     fn atom(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
         if depth == MAX_EXPRESSION_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, self.lookahead));
         }
         let token = self.take()?;
         match token {
+            Some(token) if token.kind == TokenKind::PathSeparator => {
+                self.layout_query(token.span.start, None)
+            }
+            Some(token)
+                if token.identifier().is_some_and(|token| token.text == "core")
+                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator) =>
+            {
+                self.layout_query(token.span.start, Some(token.span))
+            }
             Some(token) if token.text == "break" => {
                 if self
                     .peek()?
@@ -2308,8 +2771,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             Some(token) if token.kind == TokenKind::Operator && token.text == "|" => {
                 let parameter = self.take()?;
-                let Some(parameter) = parameter.filter(|value| value.kind == TokenKind::Identifier)
-                else {
+                let Some(parameter) = parameter.and_then(Token::identifier) else {
                     return Err(self.error(ExpressionErrorKind::ExpectedExpression, parameter));
                 };
                 let close = self.take()?;
@@ -2365,8 +2827,33 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             Some(token) if token.text == "const" => self.const_block_expression(token, depth + 1),
             Some(token) if token.text == "unsafe" => self.unsafe_block_expression(token, depth + 1),
-            Some(token) if token.kind == TokenKind::Identifier => {
-                if let Some(integer_type) = IntegerType::from_name(token.text)
+            Some(root)
+                if matches!(root.text, "self" | "crate")
+                    && self
+                        .peek()?
+                        .is_some_and(|next| next.kind == TokenKind::PathSeparator) =>
+            {
+                self.take()?;
+                let token = self.take()?;
+                let Some(member) = token
+                    .and_then(Token::value_identifier)
+                    .filter(|member| member.text != "_")
+                else {
+                    return Err(self.error(ExpressionErrorKind::ExpectedExpression, token));
+                };
+                let span = Span {
+                    start: root.span.start,
+                    end: member.span.end,
+                };
+                let name = self.lexer.source_text(span).ok_or(ExpressionError {
+                    kind: ExpressionErrorKind::InvalidExpressionTree,
+                    span,
+                })?;
+                self.identifier_or_call(name, span, depth)
+            }
+            Some(token) if token.identifier().is_some() => {
+                let name = token.identifier().unwrap().text;
+                if let Some(integer_type) = IntegerType::from_name(name)
                     && self
                         .peek()?
                         .is_some_and(|next| next.kind == TokenKind::PathSeparator)
@@ -2469,7 +2956,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                         },
                     });
                 }
-                if token.text == "Default"
+                if name == "Default"
                     && self
                         .peek()?
                         .is_some_and(|next| next.kind == TokenKind::PathSeparator)
@@ -2505,61 +2992,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if token.text == "_" {
                     return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
                 }
-                if !self
-                    .peek()?
-                    .is_some_and(|next| next.kind == TokenKind::OpenParen)
-                {
-                    return self.push(Expr {
-                        kind: ExprKind::Identifier(token.text),
-                        span: token.span,
-                    });
-                }
-                self.take()?;
-                let mut arguments = [None; MAX_CALL_ARGUMENTS];
-                let mut argument_count = 0usize;
-                if !self
-                    .peek()?
-                    .is_some_and(|next| next.kind == TokenKind::CloseParen)
-                {
-                    loop {
-                        if argument_count == MAX_CALL_ARGUMENTS {
-                            let token = self.peek()?;
-                            return Err(
-                                self.error(ExpressionErrorKind::TooManyCallArguments, token)
-                            );
-                        }
-                        arguments[argument_count] = Some(self.expression(0, depth + 1)?);
-                        argument_count += 1;
-                        if !self
-                            .peek()?
-                            .is_some_and(|next| next.kind == TokenKind::Comma)
-                        {
-                            break;
-                        }
-                        self.take()?;
-                        if self
-                            .peek()?
-                            .is_some_and(|next| next.kind == TokenKind::CloseParen)
-                        {
-                            break;
-                        }
-                    }
-                }
-                let close = self.take()?;
-                let Some(close) = close.filter(|close| close.kind == TokenKind::CloseParen) else {
-                    return Err(self.error(ExpressionErrorKind::ExpectedCloseParen, close));
-                };
-                self.push(Expr {
-                    kind: ExprKind::Call {
-                        callee: token.text,
-                        arguments,
-                        argument_count,
-                    },
-                    span: Span {
-                        start: token.span.start,
-                        end: close.span.end,
-                    },
-                })
+                self.identifier_or_call(name, token.span, depth)
             }
             Some(open) if open.kind == TokenKind::OpenBracket => {
                 let mut elements = [None; MAX_ARRAY_ELEMENTS];
@@ -2879,7 +3312,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             false
         };
         let name = self.take()?;
-        let Some(name) = name.filter(|token| token.kind == TokenKind::Identifier) else {
+        let Some(name) = name.and_then(Token::identifier) else {
             return Err(self.error(ExpressionErrorKind::ExpectedIdentifier, name));
         };
         let annotation = if self
@@ -2953,10 +3386,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
     ) -> Result<bool, ExpressionError> {
         let saved_lexer = self.lexer.clone();
         let saved_lookahead = self.lookahead;
-        let Some(name) = self
-            .take()?
-            .filter(|token| token.kind == TokenKind::Identifier)
-        else {
+        let Some(name) = self.take()?.and_then(Token::identifier) else {
             self.lexer = saved_lexer;
             self.lookahead = saved_lookahead;
             return Ok(false);
@@ -3398,7 +3828,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             ExprKind::IntegerToBytes { base, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
             }
-            ExprKind::IntegerAssociatedConstant { .. } => {}
+            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => {}
             ExprKind::IntegerWrappingShift { base, distance, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
                 self.substitute_identifier(distance, name, replacement, depth + 1)?;
@@ -3493,7 +3923,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         if depth == MAX_EXPRESSION_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(if_token)));
         }
-        let condition = self.expression(0, depth + 1)?;
+        let mut has_let = false;
+        let mut disjunction = None;
+        let condition = self.if_condition(0, depth + 1, &mut has_let, &mut disjunction)?;
         let open = self.take()?;
         if !open.is_some_and(|token| token.kind == TokenKind::OpenBrace) {
             return Err(self.error(ExpressionErrorKind::ExpectedOpenBrace, open));
@@ -3540,6 +3972,90 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         })
     }
 
+    fn if_condition(
+        &mut self,
+        minimum_precedence: u8,
+        depth: usize,
+        has_let: &mut bool,
+        disjunction: &mut Option<Span>,
+    ) -> Result<ExprId, ExpressionError> {
+        if depth == MAX_EXPRESSION_DEPTH {
+            return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, self.lookahead));
+        }
+        // Parse each clause above the binding powers of logical AND and OR.
+        const CLAUSE_PRECEDENCE: u8 = 3;
+        let mut left = if let Some(keyword) = self.peek()?.filter(|token| token.text == "let") {
+            if let Some(span) = *disjunction {
+                return Err(ExpressionError {
+                    kind: ExpressionErrorKind::IfLetDisjunction,
+                    span,
+                });
+            }
+            *has_let = true;
+            self.take()?;
+            let pattern = self.match_pattern_bound(depth + 1)?;
+            if matches!(
+                self.nodes[pattern.index()].map(|expression| expression.kind),
+                Some(ExprKind::Identifier(_))
+            ) {
+                return Err(ExpressionError {
+                    kind: ExpressionErrorKind::UnsupportedIfLetPattern,
+                    span: self.node_span(pattern)?,
+                });
+            }
+            let equals = self.take()?;
+            if !equals.is_some_and(|token| token.text == "=") {
+                return Err(self.error(ExpressionErrorKind::ExpectedEquals, equals));
+            }
+            let scrutinee = self.expression(CLAUSE_PRECEDENCE, depth + 1)?;
+            self.push(Expr {
+                kind: ExprKind::Binary {
+                    operator: BinaryOperator::Equal,
+                    left: scrutinee,
+                    right: pattern,
+                },
+                span: Span {
+                    start: keyword.span.start,
+                    end: self.node_span(scrutinee)?.end,
+                },
+            })?
+        } else {
+            self.expression(CLAUSE_PRECEDENCE, depth)?
+        };
+        while let Some(token) = self.peek()? {
+            let Some((
+                operator @ (BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr),
+                precedence,
+            )) = binary_operator(token.text)
+            else {
+                break;
+            };
+            if precedence < minimum_precedence {
+                break;
+            }
+            if operator == BinaryOperator::LogicalOr {
+                if *has_let {
+                    return Err(self.error(ExpressionErrorKind::IfLetDisjunction, Some(token)));
+                }
+                *disjunction = Some(token.span);
+            }
+            self.take()?;
+            let right = self.if_condition(precedence + 1, depth + 1, has_let, disjunction)?;
+            left = self.push(Expr {
+                kind: ExprKind::Binary {
+                    operator,
+                    left,
+                    right,
+                },
+                span: Span {
+                    start: self.node_span(left)?.start,
+                    end: self.node_span(right)?.end,
+                },
+            })?;
+        }
+        Ok(left)
+    }
+
     fn match_pattern_bound(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
         if depth == MAX_EXPRESSION_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, self.lookahead));
@@ -3563,12 +4079,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 span: token.span,
             }),
             Some(token)
-                if token.kind == TokenKind::Identifier
-                    && token.text != "_"
-                    && token.text != "mut" =>
+                if token.identifier().is_some() && token.text != "_" && token.text != "mut" =>
             {
                 self.push(Expr {
-                    kind: ExprKind::Identifier(token.text),
+                    kind: ExprKind::Identifier(token.identifier().unwrap().text),
                     span: token.span,
                 })
             }
@@ -3782,7 +4296,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             let candidate = self.take()?;
             let at = self.take()?;
             let grouped_binding = candidate
-                .filter(|token| token.kind == TokenKind::Identifier && token.text != "_")
+                .and_then(Token::identifier)
+                .filter(|token| token.text != "_")
                 .filter(|_| {
                     at.is_some_and(|token| token.kind == TokenKind::Operator && token.text == "@")
                 })
@@ -6301,7 +6816,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             let Some(first) = target else {
                 return Err(self.error(ExpressionErrorKind::ExpectedCastType, None));
             };
-            let (target, end) = if first.kind == TokenKind::Identifier {
+            let (target, end) = if first.text == "char" {
+                (CastType::Char, first.span.end)
+            } else if first.kind == TokenKind::Identifier {
                 let Some(integer_type) = IntegerType::from_name(first.text) else {
                     return Err(self.error(ExpressionErrorKind::UnsupportedCastType, Some(first)));
                 };
@@ -6386,7 +6903,20 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         Ok(left)
     }
 
-    pub fn parse(mut self) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
+    pub fn parse(self) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
+        self.parse_root(false)
+    }
+
+    pub(crate) fn parse_condition(
+        self,
+    ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
+        self.parse_root(true)
+    }
+
+    fn parse_root(
+        mut self,
+        condition: bool,
+    ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
         let root = if self.peek()?.is_some_and(|token| token.text == "return") {
             let keyword = self.take()?.ok_or_else(|| {
                 self.error(ExpressionErrorKind::ExpectedExpression, self.lookahead)
@@ -6406,6 +6936,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                     end,
                 },
             })?
+        } else if condition {
+            self.if_condition(0, 0, &mut false, &mut None)?
         } else {
             self.expression(0, 0)?
         };
@@ -6446,7 +6978,7 @@ fn binary_operator(text: &str) -> Option<(BinaryOperator, u8)> {
     })
 }
 
-fn decode_integer(token: Token<'_>) -> Result<IntegerLiteral<'_>, ExpressionError> {
+pub(crate) fn decode_integer(token: Token<'_>) -> Result<IntegerLiteral<'_>, ExpressionError> {
     let bytes = token.text.as_bytes();
     let (radix, mut position) = match bytes {
         [b'0', b'x', ..] => (16u32, 2usize),
