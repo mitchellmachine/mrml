@@ -55,9 +55,18 @@ one controller or are part of one composite device.
 The PS/2 cores cover scan set 2 and standard three-byte mouse packets.
 USB keyboard and mouse cover HID boot protocol; the tablet covers the
 bounded QEMU-style absolute pointer profile, not pen pressure or touch.
-The decoder cores have host test coverage. Live controller transports,
-guest entry points, and routing into the Semantic Scene Graph are not yet
-wired. Device reports cannot directly interact with a trusted prompt;
+In the disposable QEMU fixture a direct full-speed boot keyboard uses a
+scoped xHCI controller, an eight-byte EP0 and an eight-byte interrupt-IN
+report. The driver checks configuration and SET_PROTOCOL completions,
+accepts reports only while that connection remains current, and retires the
+emulated controller afterward. QMP key presses and releases reach the
+hosted desktop through that USB path. A separate opt-in KVM test carries
+those decoded presses through the diagnostic mailbox of a signed desktop
+microVM and verifies that its rendered H and I glyphs reach the
+compositor's memory output. The test's host brokers the two emulators;
+it is not production driver-service IPC or hardware scanout. Production
+device ownership, USB keyboard guest entry and the boot-time route into
+the desktop are not wired. Device reports cannot directly interact with a trusted prompt;
 the existing [accessibility and authority rules](ACCESSIBILITY.md) apply.
 
 ## Boot display and compositor service
@@ -168,6 +177,18 @@ release, supervisor-selection and recovery checks. The same release build
 measured 31,197 executable bytes and a 42,496-byte PE after the cut;
 writable data was unchanged. These are bootstrap sizes, not full-runtime
 or trusted-code measurements.
+
+Size regression check, same host, profile and release floor: the leanest
+measured checkpoint below had 22,253 executable bytes and a 33,792-byte
+PE. Later normal boot checks for the retained supervisor image, owned
+page tables and DMA inventory grew the image back toward the baseline;
+the comparison is not a per-feature byte breakdown. At `6be062e4` and
+after adding the diagnostic USB keyboard transport, the normal release
+measured 34,221 executable bytes and a 46,592-byte PE: 32 fewer executable
+bytes than before the reductions and the same file size. The keyboard
+diagnostic added no bytes to the normal kernel image. Record any later
+regression with its build, measured delta, reason and keep-or-revert
+decision; do not drop an isolation check just to meet a byte count.
 
 The separate `normal_boot_observed` fixture uses the same policy entry and
 emits fixed, non-authoritative QEMU trace records for invalid configuration,

@@ -391,9 +391,15 @@ refuses ambiguous interfaces or aliased active endpoints and starts report
 decoding only after the owning transport reports successful HID `SET_PROTOCOL`
 for the selected interface. A hosted desktop test starts from a configuration
 descriptor, checks the control request, routes typed events into the focused
-`clishell`, and checks the submitted `echo hi` output. The USB controller transport,
-interface ownership and isolated report delivery are not part of that
-test; external keyboard support on physical hardware remains unverified.
+`clishell`, and checks the submitted `echo hi` output. A separate opt-in
+QEMU test sends Enter, H and I through an emulated full-speed boot
+keyboard and the scoped xHCI transport. The Linux KVM test
+`live_usb_keyboard_reaches_desktop_microvm_and_scanout` forwards the
+decoded presses through a diagnostic mailbox to a signed desktop guest,
+checks its terminal state and the two rendered glyphs, and verifies
+withdrawal. Its compositor output is disposable memory, not a screen.
+Production ownership, service-to-service input delivery and external
+keyboards on physical hardware remain unverified.
 
 ### MicroVM task manager prototype
 
