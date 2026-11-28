@@ -282,10 +282,16 @@ impl CompileError {
                 "expected a comma between struct fields"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructRepresentation) => {
-                "expected `C` or `align(N)` in the supported repr attribute"
+                "expected `C`, `align(N)`, `packed`, or `packed(N)` in the supported repr attribute"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidRepresentationAlignment) => {
                 "expected an unsuffixed power-of-two alignment from 1 to 2^29"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ConflictingPackedRepresentation) => {
+                "conflicting packed representation hints"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ConflictingPackedAndAlignedRepresentation) => {
+                "a struct cannot combine packed and align representation hints"
             }
             CompileErrorKind::Parse(ParseErrorKind::RepresentationRequiresStruct) => {
                 "the supported repr attribute requires a struct declaration"
@@ -346,6 +352,9 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(SemanticErrorKind::RecursiveStructFieldType) => {
                 "recursive struct field would give the type infinite size"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::PackedStructContainsAlignedStruct) => {
+                "a packed struct cannot contain an explicitly aligned struct by direct fields"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownScalarTypeAliasTarget) => {
                 "unknown local type alias target"

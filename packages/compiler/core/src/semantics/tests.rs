@@ -2016,6 +2016,35 @@ mod tests {
     }
 
     #[test]
+    fn c_struct_layout_caps_field_alignment_for_packed_structs() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] struct Header(u8, u32); ",
+            "#[repr(C, packed(2))] struct Record { tag: u8, inner: Header, tail: u32 } ",
+            "const SIZE: usize = core::mem::size_of::<Record>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Record>(); ",
+            "const VALUE: usize = core::mem::offset_of!(Record, inner.1); ",
+            "const TAIL: usize = core::mem::offset_of!(Record, tail);",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(14));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(2));
+        assert_eq!(values.resolve("VALUE"), Some(6));
+        assert_eq!(values.resolve("TAIL"), Some(10));
+
+        const INVALID: &str = concat!(
+            "#[repr(align(1))] struct Marker; ",
+            "struct Wrapper { field: Marker } ",
+            "#[repr(packed)] struct Record(Wrapper);",
+        );
+        let module = Parser::new(INVALID).parse_module::<3, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 3, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::PackedStructContainsAlignedStruct);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "Wrapper");
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",
