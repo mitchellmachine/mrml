@@ -1195,8 +1195,35 @@ pub struct UseAlias<'source> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypeAlias<'source> {
+    pub name: &'source str,
+    pub name_span: Span,
+    pub target: TypeRef<'source>,
+}
+
+pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
+    let mut tokens = Lexer::new(text);
+    let first = tokens.next_token().ok()??;
+    let separator = tokens.next_token().ok()?;
+    let (name, qualified) = if let Some(separator) = separator {
+        if !matches!(first.text, "self" | "crate") || separator.kind != TokenKind::PathSeparator {
+            return None;
+        }
+        let member = tokens.next_token().ok()??;
+        if tokens.next_token().ok()?.is_some() {
+            return None;
+        }
+        (member.value_identifier()?, true)
+    } else {
+        (first.value_identifier()?, false)
+    };
+    (name.text != "_").then_some((name.text, qualified))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Item<'source, const MAX_PARAMETERS: usize> {
     UseAlias(UseAlias<'source>),
+    TypeAlias(TypeAlias<'source>),
     Function(Function<'source, MAX_PARAMETERS>),
     Const(ConstItem<'source>),
     Static(ConstItem<'source>),
@@ -1276,6 +1303,7 @@ pub enum ParseErrorKind {
     UnsupportedStructDeclaration,
     UnsupportedEnumDeclaration,
     UnsupportedUsePath,
+    UnsupportedScalarTypeAlias,
     ExpectedUseSeparator,
     UnsupportedVisibilityScope,
     ExpectedVisibilityDelimiter,
@@ -3916,6 +3944,34 @@ impl<'source> Parser<'source> {
         Ok(attributes)
     }
 
+    fn type_alias(&mut self) -> Result<TypeAlias<'source>, ParseError> {
+        let name = self.value_identifier()?;
+        if matches!(
+            name.text,
+            "_" | "bool" | "char" | "str" | "f16" | "f32" | "f64" | "f128"
+        ) || crate::IntegerType::from_name(name.text).is_some()
+        {
+            return Err(self.error(ParseErrorKind::UnsupportedScalarTypeAlias, Some(name)));
+        }
+        if self.take_text("=")?.is_none() {
+            let token = self.peek()?;
+            return Err(self.error(ParseErrorKind::ExpectedEquals, token));
+        }
+        let target = self.type_until(&[TokenKind::Semicolon])?;
+        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+        if flat_type_name(target.text).is_none() {
+            return Err(ParseError {
+                kind: ParseErrorKind::UnsupportedScalarTypeAlias,
+                span: target.span,
+            });
+        }
+        Ok(TypeAlias {
+            name: name.text,
+            name_span: name.span,
+            target,
+        })
+    }
+
     fn const_item(&mut self, public: bool) -> Result<ConstItem<'source>, ParseError> {
         let name = self.value_identifier()?;
         self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedType)?;
@@ -4758,6 +4814,7 @@ impl<'source> Parser<'source> {
                     }
                 }
                 Some("static") if !no_mangle && !naked => Item::Static(self.const_item(public)?),
+                Some("type") if !no_mangle && !naked => Item::TypeAlias(self.type_alias()?),
                 Some("trait") if !no_mangle && !naked => {
                     Item::Trait(self.trait_declaration(public)?)
                 }

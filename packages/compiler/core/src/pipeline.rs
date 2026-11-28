@@ -199,6 +199,9 @@ pub struct CompileError {
 impl CompileError {
     pub const fn message(&self) -> &'static str {
         match self.kind {
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedScalarTypeAlias) => {
+                "expected a simple type alias with a non-primitive name"
+            }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
                 "import requires `use self::name as alias;` or `use crate::name as alias;`"
             }
@@ -244,6 +247,12 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicImport) => {
                 "cycle in local import aliases"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnknownScalarTypeAliasTarget) => {
+                "unknown scalar type alias target"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::CyclicTypeAlias) => {
+                "cycle in local type aliases"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicConstant) => {
                 "cycle in module constant dependencies"

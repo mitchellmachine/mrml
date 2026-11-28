@@ -116,6 +116,8 @@ pub enum SemanticErrorKind {
     DuplicateDefinition,
     UnknownUseTarget,
     CyclicImport,
+    UnknownScalarTypeAliasTarget,
+    CyclicTypeAlias,
     CyclicConstant,
     UnresolvedConstantName,
     ExpectedBooleanOperand,
@@ -189,6 +191,7 @@ pub fn analyze_constants<
                 Some((constant.name, constant.name_span))
             }
             Item::Trait(declaration) => Some((declaration.name, declaration.name_span)),
+            Item::TypeAlias(alias) => Some((alias.name, alias.name_span)),
             Item::UseAlias(alias) => {
                 let target = module.value_name(alias.target).ok_or(SemanticError {
                     kind: SemanticErrorKind::CyclicImport,
@@ -206,7 +209,7 @@ pub fn analyze_constants<
         }) else {
             continue;
         };
-        let in_type_namespace = matches!(item, Item::Trait(_));
+        let in_type_namespace = matches!(item, Item::Trait(_) | Item::TypeAlias(_));
         let symbol = Some((name, in_type_namespace));
         if symbols[..symbol_count].contains(&symbol) {
             return Err(SemanticError {
@@ -218,6 +221,15 @@ pub fn analyze_constants<
 
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
+            Item::TypeAlias(alias) => {
+                resolve_module_scalar_type_name(module, alias.target.text).map_err(|kind| {
+                    SemanticError {
+                        kind,
+                        span: alias.target.span,
+                    }
+                })?;
+                continue;
+            }
             Item::Function(_)
             | Item::UseAlias(_)
             | Item::Trait(_)
@@ -263,6 +275,38 @@ pub fn analyze_constants<
             .sort_unstable_by_key(|constant| constant.map(|constant| constant.span.start));
     }
     Ok(table)
+}
+
+pub(crate) fn resolve_module_scalar_type_name<
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    mut name: &'source str,
+) -> Result<&'source str, SemanticErrorKind> {
+    let is_primitive =
+        |candidate: &str| candidate == "bool" || crate::IntegerType::from_name(candidate).is_some();
+    for _ in 0..=module.item_count() {
+        if is_primitive(name) {
+            return Ok(name);
+        }
+        let (identifier, qualified) = crate::parser::flat_type_name(name)
+            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
+        if !qualified && is_primitive(identifier) {
+            return Ok(identifier);
+        }
+        name = module
+            .items()
+            .iter()
+            .flatten()
+            .find_map(|item| match item {
+                Item::TypeAlias(alias) if alias.name == identifier => Some(alias.target.text),
+                _ => None,
+            })
+            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
+    }
+    Err(SemanticErrorKind::CyclicTypeAlias)
 }
 
 fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {
@@ -582,6 +626,12 @@ fn check_scalar_constant_types<
             .value_name(name)
             .and_then(|name| module.value_item(name))
     };
+    let declared_type = |text| {
+        resolve_module_scalar_type_name(module, text)
+            .ok()
+            .and_then(ScalarConstantType::from_name)
+            .or_else(|| ScalarConstantType::from_name(text))
+    };
     // In this scalar subset, the parser appends parents after their operands.
     let mut types: [Option<ScalarConstantType>; MAX_NODES] = [None; MAX_NODES];
     for (index, expression) in tree.nodes().iter().enumerate() {
@@ -596,7 +646,7 @@ fn check_scalar_constant_types<
         let inferred = match expression.kind {
             ExprKind::Identifier(name) => match declaration(name) {
                 Some(Item::Const(constant) | Item::Static(constant)) => {
-                    ScalarConstantType::from_name(constant.ty.text)
+                    declared_type(constant.ty.text)
                 }
                 _ => None,
             },
@@ -625,7 +675,7 @@ fn check_scalar_constant_types<
                     .zip(function.parameters().iter().flatten())
                 {
                     if let Some(actual) = type_of(*argument)
-                        && let Some(expected) = ScalarConstantType::from_name(parameter.ty.text)
+                        && let Some(expected) = declared_type(parameter.ty.text)
                         && actual.common_type(expected).is_none()
                     {
                         return Err(SemanticError {
@@ -634,9 +684,7 @@ fn check_scalar_constant_types<
                         });
                     }
                 }
-                function
-                    .return_type
-                    .and_then(|ty| ScalarConstantType::from_name(ty.text))
+                function.return_type.and_then(|ty| declared_type(ty.text))
             }
             ExprKind::Integer(literal) => Some(ScalarConstantType::Integer(
                 literal.suffix.and_then(IntegerType::from_name),
@@ -727,16 +775,17 @@ fn evaluate_module_constant<
     target: TargetLayout,
     allow_deferral: bool,
 ) -> Result<ModuleConstantEvaluation<'source>, SemanticError> {
-    let integer_type = if constant.ty.text == "bool" {
-        None
-    } else {
-        Some(
-            crate::IntegerType::from_name(constant.ty.text).ok_or(SemanticError {
-                kind: SemanticErrorKind::UnsupportedConstantType,
-                span: constant.ty.span,
-            })?,
-        )
-    };
+    let ty = resolve_module_scalar_type_name(module, constant.ty.text).map_err(|kind| {
+        SemanticError {
+            kind: if kind == SemanticErrorKind::UnknownScalarTypeAliasTarget {
+                SemanticErrorKind::UnsupportedConstantType
+            } else {
+                kind
+            },
+            span: constant.ty.span,
+        }
+    })?;
+    let integer_type = crate::IntegerType::from_name(ty);
     let tree = constant
         .parse_initializer::<MAX_EXPRESSION_NODES>()
         .map_err(|error| SemanticError {
@@ -794,7 +843,7 @@ fn evaluate_module_constant<
         };
         return Ok(ModuleConstantEvaluation::Value(Constant {
             name: constant.name,
-            ty: constant.ty.text,
+            ty,
             value: u128::from(value),
             span: Span {
                 start: constant.name_span.start,
@@ -876,7 +925,7 @@ fn evaluate_module_constant<
             })?;
         value & signed_mask(bits) == value
     } else {
-        value <= maximum_unsigned_value(constant.ty.text, target)
+        value <= maximum_unsigned_value(ty, target)
     };
     if !in_range {
         return Err(SemanticError {
@@ -886,7 +935,7 @@ fn evaluate_module_constant<
     }
     Ok(ModuleConstantEvaluation::Value(Constant {
         name: constant.name,
-        ty: constant.ty.text,
+        ty,
         value,
         span: Span {
             start: constant.name_span.start,

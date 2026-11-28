@@ -131,6 +131,12 @@ and the declared result type of a top-level conditional. These checks also
 apply to skipped conditions and arms. Unsuffixed integer arms can infer
 their width from the other arm or the declaration. Deferred references use
 the declared types, cycles produce an error, and the table is in source order.
+Non-generic type aliases in the flat module can name `bool` or a primitive
+integer type, including through forward aliases and `self` or `crate`
+paths. Scalar constant and static declarations use the underlying type.
+The trait type table uses the same identity for the alias and its target.
+Primitive-name shadowing and aliases in general function signatures
+remain unsupported.
 Scalar initializer calls check their const target, arity, and known
 argument types before evaluation, including calls in unselected branches.
 Arguments are evaluated in the caller's scope and participate in the same
