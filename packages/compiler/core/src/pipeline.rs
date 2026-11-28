@@ -575,6 +575,45 @@ mod tests {
     }
 
     #[test]
+    fn source_helpers_work_in_tail_calls_and_local_initializers() {
+        for source in [
+            concat!(
+                "fn add_step(value: i32) -> i32 { value + 2 } ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_step(40) }",
+            ),
+            concat!(
+                "use self::add_step as lift; fn add_step(value: i32) -> i32 { value + 2 } ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+                "{ let result: i32 = lift(40); result }",
+            ),
+        ] {
+            for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+                assert!(compile(source, "answer", format).is_ok(), "{source}");
+            }
+        }
+        let inline_const = concat!(
+            "fn add_step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "{ const { add_step(40) } }",
+        );
+        assert!(compile(inline_const, "answer", ObjectFormat::Elf64).is_err());
+
+        let const_call = concat!(
+            "const fn add_step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_step(40) }",
+        );
+        let literal = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        assert_eq!(
+            compile(const_call, "answer", ObjectFormat::Elf64)
+                .unwrap()
+                .bytes(),
+            compile(literal, "answer", ObjectFormat::Elf64)
+                .unwrap()
+                .bytes(),
+        );
+    }
+
+    #[test]
     fn compiles_source_to_both_native_object_formats() {
         let source = "const BASE: u64 = 40; #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> u64 { BASE + 2 }";
         let elf = compile(source, "answer", ObjectFormat::Elf64).unwrap();
