@@ -23,6 +23,7 @@ pub enum PlatformMmioError {
 pub struct BootEcamReadPlan<const WINDOWS: usize> {
     mappings: [Option<Mapping>; WINDOWS],
     slot: usize,
+    table_frames: u64,
 }
 
 impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
@@ -73,7 +74,16 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
                 return Err(InvalidRange);
             }
         }
-        Ok(Self { mappings, slot })
+        if next == virtual_start.get() {
+            return Err(InvalidRange);
+        }
+        let first = virtual_start.get();
+        let last = next - 1;
+        let touched = |shift: u32| (last >> shift) - (first >> shift) + 1u64;
+        // One private PDPT, one directory per covered GiB, and one leaf
+        // table per covered 2 MiB. The existing PML4 frame is not counted.
+        let table_frames = 1 + touched(30) + touched(21);
+        Ok(Self { mappings, slot, table_frames })
     }
 
     pub fn mappings(&self) -> impl Iterator<Item = Mapping> + Clone + '_ {
@@ -82,6 +92,12 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
 
     pub(super) const fn slot(&self) -> usize {
         self.slot
+    }
+
+    /// Exact number of new 4 KiB table frames needed for the detached branch.
+    /// Does not reserve memory or establish that candidate backing is safe.
+    pub const fn required_table_frames(&self) -> u64 {
+        self.table_frames
     }
 
     /// Verify that the exact boot root has an unused slot for a detached
@@ -1351,6 +1367,17 @@ mod tests {
         let memory = MemoryMap::new(&regions).unwrap();
         let start = VirtAddr::new(0xffff_d900_0000_0000).unwrap();
         let plan = BootEcamReadPlan::new(&policy, &memory, start).unwrap();
+        assert_eq!(plan.required_table_frames(), 3);
+        for (address, frames) in [
+            (start.get() + (1 << 20), 4),
+            (start.get() + (1 << 30) - (1 << 20), 5),
+        ] {
+            let offset = VirtAddr::new(address).unwrap();
+            assert_eq!(
+                BootEcamReadPlan::new(&policy, &memory, offset).unwrap().required_table_frames(),
+                frames,
+            );
+        }
         let expected = [(0xe030_0000, start.get()), (0xf000_0000, start.get() + (1 << 20))];
         assert_eq!(plan.mappings().count(), expected.len());
         for (mapping, (physical, virt)) in plan.mappings().zip(expected) {
