@@ -2612,6 +2612,38 @@ mod tests {
     }
 
     #[test]
+    fn qemu_native_dmar_scopes_do_not_cover_the_advertised_segment() {
+        // Checksummed XSDT-selected tables from an enrolled QEMU 11.1.3
+        // q35 boot, byte-identical to the strict v3 handoff's copies.
+        let dmar = [
+            0x44, 0x4d, 0x41, 0x52, 0x78, 0, 0, 0, 1, 4, 0x42, 0x4f, 0x43, 0x48, 0x53, 0x20,
+            0x42, 0x58, 0x50, 0x43, 0x20, 0x20, 0x20, 0x20, 1, 0, 0, 0, 0x42, 0x58, 0x50, 0x43,
+            1, 0, 0, 0, 0x2f, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0x48, 0, 0, 0, 0, 0, 0, 0, 0xd9, 0xfe, 0, 0, 0, 0,
+            3, 8, 0, 0, 0, 0xff, 0, 0, 1, 8, 0, 0, 0, 0, 0, 0,
+            1, 8, 0, 0, 0, 0, 1, 0, 1, 8, 0, 0, 0, 0, 2, 0,
+            1, 8, 0, 0, 0, 0, 0x1f, 0, 1, 8, 0, 0, 0, 0, 0x1f, 2,
+            1, 8, 0, 0, 0, 0, 0x1f, 3,
+        ];
+        let mcfg = [
+            0x4d, 0x43, 0x46, 0x47, 0x3c, 0, 0, 0, 1, 0x5c, 0x42, 0x4f, 0x43, 0x48, 0x53, 0x20,
+            0x42, 0x58, 0x50, 0x43, 0x20, 0x20, 0x20, 0x20, 1, 0, 0, 0, 0x42, 0x58, 0x50, 0x43,
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0,
+            0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 0,
+        ];
+        let dmar = DmarTopology::<8, 32>::parse(&dmar).unwrap();
+        let mcfg = McfgTopology::<16>::parse(&mcfg).unwrap();
+        let arena = host_arena(0x19ad_8000, 256);
+        let unit = dmar.units().next().unwrap();
+        assert!(!unit.include_all);
+        assert_eq!(dmar.scopes(unit).count(), 7);
+        assert_eq!(
+            dmar.boot_vtd_inventory(&mcfg, arena).unwrap_err(),
+            BootVtdInventoryError::UncoveredSegment,
+        );
+    }
+
+    #[test]
     fn boot_inventory_rejects_unhandled_dmar_metadata_and_non_ram_apertures() {
         use BootVtdInventoryError::*;
         let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
