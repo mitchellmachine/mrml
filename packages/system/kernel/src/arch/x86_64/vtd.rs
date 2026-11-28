@@ -2699,6 +2699,27 @@ mod tests {
                 && entry.pages() == 1 && entry.permissions() == PagePermissions::KERNEL_MMIO_READ
         }));
         assert_eq!(plan.mappings().count(), 2);
+        use crate::arch::x86_64::BootEcamReservationError::{OutsideHostTables, Overlap};
+        let same_table = BootVtdReadPlan::<2>::new(&inventory, &memory, start).unwrap();
+        let crossing_2m = VirtAddr::new(0xffff_9000_001f_f000).unwrap();
+        let crossing_1g = VirtAddr::new(0xffff_9000_3fff_f000).unwrap();
+        assert_eq!(same_table.required_table_frames(), 3);
+        assert_eq!(BootVtdReadPlan::<2>::new(&inventory, &memory, crossing_2m).unwrap().required_table_frames(), 4);
+        let crossing = BootVtdReadPlan::<2>::new(&inventory, &memory, crossing_1g).unwrap();
+        assert_eq!(crossing.required_table_frames(), 5);
+        let host = [host_arena(0x20_0000, 8), first, second];
+        let host_map = MemoryMap::new(&host).unwrap();
+        let supervisor = host_arena(0x20_0000, 2);
+        let ecam = host_arena(0x20_2000, 1);
+        let base = PhysAddr::new(0x20_3000).unwrap();
+        assert_eq!(crossing.check_table_reservation(&host_map, base, supervisor, ecam),
+            Ok(host_arena(base.get(), 5)));
+        assert_eq!(crossing.check_table_reservation(&host_map, ecam.start(), supervisor, ecam),
+            Err(Overlap));
+        assert_eq!(crossing.check_table_reservation(&host_map, base, supervisor, supervisor),
+            Err(Overlap));
+        assert_eq!(crossing.check_table_reservation(&host_map, PhysAddr::new(0x20_4000).unwrap(), supervisor, ecam),
+            Err(OutsideHostTables));
         // Sample every exact unit, rather than allowing one stable unit
         // to stand in for the complete inventory.
         use super::{VtdBootRegister, VtdBootObservationError};
