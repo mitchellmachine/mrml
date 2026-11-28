@@ -17,7 +17,8 @@ impl CetCapabilities {
         Self::from_leaf7(leaf.ecx, leaf.edx)
     }
 
-    const fn from_leaf7(ecx: u32, edx: u32) -> Self {
+    /// Decode CPUID leaf 7, subleaf 0, after checking that leaf 7 exists.
+    pub const fn from_leaf7(ecx: u32, edx: u32) -> Self {
         Self {
             indirect_branch_tracking: edx & (1 << 20) != 0,
             shadow_stack: ecx & (1 << 7) != 0,
