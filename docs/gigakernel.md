@@ -550,7 +550,11 @@ This binds the supplied data to the planned keys, not to live hardware.
 
 The same sampler passed against QEMU 11.1.3's q35 Intel IOMMU model in
 Arch WSL. The CPU was paused, with no disk, USB controller or physical
-device passed through. The fixture issued exactly eight fixed register
+device passed through. The fixture uses independently constructed DMAR, MCFG and memory
+records to check the plan, then reads the emulated register page through
+qtest. It validates the observed one-page extent and rejects the same
+observation when that page is classified as reserved RAM.
+The fixture issued exactly eight fixed register
 reads and observed that translation and the root pointer were inactive
 and the root address was zero. It issued no register writes. This tests
 the emulated register interface only; it does not test installed CPU
