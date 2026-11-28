@@ -85,6 +85,7 @@ impl<const MAX_CONSTANTS: usize> ConstantResolver for ConstantTable<'_, MAX_CONS
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SemanticErrorKind {
     DuplicateDefinition,
+    UnknownUseTarget,
     TooManyConstants,
     UnsupportedConstantType,
     ConstantOutOfRange,
@@ -124,6 +125,19 @@ pub fn analyze_constants<
                 Some((constant.name, constant.name_span))
             }
             Item::Trait(declaration) => Some((declaration.name, declaration.name_span)),
+            Item::UseAlias(alias) => {
+                if !module.items().iter().flatten().any(|item| match item {
+                    Item::Function(function) => function.name == alias.target,
+                    Item::Const(constant) | Item::Static(constant) => constant.name == alias.target,
+                    _ => false,
+                }) {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::UnknownUseTarget,
+                        span: alias.target_span,
+                    });
+                }
+                Some((alias.name, alias.name_span))
+            }
             Item::TraitImplementation(_) => None,
         }) else {
             continue;
@@ -138,7 +152,12 @@ pub fn analyze_constants<
 
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
-            Item::Function(_) | Item::Trait(_) | Item::TraitImplementation(_) => continue,
+            Item::Function(_)
+            | Item::UseAlias(_)
+            | Item::Trait(_)
+            | Item::TraitImplementation(_) => {
+                continue;
+            }
         };
         if table.count == MAX_CONSTANTS {
             return Err(SemanticError {
