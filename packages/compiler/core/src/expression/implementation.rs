@@ -2419,15 +2419,35 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))
     }
 
-    fn absolute_integer_size_of(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
+    fn absolute_size_of(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
         for text in ["core", "::", "mem", "::", "size_of", "::", "<"] {
             self.expect_size_of_token(text)?;
         }
         let ty = self.take()?;
-        let integer_type = ty
-            .and_then(Token::identifier)
-            .and_then(|token| IntegerType::from_name(token.text))
-            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
+        let usize_literal = |value| ExprKind::Integer(IntegerLiteral {
+            value,
+            suffix: Some("usize"),
+        });
+        let kind = if ty.is_some_and(|token| token.kind == TokenKind::OpenParen) {
+            self.expect_size_of_token(")")?;
+            usize_literal(0)
+        } else {
+            let name = ty
+                .and_then(Token::identifier)
+                .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
+            match name.text {
+                "bool" => usize_literal(1),
+                "char" => usize_literal(4),
+                name => {
+                    let integer_type = IntegerType::from_name(name)
+                        .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
+                    ExprKind::IntegerAssociatedConstant {
+                        integer_type,
+                        constant: IntegerAssociatedConstant::SizeOf,
+                    }
+                }
+            }
+        };
         if self.peek()?.is_some_and(|token| token.kind == TokenKind::Comma) {
             self.take()?;
         }
@@ -2435,10 +2455,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         self.expect_size_of_token("(")?;
         let close = self.expect_size_of_token(")")?;
         self.push(Expr {
-            kind: ExprKind::IntegerAssociatedConstant {
-                integer_type,
-                constant: IntegerAssociatedConstant::SizeOf,
-            },
+            kind,
             span: Span { start, end: close.span.end },
         })
     }
@@ -2450,7 +2467,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let token = self.take()?;
         match token {
             Some(token) if token.kind == TokenKind::PathSeparator => {
-                self.absolute_integer_size_of(token.span.start)
+                self.absolute_size_of(token.span.start)
             }
             Some(token) if token.text == "break" => {
                 if self
