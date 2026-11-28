@@ -208,6 +208,12 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedVisibilityDelimiter) => {
                 "expected `)` after the root visibility scope"
             }
+            CompileErrorKind::Parse(ParseErrorKind::InlineRequiresFunction) => {
+                "`#[inline]` requires a function declaration"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::InlineOnNakedFunction) => {
+                "`#[inline]` is incompatible with `#[unsafe(naked)]`"
+            }
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",
@@ -468,6 +474,19 @@ mod tests {
                 error.message(),
                 "use a lowercase integer base prefix: `0x`, `0o`, or `0b`"
             );
+        }
+    }
+
+    #[test]
+    fn bare_inline_hints_preserve_supported_function_object_bytes() {
+        const PLAIN: &str = "fn add_one(value: i32) -> i32 { value + 1 } \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
+        const ANNOTATED: &str = "#[inline] fn add_one(value: i32) -> i32 { value + 1 } \
+            #[inline] #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let expected = compile(PLAIN, "answer", format).unwrap();
+            let actual = compile(ANNOTATED, "answer", format).unwrap();
+            assert_eq!(actual.bytes(), expected.bytes());
         }
     }
 
