@@ -172,13 +172,15 @@ pub fn analyze_constants<
         }) else {
             continue;
         };
-        if symbols[..symbol_count].contains(&Some(name)) {
+        let in_type_namespace = matches!(item, Item::Trait(_));
+        let symbol = Some((name, in_type_namespace));
+        if symbols[..symbol_count].contains(&symbol) {
             return Err(SemanticError {
                 kind: SemanticErrorKind::DuplicateDefinition,
                 span: name_span,
             });
         }
-        symbols[symbol_count] = Some(name);
+        symbols[symbol_count] = symbol;
 
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
