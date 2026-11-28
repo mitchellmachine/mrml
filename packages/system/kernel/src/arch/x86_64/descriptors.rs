@@ -114,11 +114,13 @@ impl CpuDescriptorState {
     ///
     /// The caller must run on `self.cpu` with interrupts disabled. Handler and
     /// stack mappings must remain valid until this CPU is stopped permanently.
-    pub unsafe fn install(
+    /// With no per-vector handlers, the shared fallback must not inspect or
+    /// return through a trap frame: not every vector pushes an error code.
+    pub unsafe fn install<'a>(
         &mut self,
         entry_stack_top: u64,
         double_fault_stack_top: u64,
-        handlers: &[u64; 32],
+        handlers: impl Into<Option<&'a [u64; 32]>>,
         fallback: u64,
     ) -> Result<(), DescriptorError> {
         if usize::from(self.cpu) >= MAX_X86_64_CPUS {
@@ -446,35 +448,60 @@ pub unsafe fn install_fail_stop_tables(
     Ok(())
 }
 
-/// Installs distinct handlers for all architectural exception vectors and a
-/// fail-stop fallback for every external vector. All descriptors are validated
-/// before either table is modified or loaded.
+/// Installs the architectural exception handlers and a fallback for external
+/// vectors. Without separate handlers, the fallback serves every vector;
+/// gate privileges and the double-fault IST stay the same.
 ///
 /// # Safety
 ///
 /// The storage and privilege requirements are identical to
 /// [`install_fail_stop_tables`]. Every handler must remain executable for the
-/// lifetime of the loaded IDT.
-pub unsafe fn install_exception_tables(
+/// lifetime of the loaded IDT. A uniform fallback must not inspect or return
+/// through the differing hardware trap frames.
+pub unsafe fn install_exception_tables<'a>(
     gdt: *const u64,
     gdt_entries: usize,
     idt: *mut InterruptGate,
     idt_entries: usize,
-    handlers: &[u64; 32],
+    handlers: impl Into<Option<&'a [u64; 32]>>,
     fallback: u64,
     selector: u16,
 ) -> Result<(), DescriptorError> {
     validate_table_storage(gdt, gdt_entries, idt, idt_entries, selector)?;
     let fallback = InterruptGate::fail_stop(fallback, selector)?;
-    let exceptions = build_exception_gates(handlers, selector)?;
-    for (vector, gate) in exceptions.iter().copied().enumerate() {
-        unsafe { idt.add(vector).write(gate) };
+    // SAFETY: the caller guarantees writable IDT storage, and validation
+    // requires exactly 256 slots. Load the IDT only after all writes.
+    unsafe {
+        if let Some(handlers) = handlers.into() {
+            let exceptions = build_exception_gates(handlers, selector)?;
+            for (vector, gate) in exceptions.iter().copied().enumerate() {
+                idt.add(vector).write(gate);
+            }
+            for vector in 32..idt_entries {
+                idt.add(vector).write(fallback);
+            }
+        } else {
+            let (user, double_fault) = fail_stop_exception_overrides(fallback);
+            for vector in 0..idt_entries {
+                idt.add(vector).write(fallback);
+            }
+            idt.add(3).write(user);
+            idt.add(4).write(user);
+            idt.add(8).write(double_fault);
+        }
+        load_tables(gdt, gdt_entries, idt, idt_entries, selector);
     }
-    for vector in 32..idt_entries {
-        unsafe { idt.add(vector).write(fallback) };
-    }
-    unsafe { load_tables(gdt, gdt_entries, idt, idt_entries, selector) };
     Ok(())
+}
+
+fn fail_stop_exception_overrides(fallback: InterruptGate) -> (InterruptGate, InterruptGate) {
+    (
+        InterruptGate {
+            attributes: fallback.attributes | (3 << 5),
+            ..fallback
+        },
+        InterruptGate { ist: 1, ..fallback },
+    )
 }
 
 #[inline]
@@ -724,7 +751,17 @@ mod tests {
     fn shared_fail_stop_handler_preserves_exception_gate_policy() {
         let address = 0xffff_8000_0000_1000;
         let gates = build_exception_gates(&[address; 32], 0x38).unwrap();
+        let fallback = InterruptGate::fail_stop(address, 0x38).unwrap();
+        let (user, double_fault) = fail_stop_exception_overrides(fallback);
         for (vector, gate) in gates.into_iter().enumerate() {
+            assert_eq!(
+                gate,
+                match vector {
+                    3 | 4 => user,
+                    8 => double_fault,
+                    _ => fallback,
+                }
+            );
             assert_eq!(
                 u64::from(gate.low) | (u64::from(gate.middle) << 16) | (u64::from(gate.high) << 32),
                 address
@@ -755,6 +792,21 @@ mod tests {
                     idt.len(),
                     &handlers,
                     0xffff_8000_0000_2000,
+                    0x38,
+                )
+            },
+            Err(DescriptorError::InvalidHandler)
+        );
+        assert!(idt.iter().all(|gate| *gate == InterruptGate::MISSING));
+        assert_eq!(
+            unsafe {
+                install_exception_tables(
+                    gdt.as_ptr(),
+                    gdt.len(),
+                    idt.as_mut_ptr(),
+                    idt.len(),
+                    None::<&[u64; 32]>,
+                    0x0000_8000_0000_0000,
                     0x38,
                 )
             },

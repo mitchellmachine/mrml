@@ -285,6 +285,13 @@ Keeping unused probe-only interrupt and user-call entry stubs out of the
 normal profile lowers that to 23,485 executable bytes and a 34,816-byte
 PE. The normal exception gates and the diagnostic profiles are unchanged.
 
+Normal boot now validates one shared halt handler and fills the interrupt
+table directly, then sets the breakpoint, overflow, and double-fault
+entries to their existing gate settings before loading the table. This no
+longer builds a temporary array of identical handler addresses or checks
+those addresses repeatedly. The normal release has 22,765 executable
+bytes and a 34,304-byte PE.
+
 The next boundary now has a tested owner selection record for exactly one
 release manifest and one measured service image. Its fixed 152-byte format
 starts with the supervisor role tag, followed by the little-endian release

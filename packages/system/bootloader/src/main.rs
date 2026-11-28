@@ -6953,9 +6953,9 @@ unsafe fn install_descriptor_state(
     // fail-stop target for every gate, retaining vector 8's dedicated IST.
     // Probes still receive their exact vector and normalized trap frame.
     #[cfg(all(feature = "production-policy", not(feature = "fault-probe")))]
-    let handlers = &[fallback; 32];
+    let handlers: Option<&[u64; 32]> = None;
     #[cfg(any(not(feature = "production-policy"), feature = "fault-probe"))]
-    let handlers = unsafe { &mrml_exception_table };
+    let handlers = unsafe { Some(&mrml_exception_table) };
     if unsafe { state.install(kernel_stack, double_fault_stack, handlers, fallback) }.is_err() {
         halt();
     }
