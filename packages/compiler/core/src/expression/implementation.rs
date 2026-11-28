@@ -1177,7 +1177,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
         self.is_boolean_expression_with_resolver(id, depth, &NoConstants)
     }
 
-    pub(crate) fn is_boolean_expression_with_resolver<R: ConstantResolver>(
+    fn is_boolean_expression_with_resolver<R: ConstantResolver>(
         &self,
         id: ExprId,
         depth: usize,

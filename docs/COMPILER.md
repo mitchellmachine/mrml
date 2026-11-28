@@ -125,8 +125,11 @@ executes the selected operands and branches. All module value names in these
 scalar initializers resolve before evaluation. An unresolved value or callee
 is diagnosed at its source span even in an unselected branch. Both operands
 of scalar short-circuit operators must have type `bool`, with named
-operand types determined from their declarations. Deferred references use
-the declared types, cycles produce an error, and the table is in source order.
+operand types determined from their declarations. Scalar conditionals check
+known types of both arms, including the arm skipped during evaluation, and
+the declared result type of a top-level conditional. Unsuffixed integer arms
+can infer their width from the other arm or the declaration. Deferred references
+use the declared types, cycles produce an error, and the table is in source order.
 Const helper arguments are evaluated in the caller's scope and participate
 in the same dependency worklist, including arguments of nested calls.
 Each helper body starts with the available module constants and its own

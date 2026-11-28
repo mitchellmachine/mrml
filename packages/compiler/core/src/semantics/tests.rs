@@ -162,6 +162,7 @@ mod tests {
     fn checks_both_operands_of_scalar_constant_short_circuit_operators() {
         for (source, operand) in [
             ("const A: bool = true || 1u8;", "1u8"),
+            ("const A: bool = true || (true + false);", "true + false"),
             (
                 "const A: bool = false && crate::NUMBER; const NUMBER: u8 = 1;",
                 "crate::NUMBER",
@@ -185,6 +186,47 @@ mod tests {
         let module = Parser::new(source).parse_module::<4, 2>().unwrap();
         let table = analyze_constants::<4, 16, 4, 2>(&module, TargetLayout::X86_64).unwrap();
         assert_eq!(table.resolve("A"), Some(1));
+    }
+
+    #[test]
+    fn checks_scalar_constant_conditional_types_before_evaluation() {
+        let mixed_arms = SemanticErrorKind::ConditionalConstantTypeMismatch;
+        let declared_type = SemanticErrorKind::ConditionalConstantResultTypeMismatch;
+        for (source, span, expected) in [
+            (
+                "const A: u16 = if true { 42 } else { false };",
+                "false",
+                mixed_arms,
+            ),
+            (
+                "const A: u16 = if false { 1u8 } else { 42u16 };",
+                "42u16",
+                mixed_arms,
+            ),
+            (
+                "const A: u16 = if true { 42 } else { smaller() }; const fn smaller() -> u8 { 0 }",
+                "if true { 42 } else { smaller() }",
+                declared_type,
+            ),
+            (
+                "const A: u16 = if true { 42 } else { 1u8 == 2 };",
+                "1u8 == 2",
+                mixed_arms,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+            let error =
+                analyze_constants::<2, 16, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, expected);
+            assert_eq!(&source[error.span.start..error.span.end], span);
+        }
+
+        let source = "const A: u16 = if true { 42u16 } else { 64 >> 3u8 }; \
+            const B: u16 = if true { 42 } else { crate::ZERO }; const ZERO: u16 = 0;";
+        let module = Parser::new(source).parse_module::<3, 2>().unwrap();
+        let table = analyze_constants::<3, 16, 3, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("A"), Some(42));
+        assert_eq!(table.resolve("B"), Some(42));
     }
 
     #[test]
@@ -259,17 +301,20 @@ mod tests {
         assert_eq!(table.resolve("BYTE"), Some(42));
         assert_eq!(table.resolve("COMPARED"), Some(42));
 
-        for source in [
-            "const BAD: u16 = '*';",
-            "const BAD: u16 = if true { '*' } else { '+' };",
+        for (source, expected) in [
+            (
+                "const BAD: u16 = '*';",
+                SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch),
+            ),
+            (
+                "const BAD: u16 = if true { '*' } else { '+' };",
+                SemanticErrorKind::ConditionalConstantResultTypeMismatch,
+            ),
         ] {
             let module = Parser::new(source).parse_module::<2, 2>().unwrap();
             let error =
                 analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
-            assert_eq!(
-                error.kind,
-                SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch)
-            );
+            assert_eq!(error.kind, expected);
         }
 
         let module = Parser::new("const BAD: u16 = '*' + 0u16;")
