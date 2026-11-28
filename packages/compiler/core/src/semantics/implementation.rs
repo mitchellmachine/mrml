@@ -893,6 +893,59 @@ fn evaluate_boolean_const_function_body<
     evaluate_boolean_const_expression(context, &tail, tail.root(), resolver, depth)
 }
 
+fn const_tail_local_integer_types<const MAX_LOCALS: usize>(
+    body: &crate::FunctionBody<'_, MAX_LOCALS>,
+    return_type: ConstCallType,
+) -> [Option<crate::IntegerType>; MAX_LOCALS] {
+    let mut types = [None; MAX_LOCALS];
+    let ConstCallType::Integer(ty) = return_type else {
+        return types;
+    };
+    let Ok(tail) = body.parse_tail::<1>() else {
+        return types;
+    };
+    let Some(ExprKind::Identifier(mut name)) = tail
+        .expression(tail.root())
+        .map(|expression| expression.kind)
+    else {
+        return types;
+    };
+    let locals = body.locals();
+    let mut visible = locals.len();
+    while let Some((index, local)) =
+        locals[..visible]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, entry)| {
+                let local = entry.as_ref()?;
+                (local.name == name).then_some((index, local))
+            })
+    {
+        types[index] = Some(ty);
+        if local
+            .ty
+            .is_some_and(|local_ty| crate::IntegerType::from_name(local_ty.text) != Some(ty))
+        {
+            break;
+        }
+        let initializer = local.parse_initializer::<1>().ok().and_then(|tree| {
+            tree.expression(tree.root())
+                .map(|expression| expression.kind)
+        });
+        match initializer {
+            Some(ExprKind::Identifier(source)) => {
+                name = source;
+                visible = index;
+            }
+            Some(ExprKind::Integer(_)) => break,
+            _ if local.ty.is_some() => break,
+            _ => return [None; MAX_LOCALS],
+        }
+    }
+    types
+}
+
 fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
     body: &crate::FunctionBody<'source, MAX_PARAMETERS>,
@@ -900,13 +953,14 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
     resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<Option<u128>, SemanticErrorKind> {
+    let tail_types = const_tail_local_integer_types(body, return_type);
     for statement in body.statements().iter().flatten() {
         match statement {
             crate::BodyStatement::Local(index) => {
                 let local = body.locals()[*index]
                     .as_ref()
                     .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-                evaluate_const_local(context, local, resolver, depth)?;
+                evaluate_const_local(context, local, tail_types[*index], resolver, depth)?;
             }
             crate::BodyStatement::Assignment(index) => {
                 let assignment = body.assignments()[*index]
@@ -1018,7 +1072,7 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                         for action in branch.actions().iter().flatten() {
                             match action {
                                 crate::ConditionalAssignmentAction::Local(local) => {
-                                    evaluate_const_local(context, local, resolver, depth)?;
+                                    evaluate_const_local(context, local, None, resolver, depth)?;
                                 }
                                 crate::ConditionalAssignmentAction::Assignment(assignment) => {
                                     evaluate_const_assignment(
@@ -1051,7 +1105,7 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                     for action in conditional.else_actions().iter().flatten() {
                         match action {
                             crate::ConditionalAssignmentAction::Local(local) => {
-                                evaluate_const_local(context, local, resolver, depth)?;
+                                evaluate_const_local(context, local, None, resolver, depth)?;
                             }
                             crate::ConditionalAssignmentAction::Assignment(assignment) => {
                                 evaluate_const_assignment(context, assignment, resolver, depth)?;
@@ -1181,6 +1235,7 @@ fn evaluate_const_return_statement<'source, const MAX_ITEMS: usize, const MAX_PA
 fn evaluate_const_local<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
     local: &crate::LocalBinding<'source>,
+    expected_integer: Option<crate::IntegerType>,
     resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<(), SemanticErrorKind> {
@@ -1195,9 +1250,17 @@ fn evaluate_const_local<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         None if tree.is_boolean_expression(tree.root(), 0) => ConstCallType::Bool,
         None => ConstCallType::Integer(
             integer_expression_type(context, &tree, tree.root(), resolver)
+                .or(expected_integer)
                 .unwrap_or(crate::IntegerType::I32),
         ),
     };
+    if let Some(expected) = expected_integer
+        && !matches!(ty, ConstCallType::Integer(actual) if actual == expected)
+    {
+        return Err(SemanticErrorKind::Execution(
+            ExecutionError::IntegerResultTypeMismatch,
+        ));
+    }
     let value = match ty {
         ConstCallType::Bool => u128::from(evaluate_boolean_const_expression(
             context,
@@ -1352,7 +1415,7 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
         for operation in loop_statement.operations().iter().flatten() {
             match operation {
                 crate::LoopOperation::Local(local) => {
-                    evaluate_const_local(context, local, resolver, depth)?;
+                    evaluate_const_local(context, local, None, resolver, depth)?;
                 }
                 crate::LoopOperation::Assignment(assignment) => {
                     evaluate_const_assignment(context, assignment, resolver, depth)?;
@@ -1464,7 +1527,7 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                         match action {
                                             crate::ConditionalLoopAction::Local(local) => {
                                                 evaluate_const_local(
-                                                    context, local, resolver, depth,
+                                                    context, local, None, resolver, depth,
                                                 )?;
                                             }
                                             crate::ConditionalLoopAction::Assignment(
@@ -1668,7 +1731,7 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                                 .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
                             match action {
                                 crate::ConditionalLoopAction::Local(local) => {
-                                    evaluate_const_local(context, local, resolver, depth)?
+                                    evaluate_const_local(context, local, None, resolver, depth)?
                                 }
                                 crate::ConditionalLoopAction::Assignment(assignment) => {
                                     evaluate_const_assignment(
@@ -1741,7 +1804,7 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                     for action in actions.iter().flatten() {
                         match action {
                             crate::ConditionalLoopAction::Local(local) => {
-                                evaluate_const_local(context, local, resolver, depth)?;
+                                evaluate_const_local(context, local, None, resolver, depth)?;
                             }
                             crate::ConditionalLoopAction::Assignment(assignment) => {
                                 evaluate_const_assignment(context, assignment, resolver, depth)?;

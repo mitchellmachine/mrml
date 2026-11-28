@@ -2572,6 +2572,12 @@ this context when the result of constant IR evaluation is a negative literal.
 This checks standalone literals and selected branch results, including signed
 minima. IR-backed unsigned constant and const helper results reject `-0`.
 
+In a const function, a direct tail reference can supply the declared integer
+return type to an unannotated integer literal initializer. The constraint
+follows direct local aliases using the binding visible at each initializer.
+Assignments use the resulting width, and conflicting concrete literal or
+declared types produce an error.
+
 A module constant initializer evaluated through integer IR checks its result
 against the declared integer type when the value already has an integer or
 Boolean type. An explicit cast can supply the declared result type. Matching
