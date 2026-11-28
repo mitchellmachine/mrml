@@ -697,6 +697,8 @@ pub enum BootVtdInventoryError {
     ConfigUnavailable,
     RequesterMismatch,
     BusMasterEnabled(DeviceAddress),
+    PciePendingStatusUnverified(DeviceAddress),
+    PcieTransactionsPending(DeviceAddress),
     RouteNotVerified(DmarError),
 }
 
@@ -707,6 +709,76 @@ pub struct BootPciRequester {
     pub address: DeviceAddress,
     pub vendor_device: u32,
     pub remapper: PhysAddr,
+}
+
+fn check_selected_pcie_device_status<C: PciConfigSpace>(
+    requester: BootPciRequester,
+    config: &mut C,
+) -> Result<(), BootVtdInventoryError> {
+    use BootVtdInventoryError::*;
+    let address = requester.address;
+    let unverified = PciePendingStatusUnverified(address);
+    let mut read = |offset| config.read_u32(address, offset)
+        .filter(|&value| value != u32::MAX)
+        .ok_or(ConfigUnavailable);
+    let mut sample = || {
+        if read(0)? != requester.vendor_device {
+            return Err(RequesterMismatch);
+        }
+        let command_status = read(4)?;
+        if command_status & (1 << 2) != 0 {
+            return Err(BusMasterEnabled(address));
+        }
+        // This preflight applies to conventional endpoint headers, not
+        // bridges, root ports, or CardBus with a different pointer layout.
+        if command_status & (1 << 20) == 0 || (read(0x0c)? >> 16) & 0x7f != 0 {
+            return Err(unverified);
+        }
+        let mut offset = (read(0x34)? & 0xff) as u16;
+        let mut visited = 0u64;
+        let mut pcie = None;
+        while offset != 0 {
+            if !(0x40..=0xfc).contains(&offset) || offset & 3 != 0 {
+                return Err(unverified);
+            }
+            let bit = 1u64 << (offset / 4);
+            if visited & bit != 0 {
+                return Err(unverified);
+            }
+            visited |= bit;
+            let header = read(offset)?;
+            if header & 0xff == 0x10 {
+                let version = (header >> 16) & 0x0f;
+                let port_type = (header >> 20) & 0x0f;
+                if offset > 0xf4 || !matches!(version, 1 | 2) || port_type > 1
+                    || pcie.replace((offset, header)).is_some()
+                {
+                    return Err(unverified);
+                }
+            }
+            offset = ((header >> 8) & 0xff) as u16;
+        }
+        let (capability, header) = pcie.ok_or(unverified)?;
+        if visited & (0b110u64 << (capability / 4)) != 0 {
+            return Err(unverified);
+        }
+        // Device Control is the low word at cap+8; Device Status is high.
+        if read(capability + 8)? & (1 << 21) != 0 {
+            return Err(PcieTransactionsPending(address));
+        }
+        if read(4)? & (1 << 2) != 0 {
+            return Err(BusMasterEnabled(address));
+        }
+        if read(0)? != requester.vendor_device {
+            return Err(RequesterMismatch);
+        }
+        Ok((capability, header))
+    };
+    let first = sample()?;
+    if first != sample()? {
+        return Err(unverified);
+    }
+    Ok(())
 }
 
 const BOOT_PCI_POLICY_TAG: &[u8] = b"MRML-BOOT-PCI-POLICY-v1\0";
@@ -1283,6 +1355,25 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
         config: &mut C,
     ) -> Result<(), BootVtdInventoryError> {
         self.check_boot_pci_requesters(policy.mcfg, arena, policy.expected, config, true)
+    }
+
+    /// Sample the selected, owner-listed PCIe function only after the
+    /// complete requester census has found bus mastering off. A clear
+    /// Device Status bit is not evidence that posted writes have drained.
+    pub fn check_selected_boot_pcie_pending_clear<
+        C: PciConfigSpace,
+        const ALLOCATIONS: usize,
+    >(
+        &self,
+        policy: &PinnedBootPciPolicy<'_, ALLOCATIONS>,
+        arena: MemoryRegion,
+        selected: DeviceAddress,
+        config: &mut C,
+    ) -> Result<(), BootVtdInventoryError> {
+        let requester = policy.expected.iter().find(|entry| entry.address == selected)
+            .ok_or(BootVtdInventoryError::RequesterMismatch)?;
+        self.check_pinned_boot_pci_bus_master_off(policy, arena, config)?;
+        check_selected_pcie_device_status(*requester, config)
     }
 
     pub fn scopes(&self, unit: &DmarUnit) -> impl Iterator<Item = &DmarDeviceScope> {
@@ -2740,6 +2831,64 @@ mod tests {
             let mut config = Census { address, commands, command_reads: 0 };
             assert_eq!(dmar.check_pinned_boot_pci_bus_master_off(&policy, arena, &mut config), result);
             assert_eq!(config.command_reads, reads);
+        }
+    }
+
+    #[test]
+    fn pcie_pending_check_rejects_malformed_caps_pending_and_command_changes() {
+        use BootVtdInventoryError::*;
+        struct Config {
+            ptr: u32,
+            header: u32,
+            next: u32,
+            values: [Option<u32>; 2],
+            reads: usize,
+            status_reads: usize,
+            enable_after_status: bool,
+        }
+        impl PciConfigSpace for Config {
+            fn read_u32(&mut self, _address: DeviceAddress, offset: u16) -> Option<u32> {
+                match offset {
+                    0 => Some(0x1234_8086),
+                    4 => {
+                        self.reads += 1;
+                        Some((1 << 20) | if self.enable_after_status && self.reads == 2 { 4 } else { 0 })
+                    }
+                    0x0c => Some(0),
+                    0x34 => Some(self.ptr),
+                    0x40 => Some(self.header),
+                    0x44 => Some(self.next),
+                    0x48 => {
+                        let value = self.values[self.status_reads];
+                        self.status_reads += 1;
+                        value
+                    }
+                    0xf8 => Some(0x0002_0010),
+                    _ => panic!("unexpected offset"),
+                }
+            }
+        }
+        let address = DeviceAddress::new(0, 0x20, 3, 7).unwrap();
+        let requester = BootPciRequester {
+            address, vendor_device: 0x1234_8086, remapper: PhysAddr::new(0xfed9_0000).unwrap(),
+        };
+        let unverified = Err(PciePendingStatusUnverified(address));
+        for (ptr, header, next, values, enable, verdict, samples) in [
+            (0x40, 0x0002_0010, 0, [Some(0), Some(0)], false, Ok(()), 2),
+            (0x40, 0x0002_0010, 0, [Some(0), Some(1 << 21)], false, Err(PcieTransactionsPending(address)), 2),
+            (0x40, 0x0002_0010, 0, [Some(0), None], false, Err(ConfigUnavailable), 2),
+            (0x40, 0x0002_0010, 0, [Some(0), Some(0)], true, Err(BusMasterEnabled(address)), 1),
+            (0x41, 0, 0, [None; 2], false, unverified, 0),
+            (0x40, 0x0002_4010, 0, [None; 2], false, unverified, 0),
+            (0x40, 0x0002_4410, 0x0002_0010, [None; 2], false, unverified, 0),
+            (0x40, 0x0002_4410, 0x0000_0001, [None; 2], false, unverified, 0),
+            (0x40, 0x0042_0010, 0, [None; 2], false, unverified, 0),
+            (0x40, 0x0000_0001, 0, [None; 2], false, unverified, 0),
+            (0xf8, 0, 0, [None; 2], false, unverified, 0),
+        ] {
+            let mut config = Config { ptr, header, next, values, reads: 0, status_reads: 0, enable_after_status: enable };
+            assert_eq!(check_selected_pcie_device_status(requester, &mut config), verdict);
+            assert_eq!(config.status_reads, samples);
         }
     }
 
