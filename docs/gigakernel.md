@@ -292,6 +292,12 @@ longer builds a temporary array of identical handler addresses or checks
 those addresses repeatedly. The normal release has 22,765 executable
 bytes and a 34,304-byte PE.
 
+The handoff decoder bounds the fixed header and memory-region table
+before reading their fields. It walks complete region records without
+recomputing byte offsets for each field, while retaining canonicality,
+ordering, overlap, and retained-memory coverage checks. The normal
+release is now 22,253 executable bytes and a 33,792-byte PE.
+
 The next boundary now has a tested owner selection record for exactly one
 release manifest and one measured service image. Its fixed 152-byte format
 starts with the supervisor role tag, followed by the little-endian release
