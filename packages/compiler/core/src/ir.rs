@@ -250,8 +250,13 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     )?;
                 }
                 Instruction::Cast(target, pointer_bits) => {
-                    let value = pop(&stack, &mut stack_len)?;
-                    let bits = cast_integer(value, target, pointer_bits)
+                    let value = pop_typed(&stack, &mut stack_len)?;
+                    let source_bits = match value.ty.integer() {
+                        Some(source) => cast_integer(value.bits, source, pointer_bits),
+                        None => value.bits_without_type(),
+                    }
+                    .map_err(ExecutionError::Arithmetic)?;
+                    let bits = cast_integer(source_bits, target, pointer_bits)
                         .map_err(ExecutionError::Arithmetic)?;
                     push(
                         &mut stack,
@@ -1248,6 +1253,29 @@ mod tests {
         let program = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
         assert_eq!(program.execute::<_, 16>(&Resolver), Ok(1));
         assert_eq!(execute("0xffu8 > 0u8"), Ok(1));
+    }
+
+    #[test]
+    fn integer_casts_use_source_signedness_and_pointer_width() {
+        for (source, expected) in [
+            ("i8::MIN as i16", -128i128 as u128),
+            ("i8::MIN as u16", 65_408),
+            ("i8::MIN as u8", 128),
+            ("u8::MAX as i16", 255),
+            ("(-6i8) as i32", -6i128 as u128),
+            ("true as u8", 1),
+        ] {
+            assert_eq!(execute(source), Ok(expected), "{source}");
+        }
+
+        let tree = ExpressionParser::<16>::new("isize::MIN as i128")
+            .parse()
+            .unwrap();
+        for (pointer_bits, expected) in [(32, i32::MIN as i128), (64, i64::MIN as i128)] {
+            let program =
+                lower_expression_with_pointer_bits::<32, 16>(&tree, pointer_bits).unwrap();
+            assert_eq!(program.execute::<_, 16>(&NoConstants), Ok(expected as u128));
+        }
     }
 
     #[test]
