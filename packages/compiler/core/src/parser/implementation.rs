@@ -1201,7 +1201,7 @@ impl<'source> ConstItem<'source> {
     pub fn parse_initializer<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.initializer).parse()
+        ExpressionParser::new(self.initializer).parse_module_initializer()
     }
 }
 
@@ -1283,6 +1283,81 @@ pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
     (name.text != "_").then_some((name.text, qualified))
 }
 
+pub(crate) fn thin_pointer_pointee(text: &str) -> Option<&str> {
+    let mut tokens = Lexer::new(text);
+    if tokens.next_token().ok()??.text != "*" {
+        return None;
+    }
+    let qualifier = tokens.next_token().ok()??;
+    if !matches!(qualifier.text, "const" | "mut") {
+        return None;
+    }
+    let first = tokens.next_token().ok()??;
+    let pointee = text.get(first.span.start..)?;
+    (first.text == "*"
+        || first.kind == TokenKind::OpenBracket
+        || flat_type_name(pointee).is_some()
+        || is_unit_type(pointee))
+    .then_some(pointee)
+}
+
+fn parse_function_pointer_scalar(tokens: &mut Lexer<'_>, token: Token<'_>) -> Option<()> {
+    if token.kind == TokenKind::OpenParen {
+        return (tokens.next_token().ok()??.kind == TokenKind::CloseParen).then_some(());
+    }
+    let name = token.identifier()?.text;
+    (matches!(name, "bool" | "char" | "f32" | "f64") || crate::IntegerType::from_name(name).is_some())
+        .then_some(())
+}
+
+pub(crate) fn scalar_function_pointer_type(text: &str) -> Option<()> {
+    let mut tokens = Lexer::new(text);
+    let mut token = tokens.next_token().ok()??;
+    if token.text == "unsafe" {
+        token = tokens.next_token().ok()??;
+    }
+    if token.text == "extern" {
+        token = tokens.next_token().ok()??;
+        if token.kind == TokenKind::String {
+            if !matches!(token.text, "\"C\"" | "\"Rust\"") {
+                return None;
+            }
+            token = tokens.next_token().ok()??;
+        }
+    }
+    if token.text != "fn" || tokens.next_token().ok()??.kind != TokenKind::OpenParen {
+        return None;
+    }
+    let mut parameter = tokens.next_token().ok()??;
+    while parameter.kind != TokenKind::CloseParen {
+        let mut lookahead = tokens.clone();
+        if lookahead.next_token().ok()??.kind == TokenKind::Colon {
+            parameter.value_identifier()?;
+            tokens = lookahead;
+            parameter = tokens.next_token().ok()??;
+        }
+        parse_function_pointer_scalar(&mut tokens, parameter)?;
+        match tokens.next_token().ok()??.kind {
+            TokenKind::CloseParen => break,
+            TokenKind::Comma => parameter = tokens.next_token().ok()??,
+            _ => return None,
+        }
+    }
+    if let Some(arrow) = tokens.next_token().ok()? {
+        if arrow.kind != TokenKind::Arrow {
+            return None;
+        }
+        let result = tokens.next_token().ok()??;
+        if result.text != "!" {
+            parse_function_pointer_scalar(&mut tokens, result)?;
+        }
+        if tokens.next_token().ok()?.is_some() {
+            return None;
+        }
+    }
+    Some(())
+}
+
 pub(crate) fn is_unit_type(text: &str) -> bool {
     let mut tokens = Lexer::new(text);
     matches!(tokens.next_token(), Ok(Some(token)) if token.kind == TokenKind::OpenParen)
@@ -1357,24 +1432,47 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
         return None;
     }
     let mut separator = tokens.next_token().ok()??;
-    let end = match (first.kind, separator.kind) {
-        (TokenKind::OpenParen, TokenKind::CloseParen) => {
-            let end = separator.span.end;
+    let end = if first.text == "*" {
+        let mut depth = 0usize;
+        loop {
+            if separator.kind == TokenKind::Semicolon && depth == 0 {
+                break separator.span.start;
+            }
+            depth = match separator.kind {
+                TokenKind::OpenBracket | TokenKind::OpenParen => {
+                    if depth == MAX_DELIMITER_DEPTH {
+                        return None;
+                    }
+                    depth + 1
+                }
+                TokenKind::CloseBracket | TokenKind::CloseParen => depth.checked_sub(1)?,
+                _ => depth,
+            };
             separator = tokens.next_token().ok()??;
-            end
         }
-        (_, TokenKind::PathSeparator) => {
-            let member = tokens.next_token().ok()??;
-            separator = tokens.next_token().ok()??;
-            member.span.end
+    } else {
+        match (first.kind, separator.kind) {
+            (TokenKind::OpenParen, TokenKind::CloseParen) => {
+                let end = separator.span.end;
+                separator = tokens.next_token().ok()??;
+                end
+            }
+            (_, TokenKind::PathSeparator) => {
+                let member = tokens.next_token().ok()??;
+                separator = tokens.next_token().ok()??;
+                member.span.end
+            }
+            _ => first.span.end,
         }
-        _ => first.span.end,
     };
     if separator.kind != TokenKind::Semicolon {
         return None;
     }
     let element = text.get(first.span.start..end)?;
-    if flat_type_name(element).is_none() && !is_unit_type(element) {
+    if flat_type_name(element).is_none()
+        && !is_unit_type(element)
+        && thin_pointer_pointee(element).is_none()
+    {
         return None;
     }
     let lengths = text.get(separator.span.start..)?;
@@ -1394,6 +1492,35 @@ pub struct EnumDeclaration<'source> {
     pub name_span: Span,
     pub representation: EnumRepresentation,
     pub(crate) pointer_width_requirement: Option<(u8, Span)>,
+    variants: &'source str,
+}
+
+impl EnumDeclaration<'_> {
+    pub(crate) fn variant_discriminant(&self, name: &str) -> Option<(crate::IntegerType, u128)> {
+        let representation = match self.representation {
+            EnumRepresentation::Integer(representation) => representation,
+            EnumRepresentation::C => crate::IntegerType::Isize,
+        };
+        // Replay the declaration parser's width for target-independent discriminants.
+        let bits = representation.bits(64)?;
+        let zero = if representation.is_signed() { 1u128 << (bits - 1) } else { 0 };
+        let maximum = u128::MAX >> (128 - bits);
+        let mut parser = Parser::new(self.variants);
+        let mut previous = None;
+        while parser.peek().ok()?.is_some() {
+            let (variant, value) = parser
+                .fieldless_enum_variant(representation, zero, maximum, previous)
+                .ok()?;
+            if variant.text == name {
+                return Some((representation, value.wrapping_sub(zero)));
+            }
+            previous = Some(value);
+            if parser.take_text(",").ok()?.is_none() {
+                break;
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4420,6 +4547,8 @@ impl<'source> Parser<'source> {
         if flat_type_name(target.text).is_none()
             && !is_unit_type(target.text)
             && fixed_array_type(target.text).is_none()
+            && thin_pointer_pointee(target.text).is_none()
+            && scalar_function_pointer_type(target.text).is_none()
         {
             return Err(ParseError {
                 kind: ParseErrorKind::UnsupportedScalarTypeAlias,
@@ -5049,6 +5178,30 @@ impl<'source> Parser<'source> {
             .ok_or_else(|| self.error(ParseErrorKind::InvalidEnumDiscriminant, token))
     }
 
+    fn fieldless_enum_variant(
+        &mut self,
+        representation: crate::IntegerType,
+        zero: u128,
+        maximum: u128,
+        previous: Option<u128>,
+    ) -> Result<(Token<'source>, u128), ParseError> {
+        let variant = self.take()?;
+        let variant = variant.and_then(Token::value_identifier)
+            .filter(|token| token.text != "_")
+            .ok_or_else(|| self.error(ParseErrorKind::ExpectedEnumVariantName, variant))?;
+        let value = if self.take_text("=")?.is_some() {
+            self.enum_discriminant(representation, zero, maximum)?
+        } else if let Some(previous) = previous {
+            previous
+                .checked_add(1)
+                .filter(|value| *value <= maximum)
+                .ok_or_else(|| self.error(ParseErrorKind::EnumDiscriminantOverflow, Some(variant)))?
+        } else {
+            zero
+        };
+        Ok((variant, value))
+    }
+
     fn fieldless_enum_declaration(
         &mut self,
         public: bool,
@@ -5060,7 +5213,7 @@ impl<'source> Parser<'source> {
         let name = name.and_then(Token::value_identifier)
             .filter(|token| token.text != "_" && !is_primitive_type_name(token.text))
             .ok_or_else(|| self.error(ParseErrorKind::ExpectedEnumName, name))?;
-        self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedEnumBody)?;
+        let opening = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedEnumBody)?;
         if let Some(close) = self.take_text("}")? {
             return Err(self.error(ParseErrorKind::EmptyRepresentedEnum, Some(close)));
         }
@@ -5080,24 +5233,12 @@ impl<'source> Parser<'source> {
         let mut pointer_width_requirement = None;
         let mut fits_c_int = true;
         let mut fits_c_uint = true;
-        loop {
-            let variant = self.take()?;
-            let variant = variant.and_then(Token::value_identifier)
-                .filter(|token| token.text != "_")
-                .ok_or_else(|| self.error(ParseErrorKind::ExpectedEnumVariantName, variant))?;
+        let close = loop {
+            let (variant, value) =
+                self.fieldless_enum_variant(representation, zero, maximum, previous)?;
             if names[..count].contains(&Some(variant.text)) {
                 return Err(self.error(ParseErrorKind::DuplicateEnumVariant, Some(variant)));
             }
-            let value = if self.take_text("=")?.is_some() {
-                self.enum_discriminant(representation, zero, maximum)?
-            } else if let Some(previous) = previous {
-                previous
-                    .checked_add(1)
-                    .filter(|value| *value <= maximum)
-                    .ok_or_else(|| self.error(ParseErrorKind::EnumDiscriminantOverflow, Some(variant)))?
-            } else {
-                zero
-            };
             if c_repr {
                 let signed_half = 1u128 << 31;
                 fits_c_int &= ((zero - signed_half)..(zero + signed_half)).contains(&value);
@@ -5131,14 +5272,14 @@ impl<'source> Parser<'source> {
                     pointer_width_requirement = Some((required, variant.span));
                 }
             }
-            if self.take_text("}")?.is_some() {
-                break;
+            if let Some(close) = self.take_text("}")? {
+                break close;
             }
             self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedEnumVariantSeparator)?;
-            if self.take_text("}")?.is_some() {
-                break;
+            if let Some(close) = self.take_text("}")? {
+                break close;
             }
-        }
+        };
         Ok(EnumDeclaration {
             public,
             name: name.text,
@@ -5149,6 +5290,7 @@ impl<'source> Parser<'source> {
                 EnumRepresentation::Integer(representation)
             },
             pointer_width_requirement,
+            variants: &self.source[opening.span.end..close.span.start],
         })
     }
 

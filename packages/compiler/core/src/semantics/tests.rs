@@ -2314,6 +2314,225 @@ mod tests {
     }
 
     #[test]
+    fn thin_pointer_layout_allows_recursive_fields_and_checks_alias_cycles() {
+        let module = Parser::new(concat!(
+            "type Link = *const Node; ",
+            "#[repr(C)] struct Node { tag: u32, next: Link } ",
+            "const SIZE: usize = core::mem::size_of::<Node>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Node, next); ",
+            "const ALIGNMENT: usize = ::core::mem::align_of::<*mut Node>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 8, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(16));
+        assert_eq!(values.resolve("OFFSET"), Some(8));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(8));
+
+        let portable = Parser::new("const SIZE: usize = core::mem::size_of::<*const ()>();")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let values = analyze_constants::<1, 8, 1, 1>(&portable, TargetLayout::new(16).unwrap())
+            .unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(2));
+
+        const INVALID: &str = "type Link = *const Link;";
+        let module = Parser::new(INVALID).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::CyclicTypeAlias);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "*const Link");
+
+        let nominal = Parser::new(concat!(
+            "#[repr(C)] struct Data { bytes: [u8; COUNT] } ",
+            "const COUNT: usize = core::mem::size_of::<*const Data>();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 8, 2, 1>(&nominal, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("COUNT"), Some(8));
+
+        let cyclic = Parser::new(concat!(
+            "type Data = [u8; COUNT]; ",
+            "const COUNT: usize = core::mem::size_of::<*const Data>();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&cyclic, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::CyclicConstant);
+    }
+
+    #[test]
+    fn compound_thin_pointer_types_resolve_pointees_and_length_dependencies() {
+        let module = Parser::new(concat!(
+            "const SIZE: usize = ::core::mem::size_of::<*const *mut [u16; crate::COUNT]>(); ",
+            "const COUNT: usize = 3;",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        let deep = Parser::new(
+            "const SIZE: usize = core::mem::size_of::<*const *mut *const *const *const u8>();",
+        )
+        .parse_module::<1, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 8, 1, 1>(&deep, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        let cyclic = Parser::new("type Link = *const *const Link;")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&cyclic, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::CyclicTypeAlias);
+    }
+
+    #[test]
+    fn arrays_of_inline_pointers_preserve_stride_and_pointee_dependencies() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] struct Node { tag: u8, children: [*const Node; 2] } ",
+            "const SIZE: usize = core::mem::size_of::<Node>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Node, children); ",
+            "const TABLE: usize = core::mem::size_of::<[*const [u8; crate::COUNT]; 2]>(); ",
+            "const COUNT: usize = 3;",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 8, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(24));
+        assert_eq!(values.resolve("OFFSET"), Some(8));
+        assert_eq!(values.resolve("TABLE"), Some(16));
+
+        let cyclic = Parser::new(
+            "const COUNT: usize = core::mem::size_of::<[*const [u8; crate::COUNT]; 1]>();",
+        )
+        .parse_module::<1, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&cyclic, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::CyclicConstant);
+    }
+
+    #[test]
+    fn scalar_function_pointer_layout_matches_native_pointer_size() {
+        let module = Parser::new(concat!(
+            "type Callback = unsafe extern \"C\" fn(u8, f64) -> u32; ",
+            "#[repr(C)] struct Record { tag: u8, callback: Callback } ",
+            "const SIZE: usize = core::mem::size_of::<Record>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Record, callback); ",
+            "const ALIGNMENT: usize = ::core::mem::align_of::<fn() -> !>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 8, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(16));
+        assert_eq!(values.resolve("OFFSET"), Some(8));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(8));
+
+        let portable = Parser::new("const SIZE: usize = core::mem::size_of::<fn(u8)>();")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let values = analyze_constants::<1, 8, 1, 1>(&portable, TargetLayout::new(16).unwrap())
+            .unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(2));
+
+        let invalid = Parser::new("type Callback = extern \"invalid\" fn();");
+        assert_eq!(
+            invalid.parse_module::<1, 1>().unwrap_err().kind,
+            crate::ParseErrorKind::UnsupportedScalarTypeAlias,
+        );
+    }
+
+    #[test]
+    fn unsigned_enum_constant_casts_keep_integer_types_and_resolve_variant_paths() {
+        let module = Parser::new(concat!(
+            "const SIGNED: i8 = crate::Alias::r#type as i8; ",
+            "#[repr(u8)] enum Mode { Init = 254, r#type } type Alias = Mode; ",
+            "#[repr(u8)] enum core { Mem = 2 } ",
+            "#[repr(u8)] enum Default { Ready = 3 } ",
+            "const TOTAL: u8 = (core::Mem as u8) + (Default::Ready as u8);",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 16, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIGNED"), Some(255));
+        assert_eq!(values.resolve("TOTAL"), Some(5));
+
+        const INVALID: &str = concat!(
+            "#[repr(u8)] enum Mode { Ready } ",
+            "const CODE: u8 = Mode::Missing as u8;",
+        );
+        let module = Parser::new(INVALID).parse_module::<2, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownEnumVariant);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "Mode::Missing");
+    }
+
+    #[test]
+    fn enum_discriminant_casts_extend_signed_values_at_the_selected_width() {
+        let module = Parser::new(concat!(
+            "const SIGNED: i32 = Signed::Next as i32; ",
+            "#[repr(isize)] enum Signed { Low = -32768, Next } ",
+            "#[repr(usize)] enum Unsigned { High = 65535 } ",
+            "const UNSIGNED: u32 = Unsigned::High as u32; ",
+            "#[repr(i128)] enum Wide { Low = -170141183460469231731687303715884105728 } ",
+            "const WIDE: i128 = Wide::Low as i128; ",
+            "const AS_BITS: u32 = Signed::Next as u32; ",
+            "const PLAIN: i32 = i8::MIN as i32;",
+        ))
+        .parse_module::<8, 1>()
+        .unwrap();
+        for target in [TargetLayout::new(16).unwrap(), TargetLayout::X86_64] {
+            let values = analyze_constants::<5, 12, 8, 1>(&module, target).unwrap();
+            assert_eq!(values.resolve("SIGNED"), Some(u128::from((-32767i32) as u32)));
+            assert_eq!(values.resolve("UNSIGNED"), Some(65535));
+            assert_eq!(values.resolve("WIDE"), Some(1u128 << 127));
+            assert_eq!(values.resolve("AS_BITS"), values.resolve("SIGNED"));
+            assert_eq!(values.resolve("PLAIN"), Some(u128::from((-128i32) as u32)));
+        }
+
+        const INVALID: &str = concat!(
+            "const VALUE: i32 = TooWide::Large as i32; ",
+            "#[repr(isize)] enum TooWide { Large = 32768 }",
+        );
+        let module = Parser::new(INVALID).parse_module::<2, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::new(16).unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::EnumDiscriminantTargetWidth);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "Large");
+    }
+
+    #[test]
+    fn signed_constant_casts_validate_the_source_before_truncating() {
+        let module = Parser::new(concat!(
+            "const POSITIVE: i8 = 300i16 as i8; ",
+            "const SOURCE: i16 = -129i16; ",
+            "const NEGATIVE: i8 = SOURCE as i8; ",
+            "const WRAPPED: i8 = 200i16 as i8; ",
+            "const WIDE: i32 = 0x1_0000_002ai128 as i32; ",
+            "const WIDENED: i32 = (-2i8) as i32;",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<6, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("POSITIVE"), Some(44));
+        assert_eq!(values.resolve("NEGATIVE"), Some(127));
+        assert_eq!(values.resolve("WRAPPED"), Some(200));
+        assert_eq!(values.resolve("WIDE"), Some(42));
+        assert_eq!(values.resolve("WIDENED"), Some(u128::from((-2i32) as u32)));
+
+        for source in [
+            "const INVALID: i16 = 256u8 as i16;",
+            "const INVALID: i8 = 128i8 as i8;",
+            "const INVALID: i8 = 300 as i8;",
+        ] {
+            let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+            let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64)
+                .unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::ConstantOutOfRange, "{source}");
+        }
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",
