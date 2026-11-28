@@ -306,6 +306,37 @@ mod tests {
     }
 
     #[test]
+    fn const_functions_cannot_read_callers_local_bindings() {
+        for source in [
+            concat!(
+                "const fn read() -> i32 { amount } ",
+                "const fn build() -> i32 { let amount: i32 = 42; read() } ",
+                "const RESULT: i32 = build();",
+            ),
+            concat!(
+                "const fn read() -> bool { ready } ",
+                "const fn build() -> bool { let ready: bool = true; read() } ",
+                "const RESULT: bool = build();",
+            ),
+            concat!(
+                "const fn read() -> i32 { amount } ",
+                "const fn build(amount: i32) -> i32 { read() } ",
+                "const RESULT: i32 = build(42);",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+            let error =
+                analyze_constants::<4, 32, 4, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SemanticErrorKind::Execution(ExecutionError::Arithmetic(
+                    ConstEvalError::InvalidCast
+                ))
+            );
+        }
+    }
+
+    #[test]
     fn evaluates_integer_const_calls_as_composed_expression_operands() {
         let module = Parser::new(
             "const fn add(left: u8, right: u8) -> u8 { left + right } const fn adjust(value: i32, offset: i32) -> i32 { value + offset } const COMPOSED: u8 = add(20, 1) * 2; const LAZY: u8 = if add(1, 1) < 3 { add(40, 2) } else { add(255, 1) }; const SIGNED: i32 = adjust(-8, 50) - 84; const WIDE: u16 = add(254, 1) as u16 + 1; const PASS: bool = add(20, 22) == 42;",
