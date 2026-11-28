@@ -1803,6 +1803,32 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_integer_array_size_of_with_layout_bounds() {
+        let module = Parser::new(concat!(
+            "const PTRS: usize = ::core::mem::size_of::<[usize; 3usize]>(); ",
+            "const EMPTY: usize = ::core::mem::size_of::<[u128; 0],>();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        for (bits, pointer_bytes) in [(16, 2), (32, 4), (64, 8)] {
+            let target = TargetLayout::new(bits).unwrap();
+            let values = analyze_constants::<2, 8, 2, 1>(&module, target).unwrap();
+            assert_eq!(values.resolve("PTRS"), Some(3 * pointer_bytes));
+            assert_eq!(values.resolve("EMPTY"), Some(0));
+            assert_eq!(values.resolve_type("PTRS"), Some(crate::IntegerType::Usize));
+        }
+
+        let too_large = Parser::new("const BYTES: usize = ::core::mem::size_of::<[u16; 16384]>();")
+            .parse_module::<1, 1>()
+            .unwrap();
+        assert!(analyze_constants::<1, 8, 1, 1>(&too_large, TargetLayout::new(16).unwrap()).is_err());
+        let wrong_length = Parser::new("const BYTES: usize = ::core::mem::size_of::<[u16; 3u8]>();")
+            .parse_module::<1, 1>()
+            .unwrap();
+        assert!(analyze_constants::<1, 8, 1, 1>(&wrong_length, TargetLayout::X86_64).is_err());
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",
