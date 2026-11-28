@@ -114,7 +114,8 @@ Boolean and integer constant initializers, const-helper bodies, and inline
 const blocks can read previously evaluated module constants through their
 aliases. Local bindings keep precedence. Initializers can also call
 available const helpers through aliases with the existing const, arity,
-and type checks.
+and type checks. Const helper arguments are evaluated in the caller's scope.
+Each helper body starts with the module constants and its own parameters.
 
 In zero-argument exported functions, a supported non-const helper in a
 local initializer or tail expression selects the typed runtime emitter.

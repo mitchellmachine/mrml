@@ -762,6 +762,7 @@ fn evaluate_integer_const_call<
         });
     }
     let mut resolver = *constants;
+    resolver.truncate(constants.constant_count)?;
     for value in values[..argument_count].iter().flatten() {
         resolver.push(*value)?;
     }
@@ -865,6 +866,7 @@ fn evaluate_boolean_const_call<
         });
     }
     let mut resolver = *constants;
+    resolver.truncate(constants.constant_count)?;
     for value in values[..argument_count].iter().flatten() {
         resolver.push(*value)?;
     }
