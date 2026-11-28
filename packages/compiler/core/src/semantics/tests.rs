@@ -1966,6 +1966,69 @@ mod tests {
     }
 
     #[test]
+    fn single_field_default_struct_layouts_compose_with_c_fields() {
+        let module = Parser::new(concat!(
+            "struct Key(u32); ",
+            "#[repr(align(16))] struct Raised(Key); ",
+            "#[repr(C)] struct Entry { tag: u8, key: Raised } ",
+            "const WRAPPED: usize = core::mem::size_of::<Key>(); ",
+            "const SIZE: usize = core::mem::size_of::<Entry>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Raised>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Entry, key.0);",
+        ))
+        .parse_module::<7, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 12, 7, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("WRAPPED"), Some(4));
+        assert_eq!(values.resolve("SIZE"), Some(32));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(16));
+        assert_eq!(values.resolve("OFFSET"), Some(16));
+
+        const MISSING: &str = concat!(
+            "struct Key(u32); ",
+            "const OFFSET: usize = core::mem::offset_of!(Key, 1);",
+        );
+        let module = Parser::new(MISSING).parse_module::<2, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedOffsetOfField);
+        assert_eq!(&MISSING[error.span.start..error.span.end], "1");
+    }
+
+    #[test]
+    fn transparent_struct_layout_inherits_one_field_and_places_markers_at_its_end() {
+        let module = Parser::new(concat!(
+            "#[repr(transparent)] struct Word { before: (), value: u32, after: [u8; 0] } ",
+            "#[repr(transparent)] struct Marker([u64; 0], ()); ",
+            "const SIZE: usize = core::mem::size_of::<Word>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Word>(); ",
+            "const BEFORE: usize = core::mem::offset_of!(Word, before); ",
+            "const VALUE: usize = core::mem::offset_of!(Word, value); ",
+            "const AFTER: usize = core::mem::offset_of!(Word, after); ",
+            "const MARKER: usize = core::mem::align_of::<Marker>();",
+        ))
+        .parse_module::<8, 1>()
+        .unwrap();
+        let values = analyze_constants::<6, 12, 8, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(4));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(4));
+        assert_eq!(values.resolve("BEFORE"), Some(4));
+        assert_eq!(values.resolve("VALUE"), Some(0));
+        assert_eq!(values.resolve("AFTER"), Some(4));
+        assert_eq!(values.resolve("MARKER"), Some(8));
+
+        const INVALID: &str = "#[repr(transparent)] struct Word(u16, [u64; 0]);";
+        let module = Parser::new(INVALID).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::TooManyTransparentLayoutFields);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "[u64; 0]");
+
+        let error = Parser::new("#[repr(C, transparent)] struct Word(u16);")
+            .parse_module::<1, 1>()
+            .unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::ConflictingTransparentRepresentation);
+    }
+
+    #[test]
     fn c_struct_layout_applies_explicit_alignment_as_a_minimum() {
         let module = Parser::new(concat!(
             "#[repr(align(4096))] struct Marker; ",
@@ -2231,6 +2294,36 @@ mod tests {
         let error = Parser::new(INVALID).parse_module::<1, 1>().unwrap_err();
         assert_eq!(error.kind, crate::ParseErrorKind::UnsupportedCEnumDiscriminant);
         assert_eq!(&INVALID[error.span.start..error.span.end], "TooHigh");
+    }
+
+    #[test]
+    fn native_fieldless_enum_layout_uses_discriminant_range_and_isize_values() {
+        let module = Parser::new(concat!(
+            "enum Empty {} enum Single { Only = 255 } ",
+            "enum Byte { A = 0, B = 255 } enum Wide { Low = -129, Next } ",
+            "const EMPTY: usize = core::mem::size_of::<Empty>(); ",
+            "const SINGLE: usize = core::mem::align_of::<Single>(); ",
+            "const SMALL: usize = core::mem::size_of::<Byte>(); ",
+            "const LARGE: usize = core::mem::size_of::<Wide>(); ",
+            "const NEXT: i32 = Wide::Next as i32;",
+        ))
+        .parse_module::<9, 1>()
+        .unwrap();
+        for target in [TargetLayout::new(16).unwrap(), TargetLayout::X86_64] {
+            let values = analyze_constants::<5, 12, 9, 1>(&module, target).unwrap();
+            assert_eq!(values.resolve("EMPTY"), Some(0));
+            assert_eq!(values.resolve("SINGLE"), Some(1));
+            assert_eq!(values.resolve("SMALL"), Some(1));
+            assert_eq!(values.resolve("LARGE"), Some(2));
+            assert_eq!(values.resolve("NEXT"), Some(u128::from((-128i32) as u32)));
+        }
+
+        const TOO_WIDE: &str = "enum Single { High = 32768 }";
+        let module = Parser::new(TOO_WIDE).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::new(16).unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::EnumDiscriminantTargetWidth);
+        assert_eq!(&TOO_WIDE[error.span.start..error.span.end], "High");
     }
 
     #[test]

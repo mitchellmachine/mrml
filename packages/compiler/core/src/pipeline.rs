@@ -285,7 +285,7 @@ impl CompileError {
                 "expected a comma between struct fields"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructRepresentation) => {
-                "expected C, align(N), packed, packed(N), or an integer representation"
+                "expected C, transparent, align(N), packed, packed(N), or an integer representation"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidRepresentationAlignment) => {
                 "expected an unsuffixed power-of-two alignment from 1 to 2^29"
@@ -355,6 +355,12 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType) => {
                 "unknown or unsupported struct field type"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::TransparentLayoutRequiresHostedTarget) => {
+                "transparent struct layout requires the hosted x86-64 target"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::TooManyTransparentLayoutFields) => {
+                "a transparent struct can have at most one field with nonzero size or alignment greater than one"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::RecursiveStructFieldType) => {
                 "recursive struct field would give the type infinite size"

@@ -1235,6 +1235,7 @@ pub struct StructField<'source> {
 pub struct StructDeclaration<'source> {
     pub public: bool,
     pub c_repr: bool,
+    pub(crate) repr_transparent: bool,
     pub repr_align: Option<u32>,
     pub repr_pack: Option<u32>,
     pub name: &'source str,
@@ -1478,6 +1479,23 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
 pub enum EnumRepresentation {
     Integer(crate::IntegerType),
     C,
+    Native { bytes: u8 },
+}
+
+fn native_enum_byte_size(discriminants: &[u128], zero: u128) -> u8 {
+    if discriminants.len() < 2 {
+        return 0;
+    }
+    let lowest = discriminants.iter().copied().min().unwrap_or(zero);
+    let highest = discriminants.iter().copied().max().unwrap_or(zero);
+    let positive = highest.saturating_sub(zero);
+    let bits = if lowest < zero {
+        let magnitude = (zero - lowest - 1).max(positive);
+        u128::BITS - magnitude.leading_zeros() + 1
+    } else {
+        u128::BITS - positive.leading_zeros()
+    };
+    bits.div_ceil(8).next_power_of_two() as u8
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1494,7 +1512,7 @@ impl EnumDeclaration<'_> {
     pub(crate) fn variant_discriminant(&self, name: &str) -> Option<(crate::IntegerType, u128)> {
         let representation = match self.representation {
             EnumRepresentation::Integer(representation) => representation,
-            EnumRepresentation::C => crate::IntegerType::Isize,
+            EnumRepresentation::C | EnumRepresentation::Native { .. } => crate::IntegerType::Isize,
         };
         // Replay the declaration parser's width for target-independent discriminants.
         let bits = representation.bits(64)?;
@@ -1699,6 +1717,7 @@ pub enum ParseErrorKind {
     InvalidRepresentationAlignment,
     ConflictingPackedRepresentation,
     ConflictingPackedAndAlignedRepresentation,
+    ConflictingTransparentRepresentation,
     RepresentationRequiresStruct,
     DuplicateStructField,
     TooManyStructFields,
@@ -1784,13 +1803,16 @@ impl ParseErrorKind {
                 "the experimental MRML compiler supports non-generic struct declarations with ordinary type names",
             ),
             Self::UnsupportedEnumDeclaration => Some(
-                "the experimental MRML compiler supports fieldless enums with an explicit integer or C representation. Use the upstream Rust compiler for this source",
+                "the experimental MRML compiler supports non-generic enums with unit variants. Use the upstream Rust compiler for this source",
             ),
             Self::EnumRepresentationRequiresEnum => Some(
                 "an integer representation requires an enum declaration",
             ),
             Self::ConflictingEnumRepresentation => Some(
                 "a fieldless enum requires a single supported representation",
+            ),
+            Self::ConflictingTransparentRepresentation => Some(
+                "transparent representation requires a single hint and excludes other representation hints",
             ),
             Self::EmptyRepresentedEnum => Some(
                 "an explicit representation requires at least one enum variant",
@@ -1831,6 +1853,7 @@ struct ItemAttributes<'source> {
     inline_hint: Option<Token<'source>>,
     representation: Option<Token<'source>>,
     c_repr: bool,
+    repr_transparent: bool,
     repr_align: Option<u32>,
     repr_pack: Option<u32>,
     enum_repr: Option<(crate::IntegerType, u8)>,
@@ -4357,6 +4380,15 @@ impl<'source> Parser<'source> {
             let hint = self.take()?;
             match hint.and_then(Token::identifier).map(|hint| hint.text) {
                 Some("C") if !attributes.c_repr => attributes.c_repr = true,
+                Some("transparent") => {
+                    if attributes.repr_transparent {
+                        return Err(self.error(
+                            ParseErrorKind::ConflictingTransparentRepresentation,
+                            hint,
+                        ));
+                    }
+                    attributes.repr_transparent = true;
+                }
                 Some("align") => {
                     let alignment = self.representation_alignment()?;
                     attributes.repr_align = Some(attributes.repr_align.unwrap_or(1).max(alignment));
@@ -4390,6 +4422,14 @@ impl<'source> Parser<'source> {
                     attributes.enum_repr = Some(representation);
                 }
                 None => return Err(self.error(ParseErrorKind::ExpectedStructRepresentation, hint)),
+            }
+            if attributes.repr_transparent
+                && (attributes.c_repr
+                    || attributes.repr_align.is_some()
+                    || attributes.repr_pack.is_some()
+                    || attributes.enum_repr.is_some())
+            {
+                return Err(self.error(ParseErrorKind::ConflictingTransparentRepresentation, hint));
             }
             if attributes.enum_repr.is_some()
                 && (attributes.c_repr
@@ -5199,19 +5239,25 @@ impl<'source> Parser<'source> {
 
     fn fieldless_enum_declaration(
         &mut self,
+        keyword: Token<'source>,
         public: bool,
-        representation: crate::IntegerType,
-        bits: u8,
+        enum_repr: Option<(crate::IntegerType, u8)>,
         c_repr: bool,
     ) -> Result<EnumDeclaration<'source>, ParseError> {
+        let native_repr = enum_repr.is_none();
+        let (representation, bits) = enum_repr.unwrap_or((crate::IntegerType::Isize, 64));
         let name = self.take()?;
         let name = name.and_then(Token::value_identifier)
             .filter(|token| token.text != "_" && !is_primitive_type_name(token.text))
             .ok_or_else(|| self.error(ParseErrorKind::ExpectedEnumName, name))?;
-        let opening = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedEnumBody)?;
-        if let Some(close) = self.take_text("}")? {
-            return Err(self.error(ParseErrorKind::EmptyRepresentedEnum, Some(close)));
+        let unsupported = || ParseError {
+            kind: ParseErrorKind::UnsupportedEnumDeclaration,
+            span: Span { start: keyword.span.start, end: name.span.end },
+        };
+        if self.peek()?.is_some_and(|token| matches!(token.text, "<" | "where")) {
+            return Err(unsupported());
         }
+        let opening = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedEnumBody)?;
 
         let mut names = [None; MAX_ENUM_VARIANTS];
         let mut discriminants = [0u128; MAX_ENUM_VARIANTS];
@@ -5229,8 +5275,19 @@ impl<'source> Parser<'source> {
         let mut fits_c_int = true;
         let mut fits_c_uint = true;
         let close = loop {
+            if let Some(close) = self.take_text("}")? {
+                if count == 0 && !native_repr {
+                    return Err(self.error(ParseErrorKind::EmptyRepresentedEnum, Some(close)));
+                }
+                break close;
+            }
             let (variant, value) =
                 self.fieldless_enum_variant(representation, zero, maximum, previous)?;
+            if self.peek()?.is_some_and(|token| {
+                matches!(token.kind, TokenKind::OpenParen | TokenKind::OpenBrace)
+            }) {
+                return Err(unsupported());
+            }
             if names[..count].contains(&Some(variant.text)) {
                 return Err(self.error(ParseErrorKind::DuplicateEnumVariant, Some(variant)));
             }
@@ -5271,9 +5328,6 @@ impl<'source> Parser<'source> {
                 break close;
             }
             self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedEnumVariantSeparator)?;
-            if let Some(close) = self.take_text("}")? {
-                break close;
-            }
         };
         Ok(EnumDeclaration {
             public,
@@ -5281,6 +5335,10 @@ impl<'source> Parser<'source> {
             name_span: name.span,
             representation: if c_repr {
                 EnumRepresentation::C
+            } else if native_repr {
+                EnumRepresentation::Native {
+                    bytes: native_enum_byte_size(&discriminants[..count], zero),
+                }
             } else {
                 EnumRepresentation::Integer(representation)
             },
@@ -5289,31 +5347,25 @@ impl<'source> Parser<'source> {
         })
     }
 
-    fn aggregate_declaration(
+    fn struct_declaration(
         &mut self,
         keyword: Token<'source>,
         public: bool,
         c_repr: bool,
+        repr_transparent: bool,
         repr_align: Option<u32>,
         repr_pack: Option<u32>,
     ) -> Result<StructDeclaration<'source>, ParseError> {
-        let is_struct = keyword.text == "struct";
         let name = self.take()?;
         let Some(identifier) = name
             .and_then(Token::value_identifier)
             .filter(|token| token.text != "_")
         else {
-            let kind = if is_struct {
-                ParseErrorKind::ExpectedStructName
-            } else {
-                ParseErrorKind::ExpectedEnumName
-            };
-            return Err(self.error(kind, name));
+            return Err(self.error(ParseErrorKind::ExpectedStructName, name));
         };
 
         let next = self.peek()?;
-        if is_struct
-            && !is_primitive_type_name(identifier.text)
+        if !is_primitive_type_name(identifier.text)
             && let Some(opening) = next
             && matches!(
                 opening.kind,
@@ -5323,6 +5375,7 @@ impl<'source> Parser<'source> {
             let mut declaration = StructDeclaration {
                 public,
                 c_repr,
+                repr_transparent,
                 repr_align,
                 repr_pack,
                 name: identifier.text,
@@ -5343,15 +5396,9 @@ impl<'source> Parser<'source> {
             return Ok(declaration);
         }
         let has_body_start = next.is_some_and(|token| {
-            matches!(token.text, "{" | "<" | "where")
-                || (is_struct && matches!(token.kind, TokenKind::OpenParen | TokenKind::Semicolon))
+            matches!(token.text, "{" | "<" | "where" | "(" | ";")
         });
         if !has_body_start {
-            let kind = if is_struct {
-                ParseErrorKind::ExpectedStructBody
-            } else {
-                ParseErrorKind::ExpectedEnumBody
-            };
             let span = next.map_or(
                 Span {
                     start: identifier.span.end,
@@ -5359,16 +5406,11 @@ impl<'source> Parser<'source> {
                 },
                 |token| token.span,
             );
-            return Err(ParseError { kind, span });
+            return Err(ParseError { kind: ParseErrorKind::ExpectedStructBody, span });
         }
 
-        let kind = if is_struct {
-            ParseErrorKind::UnsupportedStructDeclaration
-        } else {
-            ParseErrorKind::UnsupportedEnumDeclaration
-        };
         Err(ParseError {
-            kind,
+            kind: ParseErrorKind::UnsupportedStructDeclaration,
             span: Span {
                 start: keyword.span.start,
                 end: identifier.span.end,
@@ -5460,6 +5502,7 @@ impl<'source> Parser<'source> {
                 inline_hint,
                 representation,
                 c_repr,
+                repr_transparent,
                 repr_align,
                 repr_pack,
                 enum_repr,
@@ -5510,16 +5553,23 @@ impl<'source> Parser<'source> {
                 && !naked
                 && export_abi.is_none()
             {
-                let declaration = if let Some((representation, bits)) = enum_repr {
+                let declaration = if keyword.text == "enum" {
                     Item::Enum(self.fieldless_enum_declaration(
+                        keyword,
                         public,
-                        representation,
-                        bits,
+                        enum_repr,
                         c_enum,
                     )?)
                 } else {
                     Item::Struct(
-                        self.aggregate_declaration(keyword, public, c_repr, repr_align, repr_pack)?,
+                        self.struct_declaration(
+                            keyword,
+                            public,
+                            c_repr,
+                            repr_transparent,
+                            repr_align,
+                            repr_pack,
+                        )?,
                     )
                 };
                 module.items[module.item_count] = Some(declaration);

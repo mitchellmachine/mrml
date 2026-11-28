@@ -229,6 +229,10 @@ A direct array type in a module constant layout query accepts the same
 length expressions, including in nested arrays and pointer pointees.
 Local and imported length names can be unqualified or use `crate::` or
 `self::`.
+A fieldless enum without a representation hint uses `isize` discriminant
+values. Empty and single-variant enums have size zero and alignment one.
+For multiple variants, the hosted layout uses the smallest integer size
+that fits the range, choosing a signed range when any value is negative.
 A fieldless enum with a signed or unsigned integer representation has
 that integer's size and native alignment. `isize` and `usize` use the
 selected target's pointer width and check each discriminant against it.
@@ -274,16 +278,25 @@ Both path forms of `align_of::<T>()` return the hosted x86-64 ABI alignment
 as `usize`. An array keeps its element alignment even at length zero.
 The relative and absolute forms of `core::mem::offset_of!` return `usize`
 offsets for named fields and canonical tuple indices in supported
-`#[repr(C)]` structs. A field path can reach into nested C structs.
-`repr(align(N))` supplies a minimum struct alignment for C layouts and
-zero-field structs. The compiler combines split or repeated alignment
-hints by taking the largest value. The hint affects trailing padding and
+`#[repr(C)]` structs and single-field structs with default representation.
+A field path can reach into nested supported structs. A default-representation
+single-field struct places its field at offset zero and uses its field's
+layout in hosted x86-64 queries and containing structs.
+On those targets, a `repr(transparent)` struct inherits the layout of its
+sole field with nonzero size or alignment greater than one. Fields with
+size zero and alignment one have an offset equal to the inherited size.
+A transparent struct containing only those fields has size zero and
+alignment one. The declaration rejects repeated or mixed representation
+hints and a second field that contributes size or alignment.
+`repr(align(N))` supplies a minimum struct alignment for ordinary C and single-field layouts
+and for zero-field structs. The compiler combines split or repeated
+alignment hints by taking the largest value. The hint affects trailing padding and
 the placement of a struct used as a field.
 A struct field can have unit type or an array type with literal
 `usize` lengths and a supported scalar, unit, or local struct element type.
 The C layout uses the element's padded size as its stride and preserves its
 alignment at length zero.
-On C layouts, `repr(packed)` caps field alignment at one byte and
+In these layouts, `repr(packed)` caps field alignment at one byte and
 `repr(packed(N))` caps it at `N`. Field sizes retain their natural
 padding, including the stride of an array field. The compiler diagnoses
 conflicting packing hints and an explicit alignment hint on a packed

@@ -3290,7 +3290,7 @@ mod tests {
 
     #[test]
     fn formats_aggregate_errors_with_file_line_column_and_action() {
-        let source = "// Café\r\n/* é */ pub enum Color { Red }";
+        let source = "// Café\r\n/* é */ pub enum Color { Red(u8) }";
         let span = mrml_rustc::Parser::new(source)
             .parse_module::<2, 2>()
             .unwrap_err();
@@ -3305,7 +3305,7 @@ mod tests {
         assert!(
             error
                 .as_str()
-                .starts_with("colors.rs:2:13: the experimental MRML compiler supports fieldless enums")
+                .starts_with("colors.rs:2:13: the experimental MRML compiler supports non-generic enums with unit variants")
         );
         assert!(error.as_str().contains("Use the upstream Rust compiler"));
         assert!(error.as_str().ends_with("at bytes 23..33"));

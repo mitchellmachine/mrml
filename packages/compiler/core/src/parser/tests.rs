@@ -2606,7 +2606,7 @@ mod tests {
                 "struct Point",
             ),
             (
-                "fn start() {}\r\npub enum Color { Red, Green }",
+                "fn start() {}\r\npub enum Color { Red(u8), Green }",
                 ParseErrorKind::UnsupportedEnumDeclaration,
                 "enum Color",
             ),
