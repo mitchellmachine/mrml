@@ -491,6 +491,17 @@ rejects unproven ranges, including any overlap with a non-write-back range.
 This check does not establish device DMA exclusion, prove cache policy on
 other CPUs, or enable arena writes.
 
+Normal boot also checks the complete page-rounded retained supervisor source
+against the loader's expected root before inspecting the image. Every page
+must be an identity-mapped, supervisor-only, read-only, non-executable RAM
+mapping, with no other CPU mapping or page-table frame using that backing.
+This verifies CPU page tables, not device DMA isolation or owner authority
+to start a guest. The kernel still stops without creating a guest.
+The normal release build is 47,616 bytes, with 35,261 executable bytes,
+up 512 and 640 bytes from the preceding build. The mapped image remains
+61,440 bytes. This growth is retained because it rejects a writable or
+aliased source before the kernel treats it as immutable.
+
 On enrolled QEMU q35/TCG, the signed cache-check fixture emitted
 `HOST-CACHE:CHECKED` after `HOST-TABLES:CHECKED` and before the retained
 service check. Its 187-byte trace has SHA-256
