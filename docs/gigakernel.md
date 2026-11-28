@@ -275,6 +275,13 @@ records trims this to 23,901 executable bytes. Each referenced directory
 still has to fit inside the declared optional header; the existing
 relocation limits and checks still apply. The PE file size is unchanged.
 
+Normal boot now uses one non-returning exception handler instead of
+including the diagnostics' per-vector trap-frame capture code. The IDT
+and its gate permissions are unchanged, and double faults still use their
+dedicated exception stack. Diagnostic profiles keep the per-vector
+handlers. The normal release now has 23,661 executable bytes; the PE
+file remains 35,328 bytes.
+
 The next boundary now has a tested owner selection record for exactly one
 release manifest and one measured service image. Its fixed 152-byte format
 starts with the supervisor role tag, followed by the little-endian release

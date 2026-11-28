@@ -1082,6 +1082,7 @@ mrml_exception_fail_stop:
     hlt
     jmp 1b
 
+    .if {probe_exception_frames}
     .macro MRML_NO_ERROR vector
     .global mrml_exception_\vector
 mrml_exception_\vector:
@@ -1151,6 +1152,7 @@ mrml_exception_common:
     and rsp, -16
     call mrml_exception_dispatch
     ud2
+    .endif
 
     .global mrml_timer_interrupt
 mrml_timer_interrupt:
@@ -1270,6 +1272,7 @@ mrml_user_call:
     iretq
     ud2
 
+    .if {probe_exception_frames}
     .section .rdata
     .balign 8
     .global mrml_exception_table
@@ -1282,7 +1285,9 @@ mrml_exception_table:
     .quad mrml_exception_20, mrml_exception_21, mrml_exception_22, mrml_exception_23
     .quad mrml_exception_24, mrml_exception_25, mrml_exception_26, mrml_exception_27
     .quad mrml_exception_28, mrml_exception_29, mrml_exception_30, mrml_exception_31
-    "#
+    .endif
+    "#,
+    probe_exception_frames = const cfg!(any(not(feature = "production-policy"), feature = "fault-probe")) as u8,
 );
 
 unsafe extern "C" {
@@ -1322,6 +1327,7 @@ unsafe extern "C" {
         not(feature = "user-probe")
     ))]
     fn mrml_user_call() -> !;
+    #[cfg(any(not(feature = "production-policy"), feature = "fault-probe"))]
     static mrml_exception_table: [u64; 32];
 }
 
@@ -2982,6 +2988,7 @@ unsafe extern "sysv64" fn mrml_reschedule_dispatch(frame: *const HardwareTrapFra
     }
 }
 
+#[cfg(any(not(feature = "production-policy"), feature = "fault-probe"))]
 #[unsafe(no_mangle)]
 unsafe extern "sysv64" fn mrml_exception_dispatch(frame: *const HardwareTrapFrame) -> ! {
     let frame = match unsafe { frame.as_ref() } {
@@ -6922,6 +6929,12 @@ unsafe fn install_descriptor_state(
     double_fault_stack: u64,
 ) {
     let fallback = mrml_exception_fail_stop as *const () as usize as u64;
+    // Normal boot cannot resume from exceptions. Use the same stackless
+    // fail-stop target for every gate, retaining vector 8's dedicated IST.
+    // Probes still receive their exact vector and normalized trap frame.
+    #[cfg(all(feature = "production-policy", not(feature = "fault-probe")))]
+    let handlers = &[fallback; 32];
+    #[cfg(any(not(feature = "production-policy"), feature = "fault-probe"))]
     let handlers = unsafe { &mrml_exception_table };
     if unsafe { state.install(kernel_stack, double_fault_stack, handlers, fallback) }.is_err() {
         halt();
