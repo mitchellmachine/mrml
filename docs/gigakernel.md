@@ -281,6 +281,9 @@ and its gate permissions are unchanged, and double faults still use their
 dedicated exception stack. Diagnostic profiles keep the per-vector
 handlers. The normal release now has 23,661 executable bytes; the PE
 file remains 35,328 bytes.
+Keeping unused probe-only interrupt and user-call entry stubs out of the
+normal profile lowers that to 23,485 executable bytes and a 34,816-byte
+PE. The normal exception gates and the diagnostic profiles are unchanged.
 
 The next boundary now has a tested owner selection record for exactly one
 release manifest and one measured service image. Its fixed 152-byte format
