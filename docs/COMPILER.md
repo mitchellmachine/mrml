@@ -136,9 +136,10 @@ integer type, including through forward aliases and `self` or `crate`
 paths. Scalar constant and static declarations use the underlying type.
 The trait type table uses the same identity for the alias and its target.
 Scalar const helpers use the underlying type for parameter and return
-annotations, including calls folded from an exported function. Primitive-name
-shadowing and alias annotations in general runtime signatures remain
-unsupported.
+annotations, including calls folded from an exported function. Scalar runtime
+signatures also use the underlying type for emitted exports and supported helper
+calls. Primitive-name shadowing and aliases inside compound type annotations
+remain unsupported.
 Scalar initializer calls check their const target, arity, and known
 argument types before evaluation, including calls in unselected branches.
 Arguments are evaluated in the caller's scope and participate in the same

@@ -150,13 +150,14 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                 }
                 _ => None,
             })?;
-        let return_type = function
+        let return_type_name = function
             .return_type
-            .map_or(Some(crate::ScalarType::Unit), |ty| scalar_type(ty.text))?;
-        let return_type_name = function.return_type.map_or("()", |ty| ty.text);
+            .map_or("()", |ty| runtime_type_name(self.module, ty.text));
+        let return_type = crate::ScalarType::from_name(return_type_name)?;
         let mut parameters = [None; CALL_PARAMETERS];
         for (index, parameter) in function.parameters().iter().flatten().enumerate() {
-            let ty = scalar_type(parameter.ty.text)?;
+            let ty =
+                crate::ScalarType::from_name(runtime_type_name(self.module, parameter.ty.text))?;
             if ty == crate::ScalarType::Never {
                 return None;
             }
@@ -176,8 +177,11 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     }
 }
 
-fn scalar_type(name: &str) -> Option<crate::ScalarType> {
-    crate::ScalarType::from_name(name)
+fn runtime_type_name<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &'source str,
+) -> &'source str {
+    resolve_module_scalar_type_name(module, name).unwrap_or(name)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -454,12 +458,14 @@ pub fn compile_source_function_with_options<
             ),
         }
     } else {
+        let mut runtime_function = *function;
+        runtime_function.map_signature_type_names(|name| runtime_type_name(&module, name));
         let output = compile_x86_64_runtime_function_with_options::<
             _,
             MAX_CODE_BYTES,
             MAX_PARAMETERS,
             MAX_EXPRESSION_NODES,
-        >(function, &resolver, abi, options)
+        >(&runtime_function, &resolver, abi, options)
         .map_err(|error| CompileError {
             kind: CompileErrorKind::Codegen(error.kind),
             span: Some(error.span),
@@ -583,6 +589,24 @@ mod tests {
 
         let source = "const VALUE: i32 = 42; \
             #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { self::VALUE() }";
+        assert!(compile(source, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn scalar_alias_signatures_preserve_runtime_object_bytes() {
+        const PLAIN: &str = "fn choose(flag: bool, value: u16) -> u16 { if flag { value } else { 0 } } \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { choose(true, 42u16) as i32 }";
+        const ALIASED: &str = "type Flag = bool; type Word = u16; type ExitCode = i32; \
+            fn choose(flag: Flag, value: crate::Word) -> Word { if flag { value } else { 0 } } \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> self::ExitCode { choose(true, 42u16) as i32 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let expected = compile(PLAIN, "answer", format).unwrap();
+            let actual = compile(ALIASED, "answer", format).unwrap();
+            assert_eq!(actual.bytes(), expected.bytes());
+        }
+
+        let source = "type Word = u16; fn read(value: Word) -> Word { value } \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { read(42u32) as i32 }";
         assert!(compile(source, "answer", ObjectFormat::Elf64).is_err());
     }
 
