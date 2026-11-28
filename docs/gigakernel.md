@@ -830,6 +830,40 @@ identifying the last writer of each candidate table and verifying runtime
 permissions and aliases. SMAP requires exercising legitimate copy paths.
 eIBRS and IBPB require CPU-specific activation tests, and CET requires
 enforcement across interrupts and VM transitions.
+At `defe93f3`, the MRML-signed disposable `mrml usb test-dma-map`
+matrix passed on Arch WSL with QEMU 11.1.3 q35/TCG and OVMF 4 MiB.
+The passive valid-release and isolated valid-release cases emitted
+`0xc6` after exclusive mapping verification, took the rendezvous, and
+emitted terminal `0xda` after fixed read-only samples and retirement
+of the passive mappings. The BSP then halted. Wrong-release controls
+emitted `0xc6` and stopped at `0xdd` before device register reads.
+This exercises the exclusive mapping path in the signed diagnostic.
+The fixture did not exercise the live pinned PCIe census or the
+enrolled normal release path.
+
+The matching Arch normal release builds used the `normal_boot` UEFI
+profile, release floor 1 and rustc `6c709eb428d472a3c3d93681c1ba37d44a1c27cf`.
+From `e446ae07` to `defe93f3`, executable PE section bytes rose from
+35,261 to 35,885, the PE file rose from 47,616 to 48,640 bytes, and
+the mapped image stayed at 61,440 bytes. Retain the leaf check because
+a restrictive ancestor can hide broader leaf permissions.
+
+The per-CPU IDT now occupies one dedicated 4 KiB page within the same
+8 KiB descriptor state. The normal BSP path's last IDT writes are in
+`install_exception_tables`, before `lidt`. Diagnostic profiles may
+write gates later in `install_descriptor_state` through
+`install_user_call` or `install_external`. A runtime seal still needs
+the final writer to hand off the exact IDT frame with supervisor
+write-protect enabled and an alias-free protected mapping verified in
+each root that uses it. The current normal path halts before admitting
+a supervisor microVM, so there is no exercised runtime handoff of
+those protections. With the dedicated IDT page, the signed
+`mrml usb test-normal-boot-policy` fixture reached
+`MRML:BOOT:HANDOFF:ENVELOPE` and stopped at
+`MRML:BOOT:POLICY:SECURE-BOOT` under unenrolled OVMF. The matching
+normal release stayed at 35,885 executable bytes, 48,640 file bytes
+and 61,440 mapped bytes.
+
 ## Kernel address layout randomization
 
 The x86-64 UEFI loader uses a fresh boot RNG sample, separate from its
