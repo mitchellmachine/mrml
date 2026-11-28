@@ -2529,6 +2529,13 @@ this context when the result of constant IR evaluation is a negative literal.
 This checks standalone literals and selected branch results, including signed
 minima. IR-backed unsigned constant and const helper results reject `-0`.
 
+### Typed integer comparisons in constant IR
+
+A constant integer comparison uses the concrete integer type supplied by
+either operand. An unsuffixed operand must fit that type, including the
+target width for `usize` and `isize`. The range check applies to both operand
+orders and to equality and ordering.
+
 ### Checked typed integer arithmetic in constant IR
 
 The constant IR uses the concrete operand type for integer addition,
