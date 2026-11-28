@@ -903,6 +903,22 @@ the enrolled policy path through rollback refusal. Neither image used
 a provisioned release journal, so the accepted-release and supervisor
 preflights were outside this comparison.
 
+The earlier enrolled source-map fixture was replayed from a private copy of
+its provisioned software TPM journal. Its exact trace ended at
+`HOST-DMA:INVENTORY-REJECTED` after `POLICY:ACCEPTED` and
+`SERVICE:SOURCE-MAP-CHECKED`. The placement-unbound IDT-check build, with
+a newly signed coherent release and a privately reprovisioned journal
+copy, reached the same boundary and emitted `IDT:CHECKED` first.
+
+The v4 normal handoff appends the physical base, relocated virtual base,
+and page-rounded size of the authenticated PE allocation recorded by the
+loader during mapping construction. Normal boot derives the expected IDT
+frame from the IDT's virtual page within that allocation and compares it
+to the active mapping. The older envelope is still decodable for tooling,
+but normal BSP IDT verification requires the placement record. The record
+conveys placement only. It cannot authorize mapping changes or a guest
+launch and does not seal the IDT.
+
 ## Kernel address layout randomization
 
 The x86-64 UEFI loader uses a fresh boot RNG sample, separate from its

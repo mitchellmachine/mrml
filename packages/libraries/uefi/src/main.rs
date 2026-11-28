@@ -40,7 +40,7 @@ use mrml_kernel::{
 #[cfg(not(feature = "retained-envelope-boot"))]
 use mrml_kernel::{ServiceLaunch, encode_handoff_with_smp_service_recovery_isolation_installed_and_sata_route};
 #[cfg(feature = "retained-envelope-boot")]
-use mrml_kernel::{RetainedBootEnvelope, encode_normal_boot_handoff};
+use mrml_kernel::{BootKernelPlacement, RetainedBootEnvelope, append_boot_kernel_placement, encode_normal_boot_handoff};
 #[cfg(feature = "package-boot")]
 use mrml_package_format::{
     BootPackageRecord, BootPackageRole, MAX_BOOT_PACKAGE_BYTES, MAX_BOOT_RELEASE_BYTES,
@@ -206,6 +206,8 @@ struct Transition {
     boot_dma: Option<u64>,
     #[cfg(feature = "retained-envelope-boot")]
     boot_host_tables: Option<u64>,
+    #[cfg(feature = "retained-envelope-boot")]
+    kernel_placement: BootKernelPlacement,
     #[cfg(feature = "q35-mmio-probe")]
     q35_snapshot: [u8; 64],
     #[cfg(feature = "q35-mmio-probe")]
@@ -2635,6 +2637,9 @@ fn enter_kernel(
     } else {
         handoff_length
     };
+    #[cfg(feature = "retained-envelope-boot")]
+    let handoff_length = append_boot_kernel_placement(handoff_length, transition.kernel_placement, handoff)
+        .map_err(|_| LOAD_ERROR)?;
     loader_trace(0xb3);
     if kernel_entry == 0 {
         return Err(LOAD_ERROR);
@@ -2911,6 +2916,12 @@ fn prepare_transition(
         boot_dma,
         #[cfg(feature = "retained-envelope-boot")]
         boot_host_tables,
+        #[cfg(feature = "retained-envelope-boot")]
+        kernel_placement: BootKernelPlacement::new(
+            mrml_kernel::PhysAddr::new(image_address).map_err(|_| LOAD_ERROR)?,
+            kernel_virtual_base,
+            u64::from(image.image_size()).div_ceil(4096) * 4096,
+        ).map_err(|_| LOAD_ERROR)?,
         #[cfg(feature = "q35-mmio-probe")]
         q35_snapshot,
         #[cfg(feature = "q35-mmio-probe")]

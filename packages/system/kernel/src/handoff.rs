@@ -18,6 +18,8 @@ const BOOT_DXE_DIAGNOSTIC_BYTES: usize = 8 + PASSIVE_DXE_RECORD_BYTES;
 const SUPERVISOR_TRAILER_BYTES: usize = BOOT_SUPERVISOR_SELECTION_BYTES + 64;
 const SUPERVISOR_HANDOFF_MAGIC: &[u8; 16] = b"MRML-HANDOFF-v2\0";
 const ENVELOPE_HANDOFF_MAGIC: &[u8; 16] = b"MRML-HANDOFF-v3\0";
+const PLACEMENT_HANDOFF_MAGIC: &[u8; 16] = b"MRML-HANDOFF-v4\0";
+const KERNEL_PLACEMENT_BYTES: usize = 24;
 const HANDOFF_ENVELOPE_BYTES: usize = 80;
 pub const HANDOFF_SERVICE_BYTES: usize = 160;
 pub const HANDOFF_APPLICATION_BYTES: usize = 160;
@@ -35,7 +37,8 @@ pub const MAX_HANDOFF_BYTES: usize = HANDOFF_HEADER_BYTES
     + 2 * MAX_HANDOFF_DMA_ACPI_TABLE_BYTES
     + BOOT_USB_PCI_RECORD_BYTES
     + BOOT_DXE_DIAGNOSTIC_BYTES
-    + SUPERVISOR_TRAILER_BYTES;
+    + SUPERVISOR_TRAILER_BYTES
+    + KERNEL_PLACEMENT_BYTES;
 
 const FLAG_SECURE_BOOT: u16 = 1;
 const FLAG_MEASURED_BOOT: u16 = 1 << 1;
@@ -72,6 +75,46 @@ const KNOWN_FLAGS: u16 = FLAG_SECURE_BOOT
     | FLAG_DMA_ACPI
     | FLAG_USB_PCI_DIAGNOSTIC
     | FLAG_DXE_DIAGNOSTIC;
+
+/// Placement of the authenticated PE allocation, supplied by the trusted
+/// loader independently of the active page table. This record grants no rights.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BootKernelPlacement {
+    physical: PhysAddr,
+    virtual_base: u64,
+    bytes: u64,
+}
+
+impl BootKernelPlacement {
+    pub fn new(physical: PhysAddr, virtual_base: u64, bytes: u64) -> Result<Self, HandoffError> {
+        let page_size = crate::PAGE_SIZE;
+        if physical.get() == 0
+            || virtual_base < 0xffff_8000_0000_0000
+            || !virtual_base.is_multiple_of(page_size)
+            || bytes == 0
+            || !bytes.is_multiple_of(page_size)
+            || physical.get().checked_add(bytes).is_none_or(|end| end > 1 << 52)
+            || virtual_base.checked_add(bytes).is_none()
+        {
+            return Err(HandoffError::NonCanonical);
+        }
+        Ok(Self { physical, virtual_base, bytes })
+    }
+
+    /// Translate one complete page within the relocated allocation.
+    pub fn image_frame(self, virtual_page: u64) -> Option<PhysAddr> {
+        let offset = virtual_page.checked_sub(self.virtual_base)?;
+        if !offset.is_multiple_of(crate::PAGE_SIZE) || offset >= self.bytes {
+            return None;
+        }
+        PhysAddr::new(self.physical.get().checked_add(offset)?).ok()
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, HandoffError> {
+        let physical = PhysAddr::new(read_u64(input, 0)).map_err(|_| HandoffError::NonCanonical)?;
+        Self::new(physical, read_u64(input, 8), read_u64(input, 16))
+    }
+}
 
 /// Authority-free, nonpersistent isolation overlay requested by the trusted
 /// loader for this boot. Runtime admission must still prove that Total mode is
@@ -510,6 +553,7 @@ pub struct BootHandoff {
     usb_pci_record: Option<[u8; BOOT_USB_PCI_RECORD_BYTES]>,
     dxe_diagnostic: Option<BootDxeDiagnostic>,
     supervisor_selection: Option<BootSupervisorSelection>,
+    kernel_placement: Option<BootKernelPlacement>,
     ap_trampoline: Option<u64>,
     ap_stack_arena: Option<u64>,
     service: Option<ServiceLaunch>,
@@ -576,6 +620,10 @@ impl BootHandoff {
     /// The trusted loader's measured selection, not a signature or a launch token.
     pub const fn supervisor_selection(&self) -> Option<BootSupervisorSelection> {
         self.supervisor_selection
+    }
+
+    pub const fn kernel_placement(&self) -> Option<BootKernelPlacement> {
+        self.kernel_placement
     }
 
     pub const fn ap_trampoline(&self) -> Option<u64> {
@@ -646,7 +694,7 @@ impl BootHandoff {
         Self::decode_profile::<false, true, false, _>(input, |_| ())
     }
 
-    /// Release kernel entry accepts only the envelope-only version-3 ABI.
+    /// Decode the envelope ABI, with placement present only in version 4.
     pub fn decode_envelope(input: &[u8]) -> Result<Self, HandoffError> {
         Self::decode_profile::<false, false, false, _>(input, |_| ())
     }
@@ -676,10 +724,11 @@ impl BootHandoff {
         F: FnMut(MemoryRegion),
     {
         let header = input.first_chunk::<HANDOFF_HEADER_BYTES>().ok_or(HandoffError::Truncated)?;
-        let v3 = &header[..16] == ENVELOPE_HANDOFF_MAGIC;
+        let has_placement = &header[..16] == PLACEMENT_HANDOFF_MAGIC;
+        let envelope_magic = &header[..16] == ENVELOPE_HANDOFF_MAGIC || has_placement;
         let legacy_supervisor = LEGACY && &header[..16] == SUPERVISOR_HANDOFF_MAGIC;
-        let envelope_only = !LEGACY || (!DIAGNOSTICS && v3);
-        if (!LEGACY && !v3)
+        let envelope_only = !LEGACY || (!DIAGNOSTICS && envelope_magic);
+        if (!LEGACY && !envelope_magic)
             || (LEGACY && !legacy_supervisor && !envelope_only && &header[..16] != b"MRML-HANDOFF-v1\0")
         {
             return Err(HandoffError::BadMagic);
@@ -702,6 +751,7 @@ impl BootHandoff {
             return Err(HandoffError::NonCanonical);
         }
         let supervisor_bytes = usize::from(has_supervisor) * SUPERVISOR_TRAILER_BYTES;
+        let placement_bytes = usize::from(has_placement) * KERNEL_PLACEMENT_BYTES;
         if region_count == 0 || region_count > MAX_HANDOFF_REGIONS {
             return Err(HandoffError::TooManyRegions);
         }
@@ -774,7 +824,7 @@ impl BootHandoff {
             let dmar = usize::from(read_u16(counts, 0));
             let mcfg = usize::from(read_u16(counts, 2));
             let end = DMA_ACPI_LENGTH_BYTES + dmar + mcfg;
-            if trailer.len() != end + usb_bytes + dxe_bytes + supervisor_bytes {
+            if trailer.len() != end + usb_bytes + dxe_bytes + supervisor_bytes + placement_bytes {
                 return Err(HandoffError::NonCanonical);
             }
             validate_dma_acpi_tables(
@@ -787,8 +837,11 @@ impl BootHandoff {
         let diagnostic_end = usb_end
             .checked_add(dxe_bytes)
             .ok_or(HandoffError::NonCanonical)?;
-        let expected_length = diagnostic_end
+        let placement_start = diagnostic_end
             .checked_add(supervisor_bytes)
+            .ok_or(HandoffError::NonCanonical)?;
+        let expected_length = placement_start
+            .checked_add(placement_bytes)
             .ok_or(HandoffError::NonCanonical)?;
         if encoded_length != expected_length || input.len() != expected_length {
             return Err(HandoffError::NonCanonical);
@@ -864,7 +917,8 @@ impl BootHandoff {
             None
         };
         let supervisor_selection = if has_supervisor {
-            let (record, recorded_digest) = input[diagnostic_end..].split_at(BOOT_SUPERVISOR_SELECTION_BYTES);
+            let (record, recorded_digest) = input[diagnostic_end..placement_start]
+                .split_at(BOOT_SUPERVISOR_SELECTION_BYTES);
             let selection = BootSupervisorSelection::decode(record)
                 .map_err(|_| HandoffError::NonCanonical)?;
             validate_supervisor_selection(
@@ -874,6 +928,11 @@ impl BootHandoff {
                 return Err(HandoffError::NonCanonical);
             }
             Some(selection)
+        } else {
+            None
+        };
+        let kernel_placement = if has_placement {
+            Some(BootKernelPlacement::decode(&input[placement_start..])?)
         } else {
             None
         };
@@ -1077,6 +1136,7 @@ impl BootHandoff {
             usb_pci_record,
             dxe_diagnostic,
             supervisor_selection,
+            kernel_placement,
             ap_trampoline,
             ap_stack_arena,
             service,
@@ -1264,6 +1324,27 @@ fn decode_for_append(encoded: &[u8]) -> Result<BootHandoff, HandoffError> {
     } else {
         BootHandoff::decode(encoded, |_| {})
     }
+}
+
+/// Finalize a canonical v3 envelope as v4 after all optional trailers.
+pub fn append_boot_kernel_placement(
+    length: usize,
+    placement: BootKernelPlacement,
+    output: &mut [u8],
+) -> Result<usize, HandoffError> {
+    let total = length.checked_add(KERNEL_PLACEMENT_BYTES)
+        .filter(|&size| size <= output.len() && size <= MAX_HANDOFF_BYTES)
+        .ok_or(HandoffError::NonCanonical)?;
+    if !output.starts_with(ENVELOPE_HANDOFF_MAGIC) {
+        return Err(HandoffError::BadMagic);
+    }
+    BootHandoff::decode_envelope(&output[..length])?;
+    output[..16].copy_from_slice(PLACEMENT_HANDOFF_MAGIC);
+    output[16..20].copy_from_slice(&(total as u32).to_le_bytes());
+    output[length..length + 8].copy_from_slice(&placement.physical.get().to_le_bytes());
+    output[length + 8..length + 16].copy_from_slice(&placement.virtual_base.to_le_bytes());
+    output[length + 16..total].copy_from_slice(&placement.bytes.to_le_bytes());
+    Ok(total)
 }
 
 /// Transport the selection already matched against the enrolled loader's pin.
@@ -3392,6 +3473,23 @@ mod tests {
         assert_eq!(decoded.service(), None);
         let strict = BootHandoff::decode_envelope(&encoded[..end]).unwrap();
         assert_eq!(strict.supervisor_selection(), Some(selection));
+        assert!(strict.kernel_placement().is_none());
+        let mut placed = encoded;
+        let base = 0xffff_e000_0000_0000;
+        let physical = PhysAddr::new(0x80_0000).unwrap();
+        let placement = BootKernelPlacement::new(physical, base, 2 * crate::PAGE_SIZE).unwrap();
+        let placed_end = append_boot_kernel_placement(end, placement, &mut placed).unwrap();
+        let strict = BootHandoff::decode_envelope(&placed[..placed_end]).unwrap();
+        assert_eq!(strict.kernel_placement(), Some(placement));
+        assert_eq!(strict.supervisor_selection(), Some(selection));
+        assert_eq!(placement.image_frame(base), Some(physical));
+        assert_eq!(placement.image_frame(base + crate::PAGE_SIZE).unwrap().get(), physical.get() + crate::PAGE_SIZE);
+        for outside in [base - crate::PAGE_SIZE, base + 1, base + 2 * crate::PAGE_SIZE] {
+            assert_eq!(placement.image_frame(outside), None);
+        }
+        assert!(BootHandoff::decode_envelope(&placed[..placed_end - 1]).is_err());
+        placed[end + 16] = 1;
+        assert!(BootHandoff::decode_envelope(&placed[..placed_end]).is_err());
         let reservation = HANDOFF_HEADER_BYTES + HANDOFF_REGION_BYTES;
         let mut bad = encoded;
         bad[reservation + 16] = MemoryKind::Kernel as u8;
