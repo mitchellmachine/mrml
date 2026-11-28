@@ -133,6 +133,32 @@ mod tests {
     }
 
     #[test]
+    fn resolves_names_in_unevaluated_scalar_constant_branches() {
+        for (source, unresolved) in [
+            ("const A: u16 = if true { 42 } else { MISSING };", "MISSING"),
+            ("const A: bool = false && crate::MISSING;", "crate::MISSING"),
+            (
+                "const A: u16 = if true { 42 } else { missing(0) };",
+                "missing",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<1, 2>().unwrap();
+            let error =
+                analyze_constants::<1, 16, 1, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::UnresolvedConstantName);
+            assert_eq!(&source[error.span.start..error.span.end], unresolved);
+        }
+
+        let source = "use self::VALUE as ALIAS; \
+            const A: u16 = if true { 42 } else { self::quotient(crate::ALIAS) }; \
+            const VALUE: u16 = 0; \
+            const fn quotient(denominator: u16) -> u16 { 1 / denominator }";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let table = analyze_constants::<4, 16, 4, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("A"), Some(42));
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()

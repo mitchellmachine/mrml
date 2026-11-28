@@ -117,6 +117,7 @@ pub enum SemanticErrorKind {
     UnknownUseTarget,
     CyclicImport,
     CyclicConstant,
+    UnresolvedConstantName,
     TooManyConstants,
     UnsupportedConstantType,
     ConstantOutOfRange,
@@ -265,21 +266,20 @@ fn unavailable_scalar_const_dependency<
     tree: &ExpressionTree<'source, MAX_EXPRESSION_NODES>,
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     table: &ConstantTable<'source, MAX_CONSTANTS>,
-) -> Option<&'source str> {
+) -> Result<Option<&'source str>, Span> {
     let mut pending = None;
+    let mut unresolved = None;
     for expression in tree.nodes().iter().flatten() {
-        match expression.kind {
-            ExprKind::Identifier(name) if pending.is_none() => {
-                let name = module.value_name(name)?;
-                if table.get(name).is_none() {
-                    pending = module.items().iter().flatten().find_map(|item| match item {
-                        Item::Const(dependency) if dependency.name == name => Some(dependency.name),
-                        _ => None,
-                    });
-                }
-            }
-            ExprKind::Identifier(_)
-            | ExprKind::Integer(_)
+        let (name, span) = match expression.kind {
+            ExprKind::Identifier(name) => (name, expression.span),
+            ExprKind::Call { callee, .. } => (
+                callee,
+                Span {
+                    start: expression.span.start,
+                    end: expression.span.start + callee.len(),
+                },
+            ),
+            ExprKind::Integer(_)
             | ExprKind::Bool(_)
             | ExprKind::Char(_)
             | ExprKind::ByteChar(_)
@@ -293,12 +293,28 @@ fn unavailable_scalar_const_dependency<
                 target: crate::CastType::Integer(_),
                 ..
             }
-            | ExprKind::If { .. }
-            | ExprKind::Call { .. } => {}
-            _ => return None,
+            | ExprKind::If { .. } => continue,
+            // Other expression forms may require their own lexical scopes.
+            _ => return Ok(None),
+        };
+        match module
+            .value_name(name)
+            .and_then(|name| module.value_item(name))
+        {
+            Some(Item::Const(dependency))
+                if matches!(expression.kind, ExprKind::Identifier(_))
+                    && pending.is_none()
+                    && table.get(dependency.name).is_none() =>
+            {
+                pending = Some(dependency.name);
+            }
+            Some(_) => {}
+            None => {
+                unresolved.get_or_insert(span);
+            }
         }
     }
-    pending
+    unresolved.map_or(Ok(pending), Err)
 }
 
 enum ModuleConstantEvaluation<'source> {
@@ -340,6 +356,13 @@ fn evaluate_module_constant<
         })?;
     if allow_deferral
         && let Some(dependency) = unavailable_scalar_const_dependency(&tree, module, table)
+            .map_err(|span| SemanticError {
+                kind: SemanticErrorKind::UnresolvedConstantName,
+                span: Span {
+                    start: constant.initializer_span.start + span.start,
+                    end: constant.initializer_span.start + span.end,
+                },
+            })?
     {
         return Ok(ModuleConstantEvaluation::Awaiting(dependency));
     }
