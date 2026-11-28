@@ -818,6 +818,12 @@ routing policy, or a separate typed fixture that identifies which inputs
 are synthetic. Keep the result separate from ownership, posted-write
 drain, remapper activation and DMA authorization.
 
+The typed pending-status observation reports the selected requester and
+its route, the number of census entries checked, and the observed PCIe
+capability offset. Hosted tests combine synthetic configuration and
+routing fixtures to exercise the complete check. The fixture does not
+supply signed QEMU or production routing evidence.
+
 The runtime hardening order above remains gated on live DMA isolation.
 SMEP requires activation evidence in the runtime root. Sealing requires
 identifying the last writer of each candidate table and verifying runtime
