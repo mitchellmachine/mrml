@@ -59,6 +59,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                 Item::Function(function)
                     if function.name == name
                         && function.constant
+                        && !function.unsafe_function
                         && function.abi == crate::FunctionAbi::Rust
                         && function.parameter_count() == argument_count =>
                 {
@@ -85,6 +86,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
                 Item::Function(function)
                     if function.name == name
                         && function.constant
+                        && !function.unsafe_function
                         && function.abi == crate::FunctionAbi::Rust
                         && function.parameter_count() == argument_count =>
                 {
@@ -107,6 +109,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
             matches!(item, Item::Function(function)
                 if function.name == name
                     && function.constant
+                    && !function.unsafe_function
                     && function.abi == crate::FunctionAbi::Rust
                     && function.parameter_count() == argument_count
                     && function.return_type.is_some_and(|return_type| return_type.text == "bool"))
