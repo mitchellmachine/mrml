@@ -539,6 +539,12 @@ branch, a read-only check can verify that the exact boot root's slot is zero
 and that no existing leaf or page-table frame covers any ECAM page. It does
 not allocate or publish the branch.
 
+An inactive page-table builder can now materialize the branch in separately
+approved table RAM. It emits only supervisor read-only, NX device leaves
+and leaves the owner root unmodified even on success. An allocation failure
+leaves only unlinked scratch tables. No normal-boot publication or register
+access is wired up.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.
