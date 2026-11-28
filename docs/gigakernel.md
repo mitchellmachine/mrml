@@ -502,6 +502,25 @@ up 512 and 640 bytes from the preceding build. The mapped image remains
 61,440 bytes. This growth is retained because it rejects a writable or
 aliased source before the kernel treats it as immutable.
 
+An enrolled OVMF Secure Boot test at `5907f635be678ca78840f0a366d0780b9394a53f`
+reached `SERVICE:SOURCE-MAP-CHECKED` in QEMU 11.1.3 q35/TCG with one
+`max` vCPU, a signed owner-pinned loader, a fresh coherent release, and
+a separately provisioned software TPM. The Intel-IOMMU run then stopped at
+`HOST-DMA:INVENTORY-REJECTED`; a separately provisioned copy without an
+IOMMU stopped at `HOST-DMA:INVENTORY-MISSING`. Each initial boot performed
+seven PCR 11 extensions, one journal-slot write, and one counter increment.
+A cold boot from a copy of the committed IOMMU run reproduced the exact
+207-byte trace and seven PCR 11 extensions without a slot write or counter
+increment.
+
+- Initial disk image SHA-256: `fdf7d31d5c644e1cd69db4bc40b4021fccd5abc9f3d1fcc8f67540e7b217866c`.
+- IOMMU initial/cold trace SHA-256: `9c5f0fd8e46f0a08aa8e19d450bba28e20d48c53c833d1de4275a6b0d0ea8348`.
+- No-IOMMU trace SHA-256: `b7f331d8d6ef8b39a66f563115c237d41c1680c9c75d0681a51dd88077c68ad5`.
+
+These tests verify the source mapping on the admitted boot path, not the
+later content check, guest entry, or physical DMA isolation. Neither
+machine reached any supervisor execution or host arena writes by the kernel.
+
 On enrolled QEMU q35/TCG, the signed cache-check fixture emitted
 `HOST-CACHE:CHECKED` after `HOST-TABLES:CHECKED` and before the retained
 service check. Its 187-byte trace has SHA-256
