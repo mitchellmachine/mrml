@@ -135,9 +135,10 @@ and the declared result type of a top-level conditional. These checks also
 apply to skipped conditions and arms. Unsuffixed integer arms can infer
 their width from the other arm or the declaration. Deferred references use
 the declared types, cycles produce an error, and the table is in source order.
-Non-generic type aliases in the flat module can name `bool` or a primitive
-integer type, including through forward aliases and `self` or `crate`
-paths. Scalar constant and static declarations use the underlying type.
+For scalar constant and static declarations, a non-generic type alias in
+the flat module can name `bool` or a primitive integer type, including
+through forward aliases and `self` or `crate` paths. Those declarations
+use the underlying type.
 The trait type table uses the same identity for the alias and its target.
 Scalar const helpers use the underlying type for parameter, return, and
 local binding annotations, including calls folded from an exported function.
@@ -197,7 +198,7 @@ The semicolon and tuple forms also reserve a constructor name in the value
 namespace. The braced form can share its name with a scalar value declaration.
 This support covers declarations with ordinary or raw identifiers. Named and
 tuple structs can declare up to eight fields. Field types include integers,
-`bool`, `char`, local type aliases, and other supported structs.
+`bool`, `char`, `f32`, `f64`, local type aliases, and other supported structs.
 Direct struct fields can refer to declarations later in the same module.
 The compiler identifies fields that make a struct recursively contain itself
 by value and reports the field type that closes the cycle. A type alias to a
@@ -208,18 +209,31 @@ fields and preserves their source order and type spans. Generic structs
 and runtime construction remain outside this subset.
 
 Both `core::mem::size_of::<T>()` and `::core::mem::size_of::<T>()` yield
-a byte size as `usize` for primitive integers, `bool`, `char`, and the unit type
-`()`. Pointer-sized integer queries use the target pointer width.
+a byte size as `usize` for primitive integers, `bool`, `char`, `f32`, `f64`,
+and unit. Pointer-sized integer queries use the target pointer width.
 The same form accepts arrays of supported scalar, unit, and local struct
 types. Each dimension has an unsuffixed or `usize` length literal. Each
 intermediate size is checked against the target's maximum object size.
 Local type aliases can name arrays, including arrays of other aliases, and
 preserve those layouts in queries and struct fields. The compiler diagnoses
 alias cycles even when an array in the cycle has length zero.
-A fieldless enum with `#[repr(u8)]` contributes a named type with one-byte
-size and alignment. Its unit variants may use explicit u8 literals or
-implicit successors. The parser rejects duplicate variant names or
-discriminants, empty represented enums, and overflowing discriminants.
+Array fields and aliases can use local `usize` constants or immutable
+statics as lengths, including qualified and renamed imports. A direct
+constant layout query can wait for referenced length values before evaluation.
+A direct array type in a layout query can use a `crate::` or `self::`
+qualified length, including in nested arrays.
+A fieldless enum with a signed or unsigned integer representation has
+that integer's size and native alignment. `isize` and `usize` use the
+selected target's pointer width and check each discriminant against it.
+Up to 256 unit variants can use explicit integer literals or implicit
+successors. The compiler checks signed minima, representation-specific
+suffixes, and successor overflow, and rejects duplicate names or
+discriminants and empty represented enums.
+Fieldless `repr(C)` enums on the hosted x86-64 targets have four-byte
+size and alignment when all discriminants fit one C `int` or C
+`unsigned int` range. Literals use the Rust `isize` discriminant type.
+Wider discriminants require an explicit integer representation, following
+rustc's future-compatibility lint `repr_c_enums_larger_than_int`.
 Constant initializers and ordinary native expressions use the same value
 and result type. A type argument can name a local alias of a supported
 integer or Boolean type, or a zero-field struct, including imported names.
@@ -228,8 +242,9 @@ Module initializers validate these type arguments in all branches.
 A local type or trait name `core` shadows the relative path. The absolute
 path still selects the external crate. On the native x86-64 targets,
 `#[repr(C)]` struct sizes include field alignment and trailing padding.
-Supported fields include integers, `bool`, `char`, empty structs, and other
-`#[repr(C)]` structs in the local module. Type aliases preserve these layouts.
+Supported fields include integers, `bool`, `char`, `f32`, `f64`, empty
+structs, and other `#[repr(C)]` structs in the local module. Type aliases
+preserve these layouts.
 Both path forms of `align_of::<T>()` return the hosted x86-64 ABI alignment
 as `usize`. An array keeps its element alignment even at length zero.
 The relative and absolute forms of `core::mem::offset_of!` return `usize`

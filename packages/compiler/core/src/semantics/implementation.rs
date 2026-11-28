@@ -116,6 +116,20 @@ struct ModuleConstantResolver<
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     table: &'module ConstantTable<'source, MAX_CONSTANTS>,
     target: TargetLayout,
+    layout_dependency: core::cell::Cell<Option<&'source str>>,
+}
+
+impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
+    ModuleConstantResolver<'_, '_, MAX_CONSTANTS, MAX_ITEMS, MAX_PARAMETERS>
+{
+    fn array_length(&self, name: &str) -> Option<u128> {
+        let value = self.table.resolve(name);
+        if value.is_none() && self.layout_dependency.get().is_none() {
+            let constant = declared_module_constant(self.module, name)?;
+            self.layout_dependency.set(Some(constant.name));
+        }
+        value
+    }
 }
 
 impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
@@ -130,15 +144,31 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     }
 
     fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
-        resolve_module_type_size(self.module, name, self.target.for_pointer_bits(pointer_bits)?)
+        resolve_module_type_size(
+            self.module,
+            name,
+            self.target.for_pointer_bits(pointer_bits)?,
+            &|name| self.array_length(name),
+        )
     }
 
     fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
-        resolve_module_type_alignment(self.module, name, self.target.for_pointer_bits(pointer_bits)?)
+        resolve_module_type_alignment(
+            self.module,
+            name,
+            self.target.for_pointer_bits(pointer_bits)?,
+            &|name| self.array_length(name),
+        )
     }
 
     fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
-        resolve_module_field_offset(self.module, name, fields, self.target.for_pointer_bits(pointer_bits)?)
+        resolve_module_field_offset(
+            self.module,
+            name,
+            fields,
+            self.target.for_pointer_bits(pointer_bits)?,
+            &|name| self.array_length(name),
+        )
     }
 
     fn resolves_external_core(&self) -> bool {
@@ -166,6 +196,7 @@ pub enum SemanticErrorKind {
     ShadowedCoreLayoutPath,
     RecursiveStructFieldType,
     PackedStructContainsAlignedStruct,
+    EnumDiscriminantTargetWidth,
     CyclicTypeAlias,
     CyclicConstant,
     UnresolvedConstantName,
@@ -311,9 +342,19 @@ pub fn analyze_constants<
                 validate_struct_fields(module, item_index, declaration, target, &mut struct_states)?;
                 continue;
             }
+            Item::Enum(declaration) => {
+                if let Some((required_width, span)) = declaration.pointer_width_requirement
+                    && required_width > target.pointer_bits()
+                {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::EnumDiscriminantTargetWidth,
+                        span,
+                    });
+                }
+                continue;
+            }
             Item::Function(_)
             | Item::UseAlias(_)
-            | Item::Enum(_)
             | Item::Trait(_)
             | Item::TraitImplementation(_) => {
                 continue;
@@ -419,6 +460,7 @@ fn validate_struct_fields<
 
 pub(crate) enum ResolvedSourceType<'module, 'source> {
     Scalar(&'source str),
+    Float(&'source str),
     Character,
     Unit,
     Enum(&'module crate::EnumDeclaration<'source>),
@@ -436,7 +478,7 @@ pub(crate) enum ResolvedSourceType<'module, 'source> {
 impl<'source> ResolvedSourceType<'_, 'source> {
     pub(crate) fn name(&self) -> &'source str {
         match self {
-            Self::Scalar(name) => name,
+            Self::Scalar(name) | Self::Float(name) => name,
             Self::Character => "char",
             Self::Unit => "()",
             Self::Enum(declaration) => declaration.name,
@@ -477,6 +519,9 @@ pub(crate) fn resolve_module_type_name<
             if identifier == "char" {
                 return Ok(ResolvedSourceType::Character);
             }
+            if matches!(identifier, "f32" | "f64") {
+                return Ok(ResolvedSourceType::Float(identifier));
+            }
         }
         match module.type_item(identifier) {
             Some((index, Item::Struct(declaration))) => {
@@ -508,7 +553,10 @@ fn resolve_layout_leaf<
     for _ in 0..=module.item_count().saturating_add(1) {
         match resolve_module_type_name(module, name)? {
             ResolvedSourceType::Array { shape, .. } => {
-                shape.byte_size(0, target.pointer_bits())
+                shape
+                    .byte_size(0, target.pointer_bits(), |name| {
+                        module_array_length_name(module, name).map(|_| 0)
+                    })
                     .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
                 name = shape.element;
                 through_array = true;
@@ -533,6 +581,37 @@ pub(crate) fn resolve_module_scalar_type_name<
     }
 }
 
+fn declared_module_constant<'module, 'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+) -> Option<&'module crate::ConstItem<'source>> {
+    module.items().iter().flatten().find_map(|item| match item {
+        Item::Const(constant) | Item::Static(constant) if constant.name == name => Some(constant),
+        _ => None,
+    })
+}
+
+fn module_array_length_name<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+) -> Option<&'source str> {
+    let constant = declared_module_constant(module, module.value_name(name)?)?;
+    (resolve_module_scalar_type_name(module, constant.ty.text).ok()? == "usize")
+        .then_some(constant.name)
+}
+
+fn array_layout_byte_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    shape: crate::parser::FixedArrayType<'_>,
+    element_size: u128,
+    pointer_bits: u8,
+    constants: &dyn Fn(&str) -> Option<u128>,
+) -> Option<u128> {
+    shape.byte_size(element_size, pointer_bits, |name| {
+        constants(module_array_length_name(module, name)?)
+    })
+}
+
 pub(crate) fn resolve_module_type_size<
     const MAX_ITEMS: usize,
     const MAX_PARAMETERS: usize,
@@ -540,12 +619,13 @@ pub(crate) fn resolve_module_type_size<
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
     target: TargetLayout,
+    constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<u128> {
     if target.c_data_layout == CDataLayout::X86_64 {
         let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
-        return Some(x86_64_c_field_layout(module, name, &mut states)?.size);
+        return Some(x86_64_c_field_layout(module, name, &mut states, constants)?.size);
     }
-    portable_type_size(module, name, target, module.item_count().saturating_add(1))
+    portable_type_size(module, name, target, module.item_count().saturating_add(1), constants)
 }
 
 fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
@@ -553,17 +633,25 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     name: &str,
     target: TargetLayout,
     remaining_arrays: usize,
+    constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<u128> {
     match resolve_module_type_name(module, name).ok()? {
-        ResolvedSourceType::Scalar(name) => scalar_byte_size(name, target.pointer_bits()),
+        ResolvedSourceType::Scalar(name) | ResolvedSourceType::Float(name) => {
+            scalar_byte_size(name, target.pointer_bits())
+        }
         ResolvedSourceType::Character => Some(4),
         ResolvedSourceType::Unit => Some(0),
-        ResolvedSourceType::Enum(_) => Some(1),
+        ResolvedSourceType::Enum(declaration) => match declaration.representation {
+            crate::EnumRepresentation::Integer(integer) => {
+                scalar_byte_size(integer.name(), target.pointer_bits())
+            }
+            crate::EnumRepresentation::C => None,
+        },
         ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(0),
         ResolvedSourceType::Array { shape, .. } => {
             let remaining = remaining_arrays.checked_sub(1)?;
-            let size = portable_type_size(module, shape.element, target, remaining)?;
-            shape.byte_size(size, target.pointer_bits())
+            let size = portable_type_size(module, shape.element, target, remaining, constants)?;
+            array_layout_byte_size(module, shape, size, target.pointer_bits(), constants)
         }
         ResolvedSourceType::Struct { .. } => None,
     }
@@ -576,19 +664,26 @@ pub(crate) fn resolve_module_type_alignment<
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
     target: TargetLayout,
+    constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<u128> {
     if target.c_data_layout == CDataLayout::X86_64 {
         let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
-        return Some(x86_64_c_field_layout(module, name, &mut states)?.alignment);
+        return Some(x86_64_c_field_layout(module, name, &mut states, constants)?.alignment);
     }
     let (leaf, through_array) = resolve_layout_leaf(module, name, target).ok()?;
     if through_array {
-        resolve_module_type_size(module, name, target)?;
+        resolve_module_type_size(module, name, target, constants)?;
     }
     match leaf {
-        ResolvedSourceType::Scalar("bool")
-        | ResolvedSourceType::Unit
-        | ResolvedSourceType::Enum(_) => Some(1),
+        ResolvedSourceType::Scalar("bool") | ResolvedSourceType::Unit => Some(1),
+        ResolvedSourceType::Enum(declaration)
+            if matches!(
+                declaration.representation,
+                crate::EnumRepresentation::Integer(crate::IntegerType::U8 | crate::IntegerType::I8)
+            ) =>
+        {
+            Some(1)
+        }
         ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => {
             Some(declaration.minimum_alignment())
         }
@@ -601,6 +696,7 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
     name: &str,
     fields: &str,
     target: TargetLayout,
+    constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<u128> {
     if target.c_data_layout != CDataLayout::X86_64 {
         return None;
@@ -611,7 +707,7 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
         return None;
     };
     let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
-    x86_64_c_struct_layout(module, index, declaration, &mut states)?;
+    x86_64_c_struct_layout(module, index, declaration, &mut states, constants)?;
     let mut path = crate::Lexer::new(fields);
     let mut total_offset = 0u128;
     loop {
@@ -632,11 +728,11 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
         let member = declaration.fields().get(index)?.as_ref()?;
         let mut offset = 0;
         for earlier in declaration.fields()[..index].iter().flatten() {
-            let layout = x86_64_c_field_layout(module, earlier.ty.text, &mut states)?;
+            let layout = x86_64_c_field_layout(module, earlier.ty.text, &mut states, constants)?;
             offset = align_c_struct_size(offset, declaration.field_alignment(layout.alignment))?
                 .checked_add(layout.size)?;
         }
-        let layout = x86_64_c_field_layout(module, member.ty.text, &mut states)?;
+        let layout = x86_64_c_field_layout(module, member.ty.text, &mut states, constants)?;
         let offset = align_c_struct_size(offset, declaration.field_alignment(layout.alignment))?;
         total_offset = total_offset.checked_add(offset)?;
         match path.next_token().ok()? {
@@ -657,7 +753,8 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
 fn scalar_byte_size(name: &str, pointer_bits: u8) -> Option<u128> {
     match name {
         "bool" => Some(1),
-        "char" => Some(4),
+        "char" | "f32" => Some(4),
+        "f64" => Some(8),
         _ => Some(u128::from(crate::IntegerType::from_name(name)?.bits(pointer_bits)? / 8)),
     }
 }
@@ -684,15 +781,24 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
     states: &mut [CLayoutState; MAX_ITEMS],
+    constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<CStructLayout> {
     match resolve_module_type_name(module, name).ok()? {
-        ResolvedSourceType::Scalar(name) => {
+        ResolvedSourceType::Scalar(name) | ResolvedSourceType::Float(name) => {
             let size = scalar_byte_size(name, TargetLayout::X86_64.pointer_bits())?;
             Some(CStructLayout { size, alignment: size })
         }
         ResolvedSourceType::Character => Some(CStructLayout { size: 4, alignment: 4 }),
         ResolvedSourceType::Unit => Some(CStructLayout { size: 0, alignment: 1 }),
-        ResolvedSourceType::Enum(_) => Some(CStructLayout { size: 1, alignment: 1 }),
+        ResolvedSourceType::Enum(declaration) => {
+            let size = match declaration.representation {
+                crate::EnumRepresentation::Integer(integer) => {
+                    scalar_byte_size(integer.name(), TargetLayout::X86_64.pointer_bits())?
+                }
+                crate::EnumRepresentation::C => 4,
+            };
+            Some(CStructLayout { size, alignment: size })
+        }
         ResolvedSourceType::Array { shape, alias_index, .. } => {
             if let Some(index) = alias_index {
                 match states[index] {
@@ -701,9 +807,15 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
                     CLayoutState::Unchecked => states[index] = CLayoutState::Checking,
                 }
             }
-            let element = x86_64_c_field_layout(module, shape.element, states)?;
+            let element = x86_64_c_field_layout(module, shape.element, states, constants)?;
             let layout = CStructLayout {
-                size: shape.byte_size(element.size, TargetLayout::X86_64.pointer_bits())?,
+                size: array_layout_byte_size(
+                    module,
+                    shape,
+                    element.size,
+                    TargetLayout::X86_64.pointer_bits(),
+                    constants,
+                )?,
                 alignment: element.alignment,
             };
             if let Some(index) = alias_index {
@@ -712,7 +824,7 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             Some(layout)
         }
         ResolvedSourceType::Struct { index, declaration } => {
-            x86_64_c_struct_layout(module, index, declaration, states)
+            x86_64_c_struct_layout(module, index, declaration, states, constants)
         }
     }
 }
@@ -722,6 +834,7 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     index: usize,
     declaration: &crate::StructDeclaration<'_>,
     states: &mut [CLayoutState; MAX_ITEMS],
+    constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<CStructLayout> {
     if declaration.fields().is_empty() {
         return Some(CStructLayout {
@@ -743,7 +856,7 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         alignment: declaration.minimum_alignment(),
     };
     for field in declaration.fields().iter().flatten() {
-        let field = x86_64_c_field_layout(module, field.ty.text, states)?;
+        let field = x86_64_c_field_layout(module, field.ty.text, states, constants)?;
         let alignment = declaration.field_alignment(field.alignment);
         layout.size = align_c_struct_size(layout.size, alignment)?.checked_add(field.size)?;
         layout.alignment = layout.alignment.max(alignment);
@@ -1240,7 +1353,12 @@ fn evaluate_module_constant<
                 end: constant.initializer_span.start + error.span.end,
             },
         })?;
-    let values = ModuleConstantResolver { module, table, target };
+    let values = ModuleConstantResolver {
+        module,
+        table,
+        target,
+        layout_dependency: core::cell::Cell::new(None),
+    };
     for expression in tree.nodes().iter().flatten() {
         let ExprKind::TypeLayout { query } = expression.kind else {
             continue;
@@ -1251,6 +1369,9 @@ fn evaluate_module_constant<
         {
             (SemanticErrorKind::ShadowedCoreLayoutPath, span)
         } else if query.value(&values, target.pointer_bits()).is_none() {
+            if allow_deferral && let Some(dependency) = values.layout_dependency.take() {
+                return Ok(ModuleConstantEvaluation::Awaiting(dependency));
+            }
             let kind = match query.kind {
                 crate::expression::LayoutQueryKind::Size => SemanticErrorKind::UnsupportedSizeOfType,
                 crate::expression::LayoutQueryKind::Alignment => {
@@ -1437,9 +1558,25 @@ struct ConstCallArgument<'source> {
 trait ModuleValueNames {
     fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str>;
     fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool;
-    fn resolve_type_size(&self, name: &str, target: TargetLayout) -> Option<u128>;
-    fn resolve_type_alignment(&self, name: &str, target: TargetLayout) -> Option<u128>;
-    fn resolve_field_offset(&self, name: &str, fields: &str, target: TargetLayout) -> Option<u128>;
+    fn resolve_type_size(
+        &self,
+        name: &str,
+        target: TargetLayout,
+        constants: &dyn Fn(&str) -> Option<u128>,
+    ) -> Option<u128>;
+    fn resolve_type_alignment(
+        &self,
+        name: &str,
+        target: TargetLayout,
+        constants: &dyn Fn(&str) -> Option<u128>,
+    ) -> Option<u128>;
+    fn resolve_field_offset(
+        &self,
+        name: &str,
+        fields: &str,
+        target: TargetLayout,
+        constants: &dyn Fn(&str) -> Option<u128>,
+    ) -> Option<u128>;
     fn resolves_external_core(&self) -> bool;
 }
 
@@ -1450,16 +1587,32 @@ impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
         Module::value_name(self, name)
     }
 
-    fn resolve_type_size(&self, name: &str, target: TargetLayout) -> Option<u128> {
-        resolve_module_type_size(self, name, target)
+    fn resolve_type_size(
+        &self,
+        name: &str,
+        target: TargetLayout,
+        constants: &dyn Fn(&str) -> Option<u128>,
+    ) -> Option<u128> {
+        resolve_module_type_size(self, name, target, constants)
     }
 
-    fn resolve_type_alignment(&self, name: &str, target: TargetLayout) -> Option<u128> {
-        resolve_module_type_alignment(self, name, target)
+    fn resolve_type_alignment(
+        &self,
+        name: &str,
+        target: TargetLayout,
+        constants: &dyn Fn(&str) -> Option<u128>,
+    ) -> Option<u128> {
+        resolve_module_type_alignment(self, name, target, constants)
     }
 
-    fn resolve_field_offset(&self, name: &str, fields: &str, target: TargetLayout) -> Option<u128> {
-        resolve_module_field_offset(self, name, fields, target)
+    fn resolve_field_offset(
+        &self,
+        name: &str,
+        fields: &str,
+        target: TargetLayout,
+        constants: &dyn Fn(&str) -> Option<u128>,
+    ) -> Option<u128> {
+        resolve_module_field_offset(self, name, fields, target, constants)
     }
 
     fn resolves_external_core(&self) -> bool {
@@ -1590,15 +1743,28 @@ impl ConstantResolver for ConstCallResolver<'_, '_> {
     }
 
     fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
-        self.module.resolve_type_size(name, self.target.for_pointer_bits(pointer_bits)?)
+        self.module.resolve_type_size(
+            name,
+            self.target.for_pointer_bits(pointer_bits)?,
+            &|name| self.module_binding(name).map(|binding| binding.value),
+        )
     }
 
     fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
-        self.module.resolve_type_alignment(name, self.target.for_pointer_bits(pointer_bits)?)
+        self.module.resolve_type_alignment(
+            name,
+            self.target.for_pointer_bits(pointer_bits)?,
+            &|name| self.module_binding(name).map(|binding| binding.value),
+        )
     }
 
     fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
-        self.module.resolve_field_offset(name, fields, self.target.for_pointer_bits(pointer_bits)?)
+        self.module.resolve_field_offset(
+            name,
+            fields,
+            self.target.for_pointer_bits(pointer_bits)?,
+            &|name| self.module_binding(name).map(|binding| binding.value),
+        )
     }
 
     fn resolves_external_core(&self) -> bool {

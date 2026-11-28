@@ -38,6 +38,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
             self.module,
             name,
             self.target.for_pointer_bits(pointer_bits)?,
+            &|name| self.constants.resolve(name),
         )
     }
 
@@ -46,6 +47,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
             self.module,
             name,
             self.target.for_pointer_bits(pointer_bits)?,
+            &|name| self.constants.resolve(name),
         )
     }
 
@@ -55,6 +57,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
             name,
             fields,
             self.target.for_pointer_bits(pointer_bits)?,
+            &|name| self.constants.resolve(name),
         )
     }
 
@@ -282,7 +285,7 @@ impl CompileError {
                 "expected a comma between struct fields"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructRepresentation) => {
-                "expected `C`, `align(N)`, `packed`, `packed(N)`, or `u8` in the supported repr attribute"
+                "expected C, align(N), packed, packed(N), or an integer representation"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidRepresentationAlignment) => {
                 "expected an unsuffixed power-of-two alignment from 1 to 2^29"
@@ -355,6 +358,9 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(SemanticErrorKind::PackedStructContainsAlignedStruct) => {
                 "a packed struct cannot contain an explicitly aligned struct by direct fields"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::EnumDiscriminantTargetWidth) => {
+                "enum discriminant exceeds the selected target's pointer-sized representation"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownScalarTypeAliasTarget) => {
                 "unknown local type alias target"

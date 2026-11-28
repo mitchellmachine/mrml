@@ -2156,6 +2156,164 @@ mod tests {
     }
 
     #[test]
+    fn fieldless_integer_representations_check_signed_and_wide_discriminants() {
+        let module = Parser::new(concat!(
+            "#[repr(i8)] enum Mode { Low = -128i8, Next, Zero = -0, End = 127 } ",
+            "#[repr(u128)] enum Wide { Last = 340282366920938463463374607431768211455u128 } ",
+            "#[repr(C)] struct Record { tag: Mode, wide: Wide } ",
+            "const SIZE: usize = core::mem::size_of::<Record>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Wide>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Record, wide);",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(32));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(16));
+        assert_eq!(values.resolve("OFFSET"), Some(16));
+
+        const INVALID: &str = "#[repr(i8)] enum Mode { Negative = -1, Zero, Same = -0 }";
+        let error = Parser::new(INVALID).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::DuplicateEnumDiscriminant);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "Same");
+    }
+
+    #[test]
+    fn pointer_sized_enum_discriminants_follow_the_selected_target() {
+        const SIGNED: &str = concat!(
+            "#[repr(isize)] enum Mode { Min = -32768isize, Last = 32767isize, After } ",
+            "const SIZE: usize = core::mem::size_of::<Mode>();",
+        );
+        let module = Parser::new(SIGNED).parse_module::<2, 1>().unwrap();
+        let bits16 = TargetLayout::new(16).unwrap();
+        let bits32 = TargetLayout::new(32).unwrap();
+        let values = analyze_constants::<1, 8, 2, 1>(&module, bits32).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(4));
+        let error = analyze_constants::<1, 8, 2, 1>(&module, bits16).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::EnumDiscriminantTargetWidth);
+        assert_eq!(&SIGNED[error.span.start..error.span.end], "After");
+
+        let bounded = Parser::new(concat!(
+            "#[repr(isize)] enum Mode { Min = -32768isize } ",
+            "#[repr(usize)] enum Limit { Max = 65535usize } ",
+            "const SIZE: usize = core::mem::size_of::<[Limit; 2]>();",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 8, 3, 1>(&bounded, bits16).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(4));
+
+        const TOO_LOW: &str = "#[repr(isize)] enum Mode { Low = -32769 }";
+        let module = Parser::new(TOO_LOW).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, bits16).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::EnumDiscriminantTargetWidth);
+        assert_eq!(&TOO_LOW[error.span.start..error.span.end], "Low");
+    }
+
+    #[test]
+    fn c_enum_layout_uses_the_native_c_integer_range() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] enum Mode { Low = -2147483648isize, High = 2147483647 } ",
+            "#[repr(C)] enum Range { High = 4294967295 } ",
+            "#[repr(C)] struct Record { tag: u8, mode: Mode } ",
+            "const SIZE: usize = core::mem::size_of::<Record>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Range>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Record, mode);",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(4));
+        assert_eq!(values.resolve("OFFSET"), Some(4));
+
+        const INVALID: &str = "#[repr(C)] enum Mode { Low = -1, TooHigh = 2147483648 }";
+        let error = Parser::new(INVALID).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::UnsupportedCEnumDiscriminant);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "TooHigh");
+    }
+
+    #[test]
+    fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
+        let module = Parser::new(concat!(
+            "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",
+            "type Data = [u16; self::LENGTH]; ",
+            "#[repr(C)] struct Record { tag: u8, data: Data, tail: u8 } ",
+            "use crate::COUNT as LENGTH; ",
+            "const COUNT: usize = 3; ",
+            "const SIZE: usize = ::core::mem::size_of::<Record>();",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OFFSET"), Some(8));
+        assert_eq!(values.resolve("COUNT"), Some(3));
+        assert_eq!(values.resolve("SIZE"), Some(10));
+
+        let cyclic = Parser::new(concat!(
+            "const COUNT: usize = core::mem::size_of::<Data>(); ",
+            "type Data = [u8; COUNT];",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&cyclic, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::CyclicConstant);
+    }
+
+    #[test]
+    fn direct_array_layout_queries_resolve_qualified_named_lengths() {
+        let module = Parser::new(concat!(
+            "const SIZE: usize = ::core::mem::size_of::<[[u16; crate::COUNT]; 2]>(); ",
+            "const COUNT: usize = 3; ",
+            "const ALIGNMENT: usize = core::mem::align_of::<[u16; self::COUNT]>();",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 8, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(12));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(2));
+
+        const INVALID: &str =
+            "const SIZE: usize = core::mem::size_of::<[u8; crate::MISSING]>();";
+        let module = Parser::new(INVALID).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "[u8; crate::MISSING]");
+    }
+
+    #[test]
+    fn float_layout_queries_resolve_aliases_and_c_fields() {
+        let module = Parser::new(concat!(
+            "type Real = f64; use self::Real as Coordinate; ",
+            "#[repr(C, packed(2))] struct Record { tag: u8, value: Coordinate } ",
+            "const SIZE: usize = core::mem::size_of::<Record>(); ",
+            "const ALIGNMENT: usize = ::core::mem::align_of::<Record>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Record, value); ",
+            "const MATRIX: usize = core::mem::size_of::<[[f32; 3]; 2]>();",
+        ))
+        .parse_module::<7, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 8, 7, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(10));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(2));
+        assert_eq!(values.resolve("OFFSET"), Some(2));
+        assert_eq!(values.resolve("MATRIX"), Some(24));
+
+        let portable = Parser::new("const SIZE: usize = ::core::mem::size_of::<f64>();")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let values = analyze_constants::<1, 8, 1, 1>(&portable, TargetLayout::new(16).unwrap())
+            .unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        const INVALID: &str = "const SIZE: usize = core::mem::size_of::<crate::f32>();";
+        let module = Parser::new(INVALID).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "crate::f32");
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",

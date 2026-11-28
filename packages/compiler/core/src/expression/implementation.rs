@@ -2511,17 +2511,31 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))
     }
 
-    fn array_layout_length(&mut self) -> Result<(u128, Token<'source>), ExpressionError> {
+    fn array_layout_length(&mut self) -> Result<(Option<u128>, Token<'source>), ExpressionError> {
         self.expect_layout_token(";")?;
-        let length = self.take()?;
-        let token = length
-            .filter(|token| token.kind == TokenKind::Integer)
-            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, length))?;
-        let length = decode_integer(token)?;
-        if length.suffix.is_some_and(|suffix| suffix != "usize") {
+        let token = self
+            .take()?
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, None))?;
+        let value = if token.kind == TokenKind::Integer {
+            let length = decode_integer(token)?;
+            if length.suffix.is_some_and(|suffix| suffix != "usize") {
+                return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
+            }
+            Some(length.value)
+        } else if matches!(token.text, "crate" | "self") {
+            self.expect_layout_token("::")?;
+            let member = self.take()?;
+            if !member
+                .and_then(Token::value_identifier)
+                .is_some_and(|name| name.text != "_")
+            {
+                return Err(self.error(ExpressionErrorKind::ExpectedExpression, member));
+            }
+            None
+        } else {
             return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
-        }
-        Ok((length.value, self.expect_layout_token("]")?))
+        };
+        Ok((value, self.expect_layout_token("]")?))
     }
 
     fn array_layout_operand(
@@ -2551,6 +2565,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             (length, close) = self.array_layout_length()?;
         }
         if dimensions == 1
+            && let Some(length) = length
             && let Some(integer_type) = element
                 .identifier()
                 .and_then(|name| IntegerType::from_name(name.text))
