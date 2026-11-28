@@ -254,6 +254,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::ExpectedBooleanOperand) => {
                 "expected a Boolean operand in scalar constant"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::ExpectedBooleanCondition) => {
+                "expected a Boolean condition in scalar constant"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::ConditionalConstantTypeMismatch) => {
                 "incompatible branch types in scalar constant"
             }

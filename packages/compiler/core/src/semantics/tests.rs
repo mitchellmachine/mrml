@@ -230,6 +230,38 @@ mod tests {
     }
 
     #[test]
+    fn checks_nested_scalar_constant_conditions_before_evaluation() {
+        for (source, span) in [
+            (
+                "const A: u16 = if true { 42 } else { if 0u8 { 1 } else { 2 } };",
+                "0u8",
+            ),
+            (
+                "const A: u16 = if true { 42 } else { if crate::NUMBER { 1 } else { 2 } }; \
+                    const NUMBER: u8 = 0;",
+                "crate::NUMBER",
+            ),
+            (
+                "const A: u16 = if true { 42 } else { if number() { 1 } else { 2 } }; \
+                    const fn number() -> u8 { 0 }",
+                "number()",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+            let error =
+                analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::ExpectedBooleanCondition);
+            assert_eq!(&source[error.span.start..error.span.end], span);
+        }
+
+        let source = "const A: u16 = if true { 42 } else { if check(0) { 1 } else { 2 } }; \
+            const fn check(divisor: u16) -> bool { 1 / divisor == 1 }";
+        let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+        let table = analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("A"), Some(42));
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()
@@ -335,8 +367,7 @@ mod tests {
         let table = analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap();
         assert_eq!(table.resolve("SELECTED"), Some(42));
 
-        let invalid_condition =
-            SemanticErrorKind::Execution(ExecutionError::BooleanOperandTypeMismatch);
+        let invalid_condition = SemanticErrorKind::ExpectedBooleanCondition;
         let invalid_operand = SemanticErrorKind::ExpectedBooleanOperand;
         for (source, expected) in [
             (
