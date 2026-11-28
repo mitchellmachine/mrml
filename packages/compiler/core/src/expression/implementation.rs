@@ -851,6 +851,7 @@ pub enum ExprKind<'source> {
         binding: ExprId,
         target: Option<ClosureParameterTarget>,
     },
+    /// A value identifier or the source spelling of a flat-module value path.
     Identifier(&'source str),
     Call {
         callee: &'source str,
@@ -2445,6 +2446,33 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             Some(token) if token.text == "const" => self.const_block_expression(token, depth + 1),
             Some(token) if token.text == "unsafe" => self.unsafe_block_expression(token, depth + 1),
+            Some(root)
+                if matches!(root.text, "self" | "crate")
+                    && self
+                        .peek()?
+                        .is_some_and(|next| next.kind == TokenKind::PathSeparator) =>
+            {
+                self.take()?;
+                let token = self.take()?;
+                let Some(member) = token
+                    .and_then(Token::value_identifier)
+                    .filter(|member| member.text != "_")
+                else {
+                    return Err(self.error(ExpressionErrorKind::ExpectedExpression, token));
+                };
+                let span = Span {
+                    start: root.span.start,
+                    end: member.span.end,
+                };
+                let name = self.lexer.source_text(span).ok_or(ExpressionError {
+                    kind: ExpressionErrorKind::InvalidExpressionTree,
+                    span,
+                })?;
+                self.push(Expr {
+                    kind: ExprKind::Identifier(name),
+                    span,
+                })
+            }
             Some(token) if token.identifier().is_some() => {
                 let name = token.identifier().unwrap().text;
                 if let Some(integer_type) = IntegerType::from_name(name)

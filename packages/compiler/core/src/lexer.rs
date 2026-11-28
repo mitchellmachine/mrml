@@ -55,6 +55,68 @@ impl<'source> Token<'source> {
         }
     }
 
+    pub(crate) fn value_identifier(self) -> Option<Self> {
+        if self.kind == TokenKind::Identifier
+            && matches!(
+                self.text,
+                "as" | "break"
+                    | "const"
+                    | "continue"
+                    | "crate"
+                    | "else"
+                    | "enum"
+                    | "extern"
+                    | "false"
+                    | "fn"
+                    | "for"
+                    | "if"
+                    | "impl"
+                    | "in"
+                    | "let"
+                    | "loop"
+                    | "match"
+                    | "mod"
+                    | "move"
+                    | "mut"
+                    | "pub"
+                    | "ref"
+                    | "return"
+                    | "self"
+                    | "Self"
+                    | "static"
+                    | "struct"
+                    | "super"
+                    | "trait"
+                    | "true"
+                    | "type"
+                    | "unsafe"
+                    | "use"
+                    | "where"
+                    | "while"
+                    | "async"
+                    | "await"
+                    | "dyn"
+                    | "abstract"
+                    | "become"
+                    | "box"
+                    | "do"
+                    | "final"
+                    | "gen"
+                    | "macro"
+                    | "override"
+                    | "priv"
+                    | "try"
+                    | "typeof"
+                    | "unsized"
+                    | "virtual"
+                    | "yield"
+            )
+        {
+            return None;
+        }
+        self.identifier()
+    }
+
     /// Reads the canonical decimal spelling of a tuple field, such as `0` or `12`.
     pub(crate) fn tuple_field_index(self) -> Option<usize> {
         if self.kind != TokenKind::Integer || (self.text.len() > 1 && self.text.starts_with('0')) {
@@ -96,6 +158,10 @@ impl<'source> Lexer<'source> {
 
     pub const fn position(&self) -> usize {
         self.position
+    }
+
+    pub(crate) fn source_text(&self, span: Span) -> Option<&'source str> {
+        self.source.get(span.start..span.end)
     }
 
     fn bytes(&self) -> &'source [u8] {

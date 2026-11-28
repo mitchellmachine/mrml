@@ -493,6 +493,27 @@ mod tests {
     }
 
     #[test]
+    fn resolves_root_qualified_values_through_the_module() {
+        const PLAIN: &str = "const r#type: i32 = 42; use self::r#type as answer; \
+            const RESULT: i32 = answer; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer_entry() -> i32 { RESULT }";
+        const QUALIFIED: &str = "const r#type: i32 = 42; use self::r#type as answer; \
+            const RESULT: i32 = crate /* scope */ :: answer; \
+            #[unsafe(no_mangle)] pub extern \"C\" fn answer_entry() -> i32 { self::RESULT }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let expected = compile(PLAIN, "answer_entry", format).unwrap();
+            let actual = compile(QUALIFIED, "answer_entry", format).unwrap();
+            assert_eq!(actual.bytes(), expected.bytes());
+        }
+        for source in [
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { let value = 42; crate::value }",
+            "const r#type: i32 = 42; #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { self::type }",
+        ] {
+            assert!(compile(source, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
     fn bare_inline_hints_preserve_supported_function_object_bytes() {
         const PLAIN: &str = "fn add_one(value: i32) -> i32 { value + 1 } \
             #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
