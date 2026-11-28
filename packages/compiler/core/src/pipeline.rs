@@ -246,6 +246,18 @@ impl CompileError {
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedIdentifier) => "expected an identifier",
             CompileErrorKind::Parse(ParseErrorKind::ExpectedSemicolon) => "expected `;`",
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedStructFieldColon) => {
+                "expected `:` after the struct field name"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedStructFieldSeparator) => {
+                "expected a comma between struct fields"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateStructField) => {
+                "struct field name already declared"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyStructFields) => {
+                "struct declaration exceeds the supported field count"
+            }
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",
@@ -278,6 +290,9 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicImport) => {
                 "cycle in local import aliases"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType) => {
+                "unknown or unsupported scalar struct field type"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownScalarTypeAliasTarget) => {
                 "unknown scalar type alias target"
@@ -737,6 +752,37 @@ mod tests {
             );
             assert_eq!(error.span.unwrap().start, source.rfind("Marker").unwrap());
         }
+    }
+
+    #[test]
+    fn scalar_struct_field_types_resolve_through_the_module() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const NAMED: &str = concat!(
+            "struct Reading { value: self::Word, tag: char } ",
+            "type Base = u16; use self::Base as Word; const Reading: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { Reading }",
+        );
+        const TUPLE: &str = concat!(
+            "struct Pair(u16, bool); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "answer", format).unwrap();
+            for source in [NAMED, TUPLE] {
+                assert_eq!(
+                    compile(source, "answer", format).unwrap().bytes(),
+                    control.bytes()
+                );
+            }
+        }
+        const UNKNOWN: &str = "struct Reading { value: Missing }";
+        let error = compile(UNKNOWN, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&UNKNOWN[span.start..span.end], "Missing");
     }
 
     #[test]

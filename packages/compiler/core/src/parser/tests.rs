@@ -2541,6 +2541,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_struct_fields_and_locates_field_errors() {
+        const SOURCE: &str = concat!(
+            "pub struct Named { pub r#type: u16, pub(crate) ready: bool, } ",
+            "struct Pair(pub u16, char,);",
+        );
+        let module = Parser::new(SOURCE).parse_module::<2, 1>().unwrap();
+        let [Some(Item::Struct(named)), Some(Item::Struct(tuple))] = module.items() else {
+            panic!("expected named and tuple declarations");
+        };
+        assert_eq!(named.fields().len(), 2);
+        let field = named.fields()[0].unwrap();
+        assert!(field.public);
+        assert_eq!(field.name, Some("type"));
+        let span = field.name_span.unwrap();
+        assert_eq!(&SOURCE[span.start..span.end], "r#type");
+        assert_eq!(field.ty.text, "u16");
+        let restricted = named.fields()[1].unwrap();
+        assert!(!restricted.public);
+        assert_eq!(restricted.ty.text, "bool");
+        assert_eq!(tuple.fields().len(), 2);
+        let positional = tuple.fields()[1].unwrap();
+        assert!(positional.name.is_none());
+        assert_eq!(positional.ty.text, "char");
+
+        for (source, kind, token) in [
+            (
+                "struct Named { value: u8, r#value: u16 }",
+                ParseErrorKind::DuplicateStructField,
+                "r#value",
+            ),
+            (
+                "struct Named { value u16 }",
+                ParseErrorKind::ExpectedStructFieldColon,
+                "u16",
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], token);
+        }
+        let overflow = Parser::new("struct Many(u8,u8,u8,u8,u8,u8,u8,u8,u16);")
+            .parse_module::<1, 1>()
+            .unwrap_err();
+        assert_eq!(overflow.kind, ParseErrorKind::TooManyStructFields);
+    }
+
+    #[test]
     fn locates_unsupported_struct_and_enum_headers() {
         for (source, kind, header) in [
             (
@@ -2549,12 +2596,12 @@ mod tests {
                 "struct Point",
             ),
             (
-                "pub struct Pair(u8, u8);",
+                "pub struct Pair<T>(T, T);",
                 ParseErrorKind::UnsupportedStructDeclaration,
                 "struct Pair",
             ),
             (
-                "struct Point { x: u8 }",
+                "struct Point<T> { x: T }",
                 ParseErrorKind::UnsupportedStructDeclaration,
                 "struct Point",
             ),
