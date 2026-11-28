@@ -886,6 +886,13 @@ pub(crate) mod tests {
             u64::from_le_bytes(loaded[0x1000..0x1008].try_into().unwrap()),
             0x0000_0001_4001_2234
         );
+        for base in [0xffff_e000_0000_0000, 0xffff_e00f_ffff_0000] {
+            assert_eq!(image.materialize_at(&mut loaded, base), Ok(base + 0x1000));
+            assert_eq!(
+                u64::from_le_bytes(loaded[0x1000..0x1008].try_into().unwrap()),
+                base + 0x1234
+            );
+        }
         let fixed_encoded = valid_pe();
         let fixed = PeImage::parse(&fixed_encoded).unwrap();
         assert_eq!(
