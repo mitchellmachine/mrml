@@ -4672,27 +4672,14 @@ impl<
                 integer_type,
                 constant,
             } => {
-                let source_width = runtime_width(integer_type.name())
+                let width = runtime_width(constant.result_type(integer_type).name())
                     .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?;
-                let value = match constant {
-                    crate::expression::IntegerAssociatedConstant::Minimum
-                        if source_width.signed =>
-                    {
-                        1u64 << (source_width.bits - 1)
-                    }
-                    crate::expression::IntegerAssociatedConstant::Minimum => 0,
-                    crate::expression::IntegerAssociatedConstant::Maximum => source_width.maximum,
-                    crate::expression::IntegerAssociatedConstant::Bits => {
-                        u64::from(source_width.bits)
-                    }
-                };
+                let value = constant
+                    .value(integer_type, crate::TargetLayout::X86_64.pointer_bits())
+                    .and_then(|value| u64::try_from(value).ok())
+                    .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?;
                 let previous_width = self.width;
-                self.width = if constant == crate::expression::IntegerAssociatedConstant::Bits {
-                    runtime_width("u32")
-                        .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?
-                } else {
-                    source_width
-                };
+                self.width = width;
                 self.emit(&[0x48, 0xb8])?;
                 self.emit(&value.to_le_bytes())?;
                 self.emit_normalize()?;

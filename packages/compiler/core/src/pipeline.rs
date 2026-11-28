@@ -938,6 +938,18 @@ mod tests {
     }
 
     #[test]
+    fn integer_size_of_reaches_native_runtime_expressions() {
+        const SOURCE: &str = concat!(
+            "fn seed(value: i32) -> i32 { value } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+            "let delta = seed(26); ::core::mem::size_of::<u128>() as i32 + delta }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert!(compile(SOURCE, "answer", format).is_ok());
+        }
+    }
+
+    #[test]
     fn no_std_crate_header_preserves_scalar_object_bytes() {
         const FUNCTION: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
         const NO_STD_SOURCE: &str =

@@ -898,8 +898,11 @@ pub fn compile_x86_64_constant_function<
             integer_type,
             constant,
         }) => {
-            constant != crate::expression::IntegerAssociatedConstant::Bits
-                && integer_type == return_integer_type
+            matches!(
+                constant,
+                crate::expression::IntegerAssociatedConstant::Minimum
+                    | crate::expression::IntegerAssociatedConstant::Maximum
+            ) && integer_type == return_integer_type
         }
         _ => false,
     };

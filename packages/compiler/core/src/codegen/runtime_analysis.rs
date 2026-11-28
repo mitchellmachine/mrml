@@ -18666,11 +18666,7 @@ fn runtime_non_binary_expression_type<
             integer_type,
             constant,
         } => Ok(RuntimeExpressionType::Integer(Some(
-            if constant == crate::expression::IntegerAssociatedConstant::Bits {
-                crate::IntegerType::U32
-            } else {
-                integer_type
-            },
+            constant.result_type(integer_type),
         ))),
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             let base_type = runtime_expression_type_with_locals(

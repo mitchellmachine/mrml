@@ -1762,6 +1762,28 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_integer_size_of_with_the_target_pointer_width() {
+        let module = Parser::new(concat!(
+            "const PTR: usize = ::core::mem::size_of::<isize>(); ",
+            "const WIDE: usize = ::core::mem::size_of::<u128,>();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        for (bits, pointer_bytes) in [(16, 2), (32, 4), (64, 8)] {
+            let target = TargetLayout::new(bits).unwrap();
+            let values = analyze_constants::<2, 8, 2, 1>(&module, target).unwrap();
+            assert_eq!(values.resolve("PTR"), Some(pointer_bytes));
+            assert_eq!(values.resolve("WIDE"), Some(16));
+            assert_eq!(values.resolve_type("PTR"), Some(crate::IntegerType::Usize));
+            assert_eq!(values.resolve_type("WIDE"), Some(crate::IntegerType::Usize));
+        }
+        let wrong_type = Parser::new("const BYTES: u16 = ::core::mem::size_of::<u16>();")
+            .parse_module::<1, 1>()
+            .unwrap();
+        assert!(analyze_constants::<1, 8, 1, 1>(&wrong_type, TargetLayout::X86_64).is_err());
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",
