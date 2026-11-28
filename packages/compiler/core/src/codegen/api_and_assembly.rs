@@ -435,7 +435,10 @@ pub fn compile_x86_64_constant_function<
             count: local_count,
         };
         let value = program
-            .execute::<_, MAX_FUNCTION_STACK_VALUES>(&resolver)
+            .execute_with_expected_integer::<_, MAX_FUNCTION_STACK_VALUES>(
+                &resolver,
+                local.ty.map(|_| local_type),
+            )
             .map_err(|error| CodegenError {
                 kind: CodegenErrorKind::Execution(error),
                 span: translate_span(function.body_expression_span.start, local.initializer_span),
@@ -641,7 +644,10 @@ pub fn compile_x86_64_constant_function<
         count: local_count,
     };
     let value = program
-        .execute::<_, MAX_FUNCTION_STACK_VALUES>(&resolver)
+        .execute_with_expected_integer::<_, MAX_FUNCTION_STACK_VALUES>(
+            &resolver,
+            Some(return_integer_type),
+        )
         .map_err(|error| CodegenError {
             kind: CodegenErrorKind::Execution(error),
             span: function.body_expression_span,
