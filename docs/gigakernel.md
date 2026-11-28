@@ -443,6 +443,19 @@ identity mapping and rejects physical aliases or arena frames already in
 use as page tables. This is a read-only structural preflight, not authority
 to write the arena or a substitute for the remaining cache and device checks.
 
+Enrolled OVMF Secure Boot and a disposable software TPM exercised that
+preflight at `3b70bcceb37915da3f867650ac0c97551dd9e663`. The pinned
+QEMU q35/TCG boot reported `POLICY:ACCEPTED`, `HOST-TABLES:CHECKED`,
+`SERVICE:CHECKED`, then `SUPERVISOR:CHECKED`. Seven PCR 11 extensions
+preceded one TPM journal write and one counter increment. A cold boot
+from the committed journal reproduced the exact 158-byte trace with no
+journal write or counter increment. The unpinned control checked the
+same retained service, reported `SUPERVISOR:MISSING`, skipped the arena
+check, and made six PCR 11 extensions. The pinned disk image's SHA-256
+was `5548f634ae6956be1c6d43ffafb5af357ed0a4da8d111a3f4f41631fd2c3f5f8`.
+This verifies the structural check on the authenticated boot path in an
+emulator. The kernel did not write the arena or launch a guest.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.
