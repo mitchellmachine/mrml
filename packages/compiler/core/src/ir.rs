@@ -1,6 +1,6 @@
 use crate::expression::{
     MAX_CALL_ARGUMENTS, ascribe_integer, cast_integer, evaluate_binary, invert_integer,
-    negate_signed_magnitude, validate_not_literal,
+    negate_signed_magnitude,
 };
 use crate::{
     BinaryOperator, ConstEvalError, ConstantResolver, ExprId, ExprKind, ExpressionTree,
@@ -293,12 +293,53 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
     }
 }
 
+fn integer_operand(
+    value: StackValue,
+    ty: IntegerType,
+    pointer_bits: u8,
+) -> Result<u128, ConstEvalError> {
+    match value.ty {
+        StackType::Integer(actual) if actual == ty => cast_integer(value.bits, ty, pointer_bits),
+        StackType::Untyped => ascribe_integer(value.bits, ty, pointer_bits),
+        _ => Err(ConstEvalError::InvalidCast),
+    }
+}
+
 fn evaluate_stack_binary(
     operator: BinaryOperator,
     left: StackValue,
     right: StackValue,
     pointer_bits: u8,
 ) -> Result<StackValue, ConstEvalError> {
+    if matches!(
+        operator,
+        BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply
+    ) {
+        if let Some(ty) = left.ty.integer().or(right.ty.integer()) {
+            let left = integer_operand(left, ty, pointer_bits)?;
+            let right = integer_operand(right, ty, pointer_bits)?;
+            let bits = if ty.is_signed() {
+                let left = left as i128;
+                let right = right as i128;
+                match operator {
+                    BinaryOperator::Add => left.checked_add(right),
+                    BinaryOperator::Subtract => left.checked_sub(right),
+                    BinaryOperator::Multiply => left.checked_mul(right),
+                    _ => return Err(ConstEvalError::InvalidCast),
+                }
+                .ok_or(ConstEvalError::Overflow)? as u128
+            } else {
+                evaluate_binary(operator, left, right)?
+            };
+            return Ok(StackValue {
+                bits: ascribe_integer(bits, ty, pointer_bits)?,
+                ty: StackType::Integer(ty),
+            });
+        }
+        if matches!(left.ty, StackType::Boolean) || matches!(right.ty, StackType::Boolean) {
+            return Err(ConstEvalError::InvalidCast);
+        }
+    }
     let comparison = matches!(
         operator,
         BinaryOperator::Equal
@@ -315,17 +356,14 @@ fn evaluate_stack_binary(
             .filter(|ty| ty.is_signed())
             .or(right.ty.integer().filter(|ty| ty.is_signed()))
     {
-        let operand = |value: StackValue| match value.ty {
-            StackType::Integer(actual) if actual == ty => {
-                cast_integer(value.bits, ty, pointer_bits)
-            }
-            StackType::Untyped => ascribe_integer(value.bits, ty, pointer_bits),
-            _ => Err(ConstEvalError::InvalidCast),
-        };
         // Sign extension and a common sign-bit bias let the unsigned evaluator
         // reuse its existing comparison operators for signed operands.
         let sign = 1u128 << 127;
-        evaluate_binary(operator, operand(left)? ^ sign, operand(right)? ^ sign)
+        evaluate_binary(
+            operator,
+            integer_operand(left, ty, pointer_bits)? ^ sign,
+            integer_operand(right, ty, pointer_bits)? ^ sign,
+        )
     } else {
         evaluate_binary(operator, left.bits, right.bits)
     }?;
@@ -571,7 +609,15 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
             }
             ExprKind::Integer(literal) => {
                 let instruction = match literal.suffix.and_then(IntegerType::from_name) {
-                    Some(ty) => Instruction::PushTypedInteger(literal.value, ty),
+                    Some(ty) => {
+                        ascribe_integer(literal.value, ty, self.pointer_bits).map_err(|_| {
+                            IrError {
+                                kind: IrErrorKind::InvalidExpressionTree,
+                                span: expression.span,
+                            }
+                        })?;
+                        Instruction::PushTypedInteger(literal.value, ty)
+                    }
                     None => Instruction::PushInteger(literal.value),
                 };
                 self.push(instruction, expression.span)?;
@@ -648,32 +694,42 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 }
             }
             ExprKind::Unary { operator, operand } => {
-                if operator == UnaryOperator::Not {
-                    let operand = self.tree.expression(operand).ok_or(IrError {
-                        kind: IrErrorKind::MissingExpression,
-                        span: expression.span,
-                    })?;
-                    validate_not_literal(operand.kind, self.pointer_bits).map_err(|_| IrError {
+                let operand_expression = self.tree.expression(operand).ok_or(IrError {
+                    kind: IrErrorKind::MissingExpression,
+                    span: expression.span,
+                })?;
+                if operator == UnaryOperator::Negate
+                    && let ExprKind::Integer(literal) = operand_expression.kind
+                    && let Some(target) = literal.suffix.and_then(IntegerType::from_name)
+                    && target.is_signed()
+                {
+                    if depth + 1 == MAX_LOWERING_DEPTH {
+                        return Err(IrError {
+                            kind: IrErrorKind::NestingLimitExceeded,
+                            span: operand_expression.span,
+                        });
+                    }
+                    // A signed minimum has a magnitude one greater than its type's maximum.
+                    self.push(
+                        Instruction::PushInteger(literal.value),
+                        operand_expression.span,
+                    )?;
+                    self.push(
+                        Instruction::SignedLiteralNegate(target, self.pointer_bits),
+                        expression.span,
+                    )?;
+                    return Ok(());
+                }
+                if operator == UnaryOperator::Not
+                    && matches!(operand_expression.kind, ExprKind::Char(_))
+                {
+                    return Err(IrError {
                         kind: IrErrorKind::InvalidExpressionTree,
-                        span: operand.span,
-                    })?;
+                        span: operand_expression.span,
+                    });
                 }
                 self.lower(operand, depth + 1)?;
-                let signed_literal_target = self.tree.expression(operand).and_then(|operand| {
-                    if let ExprKind::Integer(literal) = operand.kind {
-                        literal
-                            .suffix
-                            .and_then(crate::IntegerType::from_name)
-                            .filter(|target| target.is_signed())
-                    } else {
-                        None
-                    }
-                });
-                let instruction = if let (UnaryOperator::Negate, Some(target)) =
-                    (operator, signed_literal_target)
-                {
-                    Instruction::SignedLiteralNegate(target, self.pointer_bits)
-                } else if operator == UnaryOperator::Not
+                let instruction = if operator == UnaryOperator::Not
                     && self.tree.is_boolean_expression(operand, depth + 1)
                 {
                     Instruction::BooleanNot
@@ -1174,6 +1230,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn typed_integer_arithmetic_checks_and_preserves_width() {
+        for (source, expected) in [
+            ("(-1i8 + 2i8) as i16", 1),
+            ("1i16 - 2i16", (-1i128) as u128),
+            ("(-3i16 * 2i16) as i32", (-6i128) as u128),
+            ("(! (1u8 + 1)) as u16", 253),
+            ("i8::MIN + 1", (-127i128) as u128),
+            ("-128i8 + 1i8", (-127i128) as u128),
+            ("20 + 22", 42),
+        ] {
+            assert_eq!(execute(source), Ok(expected), "{source}");
+        }
+        for source in [
+            "(255u8 + 1) as u16",
+            "(127i8 + 1i8) as i16",
+            "0u8 - 1u8",
+            "(-128i8) * (-1i8)",
+            "-129i8",
+        ] {
+            assert_eq!(
+                execute(source),
+                Err(ExecutionError::Arithmetic(ConstEvalError::Overflow)),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            execute("1u8 + 1u16"),
+            Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast))
+        );
+
+        let tree = ExpressionParser::<16>::new("(256u8 as u16) + 0")
+            .parse()
+            .unwrap();
+        let error = lower_expression::<32, 16>(&tree).unwrap_err();
+        assert_eq!(error.kind, IrErrorKind::InvalidExpressionTree);
+        assert_eq!(error.span, Span { start: 1, end: 6 });
+
+        let tree = ExpressionParser::<16>::new("(0xffff_ffffusize + 1usize) as u128")
+            .parse()
+            .unwrap();
+        let narrow = lower_expression_with_pointer_bits::<32, 16>(&tree, 32).unwrap();
+        let wide = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
+        assert_eq!(
+            narrow.execute::<_, 16>(&NoConstants),
+            Err(ExecutionError::Arithmetic(ConstEvalError::Overflow))
+        );
+        assert_eq!(wide.execute::<_, 16>(&NoConstants), Ok(0x1_0000_0000));
     }
 
     #[test]
