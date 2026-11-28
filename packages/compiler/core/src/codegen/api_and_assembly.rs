@@ -800,14 +800,17 @@ pub fn compile_x86_64_runtime_function_with_options<
             break;
         }
         if let Ok(tree) = local.parse_initializer::<MAX_EXPRESSION_NODES>()
-            && runtime_expression_type(function, resolver, &tree, tree.root(), 0).is_ok_and(|ty| {
-                matches!(
-                    ty,
-                    RuntimeExpressionType::Array { .. }
-                        | RuntimeExpressionType::Tuple { .. }
-                        | RuntimeExpressionType::Char
-                )
-            })
+            && (has_literal_slice_query(&tree)
+                || runtime_expression_type(function, resolver, &tree, tree.root(), 0).is_ok_and(
+                    |ty| {
+                        matches!(
+                            ty,
+                            RuntimeExpressionType::Array { .. }
+                                | RuntimeExpressionType::Tuple { .. }
+                                | RuntimeExpressionType::Char
+                        )
+                    },
+                ))
         {
             locals_require_runtime = true;
             break;
@@ -816,7 +819,7 @@ pub fn compile_x86_64_runtime_function_with_options<
     let tail_requires_runtime = if parsed_body.tail_span.start == parsed_body.tail_span.end {
         false
     } else {
-        parsed_body
+        let tree = parsed_body
             .parse_tail::<MAX_EXPRESSION_NODES>()
             .map_err(|error| CodegenError {
                 kind: CodegenErrorKind::Expression(error.kind),
@@ -824,11 +827,13 @@ pub fn compile_x86_64_runtime_function_with_options<
                     function.body_expression_span.start + parsed_body.tail_span.start,
                     error.span,
                 ),
-            })?
-            .nodes()
-            .iter()
-            .flatten()
-            .any(|expression| matches!(expression.kind, ExprKind::CStrToBytes { .. }))
+            })?;
+        has_literal_slice_query(&tree)
+            || tree
+                .nodes()
+                .iter()
+                .flatten()
+                .any(|expression| matches!(expression.kind, ExprKind::CStrToBytes { .. }))
     };
     let body_requires_runtime = locals_require_runtime
         || tail_requires_runtime
