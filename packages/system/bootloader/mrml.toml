@@ -77,6 +77,9 @@ name = "production-policy"
 name = "normal-boot-observation"
 
 [[feature]]
+name = "owner-pci-policy"
+
+[[feature]]
 name = "service-preemption-probe"
 
 [[feature]]
@@ -247,6 +250,16 @@ targets = ["UEFI"]
 [[feature_profile]]
 features = ["normal-boot-observation", "production-policy"]
 name = "normal_boot_observed"
+targets = ["UEFI"]
+
+[[feature_profile]]
+features = ["owner-pci-policy", "production-policy"]
+name = "normal_boot_owner_pci"
+targets = ["UEFI"]
+
+[[feature_profile]]
+features = ["normal-boot-observation", "owner-pci-policy", "production-policy"]
+name = "normal_boot_owner_pci_observed"
 targets = ["UEFI"]
 
 [[feature_profile]]
@@ -422,6 +435,12 @@ name = "MRML_APPLICATION_ROOT_DIGEST_HEX"
 name = "MRML_KERNEL_MIN_VERSION"
 
 [[absent_compile_env]]
+name = "MRML_OWNER_PCI_POLICY_FILE"
+
+[[absent_compile_env]]
+name = "MRML_OWNER_PCI_POLICY_PIN_HEX"
+
+[[absent_compile_env]]
 name = "MRML_VMX_SERVICE_BUNDLE"
 
 [[absent_compile_env]]
@@ -542,3 +561,27 @@ kind = "included-file"
 line = 9
 path = "packages/system/bootloader/src/fat32_data_probe.rs"
 reason = "Embed the checked deterministic FAT32 sectors only for the opt-in guest read and restart probes; this image is not a production storage source."
+
+[[build_input]]
+fingerprint = "fnv1a64:31fe4ef22ccad75d"
+id = "compile-env.owner-pci-policy-path"
+kind = "compile-env"
+line = 104
+path = "packages/system/bootloader/src/normal_boot.rs"
+reason = "Select the independently approved owner PCI policy file for the dedicated signed kernel profile."
+
+[[build_input]]
+fingerprint = "fnv1a64:e7aa1fd021fe5453"
+id = "included-file.owner-pci-policy"
+kind = "included-file"
+line = 104
+path = "packages/system/bootloader/src/normal_boot.rs"
+reason = "Embed bounded owner policy bytes into the authenticated kernel image; the live firmware snapshot cannot supply these bytes."
+
+[[build_input]]
+fingerprint = "fnv1a64:d654f6e142a83466"
+id = "compile-env.owner-pci-policy-pin"
+kind = "compile-env"
+line = 106
+path = "packages/system/bootloader/src/normal_boot.rs"
+reason = "Pin the exact embedded policy using a digest independently supplied for the owner release."

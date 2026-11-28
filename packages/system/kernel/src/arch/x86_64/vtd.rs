@@ -636,6 +636,9 @@ const BOOT_PCI_POLICY_TAG: &[u8] = b"MRML-BOOT-PCI-POLICY-v1\0";
 const BOOT_PCI_WINDOW_BYTES: usize = 12;
 const BOOT_PCI_REQUESTER_BYTES: usize = 16;
 const MAX_BOOT_PCI_ENTRIES: usize = 256;
+pub const MAX_BOOT_PCI_POLICY_REQUESTERS: usize = MAX_BOOT_PCI_ENTRIES;
+pub const MAX_BOOT_PCI_POLICY_BYTES: usize = BOOT_PCI_POLICY_TAG.len() + 4
+    + MAX_BOOT_PCI_ENTRIES * (BOOT_PCI_WINDOW_BYTES + BOOT_PCI_REQUESTER_BYTES);
 
 fn boot_pci_window_record(window: &McfgAllocation) -> [u8; BOOT_PCI_WINDOW_BYTES] {
     let mut record = [0; BOOT_PCI_WINDOW_BYTES];
