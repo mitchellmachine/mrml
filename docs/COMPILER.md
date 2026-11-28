@@ -171,9 +171,9 @@ These declarations are accessible within the module. Exported entry functions
 still require unqualified `pub`. Nested module visibility and visible imports
 are outside the current source subset.
 
-The bare `#[inline]` hint is accepted on supported functions, including
-`const fn`. They follow the existing constant evaluation and local helper
-emission rules.
+Supported functions, including `const fn`, accept `#[inline]`, `#[inline(always)]`,
+and `#[inline(never)]`. The parenthesized modes accept a trailing comma.
+The backend emits the same object bytes with these hints.
 
 Function, constant, static, and parameter names use the reserved keyword
 check shared with value imports. Raw identifiers keep their normalized
