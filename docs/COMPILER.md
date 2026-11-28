@@ -2570,6 +2570,13 @@ type uses the fixed `i32` range. The distance may have its own integer type and 
 smaller than the left operand's width, including the target width for
 `isize` and `usize`.
 
+In a constant function body, a direct comparison with a known integer
+operand can supply the type of an earlier unannotated local initializer.
+The constraint follows plain local aliases and uses the binding visible
+at the comparison. Conflicting concrete types cause a type mismatch.
+Comparisons can supply this context in the return expression or a later
+local initializer.
+
 Integer casts in constant IR first interpret integer values using the source
 type's width and signedness, including the target width of `isize` and `usize`.
 This preserves sign extension when widening negative values from primitive
