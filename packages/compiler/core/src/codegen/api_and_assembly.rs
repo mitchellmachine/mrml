@@ -977,6 +977,34 @@ pub fn compile_x86_64_function_with_options<
     Ok(output.code)
 }
 
+fn has_runtime_helper_call<R: ConstantResolver, const MAX_NODES: usize>(
+    tree: &crate::ExpressionTree<'_, MAX_NODES>,
+    resolver: &R,
+) -> bool {
+    let nodes = tree.nodes();
+    if nodes.iter().flatten().any(|expression| {
+        matches!(
+            expression.kind,
+            ExprKind::InlineConst { .. } | ExprKind::Closure { .. }
+        )
+    }) {
+        return false;
+    }
+    nodes.iter().flatten().any(|expression| {
+        let ExprKind::Call {
+            callee,
+            argument_count,
+            ..
+        } = expression.kind
+        else {
+            return false;
+        };
+        resolver
+            .resolve_runtime_call::<MAX_CALL_ARGUMENTS>(callee, argument_count)
+            .is_some()
+    })
+}
+
 fn body_requires_runtime_emission<
     R: ConstantResolver,
     const MAX_PARAMETERS: usize,
@@ -991,6 +1019,9 @@ fn body_requires_runtime_emission<
             kind: CodegenErrorKind::Body(error.kind),
             span: translate_span(function.body_expression_span.start, error.span),
         })?;
+    let check_runtime_helpers = !function.constant
+        && function.parameter_count() == 0
+        && function.abi != FunctionAbi::MrmlV1;
     let mut locals_require_runtime = false;
     for local in parsed_body.locals().iter().flatten() {
         if local.ty.is_some_and(|ty| ty.text == "char") {
@@ -1019,6 +1050,7 @@ fn body_requires_runtime_emission<
         }
         if let Ok(tree) = local.parse_initializer::<MAX_EXPRESSION_NODES>()
             && (has_literal_slice_query(&tree)
+                || (check_runtime_helpers && has_runtime_helper_call(&tree, resolver))
                 || runtime_expression_type(function, resolver, &tree, tree.root(), 0).is_ok_and(
                     |ty| {
                         matches!(
@@ -1047,6 +1079,7 @@ fn body_requires_runtime_emission<
                 ),
             })?;
         has_literal_slice_query(&tree)
+            || (check_runtime_helpers && has_runtime_helper_call(&tree, resolver))
             || tree
                 .nodes()
                 .iter()

@@ -108,6 +108,11 @@ alias can target another alias, including one declared later. The resolver
 bounds the chain by the number of source items and diagnoses cycles.
 External paths and unsupported import forms produce errors at the source.
 
+In zero-argument exported functions, a supported non-const helper in a
+local initializer or tail expression selects the typed runtime emitter.
+A pure const helper can still run through constant evaluation. Inline const
+blocks retain their constant evaluation constraints.
+
 ## Post-Rust-2024 gap analysis
 
 The following classifications describe the current compiler, not the upstream
