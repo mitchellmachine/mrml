@@ -1122,6 +1122,42 @@ MicroVM remains **PLANNED** until a tested configuration proves every running
 eligible domain is in a microVM, zero active required blockers, zero native
 fallback, and an enumerated justified host/boot/recovery substrate.
 
+## Hosted application microVM ASLR
+
+The signed isolation-probe application can opt in to virtual address layout
+randomization with `application-aslr-probe` on both `mrml-whp-run` and
+`mrml-kvm-run`. Use the same arguments as `application-probe`. The launch
+chooses a fresh image base and stack top from independent host OS random bits;
+it never uses the image's preferred address when ASLR is required. Fixed and
+padding-only relocation tables are rejected, not retried using a fixed base.
+The existing `application-probe` mode remains available for fixed images.
+
+The reserved windows give 65,536 aligned image starts and 1,048,576 aligned
+stack tops. Their ranges leave space for the maximum application image and
+stack with its unmapped lower guard. The image loader applies validated DIR64
+relocations, and the signed guest reconstructs the exact image entry and W^X
+mappings. The synthetic signed probe compares a relocated absolute entry
+pointer against its live RIP-relative value and exercises its stack before
+exit. The runner does not report chosen addresses as a success metric.
+
+This is hosted diagnostic support for the application launch path, not a
+production ASLR admission policy or evidence for bare-metal service microVMs.
+It changes guest virtual placement, not guest physical allocation, host
+placement, peer interfaces, or authority. It offers no protection against
+the hosting OS and does not replace isolation checks.
+
+On 2026-11-28, native Windows WHP and nested Arch WSL KVM each ran two
+ASLR launches and one preferred-base control from the same signed
+application and kernel package. All observed authenticated CPL3 exit and
+one eligible domain in a microVM, with zero native fallback. A separately
+signed fixed-image control reported `RelocationsRequired` and exited
+before guest preparation on each host. The tested probe's unsigned PE
+SHA-256 was
+`5e36c9ce3ce3ff9de30b090e14e91c09754ad82e326b8bacfebf39d2e6db95bd`.
+Both hosts passed 816 kernel tests, including distinct image/stack slot
+selection, placement bounds, fixed-image refusal, and DIR64 relocation.
+These tests do not sample or publish live placement addresses.
+
 ## Total MicroVM invariants
 
 Strict runtime finalization is now **PARTIALLY IMPLEMENTED** in the kernel. A

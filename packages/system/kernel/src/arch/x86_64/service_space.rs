@@ -32,6 +32,79 @@ pub struct ServiceAddressSpace<const MAPPINGS: usize> {
     lower_guard: u64,
 }
 
+// Each start window is 4 GiB. The larger gaps keep every permitted PE and
+// stack allocation, including its lower guard, outside the other windows.
+// All windows are in the lower canonical half and share PML4 slot zero.
+const ASLR_WINDOW: u64 = 1 << 32;
+const ASLR_IMAGE_PRIMARY: u64 = 0x0010_0000_0000;
+const ASLR_IMAGE_ALTERNATE: u64 = 0x0030_0000_0000;
+const ASLR_STACK: u64 = 0x0020_0000_0000;
+const ASLR_IMAGE_ALIGNMENT: u64 = 64 * 1024;
+const _: () = {
+    let maximum_image = crate::MAX_APPLICATION_IMAGE_BYTES as u64;
+    assert!(ASLR_IMAGE_PRIMARY + ASLR_WINDOW + maximum_image < ASLR_STACK - 257 * PAGE_SIZE);
+    assert!(ASLR_STACK + ASLR_WINDOW < ASLR_IMAGE_ALTERNATE);
+    assert!(ASLR_IMAGE_ALTERNATE + ASLR_WINDOW + maximum_image < 1 << 39);
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApplicationAslrLayout {
+    image_base: u64,
+    stack_top: u64,
+}
+
+impl ApplicationAslrLayout {
+    /// Selects separate image and stack slots using fresh launch entropy.
+    /// The caller supplies six independent bytes from a trusted RNG.
+    pub fn choose(image: &PeImage<'_>, entropy: [u8; 6]) -> Result<Self, PeError> {
+        if !image.has_base_relocations() {
+            return Err(PeError::RelocationsRequired);
+        }
+        Ok(Self::from_entropy(image.image_base(), entropy))
+    }
+
+    const fn from_entropy(preferred: u64, entropy: [u8; 6]) -> Self {
+        let image_slot = u16::from_le_bytes([entropy[0], entropy[1]]) as u64;
+        let stack_slot =
+            u32::from_le_bytes([entropy[2], entropy[3], entropy[4], entropy[5]]) as u64
+                & ((ASLR_WINDOW / PAGE_SIZE) - 1);
+        Self {
+            image_base: Self::image_window(preferred) + image_slot * ASLR_IMAGE_ALIGNMENT,
+            stack_top: ASLR_STACK + stack_slot * PAGE_SIZE,
+        }
+    }
+
+    const fn image_window(preferred: u64) -> u64 {
+        if preferred >= ASLR_IMAGE_PRIMARY && preferred < ASLR_IMAGE_PRIMARY + ASLR_WINDOW {
+            ASLR_IMAGE_ALTERNATE
+        } else {
+            ASLR_IMAGE_PRIMARY
+        }
+    }
+
+    /// Accepts the old fixed image or an exact candidate from the independent
+    /// ASLR windows. The caller still validates size, entry, and permissions.
+    pub fn matches_image(image: &PeImage<'_>, launch: ApplicationLaunch) -> bool {
+        if image.image_base() == launch.image_virtual() {
+            return true;
+        }
+        let window = Self::image_window(image.image_base());
+        (window..window + ASLR_WINDOW).contains(&launch.image_virtual())
+            && launch.image_virtual().is_multiple_of(ASLR_IMAGE_ALIGNMENT)
+            && (ASLR_STACK..ASLR_STACK + ASLR_WINDOW).contains(&launch.stack_top())
+            && launch.stack_top().is_multiple_of(PAGE_SIZE)
+            && image.has_base_relocations()
+    }
+
+    pub const fn image_base(self) -> u64 {
+        self.image_base
+    }
+
+    pub const fn stack_top(self) -> u64 {
+        self.stack_top
+    }
+}
+
 /// W^X address-space plan for one authenticated ordinary application. It
 /// deliberately reuses the reviewed user-image mapping mechanism while keeping
 /// application artifact identity distinct from service identity.
@@ -57,6 +130,9 @@ impl<const MAPPINGS: usize> ApplicationAddressSpace<MAPPINGS> {
         image: &PeImage<'_>,
         kernel_mappings: &[Mapping],
     ) -> Result<Self, ServiceSpaceError> {
+        if !ApplicationAslrLayout::matches_image(image, application) {
+            return Err(ServiceSpaceError::HandoffMismatch);
+        }
         ServiceAddressSpace::from_handoff_image(
             application.executable_layout(),
             image,
@@ -104,6 +180,9 @@ impl<const MAPPINGS: usize> ServiceAddressSpace<MAPPINGS> {
         {
             return Err(ServiceSpaceError::HandoffMismatch);
         }
+        if executable.image().image_base() != service.image_virtual() {
+            return Err(ServiceSpaceError::HandoffMismatch);
+        }
         Self::from_handoff_image(service, executable.image(), kernel_mappings)
     }
 
@@ -117,7 +196,6 @@ impl<const MAPPINGS: usize> ServiceAddressSpace<MAPPINGS> {
             .checked_mul(PAGE_SIZE)
             .ok_or(ServiceSpaceError::Overflow)?;
         if u64::from(image.image_size()) > expected_bytes
-            || image.image_base() != service.image_virtual()
             || service.entry()
                 != service
                     .image_virtual()
@@ -370,6 +448,51 @@ mod tests {
         pe[section + 36..section + 40].copy_from_slice(&0x6000_0000u32.to_le_bytes());
         pe[0x200] = 0xc3;
         pe
+    }
+
+    #[test]
+    fn application_aslr_windows_are_independent_bounded_and_nonpreferred() {
+        let a = ApplicationAslrLayout::from_entropy(0x40_0000, [0; 6]);
+        let b = ApplicationAslrLayout::from_entropy(0x40_0000, [1, 0, 0, 0, 0, 0]);
+        let c = ApplicationAslrLayout::from_entropy(0x40_0000, [0, 0, 1, 0, 0, 0]);
+        assert_eq!(a.image_base(), ASLR_IMAGE_PRIMARY);
+        assert_eq!(a.stack_top(), ASLR_STACK);
+        assert_eq!(b.image_base(), a.image_base() + ASLR_IMAGE_ALIGNMENT);
+        assert_eq!(b.stack_top(), a.stack_top());
+        assert_eq!(c.image_base(), a.image_base());
+        assert_eq!(c.stack_top(), a.stack_top() + PAGE_SIZE);
+        let high = ApplicationAslrLayout::from_entropy(ASLR_IMAGE_PRIMARY, [0xff; 6]);
+        assert_eq!(high.image_base(), ASLR_IMAGE_ALTERNATE + ASLR_WINDOW - ASLR_IMAGE_ALIGNMENT);
+        assert_eq!(high.stack_top(), ASLR_STACK + ASLR_WINDOW - PAGE_SIZE);
+        assert!(high.image_base() + u64::from(crate::MAX_APPLICATION_IMAGE_BYTES) < 1 << 47);
+        assert!(high.stack_top() < ASLR_IMAGE_ALTERNATE);
+    }
+
+    #[test]
+    fn application_aslr_rejects_a_signed_payload_layout_without_relocations() {
+        let encoded = minimal_pe();
+        let image = PeImage::parse(&encoded).unwrap();
+        assert_eq!(ApplicationAslrLayout::choose(&image, [9; 6]), Err(PeError::RelocationsRequired));
+        let alternative = ApplicationLaunch::new(
+            PhysAddr::new(0x10_0000).unwrap(),
+            1024,
+            PhysAddr::new(0x20_0000).unwrap(),
+            2,
+            ASLR_IMAGE_PRIMARY,
+            ASLR_IMAGE_PRIMARY + u64::from(image.entry_rva()),
+            PhysAddr::new(0x30_0000).unwrap(),
+            2,
+            ASLR_STACK,
+            PhysAddr::new(0x40_0000).unwrap(),
+            8,
+            1,
+            [1; 64],
+        )
+        .unwrap();
+        assert_eq!(
+            ApplicationAddressSpace::<8>::from_handoff_image(alternative, &image, &[]).err(),
+            Some(ServiceSpaceError::HandoffMismatch)
+        );
     }
 
     #[test]

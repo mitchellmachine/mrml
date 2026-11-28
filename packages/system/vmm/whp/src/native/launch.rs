@@ -1,7 +1,8 @@
 #[cfg(test)]
 use mrml_kernel::arch::x86_64::PRIVILEGE_STACK_ARENA_PAGES;
 use mrml_kernel::arch::x86_64::{
-    AddressSpace, Mapping, PagePermissions, PageTableBuildError, PageTableBuilder, PageTableStore,
+    AddressSpace, ApplicationAslrLayout, Mapping, PagePermissions, PageTableBuildError,
+    PageTableBuilder, PageTableStore,
     PerCpuPrivilegeStacks, PrivilegeStackLayout, VirtAddr,
 };
 use mrml_kernel::{
@@ -786,7 +787,7 @@ impl<'system> PreparedWhpGuest<'system> {
             || application.version() != executable.artifact().version()
             || application.measurement() != *executable.artifact().digest()
             || application.image_pages().checked_mul(PAGE_SIZE) != Some(image_bytes)
-            || application.image_virtual() != executable.image().image_base()
+            || !ApplicationAslrLayout::matches_image(executable.image(), application)
             || application.entry()
                 != application
                     .image_virtual()
