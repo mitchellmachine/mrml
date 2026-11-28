@@ -366,6 +366,66 @@ mod tests {
     }
 
     #[test]
+    fn resolves_flat_scalar_aliases_to_their_underlying_types() {
+        let source = "type Word = crate::Later; const Word: self::Word = 42; \
+            type Later = u16; type Ready = bool; const ENABLED: Ready = true; \
+            static OUTPUT: Word = if ENABLED { Word } else { 0 };";
+        let module = Parser::new(source).parse_module::<6, 2>().unwrap();
+        let table = analyze_constants::<3, 16, 6, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.get("Word").unwrap().ty, "u16");
+        assert_eq!(table.get("ENABLED").unwrap().ty, "bool");
+        assert_eq!(table.resolve("OUTPUT"), Some(42));
+
+        for (source, expected) in [
+            (
+                "type Word = Missing;",
+                SemanticErrorKind::UnknownScalarTypeAliasTarget,
+            ),
+            (
+                "type First = Second; type Second = First;",
+                SemanticErrorKind::CyclicTypeAlias,
+            ),
+            (
+                "type Word = u16; type Word = u8;",
+                SemanticErrorKind::DuplicateDefinition,
+            ),
+            (
+                "type Word = u16; trait Word {}",
+                SemanticErrorKind::DuplicateDefinition,
+            ),
+            (
+                "type Word = u16; const BAD: Word = 42u32;",
+                SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch),
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<3, 2>().unwrap();
+            let error =
+                analyze_constants::<2, 16, 3, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, expected);
+        }
+    }
+
+    #[test]
+    fn scalar_aliases_share_trait_implementation_identity() {
+        let source = "type Word = u16; trait Mark {} impl Mark for Word {} \
+            extern \"C\" fn probe() -> i32 where u16: Mark { 42 }";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let traits = crate::SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            crate::SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("Word"),
+            implementations.get_type("u16")
+        );
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = "type Word = u16; trait Mark {} impl Mark for Word {} impl Mark for u16 {}";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let traits = crate::SourceTraitDeclarationTable::from_module(&module).unwrap();
+        assert!(crate::SourceTraitImplementationTable::from_module(&module, &traits).is_err());
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()

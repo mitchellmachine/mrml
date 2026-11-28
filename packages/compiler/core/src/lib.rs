@@ -122,8 +122,8 @@ pub use parser::{
     NestedLoopBlock, NestedLoopControlTarget, NestedLoopUnconditionalControl, Parameter,
     ParseError, ParseErrorKind, Parser, TraitAssociatedTypeDeclaration,
     TraitAssociatedTypeImplementation, TraitDeclaration, TraitImplementation,
-    TraitImplementationWherePredicate, TraitProjectionTypeRef, TraitSupertrait, TypeRef, UseAlias,
-    WhileLoop,
+    TraitImplementationWherePredicate, TraitProjectionTypeRef, TraitSupertrait, TypeAlias, TypeRef,
+    UseAlias, WhileLoop,
 };
 pub use pipeline::{
     CompileError, CompileErrorKind, ObjectFormat, compile_source_function,
