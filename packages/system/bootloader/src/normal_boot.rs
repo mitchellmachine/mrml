@@ -1,6 +1,9 @@
 //! Release-policy entry. This path must never dispatch a bring-up fixture.
 
-use mrml_kernel::{BootHandoff, BootPolicy, PhysAddr, arch::x86_64::ActivePageTables};
+use mrml_kernel::{
+    BootHandoff, BootPolicy, PhysAddr,
+    arch::x86_64::{ActivePageTables, check_boot_ram_write_back},
+};
 
 pub(super) fn enter(handoff: &BootHandoff, active: &ActivePageTables, expected_root: PhysAddr) -> ! {
     // The decoder already checks the evidence, ACPI pointer and memory map.
@@ -35,13 +38,22 @@ pub(super) fn enter(handoff: &BootHandoff, active: &ActivePageTables, expected_r
         check_retained_service(handoff);
         super::halt();
     }
-    if !handoff.boot_host_tables().is_some_and(|arena| {
-        active.verify_boot_host_table_arena(expected_root, arena).is_ok()
-    }) {
+    let Some(arena) = handoff.boot_host_tables() else {
+        observe(b"MRML:BOOT:HOST-TABLES:REJECTED\n");
+        super::halt();
+    };
+    if active.verify_boot_host_table_arena(expected_root, arena).is_err() {
         observe(b"MRML:BOOT:HOST-TABLES:REJECTED\n");
         super::halt();
     }
     observe(b"MRML:BOOT:HOST-TABLES:CHECKED\n");
+    // SAFETY: entry holds the BSP at CPL0 with interrupts disabled and no
+    // APs or guests started. The exact stable mappings use PAT index zero.
+    if !unsafe { check_boot_ram_write_back(arena.start().get()..arena.end()) } {
+        observe(b"MRML:BOOT:HOST-CACHE:REJECTED\n");
+        super::halt();
+    }
+    observe(b"MRML:BOOT:HOST-CACHE:CHECKED\n");
     if check_retained_service(handoff) {
         observe(b"MRML:BOOT:SUPERVISOR:CHECKED\n");
     } else {
