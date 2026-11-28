@@ -2517,12 +2517,12 @@ capacities, and general static data remain outside this checkpoint.
 ### Unsuffixed negative literals with a typed operand
 
 Constant IR retains the magnitude of a directly negated unsuffixed integer
-literal until a comparison, addition, subtraction, multiplication, or
-division can use the other operand's concrete type. The signed range check
-validates the literal before evaluation, including for target-sized `isize`.
-Unsigned operands reject negation, including `-0`. If neither operand supplies an
-integer type, a comparison with a directly negated unsuffixed literal uses
-the Rust default `i32`. Both values must fit that type.
+literal until a comparison or a checked arithmetic operation can use the
+other operand's concrete type. The signed range check validates the literal
+before evaluation, including for target-sized `isize`. Unsigned operands reject
+negation, including `-0`. If neither operand supplies an integer type, a
+comparison with a directly negated unsuffixed literal uses the Rust default
+`i32`. Both values must fit that type.
 
 A declared integer return type or explicit integer local type also supplies
 this context when the result of constant IR evaluation is a negative literal.
@@ -2539,19 +2539,20 @@ orders and to equality and ordering.
 ### Checked typed integer arithmetic in constant IR
 
 The constant IR uses the concrete operand type for integer addition,
-subtraction, multiplication, and division. A fitting nonnegative literal without
-a suffix can take the other operand's type. The result carries its width into
-later operations and casts. Mixing explicit integer types or exceeding the result
-type's range causes an error. An out-of-range positive integer literal fails at
-its source span. The directly negated signed minimum remains valid. Signed
-division rounds toward zero. A zero divisor or a signed minimum divided by
-`-1` causes an error.
+subtraction, multiplication, division, and remainder. A fitting nonnegative
+literal without a suffix can take the other operand's type. The result carries
+its width into later operations and casts. Mixing explicit integer types or
+exceeding the result type's range causes an error. An out-of-range positive
+integer literal fails at its source span. The directly negated signed minimum
+remains valid. Signed division rounds toward zero, and a nonzero remainder
+keeps the dividend's sign. Division and remainder reject a zero divisor and
+a signed minimum with a divisor of `-1`.
 
-A declared integer type flows into nested additions, subtractions,
-multiplications, and divisions in supported constant IR results. Each
-intermediate operation checks the declared width before a later operation can
-change its value. A conditional result supplies the type to both value branches.
-An explicit cast sets the result type after its operand has been evaluated.
+A declared integer type flows into nested checked arithmetic in supported
+constant IR results. Each intermediate operation checks the declared width
+before a later operation can change its value. A conditional result supplies
+the type to both value branches. An explicit cast sets the result type after
+its operand has been evaluated.
 
 Integer casts in constant IR first interpret integer values using the source
 type's width and signedness, including the target width of `isize` and `usize`.

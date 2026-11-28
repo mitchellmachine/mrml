@@ -360,6 +360,7 @@ fn uses_checked_integer_arithmetic(operator: BinaryOperator) -> bool {
             | BinaryOperator::Subtract
             | BinaryOperator::Multiply
             | BinaryOperator::Divide
+            | BinaryOperator::Remainder
     )
 }
 
@@ -382,10 +383,20 @@ fn evaluate_stack_binary(
                     BinaryOperator::Add => left.checked_add(right),
                     BinaryOperator::Subtract => left.checked_sub(right),
                     BinaryOperator::Multiply => left.checked_mul(right),
-                    BinaryOperator::Divide if right == 0 => {
+                    BinaryOperator::Divide | BinaryOperator::Remainder if right == 0 => {
                         return Err(ConstEvalError::DivisionByZero);
                     }
                     BinaryOperator::Divide => left.checked_div(right),
+                    BinaryOperator::Remainder => {
+                        if right == -1 {
+                            let width = ty.bits(pointer_bits).ok_or(ConstEvalError::InvalidCast)?;
+                            // The quotient overflows at this width even when the remainder is zero.
+                            if left == i128::MIN >> (128 - width) {
+                                return Err(ConstEvalError::Overflow);
+                            }
+                        }
+                        left.checked_rem(right)
+                    }
                     _ => return Err(ConstEvalError::InvalidCast),
                 }
                 .ok_or(ConstEvalError::Overflow)? as u128
@@ -1527,10 +1538,53 @@ mod tests {
     }
 
     #[test]
+    fn typed_remainder_uses_the_dividend_sign_and_checks_operand_width() {
+        for (source, expected) in [
+            ("-7i8 % 3", -1i128 as u128),
+            ("7 % -3i16", 1),
+            ("-7i32 % -3", -1i128 as u128),
+            ("i8::MIN % 3", -2i128 as u128),
+            ("i128::MIN % 3", -2i128 as u128),
+            ("-6i8 % 3", 0),
+            ("255u8 % 8", 7),
+        ] {
+            assert_eq!(execute(source), Ok(expected), "{source}");
+        }
+
+        for (source, error) in [
+            ("i8::MIN % -1", ConstEvalError::Overflow),
+            ("i128::MIN % -1", ConstEvalError::Overflow),
+            ("-7i8 % 0", ConstEvalError::DivisionByZero),
+            ("7u8 % 0", ConstEvalError::DivisionByZero),
+            ("7u8 % 256", ConstEvalError::Overflow),
+            ("7i8 % -129", ConstEvalError::Overflow),
+            ("7i8 % 3i16", ConstEvalError::InvalidCast),
+        ] {
+            assert_eq!(
+                execute(source),
+                Err(ExecutionError::Arithmetic(error)),
+                "{source}"
+            );
+        }
+
+        let tree = ExpressionParser::<16>::new("(-2147483648isize) % -1")
+            .parse()
+            .unwrap();
+        let narrow = lower_expression_with_pointer_bits::<32, 16>(&tree, 32).unwrap();
+        let wide = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
+        assert_eq!(
+            narrow.execute::<_, 16>(&NoConstants),
+            Err(ExecutionError::Arithmetic(ConstEvalError::Overflow))
+        );
+        assert_eq!(wide.execute::<_, 16>(&NoConstants), Ok(0));
+    }
+
+    #[test]
     fn declared_integer_types_reach_nested_checked_arithmetic() {
         for (source, ty, expected) in [
             ("(-6 + -4) * -2 + 22", IntegerType::I32, Ok(42)),
             ("-7 / 3", IntegerType::I8, Ok(-2i128 as u128)),
+            ("-7 % 3", IntegerType::I8, Ok(-1i128 as u128)),
             ("(-128 + 4) - 4", IntegerType::I8, Ok((-128i128) as u128)),
             (
                 "if 300u16 == 300 { -32760 + -8 } else { 0 }",
