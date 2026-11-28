@@ -914,6 +914,12 @@ unsafe fn boot(
         .map(|value| value / 4096)
         .ok_or(LOAD_ERROR)?;
     let image_allocation_bytes = image_pages.checked_mul(4096).ok_or(LOAD_ERROR)?;
+    // Independent of the handoff entropy and TPM nonces; never report the slide.
+    let mut placement_sample = [0u8; 32];
+    rng.fill(&mut placement_sample)?;
+    let kernel_virtual_base =
+        mrml_uefi::boot_random::kernel_virtual_base(&placement_sample, image_allocation_bytes as u64)
+            .ok_or(LOAD_ERROR)?;
     let mut image_address = 0u64;
     check(unsafe { (services.allocate_pages)(0, 1, image_pages, &mut image_address) })?;
     if image_address == 0 || !image_address.is_multiple_of(4096) {
@@ -926,7 +932,7 @@ unsafe fn boot(
     let image_destination = &mut image_allocation[..image_size];
     let kernel_entry = verified
         .image()
-        .materialize_at(image_destination, image_address)
+        .materialize_at(image_destination, kernel_virtual_base)
         .map_err(|_| LOAD_ERROR)?;
     #[cfg(feature = "kernel-ibt-entry-check")]
     {
@@ -1229,6 +1235,7 @@ unsafe fn boot(
         services,
         verified.image(),
         image_address,
+        kernel_virtual_base,
         framebuffer,
         prepared_service,
         #[cfg(feature = "retained-envelope-boot")]
@@ -2664,6 +2671,7 @@ fn prepare_transition(
     services: &BootServices,
     image: &PeImage<'_>,
     image_address: u64,
+    kernel_virtual_base: u64,
     framebuffer: Framebuffer,
     service: PreparedService,
     #[cfg(feature = "retained-envelope-boot")] reserve_host_tables: bool,
@@ -2718,16 +2726,16 @@ fn prepare_transition(
     let mut tables = PageTableBuilder::new(store).map_err(|_| LOAD_ERROR)?;
     for index in 0..image.load_region_count() {
         let region = image.load_region(index).map_err(|_| LOAD_ERROR)?;
-        let start = image_address
-            .checked_add(region.virtual_address() as u64)
-            .ok_or(LOAD_ERROR)?;
+        let offset = u64::from(region.virtual_address());
+        let physical = image_address.checked_add(offset).ok_or(LOAD_ERROR)?;
+        let virtual_base = kernel_virtual_base.checked_add(offset).ok_or(LOAD_ERROR)?;
         let permissions = match (region.writable(), region.executable()) {
             (true, false) => PagePermissions::KERNEL_READ_WRITE,
             (false, true) => PagePermissions::KERNEL_READ_EXECUTE,
             (false, false) => PagePermissions::KERNEL_READ,
             (true, true) => return Err(LOAD_ERROR),
         };
-        map_identity(&mut tables, start, region.pages() as u64, permissions)?;
+        map_pages(&mut tables, virtual_base, physical, u64::from(region.pages()), permissions)?;
     }
     for cpu in 0..MAX_X86_64_CPUS {
         let layout = stack_set
@@ -3055,17 +3063,27 @@ fn map_identity(
     pages: u64,
     permissions: PagePermissions,
 ) -> Result<(), Status> {
-    if !start.is_multiple_of(4096) || pages == 0 {
+    map_pages(tables, start, start, pages, permissions)
+}
+
+fn map_pages(
+    tables: &mut PageTableBuilder<FirmwarePageTables>,
+    virtual_start: u64,
+    physical_start: u64,
+    pages: u64,
+    permissions: PagePermissions,
+) -> Result<(), Status> {
+    if !virtual_start.is_multiple_of(4096) || !physical_start.is_multiple_of(4096) || pages == 0 {
         return Err(LOAD_ERROR);
     }
     for page in 0..pages {
-        let address = start
-            .checked_add(page.checked_mul(4096).ok_or(LOAD_ERROR)?)
-            .ok_or(LOAD_ERROR)?;
+        let offset = page.checked_mul(4096).ok_or(LOAD_ERROR)?;
+        let virtual_address = virtual_start.checked_add(offset).ok_or(LOAD_ERROR)?;
+        let physical_address = physical_start.checked_add(offset).ok_or(LOAD_ERROR)?;
         tables
             .map_page(
-                VirtAddr::new(address).map_err(|_| LOAD_ERROR)?,
-                PhysAddr::new(address).map_err(|_| LOAD_ERROR)?,
+                VirtAddr::new(virtual_address).map_err(|_| LOAD_ERROR)?,
+                PhysAddr::new(physical_address).map_err(|_| LOAD_ERROR)?,
                 permissions,
             )
             .map_err(|_| LOAD_ERROR)?;
