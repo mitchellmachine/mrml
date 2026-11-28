@@ -1991,6 +1991,31 @@ mod tests {
     }
 
     #[test]
+    fn c_struct_layout_preserves_array_element_stride_and_alignment() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] struct Header { tag: u8, value: u32 } ",
+            "#[repr(C)] struct Buffer { tag: u16, items: [Header; 2usize], empty: [u64; 0], tail: u8 } ",
+            "const SIZE: usize = core::mem::size_of::<Buffer>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Buffer>(); ",
+            "const ITEMS: usize = core::mem::offset_of!(Buffer, items); ",
+            "const TAIL: usize = core::mem::offset_of!(Buffer, tail);",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(32));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(8));
+        assert_eq!(values.resolve("ITEMS"), Some(4));
+        assert_eq!(values.resolve("TAIL"), Some(24));
+
+        const RECURSIVE: &str = "struct Node { children: [Node; 0] }";
+        let module = Parser::new(RECURSIVE).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::RecursiveStructFieldType);
+        assert_eq!(&RECURSIVE[error.span.start..error.span.end], "[Node; 0]");
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",
