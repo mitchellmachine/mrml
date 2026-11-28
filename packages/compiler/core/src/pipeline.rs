@@ -344,6 +344,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedAlignOfType) => {
                 "unknown or unsupported type in align_of"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnknownEnumVariant) => {
+                "enum variant is not declared"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedOffsetOfField) => {
                 "unknown field or unsupported struct layout in offset_of"
             }
