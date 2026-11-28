@@ -190,6 +190,8 @@ pub enum SemanticErrorKind {
     CyclicImport,
     UnknownScalarTypeAliasTarget,
     UnsupportedStructFieldType,
+    TransparentLayoutRequiresHostedTarget,
+    TooManyTransparentLayoutFields,
     UnsupportedSizeOfType,
     UnsupportedAlignOfType,
     UnsupportedOffsetOfField,
@@ -399,6 +401,7 @@ pub fn analyze_constants<
             .sort_unstable_by_key(|constant| constant.map(|constant| constant.span.start));
     }
     let lookup = |name: &str| table.resolve(name);
+    let mut layout_states = [CLayoutState::Unchecked; MAX_ITEMS];
     for item in module.items().iter().flatten() {
         let Item::Struct(declaration) = item else { continue };
         for field in declaration.fields().iter().flatten() {
@@ -408,6 +411,15 @@ pub fn analyze_constants<
                     span: field.ty.span,
                 }
             })?;
+        }
+        if declaration.repr_transparent {
+            if target.c_data_layout != CDataLayout::X86_64 {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::TransparentLayoutRequiresHostedTarget,
+                    span: declaration.name_span,
+                });
+            }
+            x86_64_transparent_struct_layout(module, declaration, &mut layout_states, &lookup)?;
         }
     }
     Ok(table)
@@ -761,6 +773,7 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
                 scalar_byte_size(integer.name(), target.pointer_bits())
             }
             crate::EnumRepresentation::C => None,
+            crate::EnumRepresentation::Native { bytes } => Some(u128::from(bytes)),
         },
         ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(0),
         ResolvedSourceType::Array { shape, .. } => {
@@ -795,6 +808,7 @@ pub(crate) fn resolve_module_type_alignment<
             if matches!(
                 declaration.representation,
                 crate::EnumRepresentation::Integer(crate::IntegerType::U8 | crate::IntegerType::I8)
+                    | crate::EnumRepresentation::Native { bytes: 0 | 1 }
             ) =>
         {
             Some(1)
@@ -822,7 +836,7 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
         return None;
     };
     let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
-    x86_64_c_struct_layout(module, index, declaration, &mut states, constants)?;
+    let mut struct_layout = x86_64_c_struct_layout(module, index, declaration, &mut states, constants)?;
     let mut path = crate::Lexer::new(fields);
     let mut total_offset = 0u128;
     loop {
@@ -841,24 +855,33 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
                 .position(|field| field.is_some_and(|field| field.name == Some(name)))?
         };
         let member = declaration.fields().get(index)?.as_ref()?;
-        let mut offset = 0;
-        for earlier in declaration.fields()[..index].iter().flatten() {
-            let layout = x86_64_c_field_layout(module, earlier.ty.text, &mut states, constants)?;
-            offset = align_c_struct_size(offset, declaration.field_alignment(layout.alignment))?
-                .checked_add(layout.size)?;
-        }
-        let layout = x86_64_c_field_layout(module, member.ty.text, &mut states, constants)?;
-        let offset = align_c_struct_size(offset, declaration.field_alignment(layout.alignment))?;
+        let field_layout = x86_64_c_field_layout(module, member.ty.text, &mut states, constants)?;
+        let offset = if declaration.repr_transparent {
+            if field_layout.size == 0 && field_layout.alignment == 1 {
+                struct_layout.size
+            } else {
+                0
+            }
+        } else {
+            let mut offset = 0;
+            for earlier in declaration.fields()[..index].iter().flatten() {
+                let layout = x86_64_c_field_layout(module, earlier.ty.text, &mut states, constants)?;
+                offset = align_c_struct_size(offset, declaration.field_alignment(layout.alignment))?
+                    .checked_add(layout.size)?;
+            }
+            align_c_struct_size(offset, declaration.field_alignment(field_layout.alignment))?
+        };
         total_offset = total_offset.checked_add(offset)?;
         match path.next_token().ok()? {
             None => return Some(total_offset),
             Some(separator) if separator.kind == crate::TokenKind::Dot => {
-                let ResolvedSourceType::Struct { declaration: nested, .. } =
+                let ResolvedSourceType::Struct { index, declaration: nested } =
                     resolve_module_type_name(module, member.ty.text).ok()?
                 else {
                     return None;
                 };
                 declaration = nested;
+                struct_layout = x86_64_c_struct_layout(module, index, nested, &mut states, constants)?;
             }
             Some(_) => return None,
         }
@@ -929,8 +952,9 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
                     scalar_byte_size(integer.name(), TargetLayout::X86_64.pointer_bits())?
                 }
                 crate::EnumRepresentation::C => 4,
+                crate::EnumRepresentation::Native { bytes } => u128::from(bytes),
             };
-            Some(CStructLayout { size, alignment: size })
+            Some(CStructLayout { size, alignment: size.max(1) })
         }
         ResolvedSourceType::Array { shape, alias_index, .. } => {
             if let Some(index) = alias_index {
@@ -962,6 +986,31 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     }
 }
 
+fn x86_64_transparent_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    declaration: &crate::StructDeclaration<'_>,
+    states: &mut [CLayoutState; MAX_ITEMS],
+    constants: &dyn Fn(&str) -> Option<u128>,
+) -> Result<CStructLayout, SemanticError> {
+    let mut layout = None;
+    for field in declaration.fields().iter().flatten() {
+        let span = field.ty.span;
+        let field = x86_64_c_field_layout(module, field.ty.text, states, constants).ok_or(
+            SemanticError { kind: SemanticErrorKind::UnsupportedStructFieldType, span },
+        )?;
+        if field.size == 0 && field.alignment == 1 {
+            continue;
+        }
+        if layout.replace(field).is_some() {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::TooManyTransparentLayoutFields,
+                span,
+            });
+        }
+    }
+    Ok(layout.unwrap_or(CStructLayout { size: 0, alignment: 1 }))
+}
+
 fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     index: usize,
@@ -975,7 +1024,8 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             alignment: declaration.minimum_alignment(),
         });
     }
-    if !declaration.c_repr {
+    // A sole field can use the C placement rule regardless of its representation.
+    if !declaration.c_repr && !declaration.repr_transparent && declaration.fields().len() != 1 {
         return None;
     }
     match states[index] {
@@ -984,6 +1034,11 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         CLayoutState::Unchecked => {}
     }
     states[index] = CLayoutState::Checking;
+    if declaration.repr_transparent {
+        let layout = x86_64_transparent_struct_layout(module, declaration, states, constants).ok()?;
+        states[index] = CLayoutState::Complete(layout);
+        return Some(layout);
+    }
     let mut layout = CStructLayout {
         size: 0,
         alignment: declaration.minimum_alignment(),
