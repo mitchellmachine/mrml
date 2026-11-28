@@ -103,8 +103,9 @@ The experimental source pipeline supports private `use self::name as alias;`
 and `use crate::name as alias;` declarations for directly declared functions,
 constants, and statics in its flat module. A compiled function uses the
 original declaration's type and value through either name. Aliases share
-the module's duplicate-name check and do not create object symbols. A local
-alias can target another alias, including one declared later. The resolver
+the value namespace's duplicate-name check and do not create object symbols.
+Traits occupy the separate type namespace. A local alias can target another
+alias, including one declared later. The resolver
 bounds the chain by the number of source items and diagnoses cycles.
 A single-level group such as `use self::{BASE as seed, step as advance};`
 uses the same local alias rules. Each member counts toward the module item
