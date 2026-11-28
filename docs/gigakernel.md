@@ -190,6 +190,13 @@ diagnostic added no bytes to the normal kernel image. Record any later
 regression with its build, measured delta, reason and keep-or-revert
 decision; do not drop an isolation check just to meet a byte count.
 
+The DMA inventory aperture-conflict check is retained for a concrete safety
+benefit: boot rejects contradictory physical roles before any future live
+register access. The same build measured 34,621 executable bytes and a
+47,104-byte PE, up 400 and 512 bytes from the preceding build and up 368
+and 512 bytes from the pre-reduction reference. The mapped image remained
+61,440 bytes. This is intentional check cost, not runtime or service code.
+
 The separate `normal_boot_observed` fixture uses the same policy entry and
 emits fixed, non-authoritative QEMU trace records for invalid configuration,
 policy rejection, or policy acceptance. The shipping profile has no such
@@ -495,7 +502,11 @@ The VT-d inventory preflight now compares the firmware DMAR and PCIe
 configuration descriptions against the exact host-table arena. It retains
 both scoped and segment-wide units, rejects missing segment coverage or
 unhandled remapping records, and rejects overlap with reserved DMA memory
-or a declared register/configuration window. For an owner-selected supervisor,
+or a declared register/configuration window. It also rejects physical overlap
+between remapper bootstrap pages, PCI configuration windows, and firmware
+reserved DMA ranges, independently of the arena. This checks declared geometry
+only, not register ownership or a capability-derived extended aperture. For an
+owner-selected supervisor,
 the loader now retains the bounded DMAR and MCFG snapshots together with the
 selection in its v3 handoff, without allocating a diagnostic DMA buffer.
 Normal boot checks the copied inventory after the arena's mapping and cache
