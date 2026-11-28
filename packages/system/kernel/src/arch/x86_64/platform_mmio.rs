@@ -1,8 +1,8 @@
 use crate::{DeviceAddress, MemoryKind, MemoryMap, MemoryRegion, PAGE_SIZE, PhysAddr};
 
 use super::{
-    ActivePageTables, DmarTopology, Mapping, McfgTopology, PagePermissions, VirtAddr,
-    VtdRegisterLayout, VtdRequesterRoute,
+    ActivePageTables, DmarTopology, Mapping, McfgTopology, PagePermissions, PinnedBootPciPolicy,
+    VirtAddr, VtdRegisterLayout, VtdRequesterRoute,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,6 +14,81 @@ pub enum PlatformMmioError {
     MappingMismatch,
     PageTable,
     CpuProtection,
+}
+
+/// Candidate CPU mappings for the exact PCI windows in a pinned owner policy.
+/// The final firmware memory map must independently classify every page as
+/// MMIO. The plan installs nothing and grants no register or DMA access.
+#[derive(Debug)]
+pub struct BootEcamReadPlan<const WINDOWS: usize> {
+    mappings: [Option<Mapping>; WINDOWS],
+}
+
+impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
+    pub fn new(
+        policy: &PinnedBootPciPolicy<'_, WINDOWS>,
+        memory: &MemoryMap<'_>,
+        virtual_start: VirtAddr,
+    ) -> Result<Self, PlatformMmioError> {
+        use PlatformMmioError::{InvalidRange, OutsideFirmwareMmio};
+        let mut mappings = [None; WINDOWS];
+        let mut next = virtual_start.get();
+        for (slot, window) in mappings.iter_mut().zip(policy.windows()) {
+            let physical = window.physical_start();
+            let bytes = window.bytes() as u64;
+            let end = physical.checked_add(bytes).ok_or(InvalidRange)?;
+            let mut covered = physical;
+            for region in memory.regions() {
+                if region.end() <= covered {
+                    continue;
+                }
+                if region.start().get() > covered || region.kind() != MemoryKind::Mmio {
+                    return Err(OutsideFirmwareMmio);
+                }
+                covered = region.end();
+                if covered >= end {
+                    break;
+                }
+            }
+            if covered < end {
+                return Err(OutsideFirmwareMmio);
+            }
+            *slot = Some(
+                Mapping::new(
+                    VirtAddr::new(next).map_err(|_| InvalidRange)?,
+                    PhysAddr::new(physical).map_err(|_| InvalidRange)?,
+                    bytes / PAGE_SIZE,
+                    PagePermissions::KERNEL_MMIO_READ,
+                )
+                .map_err(|_| InvalidRange)?,
+            );
+            next = next.checked_add(bytes).ok_or(InvalidRange)?;
+        }
+        Ok(Self { mappings })
+    }
+
+    pub fn mappings(&self) -> impl Iterator<Item = Mapping> + '_ {
+        self.mappings.iter().flatten().copied()
+    }
+
+    /// Check every complete mapping against the independently expected boot
+    /// root and reject physical aliases. This checks page tables, not live
+    /// cache type, stale translations, PCI identities, or DMA isolation.
+    pub fn check_active_leaves(
+        &self,
+        active: &ActivePageTables,
+        expected_root: PhysAddr,
+    ) -> Result<(), PlatformMmioError> {
+        if active.root() != expected_root {
+            return Err(PlatformMmioError::MappingMismatch);
+        }
+        for mapping in self.mappings() {
+            active
+                .verify_read_only_mmio_leaves(mapping)
+                .map_err(|_| PlatformMmioError::PageTable)?;
+        }
+        Ok(())
+    }
 }
 
 /// A copied observation, not proof of a safe mapping or access authority.
@@ -1219,6 +1294,68 @@ pub fn extend_vtd_mmio_requirement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_ecam_plan_requires_complete_independent_mmio_coverage() {
+        use super::super::BootPciRequester;
+        let phys = |address| PhysAddr::new(address).unwrap();
+        let mut table = [0u8; 76];
+        table[..4].copy_from_slice(b"MCFG");
+        table[4..8].copy_from_slice(&76u32.to_le_bytes());
+        for (record, base, segment, bus) in [(44, 0xe000_0000u64, 0u16, 3), (60, 0xf000_0000, 1, 0)] {
+            table[record..record + 8].copy_from_slice(&base.to_le_bytes());
+            table[record + 8..record + 10].copy_from_slice(&segment.to_le_bytes());
+            table[record + 10..record + 12].fill(bus);
+        }
+        table[9] = 0u8.wrapping_sub(table.iter().copied().fold(0, u8::wrapping_add));
+        let mcfg = McfgTopology::<3>::parse(&table).unwrap();
+        let requesters = [BootPciRequester {
+            address: DeviceAddress::new(0, 3, 0, 0).unwrap(),
+            vendor_device: 0x1234_8086,
+            remapper: phys(0xfed9_0000),
+        }];
+        let pin = PinnedBootPciPolicy::digest(&mcfg, &requesters).unwrap();
+        let policy = PinnedBootPciPolicy::bind(pin, &mcfg, &requesters).unwrap();
+        let mmio = |start, pages| MemoryRegion::new(phys(start), pages, MemoryKind::Mmio).unwrap();
+        let regions = [
+            mmio(0xe030_0000, 64),
+            mmio(0xe034_0000, 192),
+            mmio(0xf000_0000, 256),
+        ];
+        let memory = MemoryMap::new(&regions).unwrap();
+        let start = VirtAddr::new(0xffff_d900_0000_0000).unwrap();
+        let plan = BootEcamReadPlan::new(&policy, &memory, start).unwrap();
+        let expected = [(0xe030_0000, start.get()), (0xf000_0000, start.get() + (1 << 20))];
+        assert_eq!(plan.mappings().count(), expected.len());
+        for (mapping, (physical, virt)) in plan.mappings().zip(expected) {
+            assert_eq!(mapping.physical_start().get(), physical);
+            assert_eq!(mapping.virtual_start().get(), virt);
+            assert_eq!(mapping.pages(), 256);
+            assert_eq!(mapping.permissions(), PagePermissions::KERNEL_MMIO_READ);
+        }
+
+        let reserved = MemoryRegion::new(phys(0xe034_0000), 1, MemoryKind::Reserved).unwrap();
+        let free = MemoryRegion::new(phys(0xe034_0000), 192, MemoryKind::Free).unwrap();
+        for rejected in [
+            [regions[0], mmio(0xe034_1000, 191), regions[2]],
+            [regions[0], reserved, regions[2]],
+            [regions[0], free, regions[2]],
+            [regions[0], regions[1], mmio(0xf000_0000, 255)],
+            [mmio(0xe000_0000, 256), regions[1], regions[2]],
+        ] {
+            let memory = MemoryMap::new(&rejected).unwrap();
+            assert_eq!(
+                BootEcamReadPlan::new(&policy, &memory, start).unwrap_err(),
+                PlatformMmioError::OutsideFirmwareMmio,
+            );
+        }
+        for address in [0x0040_0000, 0xffff_ffff_fff0_0000] {
+            assert_eq!(
+                BootEcamReadPlan::new(&policy, &memory, VirtAddr::new(address).unwrap()).unwrap_err(),
+                PlatformMmioError::InvalidRange,
+            );
+        }
+    }
 
     #[test]
     fn dma_cache_policy_requires_complete_wb_coverage_and_no_mixed_overlap() {
