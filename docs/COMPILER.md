@@ -2514,6 +2514,15 @@ passed 650 unit, 1 component, 10 conformance, and 349 replacement tests (1,010
 total). Byte/raw-byte/C strings, literal pooling, larger data or relocation
 capacities, and general static data remain outside this checkpoint.
 
+### Constant Boolean negation
+
+The constant IR retains Boolean types on literals, declared constants,
+const helper results, comparisons, and short-circuit results. Bitwise
+operations on two Boolean operands also retain the type. Negating these
+values produces a Boolean result suitable for conditions, comparisons, and
+integer casts. The expression evaluator uses the existing constant resolver
+to identify Boolean declarations and calls through nested expressions.
+
 ### Const helpers under the public compiler stack budget
 
 The x86-64 frontend completes body classification before entering constant

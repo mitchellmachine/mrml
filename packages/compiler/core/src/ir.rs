@@ -12,6 +12,7 @@ const MAX_LOWERING_DEPTH: usize = 64;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Instruction<'source> {
     PushInteger(u128),
+    PushBoolean(bool),
     PushTypedInteger(u128, IntegerType),
     LoadConstant(&'source str),
     CallConstant(&'source str, usize),
@@ -62,14 +63,42 @@ pub struct IrProgram<'source, const MAX_INSTRUCTIONS: usize> {
 }
 
 #[derive(Clone, Copy)]
+enum StackType {
+    Untyped,
+    Boolean,
+    Integer(IntegerType),
+}
+
+impl StackType {
+    fn integer(self) -> Option<IntegerType> {
+        match self {
+            Self::Integer(ty) => Some(ty),
+            Self::Untyped | Self::Boolean => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct StackValue {
     bits: u128,
-    ty: Option<IntegerType>,
+    ty: StackType,
 }
 
 impl From<u128> for StackValue {
     fn from(bits: u128) -> Self {
-        Self { bits, ty: None }
+        Self {
+            bits,
+            ty: StackType::Untyped,
+        }
+    }
+}
+
+impl From<bool> for StackValue {
+    fn from(value: bool) -> Self {
+        Self {
+            bits: u128::from(value),
+            ty: StackType::Boolean,
+        }
     }
 }
 
@@ -98,25 +127,27 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                 self.instructions[program_counter].ok_or(ExecutionError::InvalidBranch)?;
             match instruction {
                 Instruction::PushInteger(value) => push(&mut stack, &mut stack_len, value)?,
+                Instruction::PushBoolean(value) => push(&mut stack, &mut stack_len, value)?,
                 Instruction::PushTypedInteger(bits, ty) => {
                     push(
                         &mut stack,
                         &mut stack_len,
-                        StackValue { bits, ty: Some(ty) },
+                        StackValue {
+                            bits,
+                            ty: StackType::Integer(ty),
+                        },
                     )?;
                 }
                 Instruction::LoadConstant(name) => {
                     let bits = resolver
                         .resolve(name)
                         .ok_or(ExecutionError::UnknownConstant)?;
-                    push(
-                        &mut stack,
-                        &mut stack_len,
-                        StackValue {
-                            bits,
-                            ty: resolver.resolve_type(name),
-                        },
-                    )?;
+                    let ty = match resolver.resolve_type(name) {
+                        Some(ty) => StackType::Integer(ty),
+                        None if resolver.resolves_bool(name) => StackType::Boolean,
+                        None => StackType::Untyped,
+                    };
+                    push(&mut stack, &mut stack_len, StackValue { bits, ty })?;
                 }
                 Instruction::CallConstant(name, argument_count) => {
                     if argument_count > MAX_CALL_ARGUMENTS {
@@ -129,14 +160,14 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     let bits = resolver
                         .resolve_call(name, &arguments[..argument_count])
                         .ok_or(ExecutionError::UnknownConstant)?;
-                    push(
-                        &mut stack,
-                        &mut stack_len,
-                        StackValue {
-                            bits,
-                            ty: resolver.resolve_call_type(name, argument_count),
-                        },
-                    )?;
+                    let ty = match resolver.resolve_call_type(name, argument_count) {
+                        Some(ty) => StackType::Integer(ty),
+                        None if resolver.call_resolves_bool(name, argument_count) => {
+                            StackType::Boolean
+                        }
+                        None => StackType::Untyped,
+                    };
+                    push(&mut stack, &mut stack_len, StackValue { bits, ty })?;
                 }
                 Instruction::Unary(operator) => {
                     let value = pop_typed(&stack, &mut stack_len)?;
@@ -146,8 +177,11 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                                 .checked_sub(value.bits)
                                 .ok_or(ExecutionError::Arithmetic(ConstEvalError::Overflow))?,
                         ),
+                        UnaryOperator::Not if matches!(value.ty, StackType::Boolean) => {
+                            StackValue::from(value.bits == 0)
+                        }
                         UnaryOperator::Not => StackValue {
-                            bits: invert_integer(value.bits, value.ty, self.pointer_bits)
+                            bits: invert_integer(value.bits, value.ty.integer(), self.pointer_bits)
                                 .map_err(ExecutionError::Arithmetic)?,
                             ty: value.ty,
                         },
@@ -163,7 +197,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                 }
                 Instruction::BooleanNot => {
                     let value = pop(&stack, &mut stack_len)?;
-                    push(&mut stack, &mut stack_len, u128::from(value == 0))?;
+                    push(&mut stack, &mut stack_len, value == 0)?;
                 }
                 Instruction::SignedLiteralNegate(target, pointer_bits) => {
                     let magnitude = pop(&stack, &mut stack_len)?;
@@ -174,7 +208,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                         &mut stack_len,
                         StackValue {
                             bits,
-                            ty: Some(target),
+                            ty: StackType::Integer(target),
                         },
                     )?;
                 }
@@ -187,7 +221,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                         &mut stack_len,
                         StackValue {
                             bits,
-                            ty: Some(target),
+                            ty: StackType::Integer(target),
                         },
                     )?;
                 }
@@ -200,7 +234,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                         &mut stack_len,
                         StackValue {
                             bits,
-                            ty: Some(target),
+                            ty: StackType::Integer(target),
                         },
                     )?;
                 }
@@ -213,7 +247,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                 }
                 Instruction::NormalizeBool => {
                     let value = pop(&stack, &mut stack_len)?;
-                    push(&mut stack, &mut stack_len, u128::from(value != 0))?;
+                    push(&mut stack, &mut stack_len, value != 0)?;
                 }
                 Instruction::Pop => {
                     pop(&stack, &mut stack_len)?;
@@ -222,7 +256,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     let value = pop(&stack, &mut stack_len)?;
                     if value == 0 {
                         validate_branch(program_counter, target, self.instruction_count)?;
-                        push(&mut stack, &mut stack_len, 0u128)?;
+                        push(&mut stack, &mut stack_len, false)?;
                         program_counter = target;
                         continue;
                     }
@@ -231,7 +265,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     let value = pop(&stack, &mut stack_len)?;
                     if value != 0 {
                         validate_branch(program_counter, target, self.instruction_count)?;
-                        push(&mut stack, &mut stack_len, 1u128)?;
+                        push(&mut stack, &mut stack_len, true)?;
                         program_counter = target;
                         continue;
                     }
@@ -264,8 +298,8 @@ fn evaluate_stack_binary(
     left: StackValue,
     right: StackValue,
     pointer_bits: u8,
-) -> Result<u128, ConstEvalError> {
-    if matches!(
+) -> Result<StackValue, ConstEvalError> {
+    let comparison = matches!(
         operator,
         BinaryOperator::Equal
             | BinaryOperator::NotEqual
@@ -273,22 +307,40 @@ fn evaluate_stack_binary(
             | BinaryOperator::LessEqual
             | BinaryOperator::Greater
             | BinaryOperator::GreaterEqual
-    ) && let Some(ty) = left
-        .ty
-        .filter(|ty| ty.is_signed())
-        .or(right.ty.filter(|ty| ty.is_signed()))
+    );
+    let bits = if comparison
+        && let Some(ty) = left
+            .ty
+            .integer()
+            .filter(|ty| ty.is_signed())
+            .or(right.ty.integer().filter(|ty| ty.is_signed()))
     {
         let operand = |value: StackValue| match value.ty {
-            Some(actual) if actual == ty => cast_integer(value.bits, ty, pointer_bits),
-            Some(_) => Err(ConstEvalError::InvalidCast),
-            None => ascribe_integer(value.bits, ty, pointer_bits),
+            StackType::Integer(actual) if actual == ty => {
+                cast_integer(value.bits, ty, pointer_bits)
+            }
+            StackType::Untyped => ascribe_integer(value.bits, ty, pointer_bits),
+            _ => Err(ConstEvalError::InvalidCast),
         };
         // Sign extension and a common sign-bit bias let the unsigned evaluator
         // reuse its existing comparison operators for signed operands.
         let sign = 1u128 << 127;
-        return evaluate_binary(operator, operand(left)? ^ sign, operand(right)? ^ sign);
-    }
-    evaluate_binary(operator, left.bits, right.bits)
+        evaluate_binary(operator, operand(left)? ^ sign, operand(right)? ^ sign)
+    } else {
+        evaluate_binary(operator, left.bits, right.bits)
+    }?;
+    let boolean_bitwise = matches!(
+        operator,
+        BinaryOperator::BitAnd | BinaryOperator::BitOr | BinaryOperator::BitXor
+    ) && matches!(
+        (left.ty, right.ty),
+        (StackType::Boolean, StackType::Boolean)
+    );
+    Ok(if comparison || boolean_bitwise {
+        StackValue::from(bits != 0)
+    } else {
+        StackValue::from(bits)
+    })
 }
 
 fn validate_branch(current: usize, target: usize, length: usize) -> Result<(), ExecutionError> {
@@ -525,7 +577,7 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 self.push(instruction, expression.span)?;
             }
             ExprKind::Bool(value) => {
-                self.push(Instruction::PushInteger(u128::from(value)), expression.span)?;
+                self.push(Instruction::PushBoolean(value), expression.span)?;
             }
             ExprKind::Char(value) => {
                 self.push(Instruction::PushInteger(u128::from(value)), expression.span)?;
@@ -1076,6 +1128,51 @@ mod tests {
             assert_eq!(tree.evaluate(&NoConstants), Err(expected), "{source}");
             let error = lower_expression::<32, 16>(&tree).unwrap_err();
             assert_eq!(error.kind, IrErrorKind::InvalidExpressionTree, "{source}");
+        }
+    }
+
+    #[test]
+    fn constant_negation_retains_resolved_boolean_types() {
+        struct Resolver(bool);
+        impl ConstantResolver for Resolver {
+            fn resolve(&self, name: &str) -> Option<u128> {
+                self.resolves_bool(name).then_some(u128::from(self.0))
+            }
+
+            fn resolves_bool(&self, name: &str) -> bool {
+                name == "READY"
+            }
+
+            fn resolve_call(&self, name: &str, arguments: &[u128]) -> Option<u128> {
+                self.call_resolves_bool(name, arguments.len())
+                    .then_some(u128::from(self.0))
+            }
+
+            fn call_resolves_bool(&self, name: &str, argument_count: usize) -> bool {
+                name == "ready" && argument_count == 0
+            }
+        }
+
+        for value in [false, true] {
+            for (source, expected) in [
+                ("!READY", !value),
+                ("!!READY", value),
+                ("(!ready()) as u8", !value),
+                ("!(if true { READY } else { false })", !value),
+                ("!(if false { READY } else { true })", false),
+                ("!(READY | false)", !value),
+            ] {
+                let tree = ExpressionParser::<32>::new(source).parse().unwrap();
+                let program = lower_expression::<32, 32>(&tree).unwrap();
+                let resolver = Resolver(value);
+                let expected = u128::from(expected);
+                assert_eq!(tree.evaluate(&resolver), Ok(expected), "{source}");
+                assert_eq!(
+                    program.execute::<_, 16>(&resolver),
+                    Ok(expected),
+                    "{source}"
+                );
+            }
         }
     }
 

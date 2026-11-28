@@ -1172,6 +1172,15 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
     }
 
     pub(crate) fn is_boolean_expression(&self, id: ExprId, depth: usize) -> bool {
+        self.is_boolean_expression_with_resolver(id, depth, &NoConstants)
+    }
+
+    fn is_boolean_expression_with_resolver<R: ConstantResolver>(
+        &self,
+        id: ExprId,
+        depth: usize,
+        resolver: &R,
+    ) -> bool {
         if depth == MAX_EXPRESSION_DEPTH {
             return false;
         }
@@ -1255,9 +1264,13 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             | ExprKind::CString(_)
             | ExprKind::Closure { .. }
             | ExprKind::ClosureParameter { .. }
-            | ExprKind::Identifier(_)
-            | ExprKind::Call { .. }
             | ExprKind::Cast { .. } => false,
+            ExprKind::Identifier(name) => resolver.resolves_bool(name),
+            ExprKind::Call {
+                callee,
+                argument_count,
+                ..
+            } => resolver.call_resolves_bool(callee, argument_count),
             ExprKind::SliceIsEmpty { .. }
             | ExprKind::UnsignedIntegerPredicate { .. }
             | ExprKind::SignedIntegerPredicate { .. }
@@ -1265,7 +1278,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             ExprKind::Ascribe {
                 operand,
                 target: ScalarType::Bool,
-            } => self.is_boolean_expression(operand, depth + 1),
+            } => self.is_boolean_expression_with_resolver(operand, depth + 1, resolver),
             ExprKind::Ascribe {
                 target:
                     ScalarType::Never
@@ -1281,7 +1294,9 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                     | ScalarType::StrReference { .. },
                 ..
             } => false,
-            ExprKind::Sequence { then, .. } => self.is_boolean_expression(then, depth + 1),
+            ExprKind::Sequence { then, .. } => {
+                self.is_boolean_expression_with_resolver(then, depth + 1, resolver)
+            }
             ExprKind::If {
                 then_branch,
                 else_branch,
@@ -1292,19 +1307,19 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 else_branch,
                 ..
             } => {
-                self.is_boolean_expression(then_branch, depth + 1)
-                    && self.is_boolean_expression(else_branch, depth + 1)
+                self.is_boolean_expression_with_resolver(then_branch, depth + 1, resolver)
+                    && self.is_boolean_expression_with_resolver(else_branch, depth + 1, resolver)
             }
             ExprKind::Return { operand } | ExprKind::LoopBreak { operand } => {
-                self.is_boolean_expression(operand, depth + 1)
+                self.is_boolean_expression_with_resolver(operand, depth + 1, resolver)
             }
             ExprKind::InlineConst { operand } | ExprKind::UnsafeBlock { operand } => {
-                self.is_boolean_expression(operand, depth + 1)
+                self.is_boolean_expression_with_resolver(operand, depth + 1, resolver)
             }
             ExprKind::Unary {
                 operator: UnaryOperator::Not,
                 operand,
-            } => self.is_boolean_expression(operand, depth + 1),
+            } => self.is_boolean_expression_with_resolver(operand, depth + 1, resolver),
             ExprKind::Unary {
                 operator:
                     UnaryOperator::Negate
@@ -1313,6 +1328,14 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                     | UnaryOperator::AddressOfMut,
                 ..
             } => false,
+            ExprKind::Binary {
+                operator: BinaryOperator::BitAnd | BinaryOperator::BitOr | BinaryOperator::BitXor,
+                left,
+                right,
+            } => {
+                self.is_boolean_expression_with_resolver(left, depth + 1, resolver)
+                    && self.is_boolean_expression_with_resolver(right, depth + 1, resolver)
+            }
             ExprKind::Binary { operator, .. } => matches!(
                 operator,
                 BinaryOperator::LogicalOr
@@ -1611,7 +1634,13 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 let value = self.evaluate_node(operand, resolver, depth + 1)?;
                 match target {
                     ScalarType::Integer(target) => ascribe_integer(value, target, 64),
-                    ScalarType::Bool if self.is_boolean_expression(operand, depth + 1) => {
+                    ScalarType::Bool
+                        if self.is_boolean_expression_with_resolver(
+                            operand,
+                            depth + 1,
+                            resolver,
+                        ) =>
+                    {
                         Ok(u128::from(value != 0))
                     }
                     ScalarType::Bool => Err(ConstEvalError::InvalidCast),
@@ -1660,7 +1689,13 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                     UnaryOperator::Negate => {
                         0u128.checked_sub(value).ok_or(ConstEvalError::Overflow)
                     }
-                    UnaryOperator::Not if self.is_boolean_expression(operand, depth + 1) => {
+                    UnaryOperator::Not
+                        if self.is_boolean_expression_with_resolver(
+                            operand,
+                            depth + 1,
+                            resolver,
+                        ) =>
+                    {
                         Ok(u128::from(value == 0))
                     }
                     UnaryOperator::Not => {
