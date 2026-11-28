@@ -523,7 +523,7 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
         id: ExprId,
         depth: usize,
         expected_type: Option<IntegerType>,
-        arithmetic_operand: bool,
+        type_literals: bool,
     ) -> Result<(), IrError> {
         let expression = self.tree.expression(id).ok_or(IrError {
             kind: IrErrorKind::MissingExpression,
@@ -535,7 +535,7 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 span: expression.span,
             });
         }
-        let literal_context = expected_type.filter(|_| arithmetic_operand);
+        let literal_context = expected_type.filter(|_| type_literals);
         match expression.kind {
             ExprKind::Unit | ExprKind::DefaultValue => {
                 self.push(Instruction::PushInteger(0), expression.span)?;
@@ -737,13 +737,24 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 )?;
             }
             ExprKind::Cast { operand, target } => {
-                self.lower(operand, depth + 1)?;
                 let crate::CastType::Integer(target) = target else {
                     return Err(IrError {
                         kind: IrErrorKind::InvalidExpressionTree,
                         span: expression.span,
                     });
                 };
+                if matches!(
+                    self.tree.expression(operand).map(|operand| operand.kind),
+                    Some(ExprKind::Integer(_))
+                        | Some(ExprKind::Unary {
+                            operator: UnaryOperator::Negate,
+                            ..
+                        })
+                ) {
+                    self.lower_with_expected_integer(operand, depth + 1, Some(target), true)?;
+                } else {
+                    self.lower(operand, depth + 1)?;
+                }
                 self.push(
                     Instruction::Cast(target, self.pointer_bits),
                     expression.span,
@@ -881,7 +892,7 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                     then_branch,
                     depth + 1,
                     expected_type,
-                    arithmetic_operand,
+                    type_literals,
                 )?;
                 let end_branch = self.push(Instruction::Jump(0), expression.span)?;
                 let else_target = self.program.instruction_count;
@@ -890,7 +901,7 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                     else_branch,
                     depth + 1,
                     expected_type,
-                    arithmetic_operand,
+                    type_literals,
                 )?;
                 let end_target = self.program.instruction_count;
                 self.patch(end_branch, Instruction::Jump(end_target));
@@ -899,22 +910,12 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
             | ExprKind::LoopBreak { operand }
             | ExprKind::InlineConst { operand }
             | ExprKind::UnsafeBlock { operand } => {
-                self.lower_with_expected_integer(
-                    operand,
-                    depth + 1,
-                    expected_type,
-                    arithmetic_operand,
-                )?;
+                self.lower_with_expected_integer(operand, depth + 1, expected_type, type_literals)?;
             }
             ExprKind::Sequence { first, then } => {
                 self.lower(first, depth + 1)?;
                 self.push(Instruction::Pop, expression.span)?;
-                self.lower_with_expected_integer(
-                    then,
-                    depth + 1,
-                    expected_type,
-                    arithmetic_operand,
-                )?;
+                self.lower_with_expected_integer(then, depth + 1, expected_type, type_literals)?;
             }
         }
         Ok(())
@@ -1276,6 +1277,38 @@ mod tests {
                 lower_expression_with_pointer_bits::<32, 16>(&tree, pointer_bits).unwrap();
             assert_eq!(program.execute::<_, 16>(&NoConstants), Ok(expected as u128));
         }
+    }
+
+    #[test]
+    fn direct_unsuffixed_cast_literals_use_the_target_type() {
+        for (source, expected) in [
+            ("(-128) as i8", -128i128 as u128),
+            ("(-2147483649) as i64", -2147483649i128 as u128),
+            ("255 as u8", 255),
+            ("256u16 as u8", 0),
+            ("(-129i16) as i8", 127),
+            ("(-7i8) as u8", 249),
+        ] {
+            assert_eq!(execute(source), Ok(expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn direct_cast_literals_reject_invalid_inferred_values() {
+        for (source, expected) in [
+            ("(-129) as i8", ConstEvalError::Overflow),
+            ("(-7) as u8", ConstEvalError::InvalidCast),
+            ("(-0) as u8", ConstEvalError::InvalidCast),
+        ] {
+            assert_eq!(execute(source), Err(ExecutionError::Arithmetic(expected)));
+        }
+
+        let tree = ExpressionParser::<16>::new("256 as u8").parse().unwrap();
+        let Err(error) = lower_expression::<32, 16>(&tree) else {
+            panic!("out-of-range cast literal accepted");
+        };
+        assert_eq!(error.kind, IrErrorKind::InvalidExpressionTree);
+        assert_eq!(error.span, Span { start: 0, end: 3 });
     }
 
     #[test]
