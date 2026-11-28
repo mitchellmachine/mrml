@@ -2,7 +2,7 @@ fn validate_stable_export<const MAX_PARAMETERS: usize>(
     function: &Function<'_, MAX_PARAMETERS>,
     abi: X86_64Abi,
 ) -> Result<(), CodegenError> {
-    if !function.public || !function.no_mangle {
+    if !function.has_native_export_name() {
         return Err(CodegenError {
             kind: CodegenErrorKind::StableExportRequired,
             span: function.name_span,
@@ -5218,10 +5218,13 @@ fn preanalyze_runtime_expression_at_reads_with_tuple<
                         | crate::ScalarType::SliceReference { .. }
                         | crate::ScalarType::StrReference { .. }
                 );
-                let result_origin_parameter = runtime_reference_call_origin_parameter::<
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(target);
+                let result_origin_parameter = if result_may_carry_reference {
+                    runtime_reference_call_origin_parameter::<MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+                        target,
+                    )
+                } else {
+                    None
+                };
                 for (parameter_index, (parameter, argument)) in target.parameters
                     [..target.parameter_count]
                     .iter()
@@ -7093,8 +7096,15 @@ fn preanalyze_runtime_return_array_reads<
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SourceExpressionUse {
+    Value,
+    ControlCondition,
+    Return,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn preanalyze_runtime_source_expression_reads_with_expected_return<
+fn preanalyze_runtime_source_reads<
     'source,
     R: ConstantResolver,
     const MAX_PARAMETERS: usize,
@@ -7107,14 +7117,17 @@ fn preanalyze_runtime_source_expression_reads_with_expected_return<
     expression: &'source str,
     expression_span: Span,
     body_start: usize,
-    expected_return: bool,
+    expression_use: SourceExpressionUse,
 ) -> Result<(), CodegenError> {
-    let tree = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(expression)
-        .parse()
-        .map_err(|error| CodegenError {
-            kind: CodegenErrorKind::Expression(error.kind),
-            span: translate_span(body_start + expression_span.start, error.span),
-        })?;
+    let parser = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(expression);
+    let tree = match expression_use {
+        SourceExpressionUse::ControlCondition => parser.parse_condition(),
+        SourceExpressionUse::Value | SourceExpressionUse::Return => parser.parse(),
+    }
+    .map_err(|error| CodegenError {
+        kind: CodegenErrorKind::Expression(error.kind),
+        span: translate_span(body_start + expression_span.start, error.span),
+    })?;
     let ty = runtime_expression_type_with_locals(function, resolver, locals, &tree, tree.root(), 0)
         .map_err(|kind| CodegenError {
             kind,
@@ -7201,7 +7214,7 @@ fn preanalyze_runtime_source_expression_reads_with_expected_return<
             span: translate_span(body_start, expression_span),
         })?
         .is_some();
-    let expected_reborrow = if expected_return
+    let expected_reborrow = if expression_use == SourceExpressionUse::Return
         && (direct_place
             || matches!(
                 tree.expression(tree.root())
@@ -7251,7 +7264,7 @@ fn preanalyze_runtime_source_expression_reads_with_expected_return<
     )
 }
 
-fn preanalyze_runtime_source_expression_reads<
+fn preanalyze_runtime_condition_reads<
     'source,
     R: ConstantResolver,
     const MAX_PARAMETERS: usize,
@@ -7265,11 +7278,7 @@ fn preanalyze_runtime_source_expression_reads<
     expression_span: Span,
     body_start: usize,
 ) -> Result<(), CodegenError> {
-    preanalyze_runtime_source_expression_reads_with_expected_return::<
-        R,
-        MAX_PARAMETERS,
-        MAX_EXPRESSION_NODES,
-    >(
+    preanalyze_runtime_source_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
         facts,
         locals,
         function,
@@ -7277,7 +7286,7 @@ fn preanalyze_runtime_source_expression_reads<
         expression,
         expression_span,
         body_start,
-        false,
+        SourceExpressionUse::ControlCondition,
     )
 }
 
@@ -7295,11 +7304,7 @@ fn preanalyze_runtime_return_expression_reads<
     expression_span: Span,
     body_start: usize,
 ) -> Result<(), CodegenError> {
-    preanalyze_runtime_source_expression_reads_with_expected_return::<
-        R,
-        MAX_PARAMETERS,
-        MAX_EXPRESSION_NODES,
-    >(
+    preanalyze_runtime_source_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
         facts,
         locals,
         function,
@@ -7307,7 +7312,7 @@ fn preanalyze_runtime_return_expression_reads<
         expression,
         expression_span,
         body_start,
-        true,
+        SourceExpressionUse::Return,
     )
 }
 
@@ -7653,7 +7658,7 @@ fn preanalyze_runtime_nested_loop_block<
             statement_index,
             operation_index,
         };
-        preanalyze_runtime_source_expression_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+        preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
             facts,
             &locals[..local_count],
             function,
@@ -7696,11 +7701,7 @@ fn preanalyze_runtime_nested_loop_block<
                         operation_index,
                         branch_index,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -7806,7 +7807,7 @@ fn preanalyze_runtime_nested_loop_block<
                                 branch_index,
                                 alternative_index,
                             };
-                        preanalyze_runtime_source_expression_reads::<
+                        preanalyze_runtime_condition_reads::<
                             R,
                             MAX_PARAMETERS,
                             MAX_EXPRESSION_NODES,
@@ -7956,11 +7957,7 @@ fn preanalyze_runtime_nested_loop_block<
                             action_index,
                             control_order,
                         };
-                    preanalyze_runtime_source_expression_reads::<
-                        R,
-                        MAX_PARAMETERS,
-                        MAX_EXPRESSION_NODES,
-                    >(
+                    preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                         facts,
                         &locals[..local_count],
                         function,
@@ -8008,11 +8005,7 @@ fn preanalyze_runtime_nested_loop_block<
                         action_index,
                         control_order,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_source_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -8020,6 +8013,7 @@ fn preanalyze_runtime_nested_loop_block<
                     conditional.value,
                     conditional.value_span,
                     body_start,
+                    SourceExpressionUse::Value,
                 )?;
             }
             for ((condition, stored_action_index), stored_order) in block
@@ -8037,11 +8031,7 @@ fn preanalyze_runtime_nested_loop_block<
                             action_index,
                             control_order,
                         };
-                    preanalyze_runtime_source_expression_reads::<
-                        R,
-                        MAX_PARAMETERS,
-                        MAX_EXPRESSION_NODES,
-                    >(
+                    preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                         facts,
                         &locals[..local_count],
                         function,
@@ -8128,7 +8118,7 @@ fn preanalyze_runtime_loop_declarations<
     if let Some(condition) = loop_statement.condition {
         facts.current_ownership_event_location =
             RuntimeOwnershipEventLocation::LoopHeader { statement_index };
-        preanalyze_runtime_source_expression_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+        preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
             facts,
             &locals[..local_count],
             function,
@@ -8194,11 +8184,7 @@ fn preanalyze_runtime_loop_declarations<
                         operation_index,
                         arm_index: 0,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -8257,7 +8243,7 @@ fn preanalyze_runtime_loop_declarations<
                                     operation_index,
                                     arm_index,
                                 };
-                            preanalyze_runtime_source_expression_reads::<
+                            preanalyze_runtime_condition_reads::<
                                 R,
                                 MAX_PARAMETERS,
                                 MAX_EXPRESSION_NODES,
@@ -8328,11 +8314,7 @@ fn preanalyze_runtime_loop_declarations<
             }
             crate::LoopOperation::ConditionalBreak(control)
             | crate::LoopOperation::ConditionalContinue(control) => {
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -8348,11 +8330,7 @@ fn preanalyze_runtime_loop_declarations<
                         statement_index,
                         operation_index,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..local_count],
                     function,
@@ -8454,11 +8432,7 @@ fn preanalyze_runtime_top_level_statement<
                         statement_index,
                         branch_index,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..*local_count],
                     function,
@@ -8530,7 +8504,7 @@ fn preanalyze_runtime_top_level_statement<
                     statement_index,
                     branch_index: 0,
                 };
-            preanalyze_runtime_source_expression_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+            preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                 facts,
                 &locals[..*local_count],
                 function,
@@ -8565,11 +8539,7 @@ fn preanalyze_runtime_top_level_statement<
                         statement_index,
                         branch_index,
                     };
-                preanalyze_runtime_source_expression_reads::<
-                    R,
-                    MAX_PARAMETERS,
-                    MAX_EXPRESSION_NODES,
-                >(
+                preanalyze_runtime_condition_reads::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                     facts,
                     &locals[..*local_count],
                     function,
@@ -11971,43 +11941,22 @@ fn preanalyze_runtime_body_declarations<
     }
     let mut locals: [Option<RuntimeLocal<'source>>; MAX_PARAMETERS] = [None; MAX_PARAMETERS];
     let mut local_count = 0usize;
-    let mut saw_loop = false;
     for (statement_index, statement) in body.statements().iter().flatten().enumerate() {
-        if matches!(statement, crate::BodyStatement::Loop(_)) {
-            saw_loop = true;
-            break;
-        }
         facts.current_ownership_event_location =
             RuntimeOwnershipEventLocation::TopLevelStatement(statement_index);
-        preanalyze_runtime_top_level_statement::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
-            function,
-            resolver,
-            body,
-            *statement,
-            statement_index,
-            operand_type,
-            body_start,
-            facts,
-            &mut locals,
-            &mut local_count,
-        )?;
-    }
-    for (statement_index, statement) in body.statements().iter().flatten().enumerate() {
         if let crate::BodyStatement::Loop(index) = statement {
             let loop_statement = body
                 .while_loops()
                 .get(*index)
-                .and_then(|value| *value)
+                .and_then(Option::as_ref)
                 .ok_or(CodegenError {
                     kind: CodegenErrorKind::InvalidRuntimePlaceFacts,
                     span: body.tail_span,
                 })?;
-            facts.current_ownership_event_location =
-                RuntimeOwnershipEventLocation::TopLevelStatement(statement_index);
             preanalyze_runtime_loop_declarations::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                 function,
                 resolver,
-                &loop_statement,
+                loop_statement,
                 operand_type,
                 body_start,
                 facts,
@@ -12015,31 +11964,19 @@ fn preanalyze_runtime_body_declarations<
                 local_count,
                 statement_index,
             )?;
-        }
-    }
-    if saw_loop {
-        let mut after_first_loop = false;
-        for (statement_index, statement) in body.statements().iter().flatten().enumerate() {
-            if matches!(statement, crate::BodyStatement::Loop(_)) {
-                after_first_loop = true;
-                continue;
-            }
-            if after_first_loop {
-                facts.current_ownership_event_location =
-                    RuntimeOwnershipEventLocation::TopLevelStatement(statement_index);
-                preanalyze_runtime_top_level_statement::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
-                    function,
-                    resolver,
-                    body,
-                    *statement,
-                    statement_index,
-                    operand_type,
-                    body_start,
-                    facts,
-                    &mut locals,
-                    &mut local_count,
-                )?;
-            }
+        } else {
+            preanalyze_runtime_top_level_statement::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+                function,
+                resolver,
+                body,
+                *statement,
+                statement_index,
+                operand_type,
+                body_start,
+                facts,
+                &mut locals,
+                &mut local_count,
+            )?;
         }
     }
     if !tail_diverges && !body.tail_expression.is_empty() {
@@ -16009,7 +15946,7 @@ fn validate_runtime_inline_const<
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value)?,
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes)?,
         ExprKind::IntegerToBytes { base, .. } => recurse(base)?,
-        ExprKind::IntegerAssociatedConstant { .. } => {}
+        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => {}
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             recurse(base)?;
             recurse(distance)?;
@@ -18729,12 +18666,14 @@ fn runtime_non_binary_expression_type<
             integer_type,
             constant,
         } => Ok(RuntimeExpressionType::Integer(Some(
-            if constant == crate::expression::IntegerAssociatedConstant::Bits {
-                crate::IntegerType::U32
-            } else {
-                integer_type
-            },
+            constant.result_type(integer_type),
         ))),
+        ExprKind::TypeLayout { query } => {
+            query
+                .value(resolver, crate::TargetLayout::X86_64.pointer_bits())
+                .ok_or(CodegenErrorKind::UnsupportedRuntimeType)?;
+            Ok(RuntimeExpressionType::Integer(Some(crate::IntegerType::Usize)))
+        }
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             let base_type = runtime_expression_type_with_locals(
                 function,
@@ -19257,6 +19196,23 @@ fn runtime_non_binary_expression_type<
                     }
                     Ok(RuntimeExpressionType::Integer(Some(target)))
                 }
+                crate::CastType::Char => match operand_type {
+                    RuntimeExpressionType::Char
+                    | RuntimeExpressionType::Integer(Some(crate::IntegerType::U8)) => {
+                        Ok(RuntimeExpressionType::Char)
+                    }
+                    RuntimeExpressionType::Integer(None) => {
+                        let Some(ExprKind::Integer(literal)) =
+                            tree.expression(operand).map(|expression| expression.kind)
+                        else {
+                            return Err(CodegenErrorKind::RuntimeTypeMismatch);
+                        };
+                        u8::try_from(literal.value)
+                            .map_err(|_| CodegenErrorKind::ValueOutOfRange)?;
+                        Ok(RuntimeExpressionType::Char)
+                    }
+                    _ => Err(CodegenErrorKind::RuntimeTypeMismatch),
+                },
                 crate::CastType::RawPointer { pointee, mutable } => {
                     if !matches!(
                         operand_type,
