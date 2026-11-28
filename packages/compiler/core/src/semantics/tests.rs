@@ -67,6 +67,30 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_scalar_constant_expression_dependencies() {
+        let source = "const RESULT: u16 = LEFT + RIGHT; const CHOSEN: u16 = if READY { RESULT } else { 0 }; \
+            const READY: bool = FLAG && (RESULT == 42u16); const FLAG: bool = true; \
+            const RIGHT: u16 = 2; const LEFT: u16 = crate::BYTE as u16; const BYTE: u8 = 40;";
+        let module = Parser::new(source).parse_module::<8, 2>().unwrap();
+        let table = analyze_constants::<8, 32, 8, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("RESULT"), Some(42));
+        assert_eq!(table.resolve("CHOSEN"), Some(42));
+        assert_eq!(table.resolve("READY"), Some(1));
+        assert_eq!(table.constants()[0].unwrap().name, "RESULT");
+
+        for source in [
+            "const A: u16 = B + 1; const B: u16 = A - 1;",
+            "const A: u16 = if true { 42 } else { B }; const B: u16 = A;",
+            "const A: bool = false && B; const B: bool = A;",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+            let error =
+                analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::CyclicConstant);
+        }
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()

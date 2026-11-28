@@ -152,18 +152,24 @@ pub fn analyze_constants<
     let mut deferred: [Option<(&crate::ConstItem<'source>, &str)>; MAX_CONSTANTS] =
         [None; MAX_CONSTANTS];
     let mut deferred_count = 0;
-    let append = |constant: &crate::ConstItem<'source>,
-                  table: &mut ConstantTable<'source, MAX_CONSTANTS>|
-     -> Result<(), SemanticError> {
-        let value = evaluate_module_constant::<
+    let evaluate = |constant: &crate::ConstItem<'source>,
+                    table: &mut ConstantTable<'source, MAX_CONSTANTS>,
+                    allow_deferral: bool|
+     -> Result<Option<&'source str>, SemanticError> {
+        match evaluate_module_constant::<
             MAX_CONSTANTS,
             MAX_EXPRESSION_NODES,
             MAX_ITEMS,
             MAX_PARAMETERS,
-        >(module, constant, table, target)?;
-        table.constants[table.count] = Some(value);
-        table.count += 1;
-        Ok(())
+        >(module, constant, table, target, allow_deferral)?
+        {
+            ModuleConstantEvaluation::Value(value) => {
+                table.constants[table.count] = Some(value);
+                table.count += 1;
+                Ok(None)
+            }
+            ModuleConstantEvaluation::Awaiting(dependency) => Ok(Some(dependency)),
+        }
     };
 
     for (symbol_count, item) in module.items().iter().flatten().enumerate() {
@@ -216,18 +222,13 @@ pub fn analyze_constants<
             });
         }
         declared_count += 1;
-        if matches!(item, Item::Const(_))
-            && let Some(dependency) = direct_module_const_dependency(module, constant)
-            && table.get(dependency).is_none()
-        {
+        // Newly appended values also serve as the worklist for dependents.
+        let mut ready = table.count;
+        if let Some(dependency) = evaluate(constant, &mut table, matches!(item, Item::Const(_)))? {
             deferred[deferred_count] = Some((constant, dependency));
             deferred_count += 1;
             continue;
         }
-
-        // Newly appended values also serve as the worklist for direct dependents.
-        let mut ready = table.count;
-        append(constant, &mut table)?;
         while let Some(resolved) = table.constants().get(ready).copied().flatten() {
             ready += 1;
             for entry in &mut deferred[..deferred_count] {
@@ -235,8 +236,8 @@ pub fn analyze_constants<
                     continue;
                 };
                 if resolved.name == dependency {
-                    append(dependent, &mut table)?;
-                    *entry = None;
+                    *entry = evaluate(dependent, &mut table, true)?
+                        .map(|dependency| (dependent, dependency));
                 }
             }
         }
@@ -254,19 +255,54 @@ pub fn analyze_constants<
     Ok(table)
 }
 
-fn direct_module_const_dependency<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+fn unavailable_scalar_const_dependency<
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    tree: &ExpressionTree<'source, MAX_EXPRESSION_NODES>,
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
-    constant: &crate::ConstItem<'source>,
+    table: &ConstantTable<'source, MAX_CONSTANTS>,
 ) -> Option<&'source str> {
-    let tree = constant.parse_initializer::<1>().ok()?;
-    let ExprKind::Identifier(name) = tree.expression(tree.root())?.kind else {
-        return None;
-    };
-    let name = module.value_name(name)?;
-    module.items().iter().flatten().find_map(|item| match item {
-        Item::Const(dependency) if dependency.name == name => Some(dependency.name),
-        _ => None,
-    })
+    let mut pending = None;
+    for expression in tree.nodes().iter().flatten() {
+        match expression.kind {
+            ExprKind::Identifier(name) if pending.is_none() => {
+                let name = module.value_name(name)?;
+                if table.get(name).is_none() {
+                    pending = module.items().iter().flatten().find_map(|item| match item {
+                        Item::Const(dependency) if dependency.name == name => Some(dependency.name),
+                        _ => None,
+                    });
+                }
+            }
+            ExprKind::Identifier(_)
+            | ExprKind::Integer(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::ByteChar(_)
+            | ExprKind::IntegerAssociatedConstant { .. }
+            | ExprKind::Unary {
+                operator: UnaryOperator::Negate | UnaryOperator::Not,
+                ..
+            }
+            | ExprKind::Binary { .. }
+            | ExprKind::Cast {
+                target: crate::CastType::Integer(_),
+                ..
+            }
+            | ExprKind::If { .. } => {}
+            _ => return None,
+        }
+    }
+    pending
+}
+
+enum ModuleConstantEvaluation<'source> {
+    Value(Constant<'source>),
+    Awaiting(&'source str),
 }
 
 fn evaluate_module_constant<
@@ -280,18 +316,34 @@ fn evaluate_module_constant<
     constant: &crate::ConstItem<'source>,
     table: &ConstantTable<'source, MAX_CONSTANTS>,
     target: TargetLayout,
-) -> Result<Constant<'source>, SemanticError> {
+    allow_deferral: bool,
+) -> Result<ModuleConstantEvaluation<'source>, SemanticError> {
+    let integer_type = if constant.ty.text == "bool" {
+        None
+    } else {
+        Some(
+            crate::IntegerType::from_name(constant.ty.text).ok_or(SemanticError {
+                kind: SemanticErrorKind::UnsupportedConstantType,
+                span: constant.ty.span,
+            })?,
+        )
+    };
+    let tree = constant
+        .parse_initializer::<MAX_EXPRESSION_NODES>()
+        .map_err(|error| SemanticError {
+            kind: SemanticErrorKind::Expression(error.kind),
+            span: Span {
+                start: constant.initializer_span.start + error.span.start,
+                end: constant.initializer_span.start + error.span.end,
+            },
+        })?;
+    if allow_deferral
+        && let Some(dependency) = unavailable_scalar_const_dependency(&tree, module, table)
+    {
+        return Ok(ModuleConstantEvaluation::Awaiting(dependency));
+    }
     let values = ModuleConstantResolver { module, table };
-    if constant.ty.text == "bool" {
-        let tree = constant
-            .parse_initializer::<MAX_EXPRESSION_NODES>()
-            .map_err(|error| SemanticError {
-                kind: SemanticErrorKind::Expression(error.kind),
-                span: Span {
-                    start: constant.initializer_span.start + error.span.start,
-                    end: constant.initializer_span.start + error.span.end,
-                },
-            })?;
+    let Some(integer_type) = integer_type else {
         let value = if expression_contains_call(&tree, tree.root(), 0)
             || expression_requires_typed_integer_evaluation(&tree)
         {
@@ -319,7 +371,7 @@ fn evaluate_module_constant<
                 }
             })?
         };
-        return Ok(Constant {
+        return Ok(ModuleConstantEvaluation::Value(Constant {
             name: constant.name,
             ty: constant.ty.text,
             value: u128::from(value),
@@ -327,23 +379,8 @@ fn evaluate_module_constant<
                 start: constant.name_span.start,
                 end: constant.initializer_span.end,
             },
-        });
-    }
-    let Some(integer_type) = crate::IntegerType::from_name(constant.ty.text) else {
-        return Err(SemanticError {
-            kind: SemanticErrorKind::UnsupportedConstantType,
-            span: constant.ty.span,
-        });
+        }));
     };
-    let tree = constant
-        .parse_initializer::<MAX_EXPRESSION_NODES>()
-        .map_err(|error| SemanticError {
-            kind: SemanticErrorKind::Expression(error.kind),
-            span: Span {
-                start: constant.initializer_span.start + error.span.start,
-                end: constant.initializer_span.start + error.span.end,
-            },
-        })?;
     let requires_typed_evaluation = expression_contains_call(&tree, tree.root(), 0)
         || expression_requires_typed_integer_evaluation(&tree);
     let call_value = if requires_typed_evaluation {
@@ -426,7 +463,7 @@ fn evaluate_module_constant<
             span: constant.initializer_span,
         });
     }
-    Ok(Constant {
+    Ok(ModuleConstantEvaluation::Value(Constant {
         name: constant.name,
         ty: constant.ty.text,
         value,
@@ -434,7 +471,7 @@ fn evaluate_module_constant<
             start: constant.name_span.start,
             end: constant.initializer_span.end,
         },
-    })
+    }))
 }
 
 #[derive(Clone, Copy)]
