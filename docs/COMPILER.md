@@ -135,8 +135,10 @@ Non-generic type aliases in the flat module can name `bool` or a primitive
 integer type, including through forward aliases and `self` or `crate`
 paths. Scalar constant and static declarations use the underlying type.
 The trait type table uses the same identity for the alias and its target.
-Scalar const helpers use the underlying type for parameter and return
-annotations, including calls folded from an exported function. Scalar runtime
+Scalar const helpers use the underlying type for parameter, return, and
+local binding annotations, including calls folded from an exported function.
+Explicit integer annotations on const locals require matching result types.
+Scalar runtime
 signatures also use the underlying type for emitted exports and supported helper
 calls. Primitive-name shadowing and aliases inside compound type annotations
 remain unsupported.
