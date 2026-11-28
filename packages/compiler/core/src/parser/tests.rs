@@ -124,6 +124,41 @@ mod tests {
     }
 
     #[test]
+    fn rejects_inline_hints_on_nonfunctions_and_unknown_arguments() {
+        for (source, kind, token) in [
+            (
+                "#[inline] const VALUE: i32 = 42;",
+                ParseErrorKind::InlineRequiresFunction,
+                "inline",
+            ),
+            (
+                "#[inline] use self::VALUE as ANSWER;",
+                ParseErrorKind::InlineRequiresFunction,
+                "inline",
+            ),
+            (
+                "#[inline(quick)] fn add_one() {}",
+                ParseErrorKind::ExpectedAttributeDelimiter,
+                "(",
+            ),
+            (
+                "#[unsafe(naked)] #[inline] pub unsafe extern \"C\" fn marker() {}",
+                ParseErrorKind::InlineOnNakedFunction,
+                "inline",
+            ),
+            (
+                "#[inline] #[unsafe(naked)] pub unsafe extern \"C\" fn marker() {}",
+                ParseErrorKind::InlineOnNakedFunction,
+                "inline",
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 0>().unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], token);
+        }
+    }
+
+    #[test]
     fn parses_root_visibility_without_promoting_items_to_public() {
         let source = "pub(crate) fn step() {} pub(self) const SEED: i32 = 42; \
                       pub(in crate) static BASE: i32 = 41; pub(in self) trait Shape {}";

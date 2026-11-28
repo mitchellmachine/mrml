@@ -1262,6 +1262,8 @@ pub enum ParseErrorKind {
     UnsupportedVisibilityScope,
     ExpectedVisibilityDelimiter,
     UnsupportedAttribute,
+    InlineRequiresFunction,
+    InlineOnNakedFunction,
     UnsupportedAbi,
     ExpectedAttributeDelimiter,
     ExpectedIdentifier,
@@ -1329,6 +1331,14 @@ impl ParseErrorKind {
 pub struct ParseError {
     pub kind: ParseErrorKind,
     pub span: Span,
+}
+
+#[derive(Default)]
+struct FunctionAttributes<'source> {
+    no_mangle: bool,
+    naked: bool,
+    export_abi: Option<FunctionAbi>,
+    inline_hint: Option<Token<'source>>,
 }
 
 pub struct Parser<'source> {
@@ -3817,10 +3827,8 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
-    fn function_attributes(&mut self) -> Result<(bool, bool, Option<FunctionAbi>), ParseError> {
-        let mut no_mangle = false;
-        let mut naked = false;
-        let mut export_abi = None;
+    fn function_attributes(&mut self) -> Result<FunctionAttributes<'source>, ParseError> {
+        let mut attributes = FunctionAttributes::default();
         while self.take_text("#")?.is_some() {
             self.expect_kind(
                 TokenKind::OpenBracket,
@@ -3833,7 +3841,7 @@ impl<'source> Parser<'source> {
                     return Err(self.error(ParseErrorKind::UnsupportedAttribute, separator));
                 }
                 let attribute = self.identifier()?;
-                if attribute.text != "export" || export_abi.is_some() {
+                if attribute.text != "export" || attributes.export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(attribute)));
                 }
                 self.expect_kind(
@@ -3856,7 +3864,9 @@ impl<'source> Parser<'source> {
                     TokenKind::CloseParen,
                     ParseErrorKind::ExpectedAttributeDelimiter,
                 )?;
-                export_abi = Some(FunctionAbi::MrmlV1);
+                attributes.export_abi = Some(FunctionAbi::MrmlV1);
+            } else if namespace.text == "inline" {
+                attributes.inline_hint = Some(namespace);
             } else {
                 if namespace.text != "unsafe" {
                     return Err(
@@ -3869,8 +3879,8 @@ impl<'source> Parser<'source> {
                 )?;
                 let attribute = self.identifier()?;
                 match attribute.text {
-                    "no_mangle" if !no_mangle => no_mangle = true,
-                    "naked" if !naked => naked = true,
+                    "no_mangle" if !attributes.no_mangle => attributes.no_mangle = true,
+                    "naked" if !attributes.naked => attributes.naked = true,
                     _ => {
                         return Err(
                             self.error(ParseErrorKind::UnsupportedAttribute, Some(attribute))
@@ -3887,7 +3897,12 @@ impl<'source> Parser<'source> {
                 ParseErrorKind::ExpectedAttributeDelimiter,
             )?;
         }
-        Ok((no_mangle, naked, export_abi))
+        if attributes.naked
+            && let Some(hint) = attributes.inline_hint
+        {
+            return Err(self.error(ParseErrorKind::InlineOnNakedFunction, Some(hint)));
+        }
+        Ok(attributes)
     }
 
     fn const_item(&mut self, public: bool) -> Result<ConstItem<'source>, ParseError> {
@@ -4592,7 +4607,12 @@ impl<'source> Parser<'source> {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyItems, token));
             }
-            let (no_mangle, naked, export_abi) = self.function_attributes()?;
+            let FunctionAttributes {
+                no_mangle,
+                naked,
+                export_abi,
+                inline_hint,
+            } = self.function_attributes()?;
             let visibility = self.take_text("pub")?;
             let restricted = visibility.is_some() && self.take_text("(")?.is_some();
             if restricted {
@@ -4610,6 +4630,13 @@ impl<'source> Parser<'source> {
             // Only unqualified pub satisfies the public export checks.
             let public = visibility.is_some() && !restricted;
             let keyword = self.take()?;
+            if let Some(hint) = inline_hint
+                && keyword.is_some_and(|token| {
+                    !matches!(token.text, "fn" | "const" | "extern" | "unsafe")
+                })
+            {
+                return Err(self.error(ParseErrorKind::InlineRequiresFunction, Some(hint)));
+            }
             if keyword.is_some_and(|token| token.text == "use") {
                 if visibility.is_some() || no_mangle || naked || export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
@@ -4724,7 +4751,14 @@ impl<'source> Parser<'source> {
                             _ => return Err(self.error(ParseErrorKind::ExpectedItem, qualifier)),
                         }
                     }
-                    _ if !no_mangle && !naked => Item::Const(self.const_item(public)?),
+                    _ if !no_mangle && !naked => {
+                        if let Some(hint) = inline_hint {
+                            return Err(
+                                self.error(ParseErrorKind::InlineRequiresFunction, Some(hint))
+                            );
+                        }
+                        Item::Const(self.const_item(public)?)
+                    }
                     _ => {
                         let token = self.peek()?;
                         return Err(self.error(ParseErrorKind::ExpectedItem, token));
