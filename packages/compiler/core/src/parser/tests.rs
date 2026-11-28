@@ -2513,10 +2513,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_zero_field_struct_declarations() {
+        const SOURCE: &str =
+            "pub struct Marker; struct Empty {} pub(crate) struct r#type();";
+        let module = Parser::new(SOURCE).parse_module::<3, 1>().unwrap();
+        assert_eq!(module.item_count(), 3);
+        for (item, (name, source_name, public, has_value_constructor)) in
+            module.items().iter().zip([
+                ("Marker", "Marker", true, true),
+                ("Empty", "Empty", false, false),
+                ("type", "r#type", false, true),
+            ])
+        {
+            let Some(Item::Struct(declaration)) = item else {
+                panic!("expected a struct declaration");
+            };
+            assert_eq!(declaration.name, name);
+            assert_eq!(declaration.public, public);
+            assert_eq!(declaration.has_value_constructor, has_value_constructor);
+            let span = declaration.name_span;
+            assert_eq!(&SOURCE[span.start..span.end], source_name);
+        }
+        let missing = Parser::new("struct Marker()")
+            .parse_module::<1, 1>()
+            .unwrap_err();
+        assert_eq!(missing.kind, ParseErrorKind::ExpectedSemicolon);
+    }
+
+    #[test]
     fn locates_unsupported_struct_and_enum_headers() {
         for (source, kind, header) in [
             (
-                "struct Point;",
+                "struct Point<T>;",
                 ParseErrorKind::UnsupportedStructDeclaration,
                 "struct Point",
             ),

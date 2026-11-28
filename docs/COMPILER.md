@@ -189,6 +189,15 @@ entry when that frontend emits an executable. Private C ABI functions can
 also export an explicit symbol. The current literal subset accepts raw and
 unescaped strings. The versioned MRML ABI retains its prescribed symbol.
 
+The flat module accepts zero-field struct declarations in the forms
+`struct Marker;`, `struct Marker();`, and `struct Marker {}`. All three
+reserve a type name that can appear in a supported trait implementation.
+The semicolon and tuple forms also reserve a constructor name in the value
+namespace. The braced form can share its name with a scalar value declaration.
+This support covers declarations with ordinary or raw identifiers.
+Field-bearing and generic structures, struct imports, and runtime
+construction remain outside this subset.
+
 ## Post-Rust-2024 gap analysis
 
 The following classifications describe the current compiler, not the upstream

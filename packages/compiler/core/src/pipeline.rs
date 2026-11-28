@@ -245,6 +245,7 @@ impl CompileError {
                 "conflicting export name attributes"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedIdentifier) => "expected an identifier",
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedSemicolon) => "expected `;`",
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",
@@ -265,6 +266,9 @@ impl CompileError {
                 crate::ExecutionError::IntegerResultTypeMismatch,
             )) => {
                 "constant result must match the declared integer type. Use an explicit cast to convert it"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition) => {
+                "name already defined in this namespace"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
                 "expected a local function, constant, static, or scalar type alias as import target"
@@ -700,6 +704,38 @@ mod tests {
                     CompileErrorKind::FunctionNotFound
                 );
             }
+        }
+    }
+
+    #[test]
+    fn zero_field_structs_reserve_their_rust_namespaces() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const NOMINAL: &str = concat!(
+            "struct Marker; trait Tagged {} impl Tagged for Marker {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        const BRACED: &str = concat!(
+            "struct Marker {} const Marker: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { Marker }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "answer", format).unwrap();
+            for source in [NOMINAL, BRACED] {
+                let object = compile(source, "answer", format).unwrap();
+                assert_eq!(object.bytes(), control.bytes(), "{source}");
+            }
+        }
+        for source in [
+            "struct Marker; type Marker = i32;",
+            "struct Marker; const Marker: i32 = 42;",
+            "struct Marker(); const Marker: i32 = 42;",
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition)
+            );
+            assert_eq!(error.span.unwrap().start, source.rfind("Marker").unwrap());
         }
     }
 
