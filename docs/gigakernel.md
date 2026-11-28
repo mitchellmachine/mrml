@@ -766,6 +766,24 @@ See [UEFI and Chromebook evidence](platform/UEFI_BOOT_MANAGEMENT.md#read-only-xh
 and the [roadmap](ROADMAP.md#current-priority) for implementation detail and
 current gates.
 
+## Kernel hardening order
+
+1. Finish live DMA isolation. Prove default-deny hardware ownership and
+   requester containment, then verify revocation and drain before reusing RAM.
+2. Enable SMEP where supported and seal runtime-immutable boot tables
+   read-only. Add SMAP once the legitimate copy paths are verified.
+3. Keep mutually untrusted microVMs off sibling hardware threads initially,
+   then add measured CPU-specific speculation mitigations at VM boundaries.
+4. Finish enforced IBT and shadow stacks across interrupts and VM transitions.
+   Independently test compiler stack probes against the kernel's guard pages.
+
+The experimental cold VT-d activation path now requires two matching
+pre-write samples. Remapper geometry must still match the validated
+register aperture, the root and global status must be clear, and pending
+faults or invalidation commands reject the attempt without writing a
+register. This is an extra guard on the diagnostic path, not proof of
+production ownership or that requesters have been quiesced.
+
 ## Kernel address layout randomization
 
 The x86-64 UEFI loader uses a fresh boot RNG sample, separate from its
