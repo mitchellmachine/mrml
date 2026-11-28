@@ -804,6 +804,26 @@ for a conventional PCIe endpoint, not proof that posted writes drained or
 that all traffic is isolated. It does not activate a remapper. See Linux's
 [PCIe pending-transaction check](https://github.com/torvalds/linux/blob/master/drivers/pci/pci.c).
 
+QEMU 11.1.3 gives `qemu-xhci` a Root Complex Integrated Endpoint
+capability when attached directly to `pcie.0` and a conventional PCIe
+Endpoint capability when attached below the isolated fixture's root port.
+The direct attachment is outside the pending-status check's accepted
+endpoint type. The isolated fixture maps selected functions, whereas the
+owner-pinned census must read every function in the exact pinned MCFG
+windows, including reads that establish absence. Missing mappings cannot
+be translated into absent functions. The normal Q35 DMAR also lacks an
+include-all unit for its advertised segment. A signed live integration
+needs a complete disposable census mapping and a matching synthetic
+routing policy, or a separate typed fixture that identifies which inputs
+are synthetic. Keep the result separate from ownership, posted-write
+drain, remapper activation and DMA authorization.
+
+The runtime hardening order above remains gated on live DMA isolation.
+SMEP requires activation evidence in the runtime root. Sealing requires
+identifying the last writer of each candidate table and verifying runtime
+permissions and aliases. SMAP requires exercising legitimate copy paths.
+eIBRS and IBPB require CPU-specific activation tests, and CET requires
+enforcement across interrupts and VM transitions.
 ## Kernel address layout randomization
 
 The x86-64 UEFI loader uses a fresh boot RNG sample, separate from its
