@@ -1,5 +1,6 @@
 use crate::expression::{
-    MAX_CALL_ARGUMENTS, ascribe_integer, cast_integer, evaluate_binary, negate_signed_magnitude,
+    MAX_CALL_ARGUMENTS, ascribe_integer, cast_integer, evaluate_binary, invert_integer,
+    negate_signed_magnitude, validate_not_literal,
 };
 use crate::{
     BinaryOperator, ConstEvalError, ConstantResolver, ExprId, ExprKind, ExpressionTree,
@@ -138,12 +139,18 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     )?;
                 }
                 Instruction::Unary(operator) => {
-                    let value = pop(&stack, &mut stack_len)?;
+                    let value = pop_typed(&stack, &mut stack_len)?;
                     let result = match operator {
-                        UnaryOperator::Negate => 0u128
-                            .checked_sub(value)
-                            .ok_or(ExecutionError::Arithmetic(ConstEvalError::Overflow))?,
-                        UnaryOperator::Not => !value,
+                        UnaryOperator::Negate => StackValue::from(
+                            0u128
+                                .checked_sub(value.bits)
+                                .ok_or(ExecutionError::Arithmetic(ConstEvalError::Overflow))?,
+                        ),
+                        UnaryOperator::Not => StackValue {
+                            bits: invert_integer(value.bits, value.ty, self.pointer_bits)
+                                .map_err(ExecutionError::Arithmetic)?,
+                            ty: value.ty,
+                        },
                         UnaryOperator::Dereference
                         | UnaryOperator::AddressOf
                         | UnaryOperator::AddressOfMut => {
@@ -409,13 +416,12 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                     crate::expression::IntegerAssociatedConstant::Maximum => mask,
                     crate::expression::IntegerAssociatedConstant::Bits => u128::from(bits),
                 };
-                let instruction = if constant == crate::expression::IntegerAssociatedConstant::Bits
-                {
-                    Instruction::PushInteger(value)
+                let ty = if constant == crate::expression::IntegerAssociatedConstant::Bits {
+                    IntegerType::U32
                 } else {
-                    Instruction::PushTypedInteger(value, integer_type)
+                    integer_type
                 };
-                self.push(instruction, expression.span)?;
+                self.push(Instruction::PushTypedInteger(value, ty), expression.span)?;
             }
             ExprKind::Array { .. }
             | ExprKind::ArrayRepeat { .. }
@@ -512,7 +518,11 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 self.lower_array_element(base, index, depth + 1)?;
             }
             ExprKind::Integer(literal) => {
-                self.push(Instruction::PushInteger(literal.value), expression.span)?;
+                let instruction = match literal.suffix.and_then(IntegerType::from_name) {
+                    Some(ty) => Instruction::PushTypedInteger(literal.value, ty),
+                    None => Instruction::PushInteger(literal.value),
+                };
+                self.push(instruction, expression.span)?;
             }
             ExprKind::Bool(value) => {
                 self.push(Instruction::PushInteger(u128::from(value)), expression.span)?;
@@ -521,7 +531,10 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 self.push(Instruction::PushInteger(u128::from(value)), expression.span)?;
             }
             ExprKind::ByteChar(value) => {
-                self.push(Instruction::PushInteger(u128::from(value)), expression.span)?;
+                self.push(
+                    Instruction::PushTypedInteger(u128::from(value), IntegerType::U8),
+                    expression.span,
+                )?;
             }
             ExprKind::Identifier(name) => {
                 self.push(Instruction::LoadConstant(name), expression.span)?;
@@ -583,6 +596,16 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 }
             }
             ExprKind::Unary { operator, operand } => {
+                if operator == UnaryOperator::Not {
+                    let operand = self.tree.expression(operand).ok_or(IrError {
+                        kind: IrErrorKind::MissingExpression,
+                        span: expression.span,
+                    })?;
+                    validate_not_literal(operand.kind, self.pointer_bits).map_err(|_| IrError {
+                        kind: IrErrorKind::InvalidExpressionTree,
+                        span: operand.span,
+                    })?;
+                }
                 self.lower(operand, depth + 1)?;
                 let signed_literal_target = self.tree.expression(operand).and_then(|operand| {
                     if let ExprKind::Integer(literal) = operand.kind {
@@ -1002,6 +1025,58 @@ mod tests {
         let program = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
         assert_eq!(program.execute::<_, 16>(&Resolver), Ok(1));
         assert_eq!(execute("0xffu8 > 0u8"), Ok(1));
+    }
+
+    #[test]
+    fn constant_inversion_preserves_the_operand_width() {
+        struct Resolver;
+        impl ConstantResolver for Resolver {
+            fn resolve(&self, name: &str) -> Option<u128> {
+                (name == "MASK").then_some(15)
+            }
+
+            fn resolve_type(&self, name: &str) -> Option<IntegerType> {
+                (name == "MASK").then_some(IntegerType::U8)
+            }
+        }
+
+        for (source, expected) in [
+            ("(!0u8) as u16", 255),
+            ("(!MASK) as u16", 240),
+            ("(!(15 as u8)) as u16", 240),
+            ("(!b'\\0') as u16", 255),
+            ("(!127i8) as i16", -128i128 as u128),
+            ("!false", 1),
+        ] {
+            let tree = ExpressionParser::<16>::new(source).parse().unwrap();
+            let program = lower_expression::<32, 16>(&tree).unwrap();
+            assert_eq!(tree.evaluate(&Resolver), Ok(expected), "{source}");
+            assert_eq!(
+                program.execute::<_, 16>(&Resolver),
+                Ok(expected),
+                "{source}"
+            );
+        }
+        assert_eq!(execute("!u16::MAX"), Ok(0));
+        assert_eq!(execute("(!u8::BITS) as u64"), Ok(4_294_967_287));
+
+        let pointer = ExpressionParser::<16>::new("(!0usize) as u128")
+            .parse()
+            .unwrap();
+        for (bits, expected) in [(32, u128::from(u32::MAX)), (64, u128::from(u64::MAX))] {
+            let program = lower_expression_with_pointer_bits::<32, 16>(&pointer, bits).unwrap();
+            assert_eq!(program.execute::<_, 16>(&NoConstants), Ok(expected));
+        }
+
+        for (source, expected) in [
+            ("!256u8", ConstEvalError::Overflow),
+            ("!'x'", ConstEvalError::InvalidExpressionTree),
+        ] {
+            let tree = ExpressionParser::<16>::new(source).parse().unwrap();
+            assert_eq!(tree.evaluate(&NoConstants), Err(expected), "{source}");
+            let error = lower_expression::<32, 16>(&tree).unwrap_err();
+            assert_eq!(error.kind, IrErrorKind::InvalidExpressionTree, "{source}");
+        }
     }
 
     #[test]
