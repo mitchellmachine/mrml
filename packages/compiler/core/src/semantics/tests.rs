@@ -490,6 +490,27 @@ mod tests {
     }
 
     #[test]
+    fn infers_boolean_const_locals_from_bindings_and_helper_results() {
+        let source = "type Flag = bool; const RESULT: Flag = build(false); \
+            const AVAILABLE: bool = true; \
+            const fn invert(value: Flag) -> Flag { !value } \
+            const fn build(flag: bool) -> Flag { \
+                let available = crate::AVAILABLE; let copied = flag; \
+                let inverted = invert(copied); \
+                let selection = if available { inverted } else { copied }; selection \
+            }";
+        let module = Parser::new(source).parse_module::<6, 4>().unwrap();
+        let table = analyze_constants::<2, 24, 6, 4>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("RESULT"), Some(1));
+
+        let source = "const RESULT: bool = build(); \
+            const fn number() -> u16 { 42 } \
+            const fn build() -> bool { let value = number(); value }";
+        let module = Parser::new(source).parse_module::<3, 2>().unwrap();
+        assert!(analyze_constants::<1, 16, 3, 2>(&module, TargetLayout::X86_64).is_err());
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()

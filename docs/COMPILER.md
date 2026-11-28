@@ -138,9 +138,10 @@ The trait type table uses the same identity for the alias and its target.
 Scalar const helpers use the underlying type for parameter, return, and
 local binding annotations, including calls folded from an exported function.
 Explicit integer annotations on const locals require matching result types.
-Scalar runtime
-signatures also use the underlying type for emitted exports and supported helper
-calls. Primitive-name shadowing and aliases inside compound type annotations
+Unannotated const locals infer Boolean types from visible bindings and known
+Boolean const helper results.
+Scalar runtime signatures also use the underlying type for emitted exports
+and supported helper calls. Primitive-name shadowing and aliases inside compound type annotations
 remain unsupported.
 Scalar initializer calls check their const target, arity, and known
 argument types before evaluation, including calls in unselected branches.
