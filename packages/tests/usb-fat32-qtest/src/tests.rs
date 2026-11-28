@@ -354,13 +354,46 @@ fn live_qemu_reads_fixed_vtd_registers_without_writes() {
 
 #[cfg(test)]
 fn observe_vtd_reset(qtest: &mut Qtest) {
-    use mrml_kernel::arch::x86_64::sample_boot_vtd_fixed;
+    use mrml_kernel::{
+        MemoryKind, MemoryMap, MemoryRegion, PhysAddr,
+        arch::x86_64::{BootVtdInventoryError, BootVtdReadPlan, DmarTopology, McfgTopology, VirtAddr},
+    };
 
-    // q35's Intel IOMMU has a fixed emulated register page. The CPU is
-    // stopped; this fixture has no assigned PCI devices, disk or firmware execution.
-    const BASE: usize = 0xfed9_0000;
+    // Independently declared fixture geometry, not ACPI read from QEMU.
+    // The CPU stays paused; the fixture accesses only its emulated VT-d page.
+    const BASE: u64 = 0xfed9_0000;
+    let checksum = |table: &mut [u8]| {
+        table[9] = 0u8.wrapping_sub(table.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)));
+    };
+    let mut dmar = [0u8; 64];
+    dmar[..4].copy_from_slice(b"DMAR");
+    dmar[4..8].copy_from_slice(&64u32.to_le_bytes());
+    dmar[36] = 47;
+    dmar[50] = 16;
+    dmar[52] = 1;
+    dmar[56..64].copy_from_slice(&BASE.to_le_bytes());
+    checksum(&mut dmar);
+    let mut mcfg = [0u8; 60];
+    mcfg[..4].copy_from_slice(b"MCFG");
+    mcfg[4..8].copy_from_slice(&60u32.to_le_bytes());
+    mcfg[44..52].copy_from_slice(&0xe000_0000u64.to_le_bytes());
+    mcfg[55] = 0xff;
+    checksum(&mut mcfg);
+    let dmar = DmarTopology::<1, 0>::parse(&dmar).unwrap();
+    let mcfg = McfgTopology::<1>::parse(&mcfg).unwrap();
+    let phys = |base| PhysAddr::new(base).unwrap();
+    let arena = MemoryRegion::new(phys(0x20_0000), 1, MemoryKind::BootHostTables).unwrap();
+    let aperture = MemoryRegion::new(phys(BASE), 1, MemoryKind::Mmio).unwrap();
+    let regions = [arena, aperture];
+    let memory = MemoryMap::new(&regions).unwrap();
+    let inventory = dmar.boot_vtd_inventory(&mcfg, arena).unwrap();
+    let address = VirtAddr::new(0xffff_9000_0000_0000).unwrap();
+    let plan = BootVtdReadPlan::<1>::new(&inventory, &memory, address).unwrap();
     let mut reads = 0;
-    let observation = sample_boot_vtd_fixed(|register| {
+    let observations = plan.observe_fixed(|segment, mapping, register| {
+        assert_eq!(segment, 0);
+        assert_eq!(mapping.physical_start(), phys(BASE));
+        assert_eq!(mapping.virtual_start(), address);
         let (offset, bytes) = register.location();
         assert!(offset + bytes <= PAGE_SIZE as usize);
         let op = match bytes {
@@ -369,16 +402,27 @@ fn observe_vtd_reset(qtest: &mut Qtest) {
             _ => unreachable!(),
         };
         reads += 1;
-        let line = qtest.call(&format!("{op} {:#x}", BASE + offset)).unwrap();
+        let line = qtest.call(&format!("{op} {:#x}", mapping.physical_start().get() + offset as u64)).unwrap();
         let hex = line.trim().strip_prefix("OK 0x").unwrap();
         u64::from_str_radix(hex, 16).ok()
     }).expect("stable fixed registers from the QEMU Intel IOMMU");
+    let observation = observations.for_unit(0, phys(BASE)).unwrap();
     assert_eq!(reads, 8);
+    assert_eq!(
+        dmar.check_observed_boot_vtd_register_ranges(&mcfg, arena, &memory, &observations),
+        Ok([Some(aperture)]),
+    );
+    let bad_regions = [arena, MemoryRegion::new(phys(BASE), 1, MemoryKind::Reserved).unwrap()];
+    let bad_map = MemoryMap::new(&bad_regions).unwrap();
+    assert_eq!(
+        dmar.check_observed_boot_vtd_register_ranges(&mcfg, arena, &bad_map, &observations),
+        Err(BootVtdInventoryError::RegisterExtentNotMmio),
+    );
     assert_ne!(observation.capability, 0);
     assert_ne!(observation.extended_capability, 0);
     assert_eq!(observation.global_status & 0xc000_0000, 0);
     assert_eq!(observation.root_table_address, 0);
-    std::eprintln!("QEMU VT-d: 8 fixed reads, translation and root pointer inactive");
+    std::eprintln!("QEMU VT-d: 8 fixed reads, extent checked, translation and root pointer inactive");
 }
 
 /// Return the three decoded presses from the retired disposable USB fixture.
