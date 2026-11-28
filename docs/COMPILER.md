@@ -129,6 +129,10 @@ These declarations are accessible within the module. Exported entry functions
 still require unqualified `pub`. Nested module visibility and visible imports
 are outside the current source subset.
 
+The bare `#[inline]` hint is accepted on supported functions, including
+`const fn`. They follow the existing constant evaluation and local helper
+emission rules.
+
 ## Post-Rust-2024 gap analysis
 
 The following classifications describe the current compiler, not the upstream
