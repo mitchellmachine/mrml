@@ -53,6 +53,7 @@ pub enum ExecutionError {
     StackUnderflow,
     InvalidBranch,
     InvalidFinalStack,
+    IntegerResultTypeMismatch,
     Arithmetic(ConstEvalError),
 }
 
@@ -195,6 +196,23 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         &self,
         resolver: &R,
         expected_type: Option<IntegerType>,
+    ) -> Result<u128, ExecutionError> {
+        self.execute_integer_result::<R, MAX_STACK>(resolver, expected_type, false)
+    }
+
+    pub(crate) fn execute_with_declared_integer<R: ConstantResolver, const MAX_STACK: usize>(
+        &self,
+        resolver: &R,
+        declared_type: IntegerType,
+    ) -> Result<u128, ExecutionError> {
+        self.execute_integer_result::<R, MAX_STACK>(resolver, Some(declared_type), true)
+    }
+
+    fn execute_integer_result<R: ConstantResolver, const MAX_STACK: usize>(
+        &self,
+        resolver: &R,
+        expected_type: Option<IntegerType>,
+        require_result_type: bool,
     ) -> Result<u128, ExecutionError> {
         let mut stack = [StackValue::from(0u128); MAX_STACK];
         let mut stack_len = 0usize;
@@ -411,6 +429,13 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
             return Err(ExecutionError::InvalidFinalStack);
         }
         let result = stack[0];
+        if require_result_type
+            && let Some(expected) = expected_type
+            && (matches!(result.ty, StackType::Boolean)
+                || result.ty.integer().is_some_and(|actual| actual != expected))
+        {
+            return Err(ExecutionError::IntegerResultTypeMismatch);
+        }
         match (result.ty, expected_type) {
             (StackType::NegatedLiteral | StackType::UntypedRightShift(_), Some(ty)) => {
                 integer_operand(result, ty, self.pointer_bits)
