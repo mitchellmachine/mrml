@@ -690,6 +690,10 @@ pub struct PinnedBootPciPolicy<'a, const ALLOCATIONS: usize> {
 }
 
 impl<'a, const ALLOCATIONS: usize> PinnedBootPciPolicy<'a, ALLOCATIONS> {
+    pub(super) fn windows(&self) -> impl Iterator<Item = &McfgAllocation> {
+        self.mcfg.allocations()
+    }
+
     /// Canonical SHA3-512 pin. Window order is (segment, first bus); devices
     /// are ordered by (segment, bus, device, function). Hash fields are
     /// fixed-width and little-endian, never Rust struct memory.
