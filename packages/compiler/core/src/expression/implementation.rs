@@ -2251,6 +2251,51 @@ pub(crate) fn evaluate_binary(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LayoutFunction {
+    SizeOf,
+    AlignOf,
+}
+
+impl LayoutFunction {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "size_of" => Some(Self::SizeOf),
+            "align_of" => Some(Self::AlignOf),
+            _ => None,
+        }
+    }
+
+    fn kind<'source>(self) -> LayoutQueryKind<'source> {
+        match self {
+            Self::SizeOf => LayoutQueryKind::Size,
+            Self::AlignOf => LayoutQueryKind::Alignment,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LayoutNames {
+    pub(crate) function: Option<LayoutFunction>,
+    pub(crate) offset_of: bool,
+}
+
+impl LayoutNames {
+    pub(crate) fn from_import(name: &str) -> Option<Self> {
+        if name == "offset_of" {
+            Some(Self { offset_of: true, ..Self::default() })
+        } else {
+            Some(Self { function: Some(LayoutFunction::from_name(name)?), ..Self::default() })
+        }
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.function.is_none() && !self.offset_of
+    }
+}
+
+pub(crate) type LayoutResolver<'source> = &'source (dyn Fn(&str) -> LayoutNames + Sync);
+
 #[derive(Clone)]
 pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     lexer: Lexer<'source>,
@@ -2261,6 +2306,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     range_validation_count: usize,
     source_len: usize,
     enum_variant_paths: bool,
+    layout_names: Option<LayoutResolver<'source>>,
     integer_cast_types: Option<&'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync)>,
 }
 
@@ -2275,6 +2321,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             range_validation_count: 0,
             source_len: source.len(),
             enum_variant_paths: false,
+            layout_names: None,
             integer_cast_types: None,
         }
     }
@@ -2282,8 +2329,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
     pub(crate) fn parse_module_initializer(
         mut self,
         integer_cast_types: Option<&'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync)>,
+        layout_names: Option<LayoutResolver<'source>>,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
         self.enum_variant_paths = true;
+        self.layout_names = layout_names;
         self.integer_cast_types = integer_cast_types;
         self.parse()
     }
@@ -2788,12 +2837,21 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             self.expect_layout_token(text)?;
         }
         let function = self.take()?;
-        let kind = match function.and_then(Token::identifier).map(|token| token.text) {
-            Some("size_of") => LayoutQueryKind::Size,
-            Some("align_of") => LayoutQueryKind::Alignment,
-            Some("offset_of") => return self.offset_of(start, relative_core),
-            _ => return Err(self.error(ExpressionErrorKind::ExpectedExpression, function)),
-        };
+        let name = function.and_then(Token::identifier).map(|token| token.text);
+        if name == Some("offset_of") {
+            return self.offset_of(start, relative_core);
+        }
+        let layout = name.and_then(LayoutFunction::from_name)
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, function))?;
+        self.layout_function(start, relative_core, layout.kind())
+    }
+
+    fn layout_function(
+        &mut self,
+        start: usize,
+        relative_core: Option<Span>,
+        kind: LayoutQueryKind<'source>,
+    ) -> Result<ExprId, ExpressionError> {
         self.expect_layout_token("::")?;
         self.expect_layout_token("<")?;
         let ty = self.take()?;
@@ -2876,6 +2934,30 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             span,
         })?;
         self.push(Expr { kind: ExprKind::Identifier(text), span })
+    }
+
+    fn named_layout_query(
+        &mut self,
+        start: usize,
+        name: &str,
+    ) -> Result<Option<ExprId>, ExpressionError> {
+        let Some(resolve) = self.layout_names else {
+            return Ok(None);
+        };
+        match self.peek()?.map(|token| token.kind) {
+            Some(TokenKind::Bang) if resolve(name).offset_of => self.offset_of(start, None).map(Some),
+            Some(TokenKind::PathSeparator)
+                if self.lexer.clone().next_token().map_err(Self::lexical)?
+                    .is_some_and(|next| next.text == "<") =>
+            {
+                if let Some(layout) = resolve(name).function {
+                    self.layout_function(start, None, layout.kind()).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     fn atom(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
@@ -3027,11 +3109,6 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 else {
                     return Err(self.error(ExpressionErrorKind::ExpectedExpression, token));
                 };
-                if self.enum_variant_paths
-                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
-                {
-                    return self.enum_variant_identifier(root.span.start);
-                }
                 let span = Span {
                     start: root.span.start,
                     end: member.span.end,
@@ -3040,10 +3117,21 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                     kind: ExpressionErrorKind::InvalidExpressionTree,
                     span,
                 })?;
+                if let Some(query) = self.named_layout_query(span.start, name)? {
+                    return Ok(query);
+                }
+                if self.enum_variant_paths
+                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
+                {
+                    return self.enum_variant_identifier(root.span.start);
+                }
                 self.identifier_or_call(name, span, depth)
             }
             Some(token) if token.identifier().is_some() => {
                 let name = token.identifier().unwrap().text;
+                if let Some(query) = self.named_layout_query(token.span.start, name)? {
+                    return Ok(query);
+                }
                 if let Some(integer_type) = IntegerType::from_name(name)
                     && self
                         .peek()?

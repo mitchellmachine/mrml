@@ -247,7 +247,7 @@ impl CompileError {
                 "expected a simple type alias with a non-primitive name"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
-                "import requires `use self::name as alias;` or `use crate::name as alias;`"
+                "expected a local alias or a `core::mem` import of `size_of`, `align_of`, or `offset_of`"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedUseSeparator) => {
                 "expected `,` or `}` after an import alias"

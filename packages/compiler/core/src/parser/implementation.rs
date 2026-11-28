@@ -4,6 +4,7 @@ use crate::{
 
 pub(crate) const MAX_DELIMITER_DEPTH: usize = 64;
 const MAX_ENUM_VARIANTS: usize = 256;
+const MAX_ENUM_DISCRIMINANT_NODES: usize = 16;
 const MAX_LOOP_ASSIGNMENTS: usize = 4;
 pub const MAX_LOOP_OPERATIONS: usize = 8;
 pub const MAX_CONDITIONAL_LOOP_ACTIONS: usize = 4;
@@ -1201,7 +1202,8 @@ impl<'source> ConstItem<'source> {
     pub fn parse_initializer<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.initializer).parse_module_initializer(None)
+        ExpressionParser::new(self.initializer)
+            .parse_module_initializer(None, None)
     }
 }
 
@@ -1211,6 +1213,7 @@ pub struct UseAlias<'source> {
     pub target_span: Span,
     pub name: &'source str,
     pub name_span: Span,
+    layout: crate::expression::LayoutNames,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1581,7 +1584,7 @@ impl EnumDeclaration<'_> {
         let maximum = u128::MAX >> (128 - bits);
         let mut parser = Parser::new(self.variants);
         let mut previous = None;
-        while parser.peek().ok()?.is_some() {
+        while parser.peek().ok()?.is_some_and(|token| token.kind != TokenKind::CloseBrace) {
             let variant = parser.enum_variant(representation, zero, maximum, previous, None).ok()?;
             if variant.name.text == name {
                 return Some((representation, variant.value.wrapping_sub(zero)));
@@ -1612,18 +1615,29 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
 pub(crate) struct ImportTargets<'source> {
     pub(crate) value: Option<&'source str>,
     pub(crate) type_index: Option<usize>,
+    pub(crate) layout: crate::expression::LayoutNames,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> {
     items: [Option<Item<'source, MAX_PARAMETERS>>; MAX_ITEMS],
     import_targets: [ImportTargets<'source>; MAX_ITEMS],
+    pub(crate) relative_core_layout_import: Option<Span>,
     item_count: usize,
 }
 
 impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     Module<'source, MAX_ITEMS, MAX_PARAMETERS>
 {
+    pub(crate) fn empty() -> Self {
+        Self {
+            items: [None; MAX_ITEMS],
+            import_targets: [ImportTargets::default(); MAX_ITEMS],
+            relative_core_layout_import: None,
+            item_count: 0,
+        }
+    }
+
     pub fn items(&self) -> &[Option<Item<'source, MAX_PARAMETERS>>] {
         &self.items[..self.item_count]
     }
@@ -1678,6 +1692,34 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         Some((index, self.items[index].as_ref()?))
     }
 
+    fn imported_layout_names(&self, name: &str) -> crate::expression::LayoutNames {
+        crate::expression::LayoutNames {
+            function: self.imported_target(name, |targets| targets.layout.function),
+            offset_of: self
+                .imported_target(name, |targets| targets.layout.offset_of.then_some(()))
+                .is_some(),
+        }
+    }
+
+    pub(crate) fn layout_names(&self, path: &str) -> crate::expression::LayoutNames {
+        let Some((name, qualified)) = flat_type_name(path) else {
+            return crate::expression::LayoutNames::default();
+        };
+        let mut names = self.imported_layout_names(name);
+        if !qualified && names.function.is_none() && !self.shadows_prelude_value(name) {
+            names.function = crate::expression::LayoutFunction::from_name(name);
+        }
+        names
+    }
+
+    fn shadows_prelude_value(&self, name: &str) -> bool {
+        self.declares_value(name)
+            || self.imported_target(name, |targets| targets.value).is_some()
+            || self.type_item(name).is_some_and(|(_, item)| {
+                matches!(item, Item::Struct(declaration) if declaration.has_value_constructor)
+            })
+    }
+
     pub(crate) fn resolves_external_core(&self) -> bool {
         self.type_item("core").is_none()
             && !self.items().iter().flatten().any(|item| {
@@ -1694,6 +1736,12 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     continue;
                 };
                 let previous = self.import_targets[index];
+                if !alias.layout.is_empty() {
+                    let current = ImportTargets { layout: alias.layout, ..ImportTargets::default() };
+                    changed |= current != previous;
+                    self.import_targets[index] = current;
+                    continue;
+                }
                 let direct_type = self.declared_type_index(alias.target);
                 let constructor = direct_type.and_then(|index| match &self.items[index] {
                     Some(Item::Struct(declaration)) if declaration.has_value_constructor => {
@@ -1701,6 +1749,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     }
                     _ => None,
                 });
+                let imported_layout = self.imported_layout_names(alias.target);
                 let current = ImportTargets {
                     // Constructor names participate in import binding and duplicate checks.
                     // The scalar evaluator still only looks up functions, constants, and statics.
@@ -1714,6 +1763,10 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                         .type_index
                         .or(direct_type)
                         .or_else(|| self.imported_target(alias.target, |targets| targets.type_index)),
+                    layout: crate::expression::LayoutNames {
+                        function: previous.layout.function.or(imported_layout.function),
+                        offset_of: previous.layout.offset_of || imported_layout.offset_of,
+                    },
                 };
                 changed |= current != previous;
                 self.import_targets[index] = current;
@@ -1744,6 +1797,9 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         }
         if let Some(target) = self.imported_target(name, |targets| targets.value) {
             return Some(target);
+        }
+        if !self.imported_layout_names(name).is_empty() {
+            return Some(name);
         }
         // Retain the unresolved path for missing-target and cycle diagnostics.
         for _ in 0..=self.item_count {
@@ -1791,6 +1847,7 @@ pub enum ParseErrorKind {
     UnsupportedEnumPayload,
     ExplicitEnumDiscriminantRequiresIntegerRepresentation,
     InvalidEnumDiscriminant,
+    InvalidEnumDiscriminantExpression,
     UnsupportedCEnumDiscriminant,
     DuplicateEnumVariant,
     DuplicateEnumDiscriminant,
@@ -1896,6 +1953,9 @@ impl ParseErrorKind {
             ),
             Self::InvalidEnumDiscriminant => Some(
                 "expected an integer literal that fits the enum representation and uses its suffix if present",
+            ),
+            Self::InvalidEnumDiscriminantExpression => Some(
+                "expected a closed integer constant expression that fits the enum representation",
             ),
             Self::UnsupportedCEnumDiscriminant => Some(
                 "repr(C) discriminants must fit one C int or C unsigned int range. Use an explicit integer representation for wider values",
@@ -4143,10 +4203,20 @@ impl<'source> Parser<'source> {
     }
 
     fn initializer(&mut self) -> Result<(&'source str, Span), ParseError> {
+        let initializer = self.initializer_until(&[TokenKind::Semicolon], ParseErrorKind::ExpectedSemicolon)?;
+        self.take()?;
+        Ok(initializer)
+    }
+
+    fn initializer_until(
+        &mut self,
+        terminators: &[TokenKind],
+        missing_terminator: ParseErrorKind,
+    ) -> Result<(&'source str, Span), ParseError> {
         let Some(first) = self.peek()? else {
             return Err(self.error(ParseErrorKind::ExpectedInitializer, None));
         };
-        if first.kind == TokenKind::Semicolon {
+        if terminators.contains(&first.kind) {
             return Err(self.error(ParseErrorKind::ExpectedInitializer, Some(first)));
         }
         let start = first.span.start;
@@ -4155,10 +4225,9 @@ impl<'source> Parser<'source> {
         let mut depth = 0usize;
         loop {
             let Some(token) = self.peek()? else {
-                return Err(self.error(ParseErrorKind::ExpectedSemicolon, None));
+                return Err(self.error(missing_terminator, None));
             };
-            if depth == 0 && token.kind == TokenKind::Semicolon {
-                self.take()?;
+            if depth == 0 && terminators.contains(&token.kind) {
                 let text = self.source[start..end].trim_end();
                 return Ok((
                     text,
@@ -5268,6 +5337,73 @@ impl<'source> Parser<'source> {
         zero: u128,
         maximum: u128,
     ) -> Result<u128, ParseError> {
+        use crate::expression::IntegerAssociatedConstant;
+        use crate::{ExprKind, IntegerType, UnaryOperator};
+
+        if matches!(representation, IntegerType::Isize | IntegerType::Usize) {
+            return self.enum_literal_discriminant(representation, zero, maximum);
+        }
+        let (text, span) = self.initializer_until(
+            &[TokenKind::Comma, TokenKind::CloseBrace],
+            ParseErrorKind::ExpectedEnumVariantSeparator,
+        )?;
+        let absolute = |relative: Span| Span {
+            start: span.start + relative.start,
+            end: span.start + relative.end,
+        };
+        let mut literal = Self::new(text);
+        let literal_value = literal.enum_literal_discriminant(representation, zero, maximum);
+        if literal.peek()?.is_none() {
+            return literal_value.map_err(|error| ParseError {
+                span: absolute(error.span),
+                ..error
+            });
+        }
+
+        let invalid = |relative: Span| ParseError {
+            kind: ParseErrorKind::InvalidEnumDiscriminantExpression,
+            span: absolute(relative),
+        };
+        let expression = crate::ExpressionParser::<MAX_ENUM_DISCRIMINANT_NODES>::new(text)
+            .parse()
+            .map_err(|error| invalid(error.span))?;
+        for node in expression.nodes().iter().flatten() {
+            let supported = match node.kind {
+                ExprKind::Integer(literal) => !matches!(literal.suffix, Some("isize" | "usize")),
+                ExprKind::IntegerAssociatedConstant { integer_type, constant } => {
+                    !matches!(integer_type, IntegerType::Isize | IntegerType::Usize)
+                        && matches!(
+                            constant,
+                            IntegerAssociatedConstant::Minimum
+                                | IntegerAssociatedConstant::Maximum
+                                | IntegerAssociatedConstant::Bits
+                        )
+                }
+                ExprKind::Unary { operator: UnaryOperator::Negate | UnaryOperator::Not, .. }
+                | ExprKind::Binary { .. } => true,
+                _ => false,
+            };
+            if !supported {
+                return Err(invalid(node.span));
+            }
+        }
+        let invalid_result = ParseError {
+            kind: ParseErrorKind::InvalidEnumDiscriminantExpression,
+            span,
+        };
+        let bits = crate::semantics::evaluate_closed_integer(&expression, representation)
+            .map_err(|_| invalid_result)?;
+        // The sign bit maps a signed integer's representation to the ordered discriminant.
+        let value = bits ^ zero;
+        (value <= maximum).then_some(value).ok_or(invalid_result)
+    }
+
+    fn enum_literal_discriminant(
+        &mut self,
+        representation: crate::IntegerType,
+        zero: u128,
+        maximum: u128,
+    ) -> Result<u128, ParseError> {
         let minus = self.take_text("-")?;
         if minus.is_some() && !representation.is_signed() {
             return Err(self.error(ParseErrorKind::InvalidEnumDiscriminant, minus));
@@ -5557,7 +5693,7 @@ impl<'source> Parser<'source> {
             repr_align,
             hosted_data_layout,
             pointer_width_requirement,
-            variants: &self.source[opening.span.end..close.span.start],
+            variants: &self.source[opening.span.end..close.span.end],
         })
     }
 
@@ -5647,18 +5783,28 @@ impl<'source> Parser<'source> {
         Ok(identifier)
     }
 
-    fn use_alias(&mut self) -> Result<UseAlias<'source>, ParseError> {
+    fn use_alias(&mut self, core_memory: bool) -> Result<UseAlias<'source>, ParseError> {
         let target = self.use_identifier()?;
-        let as_keyword = self.take()?;
-        if !as_keyword.is_some_and(|token| token.text == "as") {
-            return Err(self.error(ParseErrorKind::UnsupportedUsePath, as_keyword));
-        }
-        let name = self.use_identifier()?;
+        let layout = if core_memory {
+            crate::expression::LayoutNames::from_import(target.text)
+                .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, Some(target)))?
+        } else {
+            crate::expression::LayoutNames::default()
+        };
+        let name = if self.take_text("as")?.is_some() {
+            self.use_identifier()?
+        } else if core_memory {
+            target
+        } else {
+            let expected_alias = self.peek()?;
+            return Err(self.error(ParseErrorKind::UnsupportedUsePath, expected_alias));
+        };
         Ok(UseAlias {
             target: target.text,
             target_span: target.span,
             name: name.text,
             name_span: name.span,
+            layout,
         })
     }
 
@@ -5666,11 +5812,25 @@ impl<'source> Parser<'source> {
         &mut self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     ) -> Result<(), ParseError> {
+        let absolute = self.take_text("::")?.is_some();
         let root = self.take()?;
-        if !root.is_some_and(|token| matches!(token.text, "self" | "crate")) {
-            return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
-        }
+        let root_name = root.map(|token| token.identifier().unwrap_or(token).text);
+        let core_memory = match (absolute, root_name) {
+            (_, Some("core")) => true,
+            (false, Some("self" | "crate")) => false,
+            _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, root)),
+        };
         self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+        if core_memory {
+            let module_name = self.take()?.and_then(Token::identifier);
+            if !module_name.is_some_and(|name| name.text == "mem") {
+                return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
+            }
+            self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+            if !absolute && let Some(root) = root {
+                module.relative_core_layout_import.get_or_insert(root.span);
+            }
+        }
         let grouped = self.take_text("{")?.is_some();
         loop {
             if grouped && self.take_text("}")?.is_some() {
@@ -5680,7 +5840,7 @@ impl<'source> Parser<'source> {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyItems, token));
             }
-            let alias = self.use_alias()?;
+            let alias = self.use_alias(core_memory)?;
             module.items[module.item_count] = Some(Item::UseAlias(alias));
             module.item_count += 1;
             if !grouped || self.take_text("}")?.is_some() {
@@ -5698,11 +5858,7 @@ impl<'source> Parser<'source> {
         self.lexer.skip_source_header();
         // The supported source subset already compiles without a standard library.
         self.crate_attributes()?;
-        let mut module = Module {
-            items: [None; MAX_ITEMS],
-            import_targets: [ImportTargets::default(); MAX_ITEMS],
-            item_count: 0,
-        };
+        let mut module = Module::empty();
         while self.peek()?.is_some() {
             if module.item_count == MAX_ITEMS {
                 let token = self.peek()?;
