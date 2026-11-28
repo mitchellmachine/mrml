@@ -207,8 +207,8 @@ identifiers must be unique. The parser accepts the flat visibility forms on
 fields and preserves their source order and type spans. Generic structs
 and runtime construction remain outside this subset.
 
-The explicitly absolute `::core::mem::size_of::<T>()` form yields a byte
-size as `usize` for primitive integers, `bool`, `char`, and the unit type
+Both `core::mem::size_of::<T>()` and `::core::mem::size_of::<T>()` yield
+a byte size as `usize` for primitive integers, `bool`, `char`, and the unit type
 `()`. Pointer-sized integer queries use the target pointer width.
 The same form accepts an array of primitive integers with an unsuffixed
 or `usize` length literal. The result is the element size times the
@@ -218,8 +218,9 @@ and result type. A type argument can name a local alias of a supported
 integer or Boolean type, or a zero-field struct, including imported names.
 Names resolve in the type namespace even when a value shares the spelling.
 Module initializers validate these type arguments in all branches.
-Relative `core` paths and layouts of structs with fields remain separate
-compiler work.
+A local type or trait name `core` shadows the relative path. The absolute
+path still selects the external crate. Structs with fields require further
+layout support.
 
 ## Post-Rust-2024 gap analysis
 
