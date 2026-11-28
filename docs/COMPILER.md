@@ -207,12 +207,12 @@ identifiers must be unique. The parser accepts the flat visibility forms on
 fields and preserves their source order and type spans. Generic structs
 and runtime construction remain outside this subset.
 
-The explicitly absolute `::core::mem::size_of::<T>()` form accepts a
-primitive integer type and yields its byte size as `usize`. Pointer-sized
-integer queries use the target pointer width. Constant initializers and
-ordinary native expressions use the same value and result type. Local
-path resolution for relative `core` names and layout queries for other types
-remain separate compiler work.
+The explicitly absolute `::core::mem::size_of::<T>()` form yields a byte
+size as `usize` for primitive integers, `bool`, `char`, and the unit type
+`()`. Pointer-sized integer queries use the target pointer width.
+Constant initializers and ordinary native expressions use the same value
+and result type. Local path resolution for relative `core` names and
+layout queries for aggregate types remain separate compiler work.
 
 ## Post-Rust-2024 gap analysis
 
