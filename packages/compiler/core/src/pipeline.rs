@@ -26,22 +26,29 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     ConstantResolver for PipelineResolver<'_, '_, MAX_CONSTANTS, MAX_ITEMS, MAX_PARAMETERS>
 {
     fn resolve(&self, name: &str) -> Option<u128> {
-        self.constants.resolve(name)
+        self.constants.resolve(self.module.value_name(name))
     }
 
     fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
-        self.constants.resolve_type(name)
+        self.constants.resolve_type(self.module.value_name(name))
     }
 
     fn resolves_bool(&self, name: &str) -> bool {
-        self.constants.resolves_bool(name)
+        self.constants.resolves_bool(self.module.value_name(name))
     }
 
     fn resolve_call(&self, name: &str, arguments: &[u128]) -> Option<u128> {
-        evaluate_scalar_const_function(self.module, self.constants, self.target, name, arguments)
+        evaluate_scalar_const_function(
+            self.module,
+            self.constants,
+            self.target,
+            self.module.value_name(name),
+            arguments,
+        )
     }
 
     fn resolve_call_type(&self, name: &str, argument_count: usize) -> Option<crate::IntegerType> {
+        let name = self.module.value_name(name);
         self.module
             .items()
             .iter()
@@ -67,6 +74,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         argument_count: usize,
         parameter_index: usize,
     ) -> Option<crate::IntegerType> {
+        let name = self.module.value_name(name);
         self.module
             .items()
             .iter()
@@ -90,6 +98,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     }
 
     fn call_resolves_bool(&self, name: &str, argument_count: usize) -> bool {
+        let name = self.module.value_name(name);
         self.module.items().iter().flatten().any(|item| {
             matches!(item, Item::Function(function)
                 if function.name == name
@@ -108,6 +117,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         if argument_count > CALL_PARAMETERS {
             return None;
         }
+        let name = self.module.value_name(name);
         let function = self
             .module
             .items()
@@ -182,6 +192,9 @@ pub struct CompileError {
 impl CompileError {
     pub const fn message(&self) -> &'static str {
         match self.kind {
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
+                "import requires `use self::name as alias;` or `use crate::name as alias;`"
+            }
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",
@@ -192,6 +205,9 @@ impl CompileError {
             | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
                 crate::ExpressionErrorKind::InvalidIntegerRadixPrefix,
             )) => "use a lowercase integer base prefix: `0x`, `0o`, or `0b`",
+            CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
+                "import target is not a local function, constant, or static"
+            }
             CompileErrorKind::Semantic(_) => "semantic analysis failed",
             CompileErrorKind::TraitDeclaration(_) => "trait declaration admission failed",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
@@ -449,6 +465,65 @@ mod tests {
             let no_std = compile(NO_STD_SOURCE, "answer", format).unwrap();
             assert_eq!(no_std.bytes(), baseline.bytes());
         }
+    }
+
+    #[test]
+    fn module_use_aliases_resolve_without_changing_object_symbols() {
+        let direct = concat!(
+            "const BASE: i32 = 40; fn add_step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { return add_step(BASE); }",
+        );
+        let aliases = concat!(
+            "use self::BASE as r#type; use crate::add_step as lift; ",
+            "const BASE: i32 = 40; fn add_step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { return lift(r#type); }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(direct, "answer", format).unwrap().bytes(),
+                compile(aliases, "answer", format).unwrap().bytes(),
+            );
+            assert_eq!(
+                compile(aliases, "lift", format).unwrap_err().kind,
+                CompileErrorKind::FunctionNotFound,
+            );
+        }
+
+        let missing = concat!(
+            "use self::ABSENT as SEED; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(missing, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&missing[span.start..span.end], "ABSENT");
+        assert_eq!(
+            compile(
+                concat!(
+                    "use self::BASE as BASE; const BASE: i32 = 40; ",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+                ),
+                "answer",
+                ObjectFormat::Elf64,
+            )
+            .unwrap_err()
+            .kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition),
+        );
+        let external = concat!(
+            "use core::ops::Deref; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(external, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&external[span.start..span.end], "core");
     }
 
     #[test]

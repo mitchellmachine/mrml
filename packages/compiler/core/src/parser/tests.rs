@@ -2408,11 +2408,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_items_and_missing_types() {
+    fn rejects_unsupported_import_paths_and_missing_types() {
         let item = Parser::new("use module::Value;")
             .parse_module::<2, 2>()
             .unwrap_err();
-        assert_eq!(item.kind, ParseErrorKind::ExpectedItem);
+        assert_eq!(item.kind, ParseErrorKind::UnsupportedUsePath);
+        assert_eq!(item.span, Span { start: 4, end: 10 });
         let ty = Parser::new("fn f(value:) {}")
             .parse_module::<2, 2>()
             .unwrap_err();

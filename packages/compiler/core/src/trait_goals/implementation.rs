@@ -826,7 +826,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         }
                     }
                 }
-                Item::Const(_) | Item::Static(_) => {}
+                Item::Const(_) | Item::Static(_) | Item::UseAlias(_) => {}
             }
         }
         let mut implementation_count = 0u32;

@@ -1187,7 +1187,16 @@ impl<'source> ConstItem<'source> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UseAlias<'source> {
+    pub target: &'source str,
+    pub target_span: Span,
+    pub name: &'source str,
+    pub name_span: Span,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Item<'source, const MAX_PARAMETERS: usize> {
+    UseAlias(UseAlias<'source>),
     Function(Function<'source, MAX_PARAMETERS>),
     Const(ConstItem<'source>),
     Static(ConstItem<'source>),
@@ -1211,6 +1220,17 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     pub const fn item_count(&self) -> usize {
         self.item_count
     }
+
+    pub(crate) fn value_name<'name>(&'name self, name: &'name str) -> &'name str {
+        self.items()
+            .iter()
+            .flatten()
+            .find_map(|item| match item {
+                Item::UseAlias(alias) if alias.name == name => Some(alias.target),
+                _ => None,
+            })
+            .unwrap_or(name)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1223,6 +1243,7 @@ pub enum ParseErrorKind {
     ExpectedEnumBody,
     UnsupportedStructDeclaration,
     UnsupportedEnumDeclaration,
+    UnsupportedUsePath,
     UnsupportedAttribute,
     UnsupportedAbi,
     ExpectedAttributeDelimiter,
@@ -4425,6 +4446,96 @@ impl<'source> Parser<'source> {
         })
     }
 
+    fn use_identifier(&mut self) -> Result<Token<'source>, ParseError> {
+        let token = self.take()?;
+        let Some(identifier) = token.and_then(Token::identifier) else {
+            return Err(self.error(ParseErrorKind::ExpectedIdentifier, token));
+        };
+        if identifier.text == "_"
+            || token.is_some_and(|token| {
+                token.kind == TokenKind::Identifier
+                    && matches!(
+                        token.text,
+                        "as" | "break"
+                            | "const"
+                            | "continue"
+                            | "crate"
+                            | "else"
+                            | "enum"
+                            | "extern"
+                            | "false"
+                            | "fn"
+                            | "for"
+                            | "if"
+                            | "impl"
+                            | "in"
+                            | "let"
+                            | "loop"
+                            | "match"
+                            | "mod"
+                            | "move"
+                            | "mut"
+                            | "pub"
+                            | "ref"
+                            | "return"
+                            | "self"
+                            | "Self"
+                            | "static"
+                            | "struct"
+                            | "super"
+                            | "trait"
+                            | "true"
+                            | "type"
+                            | "unsafe"
+                            | "use"
+                            | "where"
+                            | "while"
+                            | "async"
+                            | "await"
+                            | "dyn"
+                            | "abstract"
+                            | "become"
+                            | "box"
+                            | "do"
+                            | "final"
+                            | "gen"
+                            | "macro"
+                            | "override"
+                            | "priv"
+                            | "try"
+                            | "typeof"
+                            | "unsized"
+                            | "virtual"
+                            | "yield"
+                    )
+            })
+        {
+            return Err(self.error(ParseErrorKind::ExpectedIdentifier, token));
+        }
+        Ok(identifier)
+    }
+
+    fn use_alias(&mut self) -> Result<UseAlias<'source>, ParseError> {
+        let root = self.take()?;
+        if !root.is_some_and(|token| matches!(token.text, "self" | "crate")) {
+            return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
+        }
+        self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+        let target = self.use_identifier()?;
+        let as_keyword = self.take()?;
+        if !as_keyword.is_some_and(|token| token.text == "as") {
+            return Err(self.error(ParseErrorKind::UnsupportedUsePath, as_keyword));
+        }
+        let name = self.use_identifier()?;
+        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+        Ok(UseAlias {
+            target: target.text,
+            target_span: target.span,
+            name: name.text,
+            name_span: name.span,
+        })
+    }
+
     pub fn parse_module<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         mut self,
     ) -> Result<Module<'source, MAX_ITEMS, MAX_PARAMETERS>, ParseError> {
@@ -4591,6 +4702,12 @@ impl<'source> Parser<'source> {
                         }
                         _ => return Err(self.error(ParseErrorKind::ExpectedItem, qualifier)),
                     }
+                }
+                Some("use") if !public && !no_mangle && !naked && export_abi.is_none() => {
+                    Item::UseAlias(self.use_alias()?)
+                }
+                Some("use") => {
+                    return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
                 }
                 Some("static") if !no_mangle && !naked => Item::Static(self.const_item(public)?),
                 Some("trait") if !no_mangle && !naked => {
