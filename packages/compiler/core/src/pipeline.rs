@@ -246,7 +246,7 @@ impl CompileError {
                 "cycle in local import aliases"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicConstant) => {
-                "cycle in direct module constant dependencies"
+                "cycle in module constant dependencies"
             }
             CompileErrorKind::Semantic(_) => "semantic analysis failed",
             CompileErrorKind::TraitDeclaration(_) => "trait declaration admission failed",

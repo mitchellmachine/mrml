@@ -117,11 +117,13 @@ aliases. Local bindings keep precedence. Initializers can also call
 available const helpers through aliases with the existing const, arity,
 and type checks. Calls to safe scalar const helpers resolve across the flat
 module, including declarations later than the call. The eight-call nesting
-bound applies. Module evaluation begins in source order. Direct references
-from one `const` initializer to another `const` can wait for a value declared
-later, including through a qualifier or import alias. Deferred references use
-the declared types, cycles produce an error, and the result table is in
-source order. Const helper arguments are evaluated in the caller's scope.
+bound applies. Module evaluation begins in source order. Scalar `const`
+initializers built from literals, value references, operators, integer casts,
+and conditionals can wait for values declared later. The worklist tracks
+references across conditional and short-circuit branches, while evaluation
+executes the selected operands and branches. Deferred references use the
+declared types, cycles produce an error, and the table is in source order.
+Const helper arguments are evaluated in the caller's scope.
 Each helper body starts with the available module constants and its own
 parameters.
 Value expressions can read a scalar module value or alias as `self::NAME`
