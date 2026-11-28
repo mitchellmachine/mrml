@@ -119,6 +119,7 @@ pub enum SemanticErrorKind {
     CyclicConstant,
     UnresolvedConstantName,
     ExpectedBooleanOperand,
+    ExpectedBooleanCondition,
     ConditionalConstantTypeMismatch,
     ConditionalConstantResultTypeMismatch,
     TooManyConstants,
@@ -460,10 +461,16 @@ fn check_scalar_constant_types<
                 }
             },
             ExprKind::If {
+                condition,
                 then_branch,
                 else_branch,
-                ..
             } => {
+                if type_of(condition).is_some_and(|ty| ty != ScalarConstantType::Bool) {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::ExpectedBooleanCondition,
+                        span: operand_span(condition),
+                    });
+                }
                 let arms = type_of(then_branch).zip(type_of(else_branch));
                 match arms {
                     Some((left, right)) => Some(left.common_type(right).ok_or(SemanticError {
