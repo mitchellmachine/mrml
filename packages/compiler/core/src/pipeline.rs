@@ -282,7 +282,7 @@ impl CompileError {
                 "expected a comma between struct fields"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructRepresentation) => {
-                "expected `C`, `align(N)`, `packed`, or `packed(N)` in the supported repr attribute"
+                "expected `C`, `align(N)`, `packed`, `packed(N)`, or `u8` in the supported repr attribute"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidRepresentationAlignment) => {
                 "expected an unsuffixed power-of-two alignment from 1 to 2^29"

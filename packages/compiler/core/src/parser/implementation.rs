@@ -2,7 +2,7 @@ use crate::{
     ExpressionError, ExpressionParser, ExpressionTree, LexError, Lexer, Span, Token, TokenKind,
 };
 
-const MAX_DELIMITER_DEPTH: usize = 64;
+pub(crate) const MAX_DELIMITER_DEPTH: usize = 64;
 const MAX_LOOP_ASSIGNMENTS: usize = 4;
 pub const MAX_LOOP_OPERATIONS: usize = 8;
 pub const MAX_CONDITIONAL_LOOP_ACTIONS: usize = 4;
@@ -1282,37 +1282,91 @@ pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
     (name.text != "_").then_some((name.text, qualified))
 }
 
-pub(crate) fn flat_array_type(text: &str) -> Option<(&str, u128)> {
+pub(crate) fn is_unit_type(text: &str) -> bool {
     let mut tokens = Lexer::new(text);
-    if tokens.next_token().ok()??.kind != TokenKind::OpenBracket {
+    matches!(tokens.next_token(), Ok(Some(token)) if token.kind == TokenKind::OpenParen)
+        && matches!(tokens.next_token(), Ok(Some(token)) if token.kind == TokenKind::CloseParen)
+        && matches!(tokens.next_token(), Ok(None))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FixedArrayType<'source> {
+    pub(crate) element: &'source str,
+    lengths: &'source str,
+    dimensions: usize,
+}
+
+impl FixedArrayType<'_> {
+    pub(crate) fn byte_size(self, element_size: u128, pointer_bits: u8) -> Option<u128> {
+        let mut tokens = Lexer::new(self.lengths);
+        let mut size = element_size;
+        // Dimensions close from the innermost array to the outermost.
+        for _ in 0..self.dimensions {
+            if tokens.next_token().ok()??.kind != TokenKind::Semicolon {
+                return None;
+            }
+            let token = tokens.next_token().ok()??;
+            if token.kind != TokenKind::Integer {
+                return None;
+            }
+            let length = crate::expression::decode_integer(token).ok()?;
+            if length.suffix.is_some_and(|suffix| suffix != "usize")
+                || tokens.next_token().ok()??.kind != TokenKind::CloseBracket
+            {
+                return None;
+            }
+            size = crate::expression::array_byte_size(size, length.value, pointer_bits)?;
+        }
+        tokens.next_token().ok()?.is_none().then_some(size)
+    }
+}
+
+pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
+    let mut tokens = Lexer::new(text);
+    let mut dimensions = 0;
+    let first = loop {
+        let token = tokens.next_token().ok()??;
+        if token.kind != TokenKind::OpenBracket {
+            break token;
+        }
+        if dimensions == MAX_DELIMITER_DEPTH {
+            return None;
+        }
+        dimensions += 1;
+    };
+    if dimensions == 0 {
         return None;
     }
-    let first = tokens.next_token().ok()??;
     let mut separator = tokens.next_token().ok()??;
-    let end = if separator.kind == TokenKind::PathSeparator {
-        let member = tokens.next_token().ok()??;
-        separator = tokens.next_token().ok()??;
-        member.span.end
-    } else {
-        first.span.end
+    let end = match (first.kind, separator.kind) {
+        (TokenKind::OpenParen, TokenKind::CloseParen) => {
+            let end = separator.span.end;
+            separator = tokens.next_token().ok()??;
+            end
+        }
+        (_, TokenKind::PathSeparator) => {
+            let member = tokens.next_token().ok()??;
+            separator = tokens.next_token().ok()??;
+            member.span.end
+        }
+        _ => first.span.end,
     };
     if separator.kind != TokenKind::Semicolon {
         return None;
     }
     let element = text.get(first.span.start..end)?;
-    flat_type_name(element)?;
-    let length = tokens.next_token().ok()??;
-    if length.kind != TokenKind::Integer {
+    if flat_type_name(element).is_none() && !is_unit_type(element) {
         return None;
     }
-    let length = crate::expression::decode_integer(length).ok()?;
-    if length.suffix.is_some_and(|suffix| suffix != "usize")
-        || tokens.next_token().ok()??.kind != TokenKind::CloseBracket
-        || tokens.next_token().ok()?.is_some()
-    {
-        return None;
-    }
-    Some((element, length.value))
+    let lengths = text.get(separator.span.start..)?;
+    Some(FixedArrayType { element, lengths, dimensions })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EnumDeclaration<'source> {
+    pub public: bool,
+    pub name: &'source str,
+    pub name_span: Span,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1320,6 +1374,7 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
     UseAlias(UseAlias<'source>),
     TypeAlias(TypeAlias<'source>),
     Struct(StructDeclaration<'source>),
+    Enum(EnumDeclaration<'source>),
     Function(Function<'source, MAX_PARAMETERS>),
     Const(ConstItem<'source>),
     Static(ConstItem<'source>),
@@ -1385,6 +1440,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         self.items().iter().position(|item| match item {
             Some(Item::TypeAlias(alias)) => alias.name == name,
             Some(Item::Struct(declaration)) => declaration.name == name,
+            Some(Item::Enum(declaration)) => declaration.name == name,
             _ => false,
         })
     }
@@ -1498,6 +1554,15 @@ pub enum ParseErrorKind {
     DuplicateStructField,
     TooManyStructFields,
     ExpectedEnumBody,
+    EnumRepresentationRequiresEnum,
+    ConflictingEnumRepresentation,
+    EmptyRepresentedEnum,
+    ExpectedEnumVariantName,
+    ExpectedEnumVariantSeparator,
+    InvalidEnumDiscriminant,
+    DuplicateEnumVariant,
+    DuplicateEnumDiscriminant,
+    EnumDiscriminantOverflow,
     UnsupportedStructDeclaration,
     UnsupportedEnumDeclaration,
     UnsupportedUsePath,
@@ -1568,8 +1633,23 @@ impl ParseErrorKind {
                 "the experimental MRML compiler supports non-generic struct declarations with ordinary type names",
             ),
             Self::UnsupportedEnumDeclaration => Some(
-                "enum declarations are unsupported by the experimental MRML compiler. Use the upstream Rust compiler for this source",
+                "the experimental MRML compiler supports fieldless enums with repr(u8). Use the upstream Rust compiler for this source",
             ),
+            Self::EnumRepresentationRequiresEnum => Some("repr(u8) requires an enum declaration"),
+            Self::ConflictingEnumRepresentation => Some(
+                "the supported repr(u8) enum requires a single representation",
+            ),
+            Self::EmptyRepresentedEnum => Some("repr(u8) requires at least one enum variant"),
+            Self::ExpectedEnumVariantName => Some("expected a name for the enum variant"),
+            Self::ExpectedEnumVariantSeparator => Some(
+                "expected a comma after a unit enum variant",
+            ),
+            Self::InvalidEnumDiscriminant => Some(
+                "expected an unsuffixed or u8 integer from 0 to 255",
+            ),
+            Self::DuplicateEnumVariant => Some("enum variant name already declared"),
+            Self::DuplicateEnumDiscriminant => Some("enum discriminant already assigned"),
+            Self::EnumDiscriminantOverflow => Some("implicit enum discriminant would exceed 255"),
             _ => None,
         }
     }
@@ -1592,6 +1672,7 @@ struct ItemAttributes<'source> {
     c_repr: bool,
     repr_align: Option<u32>,
     repr_pack: Option<u32>,
+    repr_enum_u8: bool,
 }
 
 fn export_name_literal(token: Token<'_>) -> Option<&str> {
@@ -4105,7 +4186,7 @@ impl<'source> Parser<'source> {
         Ok(value)
     }
 
-    fn struct_representation(
+    fn item_representation(
         &mut self,
         attribute: Token<'source>,
         attributes: &mut ItemAttributes<'source>,
@@ -4115,6 +4196,7 @@ impl<'source> Parser<'source> {
             let hint = self.take()?;
             match hint.and_then(Token::identifier).map(|hint| hint.text) {
                 Some("C") if !attributes.c_repr => attributes.c_repr = true,
+                Some("u8") => attributes.repr_enum_u8 = true,
                 Some("align") => {
                     let alignment = self.representation_alignment()?;
                     attributes.repr_align = Some(attributes.repr_align.unwrap_or(1).max(alignment));
@@ -4137,6 +4219,13 @@ impl<'source> Parser<'source> {
                     attributes.repr_pack = Some(alignment);
                 }
                 _ => return Err(self.error(ParseErrorKind::ExpectedStructRepresentation, hint)),
+            }
+            if attributes.repr_enum_u8
+                && (attributes.c_repr
+                    || attributes.repr_align.is_some()
+                    || attributes.repr_pack.is_some())
+            {
+                return Err(self.error(ParseErrorKind::ConflictingEnumRepresentation, hint));
             }
             if attributes.repr_align.is_some() && attributes.repr_pack.is_some() {
                 return Err(self.error(
@@ -4195,7 +4284,7 @@ impl<'source> Parser<'source> {
                 )?;
                 attributes.export_abi = Some(FunctionAbi::MrmlV1);
             } else if namespace.text == "repr" {
-                self.struct_representation(namespace, &mut attributes)?;
+                self.item_representation(namespace, &mut attributes)?;
             } else if namespace.text == "inline" {
                 if self.take_text("(")?.is_some() {
                     let mode = self.take()?;
@@ -4279,7 +4368,10 @@ impl<'source> Parser<'source> {
         }
         let target = self.type_until(&[TokenKind::Semicolon])?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
-        if flat_type_name(target.text).is_none() {
+        if flat_type_name(target.text).is_none()
+            && !is_unit_type(target.text)
+            && fixed_array_type(target.text).is_none()
+        {
             return Err(ParseError {
                 kind: ParseErrorKind::UnsupportedScalarTypeAlias,
                 span: target.span,
@@ -4882,6 +4974,62 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    fn enum_discriminant(&mut self) -> Result<u8, ParseError> {
+        let token = self.take()?;
+        token
+            .filter(|token| token.kind == TokenKind::Integer)
+            .and_then(|token| crate::expression::decode_integer(token).ok())
+            .filter(|literal| literal.suffix.is_none_or(|suffix| suffix == "u8"))
+            .and_then(|literal| u8::try_from(literal.value).ok())
+            .ok_or_else(|| self.error(ParseErrorKind::InvalidEnumDiscriminant, token))
+    }
+
+    fn u8_enum_declaration(&mut self, public: bool) -> Result<EnumDeclaration<'source>, ParseError> {
+        let name = self.take()?;
+        let name = name.and_then(Token::value_identifier)
+            .filter(|token| token.text != "_" && !is_primitive_type_name(token.text))
+            .ok_or_else(|| self.error(ParseErrorKind::ExpectedEnumName, name))?;
+        self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedEnumBody)?;
+        if let Some(close) = self.take_text("}")? {
+            return Err(self.error(ParseErrorKind::EmptyRepresentedEnum, Some(close)));
+        }
+
+        let mut names = [None; 256];
+        let mut previous: Option<u8> = None;
+        loop {
+            let variant = self.take()?;
+            let variant = variant.and_then(Token::value_identifier)
+                .filter(|token| token.text != "_")
+                .ok_or_else(|| self.error(ParseErrorKind::ExpectedEnumVariantName, variant))?;
+            if names.contains(&Some(variant.text)) {
+                return Err(self.error(ParseErrorKind::DuplicateEnumVariant, Some(variant)));
+            }
+            let value = if self.take_text("=")?.is_some() {
+                self.enum_discriminant()?
+            } else if let Some(previous) = previous {
+                previous.checked_add(1).ok_or_else(|| {
+                    self.error(ParseErrorKind::EnumDiscriminantOverflow, Some(variant))
+                })?
+            } else {
+                0
+            };
+            let slot = &mut names[usize::from(value)];
+            if slot.is_some() {
+                return Err(self.error(ParseErrorKind::DuplicateEnumDiscriminant, Some(variant)));
+            }
+            *slot = Some(variant.text);
+            previous = Some(value);
+            if self.take_text("}")?.is_some() {
+                break;
+            }
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedEnumVariantSeparator)?;
+            if self.take_text("}")?.is_some() {
+                break;
+            }
+        }
+        Ok(EnumDeclaration { public, name: name.text, name_span: name.span })
+    }
+
     fn aggregate_declaration(
         &mut self,
         keyword: Token<'source>,
@@ -5055,18 +5203,21 @@ impl<'source> Parser<'source> {
                 c_repr,
                 repr_align,
                 repr_pack,
+                repr_enum_u8,
             } = self.item_attributes()?;
             let visibility = self.visibility()?;
             // Only unqualified pub satisfies the public export checks.
             let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
-            if let Some(representation) = representation
-                && !keyword.is_some_and(|token| token.text == "struct")
-            {
-                return Err(self.error(
-                    ParseErrorKind::RepresentationRequiresStruct,
-                    Some(representation),
-                ));
+            if let Some(representation) = representation {
+                let (required, error) = if repr_enum_u8 {
+                    ("enum", ParseErrorKind::EnumRepresentationRequiresEnum)
+                } else {
+                    ("struct", ParseErrorKind::RepresentationRequiresStruct)
+                };
+                if !keyword.is_some_and(|token| token.text == required) {
+                    return Err(self.error(error, Some(representation)));
+                }
             }
             if let Some(hint) = inline_hint
                 && keyword.is_some_and(|token| {
@@ -5095,9 +5246,14 @@ impl<'source> Parser<'source> {
                 && !naked
                 && export_abi.is_none()
             {
-                let declaration =
-                    self.aggregate_declaration(keyword, public, c_repr, repr_align, repr_pack)?;
-                module.items[module.item_count] = Some(Item::Struct(declaration));
+                let declaration = if repr_enum_u8 {
+                    Item::Enum(self.u8_enum_declaration(public)?)
+                } else {
+                    Item::Struct(
+                        self.aggregate_declaration(keyword, public, c_repr, repr_align, repr_pack)?,
+                    )
+                };
+                module.items[module.item_count] = Some(declaration);
                 module.item_count += 1;
                 continue;
             }

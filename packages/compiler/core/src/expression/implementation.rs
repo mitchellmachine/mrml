@@ -2511,12 +2511,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))
     }
 
-    fn integer_array_layout_operand(&mut self) -> Result<TypeLayoutOperand<'source>, ExpressionError> {
-        let element = self.take()?;
-        let integer_type = element
-            .and_then(Token::identifier)
-            .and_then(|token| IntegerType::from_name(token.text))
-            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, element))?;
+    fn array_layout_length(&mut self) -> Result<(u128, Token<'source>), ExpressionError> {
         self.expect_layout_token(";")?;
         let length = self.take()?;
         let token = length
@@ -2526,13 +2521,51 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         if length.suffix.is_some_and(|suffix| suffix != "usize") {
             return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
         }
-        self.expect_layout_token("]")?;
-        Ok(TypeLayoutOperand::Integer(
-            integer_type,
-            IntegerAssociatedConstant::ArraySizeOf {
-                elements: length.value,
-            },
-        ))
+        Ok((length.value, self.expect_layout_token("]")?))
+    }
+
+    fn array_layout_operand(
+        &mut self,
+        opening: Token<'source>,
+    ) -> Result<TypeLayoutOperand<'source>, ExpressionError> {
+        let mut dimensions = 1;
+        let element = loop {
+            let token = self
+                .take()?
+                .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, None))?;
+            if token.kind != TokenKind::OpenBracket {
+                break token;
+            }
+            if dimensions == crate::parser::MAX_DELIMITER_DEPTH {
+                return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(token)));
+            }
+            dimensions += 1;
+        };
+        if element.kind == TokenKind::OpenParen {
+            self.expect_layout_token(")")?;
+        } else {
+            self.layout_type_name(element)?;
+        }
+        let (mut length, mut close) = self.array_layout_length()?;
+        for _ in 1..dimensions {
+            (length, close) = self.array_layout_length()?;
+        }
+        if dimensions == 1
+            && let Some(integer_type) = element
+                .identifier()
+                .and_then(|name| IntegerType::from_name(name.text))
+        {
+            return Ok(TypeLayoutOperand::Integer(
+                integer_type,
+                IntegerAssociatedConstant::ArraySizeOf { elements: length },
+            ));
+        }
+        let span = Span { start: opening.span.start, end: close.span.end };
+        let text = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        Ok(TypeLayoutOperand::Named(crate::TypeRef { text, span }))
     }
 
     fn layout_type_name(
@@ -2643,7 +2676,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let ty = self.take()?;
         let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
         let operand = match token.kind {
-            TokenKind::OpenBracket => self.integer_array_layout_operand()?,
+            TokenKind::OpenBracket => self.array_layout_operand(token)?,
             TokenKind::OpenParen => {
                 self.expect_layout_token(")")?;
                 TypeLayoutOperand::Fixed { name: "()", size: 0 }

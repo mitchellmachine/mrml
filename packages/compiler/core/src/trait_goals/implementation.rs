@@ -647,6 +647,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     definition,
                     declaration.name_span,
                 ),
+                Some(definition @ Item::Enum(declaration)) => (
+                    declaration.name,
+                    declaration.name_span,
+                    definition,
+                    declaration.name_span,
+                ),
                 Some(definition @ Item::TypeAlias(alias)) => {
                     (alias.name, alias.name_span, definition, alias.target.span)
                 }
@@ -664,6 +670,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
             };
             let target = match definition {
                 Item::Struct(declaration) => declaration.name,
+                Item::Enum(declaration) => declaration.name,
                 Item::TypeAlias(alias) => crate::semantics::resolve_module_type_name(
                     module,
                     alias.target.text,
@@ -875,7 +882,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 | Item::Static(_)
                 | Item::UseAlias(_)
                 | Item::TypeAlias(_)
-                | Item::Struct(_) => {}
+                | Item::Struct(_)
+                | Item::Enum(_) => {}
             }
         }
         let mut implementation_count = 0u32;

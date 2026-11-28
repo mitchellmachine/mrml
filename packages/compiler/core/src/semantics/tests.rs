@@ -2045,6 +2045,117 @@ mod tests {
     }
 
     #[test]
+    fn array_layout_queries_resolve_scalar_aliases_and_struct_elements() {
+        let module = Parser::new(concat!(
+            "#[repr(C, packed)] struct Header(u8, u32); ",
+            "#[repr(align(4096))] struct Marker; ",
+            "type Word = u16; ",
+            "const WORDS: usize = core::mem::size_of::<[self::Word; 3usize]>(); ",
+            "const HEADERS: usize = ::core::mem::size_of::<[Header; 2]>(); ",
+            "const MARKER: usize = core::mem::align_of::<[Marker; 0]>(); ",
+            "const TEXT: usize = core::mem::size_of::<[char; 3]>();",
+        ))
+        .parse_module::<7, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 8, 7, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("WORDS"), Some(6));
+        assert_eq!(values.resolve("HEADERS"), Some(10));
+        assert_eq!(values.resolve("MARKER"), Some(4096));
+        assert_eq!(values.resolve("TEXT"), Some(12));
+
+        const INVALID: &str =
+            "const SIZE: usize = core::mem::size_of::<[Missing; 0]>();";
+        let module = Parser::new(INVALID).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "[Missing; 0]");
+    }
+
+    #[test]
+    fn nested_fixed_arrays_check_each_dimension_and_support_unit_elements() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] struct Cell(u8, u32); ",
+            "#[repr(C)] struct Grid { prefix: u8, unit: ( /* empty */ ), cells: [[Cell; 2]; 3] } ",
+            "const SIZE: usize = core::mem::size_of::<Grid>(); ",
+            "const CELLS: usize = core::mem::offset_of!(Grid, cells); ",
+            "const UNIT_ARRAY: usize = ::core::mem::size_of::<[[(); 2]; 3]>(); ",
+            "const UNIT_ALIGN: usize = core::mem::align_of::<[[(); 2]; 0]>();",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(52));
+        assert_eq!(values.resolve("CELLS"), Some(4));
+        assert_eq!(values.resolve("UNIT_ARRAY"), Some(0));
+        assert_eq!(values.resolve("UNIT_ALIGN"), Some(1));
+
+        const INVALID: &str =
+            "const SIZE: usize = core::mem::size_of::<[[u64; 1152921504606846976]; 0]>();";
+        let module = Parser::new(INVALID).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "[[u64; 1152921504606846976]; 0]");
+    }
+
+    #[test]
+    fn array_type_aliases_keep_layouts_and_reject_recursive_expansion() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] struct Cell(u8, u32); ",
+            "type Row = [Cell; 2]; type Matrix = [Row; 2]; ",
+            "type Glyph = char; type Empty = (); ",
+            "#[repr(C)] struct Grid { tag: u8, empty: Empty, cells: Matrix, glyph: Glyph } ",
+            "const SIZE: usize = core::mem::size_of::<Grid>(); ",
+            "const CELLS: usize = core::mem::offset_of!(Grid, cells); ",
+            "const GLYPHS: usize = ::core::mem::size_of::<[Glyph; 2]>();",
+        ))
+        .parse_module::<9, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 8, 9, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(40));
+        assert_eq!(values.resolve("CELLS"), Some(4));
+        assert_eq!(values.resolve("GLYPHS"), Some(8));
+
+        let portable = Parser::new(concat!(
+            "type Row = [usize; 3]; type Grid = [Row; 2]; ",
+            "const SIZE: usize = ::core::mem::size_of::<Grid>();",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 8, 3, 1>(&portable, TargetLayout::new(16).unwrap())
+            .unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(12));
+
+        const RECURSIVE: &str = "type Table = [Row; 0]; type Row = Table;";
+        let module = Parser::new(RECURSIVE).parse_module::<2, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::CyclicTypeAlias);
+        assert_eq!(&RECURSIVE[error.span.start..error.span.end], "[Row; 0]");
+    }
+
+    #[test]
+    fn fieldless_repr_u8_enum_keeps_layout_through_aliases_and_fields() {
+        let module = Parser::new(concat!(
+            "#[repr(u8)] enum Mode { Low = 3, High, Idle = 1 } ",
+            "use self::Mode as Signal; ",
+            "#[repr(C)] struct Record { tag: u8, mode: Signal, words: [Signal; 2], tail: u16 } ",
+            "const SIZE: usize = ::core::mem::size_of::<Record>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<Signal>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Record, tail);",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 8, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(6));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(1));
+        assert_eq!(values.resolve("OFFSET"), Some(4));
+
+        const DUPLICATE: &str = "#[repr(u8)] enum Mode { Low = 3, High, Again = 4 }";
+        let error = Parser::new(DUPLICATE).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::DuplicateEnumDiscriminant);
+        assert_eq!(&DUPLICATE[error.span.start..error.span.end], "Again");
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",

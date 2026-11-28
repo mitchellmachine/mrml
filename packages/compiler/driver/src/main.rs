@@ -3305,7 +3305,7 @@ mod tests {
         assert!(
             error
                 .as_str()
-                .starts_with("colors.rs:2:13: enum declarations are unsupported")
+                .starts_with("colors.rs:2:13: the experimental MRML compiler supports fieldless enums")
         );
         assert!(error.as_str().contains("Use the upstream Rust compiler"));
         assert!(error.as_str().ends_with("at bytes 23..33"));

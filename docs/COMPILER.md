@@ -210,9 +210,16 @@ and runtime construction remain outside this subset.
 Both `core::mem::size_of::<T>()` and `::core::mem::size_of::<T>()` yield
 a byte size as `usize` for primitive integers, `bool`, `char`, and the unit type
 `()`. Pointer-sized integer queries use the target pointer width.
-The same form accepts an array of primitive integers with an unsuffixed
-or `usize` length literal. The result is the element size times the
-length, checked against the target's maximum object size.
+The same form accepts arrays of supported scalar, unit, and local struct
+types. Each dimension has an unsuffixed or `usize` length literal. Each
+intermediate size is checked against the target's maximum object size.
+Local type aliases can name arrays, including arrays of other aliases, and
+preserve those layouts in queries and struct fields. The compiler diagnoses
+alias cycles even when an array in the cycle has length zero.
+A fieldless enum with `#[repr(u8)]` contributes a named type with one-byte
+size and alignment. Its unit variants may use explicit u8 literals or
+implicit successors. The parser rejects duplicate variant names or
+discriminants, empty represented enums, and overflowing discriminants.
 Constant initializers and ordinary native expressions use the same value
 and result type. A type argument can name a local alias of a supported
 integer or Boolean type, or a zero-field struct, including imported names.
@@ -224,7 +231,7 @@ path still selects the external crate. On the native x86-64 targets,
 Supported fields include integers, `bool`, `char`, empty structs, and other
 `#[repr(C)]` structs in the local module. Type aliases preserve these layouts.
 Both path forms of `align_of::<T>()` return the hosted x86-64 ABI alignment
-as `usize`. An integer array keeps its element alignment even at length zero.
+as `usize`. An array keeps its element alignment even at length zero.
 The relative and absolute forms of `core::mem::offset_of!` return `usize`
 offsets for named fields and canonical tuple indices in supported
 `#[repr(C)]` structs. A field path can reach into nested C structs.
@@ -232,9 +239,10 @@ offsets for named fields and canonical tuple indices in supported
 zero-field structs. The compiler combines split or repeated alignment
 hints by taking the largest value. The hint affects trailing padding and
 the placement of a struct used as a field.
-A struct field can have an array type with a literal `usize` length and
-a supported scalar or local struct element type. The C layout uses the
-element's padded size as its stride and preserves its alignment at length zero.
+A struct field can have unit type or an array type with literal
+`usize` lengths and a supported scalar, unit, or local struct element type.
+The C layout uses the element's padded size as its stride and preserves its
+alignment at length zero.
 On C layouts, `repr(packed)` caps field alignment at one byte and
 `repr(packed(N))` caps it at `N`. Field sizes retain their natural
 padding, including the stride of an array field. The compiler diagnoses
