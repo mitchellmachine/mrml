@@ -2495,6 +2495,41 @@ mod tests {
     }
 
     #[test]
+    fn boot_remapper_read_plan_requires_exact_independently_classified_pages() {
+        use crate::{MemoryMap, arch::x86_64::{BootVtdReadPlan, PagePermissions, PlatformMmioError, VirtAddr}};
+
+        let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
+        let dmar = DmarTopology::<2, 2>::parse(&routing_dmar()).unwrap();
+        let inventory = dmar.boot_vtd_inventory(&mcfg, host_arena(0x20_0000, 1)).unwrap();
+        let mmio = |start, kind| MemoryRegion::new(PhysAddr::new(start).unwrap(), 1, kind).unwrap();
+        let first = mmio(0xfed9_0000, MemoryKind::Mmio);
+        let second = mmio(0xfeda_0000, MemoryKind::Mmio);
+        let regions = [first, second];
+        let memory = MemoryMap::new(&regions).unwrap();
+        let start = VirtAddr::new(0xffff_9000_0000_0000).unwrap();
+        let plan = BootVtdReadPlan::<2>::new(&inventory, &memory, start).unwrap();
+        assert!(plan.mappings().enumerate().all(|(i, (segment, entry))| {
+            segment == 0 && entry.physical_start() == regions[i].start()
+                && entry.virtual_start().get() == start.get() + i as u64 * PAGE_SIZE
+                && entry.pages() == 1 && entry.permissions() == PagePermissions::KERNEL_MMIO_READ
+        }));
+        assert_eq!(plan.mappings().count(), 2);
+        assert_eq!(BootVtdReadPlan::<1>::new(&inventory, &memory, start).unwrap_err(), PlatformMmioError::ManifestFull);
+        for regions in [
+            [first, mmio(0xfeda_0000, MemoryKind::Reserved)],
+            [first, mmio(0xfeda_1000, MemoryKind::Mmio)],
+            [mmio(0xfed9_0000, MemoryKind::Free), second],
+        ] {
+            let memory = MemoryMap::new(&regions).unwrap();
+            assert_eq!(BootVtdReadPlan::<2>::new(&inventory, &memory, start).unwrap_err(), PlatformMmioError::OutsideFirmwareMmio);
+        }
+        for address in [0x8000_0000, 0xffff_907f_ffff_f000] {
+            let start = VirtAddr::new(address).unwrap();
+            assert_eq!(BootVtdReadPlan::<2>::new(&inventory, &memory, start).unwrap_err(), PlatformMmioError::InvalidRange);
+        }
+    }
+
+    #[test]
     fn boot_inventory_rejects_conflicting_apertures_outside_the_host_arena() {
         use BootVtdInventoryError::ApertureOverlap;
 
