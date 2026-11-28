@@ -814,13 +814,9 @@ fn check_scalar_constant_types<
             ExprKind::IntegerAssociatedConstant {
                 integer_type,
                 constant,
-            } => {
-                let ty = match constant {
-                    crate::expression::IntegerAssociatedConstant::Bits => IntegerType::U32,
-                    _ => integer_type,
-                };
-                Some(ScalarConstantType::Integer(Some(ty)))
-            }
+            } => Some(ScalarConstantType::Integer(Some(
+                constant.result_type(integer_type),
+            ))),
             ExprKind::Unary { operator, operand } => type_of(operand).filter(|ty| {
                 matches!(ty, ScalarConstantType::Integer(_))
                     || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
@@ -5010,13 +5006,7 @@ fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usize>(
         ExprKind::IntegerAssociatedConstant {
             integer_type,
             constant,
-        } => Some(
-            if constant == crate::expression::IntegerAssociatedConstant::Bits {
-                crate::IntegerType::U32
-            } else {
-                integer_type
-            },
-        ),
+        } => Some(constant.result_type(integer_type)),
         ExprKind::IntegerWrappingShift { base, .. } => {
             expression_integer_type(tree, base, constants)
         }
@@ -5827,29 +5817,12 @@ fn integer_associated_constant_value(
     expected_type: crate::IntegerType,
     target: TargetLayout,
 ) -> Result<u128, ConstEvalError> {
-    let bits = integer_type
-        .bits(target.pointer_bits())
-        .ok_or(ConstEvalError::InvalidCast)?;
-    let result_type = if constant == crate::expression::IntegerAssociatedConstant::Bits {
-        crate::IntegerType::U32
-    } else {
-        integer_type
-    };
-    if expected_type != result_type {
+    if expected_type != constant.result_type(integer_type) {
         return Err(ConstEvalError::InvalidCast);
     }
-    let mask = signed_mask(bits);
-    Ok(match constant {
-        crate::expression::IntegerAssociatedConstant::Minimum if integer_type.is_signed() => {
-            1u128 << (bits - 1)
-        }
-        crate::expression::IntegerAssociatedConstant::Minimum => 0,
-        crate::expression::IntegerAssociatedConstant::Maximum if integer_type.is_signed() => {
-            mask >> 1
-        }
-        crate::expression::IntegerAssociatedConstant::Maximum => mask,
-        crate::expression::IntegerAssociatedConstant::Bits => u128::from(bits),
-    })
+    constant
+        .value(integer_type, target.pointer_bits())
+        .ok_or(ConstEvalError::InvalidCast)
 }
 
 fn maximum_unsigned_value(ty: &str, target: TargetLayout) -> u128 {
