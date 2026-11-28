@@ -270,6 +270,10 @@ It retains a bounded slice of section records rather than recomputing each
 record's byte range. Image limits, overlap, page permissions, entry points
 and relocations are still checked. This brings the same normal release to
 23,965 executable bytes and a 35,328-byte PE, with writable data unchanged.
+Reading the data directories and relocation block headers as complete
+records trims this to 23,901 executable bytes. Each referenced directory
+still has to fit inside the declared optional header; the existing
+relocation limits and checks still apply. The PE file size is unchanged.
 
 The next boundary now has a tested owner selection record for exactly one
 release manifest and one measured service image. Its fixed 152-byte format
