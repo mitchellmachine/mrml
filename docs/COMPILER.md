@@ -2581,7 +2581,10 @@ declared types produce an error.
 A module constant initializer evaluated through integer IR checks its result
 against the declared integer type when the value already has an integer or
 Boolean type. An explicit cast can supply the declared result type. Matching
-typed results retain their existing bit representation.
+typed results retain their existing bit representation. Character literals
+carry their `char` type through IR evaluation. Character comparisons use
+Unicode scalar ordering, and an integer initializer can use a character
+through an explicit cast. Byte literals carry `u8`.
 
 ### Typed integer comparisons in constant IR
 
