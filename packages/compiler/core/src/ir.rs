@@ -16,6 +16,7 @@ pub enum Instruction<'source> {
     PushCharacter(char),
     PushTypedInteger(u128, IntegerType),
     LoadConstant(&'source str),
+    LoadTypeSize(&'source str),
     CallConstant(&'source str, usize),
     Unary(UnaryOperator),
     NegateUnsuffixedLiteral,
@@ -228,6 +229,13 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         expected_type: Option<IntegerType>,
         require_result_type: bool,
     ) -> Result<u128, ExecutionError> {
+        for instruction in self.instructions().iter().flatten() {
+            if let Instruction::LoadTypeSize(name) = instruction
+                && resolver.resolve_type_size(name, self.pointer_bits).is_none()
+            {
+                return Err(ExecutionError::UnknownConstant);
+            }
+        }
         let mut stack = [StackValue::from(0u128); MAX_STACK];
         let mut stack_len = 0usize;
         let mut program_counter = 0usize;
@@ -246,6 +254,16 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                             bits,
                             ty: StackType::Integer(ty),
                         },
+                    )?;
+                }
+                Instruction::LoadTypeSize(name) => {
+                    let bits = resolver
+                        .resolve_type_size(name, self.pointer_bits)
+                        .ok_or(ExecutionError::UnknownConstant)?;
+                    push(
+                        &mut stack,
+                        &mut stack_len,
+                        StackValue { bits, ty: StackType::Integer(IntegerType::Usize) },
                     )?;
                 }
                 Instruction::LoadConstant(name) => {
@@ -823,6 +841,9 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                     })?;
                 let ty = constant.result_type(integer_type);
                 self.push(Instruction::PushTypedInteger(value, ty), expression.span)?;
+            }
+            ExprKind::NamedTypeSize { ty } => {
+                self.push(Instruction::LoadTypeSize(ty.text), ty.span)?;
             }
             ExprKind::Array { .. }
             | ExprKind::ArrayRepeat { .. }

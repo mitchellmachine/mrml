@@ -798,6 +798,9 @@ pub enum ExprKind<'source> {
         integer_type: IntegerType,
         constant: IntegerAssociatedConstant,
     },
+    NamedTypeSize {
+        ty: crate::TypeRef<'source>,
+    },
     IntegerWrappingShift {
         base: ExprId,
         distance: ExprId,
@@ -1285,6 +1288,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             | ExprKind::IntegerFromBytes { .. }
             | ExprKind::IntegerToBytes { .. }
             | ExprKind::IntegerAssociatedConstant { .. }
+            | ExprKind::NamedTypeSize { .. }
             | ExprKind::IntegerWrappingShift { .. }
             | ExprKind::IntegerWrappingPower { .. }
             | ExprKind::IntegerBitTransform { .. }
@@ -1618,7 +1622,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             ExprKind::IntegerEndianFrom { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerFromBytes { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerToBytes { .. } => Err(ConstEvalError::InvalidExpressionTree),
-            ExprKind::IntegerAssociatedConstant { .. } => {
+            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::NamedTypeSize { .. } => {
                 Err(ConstEvalError::InvalidExpressionTree)
             }
             ExprKind::IntegerWrappingShift { .. } => Err(ConstEvalError::InvalidExpressionTree),
@@ -1980,6 +1984,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 integer_type,
                 constant,
             } => Some(constant.result_type(integer_type)),
+            ExprKind::NamedTypeSize { .. } => Some(IntegerType::Usize),
             ExprKind::Unary { operand, .. }
             | ExprKind::InlineConst { operand }
             | ExprKind::UnsafeBlock { operand }
@@ -1996,6 +2001,10 @@ pub trait ConstantResolver {
     fn resolve(&self, name: &str) -> Option<u128>;
 
     fn resolve_type(&self, _: &str) -> Option<IntegerType> {
+        None
+    }
+
+    fn resolve_type_size(&self, _: &str, _: u8) -> Option<u128> {
         None
     }
 
@@ -2453,6 +2462,30 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         })
     }
 
+    fn named_type_size(&mut self, first: Token<'source>) -> Result<ExprKind<'source>, ExpressionError> {
+        let member = if matches!(first.text, "self" | "crate") {
+            self.expect_size_of_token("::")?;
+            self.take()?
+        } else {
+            Some(first)
+        };
+        let name = member
+            .and_then(Token::value_identifier)
+            .filter(|name| name.text != "_")
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, member))?;
+        let span = Span {
+            start: first.span.start,
+            end: name.span.end,
+        };
+        let text = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        Ok(ExprKind::NamedTypeSize {
+            ty: crate::TypeRef { text, span },
+        })
+    }
+
     fn absolute_size_of(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
         for text in ["core", "::", "mem", "::", "size_of", "::", "<"] {
             self.expect_size_of_token(text)?;
@@ -2468,19 +2501,19 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             self.expect_size_of_token(")")?;
             usize_literal(0)
         } else {
-            let name = ty
-                .and_then(Token::identifier)
+            let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
+            let name = token
+                .identifier()
                 .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
             match name.text {
                 "bool" => usize_literal(1),
                 "char" => usize_literal(4),
-                name => {
-                    let integer_type = IntegerType::from_name(name)
-                        .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
-                    ExprKind::IntegerAssociatedConstant {
+                name => match IntegerType::from_name(name) {
+                    Some(integer_type) => ExprKind::IntegerAssociatedConstant {
                         integer_type,
                         constant: IntegerAssociatedConstant::SizeOf,
-                    }
+                    },
+                    None => self.named_type_size(token)?,
                 }
             }
         };
@@ -3624,7 +3657,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             ExprKind::IntegerToBytes { base, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
             }
-            ExprKind::IntegerAssociatedConstant { .. } => {}
+            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::NamedTypeSize { .. } => {}
             ExprKind::IntegerWrappingShift { base, distance, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
                 self.substitute_identifier(distance, name, replacement, depth + 1)?;
