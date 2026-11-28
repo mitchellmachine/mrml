@@ -58,7 +58,7 @@ pub use local_apic::{
 pub use page_table::{
     AccountedPageTableStoreError, AccountedPreallocatedPageTableStore, ActiveLeaf,
     ActiveMappingRevocationError, ActivePageTables, ActiveServiceMappingRevoker, ActiveUserBuffer,
-    BootDmaInstallError, InactivePageTableMappingBackend, InactivePageTableMappingError,
+    BootDmaInstallError, DetachedBootEcamBranch, InactivePageTableMappingBackend, InactivePageTableMappingError,
     InitializedBootDma, InstalledBootDma, PageTableBuildError,
     PageTableBuilder, PageTableStore, PreallocatedPageTableStore,
 };

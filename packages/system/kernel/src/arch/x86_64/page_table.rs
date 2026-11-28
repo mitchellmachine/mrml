@@ -1,7 +1,7 @@
 use core::arch::asm;
 
 use super::{
-    ADDRESS_MASK, Mapping, PageError, PagePermissions, PageTableEntry, PassivePciPage, UserBufferAccess,
+    ADDRESS_MASK, BootEcamReadPlan, Mapping, PageError, PagePermissions, PageTableEntry, PassivePciPage, UserBufferAccess,
     UserBufferError, VirtAddr,
 };
 use crate::{
@@ -378,6 +378,29 @@ pub struct PageTableBuilder<S> {
     root: PhysAddr,
 }
 
+/// An unlinked ECAM subtree built in the caller's page-table store. This
+/// descriptor neither publishes the branch nor confers register authority.
+#[derive(Debug, Eq, PartialEq)]
+pub struct DetachedBootEcamBranch {
+    parent: PhysAddr,
+    slot: usize,
+    pdpt: PhysAddr,
+}
+
+impl DetachedBootEcamBranch {
+    pub const fn parent(&self) -> PhysAddr {
+        self.parent
+    }
+
+    pub const fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub const fn pdpt(&self) -> PhysAddr {
+        self.pdpt
+    }
+}
+
 impl<S: PageTableStore> PageTableBuilder<S> {
     pub fn new(mut store: S) -> Result<Self, PageTableBuildError> {
         let root = store.allocate_zeroed()?;
@@ -480,6 +503,43 @@ impl<S: PageTableStore> PageTableBuilder<S> {
             )?;
         }
         Ok(())
+    }
+
+    /// Build one unlinked branch in an exclusively owned inactive hierarchy.
+    /// Allocation must supply fresh, independently approved RAM outside
+    /// all device windows. On failure the root is unchanged; the caller
+    /// discards the unlinked allocations. This never touches ECAM itself.
+    pub fn prepare_boot_ecam_branch<const WINDOWS: usize>(
+        &mut self,
+        plan: &BootEcamReadPlan<WINDOWS>,
+    ) -> Result<DetachedBootEcamBranch, PageTableBuildError> {
+        self.prepare_boot_ecam_mappings(plan.slot(), || plan.mappings())
+    }
+
+    fn prepare_boot_ecam_mappings<I: Iterator<Item = Mapping>>(
+        &mut self,
+        slot: usize,
+        mappings: impl Fn() -> I,
+    ) -> Result<DetachedBootEcamBranch, PageTableBuildError> {
+        verify_vacant_boot_window_from_store(
+            &self.store, self.root, self.root, slot, mappings(),
+        )?;
+        let pdpt = self.store.allocate_zeroed()?;
+        for mapping in mappings() {
+            for page in 0..mapping.pages() {
+                let (address, physical) = mapping_page(mapping, page)?;
+                let directory = self.descend(pdpt, address.pdpt_index(), false)?;
+                let table = self.descend(directory, address.directory_index(), false)?;
+                let index = address.table_index();
+                if self.store.read(table, index)? != 0 {
+                    return Err(PageTableBuildError::AlreadyMapped);
+                }
+                let leaf = PageTableEntry::leaf(physical, PagePermissions::KERNEL_MMIO_READ)
+                    .map_err(PageTableBuildError::Page)?;
+                self.store.write(table, index, leaf.bits())?;
+            }
+        }
+        Ok(DetachedBootEcamBranch { parent: self.root, slot, pdpt })
     }
 
     /// Installs the boot DMA reservation into an exclusively owned inactive
@@ -3140,6 +3200,54 @@ mod tests {
         let before = builder.store().pages;
         assert_eq!(check(&builder, root, other), Err(PageTableBuildError::PhysicalAlias));
         assert_eq!(builder.store().pages, before);
+    }
+
+    #[test]
+    fn boot_ecam_build_leaves_root_unlinked_on_success_and_storage_failure() {
+        let create = || {
+            PageTableBuilder::new(Tables {
+                pages: [[0; 512]; 8],
+                used: 0,
+            }).unwrap()
+        };
+        let start = VirtAddr::new(0xffff_d900_001f_f000).unwrap();
+        let slot = start.pml4_index();
+        let mapping = Mapping::new(
+            start,
+            PhysAddr::new(0xe000_0000).unwrap(),
+            2,
+            PagePermissions::KERNEL_MMIO_READ,
+        ).unwrap();
+        let mut builder = create();
+        let root = builder.root();
+        let unchanged = builder.store().pages[0];
+        let branch = builder.prepare_boot_ecam_mappings(slot, || [mapping].into_iter()).unwrap();
+        assert_eq!(branch.parent(), root);
+        assert_eq!(branch.slot(), slot);
+        assert_eq!(builder.store().pages[0], unchanged);
+        assert_eq!(active_leaf_from_store(builder.store(), root, start).unwrap(), None);
+        // Link only in this synthetic model to verify the exact built leaves.
+        let entry = PageTableEntry::table(branch.pdpt(), false).unwrap();
+        builder.store.write(root, slot, entry.bits()).unwrap();
+        assert_eq!(verify_read_only_mmio_from_store(builder.store(), root, mapping), Ok(()));
+        assert_eq!(
+            active_leaf_from_store(
+                builder.store(), root, VirtAddr::new(start.get() - PAGE_SIZE).unwrap(),
+            ).unwrap(),
+            None,
+        );
+
+        let mut builder = create();
+        for _ in 0..5 {
+            builder.store.allocate_zeroed().unwrap();
+        }
+        let unchanged = builder.store().pages[0];
+        assert_eq!(
+            builder.prepare_boot_ecam_mappings(slot, || [mapping].into_iter()),
+            Err(PageTableBuildError::Storage),
+        );
+        assert_eq!(builder.store().pages[0], unchanged);
+        assert_eq!(builder.store().used, 8);
     }
 
     #[test]
