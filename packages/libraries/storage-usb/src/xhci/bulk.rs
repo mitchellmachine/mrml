@@ -152,7 +152,7 @@ impl<P: Platform> Controller<P> {
         })
     }
 
-    fn complete_transfer(
+    pub(super) fn complete_transfer(
         &mut self,
         target: u64,
         dci: u8,

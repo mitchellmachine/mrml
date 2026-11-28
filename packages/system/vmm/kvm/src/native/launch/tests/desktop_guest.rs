@@ -13,6 +13,16 @@ const VIRTUAL: u64 = 0xffff_8001_400f_0000;
 #[test]
 #[ignore = "requires KVM and a release desktop guest diagnostic image"]
 fn live_desktop_guest_handles_seat_events_and_withdraws_mailbox() {
+    run_live_desktop_guest(false);
+}
+
+#[test]
+#[ignore = "requires KVM, QEMU and a release desktop guest diagnostic image"]
+fn live_usb_keyboard_reaches_desktop_microvm_and_scanout() {
+    run_live_desktop_guest(true);
+}
+
+fn run_live_desktop_guest(usb_keyboard: bool) {
     let path = mrml_runtime::environment_variable("MRML_DESKTOP_GUEST_PROBE")
         .expect("set MRML_DESKTOP_GUEST_PROBE to the built release EFI diagnostic");
     let image = mrml_runtime::read_file_bounded(path.as_str(), 1024 * 1024).unwrap();
@@ -209,6 +219,38 @@ fn live_desktop_guest_handles_seat_events_and_withdraws_mailbox() {
     assert_eq!(pixel(60, 35), &[245, 251, 255, 0]); // live guest cursor
     assert_eq!(pixel(120, 35), &[0xa7; 4]); // outside source
     assert_eq!(pixel(0, 70), &[0xa7; 4]);
+
+    if usb_keyboard {
+        use mrml_desktop::{Event, Key, seat};
+        let keys = mrml_usb_fat32_qtest::capture_emulated_keyboard();
+        for (press, expected) in keys.into_iter().zip(['\0', 'h', 'i']) {
+            let reply = match seat::usb_keyboard(press) {
+                Some(Event::Enter) if expected == '\0' => step(1, [0; 4]),
+                Some(Event::TerminalKey(Key::Text(text))) if text == expected => {
+                    step(7, (text as u32).to_le_bytes())
+                }
+                _ => panic!("unexpected USB fixture event"),
+            };
+            assert_eq!(reply[0], 0x51);
+            assert_eq!(reply[8..12], (expected as u32).to_le_bytes());
+        }
+        let packed = step(9, [0; 4]);
+        assert_eq!(&packed[..2], &[0x51, 5]);
+        assert_eq!(packed[12..16], 4u32.to_le_bytes());
+        let bytes = usize::from(u16::from_le_bytes(packed[24..26].try_into().unwrap()));
+        boot_frame::decode(&packed[32..32 + bytes], &mut frame_from_packet).unwrap();
+        publish_total_guest_scanout(
+            &admission, &route, spec, &caps, display_control, display, display, source, output,
+            mrml_compositor::BootProjection::ExactTopLeft,
+            |_| Some(&frame_from_packet), &mut screen,
+        ).unwrap();
+        // Both glyphs came from the guest's terminal row. The prior lambda
+        // has been replaced and pixels outside the destination are untouched.
+        let pixel = |x: usize, y: usize| &screen[(y * 124 + x) * 4..][..4];
+        assert_eq!(pixel(11, 27), &[214, 234, 248, 0]); // H left stroke
+        assert_eq!(pixel(18, 27), &[214, 234, 248, 0]); // I top stroke
+        assert_eq!(pixel(120, 35), &[0xa7; 4]);
+    }
 
     admission.retire(route.domain()).unwrap();
     assert_eq!(
