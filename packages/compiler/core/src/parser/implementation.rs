@@ -3245,13 +3245,6 @@ impl<'source> Parser<'source> {
         }
     }
 
-    fn value_identifier(&mut self) -> Result<Token<'source>, ParseError> {
-        let token = self.take()?;
-        token
-            .and_then(Token::identifier)
-            .ok_or_else(|| self.error(ParseErrorKind::ExpectedIdentifier, token))
-    }
-
     fn expect_kind(
         &mut self,
         kind: TokenKind,
@@ -4478,71 +4471,77 @@ impl<'source> Parser<'source> {
         })
     }
 
-    fn use_identifier(&mut self) -> Result<Token<'source>, ParseError> {
+    fn value_identifier(&mut self) -> Result<Token<'source>, ParseError> {
         let token = self.take()?;
         let Some(identifier) = token.and_then(Token::identifier) else {
             return Err(self.error(ParseErrorKind::ExpectedIdentifier, token));
         };
-        if identifier.text == "_"
-            || token.is_some_and(|token| {
-                token.kind == TokenKind::Identifier
-                    && matches!(
-                        token.text,
-                        "as" | "break"
-                            | "const"
-                            | "continue"
-                            | "crate"
-                            | "else"
-                            | "enum"
-                            | "extern"
-                            | "false"
-                            | "fn"
-                            | "for"
-                            | "if"
-                            | "impl"
-                            | "in"
-                            | "let"
-                            | "loop"
-                            | "match"
-                            | "mod"
-                            | "move"
-                            | "mut"
-                            | "pub"
-                            | "ref"
-                            | "return"
-                            | "self"
-                            | "Self"
-                            | "static"
-                            | "struct"
-                            | "super"
-                            | "trait"
-                            | "true"
-                            | "type"
-                            | "unsafe"
-                            | "use"
-                            | "where"
-                            | "while"
-                            | "async"
-                            | "await"
-                            | "dyn"
-                            | "abstract"
-                            | "become"
-                            | "box"
-                            | "do"
-                            | "final"
-                            | "gen"
-                            | "macro"
-                            | "override"
-                            | "priv"
-                            | "try"
-                            | "typeof"
-                            | "unsized"
-                            | "virtual"
-                            | "yield"
-                    )
-            })
-        {
+        if token.is_some_and(|token| {
+            token.kind == TokenKind::Identifier
+                && matches!(
+                    token.text,
+                    "as" | "break"
+                        | "const"
+                        | "continue"
+                        | "crate"
+                        | "else"
+                        | "enum"
+                        | "extern"
+                        | "false"
+                        | "fn"
+                        | "for"
+                        | "if"
+                        | "impl"
+                        | "in"
+                        | "let"
+                        | "loop"
+                        | "match"
+                        | "mod"
+                        | "move"
+                        | "mut"
+                        | "pub"
+                        | "ref"
+                        | "return"
+                        | "self"
+                        | "Self"
+                        | "static"
+                        | "struct"
+                        | "super"
+                        | "trait"
+                        | "true"
+                        | "type"
+                        | "unsafe"
+                        | "use"
+                        | "where"
+                        | "while"
+                        | "async"
+                        | "await"
+                        | "dyn"
+                        | "abstract"
+                        | "become"
+                        | "box"
+                        | "do"
+                        | "final"
+                        | "gen"
+                        | "macro"
+                        | "override"
+                        | "priv"
+                        | "try"
+                        | "typeof"
+                        | "unsized"
+                        | "virtual"
+                        | "yield"
+                )
+        }) {
             return Err(self.error(ParseErrorKind::ExpectedIdentifier, token));
+        }
+        Ok(identifier)
+    }
+
+    fn use_identifier(&mut self) -> Result<Token<'source>, ParseError> {
+        let identifier = self.value_identifier()?;
+        if identifier.text == "_" {
+            return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(identifier)));
         }
         Ok(identifier)
     }

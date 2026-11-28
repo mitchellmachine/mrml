@@ -133,6 +133,10 @@ The bare `#[inline]` hint is accepted on supported functions, including
 `const fn`. They follow the existing constant evaluation and local helper
 emission rules.
 
+Function, constant, static, and parameter names use the reserved keyword
+check shared with value imports. Raw identifiers keep their normalized
+spelling for lookup, and supported parameters can use a wildcard.
+
 ## Post-Rust-2024 gap analysis
 
 The following classifications describe the current compiler, not the upstream

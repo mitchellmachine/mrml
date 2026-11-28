@@ -214,6 +214,7 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::InlineOnNakedFunction) => {
                 "`#[inline]` is incompatible with `#[unsafe(naked)]`"
             }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedIdentifier) => "expected an identifier",
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",
