@@ -1,6 +1,31 @@
 #![no_std]
 
 pub mod boot_random {
+    // One dedicated high-half PML4 slot, away from the boot DMA and MMIO windows.
+    pub const KERNEL_WINDOW_START: u64 = 0xffff_e000_0000_0000;
+    const KERNEL_SLOT_ALIGNMENT: u64 = 64 * 1024;
+    const KERNEL_SLOT_BITS: u32 = 20;
+    const KERNEL_SLOT_COUNT: u64 = 1 << KERNEL_SLOT_BITS;
+    const KERNEL_IMAGE_LIMIT: u64 = mrml_kernel::MAX_KERNEL_IMAGE_BYTES as u64;
+    const _: () = assert!(
+        KERNEL_SLOT_COUNT * KERNEL_SLOT_ALIGNMENT + KERNEL_IMAGE_LIMIT < (1 << 39)
+    );
+
+    /// Select a canonical supervisor base from a fresh, successful boot RNG sample.
+    /// The power-of-two slot count makes bit selection unbiased. Every slot fits
+    /// the largest admitted image without colliding with neighboring windows.
+    pub fn kernel_virtual_base(sample: &[u8; 32], image_bytes: u64) -> Option<u64> {
+        if sample.iter().all(|&byte| byte == 0)
+            || image_bytes == 0
+            || image_bytes > KERNEL_IMAGE_LIMIT
+        {
+            return None;
+        }
+        let word = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+        let slot = u64::from(word) & (KERNEL_SLOT_COUNT - 1);
+        Some(KERNEL_WINDOW_START + slot * KERNEL_SLOT_ALIGNMENT)
+    }
+
     /// Fills a 32-byte sample with four independently successful RDRAND words.
     /// An unavailable word is retried at most ten times; no partial sample escapes.
     pub fn collect(mut next_word: impl FnMut() -> Option<u64>) -> Option<[u8; 32]> {
@@ -14,7 +39,28 @@ pub mod boot_random {
 
     #[cfg(test)]
     mod tests {
-        use super::collect;
+        use super::*;
+
+        #[test]
+        fn kernel_randomization_uses_all_slots_and_bounds_image_size() {
+            let mut first = [0u8; 32];
+            first[31] = 1;
+            let last = [255u8; 32];
+            assert_eq!(
+                kernel_virtual_base(&first, KERNEL_IMAGE_LIMIT),
+                Some(KERNEL_WINDOW_START)
+            );
+            assert_eq!(
+                kernel_virtual_base(&last, KERNEL_IMAGE_LIMIT),
+                Some(KERNEL_WINDOW_START + (KERNEL_SLOT_COUNT - 1) * KERNEL_SLOT_ALIGNMENT)
+            );
+            first[2] = 8;
+            let upper_bit = kernel_virtual_base(&first, 4096).unwrap();
+            assert_eq!(upper_bit, KERNEL_WINDOW_START + (1 << 19) * KERNEL_SLOT_ALIGNMENT);
+            assert_eq!(kernel_virtual_base(&first, 0), None);
+            assert_eq!(kernel_virtual_base(&first, KERNEL_IMAGE_LIMIT + 1), None);
+            assert_eq!(kernel_virtual_base(&[0; 32], 4096), None);
+        }
 
         #[test]
         fn retries_each_word_without_using_failed_attempts() {

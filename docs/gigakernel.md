@@ -766,6 +766,29 @@ See [UEFI and Chromebook evidence](platform/UEFI_BOOT_MANAGEMENT.md#read-only-xh
 and the [roadmap](ROADMAP.md#current-priority) for implementation detail and
 current gates.
 
+## Kernel address layout randomization
+
+The x86-64 UEFI loader uses a fresh boot RNG sample, separate from its
+handoff seed and TPM nonces, to choose the signed kernel image's virtual
+base. The reserved high-half window starts at `0xffff_e000_0000_0000`
+and fits 2^20 aligned candidates at 64 KiB spacing plus the maximum image
+footprint. It does not rely on changing firmware's physical allocation.
+The loader applies validated PE relocations to the chosen virtual base,
+preserves each section's supervisor permissions, and does not install a
+second identity mapping of those kernel pages. Unavailable entropy or
+relocations fail the boot instead of falling back to a fixed base.
+
+Three cold QEMU 11.1.3 TCG boots of the same disposable signed diagnostic
+package reached a kernel-relative halt at three different virtual bases.
+Host page-table inspection found no duplicate mapping of the 15 image
+pages on any run. A separate normal-profile QEMU boot reached the relocated
+kernel and passed the existing unenrolled Secure Boot refusal test. This
+is not evidence of admitted guest launch or bare-metal boot. The loader
+does not report the chosen base. This randomizes only kernel image virtual
+addresses; early stacks and physical placement are unchanged. It is a
+defense in depth, not a replacement for W^X, leak prevention or VM and DMA
+isolation.
+
 ## Experimental CET and IBT build
 
 The opt-in UEFI loader profile `package_boot_normal_ibt_check` requires
