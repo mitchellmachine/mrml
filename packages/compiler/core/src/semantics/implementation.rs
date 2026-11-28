@@ -271,7 +271,10 @@ pub fn analyze_constants<
                 },
             })?;
             program
-                .execute::<_, MAX_CONSTANT_STACK_VALUES>(&table)
+                .execute_with_expected_integer::<_, MAX_CONSTANT_STACK_VALUES>(
+                    &table,
+                    Some(integer_type),
+                )
                 .map_err(|error| SemanticError {
                     kind: SemanticErrorKind::Execution(error),
                     span: constant.initializer_span,
@@ -2089,7 +2092,7 @@ fn evaluate_integer_const_expression<
         >(tree, context.target.pointer_bits())
         .map_err(|error| SemanticErrorKind::Lowering(error.kind))?;
         program
-            .execute::<_, MAX_CONSTANT_STACK_VALUES>(constants)
+            .execute_with_expected_integer::<_, MAX_CONSTANT_STACK_VALUES>(constants, Some(ty))
             .map_err(SemanticErrorKind::Execution)
     }
 }
