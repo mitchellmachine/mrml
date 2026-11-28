@@ -2312,6 +2312,17 @@ fn application_main() -> Result<()> {
         println!("wrote exact embedded CUDA PTX bundle to {}", arguments[2]);
         return Ok(());
     }
+    if arguments.len() == 2 && arguments[1] == "--guest-cet" {
+        let capabilities = KvmSystem::open()
+            .and_then(|system| system.guest_cet_capabilities())
+            .map_err(|error| anyhow!("guest CET CPUID query failed: {:?}", error))?;
+        println!(
+            "guest-cet|backend=kvm|scope=firmware-vcpu|ibt_advertised={}|shadow_stack_advertised={}",
+            capabilities.indirect_branch_tracking,
+            capabilities.shadow_stack
+        );
+        return Ok(());
+    }
     if arguments.len() == 7 && arguments[1] == "--verify-boot-artifacts" {
         let minimum = arguments[4]
             .parse::<u64>()
@@ -2337,7 +2348,7 @@ fn application_main() -> Result<()> {
         && arguments.len() != 15
     {
         return Err(anyhow!(
-            "usage: mrml-kvm-run KERNEL.mrp PACKAGE.public KERNEL.public MINIMUM_VERSION MODE [SYSTEM.mrs SYSTEM_RELEASE.public | ARTIFACT.signed ARTIFACT.public ARTIFACT_MINIMUM_VERSION | CONSUMER.signed CONSUMER.public CONSUMER_MINIMUM PROVIDER.signed PROVIDER.public PROVIDER_MINIMUM GENERAL_SYSTEM.mrs GENERAL_SYSTEM.public]\n       MODE component-release-inputs writes GENERATION.bin CATALOG.bin RUNTIME.bin in the final three positions after verifying the same component inputs\n       mrml-kvm-run --verify-boot-artifacts KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public\n       mrml-kvm-run --export-cuda-bundle OUTPUT.ptx"
+            "usage: mrml-kvm-run KERNEL.mrp PACKAGE.public KERNEL.public MINIMUM_VERSION MODE [SYSTEM.mrs SYSTEM_RELEASE.public | ARTIFACT.signed ARTIFACT.public ARTIFACT_MINIMUM_VERSION | CONSUMER.signed CONSUMER.public CONSUMER_MINIMUM PROVIDER.signed PROVIDER.public PROVIDER_MINIMUM GENERAL_SYSTEM.mrs GENERAL_SYSTEM.public]\n       MODE component-release-inputs writes GENERATION.bin CATALOG.bin RUNTIME.bin in the final three positions after verifying the same component inputs\n       mrml-kvm-run --verify-boot-artifacts KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public\n       mrml-kvm-run --export-cuda-bundle OUTPUT.ptx\n       mrml-kvm-run --guest-cet"
         ));
     }
     let minimum_version = arguments[4]

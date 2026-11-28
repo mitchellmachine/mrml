@@ -224,7 +224,7 @@ fn run_qemu_config(
     verify_display: Option<BootDisplay>,
 ) -> Result<(), String> {
     if args.len() < 5 {
-        return Err("PackageQemuBootUsage { expected: IMAGE OVMF_CODE OVMF_VARS QEMU TRACE [--accelerator tcg|whpx|kvm] [--iommu intel] [--timeout-seconds N] [--expect-hex HEX | --expect-rejection-hex HEX] }".into());
+        return Err("PackageQemuBootUsage { expected: IMAGE OVMF_CODE OVMF_VARS QEMU TRACE [--accelerator tcg|whpx|kvm] [--require-cet ibt|shadow-stack|both] [--iommu intel] [--timeout-seconds N] [--expect-hex HEX | --expect-rejection-hex HEX] }".into());
     }
     for input in &args[..3] {
         if !Path::new(input).is_file() {
@@ -249,6 +249,7 @@ fn run_qemu_config(
     if !matches!(accelerator, "tcg" | "whpx" | "kvm") {
         return Err("PackageQemuAcceleratorInvalid".into());
     }
+    let cpu_model = boot_cpu_model(accelerator, option(args, "--require-cet")?)?;
     let intel_iommu = match option(args, "--iommu")? {
         None => false,
         Some("intel") => true,
@@ -316,6 +317,7 @@ fn run_qemu_config(
     fs::copy(&args[2], &vars)
         .map_err(|error| format!("PackageQemuVarsCopyError {{ detail: {error} }}"))?;
     let result = run_qemu_child(QemuChildOptions {
+        cpu_model,
         qemu: &args[3],
         image: &args[0],
         code: &args[1],
@@ -336,6 +338,7 @@ fn run_qemu_config(
 }
 
 struct QemuChildOptions<'a> {
+    cpu_model: Option<&'static str>,
     qemu: &'a str,
     image: &'a str,
     code: &'a str,
@@ -354,6 +357,7 @@ struct QemuChildOptions<'a> {
 
 fn run_qemu_child(options: QemuChildOptions<'_>) -> Result<(), String> {
     let QemuChildOptions {
+        cpu_model,
         qemu,
         image,
         code,
@@ -400,8 +404,8 @@ fn run_qemu_child(options: QemuChildOptions<'_>) -> Result<(), String> {
         machine.push_str(",i8042=off");
     }
     let mut command = Command::new(qemu);
-    if accelerator == "kvm" {
-        command.args(["-cpu", "host"]);
+    if let Some(model) = cpu_model {
+        command.args(["-cpu", model]);
     }
     if intel_iommu && map_only_marker != Some(Q35FixtureCase::NoRemapper) {
         let remapper = if isolated {
@@ -830,12 +834,33 @@ fn run_with_input(
     }
 }
 
+// QEMU normally warns and drops unsupported requested CPU bits. Enforce
+// prevents an unsupported CPU from producing a misleading boot PASS.
+fn boot_cpu_model(
+    accelerator: &str,
+    required_cet: Option<&str>,
+) -> Result<Option<&'static str>, String> {
+    let model = match (accelerator, required_cet) {
+        ("kvm", None) => Some("host"),
+        ("tcg" | "whpx", None) => None,
+        ("tcg", Some("ibt")) => Some("max,+cet-ibt,enforce"),
+        ("tcg", Some("shadow-stack")) => Some("max,+cet-ss,enforce"),
+        ("tcg", Some("both")) => Some("max,+cet-ibt,+cet-ss,enforce"),
+        ("kvm" | "whpx", Some("ibt")) => Some("host,+cet-ibt,enforce"),
+        ("kvm" | "whpx", Some("shadow-stack")) => Some("host,+cet-ss,enforce"),
+        ("kvm" | "whpx", Some("both")) => Some("host,+cet-ibt,+cet-ss,enforce"),
+        _ => return Err("PackageQemuCetRequirementInvalid".into()),
+    };
+    Ok(model)
+}
+
 fn validate_options(args: &[String]) -> Result<(), String> {
     let mut index = 0;
     while index < args.len() {
         if !matches!(
             args[index].as_str(),
             "--accelerator"
+                | "--require-cet"
                 | "--iommu"
                 | "--i8042"
                 | "--timeout-seconds"
@@ -943,6 +968,28 @@ mod tests {
         assert_eq!(option(&options, "--accelerator").unwrap(), Some("whpx"));
         assert!(validate_options(&["--accelerator".to_owned()]).is_err());
         assert!(validate_options(&["--unknown".to_owned(), "tcg".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn cet_requirement_is_explicit_independent_and_fail_closed() {
+        assert_eq!(boot_cpu_model("tcg", None).unwrap(), None);
+        assert_eq!(boot_cpu_model("whpx", None).unwrap(), None);
+        assert_eq!(boot_cpu_model("kvm", None).unwrap(), Some("host"));
+        let options = ["--require-cet".to_owned(), "both".to_owned()];
+        validate_options(&options).unwrap();
+        for (accel, base) in [("tcg", "max"), ("kvm", "host"), ("whpx", "host")] {
+            for (feature, bits) in [
+                ("ibt", "+cet-ibt"),
+                ("shadow-stack", "+cet-ss"),
+                ("both", "+cet-ibt,+cet-ss"),
+            ] {
+                assert_eq!(
+                    boot_cpu_model(accel, Some(feature)).unwrap().unwrap(),
+                    format!("{base},{bits},enforce")
+                );
+            }
+            assert!(boot_cpu_model(accel, Some("both,force")).is_err());
+        }
     }
 
     #[test]

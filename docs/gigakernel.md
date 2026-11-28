@@ -792,6 +792,29 @@ before allocating or materializing it. The emulator's `max` CPU model
 advertised neither CET feature in this run. Oracle PE SHA-256:
 `db1608f8b0af141aa274ee48f39b67216b3db9eb988c1ab161600ba758d4e78b`.
 
+To require guest CPU exposure in the disposable QEMU boot runner, add
+`--require-cet ibt`, `--require-cet shadow-stack`, or `--require-cet both`
+to `mrml package qemu-boot`. This sets QEMU's requested CPUID features
+with `enforce`; the test must not silently fall back to a CPU without
+them. QEMU 11.1.3 TCG rejects the request, so use a hardware accelerator
+and a host that actually exposes the requested features. KVM uses its
+supported CPUID table when preparing the vCPU; WHP uses the
+platform-provided vCPU model. `mrml-kvm-run --guest-cet` and
+`mrml-whp-run --guest-cet` query the installed firmware vCPU's two bits
+without running guest code, overriding CPUID, or enabling CET. These
+diagnostics do not describe bare-metal service microVMs or prove that a
+guest has activated protection. On the Windows test host WHP reported both
+bits. A disposable reset-vector CPUID probe also observed both with
+QEMU 11.1.0 WHPX and `host,+cet-ibt,+cet-ss,enforce`. The TCG control
+observed neither, and requiring both on TCG stopped QEMU before firmware.
+The nested Arch WSL KVM vCPU reported neither; QEMU 11.1.3 rejected the
+request on that KVM instance.
+
+An OVMF boot of the Oracle image via WHPX stopped before the MRML loader
+with firmware `#GP` and RCX `0x3a`, both with CET requested and with both
+features explicitly disabled. The reset-vector result is evidence of guest
+CPUID exposure only, not a successful Oracle Gigakernel boot via WHPX.
+
 An entry landing pad is not an audit of all indirect targets or evidence
 that a processor enforces IBT. Before enforcing CET, separately verify
 handwritten transition targets and exception entry, provide supervisor

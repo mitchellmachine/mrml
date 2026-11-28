@@ -4,7 +4,7 @@ use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use core::time::Duration;
 use mrml_kernel::arch::x86_64::{
-    AddressSpace, Mapping, PagePermissions, PageTableBuildError, PageTableBuilder, PageTableStore,
+    AddressSpace, CetCapabilities, Mapping, PagePermissions, PageTableBuildError, PageTableBuilder, PageTableStore,
     VirtAddr,
 };
 use mrml_kernel::{
@@ -50,6 +50,7 @@ const KVM_SET_SREGS: c_ulong = 0x4138_ae84;
 const KVM_SET_MSRS: c_ulong = 0x4008_ae89;
 const KVM_INTERRUPT: c_ulong = 0x4004_ae86;
 const KVM_SET_CPUID2: c_ulong = 0x4008_ae90;
+const KVM_GET_CPUID2: c_ulong = 0xc008_ae91;
 const KVM_GET_LAPIC: c_ulong = 0x8400_ae8e;
 const KVM_GET_MP_STATE: c_ulong = 0x8004_ae98;
 const KVM_SET_MP_STATE: c_ulong = 0x4004_ae99;
@@ -99,6 +100,57 @@ struct KvmCpuidSet {
     count: u32,
     padding: u32,
     entries: [KvmCpuidEntry2; MAX_CPUID_ENTRIES],
+}
+
+impl KvmCpuidSet {
+    fn cet_capabilities(&self) -> Result<CetCapabilities, KvmError> {
+        let entries = self.entries.get(..self.count as usize)
+            .ok_or(KvmError::InvalidRegisterState)?;
+        let leaf = |function| {
+            let mut matching = entries.iter()
+                .filter(|entry| entry.function == function && entry.index == 0);
+            let first = matching.next();
+            if matching.next().is_some() {
+                return Err(KvmError::InvalidRegisterState);
+            }
+            Ok(first)
+        };
+        let basic = leaf(0)?.ok_or(KvmError::InvalidRegisterState)?;
+        if basic.eax < 7 {
+            return Ok(CetCapabilities::default());
+        }
+        let leaf7 = leaf(7)?.ok_or(KvmError::InvalidRegisterState)?;
+        Ok(CetCapabilities::from_leaf7(leaf7.ecx, leaf7.edx))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cet_report_requires_a_unique_advertised_leaf() {
+    let mut cpuid = KvmCpuidSet {
+        count: 2,
+        padding: 0,
+        entries: [EMPTY_CPUID_ENTRY; MAX_CPUID_ENTRIES],
+    };
+    cpuid.entries[0].eax = 7;
+    cpuid.entries[1].function = 7;
+    cpuid.entries[1].ecx = 1 << 7;
+    assert!(cpuid.cet_capabilities().unwrap().shadow_stack);
+    assert!(!cpuid.cet_capabilities().unwrap().indirect_branch_tracking);
+    cpuid.entries[1].ecx = 0;
+    cpuid.entries[1].edx = 1 << 20;
+    assert!(cpuid.cet_capabilities().unwrap().indirect_branch_tracking);
+    assert!(!cpuid.cet_capabilities().unwrap().shadow_stack);
+    cpuid.entries[1].index = 1;
+    assert!(cpuid.cet_capabilities().is_err());
+    cpuid.entries[1].index = 0;
+    cpuid.entries[2] = cpuid.entries[1];
+    cpuid.count = 3;
+    assert!(cpuid.cet_capabilities().is_err());
+    cpuid.entries[0].eax = 6;
+    assert_eq!(cpuid.cet_capabilities().unwrap(), CetCapabilities::default());
+    cpuid.count = MAX_CPUID_ENTRIES as u32 + 1;
+    assert!(cpuid.cet_capabilities().is_err());
 }
 
 #[repr(C)]
@@ -441,6 +493,21 @@ impl KvmSystem {
             }
         }
         Ok(cpuid)
+    }
+
+    /// Read the installed vCPU model without running a guest or changing CET state.
+    pub fn guest_cet_capabilities(&self) -> Result<CetCapabilities, KvmError> {
+        let backend = self.create_backend::<2>(0)?;
+        let mut cpuid = KvmCpuidSet {
+            count: MAX_CPUID_ENTRIES as u32,
+            padding: 0,
+            entries: [EMPTY_CPUID_ENTRY; MAX_CPUID_ENTRIES],
+        };
+        // SAFETY: cpuid has capacity for count entries and the vCPU is live.
+        if unsafe { ioctl(backend.vcpu.file.0, KVM_GET_CPUID2, &mut cpuid) } < 0 {
+            return Err(KvmError::SystemCall);
+        }
+        cpuid.cet_capabilities()
     }
 
     pub fn open() -> Result<Self, KvmError> {
@@ -2585,6 +2652,7 @@ mod tests {
         assert_eq!(KVM_SET_SREGS, 0x4138_ae84);
         assert_eq!(KVM_SET_MSRS, 0x4008_ae89);
         assert_eq!(KVM_SET_CPUID2, 0x4008_ae90);
+        assert_eq!(KVM_GET_CPUID2, 0xc008_ae91);
         assert_eq!(core::mem::size_of::<KvmCpuidEntry2>(), 40);
         assert_eq!(core::mem::size_of::<KvmCpuidSet>(), 5_128);
         assert_eq!(core::mem::size_of::<KvmRegisters>(), 144);

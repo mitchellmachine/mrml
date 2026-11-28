@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
 
 use mrml_kernel::arch::x86_64::{
-    ApTrampolineImage, ApTrampolinePage, InstalledApTrampoline, TrampolinePermissions,
+    ApTrampolineImage, ApTrampolinePage, CetCapabilities, InstalledApTrampoline, TrampolinePermissions,
 };
 use mrml_kernel::{MAX_PE_SECTIONS, PAGE_SIZE, PeImage, VmDeadlineOutcome, VmExit};
 
@@ -38,6 +38,8 @@ type SetVirtualProcessorRegisters =
     unsafe extern "system" fn(Handle, u32, *const u32, u32, *const RegisterValue) -> Hresult;
 type GetVirtualProcessorRegisters =
     unsafe extern "system" fn(Handle, u32, *const u32, u32, *mut RegisterValue) -> Hresult;
+type GetVpCpuidOutput =
+    unsafe extern "system" fn(Handle, u32, u32, u32, *mut [u32; 4]) -> Hresult;
 type RequestInterrupt = unsafe extern "system" fn(Handle, *const InterruptControl, u32) -> Hresult;
 
 const PROCESSOR_COUNT: u32 = 0x1fff;
@@ -307,6 +309,27 @@ impl WhpSystem {
             _library: library,
             api,
         })
+    }
+
+    /// Read the firmware vCPU model, not the root partition's CPU features.
+    /// An older WHP without the query API returns an error, not zero bits.
+    pub fn guest_cet_capabilities(&self) -> Result<CetCapabilities, WhpError> {
+        // SAFETY: The export has the documented WHV_CPUID_OUTPUT ABI.
+        let query: GetVpCpuidOutput = unsafe {
+            resolve(self._library.0, b"WHvGetVirtualProcessorCpuidOutput\0")?
+        };
+        let partition = self.prepare_partition_with_breakpoint_exit(false)?;
+        let leaf = |function| {
+            let mut regs = [0u32; 4];
+            // SAFETY: The partition owns vCPU 0; regs is a writable 16-byte buffer.
+            check(unsafe { query(partition.partition.as_ptr(), 0, function, 0, &mut regs) })?;
+            Ok::<_, WhpError>(regs)
+        };
+        if leaf(0)?[0] < 7 {
+            return Ok(CetCapabilities::default());
+        }
+        let regs = leaf(7)?;
+        Ok(CetCapabilities::from_leaf7(regs[2], regs[3]))
     }
 
     pub fn prepare_partition(&self) -> Result<PreparedWhpPartition<'_>, WhpError> {
