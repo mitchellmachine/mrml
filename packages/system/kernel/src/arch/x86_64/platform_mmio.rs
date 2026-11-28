@@ -243,6 +243,24 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
     }
 }
 
+/// Complete fixed observations from a candidate read plan, indexed by the
+/// exact remapper identity instead of by caller-supplied array position.
+/// This binds data to the supplied reader's inputs, not to live hardware.
+#[derive(Debug, Eq, PartialEq)]
+pub struct BootVtdObservations<const UNITS: usize> {
+    entries: [Option<(u16, PhysAddr, VtdBootObservation)>; UNITS],
+}
+
+impl<const UNITS: usize> BootVtdObservations<UNITS> {
+    pub fn units(&self) -> impl Iterator<Item = (u16, PhysAddr, VtdBootObservation)> + '_ {
+        self.entries.iter().flatten().copied()
+    }
+
+    pub fn for_unit(&self, segment: u16, base: PhysAddr) -> Option<VtdBootObservation> {
+        self.units().find_map(|(s, p, value)| (s == segment && p == base).then_some(value))
+    }
+}
+
 /// Read-only candidate translations for each fixed VT-d register page in
 /// a checked boot inventory. A plan maps nothing and grants no MMIO access.
 #[derive(Debug)]
@@ -296,14 +314,14 @@ impl<const UNITS: usize> BootVtdReadPlan<UNITS> {
     pub fn observe_fixed(
         &self,
         mut read: impl FnMut(u16, Mapping, VtdBootRegister) -> Option<u64>,
-    ) -> Result<[Option<VtdBootObservation>; UNITS], (u16, PhysAddr, VtdBootObservationError)> {
+    ) -> Result<BootVtdObservations<UNITS>, (u16, PhysAddr, VtdBootObservationError)> {
         let mut observations = [None; UNITS];
         for (output, (segment, mapping)) in observations.iter_mut().zip(self.mappings()) {
             let observation = sample_boot_vtd_fixed(|register| read(segment, mapping, register))
                 .map_err(|error| (segment, mapping.physical_start(), error))?;
-            *output = Some(observation);
+            *output = Some((segment, mapping.physical_start(), observation));
         }
-        Ok(observations)
+        Ok(BootVtdObservations { entries: observations })
     }
 
     /// Verify an existing exact CPU mapping without issuing a register
