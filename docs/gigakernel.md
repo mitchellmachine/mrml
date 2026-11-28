@@ -543,6 +543,11 @@ must avoid other remappers, ECAM, firmware reserved DMA ranges and the
 host table arena. This is a geometry check, not a live mapping or
 device ownership claim. Normal boot does not yet call it.
 
+The full-range check can consume the complete fixed observation set directly.
+Observations retain their PCI segment and physical base, so an extra or
+different remapper cannot substitute for a missing unit by array position.
+This binds the supplied data to the planned keys, not to live hardware.
+
 The same sampler passed against QEMU 11.1.3's q35 Intel IOMMU model in
 Arch WSL. The CPU was paused, with no disk, USB controller or physical
 device passed through. The fixture issued exactly eight fixed register

@@ -2,7 +2,7 @@ use core::sync::atomic::{Ordering, compiler_fence};
 
 use crate::{DeviceAddress, GranuleHardwareOutcome, MemoryKind, MemoryMap, MemoryRegion, PAGE_SIZE, PhysAddr};
 
-use super::{DmaIsolation, PreparedColdVtdRoot, SINGLE_REQUESTER_VTD_TABLE_PAGES};
+use super::{BootVtdObservations, DmaIsolation, PreparedColdVtdRoot, SINGLE_REQUESTER_VTD_TABLE_PAGES};
 
 const ECAP_OFFSET: usize = 0x10;
 const CAP_OFFSET: usize = 0x08;
@@ -1049,6 +1049,24 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
             return Err(BootVtdInventoryError::UncoveredSegment);
         }
         Ok(inventory)
+    }
+
+    /// Validate full register ranges from the exact observed inventory.
+    /// Reject a different number of units or any missing segment/base key.
+    /// Neither the read plan nor the result grants live access or ownership.
+    pub fn check_observed_boot_vtd_register_ranges<const ALLOCATIONS: usize, const OBSERVED: usize>(
+        &self,
+        mcfg: &McfgTopology<ALLOCATIONS>,
+        arena: MemoryRegion,
+        memory: &MemoryMap<'_>,
+        observations: &BootVtdObservations<OBSERVED>,
+    ) -> Result<[Option<MemoryRegion>; UNITS], BootVtdInventoryError> {
+        if observations.units().count() != self.unit_count {
+            return Err(BootVtdInventoryError::RegisterExtentUnavailable);
+        }
+        self.check_boot_vtd_register_ranges(mcfg, arena, memory, |segment, base| {
+            observations.for_unit(segment, base).map(|value| value.advertised_layout)
+        })
     }
 
     /// Validate the entire advertised register footprint of each boot unit
@@ -2703,9 +2721,28 @@ mod tests {
                 })
             })
         };
-        let [one, two] = sample(false).unwrap();
-        assert_eq!(one.unwrap().root_table_address, 0);
-        assert_eq!(two.unwrap().root_table_address, PAGE_SIZE);
+        let observations = sample(false).unwrap();
+        assert_eq!(observations.for_unit(0, first.start()).unwrap().root_table_address, 0);
+        assert_eq!(observations.for_unit(0, second.start()).unwrap().root_table_address, PAGE_SIZE);
+        assert_eq!(observations.for_unit(1, first.start()), None);
+        let arena = host_arena(0x20_0000, 1);
+        assert_eq!(
+            dmar.check_observed_boot_vtd_register_ranges(&mcfg, arena, &memory, &observations),
+            Ok([Some(first), Some(second)]),
+        );
+        let single = DmarTopology::<1, 1>::parse(&super::tests::dmar()).unwrap();
+        assert_eq!(
+            single.check_observed_boot_vtd_register_ranges(&mcfg, arena, &memory, &observations),
+            Err(BootVtdInventoryError::RegisterExtentUnavailable),
+        );
+        let mut other = routing_dmar();
+        other[82..90].copy_from_slice(&0xfeda_1000u64.to_le_bytes());
+        finalize_table(&mut other);
+        let other = DmarTopology::<2, 2>::parse(&other).unwrap();
+        assert_eq!(
+            other.check_observed_boot_vtd_register_ranges(&mcfg, arena, &memory, &observations),
+            Err(BootVtdInventoryError::RegisterExtentUnavailable),
+        );
         assert_eq!(
             sample(true),
             Err((0, second.start(), VtdBootObservationError::Unavailable)),
