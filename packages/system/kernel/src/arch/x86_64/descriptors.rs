@@ -466,12 +466,7 @@ pub unsafe fn install_exception_tables(
 ) -> Result<(), DescriptorError> {
     validate_table_storage(gdt, gdt_entries, idt, idt_entries, selector)?;
     let fallback = InterruptGate::fail_stop(fallback, selector)?;
-    let mut exceptions = [InterruptGate::MISSING; 32];
-    for (vector, handler) in handlers.iter().copied().enumerate() {
-        let privilege = u8::from(vector == 3 || vector == 4) * 3;
-        let ist = u8::from(vector == 8);
-        exceptions[vector] = InterruptGate::interrupt(handler, selector, ist, privilege)?;
-    }
+    let exceptions = build_exception_gates(handlers, selector)?;
     for (vector, gate) in exceptions.iter().copied().enumerate() {
         unsafe { idt.add(vector).write(gate) };
     }
@@ -480,6 +475,20 @@ pub unsafe fn install_exception_tables(
     }
     unsafe { load_tables(gdt, gdt_entries, idt, idt_entries, selector) };
     Ok(())
+}
+
+#[inline]
+fn build_exception_gates(
+    handlers: &[u64; 32],
+    selector: u16,
+) -> Result<[InterruptGate; 32], DescriptorError> {
+    let mut exceptions = [InterruptGate::MISSING; 32];
+    for (vector, handler) in handlers.iter().copied().enumerate() {
+        let privilege = u8::from(vector == 3 || vector == 4) * 3;
+        let ist = u8::from(vector == 8);
+        exceptions[vector] = InterruptGate::interrupt(handler, selector, ist, privilege)?;
+    }
+    Ok(exceptions)
 }
 
 fn validate_table_storage(
@@ -709,6 +718,24 @@ mod tests {
         assert!(!valid_kernel_data_descriptor(0x00cf_9200_0000_ffff));
         assert!(!valid_kernel_data_descriptor(0x00cf_9b00_0000_ffff));
         assert!(!valid_kernel_data_descriptor(0x00cf_f300_0000_ffff));
+    }
+
+    #[test]
+    fn shared_fail_stop_handler_preserves_exception_gate_policy() {
+        let address = 0xffff_8000_0000_1000;
+        let gates = build_exception_gates(&[address; 32], 0x38).unwrap();
+        for (vector, gate) in gates.into_iter().enumerate() {
+            assert_eq!(
+                u64::from(gate.low) | (u64::from(gate.middle) << 16) | (u64::from(gate.high) << 32),
+                address
+            );
+            assert_eq!(gate.selector, 0x38);
+            assert_eq!(gate.ist, u8::from(vector == 8));
+            assert_eq!(
+                gate.attributes,
+                if matches!(vector, 3 | 4) { 0xee } else { 0x8e }
+            );
+        }
     }
 
     #[test]
