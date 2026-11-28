@@ -306,7 +306,7 @@ pub fn analyze_constants<
                 continue;
             }
             Item::Struct(declaration) => {
-                validate_struct_fields(module, item_index, declaration, &mut struct_states)?;
+                validate_struct_fields(module, item_index, declaration, target, &mut struct_states)?;
                 continue;
             }
             Item::Function(_)
@@ -371,6 +371,7 @@ fn validate_struct_fields<
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     item_index: usize,
     declaration: &crate::StructDeclaration<'source>,
+    target: TargetLayout,
     states: &mut [StructFieldState; MAX_ITEMS],
 ) -> Result<(), SemanticError> {
     if states[item_index] == StructFieldState::Checked {
@@ -379,10 +380,21 @@ fn validate_struct_fields<
     states[item_index] = StructFieldState::Checking;
     // A declaration is traversed only while its field types are unchecked.
     for field in declaration.fields().iter().flatten() {
-        if crate::parser::flat_type_name(field.ty.text) == Some(("char", false)) {
+        let name = if let Some((element, length)) = crate::parser::flat_array_type(field.ty.text) {
+            if length > maximum_unsigned_value("usize", target) {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::UnsupportedStructFieldType,
+                    span: field.ty.span,
+                });
+            }
+            element
+        } else {
+            field.ty.text
+        };
+        if crate::parser::flat_type_name(name) == Some(("char", false)) {
             continue;
         }
-        match resolve_module_type_name(module, field.ty.text) {
+        match resolve_module_type_name(module, name) {
             Ok(ResolvedSourceType::Scalar(_)) => {}
             Ok(ResolvedSourceType::Struct { index, declaration }) => {
                 if states[index] == StructFieldState::Checking {
@@ -391,7 +403,7 @@ fn validate_struct_fields<
                         span: field.ty.span,
                     });
                 }
-                validate_struct_fields(module, index, declaration, states)?;
+                validate_struct_fields(module, index, declaration, target, states)?;
             }
             Err(kind) => {
                 return Err(SemanticError {
@@ -605,6 +617,17 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     name: &str,
     states: &mut [CLayoutState; MAX_ITEMS],
 ) -> Option<CStructLayout> {
+    if let Some((element, length)) = crate::parser::flat_array_type(name) {
+        let layout = x86_64_c_field_layout(module, element, states)?;
+        return Some(CStructLayout {
+            size: crate::expression::array_byte_size(
+                layout.size,
+                length,
+                TargetLayout::X86_64.pointer_bits(),
+            )?,
+            alignment: layout.alignment,
+        });
+    }
     if crate::parser::flat_type_name(name) == Some(("char", false)) {
         return Some(CStructLayout { size: 4, alignment: 4 });
     }

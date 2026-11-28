@@ -943,16 +943,19 @@ impl IntegerAssociatedConstant {
             Self::Bits => u128::from(bits),
             Self::SizeOf => u128::from(bits / 8),
             Self::ArraySizeOf { elements } => {
-                let pointer_bits = IntegerType::Usize.bits(pointer_bits)?;
-                let max_size = (1u128 << (pointer_bits - 1)) - 1;
-                let size = elements.checked_mul(u128::from(bits / 8))?;
-                if size > max_size {
-                    return None;
-                }
-                size
+                array_byte_size(u128::from(bits / 8), elements, pointer_bits)?
             }
         })
     }
+}
+
+pub(crate) fn array_byte_size(element_size: u128, elements: u128, pointer_bits: u8) -> Option<u128> {
+    let width = IntegerType::Usize.bits(pointer_bits)?;
+    if elements >= (1u128 << width) {
+        return None;
+    }
+    let size = element_size.checked_mul(elements)?;
+    (size < (1u128 << (width - 1))).then_some(size)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

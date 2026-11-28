@@ -1276,6 +1276,39 @@ pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
     (name.text != "_").then_some((name.text, qualified))
 }
 
+pub(crate) fn flat_array_type(text: &str) -> Option<(&str, u128)> {
+    let mut tokens = Lexer::new(text);
+    if tokens.next_token().ok()??.kind != TokenKind::OpenBracket {
+        return None;
+    }
+    let first = tokens.next_token().ok()??;
+    let mut separator = tokens.next_token().ok()??;
+    let end = if separator.kind == TokenKind::PathSeparator {
+        let member = tokens.next_token().ok()??;
+        separator = tokens.next_token().ok()??;
+        member.span.end
+    } else {
+        first.span.end
+    };
+    if separator.kind != TokenKind::Semicolon {
+        return None;
+    }
+    let element = text.get(first.span.start..end)?;
+    flat_type_name(element)?;
+    let length = tokens.next_token().ok()??;
+    if length.kind != TokenKind::Integer {
+        return None;
+    }
+    let length = crate::expression::decode_integer(length).ok()?;
+    if length.suffix.is_some_and(|suffix| suffix != "usize")
+        || tokens.next_token().ok()??.kind != TokenKind::CloseBracket
+        || tokens.next_token().ok()?.is_some()
+    {
+        return None;
+    }
+    Some((element, length.value))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Item<'source, const MAX_PARAMETERS: usize> {
     UseAlias(UseAlias<'source>),

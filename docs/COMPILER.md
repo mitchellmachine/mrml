@@ -232,6 +232,9 @@ offsets for named fields and canonical tuple indices in supported
 zero-field structs. The compiler combines split or repeated alignment
 hints by taking the largest value. The hint affects trailing padding and
 the placement of a struct used as a field.
+A struct field can have an array type with a literal `usize` length and
+a supported scalar or local struct element type. The C layout uses the
+element's padded size as its stride and preserves its alignment at length zero.
 
 ## Post-Rust-2024 gap analysis
 
