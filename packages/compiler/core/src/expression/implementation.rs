@@ -854,6 +854,7 @@ pub enum ExprKind<'source> {
     /// A value identifier or the source spelling of a flat-module value path.
     Identifier(&'source str),
     Call {
+        /// A helper name or the source spelling of its flat-module value path.
         callee: &'source str,
         arguments: [Option<ExprId>; MAX_CALL_ARGUMENTS],
         argument_count: usize,
@@ -2322,6 +2323,67 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }
     }
 
+    fn identifier_or_call(
+        &mut self,
+        name: &'source str,
+        span: Span,
+        depth: usize,
+    ) -> Result<ExprId, ExpressionError> {
+        if !self
+            .peek()?
+            .is_some_and(|next| next.kind == TokenKind::OpenParen)
+        {
+            return self.push(Expr {
+                kind: ExprKind::Identifier(name),
+                span,
+            });
+        }
+        self.take()?;
+        let mut arguments = [None; MAX_CALL_ARGUMENTS];
+        let mut argument_count = 0usize;
+        if !self
+            .peek()?
+            .is_some_and(|next| next.kind == TokenKind::CloseParen)
+        {
+            loop {
+                if argument_count == MAX_CALL_ARGUMENTS {
+                    let token = self.peek()?;
+                    return Err(self.error(ExpressionErrorKind::TooManyCallArguments, token));
+                }
+                arguments[argument_count] = Some(self.expression(0, depth + 1)?);
+                argument_count += 1;
+                if !self
+                    .peek()?
+                    .is_some_and(|next| next.kind == TokenKind::Comma)
+                {
+                    break;
+                }
+                self.take()?;
+                if self
+                    .peek()?
+                    .is_some_and(|next| next.kind == TokenKind::CloseParen)
+                {
+                    break;
+                }
+            }
+        }
+        let close = self.take()?;
+        let Some(close) = close.filter(|close| close.kind == TokenKind::CloseParen) else {
+            return Err(self.error(ExpressionErrorKind::ExpectedCloseParen, close));
+        };
+        self.push(Expr {
+            kind: ExprKind::Call {
+                callee: name,
+                arguments,
+                argument_count,
+            },
+            span: Span {
+                start: span.start,
+                end: close.span.end,
+            },
+        })
+    }
+
     fn atom(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
         if depth == MAX_EXPRESSION_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, self.lookahead));
@@ -2468,10 +2530,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                     kind: ExpressionErrorKind::InvalidExpressionTree,
                     span,
                 })?;
-                self.push(Expr {
-                    kind: ExprKind::Identifier(name),
-                    span,
-                })
+                self.identifier_or_call(name, span, depth)
             }
             Some(token) if token.identifier().is_some() => {
                 let name = token.identifier().unwrap().text;
@@ -2614,61 +2673,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if token.text == "_" {
                     return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
                 }
-                if !self
-                    .peek()?
-                    .is_some_and(|next| next.kind == TokenKind::OpenParen)
-                {
-                    return self.push(Expr {
-                        kind: ExprKind::Identifier(name),
-                        span: token.span,
-                    });
-                }
-                self.take()?;
-                let mut arguments = [None; MAX_CALL_ARGUMENTS];
-                let mut argument_count = 0usize;
-                if !self
-                    .peek()?
-                    .is_some_and(|next| next.kind == TokenKind::CloseParen)
-                {
-                    loop {
-                        if argument_count == MAX_CALL_ARGUMENTS {
-                            let token = self.peek()?;
-                            return Err(
-                                self.error(ExpressionErrorKind::TooManyCallArguments, token)
-                            );
-                        }
-                        arguments[argument_count] = Some(self.expression(0, depth + 1)?);
-                        argument_count += 1;
-                        if !self
-                            .peek()?
-                            .is_some_and(|next| next.kind == TokenKind::Comma)
-                        {
-                            break;
-                        }
-                        self.take()?;
-                        if self
-                            .peek()?
-                            .is_some_and(|next| next.kind == TokenKind::CloseParen)
-                        {
-                            break;
-                        }
-                    }
-                }
-                let close = self.take()?;
-                let Some(close) = close.filter(|close| close.kind == TokenKind::CloseParen) else {
-                    return Err(self.error(ExpressionErrorKind::ExpectedCloseParen, close));
-                };
-                self.push(Expr {
-                    kind: ExprKind::Call {
-                        callee: name,
-                        arguments,
-                        argument_count,
-                    },
-                    span: Span {
-                        start: token.span.start,
-                        end: close.span.end,
-                    },
-                })
+                self.identifier_or_call(name, token.span, depth)
             }
             Some(open) if open.kind == TokenKind::OpenBracket => {
                 let mut elements = [None; MAX_ARRAY_ELEMENTS];
