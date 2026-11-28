@@ -115,6 +115,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
 pub enum SemanticErrorKind {
     DuplicateDefinition,
     UnknownUseTarget,
+    PrimitiveTypeImportShadow,
     CyclicImport,
     UnknownScalarTypeAliasTarget,
     CyclicTypeAlias,
@@ -155,6 +156,8 @@ pub fn analyze_constants<
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     target: TargetLayout,
 ) -> Result<ConstantTable<'source, MAX_CONSTANTS>, SemanticError> {
+    const VALUE_NAMESPACE: u8 = 1;
+    const TYPE_NAMESPACE: u8 = 2;
     let mut symbols = [None; MAX_ITEMS];
     let mut table = ConstantTable {
         constants: [None; MAX_CONSTANTS],
@@ -184,40 +187,56 @@ pub fn analyze_constants<
         }
     };
 
-    for (symbol_count, item) in module.items().iter().flatten().enumerate() {
-        let Some((name, name_span)) = (match item {
-            Item::Function(function) => Some((function.name, function.name_span)),
+    for (item_index, item) in module.items().iter().enumerate() {
+        let Some(item) = item else {
+            continue;
+        };
+        let (name, name_span, namespaces) = match item {
+            Item::Function(function) => (function.name, function.name_span, VALUE_NAMESPACE),
             Item::Const(constant) | Item::Static(constant) => {
-                Some((constant.name, constant.name_span))
+                (constant.name, constant.name_span, VALUE_NAMESPACE)
             }
-            Item::Trait(declaration) => Some((declaration.name, declaration.name_span)),
-            Item::TypeAlias(alias) => Some((alias.name, alias.name_span)),
+            Item::Trait(declaration) => (declaration.name, declaration.name_span, TYPE_NAMESPACE),
+            Item::TypeAlias(alias) => (alias.name, alias.name_span, TYPE_NAMESPACE),
             Item::UseAlias(alias) => {
-                let target = module.value_name(alias.target).ok_or(SemanticError {
-                    kind: SemanticErrorKind::CyclicImport,
-                    span: alias.target_span,
-                })?;
-                if !module.declares_value(target) {
+                let targets = module.import_targets(item_index);
+                if targets.value.is_none() && targets.scalar_type.is_none() {
+                    let kind = if module.value_name(alias.target).is_none() {
+                        SemanticErrorKind::CyclicImport
+                    } else {
+                        SemanticErrorKind::UnknownUseTarget
+                    };
                     return Err(SemanticError {
-                        kind: SemanticErrorKind::UnknownUseTarget,
+                        kind,
                         span: alias.target_span,
                     });
                 }
-                Some((alias.name, alias.name_span))
+                if targets.scalar_type.is_some() && crate::parser::is_primitive_type_name(alias.name)
+                {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::PrimitiveTypeImportShadow,
+                        span: alias.name_span,
+                    });
+                }
+                let namespaces = (u8::from(targets.value.is_some()) * VALUE_NAMESPACE)
+                    | (u8::from(targets.scalar_type.is_some()) * TYPE_NAMESPACE);
+                (alias.name, alias.name_span, namespaces)
             }
-            Item::TraitImplementation(_) => None,
-        }) else {
-            continue;
+            Item::TraitImplementation(_) => continue,
         };
-        let in_type_namespace = matches!(item, Item::Trait(_) | Item::TypeAlias(_));
-        let symbol = Some((name, in_type_namespace));
-        if symbols[..symbol_count].contains(&symbol) {
+        if symbols[..item_index]
+            .iter()
+            .flatten()
+            .any(|&(prior_name, prior_namespaces)| {
+                prior_name == name && prior_namespaces & namespaces != 0
+            })
+        {
             return Err(SemanticError {
                 kind: SemanticErrorKind::DuplicateDefinition,
                 span: name_span,
             });
         }
-        symbols[symbol_count] = symbol;
+        symbols[item_index] = Some((name, namespaces));
 
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
@@ -297,14 +316,10 @@ pub(crate) fn resolve_module_scalar_type_name<
             return Ok(identifier);
         }
         name = module
-            .items()
-            .iter()
-            .flatten()
-            .find_map(|item| match item {
-                Item::TypeAlias(alias) if alias.name == identifier => Some(alias.target.text),
-                _ => None,
-            })
-            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
+            .scalar_type_alias(identifier)
+            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?
+            .target
+            .text;
     }
     Err(SemanticErrorKind::CyclicTypeAlias)
 }

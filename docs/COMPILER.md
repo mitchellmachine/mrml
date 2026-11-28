@@ -100,13 +100,16 @@ research.
 ## Single-module imports
 
 The experimental source pipeline supports private `use self::name as alias;`
-and `use crate::name as alias;` declarations for directly declared functions,
-constants, and statics in its flat module. A compiled function uses the
-original declaration's type and value through either name. Aliases share
-the value namespace's duplicate-name check and do not create object symbols.
-Traits occupy the separate type namespace. A local alias can target another
-alias, including one declared later. The resolver
-bounds the chain by the number of source items and diagnoses cycles.
+and `use crate::name as alias;` declarations for functions, constants,
+statics, and scalar type aliases in its flat module. Each import binds in the
+namespaces of its target. A type binding can share a name with a value
+binding, and duplicate definitions are checked within each namespace.
+Functions and constants use the original declaration through either name.
+Imported scalar types retain their underlying type identity. Imports produce
+no object symbols. Local aliases can target another import declared before
+or after them. Resolution is bounded by the item count and diagnoses cycles.
+Importing traits or shadowing primitive type names with type imports is outside
+the supported subset.
 A single-level group such as `use self::{BASE as seed, step as advance};`
 uses the same local alias rules. Each member counts toward the module item
 limit, and the group supports a trailing comma.
