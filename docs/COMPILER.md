@@ -2514,6 +2514,16 @@ passed 650 unit, 1 component, 10 conformance, and 349 replacement tests (1,010
 total). Byte/raw-byte/C strings, literal pooling, larger data or relocation
 capacities, and general static data remain outside this checkpoint.
 
+### Direct string and byte-string literal queries
+
+The experimental runtime emitter supports direct literal length and emptiness
+queries on cooked and raw strings and byte strings, including
+`str` literals viewed through `.as_bytes()`. It uses the existing bounded
+decoder to validate escapes, normalize source CRLF, and count the decoded
+bytes. These queries require no read-only object entry or relocation for the
+receiver. The existing 1,024-byte decode capacity applies. This checkpoint
+covers runtime expressions and local initializers.
+
 ### Direct conditional string-literal return checkpoint
 
 Direct tail `if` expressions may now return either a parameter-backed `&str`

@@ -159,6 +159,46 @@ fn let_patterns_in_statement_conditions_reach_the_object_pipeline() {
 }
 
 #[test]
+fn string_literal_methods_reach_the_object_pipeline() {
+    for (source, accepted) in [
+        (
+            r##"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                let raw_len: usize = r#"a\nb"#.len();
+                if raw_len == 4
+                    && "é\u{1F642}".as_bytes().len() == 6
+                    && b"A\xFF\0".len() == 3
+                    && br"".is_empty()
+                    && !b"\0".is_empty()
+                { 42 } else { 0 }
+            }"##,
+            true,
+        ),
+        (
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if "\xFF".len() == 1 { 42 } else { 0 }
+            }"#,
+            false,
+        ),
+        (
+            r#"#[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                if b"é".is_empty() { 42 } else { 0 }
+            }"#,
+            false,
+        ),
+    ] {
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            );
+            assert_eq!(object.is_ok(), accepted, "{source}");
+        }
+    }
+}
+
+#[test]
 fn interleaved_statements_preserve_scalar_loops_and_loop_tail_values() {
     for source in [
         r#"
