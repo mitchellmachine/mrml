@@ -4466,7 +4466,10 @@ unsafe fn run_bringup(
             && preflight.into_iter().flatten().all(|mapping|
                 active.verify_read_only_mmio_leaves(mapping).is_ok()
             ) {
-            let fourth = VirtAddr::new(0xffff_d800_0010_6000).unwrap_or_else(|_| halt());
+            let bar = preflight[3].unwrap_or_else(|| halt());
+            let fourth = VirtAddr::new(
+                bar.virtual_start().get() + bar.pages() * mrml_kernel::PAGE_SIZE,
+            ).unwrap_or_else(|_| halt());
             if !matches!(active.leaf(fourth), Ok(None)) {
                 halt();
             }

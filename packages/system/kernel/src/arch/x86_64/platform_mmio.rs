@@ -556,9 +556,13 @@ fn q35_fixture_mappings(
     topology: Q35FixtureTopology,
     shutdown: bool,
 ) -> Result<[Option<Mapping>; 4], PlatformMmioError> {
-    let page = |virtual_start, physical, writable| {
+    // Keep the entire device window in a dedicated PML4 slot. The DMA
+    // scratch RAM is in the preceding slot and cannot join this subtree.
+    const FIXTURE_WINDOW: u64 = 0xffff_d880_0010_0000;
+    const _: () = assert!((FIXTURE_WINDOW >> 39) != (super::BOOT_DMA_VIRTUAL_START >> 39));
+    let page = |offset, physical, writable| {
         Mapping::new(
-            VirtAddr::new(virtual_start).map_err(|_| PlatformMmioError::InvalidRange)?,
+            VirtAddr::new(FIXTURE_WINDOW + offset).map_err(|_| PlatformMmioError::InvalidRange)?,
             PhysAddr::new(physical).map_err(|_| PlatformMmioError::InvalidRange)?,
             1,
             if writable {
@@ -573,16 +577,16 @@ fn q35_fixture_mappings(
         Q35FixtureTopology::Control => (0xe00d_8000, None),
         Q35FixtureTopology::Isolated => (
             0xe410_0000,
-            Some(page(0xffff_d800_0010_2000, 0xe400_0000, shutdown)?),
+            Some(page(0x2000, 0xe400_0000, shutdown)?),
         ),
     };
     Ok([
-        Some(page(0xffff_d800_0010_0000, 0xfed9_0000, false)?),
-        Some(page(0xffff_d800_0010_1000, endpoint, shutdown)?),
+        Some(page(0, 0xfed9_0000, false)?),
+        Some(page(0x1000, endpoint, shutdown)?),
         bridge,
         match topology {
             Q35FixtureTopology::Control => None,
-            Q35FixtureTopology::Isolated => Some(page(0xffff_d800_0010_3000, 0x8120_0000, false)?),
+            Q35FixtureTopology::Isolated => Some(page(0x3000, 0x8120_0000, false)?),
         },
     ])
 }

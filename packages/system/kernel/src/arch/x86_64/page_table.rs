@@ -555,6 +555,33 @@ impl<S: PageTableStore> PageTableBuilder<S> {
         Ok(branch)
     }
 
+    /// Install only an exact passive Q35 diagnostic window in an exclusively
+    /// owned, inactive loader hierarchy. The signed fixture caller still
+    /// checks the model, final memory map and external release. This is not a
+    /// publication API for normal boot or for an active root.
+    pub fn install_q35_passive_fixture(
+        &mut self,
+        mappings: [Option<Mapping>; 4],
+    ) -> Result<(), PageTableBuildError> {
+        use super::Q35FixtureTopology::{Control, Isolated};
+        if ![
+            super::q35_fixture_probe_mappings(Control),
+            super::q35_fixture_probe_mappings(Isolated),
+            super::q35_fixture_bar_preflight_mappings(),
+        ].into_iter().any(|expected| expected.is_ok_and(|expected| expected == mappings)) {
+            return Err(PageTableBuildError::MappingMismatch);
+        }
+        let iter = || mappings.into_iter().flatten();
+        let slot = iter().next().ok_or(PageTableBuildError::MappingMismatch)?
+            .virtual_start().pml4_index();
+        let branch = self.prepare_detached_mmio_mappings(slot, iter)?;
+        self.check_detached_mmio_mappings(slot, iter(), &branch)?;
+        let entry = PageTableEntry::table(branch.pdpt, false).map_err(PageTableBuildError::Page)?;
+        // Publish once, after checking every entry and the still-vacant root
+        // slot. A store error requires discarding the entire inactive root.
+        self.store.write(branch.parent, slot, entry.bits())
+    }
+
     fn check_detached_mmio_mappings(
         &self,
         slot: usize,
@@ -3395,6 +3422,55 @@ mod tests {
         let before = builder.store().pages;
         assert_eq!(check(&builder, root, other), Err(PageTableBuildError::PhysicalAlias));
         assert_eq!(builder.store().pages, before);
+    }
+
+    #[test]
+    fn q35_passive_fixture_publishes_only_complete_exact_read_only_windows() {
+        use super::super::Q35FixtureTopology::{Control, Isolated};
+
+        let new = || PageTableBuilder::new(Tables { pages: [[0; 512]; 8], used: 0 }).unwrap();
+        for mappings in [
+            super::super::q35_fixture_probe_mappings(Control).unwrap(),
+            super::super::q35_fixture_probe_mappings(Isolated).unwrap(),
+            super::super::q35_fixture_bar_preflight_mappings().unwrap(),
+        ] {
+            let mut builder = new();
+            let root = builder.root();
+            let scratch = VirtAddr::new(super::super::BOOT_DMA_VIRTUAL_START).unwrap();
+            let scratch_frame = PhysAddr::new(0x20_0000).unwrap();
+            builder.map_page(scratch, scratch_frame, PagePermissions::KERNEL_READ_WRITE).unwrap();
+            let scratch_before = active_leaf_from_store(builder.store(), root, scratch).unwrap();
+            builder.install_q35_passive_fixture(mappings).unwrap();
+            assert_eq!(builder.store().used, 7);
+            assert_eq!(active_leaf_from_store(builder.store(), root, scratch).unwrap(), scratch_before);
+            for mapping in mappings.into_iter().flatten() {
+                verify_read_only_mmio_from_store(builder.store(), root, mapping).unwrap();
+            }
+            let mut duplicate = new();
+            let physical = mappings[0].unwrap().physical_start();
+            duplicate.map_page(
+                VirtAddr::new(0xffff_a000_0000_0000).unwrap(),
+                physical,
+                PagePermissions::KERNEL_READ,
+            ).unwrap();
+            let before = duplicate.store().pages;
+            assert_eq!(
+                duplicate.install_q35_passive_fixture(mappings),
+                Err(PageTableBuildError::PhysicalAlias)
+            );
+            assert_eq!(duplicate.store().pages, before);
+        }
+        let mut builder = new();
+        let before = builder.store().pages[0];
+        let writable = super::super::q35_fixture_activation_mappings().unwrap();
+        assert_eq!(builder.install_q35_passive_fixture(writable), Err(PageTableBuildError::MappingMismatch));
+        assert_eq!(builder.store().used, 1);
+        let passive = super::super::q35_fixture_probe_mappings(Control).unwrap();
+        for _ in 0..5 {
+            builder.store.allocate_zeroed().unwrap();
+        }
+        assert_eq!(builder.install_q35_passive_fixture(passive), Err(PageTableBuildError::Storage));
+        assert_eq!(builder.store().pages[0], before);
     }
 
     #[test]
