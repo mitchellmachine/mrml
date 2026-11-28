@@ -16,6 +16,25 @@ pub enum PlatformMmioError {
     CpuProtection,
 }
 
+/// Checked geometry for a dedicated ECAM table reservation. This is
+/// metadata, not ownership of writable RAM or evidence of DMA exclusion.
+#[derive(Debug, Eq, PartialEq)]
+#[must_use]
+pub struct BootEcamTableReservation(MemoryRegion);
+
+impl BootEcamTableReservation {
+    pub const fn region(&self) -> MemoryRegion {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootEcamReservationError {
+    InvalidExtent,
+    OutsideHostTables,
+    Overlap,
+}
+
 /// Candidate CPU mappings for the exact PCI windows in a pinned owner policy.
 /// The final firmware memory map must independently classify every page as
 /// MMIO. The plan installs nothing and grants no register or DMA access.
@@ -98,6 +117,43 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
     /// Does not reserve memory or establish that candidate backing is safe.
     pub const fn required_table_frames(&self) -> u64 {
         self.table_frames
+    }
+
+    /// Check independently chosen backing against the final memory map and
+    /// the existing supervisor reservation. Neither exclusion nor ownership
+    /// can be inferred merely from the firmware's memory classification.
+    pub fn check_table_reservation(
+        &self,
+        memory: &MemoryMap<'_>,
+        base: PhysAddr,
+        supervisor: MemoryRegion,
+    ) -> Result<BootEcamTableReservation, BootEcamReservationError> {
+        use BootEcamReservationError::{InvalidExtent, OutsideHostTables, Overlap};
+        let candidate = MemoryRegion::new(base, self.table_frames, MemoryKind::BootHostTables)
+            .map_err(|_| InvalidExtent)?;
+        let is_host_table_extent = |extent: MemoryRegion| {
+            extent.kind() == MemoryKind::BootHostTables
+                && extent.start().get() >= 0x10000
+                && extent.end() <= 1 << 47
+                && memory.regions().iter().any(|region| {
+                    region.kind() == MemoryKind::BootHostTables
+                        && region.start() <= extent.start()
+                        && region.end() >= extent.end()
+                })
+        };
+        if !is_host_table_extent(candidate) || !is_host_table_extent(supervisor) {
+            return Err(OutsideHostTables);
+        }
+        let overlaps = |start, end| candidate.start().get() < end && start < candidate.end();
+        if overlaps(supervisor.start().get(), supervisor.end())
+            || self.mappings().any(|mapping| {
+                let start = mapping.physical_start().get();
+                overlaps(start, start + mapping.pages() * PAGE_SIZE)
+            })
+        {
+            return Err(Overlap);
+        }
+        Ok(BootEcamTableReservation(candidate))
     }
 
     /// Verify that the exact boot root has an unused slot for a detached
@@ -1368,6 +1424,40 @@ mod tests {
         let start = VirtAddr::new(0xffff_d900_0000_0000).unwrap();
         let plan = BootEcamReadPlan::new(&policy, &memory, start).unwrap();
         assert_eq!(plan.required_table_frames(), 3);
+        let host_tables = |start, pages| {
+            MemoryRegion::new(phys(start), pages, MemoryKind::BootHostTables).unwrap()
+        };
+        let combined = [
+            host_tables(0x20_0000, 12),
+            regions[0],
+            regions[1],
+            regions[2],
+        ];
+        let with_tables = MemoryMap::new(&combined).unwrap();
+        let supervisor = host_tables(0x20_0000, 9);
+        let base = phys(supervisor.end());
+        assert_eq!(
+            plan.check_table_reservation(&with_tables, base, supervisor).unwrap().region(),
+            host_tables(base.get(), 3),
+        );
+        assert_eq!(
+            plan.check_table_reservation(&with_tables, phys(base.get() - PAGE_SIZE), supervisor),
+            Err(BootEcamReservationError::Overlap),
+        );
+        assert_eq!(
+            plan.check_table_reservation(&with_tables, phys(base.get() + PAGE_SIZE), supervisor),
+            Err(BootEcamReservationError::OutsideHostTables),
+        );
+        assert_eq!(
+            plan.check_table_reservation(&with_tables, base, regions[0]),
+            Err(BootEcamReservationError::OutsideHostTables),
+        );
+        let misclassified = [combined[0], host_tables(0xe030_0000, 64), regions[1], regions[2]];
+        let changed_map = MemoryMap::new(&misclassified).unwrap();
+        assert_eq!(
+            plan.check_table_reservation(&changed_map, phys(0xe030_0000), supervisor),
+            Err(BootEcamReservationError::Overlap),
+        );
         for (address, frames) in [
             (start.get() + (1 << 20), 4),
             (start.get() + (1 << 30) - (1 << 20), 5),

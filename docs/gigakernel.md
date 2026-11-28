@@ -555,6 +555,13 @@ levels when a window crosses 2 MiB or 1 GiB boundaries. The builder checks
 the finished subtree before returning its descriptor; RAM reservation and
 attachment remain separate operations.
 
+An independently chosen RAM base can now be checked against the exact
+frame budget and the final boot table reservation. The ECAM subrange must
+fit entirely in reserved host-table memory without overlapping the
+supervisor's slice or any planned PCI window. An unsplit reservation that
+is entirely assigned to the supervisor cannot also back ECAM. This shape
+check does not open the memory for writing or prove DMA exclusion.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.
