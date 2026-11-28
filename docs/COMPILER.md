@@ -2548,6 +2548,11 @@ This preserves sign extension when widening negative values from primitive
 associated constants, named constants, and const helpers to either signed or
 unsigned integers.
 
+A direct unsuffixed integer literal in a cast takes the target integer type.
+This includes directly negated literals. The inferred type checks the literal's
+range and rejects unsigned negation, including `-0`. An explicit literal
+suffix keeps its own type and permits conversions such as `256u16 as u8`.
+
 ### Constant Boolean negation
 
 The constant IR retains Boolean types on literals, declared constants,
