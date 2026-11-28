@@ -251,6 +251,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnresolvedConstantName) => {
                 "unresolved module value in scalar constant"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::ExpectedBooleanOperand) => {
+                "expected a Boolean operand in scalar constant"
+            }
             CompileErrorKind::Semantic(_) => "semantic analysis failed",
             CompileErrorKind::TraitDeclaration(_) => "trait declaration admission failed",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",

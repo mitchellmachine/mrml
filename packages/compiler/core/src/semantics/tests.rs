@@ -159,6 +159,35 @@ mod tests {
     }
 
     #[test]
+    fn checks_both_operands_of_scalar_constant_short_circuit_operators() {
+        for (source, operand) in [
+            ("const A: bool = true || 1u8;", "1u8"),
+            (
+                "const A: bool = false && crate::NUMBER; const NUMBER: u8 = 1;",
+                "crate::NUMBER",
+            ),
+            (
+                "const A: bool = true || number(); const fn number() -> u8 { 1 }",
+                "number()",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+            let error =
+                analyze_constants::<2, 16, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::ExpectedBooleanOperand);
+            assert_eq!(&source[error.span.start..error.span.end], operand);
+        }
+
+        let source = "use self::FLAG as ENABLED; \
+            const A: bool = true || if crate::ENABLED { false } else { test(0) }; \
+            static FLAG: bool = false; \
+            const fn test(denominator: u16) -> bool { 1 / denominator == 1 }";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let table = analyze_constants::<4, 16, 4, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("A"), Some(1));
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()
@@ -254,26 +283,38 @@ mod tests {
     }
 
     #[test]
-    fn integer_constant_ir_checks_boolean_operands() {
+    fn integer_constant_initializers_check_boolean_types() {
         let source = "const FLAG: bool = true; \
             const SELECTED: u16 = if FLAG && 'b' == 'b' { 42 } else { 0 };";
         let module = Parser::new(source).parse_module::<2, 2>().unwrap();
         let table = analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap();
         assert_eq!(table.resolve("SELECTED"), Some(42));
 
-        for source in [
-            "const FLAG: u8 = 1; const BAD: u16 = if FLAG { 42 } else { 0 };",
-            "const BAD: u16 = if '*' { 42 } else { 0 };",
-            "const BAD: u16 = (1u8 && true) as u16 + 41;",
-            "const BAD: u16 = (true && '*') as u16 + 41;",
+        let invalid_condition =
+            SemanticErrorKind::Execution(ExecutionError::BooleanOperandTypeMismatch);
+        let invalid_operand = SemanticErrorKind::ExpectedBooleanOperand;
+        for (source, expected) in [
+            (
+                "const FLAG: u8 = 1; const BAD: u16 = if FLAG { 42 } else { 0 };",
+                invalid_condition,
+            ),
+            (
+                "const BAD: u16 = if '*' { 42 } else { 0 };",
+                invalid_condition,
+            ),
+            (
+                "const BAD: u16 = (1u8 && true) as u16 + 41;",
+                invalid_operand,
+            ),
+            (
+                "const BAD: u16 = (true && '*') as u16 + 41;",
+                invalid_operand,
+            ),
         ] {
             let module = Parser::new(source).parse_module::<2, 2>().unwrap();
             let error =
                 analyze_constants::<2, 24, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
-            assert_eq!(
-                error.kind,
-                SemanticErrorKind::Execution(ExecutionError::BooleanOperandTypeMismatch)
-            );
+            assert_eq!(error.kind, expected);
         }
     }
 
