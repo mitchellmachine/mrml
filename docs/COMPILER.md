@@ -131,8 +131,10 @@ and the declared result type of a top-level conditional. These checks also
 apply to skipped conditions and arms. Unsuffixed integer arms can infer
 their width from the other arm or the declaration. Deferred references use
 the declared types, cycles produce an error, and the table is in source order.
-Const helper arguments are evaluated in the caller's scope and participate
-in the same dependency worklist, including arguments of nested calls.
+Scalar initializer calls check their const target, arity, and known
+argument types before evaluation, including calls in unselected branches.
+Arguments are evaluated in the caller's scope and participate in the same
+dependency worklist, including arguments of nested calls.
 Each helper body starts with the available module constants and its own
 parameters. The worklist follows supported scalar references in a helper's
 tail expression and straight-line local initializers, including nested

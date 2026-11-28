@@ -124,6 +124,9 @@ pub enum SemanticErrorKind {
     IncompatibleScalarBinaryOperands,
     ConditionalConstantTypeMismatch,
     ConditionalConstantResultTypeMismatch,
+    InvalidScalarConstCallTarget,
+    ScalarConstCallArityMismatch,
+    ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,
     UnsupportedConstantType,
     ConstantOutOfRange,
@@ -580,7 +583,7 @@ fn check_scalar_constant_types<
             .and_then(|name| module.value_item(name))
     };
     // In this scalar subset, the parser appends parents after their operands.
-    let mut types = [None; MAX_NODES];
+    let mut types: [Option<ScalarConstantType>; MAX_NODES] = [None; MAX_NODES];
     for (index, expression) in tree.nodes().iter().enumerate() {
         let Some(expression) = expression else {
             continue;
@@ -597,12 +600,44 @@ fn check_scalar_constant_types<
                 }
                 _ => None,
             },
-            ExprKind::Call { callee, .. } => match declaration(callee) {
-                Some(Item::Function(function)) => function
+            ExprKind::Call {
+                callee,
+                arguments,
+                argument_count,
+            } => {
+                let function =
+                    find_declared_const_function(module, callee).ok_or(SemanticError {
+                        kind: SemanticErrorKind::InvalidScalarConstCallTarget,
+                        span: Span {
+                            start: expression.span.start,
+                            end: expression.span.start + callee.len(),
+                        },
+                    })?;
+                if function.parameter_count() != argument_count {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::ScalarConstCallArityMismatch,
+                        span: expression.span,
+                    });
+                }
+                for (argument, parameter) in arguments[..argument_count]
+                    .iter()
+                    .flatten()
+                    .zip(function.parameters().iter().flatten())
+                {
+                    if let Some(actual) = type_of(*argument)
+                        && let Some(expected) = ScalarConstantType::from_name(parameter.ty.text)
+                        && actual.common_type(expected).is_none()
+                    {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::ScalarConstCallArgumentTypeMismatch,
+                            span: operand_span(*argument),
+                        });
+                    }
+                }
+                function
                     .return_type
-                    .and_then(|ty| ScalarConstantType::from_name(ty.text)),
-                _ => None,
-            },
+                    .and_then(|ty| ScalarConstantType::from_name(ty.text))
+            }
             ExprKind::Integer(literal) => Some(ScalarConstantType::Integer(
                 literal.suffix.and_then(IntegerType::from_name),
             )),
