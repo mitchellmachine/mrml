@@ -511,7 +511,9 @@ pub(crate) fn resolve_module_type_alignment<
     }
     match resolve_module_type_name(module, name).ok()? {
         ResolvedSourceType::Scalar("bool") => Some(1),
-        ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(1),
+        ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => {
+            Some(declaration.minimum_alignment())
+        }
         _ => None,
     }
 }
@@ -624,7 +626,10 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     states: &mut [CLayoutState; MAX_ITEMS],
 ) -> Option<CStructLayout> {
     if declaration.fields().is_empty() {
-        return Some(CStructLayout { size: 0, alignment: 1 });
+        return Some(CStructLayout {
+            size: 0,
+            alignment: declaration.minimum_alignment(),
+        });
     }
     if !declaration.c_repr {
         return None;
@@ -635,7 +640,10 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         CLayoutState::Unchecked => {}
     }
     states[index] = CLayoutState::Checking;
-    let mut layout = CStructLayout { size: 0, alignment: 1 };
+    let mut layout = CStructLayout {
+        size: 0,
+        alignment: declaration.minimum_alignment(),
+    };
     for field in declaration.fields().iter().flatten() {
         let field = x86_64_c_field_layout(module, field.ty.text, states)?;
         layout.size = align_c_struct_size(layout.size, field.alignment)?.checked_add(field.size)?;

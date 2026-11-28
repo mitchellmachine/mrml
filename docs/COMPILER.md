@@ -228,6 +228,10 @@ as `usize`. An integer array keeps its element alignment even at length zero.
 The relative and absolute forms of `core::mem::offset_of!` return `usize`
 offsets for named fields and canonical tuple indices in supported
 `#[repr(C)]` structs. A field path can reach into nested C structs.
+`repr(align(N))` supplies a minimum struct alignment for C layouts and
+zero-field structs. The compiler combines split or repeated alignment
+hints by taking the largest value. The hint affects trailing padding and
+the placement of a struct used as a field.
 
 ## Post-Rust-2024 gap analysis
 

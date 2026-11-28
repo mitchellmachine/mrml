@@ -6975,7 +6975,7 @@ fn binary_operator(text: &str) -> Option<(BinaryOperator, u8)> {
     })
 }
 
-fn decode_integer(token: Token<'_>) -> Result<IntegerLiteral<'_>, ExpressionError> {
+pub(crate) fn decode_integer(token: Token<'_>) -> Result<IntegerLiteral<'_>, ExpressionError> {
     let bytes = token.text.as_bytes();
     let (radix, mut position) = match bytes {
         [b'0', b'x', ..] => (16u32, 2usize),

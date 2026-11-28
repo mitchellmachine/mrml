@@ -1220,6 +1220,7 @@ pub struct TypeAlias<'source> {
 }
 
 pub const MAX_STRUCT_FIELDS: usize = 8;
+const MAX_STRUCT_ALIGNMENT: u32 = 1 << 29;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StructField<'source> {
@@ -1233,6 +1234,7 @@ pub struct StructField<'source> {
 pub struct StructDeclaration<'source> {
     pub public: bool,
     pub c_repr: bool,
+    pub repr_align: Option<u32>,
     pub name: &'source str,
     pub name_span: Span,
     pub has_value_constructor: bool,
@@ -1243,6 +1245,10 @@ pub struct StructDeclaration<'source> {
 impl<'source> StructDeclaration<'source> {
     pub fn fields(&self) -> &[Option<StructField<'source>>] {
         &self.fields[..self.field_count]
+    }
+
+    pub(crate) fn minimum_alignment(&self) -> u128 {
+        u128::from(self.repr_align.unwrap_or(1))
     }
 }
 
@@ -1445,8 +1451,9 @@ pub enum ParseErrorKind {
     ExpectedStructBody,
     ExpectedStructFieldColon,
     ExpectedStructFieldSeparator,
-    ExpectedCRepresentation,
-    CRepresentationRequiresStruct,
+    ExpectedStructRepresentation,
+    InvalidRepresentationAlignment,
+    RepresentationRequiresStruct,
     DuplicateStructField,
     TooManyStructFields,
     ExpectedEnumBody,
@@ -1540,7 +1547,9 @@ struct ItemAttributes<'source> {
     export_abi: Option<FunctionAbi>,
     export_name: Option<Token<'source>>,
     inline_hint: Option<Token<'source>>,
-    c_repr: Option<Token<'source>>,
+    representation: Option<Token<'source>>,
+    c_repr: bool,
+    repr_align: Option<u32>,
 }
 
 fn export_name_literal(token: Token<'_>) -> Option<&str> {
@@ -4040,6 +4049,48 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    fn representation_alignment(&mut self) -> Result<u32, ParseError> {
+        self.expect_kind(TokenKind::OpenParen, ParseErrorKind::InvalidRepresentationAlignment)?;
+        let token = self.take()?;
+        let value = token
+            .filter(|token| token.kind == TokenKind::Integer)
+            .and_then(|token| crate::expression::decode_integer(token).ok())
+            .filter(|literal| literal.suffix.is_none())
+            .and_then(|literal| u32::try_from(literal.value).ok())
+            .filter(|value| value.is_power_of_two() && *value <= MAX_STRUCT_ALIGNMENT)
+            .ok_or_else(|| self.error(ParseErrorKind::InvalidRepresentationAlignment, token))?;
+        self.expect_kind(TokenKind::CloseParen, ParseErrorKind::InvalidRepresentationAlignment)?;
+        Ok(value)
+    }
+
+    fn struct_representation(
+        &mut self,
+        attribute: Token<'source>,
+        attributes: &mut ItemAttributes<'source>,
+    ) -> Result<(), ParseError> {
+        self.expect_kind(TokenKind::OpenParen, ParseErrorKind::ExpectedStructRepresentation)?;
+        loop {
+            let hint = self.take()?;
+            match hint.and_then(Token::identifier).map(|hint| hint.text) {
+                Some("C") if !attributes.c_repr => attributes.c_repr = true,
+                Some("align") => {
+                    let alignment = self.representation_alignment()?;
+                    attributes.repr_align = Some(attributes.repr_align.unwrap_or(1).max(alignment));
+                }
+                _ => return Err(self.error(ParseErrorKind::ExpectedStructRepresentation, hint)),
+            }
+            if self.take_text(")")?.is_some() {
+                break;
+            }
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedStructRepresentation)?;
+            if self.take_text(")")?.is_some() {
+                break;
+            }
+        }
+        attributes.representation = Some(attribute);
+        Ok(())
+    }
+
     fn item_attributes(&mut self) -> Result<ItemAttributes<'source>, ParseError> {
         let mut attributes = ItemAttributes::default();
         while self.take_text("#")?.is_some() {
@@ -4078,18 +4129,8 @@ impl<'source> Parser<'source> {
                     ParseErrorKind::ExpectedAttributeDelimiter,
                 )?;
                 attributes.export_abi = Some(FunctionAbi::MrmlV1);
-            } else if namespace.text == "repr" && attributes.c_repr.is_none() {
-                self.expect_kind(TokenKind::OpenParen, ParseErrorKind::ExpectedCRepresentation)?;
-                let representation = self.take()?;
-                if !representation
-                    .and_then(Token::identifier)
-                    .is_some_and(|token| token.text == "C")
-                {
-                    return Err(self.error(ParseErrorKind::ExpectedCRepresentation, representation));
-                }
-                self.take_text(",")?;
-                self.expect_kind(TokenKind::CloseParen, ParseErrorKind::ExpectedCRepresentation)?;
-                attributes.c_repr = Some(namespace);
+            } else if namespace.text == "repr" {
+                self.struct_representation(namespace, &mut attributes)?;
             } else if namespace.text == "inline" {
                 if self.take_text("(")?.is_some() {
                     let mode = self.take()?;
@@ -4781,6 +4822,7 @@ impl<'source> Parser<'source> {
         keyword: Token<'source>,
         public: bool,
         c_repr: bool,
+        repr_align: Option<u32>,
     ) -> Result<StructDeclaration<'source>, ParseError> {
         let is_struct = keyword.text == "struct";
         let name = self.take()?;
@@ -4808,6 +4850,7 @@ impl<'source> Parser<'source> {
             let mut declaration = StructDeclaration {
                 public,
                 c_repr,
+                repr_align,
                 name: identifier.text,
                 name_span: identifier.span,
                 has_value_constructor: opening.kind != TokenKind::OpenBrace,
@@ -4941,17 +4984,19 @@ impl<'source> Parser<'source> {
                 export_abi,
                 export_name,
                 inline_hint,
+                representation,
                 c_repr,
+                repr_align,
             } = self.item_attributes()?;
             let visibility = self.visibility()?;
             // Only unqualified pub satisfies the public export checks.
             let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
-            if let Some(representation) = c_repr
+            if let Some(representation) = representation
                 && !keyword.is_some_and(|token| token.text == "struct")
             {
                 return Err(self.error(
-                    ParseErrorKind::CRepresentationRequiresStruct,
+                    ParseErrorKind::RepresentationRequiresStruct,
                     Some(representation),
                 ));
             }
@@ -4983,7 +5028,7 @@ impl<'source> Parser<'source> {
                 && export_abi.is_none()
             {
                 let declaration =
-                    self.aggregate_declaration(keyword, public, c_repr.is_some())?;
+                    self.aggregate_declaration(keyword, public, c_repr, repr_align)?;
                 module.items[module.item_count] = Some(Item::Struct(declaration));
                 module.item_count += 1;
                 continue;
