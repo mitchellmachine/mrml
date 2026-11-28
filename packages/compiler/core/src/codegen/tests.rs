@@ -14365,6 +14365,32 @@ mod tests {
     }
 
     #[test]
+    fn constant_right_shift_preserves_local_type_context() {
+        for (source, accepted) in [
+            (
+                "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { let shifted = 4294967296 >> 32; let alias = shifted; let value: u64 = (alias); if value == 1u64 { 42 } else { 0 } }",
+                true,
+            ),
+            (
+                "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { let mut shifted: u64 = 0; shifted = 4294967296 >> 32; if shifted == 1u64 { 42 } else { 0 } }",
+                true,
+            ),
+            (
+                "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { let shifted = 1 >> 32; if shifted == 0 { 42 } else { 0 } }",
+                false,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 4>().unwrap();
+            let Some(Item::Function(function)) = module.items()[0] else {
+                panic!("expected function")
+            };
+            let compiled =
+                compile_x86_64_constant_function::<_, 256, 4, 32>(&function, &NoConstants);
+            assert_eq!(compiled.is_ok(), accepted, "{source}");
+        }
+    }
+
+    #[test]
     fn emits_typed_lazy_if_expressions() {
         let module = Parser::new(
             "#[unsafe(no_mangle)] pub extern \"C\" fn choose(value: u64, guard: bool) -> u64 { if guard { value } else { 10 / value } }",

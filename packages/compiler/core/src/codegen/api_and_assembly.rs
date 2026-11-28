@@ -199,6 +199,40 @@ struct ConstantLocal<'source> {
     value: u128,
     ty: crate::IntegerType,
     mutable: bool,
+    has_inferred_shift_type: bool,
+}
+
+fn annotated_constant_alias_types<const MAX_LOCALS: usize>(
+    body: &crate::FunctionBody<'_, MAX_LOCALS>,
+) -> [Option<crate::IntegerType>; MAX_LOCALS] {
+    let mut types = [None; MAX_LOCALS];
+    let locals = body.locals();
+    for (index, binding) in locals.iter().enumerate().rev() {
+        let Some(binding) = binding else { continue };
+        let Some(ty) = binding
+            .ty
+            .and_then(|ty| crate::IntegerType::from_name(ty.text))
+            .or(types[index])
+        else {
+            continue;
+        };
+        let Ok(initializer) = binding.parse_initializer::<1>() else {
+            continue;
+        };
+        let Some(ExprKind::Identifier(name)) = initializer
+            .expression(initializer.root())
+            .map(|expression| expression.kind)
+        else {
+            continue;
+        };
+        if let Some(source) = locals[..index]
+            .iter()
+            .rposition(|local| local.is_some_and(|local| local.name == name))
+        {
+            types[source] = Some(ty);
+        }
+    }
+    types
 }
 
 struct LocalResolver<'values, 'source, R, const MAX_LOCALS: usize> {
@@ -350,7 +384,9 @@ pub fn compile_x86_64_constant_function<
         })?;
     let mut local_values: [Option<ConstantLocal<'source>>; MAX_PARAMETERS] = [None; MAX_PARAMETERS];
     let mut local_count = 0usize;
-    for local in body.locals().iter().flatten() {
+    let alias_types = annotated_constant_alias_types(&body);
+    for (local_index, local) in body.locals().iter().enumerate() {
+        let Some(local) = local else { continue };
         let tree = local
             .parse_initializer::<MAX_EXPRESSION_NODES>()
             .map_err(|error| CodegenError {
@@ -371,6 +407,31 @@ pub fn compile_x86_64_constant_function<
                 kind,
                 span: translate_span(function.body_expression_span.start, local.initializer_span),
             })?;
+        let inferred_shift_type = alias_types[local_index].filter(|_| {
+            if !matches!(expression_type, RuntimeExpressionType::Integer(None)) {
+                return false;
+            }
+            if let Some(ExprKind::Identifier(name)) = tree
+                .expression(tree.root())
+                .map(|expression| expression.kind)
+            {
+                return local_values[..local_count]
+                    .iter()
+                    .rev()
+                    .flatten()
+                    .find(|value| value.name == name)
+                    .is_some_and(|value| value.has_inferred_shift_type);
+            }
+            tree.nodes().iter().flatten().any(|expression| {
+                matches!(
+                    expression.kind,
+                    ExprKind::Binary {
+                        operator: crate::BinaryOperator::ShiftRight,
+                        ..
+                    }
+                )
+            })
+        });
         let local_type = if let Some(ty) = local.ty {
             let integer_type = crate::IntegerType::from_name(ty.text).ok_or(CodegenError {
                 kind: CodegenErrorKind::UnsupportedRuntimeType,
@@ -401,7 +462,9 @@ pub fn compile_x86_64_constant_function<
                     });
                 }
                 RuntimeExpressionType::Integer(Some(ty)) => ty,
-                RuntimeExpressionType::Integer(None) => return_integer_type,
+                RuntimeExpressionType::Integer(None) => {
+                    inferred_shift_type.unwrap_or(return_integer_type)
+                }
                 RuntimeExpressionType::Bool | RuntimeExpressionType::Char => {
                     return Err(CodegenError {
                         kind: CodegenErrorKind::RuntimeTypeMismatch,
@@ -422,7 +485,7 @@ pub fn compile_x86_64_constant_function<
                 span: translate_span(function.body_expression_span.start, local.initializer_span),
             });
         }
-        let expected_integer = local.ty.map(|_| local_type);
+        let expected_integer = local.ty.map(|_| local_type).or(inferred_shift_type);
         let program = lower_expression_with_expected_integer::<
             MAX_FUNCTION_IR_INSTRUCTIONS,
             MAX_EXPRESSION_NODES,
@@ -460,6 +523,7 @@ pub fn compile_x86_64_constant_function<
                 value,
                 ty: local_type,
                 mutable: local.mutable,
+                has_inferred_shift_type: inferred_shift_type.is_some(),
             });
             local_count += 1;
         }
@@ -580,8 +644,13 @@ pub fn compile_x86_64_constant_function<
             values: &local_values,
             count: local_count,
         };
+        let expected_type =
+            (assignment.operator == crate::AssignmentOperator::Assign).then_some(target.ty);
         let right = program
-            .execute::<_, MAX_FUNCTION_STACK_VALUES>(&local_resolver)
+            .execute_with_expected_integer::<_, MAX_FUNCTION_STACK_VALUES>(
+                &local_resolver,
+                expected_type,
+            )
             .map_err(|error| CodegenError {
                 kind: CodegenErrorKind::Execution(error),
                 span: translate_span(function.body_expression_span.start, assignment.value_span),
