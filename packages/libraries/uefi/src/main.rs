@@ -204,6 +204,8 @@ struct Framebuffer {
 struct Transition {
     root: u64,
     boot_dma: Option<u64>,
+    #[cfg(feature = "retained-envelope-boot")]
+    boot_host_tables: Option<u64>,
     #[cfg(feature = "q35-mmio-probe")]
     q35_snapshot: [u8; 64],
     #[cfg(feature = "q35-mmio-probe")]
@@ -1206,6 +1208,8 @@ unsafe fn boot(
         image_address,
         framebuffer,
         prepared_service,
+        #[cfg(feature = "retained-envelope-boot")]
+        supervisor_selection.is_some(),
         #[cfg(feature = "q35-mmio-probe")]
         acpi_root,
     )?;
@@ -1529,6 +1533,17 @@ unsafe fn launch_after_exit(
                 paint_boot_stage(framebuffer, b"MRML BOOT DMA REGION FAIL");
                 halt();
             });
+    }
+    #[cfg(feature = "retained-envelope-boot")]
+    if let Some(base) = transition.boot_host_tables {
+        region_count = verify_boot_host_table_backing(
+            map_bytes, descriptor_size, base, BOOT_HOST_TABLE_PAGES,
+        )
+        .and_then(|()| mark_boot_host_table_backing(regions, region_count, base, BOOT_HOST_TABLE_PAGES))
+        .unwrap_or_else(|_| {
+            paint_boot_stage(framebuffer, b"MRML HOST TABLE ARENA FAIL");
+            halt();
+        });
     }
     loader_trace(0xb1);
     paint_boot_stage(framebuffer, b"MRML MAP PASS");
@@ -2486,6 +2501,7 @@ fn enter_kernel(
             NormalizedMemoryKind::Acpi => MemoryKind::Acpi,
             NormalizedMemoryKind::Reserved => MemoryKind::Reserved,
             NormalizedMemoryKind::BootDma => MemoryKind::BootDma,
+            NormalizedMemoryKind::BootHostTables => MemoryKind::BootHostTables,
         };
         *destination = MemoryRegion::new(
             PhysAddr::new(source.start).map_err(|_| LOAD_ERROR)?,
@@ -2598,12 +2614,24 @@ fn enter_kernel(
     }
 }
 
+#[cfg(feature = "retained-envelope-boot")]
+const BOOT_HOST_TABLE_PAGES: u16 = 256;
+
+fn allocate_bounded_loader_pages(services: &BootServices, pages: u16, limit: u64) -> Result<u64, Status> {
+    let mut base = limit - 1;
+    // SAFETY: Boot Services are live and the output is a local u64. This
+    // requests a contiguous EfiLoaderData allocation below the supplied limit.
+    check(unsafe { (services.allocate_pages)(1, 2, usize::from(pages), &mut base) })?;
+    Ok(base)
+}
+
 fn prepare_transition(
     services: &BootServices,
     image: &PeImage<'_>,
     image_address: u64,
     framebuffer: Framebuffer,
     service: PreparedService,
+    #[cfg(feature = "retained-envelope-boot")] reserve_host_tables: bool,
     #[cfg(feature = "q35-mmio-probe")] acpi_root: u64,
 ) -> Result<Transition, Status> {
     let stack_allocation_pages = MAX_X86_64_CPUS
@@ -2757,15 +2785,24 @@ fn prepare_transition(
             PagePermissions::KERNEL_READ_WRITE,
         )?;
     }
+    #[cfg(feature = "retained-envelope-boot")]
+    let boot_host_tables = if reserve_host_tables {
+        let limit = 1u64 << 47;
+        let base = allocate_bounded_loader_pages(services, BOOT_HOST_TABLE_PAGES, limit)?;
+        if base < 0x10000
+            || base.checked_add(u64::from(BOOT_HOST_TABLE_PAGES) * PAGE_BYTES as u64)
+                .is_none_or(|end| end > limit)
+        {
+            return Err(LOAD_ERROR);
+        }
+        map_identity(&mut tables, base, u64::from(BOOT_HOST_TABLE_PAGES), PagePermissions::KERNEL_READ_WRITE)?;
+        Some(base)
+    } else {
+        None
+    };
     let boot_dma = if cfg!(feature = "boot-dma-probe") {
         let limit = 1u64 << BOOT_DMA_PROBE_PHYSICAL_BITS;
-        let mut base = limit - 1;
-        // SAFETY: firmware services are live; the output is a stack u64 and
-        // the call requests a bounded contiguous EfiLoaderData allocation
-        // using AllocateMaxAddress. The returned address is checked below.
-        check(unsafe {
-            (services.allocate_pages)(1, 2, usize::from(BOOT_DMA_PROBE_PAGES), &mut base)
-        })?;
+        let base = allocate_bounded_loader_pages(services, BOOT_DMA_PROBE_PAGES, limit)?;
         let region = MemoryRegion::new(
             PhysAddr::new(base).map_err(|_| LOAD_ERROR)?,
             u64::from(BOOT_DMA_PROBE_PAGES),
@@ -2824,6 +2861,8 @@ fn prepare_transition(
     Ok(Transition {
         root: tables.root().get(),
         boot_dma,
+        #[cfg(feature = "retained-envelope-boot")]
+        boot_host_tables,
         #[cfg(feature = "q35-mmio-probe")]
         q35_snapshot,
         #[cfg(feature = "q35-mmio-probe")]

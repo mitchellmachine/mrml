@@ -1814,6 +1814,7 @@ pub enum NormalizedMemoryKind {
     Acpi = 4,
     Reserved = 5,
     BootDma = 6,
+    BootHostTables = 7,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1907,6 +1908,26 @@ pub fn mark_boot_dma_backing(
     start: u64,
     pages: u16,
 ) -> Result<usize, BootDmaBackingError> {
+    mark_reserved_boot_backing(output, count, start, pages, NormalizedMemoryKind::BootDma)
+}
+
+/// Mark the exact non-Free range previously verified as loader-owned RAM.
+pub fn mark_boot_host_table_backing(
+    output: &mut [NormalizedRegion; MAX_NORMALIZED_REGIONS],
+    count: usize,
+    start: u64,
+    pages: u16,
+) -> Result<usize, BootDmaBackingError> {
+    mark_reserved_boot_backing(output, count, start, pages, NormalizedMemoryKind::BootHostTables)
+}
+
+fn mark_reserved_boot_backing(
+    output: &mut [NormalizedRegion; MAX_NORMALIZED_REGIONS],
+    count: usize,
+    start: u64,
+    pages: u16,
+    kind: NormalizedMemoryKind,
+) -> Result<usize, BootDmaBackingError> {
     if start == 0 || !start.is_multiple_of(PAGE_SIZE) || !(1..=256).contains(&pages) {
         return Err(BootDmaBackingError::InvalidExtent);
     }
@@ -1918,7 +1939,7 @@ pub fn mark_boot_dma_backing(
         .ok_or(BootDmaBackingError::TooManyRegions)?;
     let mut previous_end = 0;
     for region in regions {
-        if region.kind == NormalizedMemoryKind::BootDma {
+        if region.kind == kind {
             return Err(BootDmaBackingError::ConflictingDescriptor);
         }
         if region.pages == 0
@@ -1954,7 +1975,7 @@ pub fn mark_boot_dma_backing(
     output[index + left] = NormalizedRegion {
         start,
         pages: u64::from(pages),
-        kind: NormalizedMemoryKind::BootDma,
+        kind,
     };
     if right != 0 {
         output[index + left + 1] = NormalizedRegion {
@@ -1973,6 +1994,27 @@ pub fn mark_boot_dma_backing(
 /// isolation. The caller must also exclude aliases (including framebuffer
 /// overlaps) and preserve the range as reserved in the kernel handoff.
 pub fn verify_boot_dma_backing(
+    bytes: &[u8],
+    descriptor_size: usize,
+    start: u64,
+    pages: u16,
+    physical_bits: u8,
+) -> Result<(), BootDmaBackingError> {
+    verify_loader_data_backing(bytes, descriptor_size, start, pages, physical_bits)
+}
+
+/// Confirm that the reserved host-table extent is still EfiLoaderData and
+/// fits in the lower canonical half for identity mapping.
+pub fn verify_boot_host_table_backing(
+    bytes: &[u8],
+    descriptor_size: usize,
+    start: u64,
+    pages: u16,
+) -> Result<(), BootDmaBackingError> {
+    verify_loader_data_backing(bytes, descriptor_size, start, pages, 47)
+}
+
+fn verify_loader_data_backing(
     bytes: &[u8],
     descriptor_size: usize,
     start: u64,
@@ -4230,6 +4272,33 @@ mod tests {
         }
         assert!(!check(&descriptor(0, page, u64::MAX), (0, 0)));
         assert!(!check(&descriptor(0, page, 1)[..39], (0, 0)));
+    }
+
+    #[test]
+    fn host_table_arena_requires_loader_data_and_cannot_retag_itself() {
+        let base = 0x20_0000;
+        let pages = 256;
+        let raw = descriptor(2, base, u64::from(pages));
+        assert_eq!(verify_boot_host_table_backing(&raw, 40, base, pages), Ok(()));
+        assert_eq!(
+            verify_boot_host_table_backing(&descriptor(7, base, u64::from(pages)), 40, base, pages),
+            Err(BootDmaBackingError::ConflictingDescriptor),
+        );
+        assert_eq!(
+            verify_boot_host_table_backing(&raw, 40, 1 << 47, pages),
+            Err(BootDmaBackingError::InvalidExtent),
+        );
+        let mut regions = [NormalizedRegion::EMPTY; MAX_NORMALIZED_REGIONS];
+        regions[0] = NormalizedRegion { start: base, pages: 257, kind: NormalizedMemoryKind::Free };
+        assert_eq!(mark_boot_host_table_backing(&mut regions, 1, base, pages), Err(BootDmaBackingError::OutsideReserved));
+        regions[0].kind = NormalizedMemoryKind::Reserved;
+        assert_eq!(mark_boot_host_table_backing(&mut regions, 1, base, pages), Ok(2));
+        assert_eq!(regions[0].kind, NormalizedMemoryKind::BootHostTables);
+        assert_eq!(regions[1].pages, 1);
+        assert_eq!(regions[1].kind, NormalizedMemoryKind::Reserved);
+        let before = regions;
+        assert_eq!(mark_boot_host_table_backing(&mut regions, 2, base, pages), Err(BootDmaBackingError::ConflictingDescriptor));
+        assert_eq!(regions, before);
     }
 
     #[test]

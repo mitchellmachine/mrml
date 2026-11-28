@@ -1352,6 +1352,7 @@ mod tests {
             region(0x10000, 32, MemoryKind::Reserved),
             region(0xa0000, 1, MemoryKind::Mmio),
             region(0x200000, 8, MemoryKind::Kernel),
+            region(0x300000, 256, MemoryKind::BootHostTables),
             free(40),
         ];
         let framebuffer = crate::FramebufferInfo::new(
@@ -1369,12 +1370,13 @@ mod tests {
         let length = crate::append_boot_supervisor_selection(length, selection, &mut wire).unwrap();
         let mut scratch = [regions[0]; crate::MAX_HANDOFF_REGIONS];
         let (handoff, map) = crate::BootHandoff::decode_envelope_memory(&wire[..length], &mut scratch).unwrap();
+        assert_eq!(handoff.boot_host_tables(), Some(regions[4]));
         assert_eq!(map.regions(), regions);
         let mut allocator = FrameAllocator::new(map);
         let rejected = reserve_image(&mut allocator)
             .reserve_guest_bootstrap(&mut allocator, STACK_GVA, STACK_GPA, 2, TABLE_GPA, 8)
             .unwrap();
-        assert_eq!(rejected.image.physical_base(), regions[4].start());
+        assert_eq!(rejected.image.physical_base(), regions[5].start());
         let overlapping = [
             MemoryRegion::new(rejected.table_region().host_start(), 8, MemoryKind::Free).unwrap(),
         ];
