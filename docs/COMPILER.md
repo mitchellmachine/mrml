@@ -2514,6 +2514,14 @@ passed 650 unit, 1 component, 10 conformance, and 349 replacement tests (1,010
 total). Byte/raw-byte/C strings, literal pooling, larger data or relocation
 capacities, and general static data remain outside this checkpoint.
 
+### Unsuffixed negative literals with a typed operand
+
+Constant IR retains the magnitude of a directly negated unsuffixed integer
+literal until a comparison, addition, subtraction, or multiplication can use
+the other operand's concrete type. The existing signed range check validates
+the literal before evaluation, including target-sized `isize`. Unsigned
+operands reject negation, including `-0`.
+
 ### Checked typed integer arithmetic in constant IR
 
 The constant IR uses the concrete operand type for integer addition,

@@ -17,6 +17,7 @@ pub enum Instruction<'source> {
     LoadConstant(&'source str),
     CallConstant(&'source str, usize),
     Unary(UnaryOperator),
+    NegateUnsuffixedLiteral,
     BooleanNot,
     SignedLiteralNegate(crate::IntegerType, u8),
     Cast(crate::IntegerType, u8),
@@ -65,6 +66,8 @@ pub struct IrProgram<'source, const MAX_INSTRUCTIONS: usize> {
 #[derive(Clone, Copy)]
 enum StackType {
     Untyped,
+    // The stack value holds a magnitude until a signed operand type is known.
+    NegatedLiteral,
     Boolean,
     Integer(IntegerType),
 }
@@ -73,7 +76,7 @@ impl StackType {
     fn integer(self) -> Option<IntegerType> {
         match self {
             Self::Integer(ty) => Some(ty),
-            Self::Untyped | Self::Boolean => None,
+            Self::Untyped | Self::NegatedLiteral | Self::Boolean => None,
         }
     }
 }
@@ -82,6 +85,15 @@ impl StackType {
 struct StackValue {
     bits: u128,
     ty: StackType,
+}
+
+impl StackValue {
+    fn bits_without_type(self) -> Result<u128, ConstEvalError> {
+        if matches!(self.ty, StackType::NegatedLiteral) && self.bits != 0 {
+            return Err(ConstEvalError::Overflow);
+        }
+        Ok(self.bits)
+    }
 }
 
 impl From<u128> for StackValue {
@@ -171,20 +183,26 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                 }
                 Instruction::Unary(operator) => {
                     let value = pop_typed(&stack, &mut stack_len)?;
+                    let bits = value
+                        .bits_without_type()
+                        .map_err(ExecutionError::Arithmetic)?;
                     let result = match operator {
                         UnaryOperator::Negate => StackValue::from(
                             0u128
-                                .checked_sub(value.bits)
+                                .checked_sub(bits)
                                 .ok_or(ExecutionError::Arithmetic(ConstEvalError::Overflow))?,
                         ),
                         UnaryOperator::Not if matches!(value.ty, StackType::Boolean) => {
-                            StackValue::from(value.bits == 0)
+                            StackValue::from(bits == 0)
                         }
-                        UnaryOperator::Not => StackValue {
-                            bits: invert_integer(value.bits, value.ty.integer(), self.pointer_bits)
-                                .map_err(ExecutionError::Arithmetic)?,
-                            ty: value.ty,
-                        },
+                        UnaryOperator::Not => {
+                            let ty = value.ty.integer();
+                            StackValue {
+                                bits: invert_integer(bits, ty, self.pointer_bits)
+                                    .map_err(ExecutionError::Arithmetic)?,
+                                ty: ty.map_or(StackType::Untyped, StackType::Integer),
+                            }
+                        }
                         UnaryOperator::Dereference
                         | UnaryOperator::AddressOf
                         | UnaryOperator::AddressOfMut => {
@@ -194,6 +212,17 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                         }
                     };
                     push(&mut stack, &mut stack_len, result)?;
+                }
+                Instruction::NegateUnsuffixedLiteral => {
+                    let magnitude = pop(&stack, &mut stack_len)?;
+                    push(
+                        &mut stack,
+                        &mut stack_len,
+                        StackValue {
+                            bits: magnitude,
+                            ty: StackType::NegatedLiteral,
+                        },
+                    )?;
                 }
                 Instruction::BooleanNot => {
                     let value = pop(&stack, &mut stack_len)?;
@@ -289,7 +318,9 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         if stack_len != 1 {
             return Err(ExecutionError::InvalidFinalStack);
         }
-        Ok(stack[0].bits)
+        stack[0]
+            .bits_without_type()
+            .map_err(ExecutionError::Arithmetic)
     }
 }
 
@@ -301,6 +332,7 @@ fn integer_operand(
     match value.ty {
         StackType::Integer(actual) if actual == ty => cast_integer(value.bits, ty, pointer_bits),
         StackType::Untyped => ascribe_integer(value.bits, ty, pointer_bits),
+        StackType::NegatedLiteral => negate_signed_magnitude(value.bits, ty, pointer_bits),
         _ => Err(ConstEvalError::InvalidCast),
     }
 }
@@ -311,11 +343,13 @@ fn evaluate_stack_binary(
     right: StackValue,
     pointer_bits: u8,
 ) -> Result<StackValue, ConstEvalError> {
+    let left_type = left.ty.integer();
+    let right_type = right.ty.integer();
     if matches!(
         operator,
         BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply
     ) {
-        if let Some(ty) = left.ty.integer().or(right.ty.integer()) {
+        if let Some(ty) = left_type.or(right_type) {
             let left = integer_operand(left, ty, pointer_bits)?;
             let right = integer_operand(right, ty, pointer_bits)?;
             let bits = if ty.is_signed() {
@@ -350,11 +384,10 @@ fn evaluate_stack_binary(
             | BinaryOperator::GreaterEqual
     );
     let bits = if comparison
-        && let Some(ty) = left
-            .ty
-            .integer()
-            .filter(|ty| ty.is_signed())
-            .or(right.ty.integer().filter(|ty| ty.is_signed()))
+        && let Some(ty) = left_type
+            .filter(|ty| ty.is_signed() || matches!(right.ty, StackType::NegatedLiteral))
+            .or(right_type
+                .filter(|ty| ty.is_signed() || matches!(left.ty, StackType::NegatedLiteral)))
     {
         // Sign extension and a common sign-bit bias let the unsigned evaluator
         // reuse its existing comparison operators for signed operands.
@@ -365,7 +398,11 @@ fn evaluate_stack_binary(
             integer_operand(right, ty, pointer_bits)? ^ sign,
         )
     } else {
-        evaluate_binary(operator, left.bits, right.bits)
+        evaluate_binary(
+            operator,
+            left.bits_without_type()?,
+            right.bits_without_type()?,
+        )
     }?;
     let boolean_bitwise = matches!(
         operator,
@@ -406,7 +443,9 @@ fn pop<const MAX_STACK: usize>(
     stack: &[StackValue; MAX_STACK],
     length: &mut usize,
 ) -> Result<u128, ExecutionError> {
-    pop_typed(stack, length).map(|value| value.bits)
+    pop_typed(stack, length)?
+        .bits_without_type()
+        .map_err(ExecutionError::Arithmetic)
 }
 
 fn pop_typed<const MAX_STACK: usize>(
@@ -729,12 +768,18 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                     });
                 }
                 self.lower(operand, depth + 1)?;
-                let instruction = if operator == UnaryOperator::Not
-                    && self.tree.is_boolean_expression(operand, depth + 1)
-                {
-                    Instruction::BooleanNot
-                } else {
-                    Instruction::Unary(operator)
+                let instruction = match (operator, operand_expression.kind) {
+                    (UnaryOperator::Negate, ExprKind::Integer(literal))
+                        if literal.suffix.is_none() =>
+                    {
+                        Instruction::NegateUnsuffixedLiteral
+                    }
+                    (UnaryOperator::Not, _)
+                        if self.tree.is_boolean_expression(operand, depth + 1) =>
+                    {
+                        Instruction::BooleanNot
+                    }
+                    _ => Instruction::Unary(operator),
                 };
                 self.push(instruction, expression.span)?;
             }
@@ -1230,6 +1275,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unsuffixed_negative_literals_use_the_other_integer_operand_type() {
+        for (source, expected) in [
+            ("-6i32 == -6", 1),
+            ("-128 == i8::MIN", 1),
+            ("-7 < -6i16 && -3i16 < -2", 1),
+            ("-6 + 8i16", 2),
+            ("7i16 - -6", 13),
+            ("3i8 * -2", (-6i128) as u128),
+            ("-0 == 0i8", 1),
+            ("-0", 0),
+        ] {
+            assert_eq!(execute(source), Ok(expected), "{source}");
+        }
+        for source in ["0u8 == -1", "-0 == 0u8", "0u8 + -0"] {
+            assert_eq!(
+                execute(source),
+                Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast)),
+                "{source}"
+            );
+        }
+        for source in ["-6", "1i8 + -129", "-128 + -1i8"] {
+            assert_eq!(
+                execute(source),
+                Err(ExecutionError::Arithmetic(ConstEvalError::Overflow)),
+                "{source}"
+            );
+        }
+
+        let tree = ExpressionParser::<16>::new("0isize > -2147483649")
+            .parse()
+            .unwrap();
+        let narrow = lower_expression_with_pointer_bits::<32, 16>(&tree, 32).unwrap();
+        let wide = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
+        assert_eq!(
+            narrow.execute::<_, 16>(&NoConstants),
+            Err(ExecutionError::Arithmetic(ConstEvalError::Overflow))
+        );
+        assert_eq!(wide.execute::<_, 16>(&NoConstants), Ok(1));
     }
 
     #[test]
