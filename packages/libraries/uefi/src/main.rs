@@ -395,7 +395,11 @@ mrml_activate_address_space:
     and rax, -131201
     mov cr4, rax
     mov cr3, r11
-    mov rsp, r12
+    # Keep the EFI x64 entry alignment, four shadow slots, and a fifth
+    # argument within the mapped stack. Carry the constructed root, not
+    # a read-back of CR3. Diagnostic entries ignore the extra argument.
+    lea rsp, [r12 - 48]
+    mov qword ptr [rsp + 40], r11
     mov rcx, r9
     mov rdx, r10
     mov r8, r13

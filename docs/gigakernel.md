@@ -436,11 +436,12 @@ checks the final LoaderData extent and tags those pages non-Free in the
 strict v3 handoff. Unpinned boot does not reserve this arena. The tag is
 not proof of active translations, cache policy, or DMA containment. Normal
 kernel entry does not use the arena or start a VM yet.
-The kernel has a read-only arena check that requires the independently
-expected root and verifies each supervisor RW/NX identity mapping. It
-rejects physical aliases and any arena frame already in use as a table in
-that root. This is a structural preflight, not authority to write the
-arena or a substitute for the remaining cache and device checks.
+For an owner-selected supervisor, normal kernel entry requires the arena
+and compares the live CR3 with the root built and passed by the trusted
+loader. With interrupts still off, it checks every supervisor RW/NX
+identity mapping and rejects physical aliases or arena frames already in
+use as page tables. This is a read-only structural preflight, not authority
+to write the arena or a substitute for the remaining cache and device checks.
 
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
