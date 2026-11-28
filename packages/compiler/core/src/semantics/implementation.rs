@@ -193,6 +193,7 @@ pub enum SemanticErrorKind {
     UnsupportedSizeOfType,
     UnsupportedAlignOfType,
     UnsupportedOffsetOfField,
+    UnknownEnumVariant,
     ShadowedCoreLayoutPath,
     RecursiveStructFieldType,
     PackedStructContainsAlignedStruct,
@@ -330,7 +331,7 @@ pub fn analyze_constants<
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
             Item::TypeAlias(alias) => {
-                resolve_layout_leaf(module, alias.target.text, target).map_err(|kind| {
+                resolve_layout_leaf(module, alias.target.text, target, None).map_err(|kind| {
                     SemanticError {
                         kind,
                         span: alias.target.span,
@@ -425,7 +426,7 @@ fn validate_struct_fields<
     let mut contains_aligned_struct = declaration.repr_align.is_some();
     for field in declaration.fields().iter().flatten() {
         let (leaf, through_array) =
-            resolve_layout_leaf(module, field.ty.text, target).map_err(|kind| SemanticError {
+            resolve_layout_leaf(module, field.ty.text, target, None).map_err(|kind| SemanticError {
                 kind: if kind == SemanticErrorKind::CyclicTypeAlias {
                     kind
                 } else {
@@ -463,6 +464,12 @@ pub(crate) enum ResolvedSourceType<'module, 'source> {
     Float(&'source str),
     Character,
     Unit,
+    FunctionPointer(&'source str),
+    ThinPointer {
+        source: &'source str,
+        pointee: &'source str,
+        alias_index: Option<usize>,
+    },
     Enum(&'module crate::EnumDeclaration<'source>),
     Array {
         source: &'source str,
@@ -481,6 +488,7 @@ impl<'source> ResolvedSourceType<'_, 'source> {
             Self::Scalar(name) | Self::Float(name) => name,
             Self::Character => "char",
             Self::Unit => "()",
+            Self::FunctionPointer(source) | Self::ThinPointer { source, .. } => source,
             Self::Enum(declaration) => declaration.name,
             Self::Array { source, .. } => source,
             Self::Struct { declaration, .. } => declaration.name,
@@ -507,8 +515,14 @@ pub(crate) fn resolve_module_type_name<
         if let Some(shape) = crate::parser::fixed_array_type(name) {
             return Ok(ResolvedSourceType::Array { source: name, shape, alias_index });
         }
+        if let Some(pointee) = crate::parser::thin_pointer_pointee(name) {
+            return Ok(ResolvedSourceType::ThinPointer { source: name, pointee, alias_index });
+        }
         if crate::parser::is_unit_type(name) {
             return Ok(ResolvedSourceType::Unit);
+        }
+        if crate::parser::scalar_function_pointer_type(name).is_some() {
+            return Ok(ResolvedSourceType::FunctionPointer(name));
         }
         let (identifier, qualified) = crate::parser::flat_type_name(name)
             .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
@@ -547,24 +561,44 @@ fn resolve_layout_leaf<
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     mut name: &'source str,
     target: TargetLayout,
+    constants: Option<&dyn Fn(&str) -> Option<u128>>,
 ) -> Result<(ResolvedSourceType<'module, 'source>, bool), SemanticErrorKind> {
     let mut through_array = false;
-    // Each repeated step uses a local alias after peeling a direct array.
-    for _ in 0..=module.item_count().saturating_add(1) {
-        match resolve_module_type_name(module, name)? {
+    let mut pointer = None;
+    let mut remaining_aliases = module.item_count();
+    loop {
+        let resolved = resolve_module_type_name(module, name)?;
+        let alias_index = match &resolved {
+            ResolvedSourceType::Array { alias_index, .. }
+            | ResolvedSourceType::ThinPointer { alias_index, .. } => *alias_index,
+            _ => None,
+        };
+        // Peeling an inline type takes a shorter source slice. An alias can revisit a type.
+        if alias_index.is_some() {
+            remaining_aliases = remaining_aliases
+                .checked_sub(1)
+                .ok_or(SemanticErrorKind::CyclicTypeAlias)?;
+        }
+        match resolved {
             ResolvedSourceType::Array { shape, .. } => {
                 shape
                     .byte_size(0, target.pointer_bits(), |name| {
-                        module_array_length_name(module, name).map(|_| 0)
+                        let name = module_array_length_name(module, name)?;
+                        constants.map_or(Some(0), |lookup| lookup(name))
                     })
                     .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
                 name = shape.element;
-                through_array = true;
+                through_array |= pointer.is_none();
             }
-            leaf => return Ok((leaf, through_array)),
+            pointer_type @ ResolvedSourceType::ThinPointer { pointee, .. } => {
+                if pointer.is_none() {
+                    pointer = Some(pointer_type);
+                }
+                name = pointee;
+            }
+            leaf => return Ok((pointer.unwrap_or(leaf), through_array)),
         }
     }
-    Err(SemanticErrorKind::CyclicTypeAlias)
 }
 
 pub(crate) fn resolve_module_scalar_type_name<
@@ -641,6 +675,8 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         }
         ResolvedSourceType::Character => Some(4),
         ResolvedSourceType::Unit => Some(0),
+        ResolvedSourceType::FunctionPointer(_) => Some(u128::from(target.pointer_bits() / 8)),
+        ResolvedSourceType::ThinPointer { .. } => thin_pointer_size(module, name, target, constants),
         ResolvedSourceType::Enum(declaration) => match declaration.representation {
             crate::EnumRepresentation::Integer(integer) => {
                 scalar_byte_size(integer.name(), target.pointer_bits())
@@ -670,7 +706,7 @@ pub(crate) fn resolve_module_type_alignment<
         let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
         return Some(x86_64_c_field_layout(module, name, &mut states, constants)?.alignment);
     }
-    let (leaf, through_array) = resolve_layout_leaf(module, name, target).ok()?;
+    let (leaf, through_array) = resolve_layout_leaf(module, name, target, None).ok()?;
     if through_array {
         resolve_module_type_size(module, name, target, constants)?;
     }
@@ -750,6 +786,16 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
     }
 }
 
+fn thin_pointer_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    target: TargetLayout,
+    constants: &dyn Fn(&str) -> Option<u128>,
+) -> Option<u128> {
+    resolve_layout_leaf(module, name, target, Some(constants)).ok()?;
+    Some(u128::from(target.pointer_bits() / 8))
+}
+
 fn scalar_byte_size(name: &str, pointer_bits: u8) -> Option<u128> {
     match name {
         "bool" => Some(1),
@@ -790,6 +836,14 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         }
         ResolvedSourceType::Character => Some(CStructLayout { size: 4, alignment: 4 }),
         ResolvedSourceType::Unit => Some(CStructLayout { size: 0, alignment: 1 }),
+        ResolvedSourceType::FunctionPointer(_) => {
+            let size = u128::from(TargetLayout::X86_64.pointer_bits() / 8);
+            Some(CStructLayout { size, alignment: size })
+        }
+        ResolvedSourceType::ThinPointer { .. } => {
+            let size = thin_pointer_size(module, name, TargetLayout::X86_64, constants)?;
+            Some(CStructLayout { size, alignment: size })
+        }
         ResolvedSourceType::Enum(declaration) => {
             let size = match declaration.representation {
                 crate::EnumRepresentation::Integer(integer) => {
@@ -1320,6 +1374,69 @@ enum ModuleConstantEvaluation<'source> {
     Awaiting(&'source str),
 }
 
+fn enum_variant_path(text: &str) -> Option<(&str, &str)> {
+    let mut tokens = crate::Lexer::new(text);
+    let first = tokens.next_token().ok()??;
+    if tokens.next_token().ok()??.kind != crate::TokenKind::PathSeparator {
+        return None;
+    }
+    let member = tokens.next_token().ok()??;
+    let (type_end, variant) = if matches!(first.text, "self" | "crate") {
+        if tokens.next_token().ok()??.kind != crate::TokenKind::PathSeparator {
+            return None;
+        }
+        (member.span.end, tokens.next_token().ok()??)
+    } else {
+        (first.span.end, member)
+    };
+    let variant = variant.value_identifier()?;
+    if tokens.next_token().ok()?.is_some() {
+        return None;
+    }
+    Some((text.get(first.span.start..type_end)?, variant.text))
+}
+
+fn resolve_enum_variant_casts<
+    'source,
+    const MAX_EXPRESSION_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    tree: &mut ExpressionTree<'source, MAX_EXPRESSION_NODES>,
+    initializer_span: Span,
+) -> Result<(), SemanticError> {
+    for index in 0..tree.nodes().len() {
+        let Some(expression) = tree.nodes()[index] else { continue };
+        let ExprKind::Cast { operand, target: crate::CastType::Integer(_) } = expression.kind else {
+            continue;
+        };
+        let Some(source) = tree.expression(operand).copied() else { continue };
+        let ExprKind::Identifier(path) = source.kind else { continue };
+        let Some((name, variant)) = enum_variant_path(path) else { continue };
+        let Ok(ResolvedSourceType::Enum(declaration)) = resolve_module_type_name(module, name)
+        else {
+            continue;
+        };
+        let span = Span {
+            start: initializer_span.start + source.span.start,
+            end: initializer_span.start + source.span.end,
+        };
+        let (integer_type, bits) = declaration
+            .variant_discriminant(variant)
+            .ok_or(SemanticError { kind: SemanticErrorKind::UnknownEnumVariant, span })?;
+        tree.replace_kind(
+            operand,
+            ExprKind::IntegerAssociatedConstant {
+                integer_type,
+                constant: crate::expression::IntegerAssociatedConstant::EnumDiscriminant { bits },
+            },
+        )
+        .map_err(|kind| SemanticError { kind: SemanticErrorKind::Expression(kind), span })?;
+    }
+    Ok(())
+}
+
 fn evaluate_module_constant<
     'source,
     const MAX_CONSTANTS: usize,
@@ -1344,7 +1461,7 @@ fn evaluate_module_constant<
         }
     })?;
     let integer_type = crate::IntegerType::from_name(ty);
-    let tree = constant
+    let mut tree = constant
         .parse_initializer::<MAX_EXPRESSION_NODES>()
         .map_err(|error| SemanticError {
             kind: SemanticErrorKind::Expression(error.kind),
@@ -1353,6 +1470,7 @@ fn evaluate_module_constant<
                 end: constant.initializer_span.start + error.span.end,
             },
         })?;
+    resolve_enum_variant_casts(module, &mut tree, constant.initializer_span)?;
     let values = ModuleConstantResolver {
         module,
         table,
@@ -3943,8 +4061,15 @@ fn evaluate_call_aware_integer<
                 integer_expression_type(context, tree, operand, constants).unwrap_or(ty);
             let source =
                 evaluate_call_aware_integer(context, tree, operand, source_type, constants, depth)?;
-            crate::expression::cast_integer(source, ty, context.target.pointer_bits())
-                .map_err(arithmetic_error)?
+            let source = if source_type.is_signed() {
+                let source_bits = source_type
+                    .bits(context.target.pointer_bits())
+                    .ok_or_else(|| arithmetic_error(ConstEvalError::InvalidCast))?;
+                decode_signed(source, source_bits) as u128
+            } else {
+                source
+            };
+            source & mask
         }
         ExprKind::If {
             condition,
@@ -5112,7 +5237,7 @@ fn evaluate_signed_integer<R: ConstantResolver, const MAX_NODES: usize>(
                 return Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast));
             }
             let source_type = expression_integer_type(tree, operand, constants).unwrap_or(ty);
-            if source_type.is_signed() {
+            let value = if source_type.is_signed() {
                 let operand = evaluate_signed_integer(
                     tree,
                     operand,
@@ -5124,7 +5249,7 @@ fn evaluate_signed_integer<R: ConstantResolver, const MAX_NODES: usize>(
                 let source_bits = source_type
                     .bits(target.pointer_bits())
                     .ok_or(ExecutionError::Arithmetic(ConstEvalError::InvalidCast))?;
-                encode_signed(decode_signed(operand, source_bits), bits)?
+                decode_signed(operand, source_bits) as u128
             } else {
                 let operand = match tree.expression(operand).map(|operand| operand.kind) {
                     Some(ExprKind::Integer(literal)) => literal.value,
@@ -5137,8 +5262,12 @@ fn evaluate_signed_integer<R: ConstantResolver, const MAX_NODES: usize>(
                     }
                     _ => return Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast)),
                 };
-                operand & signed_mask(bits)
-            }
+                if operand > maximum_unsigned_value(source_type.name(), target) {
+                    return Err(ExecutionError::Arithmetic(ConstEvalError::Overflow));
+                }
+                operand
+            };
+            value & signed_mask(bits)
         }
         ExprKind::If {
             condition,

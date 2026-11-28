@@ -915,6 +915,7 @@ pub enum ClosureParameterTarget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IntegerAssociatedConstant {
+    EnumDiscriminant { bits: u128 },
     Minimum,
     Maximum,
     Bits,
@@ -925,7 +926,7 @@ pub enum IntegerAssociatedConstant {
 impl IntegerAssociatedConstant {
     pub(crate) const fn result_type(self, integer_type: IntegerType) -> IntegerType {
         match self {
-            Self::Minimum | Self::Maximum => integer_type,
+            Self::EnumDiscriminant { .. } | Self::Minimum | Self::Maximum => integer_type,
             Self::Bits => IntegerType::U32,
             Self::SizeOf | Self::ArraySizeOf { .. } => IntegerType::Usize,
         }
@@ -934,6 +935,7 @@ impl IntegerAssociatedConstant {
     pub(crate) fn value(self, integer_type: IntegerType, pointer_bits: u8) -> Option<u128> {
         let bits = integer_type.bits(pointer_bits)?;
         Some(match self {
+            Self::EnumDiscriminant { bits: value } => value & (u128::MAX >> (128 - bits)),
             Self::Minimum if integer_type.is_signed() => 1u128 << (bits - 1),
             Self::Minimum => 0,
             Self::Maximum => {
@@ -2258,6 +2260,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     range_validations: [Option<RangeValidation>; MAX_RANGE_VALIDATIONS],
     range_validation_count: usize,
     source_len: usize,
+    enum_variant_paths: bool,
 }
 
 impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
@@ -2270,7 +2273,15 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             range_validations: [None; MAX_RANGE_VALIDATIONS],
             range_validation_count: 0,
             source_len: source.len(),
+            enum_variant_paths: false,
         }
+    }
+
+    pub(crate) fn parse_module_initializer(
+        mut self,
+    ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
+        self.enum_variant_paths = true;
+        self.parse()
     }
 
     fn lexical(error: LexError) -> ExpressionError {
@@ -2541,7 +2552,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
     fn array_layout_operand(
         &mut self,
         opening: Token<'source>,
-    ) -> Result<TypeLayoutOperand<'source>, ExpressionError> {
+        nesting: usize,
+    ) -> Result<(TypeLayoutOperand<'source>, Span), ExpressionError> {
+        if nesting == crate::parser::MAX_DELIMITER_DEPTH {
+            return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(opening)));
+        }
         let mut dimensions = 1;
         let element = loop {
             let token = self
@@ -2557,6 +2572,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         };
         if element.kind == TokenKind::OpenParen {
             self.expect_layout_token(")")?;
+        } else if element.text == "*" {
+            self.layout_pointer_type(element, nesting + 1)?;
         } else {
             self.layout_type_name(element)?;
         }
@@ -2564,23 +2581,26 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         for _ in 1..dimensions {
             (length, close) = self.array_layout_length()?;
         }
+        let span = Span { start: opening.span.start, end: close.span.end };
         if dimensions == 1
             && let Some(length) = length
             && let Some(integer_type) = element
                 .identifier()
                 .and_then(|name| IntegerType::from_name(name.text))
         {
-            return Ok(TypeLayoutOperand::Integer(
-                integer_type,
-                IntegerAssociatedConstant::ArraySizeOf { elements: length },
+            return Ok((
+                TypeLayoutOperand::Integer(
+                    integer_type,
+                    IntegerAssociatedConstant::ArraySizeOf { elements: length },
+                ),
+                span,
             ));
         }
-        let span = Span { start: opening.span.start, end: close.span.end };
         let text = self.lexer.source_text(span).ok_or(ExpressionError {
             kind: ExpressionErrorKind::InvalidExpressionTree,
             span,
         })?;
-        Ok(TypeLayoutOperand::Named(crate::TypeRef { text, span }))
+        Ok((TypeLayoutOperand::Named(crate::TypeRef { text, span }), span))
     }
 
     fn layout_type_name(
@@ -2603,6 +2623,83 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         };
         let text = self.lexer.source_text(span).ok_or(ExpressionError {
             kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        Ok(crate::TypeRef { text, span })
+    }
+
+    fn layout_pointer_type(
+        &mut self,
+        star: Token<'source>,
+        nesting: usize,
+    ) -> Result<crate::TypeRef<'source>, ExpressionError> {
+        if nesting == crate::parser::MAX_DELIMITER_DEPTH {
+            return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(star)));
+        }
+        let mut pointers = 1;
+        let first = loop {
+            let qualifier = self.take()?;
+            if !qualifier.is_some_and(|token| matches!(token.text, "const" | "mut")) {
+                return Err(self.error(ExpressionErrorKind::ExpectedExpression, qualifier));
+            }
+            let token = self
+                .take()?
+                .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, None))?;
+            if token.text != "*" {
+                break token;
+            }
+            if pointers == crate::parser::MAX_DELIMITER_DEPTH {
+                return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(token)));
+            }
+            pointers += 1;
+        };
+        let end = match first.kind {
+            TokenKind::OpenParen => self.expect_layout_token(")")?.span.end,
+            TokenKind::OpenBracket => self.array_layout_operand(first, nesting + 1)?.1.end,
+            _ => self.layout_type_name(first)?.span.end,
+        };
+        let span = Span { start: star.span.start, end };
+        let text = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        Ok(crate::TypeRef { text, span })
+    }
+
+    fn layout_function_pointer_type(
+        &mut self,
+        first: Token<'source>,
+    ) -> Result<crate::TypeRef<'source>, ExpressionError> {
+        let mut end = first.span.end;
+        let mut parentheses = 0usize;
+        while let Some(token) = self.peek()? {
+            if parentheses == 0 && (token.text == ">" || token.kind == TokenKind::Comma) {
+                break;
+            }
+            match token.kind {
+                TokenKind::OpenParen => {
+                    if parentheses == crate::parser::MAX_DELIMITER_DEPTH {
+                        return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(token)));
+                    }
+                    parentheses += 1;
+                }
+                TokenKind::CloseParen => {
+                    parentheses = parentheses.checked_sub(1).ok_or_else(|| {
+                        self.error(ExpressionErrorKind::ExpectedExpression, Some(token))
+                    })?;
+                }
+                _ => {}
+            }
+            end = token.span.end;
+            self.take()?;
+        }
+        let span = Span { start: first.span.start, end };
+        let text = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        crate::parser::scalar_function_pointer_type(text).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::ExpectedExpression,
             span,
         })?;
         Ok(crate::TypeRef { text, span })
@@ -2691,7 +2788,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let ty = self.take()?;
         let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
         let operand = match token.kind {
-            TokenKind::OpenBracket => self.array_layout_operand(token)?,
+            TokenKind::OpenBracket => self.array_layout_operand(token, 0)?.0,
+            _ if token.text == "*" => TypeLayoutOperand::Named(self.layout_pointer_type(token, 0)?),
+            _ if matches!(token.text, "fn" | "unsafe" | "extern") => {
+                TypeLayoutOperand::Named(self.layout_function_pointer_type(token)?)
+            }
             TokenKind::OpenParen => {
                 self.expect_layout_token(")")?;
                 TypeLayoutOperand::Fixed { name: "()", size: 0 }
@@ -2742,6 +2843,30 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         })
     }
 
+    fn path_member_followed_by(
+        &self,
+        member: &str,
+        following: TokenKind,
+    ) -> Result<bool, ExpressionError> {
+        let mut tokens = self.lexer.clone();
+        Ok(tokens.next_token().map_err(Self::lexical)?.is_some_and(|token| token.text == member)
+            && tokens.next_token().map_err(Self::lexical)?.is_some_and(|token| token.kind == following))
+    }
+
+    fn enum_variant_identifier(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
+        self.expect_layout_token("::")?;
+        let variant = self.take()?;
+        let name = variant.and_then(Token::value_identifier)
+            .filter(|name| name.text != "_")
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, variant))?;
+        let span = Span { start, end: name.span.end };
+        let text = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        self.push(Expr { kind: ExprKind::Identifier(text), span })
+    }
+
     fn atom(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
         if depth == MAX_EXPRESSION_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, self.lookahead));
@@ -2753,7 +2878,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             Some(token)
                 if token.identifier().is_some_and(|token| token.text == "core")
-                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator) =>
+                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
+                    && (!self.enum_variant_paths
+                        || self.path_member_followed_by("mem", TokenKind::PathSeparator)?) =>
             {
                 self.layout_query(token.span.start, Some(token.span))
             }
@@ -2889,6 +3016,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 else {
                     return Err(self.error(ExpressionErrorKind::ExpectedExpression, token));
                 };
+                if self.enum_variant_paths
+                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
+                {
+                    return self.enum_variant_identifier(root.span.start);
+                }
                 let span = Span {
                     start: root.span.start,
                     end: member.span.end,
@@ -3008,6 +3140,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                     && self
                         .peek()?
                         .is_some_and(|next| next.kind == TokenKind::PathSeparator)
+                    && (!self.enum_variant_paths
+                        || self.path_member_followed_by("default", TokenKind::OpenParen)?)
                 {
                     self.take()?;
                     let method = self.take()?;
@@ -3030,6 +3164,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                             end: close.span.end,
                         },
                     });
+                }
+                if self.enum_variant_paths
+                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
+                {
+                    return self.enum_variant_identifier(token.span.start);
                 }
                 if matches!(token.text, "true" | "false") {
                     return self.push(Expr {

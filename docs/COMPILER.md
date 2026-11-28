@@ -229,6 +229,11 @@ Up to 256 unit variants can use explicit integer literals or implicit
 successors. The compiler checks signed minima, representation-specific
 suffixes, and successor overflow, and rejects duplicate names or
 discriminants and empty represented enums.
+Module constant and static initializers can explicitly cast unit variants
+of supported fieldless enums to integer types. Cast evaluation preserves
+the discriminant's signedness and width, including the target width for
+`isize` and `usize`. Variant paths resolve through local type aliases and
+imports and can use `self::` or `crate::`.
 Fieldless `repr(C)` enums on the hosted x86-64 targets have four-byte
 size and alignment when all discriminants fit one C `int` or C
 `unsigned int` range. Literals use the Rust `isize` discriminant type.
@@ -245,6 +250,18 @@ path still selects the external crate. On the native x86-64 targets,
 Supported fields include integers, `bool`, `char`, `f32`, `f64`, empty
 structs, and other `#[repr(C)]` structs in the local module. Type aliases
 preserve these layouts.
+Thin `*const T` and `*mut T` types can name a supported sized type or
+unit. Their size follows the target pointer width, and hosted x86-64
+alignment matches that size. These types can appear in C struct
+fields and local aliases. A pointer to a struct allows a recursive
+field. Pointees can also be pointers or fixed arrays. Array lengths
+in pointee types participate in constant dependency checks, including
+cycles through type aliases. A fixed array can contain pointer types
+directly, including pointers to other fixed arrays.
+Function pointer types also use the target pointer width for size.
+Rust and C signatures can use scalar primitive or unit parameters,
+with optional names, and scalar primitive, unit, or never return types. They can appear in layout
+queries, C struct fields, and local aliases.
 Both path forms of `align_of::<T>()` return the hosted x86-64 ABI alignment
 as `usize`. An array keeps its element alignment even at length zero.
 The relative and absolute forms of `core::mem::offset_of!` return `usize`
@@ -2771,6 +2788,8 @@ A direct unsuffixed integer literal in a cast takes the target integer type.
 This includes directly negated literals. The inferred type checks the literal's
 range and rejects unsigned negation, including `-0`. An explicit literal
 suffix keeps its own type and permits conversions such as `256u16 as u8`.
+Narrowing to a signed integer in a module initializer keeps the low bits of
+the source value after checking the source range.
 
 ### Constant Boolean negation
 
