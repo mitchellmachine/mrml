@@ -1350,6 +1350,13 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         Some((index, self.items[index].as_ref()?))
     }
 
+    pub(crate) fn resolves_external_core(&self) -> bool {
+        self.type_item("core").is_none()
+            && !self.items().iter().flatten().any(|item| {
+                matches!(item, Item::Trait(declaration) if declaration.name == "core")
+            })
+    }
+
     fn resolve_import_targets(&mut self) {
         // Each pass can resolve at least one more link in a forward import chain.
         for _ in 0..self.item_count {

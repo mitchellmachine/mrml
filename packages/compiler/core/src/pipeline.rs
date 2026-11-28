@@ -37,6 +37,10 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         crate::semantics::resolve_module_type_size(self.module, name, pointer_bits)
     }
 
+    fn resolves_external_core(&self) -> bool {
+        self.module.resolves_external_core()
+    }
+
     fn resolves_bool(&self, name: &str) -> bool {
         self.module
             .value_name(name)
@@ -296,7 +300,10 @@ impl CompileError {
                 "cycle in local import aliases"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedSizeOfType) => {
-                "unknown or unsupported local type in size_of"
+                "unknown or unsupported type in size_of"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ShadowedCoreSizeOfPath) => {
+                "local type name `core` shadows this path. Use `::core` for the external crate"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType) => {
                 "unknown or unsupported struct field type"
