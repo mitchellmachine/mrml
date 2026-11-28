@@ -1,4 +1,5 @@
 use crate::expression::MAX_CALL_ARGUMENTS;
+use crate::ir::lower_expression_with_expected_integer;
 use crate::{
     ConstantResolver, ExecutionError, ExprKind, ExpressionErrorKind, Function, FunctionAbi,
     IrErrorKind, LoopOperation, ParseErrorKind, Span, lower_expression,
@@ -421,14 +422,18 @@ pub fn compile_x86_64_constant_function<
                 span: translate_span(function.body_expression_span.start, local.initializer_span),
             });
         }
-        let program = lower_expression::<MAX_FUNCTION_IR_INSTRUCTIONS, MAX_EXPRESSION_NODES>(&tree)
-            .map_err(|error| CodegenError {
-                kind: CodegenErrorKind::Lowering(error.kind),
-                span: translate_span(
-                    function.body_expression_span.start + local.initializer_span.start,
-                    error.span,
-                ),
-            })?;
+        let expected_integer = local.ty.map(|_| local_type);
+        let program = lower_expression_with_expected_integer::<
+            MAX_FUNCTION_IR_INSTRUCTIONS,
+            MAX_EXPRESSION_NODES,
+        >(&tree, 64, expected_integer)
+        .map_err(|error| CodegenError {
+            kind: CodegenErrorKind::Lowering(error.kind),
+            span: translate_span(
+                function.body_expression_span.start + local.initializer_span.start,
+                error.span,
+            ),
+        })?;
         let resolver = LocalResolver {
             outer: resolver,
             values: &local_values,
@@ -437,7 +442,7 @@ pub fn compile_x86_64_constant_function<
         let value = program
             .execute_with_expected_integer::<_, MAX_FUNCTION_STACK_VALUES>(
                 &resolver,
-                local.ty.map(|_| local_type),
+                expected_integer,
             )
             .map_err(|error| CodegenError {
                 kind: CodegenErrorKind::Execution(error),
@@ -633,11 +638,14 @@ pub fn compile_x86_64_constant_function<
             span: function.body_expression_span,
         });
     }
-    let program = lower_expression::<MAX_FUNCTION_IR_INSTRUCTIONS, MAX_EXPRESSION_NODES>(&tree)
-        .map_err(|error| CodegenError {
-            kind: CodegenErrorKind::Lowering(error.kind),
-            span: translate_span(function.body_expression_span.start, error.span),
-        })?;
+    let program = lower_expression_with_expected_integer::<
+        MAX_FUNCTION_IR_INSTRUCTIONS,
+        MAX_EXPRESSION_NODES,
+    >(&tree, 64, Some(return_integer_type))
+    .map_err(|error| CodegenError {
+        kind: CodegenErrorKind::Lowering(error.kind),
+        span: translate_span(function.body_expression_span.start, error.span),
+    })?;
     let resolver = LocalResolver {
         outer: resolver,
         values: &local_values,

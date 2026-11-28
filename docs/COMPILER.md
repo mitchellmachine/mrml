@@ -2536,6 +2536,12 @@ and casts. Mixing explicit integer types or exceeding the result type's range
 causes an error. An out-of-range positive integer literal fails at its source
 span. The directly negated signed minimum remains valid.
 
+A declared integer type flows into nested additions, subtractions, and
+multiplications in supported constant IR results. Each intermediate operation
+checks the declared width before a later operation can change its value. A
+conditional result supplies the type to both value branches. An explicit cast
+sets the result type after its operand has been evaluated.
+
 ### Constant Boolean negation
 
 The constant IR retains Boolean types on literals, declared constants,

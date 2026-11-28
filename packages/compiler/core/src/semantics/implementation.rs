@@ -1,7 +1,7 @@
+use crate::ir::lower_expression_with_expected_integer;
 use crate::{
     BinaryOperator, ConstEvalError, ConstantResolver, ExecutionError, ExprId, ExprKind,
     ExpressionErrorKind, ExpressionTree, IrErrorKind, Item, Module, Span, UnaryOperator,
-    lower_expression_with_pointer_bits,
 };
 
 pub const MAX_CONSTANT_IR_INSTRUCTIONS: usize = 256;
@@ -259,10 +259,10 @@ pub fn analyze_constants<
                 },
             )?
         } else {
-            let program = lower_expression_with_pointer_bits::<
+            let program = lower_expression_with_expected_integer::<
                 MAX_CONSTANT_IR_INSTRUCTIONS,
                 MAX_EXPRESSION_NODES,
-            >(&tree, target.pointer_bits())
+            >(&tree, target.pointer_bits(), Some(integer_type))
             .map_err(|error| SemanticError {
                 kind: SemanticErrorKind::Lowering(error.kind),
                 span: Span {
@@ -2086,10 +2086,10 @@ fn evaluate_integer_const_expression<
         tree.evaluate_at(id, constants)
             .map_err(|error| SemanticErrorKind::Execution(ExecutionError::Arithmetic(error)))
     } else {
-        let program = lower_expression_with_pointer_bits::<
+        let program = lower_expression_with_expected_integer::<
             MAX_CONSTANT_IR_INSTRUCTIONS,
             MAX_EXPRESSION_NODES,
-        >(tree, context.target.pointer_bits())
+        >(tree, context.target.pointer_bits(), Some(ty))
         .map_err(|error| SemanticErrorKind::Lowering(error.kind))?;
         program
             .execute_with_expected_integer::<_, MAX_CONSTANT_STACK_VALUES>(constants, Some(ty))

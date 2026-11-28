@@ -348,6 +348,13 @@ fn integer_operand(
     }
 }
 
+fn uses_checked_integer_arithmetic(operator: BinaryOperator) -> bool {
+    matches!(
+        operator,
+        BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply
+    )
+}
+
 fn evaluate_stack_binary(
     operator: BinaryOperator,
     left: StackValue,
@@ -356,10 +363,7 @@ fn evaluate_stack_binary(
 ) -> Result<StackValue, ConstEvalError> {
     let left_type = left.ty.integer();
     let right_type = right.ty.integer();
-    if matches!(
-        operator,
-        BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply
-    ) {
+    if uses_checked_integer_arithmetic(operator) {
         if let Some(ty) = left_type.or(right_type) {
             let left = integer_operand(left, ty, pointer_bits)?;
             let right = integer_operand(right, ty, pointer_bits)?;
@@ -469,6 +473,16 @@ fn pop_typed<const MAX_STACK: usize>(
     Ok(stack[*length])
 }
 
+fn literal_integer_type(
+    suffix: Option<&str>,
+    expected_type: Option<IntegerType>,
+) -> Option<IntegerType> {
+    match suffix {
+        Some(suffix) => IntegerType::from_name(suffix),
+        None => expected_type,
+    }
+}
+
 struct Lowerer<'tree, 'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize> {
     tree: &'tree ExpressionTree<'source, MAX_NODES>,
     pointer_bits: u8,
@@ -496,6 +510,16 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
     }
 
     fn lower(&mut self, id: ExprId, depth: usize) -> Result<(), IrError> {
+        self.lower_with_expected_integer(id, depth, None, false)
+    }
+
+    fn lower_with_expected_integer(
+        &mut self,
+        id: ExprId,
+        depth: usize,
+        expected_type: Option<IntegerType>,
+        arithmetic_operand: bool,
+    ) -> Result<(), IrError> {
         let expression = self.tree.expression(id).ok_or(IrError {
             kind: IrErrorKind::MissingExpression,
             span: Span { start: 0, end: 0 },
@@ -506,6 +530,7 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 span: expression.span,
             });
         }
+        let literal_context = expected_type.filter(|_| arithmetic_operand);
         match expression.kind {
             ExprKind::Unit | ExprKind::DefaultValue => {
                 self.push(Instruction::PushInteger(0), expression.span)?;
@@ -658,7 +683,7 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 self.lower_array_element(base, index, depth + 1)?;
             }
             ExprKind::Integer(literal) => {
-                let instruction = match literal.suffix.and_then(IntegerType::from_name) {
+                let instruction = match literal_integer_type(literal.suffix, literal_context) {
                     Some(ty) => {
                         ascribe_integer(literal.value, ty, self.pointer_bits).map_err(|_| {
                             IrError {
@@ -750,8 +775,8 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 })?;
                 if operator == UnaryOperator::Negate
                     && let ExprKind::Integer(literal) = operand_expression.kind
-                    && let Some(target) = literal.suffix.and_then(IntegerType::from_name)
-                    && target.is_signed()
+                    && let Some(target) = literal_integer_type(literal.suffix, literal_context)
+                    && (literal.suffix.is_none() || target.is_signed())
                 {
                     if depth + 1 == MAX_LOWERING_DEPTH {
                         return Err(IrError {
@@ -829,8 +854,10 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 left,
                 right,
             } => {
-                self.lower(left, depth + 1)?;
-                self.lower(right, depth + 1)?;
+                let operand_type =
+                    expected_type.filter(|_| uses_checked_integer_arithmetic(operator));
+                self.lower_with_expected_integer(left, depth + 1, operand_type, true)?;
+                self.lower_with_expected_integer(right, depth + 1, operand_type, true)?;
                 self.push(Instruction::Binary(operator), expression.span)?;
             }
             ExprKind::If {
@@ -845,24 +872,44 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
             } => {
                 self.lower(condition, depth + 1)?;
                 let false_branch = self.push(Instruction::JumpIfFalse(0), expression.span)?;
-                self.lower(then_branch, depth + 1)?;
+                self.lower_with_expected_integer(
+                    then_branch,
+                    depth + 1,
+                    expected_type,
+                    arithmetic_operand,
+                )?;
                 let end_branch = self.push(Instruction::Jump(0), expression.span)?;
                 let else_target = self.program.instruction_count;
                 self.patch(false_branch, Instruction::JumpIfFalse(else_target));
-                self.lower(else_branch, depth + 1)?;
+                self.lower_with_expected_integer(
+                    else_branch,
+                    depth + 1,
+                    expected_type,
+                    arithmetic_operand,
+                )?;
                 let end_target = self.program.instruction_count;
                 self.patch(end_branch, Instruction::Jump(end_target));
             }
-            ExprKind::Return { operand } | ExprKind::LoopBreak { operand } => {
-                self.lower(operand, depth + 1)?
-            }
-            ExprKind::InlineConst { operand } | ExprKind::UnsafeBlock { operand } => {
-                self.lower(operand, depth + 1)?
+            ExprKind::Return { operand }
+            | ExprKind::LoopBreak { operand }
+            | ExprKind::InlineConst { operand }
+            | ExprKind::UnsafeBlock { operand } => {
+                self.lower_with_expected_integer(
+                    operand,
+                    depth + 1,
+                    expected_type,
+                    arithmetic_operand,
+                )?;
             }
             ExprKind::Sequence { first, then } => {
                 self.lower(first, depth + 1)?;
                 self.push(Instruction::Pop, expression.span)?;
-                self.lower(then, depth + 1)?;
+                self.lower_with_expected_integer(
+                    then,
+                    depth + 1,
+                    expected_type,
+                    arithmetic_operand,
+                )?;
             }
         }
         Ok(())
@@ -1030,6 +1077,18 @@ pub fn lower_expression_with_pointer_bits<
     tree: &ExpressionTree<'source, MAX_NODES>,
     pointer_bits: u8,
 ) -> Result<IrProgram<'source, MAX_INSTRUCTIONS>, IrError> {
+    lower_expression_with_expected_integer(tree, pointer_bits, None)
+}
+
+pub(crate) fn lower_expression_with_expected_integer<
+    'source,
+    const MAX_INSTRUCTIONS: usize,
+    const MAX_NODES: usize,
+>(
+    tree: &ExpressionTree<'source, MAX_NODES>,
+    pointer_bits: u8,
+    expected_type: Option<IntegerType>,
+) -> Result<IrProgram<'source, MAX_INSTRUCTIONS>, IrError> {
     let mut lowerer = Lowerer {
         tree,
         pointer_bits,
@@ -1039,7 +1098,7 @@ pub fn lower_expression_with_pointer_bits<
             pointer_bits,
         },
     };
-    lowerer.lower(tree.root(), 0)?;
+    lowerer.lower_with_expected_integer(tree.root(), 0, expected_type, false)?;
     Ok(lowerer.program)
 }
 
@@ -1286,6 +1345,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn declared_integer_types_reach_nested_checked_arithmetic() {
+        for (source, ty, expected) in [
+            ("(-6 + -4) * -2 + 22", IntegerType::I32, Ok(42)),
+            ("(-128 + 4) - 4", IntegerType::I8, Ok((-128i128) as u128)),
+            (
+                "if 300u16 == 300 { -32760 + -8 } else { 0 }",
+                IntegerType::I16,
+                Ok((-32768i128) as u128),
+            ),
+            ("((255 + 1) - 1) as u8", IntegerType::U8, Ok(255)),
+            (
+                "(255 + 1) - 1",
+                IntegerType::U8,
+                Err(ExecutionError::Arithmetic(ConstEvalError::Overflow)),
+            ),
+            (
+                "(126 + 2) - 1",
+                IntegerType::I8,
+                Err(ExecutionError::Arithmetic(ConstEvalError::Overflow)),
+            ),
+            (
+                "(16 * 16) - 1",
+                IntegerType::U8,
+                Err(ExecutionError::Arithmetic(ConstEvalError::Overflow)),
+            ),
+        ] {
+            let tree = ExpressionParser::<32>::new(source).parse().unwrap();
+            let program =
+                lower_expression_with_expected_integer::<64, 32>(&tree, 64, Some(ty)).unwrap();
+            assert_eq!(program.execute::<_, 16>(&NoConstants), expected, "{source}");
+        }
+
+        let tree = ExpressionParser::<16>::new("(2147483647 + 1) - 1")
+            .parse()
+            .unwrap();
+        let ty = Some(IntegerType::Isize);
+        let narrow = lower_expression_with_expected_integer::<32, 16>(&tree, 32, ty).unwrap();
+        let wide = lower_expression_with_expected_integer::<32, 16>(&tree, 64, ty).unwrap();
+        assert_eq!(
+            narrow.execute::<_, 16>(&NoConstants),
+            Err(ExecutionError::Arithmetic(ConstEvalError::Overflow))
+        );
+        assert_eq!(wide.execute::<_, 16>(&NoConstants), Ok(2147483647));
     }
 
     #[test]
