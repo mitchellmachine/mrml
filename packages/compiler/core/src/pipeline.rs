@@ -537,6 +537,38 @@ mod tests {
     }
 
     #[test]
+    fn typed_const_evaluation_can_read_imported_module_values() {
+        let sources = [
+            concat!(
+                "use self::BASE as SEED; const BASE: i32 = 84; ",
+                "const VALUE: i32 = const { SEED >> 1 }; ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+            ),
+            concat!(
+                "use self::BASE as SEED; const BASE: i32 = 40; ",
+                "const fn build(value: i32) -> i32 { SEED + value } ",
+                "const VALUE: i32 = build(2); ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+            ),
+        ];
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(control, "answer", format).unwrap();
+            for source in sources {
+                let object = compile(source, "answer", format).unwrap();
+                assert_eq!(object.bytes(), control.bytes(), "{source}");
+            }
+        }
+        let invalid_capture = concat!(
+            "use self::BASE as SEED; const BASE: i32 = 40; ",
+            "const fn build(value: i32) -> i32 { const { SEED + value } } ",
+            "const VALUE: i32 = build(2); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        assert!(compile(invalid_capture, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
     fn constant_initializers_can_call_imported_const_helpers() {
         let sources = [
             concat!(

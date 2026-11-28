@@ -213,9 +213,11 @@ pub fn analyze_constants<
                 || expression_requires_typed_integer_evaluation(&tree)
             {
                 let resolver =
-                    ConstCallResolver::from_constants(&table).map_err(|kind| SemanticError {
-                        kind,
-                        span: constant.initializer_span,
+                    ConstCallResolver::from_constants(&table, module).map_err(|kind| {
+                        SemanticError {
+                            kind,
+                            span: constant.initializer_span,
+                        }
                     })?;
                 evaluate_call_aware_boolean(
                     &ConstCallContext { module, target },
@@ -267,11 +269,12 @@ pub fn analyze_constants<
         let requires_typed_evaluation = expression_contains_call(&tree, tree.root(), 0)
             || expression_requires_typed_integer_evaluation(&tree);
         let call_value = if requires_typed_evaluation {
-            let resolver =
-                ConstCallResolver::from_constants(&table).map_err(|kind| SemanticError {
+            let resolver = ConstCallResolver::from_constants(&table, module).map_err(|kind| {
+                SemanticError {
                     kind,
                     span: constant.initializer_span,
-                })?;
+                }
+            })?;
             let context = ConstCallContext { module, target };
             Some(
                 evaluate_integer_const_expression(
@@ -378,18 +381,33 @@ struct ConstCallArgument<'source> {
     mutable: bool,
 }
 
+trait ModuleValueNames {
+    fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str>;
+}
+
+impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
+    for Module<'_, MAX_ITEMS, MAX_PARAMETERS>
+{
+    fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str> {
+        Module::value_name(self, name)
+    }
+}
+
 #[derive(Clone, Copy)]
-struct ConstCallResolver<'source> {
+struct ConstCallResolver<'source, 'module> {
+    module: &'module dyn ModuleValueNames,
     arguments: [Option<ConstCallArgument<'source>>; MAX_CONST_CALL_BINDINGS],
     count: usize,
     constant_count: usize,
 }
 
-impl<'source> ConstCallResolver<'source> {
+impl<'source, 'module> ConstCallResolver<'source, 'module> {
     fn from_constants<const MAX_CONSTANTS: usize>(
         constants: &ConstantTable<'source, MAX_CONSTANTS>,
+        module: &'module dyn ModuleValueNames,
     ) -> Result<Self, SemanticErrorKind> {
         let mut resolver = Self {
+            module,
             arguments: [None; MAX_CONST_CALL_BINDINGS],
             count: 0,
             constant_count: 0,
@@ -423,7 +441,18 @@ impl<'source> ConstCallResolver<'source> {
     }
 
     fn binding(&self, name: &str) -> Option<ConstCallArgument<'source>> {
-        self.arguments[..self.count]
+        self.arguments[self.constant_count..self.count]
+            .iter()
+            .rev()
+            .flatten()
+            .find(|argument| argument.name == name)
+            .copied()
+            .or_else(|| self.module_binding(name))
+    }
+
+    fn module_binding(&self, name: &str) -> Option<ConstCallArgument<'source>> {
+        let name = self.module.value_name(name)?;
+        self.arguments[..self.constant_count]
             .iter()
             .rev()
             .flatten()
@@ -439,11 +468,7 @@ impl<'source> ConstCallResolver<'source> {
     }
 
     fn has_module_constant(&self, name: &str) -> bool {
-        self.arguments[..self.constant_count]
-            .iter()
-            .rev()
-            .flatten()
-            .any(|argument| argument.name == name)
+        self.module_binding(name).is_some()
     }
 
     fn assign(&mut self, name: &str, value: u128) -> Result<(), SemanticErrorKind> {
@@ -472,34 +497,20 @@ impl<'source> ConstCallResolver<'source> {
     }
 }
 
-impl ConstantResolver for ConstCallResolver<'_> {
+impl ConstantResolver for ConstCallResolver<'_, '_> {
     fn resolve(&self, name: &str) -> Option<u128> {
-        self.arguments[..self.count]
-            .iter()
-            .rev()
-            .flatten()
-            .find(|argument| argument.name == name)
-            .map(|argument| argument.value)
+        self.binding(name).map(|argument| argument.value)
     }
 
     fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
-        self.arguments[..self.count]
-            .iter()
-            .rev()
-            .flatten()
-            .find(|argument| argument.name == name)
-            .and_then(|argument| match argument.ty {
-                ConstCallType::Integer(ty) => Some(ty),
-                ConstCallType::Bool => None,
-            })
+        self.binding(name).and_then(|argument| match argument.ty {
+            ConstCallType::Integer(ty) => Some(ty),
+            ConstCallType::Bool => None,
+        })
     }
 
     fn resolves_bool(&self, name: &str) -> bool {
-        self.arguments[..self.count]
-            .iter()
-            .rev()
-            .flatten()
-            .find(|argument| argument.name == name)
+        self.binding(name)
             .is_some_and(|argument| matches!(argument.ty, ConstCallType::Bool))
     }
 }
@@ -516,7 +527,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         &self,
         symbol_count: usize,
         name: &str,
-        constants: &ConstCallResolver<'_>,
+        constants: &ConstCallResolver<'_, '_>,
     ) -> Option<(usize, &crate::Function<'source, MAX_PARAMETERS>)> {
         if constants.has_nonconstant_binding(name) {
             return None;
@@ -568,7 +579,7 @@ pub(crate) fn evaluate_scalar_const_function<
         return None;
     }
     let context = ConstCallContext { module, target };
-    let mut resolver = ConstCallResolver::from_constants(constants).ok()?;
+    let mut resolver = ConstCallResolver::from_constants(constants, module).ok()?;
     for (parameter, value) in function.parameters().iter().flatten().zip(arguments) {
         let (ty, value) = if parameter.ty.text == "bool" {
             if *value > 1 {
@@ -681,7 +692,7 @@ fn evaluate_integer_const_call<
     call_tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     call_id: ExprId,
     declared_type: crate::IntegerType,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
     let depth = depth.enter_call()?;
@@ -782,7 +793,7 @@ fn evaluate_boolean_const_call<
     symbol_count: usize,
     call_tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     call_id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<bool, SemanticErrorKind> {
     let depth = depth.enter_call()?;
@@ -878,7 +889,7 @@ fn evaluate_integer_const_function_body<
     symbol_count: usize,
     function: &crate::Function<'source, MAX_PARAMETERS>,
     return_type: crate::IntegerType,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
     let body = function
@@ -919,7 +930,7 @@ fn evaluate_boolean_const_function_body<
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
     symbol_count: usize,
     function: &crate::Function<'source, MAX_PARAMETERS>,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<bool, SemanticErrorKind> {
     let body = function
@@ -949,7 +960,7 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
     symbol_count: usize,
     body: &crate::FunctionBody<'source, MAX_PARAMETERS>,
     return_type: ConstCallType,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<Option<u128>, SemanticErrorKind> {
     for statement in body.statements().iter().flatten() {
@@ -1233,7 +1244,7 @@ fn evaluate_const_expression_statement<
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
     symbol_count: usize,
     statement: &crate::ExpressionStatement<'source>,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<(), SemanticErrorKind> {
     if statement.expression.is_empty() {
@@ -1279,7 +1290,7 @@ fn evaluate_const_return_statement<'source, const MAX_ITEMS: usize, const MAX_PA
     symbol_count: usize,
     return_statement: &crate::LoopReturn<'source>,
     return_type: ConstCallType,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
     let value = return_statement
@@ -1310,7 +1321,7 @@ fn evaluate_const_local<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
     symbol_count: usize,
     local: &crate::LocalBinding<'source>,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<(), SemanticErrorKind> {
     let tree = local
@@ -1362,7 +1373,7 @@ fn evaluate_const_assignment<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
     symbol_count: usize,
     assignment: &crate::Assignment<'source>,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<(), SemanticErrorKind> {
     if assignment.index().is_some() {
@@ -1482,7 +1493,7 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
     symbol_count: usize,
     loop_statement: &crate::WhileLoop<'source>,
     return_type: ConstCallType,
-    resolver: &mut ConstCallResolver<'source>,
+    resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<Option<u128>, SemanticErrorKind> {
     let condition = loop_statement
@@ -2096,7 +2107,7 @@ fn evaluate_boolean_const_expression<
     symbol_count: usize,
     tree: &ExpressionTree<'_, MAX_NODES>,
     id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<bool, SemanticErrorKind> {
     if inline_const_has_invalid_capture(tree, id, constants, false, 0) {
@@ -2121,7 +2132,7 @@ fn evaluate_integer_const_expression<
     tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     id: ExprId,
     ty: crate::IntegerType,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
     if inline_const_has_invalid_capture(tree, id, constants, false, 0) {
@@ -2200,7 +2211,7 @@ fn expression_requires_typed_integer_evaluation<const MAX_NODES: usize>(
 fn inline_const_has_invalid_capture<const MAX_NODES: usize>(
     tree: &ExpressionTree<'_, MAX_NODES>,
     id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     inside_inline_const: bool,
     depth: usize,
 ) -> bool {
@@ -2692,7 +2703,7 @@ fn evaluate_call_aware_integer<
     tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     id: ExprId,
     ty: crate::IntegerType,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
     let depth = depth.enter_expression()?;
@@ -3519,7 +3530,7 @@ fn integer_expression_type<
     symbol_count: usize,
     tree: &ExpressionTree<'_, MAX_NODES>,
     id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
 ) -> Option<crate::IntegerType> {
     match tree.expression(id)?.kind {
         ExprKind::InlineConst { operand } => {
@@ -3544,7 +3555,7 @@ fn evaluate_call_aware_boolean<
     symbol_count: usize,
     tree: &ExpressionTree<'_, MAX_NODES>,
     id: ExprId,
-    constants: &ConstCallResolver<'_>,
+    constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<bool, SemanticErrorKind> {
     let depth = depth.enter_expression()?;

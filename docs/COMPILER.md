@@ -110,10 +110,11 @@ A single-level group such as `use self::{BASE as seed, step as advance};`
 uses the same local alias rules. Each member counts toward the module item
 limit, and the group supports a trailing comma.
 External paths and unsupported import forms produce errors at the source.
-Basic Boolean and integer constant initializers can read previously
-evaluated module constants through their aliases. Initializers can also call
-available const helpers through those aliases, with the existing const,
-arity, and type checks.
+Boolean and integer constant initializers, const-helper bodies, and inline
+const blocks can read previously evaluated module constants through their
+aliases. Local bindings keep precedence. Initializers can also call
+available const helpers through aliases with the existing const, arity,
+and type checks.
 
 In zero-argument exported functions, a supported non-const helper in a
 local initializer or tail expression selects the typed runtime emitter.
