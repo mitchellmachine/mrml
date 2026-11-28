@@ -370,10 +370,15 @@ fn evaluate_stack_binary(
     right: StackValue,
     pointer_bits: u8,
 ) -> Result<StackValue, ConstEvalError> {
-    let left_type = left.ty.integer();
-    let right_type = right.ty.integer();
+    let operand_type = left.ty.integer().or(right.ty.integer());
+    let signed_default = matches!(
+        (left.ty, right.ty),
+        (StackType::NegatedLiteral, _) | (_, StackType::NegatedLiteral)
+    )
+    .then_some(IntegerType::I32);
     if uses_checked_integer_arithmetic(operator) {
-        if let Some(ty) = left_type.or(right_type) {
+        let remainder_default = signed_default.filter(|_| operator == BinaryOperator::Remainder);
+        if let Some(ty) = operand_type.or(remainder_default) {
             let left = integer_operand(left, ty, pointer_bits)?;
             let right = integer_operand(right, ty, pointer_bits)?;
             let bits = if ty.is_signed() {
@@ -421,14 +426,7 @@ fn evaluate_stack_binary(
             | BinaryOperator::Greater
             | BinaryOperator::GreaterEqual
     );
-    let bits = if comparison
-        && let Some(ty) = left_type.or(right_type).or_else(|| {
-            matches!(
-                (left.ty, right.ty),
-                (StackType::NegatedLiteral, _) | (_, StackType::NegatedLiteral)
-            )
-            .then_some(IntegerType::I32)
-        }) {
+    let bits = if comparison && let Some(ty) = operand_type.or(signed_default) {
         // Bias sign-extended signed values for the unsigned comparison evaluator.
         let bias = if ty.is_signed() { 1u128 << 127 } else { 0 };
         evaluate_binary(
@@ -1577,6 +1575,39 @@ mod tests {
             Err(ExecutionError::Arithmetic(ConstEvalError::Overflow))
         );
         assert_eq!(wide.execute::<_, 16>(&NoConstants), Ok(0));
+    }
+
+    #[test]
+    fn remainder_with_untyped_negative_literals_defaults_to_fixed_i32() {
+        for (source, expected) in [
+            ("-7 % 3", Ok(-1i128 as u128)),
+            ("7 % -3", Ok(1)),
+            ("-7 % -3", Ok(-1i128 as u128)),
+            ("-6 % 3", Ok(0)),
+            ("-0 % 3", Ok(0)),
+            ("-2147483648 % 3", Ok(-2i128 as u128)),
+            ("2147483647 % -2", Ok(1)),
+            ("(-7 % 3) % 2", Ok(-1i128 as u128)),
+            ("-2147483649i64 % -3", Ok(0)),
+            ("65536 % 7 == 2u32", Ok(1)),
+            ("-2147483648 % -1", Err(ConstEvalError::Overflow)),
+            ("-2147483649 % 3", Err(ConstEvalError::Overflow)),
+            ("2147483648 % -2", Err(ConstEvalError::Overflow)),
+            ("-7 % 0", Err(ConstEvalError::DivisionByZero)),
+            ("7 % -0", Err(ConstEvalError::DivisionByZero)),
+            ("0u8 % -0", Err(ConstEvalError::InvalidCast)),
+        ] {
+            let tree = ExpressionParser::<32>::new(source).parse().unwrap();
+            for pointer_bits in [32, 64] {
+                let program =
+                    lower_expression_with_pointer_bits::<64, 32>(&tree, pointer_bits).unwrap();
+                assert_eq!(
+                    program.execute::<_, 16>(&NoConstants),
+                    expected.map_err(ExecutionError::Arithmetic),
+                    "{source} on {pointer_bits}-bit target"
+                );
+            }
+        }
     }
 
     #[test]
