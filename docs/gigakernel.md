@@ -425,10 +425,13 @@ frames, and checks the completed root before returning it. A late store
 failure leaves no returned root to activate. A fresh-window path can also
 build the empty leaf tables in a detached branch under a single unused
 high-half root slot. It leaves that slot untouched if allocation runs out,
-and never writes into any other branch. Normal boot does not call these
-paths yet. It still needs to establish live translations,
-write-back cache policy, exclusive access and DMA containment before any
-backing writes or VM entry.
+and never writes into any other branch. The strict v3 decoder can now
+capture its complete checked memory map for the monotonic allocator.
+Hosted tests use that map to reserve supervisor backing from free regions
+only; malformed handoff bytes leave the map scratch storage untouched.
+Normal boot does not call these paths yet. It still needs to establish
+live translations, write-back cache policy, exclusive access and DMA
+containment before any backing writes or VM entry.
 
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real

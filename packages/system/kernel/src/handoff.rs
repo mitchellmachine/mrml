@@ -644,6 +644,23 @@ impl BootHandoff {
         Self::decode_profile::<false, false, false, _>(input, |_| ())
     }
 
+    /// Decode the strict v3 boot handoff and capture its complete memory map
+    /// into caller-owned scratch storage. Bad input leaves storage untouched.
+    /// This validates structure, not who owns the indicated RAM or whether it
+    /// is CPU-mapped or protected from DMA. The caller must trust the loader.
+    pub fn decode_envelope_memory<'a>(
+        input: &[u8],
+        storage: &'a mut [MemoryRegion; MAX_HANDOFF_REGIONS],
+    ) -> Result<(Self, MemoryMap<'a>), HandoffError> {
+        let mut count = 0;
+        let handoff = Self::decode_profile::<false, false, true, _>(input, |region| {
+            storage[count] = region;
+            count += 1;
+        })?;
+        let map = MemoryMap::new(&storage[..count]).map_err(HandoffError::InvalidMemoryMap)?;
+        Ok((handoff, map))
+    }
+
     fn decode_profile<const DIAGNOSTICS: bool, const LEGACY: bool, const EMIT_REGIONS: bool, F>(
         input: &[u8],
         mut emit: F,
@@ -3327,6 +3344,20 @@ mod tests {
         bad[end - 1] ^= 1;
         assert_eq!(BootHandoff::decode_normal(&bad[..end]).err(), Some(HandoffError::NonCanonical));
         assert_eq!(BootHandoff::decode_envelope(&bad[..end]).err(), Some(HandoffError::NonCanonical));
+        let mut scratch = [regions[1]; MAX_HANDOFF_REGIONS];
+        assert_eq!(
+            BootHandoff::decode_envelope_memory(&bad[..end], &mut scratch).err(),
+            Some(HandoffError::NonCanonical),
+        );
+        assert_eq!(
+            BootHandoff::decode_envelope_memory(&valid_handoff(), &mut scratch).err(),
+            Some(HandoffError::BadMagic),
+        );
+        assert_eq!(scratch, [regions[1]; MAX_HANDOFF_REGIONS]);
+        let (captured, map) = BootHandoff::decode_envelope_memory(&encoded[..end], &mut scratch).unwrap();
+        assert_eq!(captured.supervisor_selection(), Some(selection));
+        assert_eq!(map.regions(), regions);
+        assert!(scratch[regions.len()..].iter().all(|&region| region == regions[1]));
 
         let recovery = RecoveryStateMetadata::new(12, 7, Some([0x6a; 16]), 19).unwrap();
         let installed = InstalledRecoveryBootIdentity::new(

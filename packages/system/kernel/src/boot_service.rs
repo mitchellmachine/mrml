@@ -1344,11 +1344,37 @@ mod tests {
                 .err(),
             Some(SupervisorBootstrapError::Memory(crate::MemoryError::OutOfMemory)),
         );
-        let regions = [free(40)];
-        let mut allocator = FrameAllocator::new(MemoryMap::new(&regions).unwrap());
+        let region = |start, pages, kind| {
+            MemoryRegion::new(PhysAddr::new(start).unwrap(), pages, kind).unwrap()
+        };
+        let regions = [
+            region(0x8000, 1, MemoryKind::Firmware),
+            region(0x10000, 32, MemoryKind::Reserved),
+            region(0xa0000, 1, MemoryKind::Mmio),
+            region(0x200000, 8, MemoryKind::Kernel),
+            free(40),
+        ];
+        let framebuffer = crate::FramebufferInfo::new(
+            0xa0000, PAGE_SIZE, 16, 16, 16, crate::PixelFormat::BlueGreenRedReserved,
+        ).unwrap();
+        let mut madt = [0u8; 44];
+        madt[..4].copy_from_slice(b"APIC");
+        madt[4..8].copy_from_slice(&44u32.to_le_bytes());
+        madt[9] = 0u8.wrapping_sub(madt.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)));
+        let mut wire = [0u8; 1024];
+        let length = crate::encode_normal_boot_handoff(
+            7, [1; 32], [2; 64], true, true, true, true, 0x9000, framebuffer, &regions,
+            0x8000, 0x40_0000, metadata.envelope(), None, None, None, None, &madt, &mut wire,
+        ).unwrap();
+        let length = crate::append_boot_supervisor_selection(length, selection, &mut wire).unwrap();
+        let mut scratch = [regions[0]; crate::MAX_HANDOFF_REGIONS];
+        let (handoff, map) = crate::BootHandoff::decode_envelope_memory(&wire[..length], &mut scratch).unwrap();
+        assert_eq!(map.regions(), regions);
+        let mut allocator = FrameAllocator::new(map);
         let rejected = reserve_image(&mut allocator)
             .reserve_guest_bootstrap(&mut allocator, STACK_GVA, STACK_GPA, 2, TABLE_GPA, 8)
             .unwrap();
+        assert_eq!(rejected.image.physical_base(), regions[4].start());
         let overlapping = [
             MemoryRegion::new(rejected.table_region().host_start(), 8, MemoryKind::Free).unwrap(),
         ];
@@ -1357,7 +1383,12 @@ mod tests {
             rejected.reserve_ept(&mut wrong_allocator, 8).err(),
             Some(SupervisorBootstrapError::InvalidLayout),
         );
-        let reservation = reserve_image(&mut allocator)
+        let retained = BootServiceImage::check_envelope(
+            handoff.retained_envelope().unwrap(), handoff.evidence().image_version(), &envelope,
+        ).unwrap();
+        let reservation = handoff.supervisor_selection().unwrap()
+            .bind(Sha3_512::digest(&selection.encode()), manifest, retained).unwrap()
+            .reserve_guest_image(&mut allocator, IMAGE_GPA, 48).unwrap()
             .reserve_guest_bootstrap(&mut allocator, STACK_GVA, STACK_GPA, 2, TABLE_GPA, 8)
             .unwrap().reserve_ept(&mut allocator, 8).unwrap();
         let (image_base, _) = reservation.image_backing();
