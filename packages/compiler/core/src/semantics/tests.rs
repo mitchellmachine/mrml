@@ -209,7 +209,6 @@ mod tests {
 
         for source in [
             "fn add(a: usize, b: usize) -> usize { a + b } const BAD: usize = add(1, 2);",
-            "const BAD: usize = add(1, 2); const fn add(a: usize, b: usize) -> usize { a + b }",
             "const fn add(a: usize, b: usize) -> usize { a + b } const BAD: usize = add(1);",
             "const fn signed(a: i32) -> i32 { a } const BAD: i64 = signed(1);",
         ] {
@@ -309,6 +308,24 @@ mod tests {
                 .kind,
             SemanticErrorKind::UnsupportedConstCall
         );
+    }
+
+    #[test]
+    fn resolves_const_functions_independently_of_declaration_order() {
+        let source = "const RESULT: usize = outer(41); const READY: bool = ready(42); \
+            const fn outer(value: usize) -> usize { increment(value) } \
+            const fn ready(value: usize) -> bool { increment(value) == 43 } \
+            const fn increment(value: usize) -> usize { value + 1 }";
+        let module = Parser::new(source).parse_module::<8, 2>().unwrap();
+        let table = analyze_constants::<4, 32, 8, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("RESULT"), Some(42));
+        assert_eq!(table.resolve("READY"), Some(1));
+
+        let source = "const BAD: i32 = identity(42); \
+            const unsafe fn identity(value: i32) -> i32 { value }";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let error = analyze_constants::<4, 32, 4, 2>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedConstCall);
     }
 
     #[test]
