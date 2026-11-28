@@ -118,6 +118,7 @@ pub enum SemanticErrorKind {
     PrimitiveTypeImportShadow,
     CyclicImport,
     UnknownScalarTypeAliasTarget,
+    UnsupportedStructFieldType,
     CyclicTypeAlias,
     CyclicConstant,
     UnresolvedConstantName,
@@ -257,9 +258,21 @@ pub fn analyze_constants<
                 })?;
                 continue;
             }
+            Item::Struct(declaration) => {
+                for field in declaration.fields().iter().flatten() {
+                    let name = field.ty.text;
+                    let is_char = crate::parser::flat_type_name(name) == Some(("char", false));
+                    if !is_char && resolve_module_scalar_type_name(module, name).is_err() {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::UnsupportedStructFieldType,
+                            span: field.ty.span,
+                        });
+                    }
+                }
+                continue;
+            }
             Item::Function(_)
             | Item::UseAlias(_)
-            | Item::Struct(_)
             | Item::Trait(_)
             | Item::TraitImplementation(_) => {
                 continue;
