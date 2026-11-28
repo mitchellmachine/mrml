@@ -1,7 +1,7 @@
 //! Release-policy entry. This path must never dispatch a bring-up fixture.
 
 use mrml_kernel::{
-    BootHandoff, BootPolicy, PhysAddr,
+    BootHandoff, BootPolicy, PhysAddr, RetainedBootEnvelope,
     arch::x86_64::{ActivePageTables, DmarTopology, McfgTopology, check_boot_ram_write_back},
 };
 
@@ -40,7 +40,9 @@ pub(super) fn enter(
     if handoff.supervisor_selection().is_none() {
         observe(b"MRML:BOOT:SUPERVISOR:MISSING\n");
         #[cfg(feature = "normal-boot-observation")]
-        check_retained_service(handoff);
+        if let Some(envelope) = check_retained_source_mapping(handoff, active, expected_root) {
+            check_retained_service(handoff, envelope);
+        }
         super::halt();
     }
     let Some(arena) = handoff.boot_host_tables() else {
@@ -59,6 +61,9 @@ pub(super) fn enter(
         super::halt();
     }
     observe(b"MRML:BOOT:HOST-CACHE:CHECKED\n");
+    let Some(envelope) = check_retained_source_mapping(handoff, active, expected_root) else {
+        super::halt();
+    };
     let Some((dmar, mcfg)) = handoff.dma_acpi(encoded) else {
         observe(b"MRML:BOOT:HOST-DMA:INVENTORY-MISSING\n");
         super::halt();
@@ -81,7 +86,7 @@ pub(super) fn enter(
         super::halt();
     }
     observe(b"MRML:BOOT:HOST-DMA:INVENTORY-CHECKED\n");
-    if check_retained_service(handoff) {
+    if check_retained_service(handoff, envelope) {
         observe(b"MRML:BOOT:SUPERVISOR:CHECKED\n");
     } else {
         observe(b"MRML:BOOT:SUPERVISOR:REJECTED\n");
@@ -131,18 +136,31 @@ fn check_embedded_pci_policy<const ALLOCATIONS: usize>(mcfg: &McfgTopology<ALLOC
     PinnedBootPciPolicy::decode_pinned(owner_pin, mcfg, POLICY, &mut scratch).is_ok()
 }
 
-fn check_retained_service(handoff: &BootHandoff) -> bool {
+fn check_retained_source_mapping(
+    handoff: &BootHandoff,
+    active: &ActivePageTables,
+    expected_root: PhysAddr,
+) -> Option<RetainedBootEnvelope> {
     let Some(envelope) = handoff.retained_envelope() else {
         observe(b"MRML:BOOT:SERVICE:MISSING\n");
-        return false;
+        return None;
     };
+    if active.verify_boot_retained_envelope(expected_root, envelope).is_err() {
+        observe(b"MRML:BOOT:SERVICE:SOURCE-MAP-REJECTED\n");
+        return None;
+    }
+    observe(b"MRML:BOOT:SERVICE:SOURCE-MAP-CHECKED\n");
+    Some(envelope)
+}
+
+fn check_retained_service(handoff: &BootHandoff, envelope: RetainedBootEnvelope) -> bool {
     let Ok(length) = usize::try_from(envelope.artifact_length()) else {
         observe(b"MRML:BOOT:SERVICE:REJECTED\n");
         return false;
     };
     // SAFETY: normal entry follows complete handoff decoding and the boot
-    // policy check. The loader retained the exact bounded service allocation
-    // in a supervisor-only, read-only identity mapping. No guest has run.
+    // policy and exclusive source mapping checks. The loader retains this
+    // bounded allocation for this boot and the BSP keeps the root stable.
     let bytes = unsafe {
         core::slice::from_raw_parts(envelope.artifact_physical().get() as *const u8, length)
     };

@@ -8,7 +8,7 @@ use crate::{
     BootDmaReservation, Capability, CapabilitySpace, GuestMappingRevoker, MemoryBackingKind,
     MemoryMappingBackend, MemoryMappingBackendRequest, MemoryMappingRevocationBackend,
     MemoryKind, MemoryObjectId, MemoryPoolId, MemoryPoolTable, MemoryRegion, MemoryResourceError, ObjectId,
-    PAGE_SIZE, PhysAddr, Rights,
+    PAGE_SIZE, PhysAddr, RetainedBootEnvelope, Rights,
 };
 
 const LEAF_ACCESSED_DIRTY: u64 = (1 << 5) | (1 << 6);
@@ -1648,6 +1648,19 @@ impl ActivePageTables {
         )
     }
 
+    /// Check the complete CPU mapping of the measured source before any
+    /// bytes are borrowed. This does not prove DMA exclusion or grant
+    /// permission to execute the retained source.
+    pub fn verify_boot_retained_envelope(
+        &self,
+        expected_root: PhysAddr,
+        envelope: RetainedBootEnvelope,
+    ) -> Result<(), PageTableBuildError> {
+        verify_boot_retained_envelope_from_store(
+            &IdentityMappedPageTables, self.root, expected_root, envelope,
+        )
+    }
+
     pub(super) fn verify_ecam_table_backing(
         &self,
         expected_root: PhysAddr,
@@ -2214,6 +2227,25 @@ fn verify_boot_host_table_arena_from_store<S: PageTableStore>(
         PagePermissions::KERNEL_LOW_READ_WRITE,
     )
     .map_err(|_| PageTableBuildError::MappingMismatch)?;
+    verify_exclusive_mapping_from_store(store, root, mapping)
+}
+
+fn verify_boot_retained_envelope_from_store(
+    store: &impl PageTableStore,
+    root: PhysAddr,
+    expected_root: PhysAddr,
+    envelope: RetainedBootEnvelope,
+) -> Result<(), PageTableBuildError> {
+    let physical = envelope.artifact_physical();
+    if root != expected_root || physical.get() >= (1 << 47) {
+        return Err(PageTableBuildError::MappingMismatch);
+    }
+    let mapping = Mapping::new(
+        VirtAddr::new(physical.get()).map_err(PageTableBuildError::Page)?,
+        physical,
+        envelope.artifact_length().div_ceil(PAGE_SIZE),
+        PagePermissions::KERNEL_LOW_READ,
+    ).map_err(|_| PageTableBuildError::MappingMismatch)?;
     verify_exclusive_mapping_from_store(store, root, mapping)
 }
 
@@ -3460,6 +3492,36 @@ mod tests {
         let before = builder.store().pages;
         assert_eq!(check(&builder, root, arena), Err(PageTableBuildError::PhysicalAlias));
         assert_eq!(builder.store().pages, before);
+    }
+
+    #[test]
+    fn retained_boot_source_requires_every_page_read_only_and_unaliased() {
+        let mut builder =
+            PageTableBuilder::new(Tables { pages: [[0; 512]; 8], used: 0 }).unwrap();
+        let root = builder.root();
+        let base = PhysAddr::new(0x40_0000).unwrap();
+        let length = crate::SIGNED_ARTIFACT_OVERHEAD_BYTES as u64 + 1;
+        let pages = length.div_ceil(PAGE_SIZE);
+        let last = PhysAddr::new(base.get() + (pages - 1) * PAGE_SIZE).unwrap();
+        let envelope = RetainedBootEnvelope::new(base, length, 1, [1; 64]).unwrap();
+        let check = |builder: &PageTableBuilder<Tables>, expected| {
+            verify_boot_retained_envelope_from_store(builder.store(), root, expected, envelope)
+        };
+        let ro = PagePermissions::KERNEL_LOW_READ;
+        let rw = PagePermissions::KERNEL_LOW_READ_WRITE;
+        builder.map(Mapping::new(VirtAddr::new(base.get()).unwrap(), base, pages - 1, ro).unwrap())
+            .unwrap();
+        assert_eq!(check(&builder, root), Err(PageTableBuildError::MappingMismatch));
+        let last_va = VirtAddr::new(last.get()).unwrap();
+        builder.map_page(last_va, last, rw).unwrap();
+        assert_eq!(check(&builder, root), Err(PageTableBuildError::MappingMismatch));
+        builder.protect(Mapping::new(last_va, last, 1, rw).unwrap(), ro).unwrap();
+        assert_eq!(check(&builder, root), Ok(()));
+        assert_eq!(check(&builder, base), Err(PageTableBuildError::MappingMismatch));
+        builder.map_page(
+            VirtAddr::new(0xffff_d900_0000_0000).unwrap(), last, PagePermissions::KERNEL_READ_WRITE,
+        ).unwrap();
+        assert_eq!(check(&builder, root), Err(PageTableBuildError::PhysicalAlias));
     }
 
     #[test]
