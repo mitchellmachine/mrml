@@ -228,6 +228,35 @@ mod tests {
     }
 
     #[test]
+    fn value_names_reserve_keywords_and_accept_raw_identifiers() {
+        for (source, keyword) in [
+            ("fn match() {}", "match"),
+            ("const abstract: i32 = 1;", "abstract"),
+            ("static async: i32 = 1;", "async"),
+            ("fn ignore(await: i32) {}", "await"),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::ExpectedIdentifier);
+            assert_eq!(&source[error.span.start..error.span.end], keyword);
+        }
+
+        let source = "fn r#match(_: i32) {} const r#type: i32 = 42; fn union() {}";
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let [
+            Some(Item::Function(raw)),
+            Some(Item::Const(value)),
+            Some(Item::Function(weak)),
+        ] = module.items()
+        else {
+            panic!("expected the two functions and a constant");
+        };
+        assert_eq!(raw.name, "match");
+        assert_eq!(raw.parameters()[0].unwrap().name, "_");
+        assert_eq!(value.name, "type");
+        assert_eq!(weak.name, "union");
+    }
+
+    #[test]
     fn parses_bounded_marker_trait_declarations() {
         let source = "pub trait Sendable {} trait Local { /* marker */ }";
         let module: TestModule<'_> = Parser::new(source).parse_module().unwrap();
