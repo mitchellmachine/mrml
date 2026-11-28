@@ -139,7 +139,8 @@ Scalar const helpers use the underlying type for parameter, return, and
 local binding annotations, including calls folded from an exported function.
 Explicit integer annotations on const locals require matching result types.
 Unannotated const locals infer Boolean types from visible bindings and known
-Boolean const helper results.
+Boolean const helper results. A shift result follows the left operand type.
+Returned-local inference can supply that type without changing the count type.
 Scalar runtime signatures also use the underlying type for emitted exports
 and supported helper calls. Primitive-name shadowing and aliases inside compound type annotations
 remain unsupported.

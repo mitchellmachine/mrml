@@ -511,6 +511,29 @@ mod tests {
     }
 
     #[test]
+    fn infers_const_local_shift_types_from_the_left_operand() {
+        let source = "const FIRST: u8 = shifted(); const DEFAULT: u8 = defaulted(); \
+            const fn shifted() -> u8 { let lhs = 21; let value = lhs << 1u32; value } \
+            const fn defaulted() -> u8 { \
+                let value = 84 >> 1u32; if value == 42i32 { 42 } else { 0 } \
+            }";
+        let module = Parser::new(source).parse_module::<4, 3>().unwrap();
+        let table = analyze_constants::<2, 16, 4, 3>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("FIRST"), Some(42));
+        assert_eq!(table.resolve("DEFAULT"), Some(42));
+
+        for source in [
+            "const RESULT: u8 = build(); \
+                const fn build() -> u8 { let value = 84u32 >> 1u8; value }",
+            "const RESULT: u8 = build(); \
+                const fn build() -> u8 { let value = 1 << 8u32; value }",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 2>().unwrap();
+            assert!(analyze_constants::<1, 16, 2, 2>(&module, TargetLayout::X86_64).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()

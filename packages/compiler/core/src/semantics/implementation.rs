@@ -1542,10 +1542,23 @@ fn const_tail_local_integer_types<'source, const MAX_ITEMS: usize, const MAX_PAR
         }) {
             break;
         }
-        let initializer = local.parse_initializer::<1>().ok().and_then(|tree| {
-            tree.expression(tree.root())
-                .map(|expression| expression.kind)
-        });
+        let initializer = local
+            .parse_initializer::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
+            .ok()
+            .and_then(|tree| {
+                let mut id = tree.root();
+                for _ in tree.nodes() {
+                    match tree.expression(id)?.kind {
+                        ExprKind::Binary {
+                            operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+                            left,
+                            ..
+                        } => id = left,
+                        kind => return Some(kind),
+                    }
+                }
+                None
+            });
         match initializer {
             Some(ExprKind::Identifier(source)) => {
                 name = source;
@@ -3880,9 +3893,12 @@ fn integer_expression_type<
     constants: &ConstCallResolver<'_, '_>,
 ) -> Option<crate::IntegerType> {
     match tree.expression(id)?.kind {
-        ExprKind::InlineConst { operand } => {
-            integer_expression_type(context, tree, operand, constants)
-        }
+        ExprKind::InlineConst { operand }
+        | ExprKind::Binary {
+            operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+            left: operand,
+            ..
+        } => integer_expression_type(context, tree, operand, constants),
         ExprKind::Call { callee, .. } => {
             let function = context.find_const_function(callee, constants)?;
             function
@@ -4843,7 +4859,12 @@ fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usize>(
             target: crate::CastType::RawPointer { .. },
             ..
         } => None,
-        ExprKind::Unary { operand, .. } => expression_integer_type(tree, operand, constants),
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Binary {
+            operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+            left: operand,
+            ..
+        } => expression_integer_type(tree, operand, constants),
         ExprKind::Binary { left, right, .. } => expression_integer_type(tree, left, constants)
             .or_else(|| expression_integer_type(tree, right, constants)),
         ExprKind::WrappingArithmetic { base, .. } => expression_integer_type(tree, base, constants),
