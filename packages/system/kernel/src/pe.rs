@@ -240,13 +240,12 @@ impl<'a> PeImage<'a> {
         let image_size = u32::from_le_bytes(header[56..60].try_into().unwrap());
         let headers_size = u32::from_le_bytes(header[60..64].try_into().unwrap());
         let directory_count = u32::from_le_bytes(header[108..112].try_into().unwrap());
-        let (import_rva, import_size) =
-            directory(encoded, optional, optional_size, directory_count, 1)?;
+        let optional_header = &encoded[optional..section_table];
+        let (import_rva, import_size) = directory::<1>(optional_header, directory_count)?;
         if import_rva != 0 || import_size != 0 {
             return Err(PeError::UnsupportedImports);
         }
-        let (relocation_rva, relocation_size) =
-            directory(encoded, optional, optional_size, directory_count, 5)?;
+        let (relocation_rva, relocation_size) = directory::<5>(optional_header, directory_count)?;
         if section_alignment < 4096
             || !section_alignment.is_power_of_two()
             || !(512..=65_536).contains(&file_alignment)
@@ -568,26 +567,20 @@ fn pages_for(bytes: u32) -> Result<u32, PeError> {
         .filter(|pages| *pages != 0)
         .ok_or(PeError::InvalidSection)
 }
-fn directory(
-    bytes: &[u8],
-    optional: usize,
-    optional_size: usize,
-    count: u32,
-    index: usize,
-) -> Result<(u32, u32), PeError> {
-    if count as usize <= index {
+fn directory<const INDEX: usize>(optional: &[u8], count: u32) -> Result<(u32, u32), PeError> {
+    if count as usize <= INDEX {
         return Ok((0, 0));
     }
-    let at = 112usize
-        .checked_add(index.checked_mul(8).ok_or(PeError::InvalidOptionalHeader)?)
-        .ok_or(PeError::InvalidOptionalHeader)?;
-    if at + 8 > optional_size {
-        return Err(PeError::InvalidOptionalHeader);
-    }
-    Ok((
-        read_u32(bytes, optional + at)?,
-        read_u32(bytes, optional + at + 4)?,
-    ))
+    let at = const { 112usize + INDEX * 8 };
+    let record = fixed_prefix_at::<8>(optional, at).map_err(|_| PeError::InvalidOptionalHeader)?;
+    Ok(split_u32_pair(record))
+}
+
+fn split_u32_pair(record: &[u8; 8]) -> (u32, u32) {
+    (
+        u32::from_le_bytes(record[..4].try_into().unwrap()),
+        u32::from_le_bytes(record[4..].try_into().unwrap()),
+    )
 }
 fn walk_relocations(
     mut bytes: &[u8],
@@ -596,11 +589,11 @@ fn walk_relocations(
 ) -> Result<(), PeError> {
     let mut count = 0usize;
     while !bytes.is_empty() {
-        if bytes.len() < 8 {
+        let Some(header) = bytes.first_chunk::<8>() else {
             return Err(PeError::InvalidRelocations);
-        }
-        let page = read_u32(bytes, 0)?;
-        let block_size = read_u32(bytes, 4)? as usize;
+        };
+        let (page, block_size) = split_u32_pair(header);
+        let block_size = block_size as usize;
         if block_size < 8
             || block_size > bytes.len()
             || !block_size.is_multiple_of(2)
@@ -609,7 +602,8 @@ fn walk_relocations(
             return Err(PeError::InvalidRelocations);
         }
         for entry in bytes[8..block_size].as_chunks::<2>().0 {
-            count = count.checked_add(1).ok_or(PeError::InvalidRelocations)?;
+            // The previous iteration left count at or below MAX_PE_RELOCATIONS.
+            count += 1;
             if count > MAX_PE_RELOCATIONS {
                 return Err(PeError::InvalidRelocations);
             }
@@ -715,6 +709,19 @@ pub(crate) mod tests {
         pe[0x404..0x408].copy_from_slice(&12u32.to_le_bytes());
         pe[0x408..0x40a].copy_from_slice(&0xa000u16.to_le_bytes());
         pe
+    }
+
+    #[test]
+    fn optional_directories_require_a_complete_record_inside_the_header() {
+        let mut header = [0u8; 160];
+        header[152..156].copy_from_slice(&0x2000u32.to_le_bytes());
+        header[156..160].copy_from_slice(&0x0cu32.to_le_bytes());
+        assert_eq!(directory::<5>(&header[..112], 5), Ok((0, 0)));
+        assert_eq!(
+            directory::<5>(&header[..159], 6),
+            Err(PeError::InvalidOptionalHeader)
+        );
+        assert_eq!(directory::<5>(&header, 6), Ok((0x2000, 12)));
     }
 
     #[test]
