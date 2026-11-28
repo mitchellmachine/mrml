@@ -214,8 +214,12 @@ The same form accepts an array of primitive integers with an unsuffixed
 or `usize` length literal. The result is the element size times the
 length, checked against the target's maximum object size.
 Constant initializers and ordinary native expressions use the same value
-and result type. Relative `core` paths and other aggregate layout queries
-remain separate compiler work.
+and result type. A type argument can name a local alias of a supported
+integer or Boolean type, or a zero-field struct, including imported names.
+Names resolve in the type namespace even when a value shares the spelling.
+Module initializers validate these type arguments in all branches.
+Relative `core` paths and layouts of structs with fields remain separate
+compiler work.
 
 ## Post-Rust-2024 gap analysis
 
