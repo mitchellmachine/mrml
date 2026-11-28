@@ -321,6 +321,9 @@ fn print_help() {
         "       mrml compiler mrml-rustc-experimental compile-elf INPUT --function NAME -o OUTPUT [--release]"
     );
     println!(
+        "       mrml compiler mrml-rustc-experimental <compile-elf-object|compile-coff-object> INPUT --function NAME -o OUTPUT [--release]"
+    );
+    println!(
         "       mrml compiler mrml-rustc-experimental <link-pe INPUT... --entry NAME|compile-pe INPUT --function NAME> -o OUTPUT [--release]"
     );
     println!("       mrml manifest migrate LEGACY_WORKSPACE NEW_ROOT");
@@ -1121,7 +1124,7 @@ fn parse_experimental_compile_request<'a>(
 
 fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String> {
     let operation = args.get(1).map(String::as_str);
-    let (release, driver_arguments, failure, format) = match operation {
+    let (release, driver_arguments, failure, format, linker) = match operation {
         Some(operation @ ("link-elf" | "link-pe")) => {
             let request = parse_experimental_link_request(args, operation)?;
             let (driver_operation, format) = if operation == "link-elf" {
@@ -1137,14 +1140,27 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
                 "-o".to_owned(),
                 request.output.to_owned(),
             ]);
-            (request.release, arguments, "CompilerLinkFailed", format)
+            (
+                request.release,
+                arguments,
+                "CompilerLinkFailed",
+                format,
+                "mrml-rustc",
+            )
         }
-        Some(operation @ ("compile-elf" | "compile-pe")) => {
+        Some(
+            operation @ ("compile-elf"
+            | "compile-pe"
+            | "compile-elf-object"
+            | "compile-coff-object"),
+        ) => {
             let request = parse_experimental_compile_request(args, operation)?;
-            let (emit, format) = if operation == "compile-elf" {
-                ("elf-executable", "ELF64")
-            } else {
-                ("pe", "PE32+")
+            let (emit, format, linker) = match operation {
+                "compile-elf" => ("elf-executable", "ELF64", "mrml-rustc"),
+                "compile-pe" => ("pe", "PE32+", "mrml-rustc"),
+                "compile-elf-object" => ("elf64", "ELF64", "none"),
+                "compile-coff-object" => ("coff", "COFF", "none"),
+                _ => unreachable!("operation is matched above"),
             };
             (
                 request.release,
@@ -1159,11 +1175,12 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
                 ],
                 "CompilerCompileFailed",
                 format,
+                linker,
             )
         }
         _ => {
             return Err(
-                "CompilerOperationInvalid { expected: link-elf|compile-elf|link-pe|compile-pe }"
+                "CompilerOperationInvalid { expected: link-elf|compile-elf|link-pe|compile-pe|compile-elf-object|compile-coff-object }"
                     .into(),
             );
         }
@@ -1208,7 +1225,7 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
         ));
     }
     println!(
-        "mrml compiler: mode=MrmlRustcExperimental operation={} linker=mrml-rustc format={format} status=PASS",
+        "mrml compiler: mode=MrmlRustcExperimental operation={} linker={linker} format={format} status=PASS",
         operation.unwrap_or("invalid")
     );
     Ok(())
@@ -6619,6 +6636,30 @@ mod tests {
                 release: false,
             }
         );
+        for (operation, output) in [
+            ("compile-elf-object", "entry.o"),
+            ("compile-coff-object", "entry.obj"),
+        ] {
+            let args = [
+                "mrml-rustc-experimental",
+                operation,
+                "source.rs",
+                "--function",
+                "start",
+                "-o",
+                output,
+            ]
+            .map(str::to_owned);
+            assert_eq!(
+                parse_experimental_compile_request(&args, operation).unwrap(),
+                ExperimentalCompileRequest {
+                    input: "source.rs",
+                    function: "start",
+                    output,
+                    release: false,
+                }
+            );
+        }
         let pe_link_arguments = [
             "mrml-rustc-experimental",
             "link-pe",
