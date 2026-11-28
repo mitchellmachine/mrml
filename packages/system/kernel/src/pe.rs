@@ -9,6 +9,7 @@ const DLL_NX_COMPAT: u16 = 0x0100;
 const SECTION_EXECUTE: u32 = 0x2000_0000;
 const SECTION_READ: u32 = 0x4000_0000;
 const SECTION_WRITE: u32 = 0x8000_0000;
+const SECTION_RECORD_BYTES: usize = 40;
 pub const MAX_PE_SECTIONS: usize = 32;
 pub const MAX_PE_IMAGE_BYTES: u32 = 512 * 1024 * 1024;
 pub const MAX_PE_RELOCATIONS: usize = 65_536;
@@ -177,8 +178,7 @@ pub struct PeImage<'a> {
     entry_rva: u32,
     image_size: u32,
     headers_size: u32,
-    section_table: usize,
-    section_count: usize,
+    sections: &'a [[u8; SECTION_RECORD_BYTES]],
     relocation_rva: u32,
     relocation_size: u32,
 }
@@ -199,17 +199,18 @@ impl<'a> PeImage<'a> {
         if pe < 0x40 || read_u32(encoded, pe)? != PE_SIGNATURE {
             return Err(PeError::InvalidSignature);
         }
-        if read_u16(encoded, pe + 4)? != MACHINE_X86_64 {
+        let coff = fixed_prefix_at::<24>(encoded, pe)?;
+        if u16::from_le_bytes(coff[4..6].try_into().unwrap()) != MACHINE_X86_64 {
             return Err(PeError::UnsupportedMachine);
         }
-        let section_count = read_u16(encoded, pe + 6)? as usize;
+        let section_count = u16::from_le_bytes(coff[6..8].try_into().unwrap()) as usize;
         if section_count == 0 || section_count > MAX_PE_SECTIONS {
             return Err(PeError::TooManySections);
         }
-        if read_u16(encoded, pe + 22)? & COFF_EXECUTABLE == 0 {
+        if u16::from_le_bytes(coff[22..24].try_into().unwrap()) & COFF_EXECUTABLE == 0 {
             return Err(PeError::InvalidCoffHeader);
         }
-        let optional_size = read_u16(encoded, pe + 20)? as usize;
+        let optional_size = u16::from_le_bytes(coff[20..22].try_into().unwrap()) as usize;
         if optional_size < 112 {
             return Err(PeError::InvalidOptionalHeader);
         }
@@ -217,25 +218,28 @@ impl<'a> PeImage<'a> {
         let section_table = optional
             .checked_add(optional_size)
             .ok_or(PeError::Truncated)?;
-        let table_bytes = section_count.checked_mul(40).ok_or(PeError::Truncated)?;
+        let table_bytes = section_count * SECTION_RECORD_BYTES;
         let table_end = section_table
             .checked_add(table_bytes)
             .ok_or(PeError::Truncated)?;
-        encoded
+        let sections = encoded
             .get(section_table..table_end)
-            .ok_or(PeError::Truncated)?;
-        if read_u16(encoded, optional)? != OPTIONAL_MAGIC_PE32_PLUS
-            || read_u16(encoded, optional + 70)? & DLL_NX_COMPAT == 0
+            .ok_or(PeError::Truncated)?
+            .as_chunks::<SECTION_RECORD_BYTES>()
+            .0;
+        let header = fixed_prefix_at::<112>(encoded, optional)?;
+        if u16::from_le_bytes(header[..2].try_into().unwrap()) != OPTIONAL_MAGIC_PE32_PLUS
+            || u16::from_le_bytes(header[70..72].try_into().unwrap()) & DLL_NX_COMPAT == 0
         {
             return Err(PeError::InvalidOptionalHeader);
         }
-        let entry_rva = read_u32(encoded, optional + 16)?;
-        let image_base = read_u64(encoded, optional + 24)?;
-        let section_alignment = read_u32(encoded, optional + 32)?;
-        let file_alignment = read_u32(encoded, optional + 36)?;
-        let image_size = read_u32(encoded, optional + 56)?;
-        let headers_size = read_u32(encoded, optional + 60)?;
-        let directory_count = read_u32(encoded, optional + 108)?;
+        let entry_rva = u32::from_le_bytes(header[16..20].try_into().unwrap());
+        let image_base = u64::from_le_bytes(header[24..32].try_into().unwrap());
+        let section_alignment = u32::from_le_bytes(header[32..36].try_into().unwrap());
+        let file_alignment = u32::from_le_bytes(header[36..40].try_into().unwrap());
+        let image_size = u32::from_le_bytes(header[56..60].try_into().unwrap());
+        let headers_size = u32::from_le_bytes(header[60..64].try_into().unwrap());
+        let directory_count = u32::from_le_bytes(header[108..112].try_into().unwrap());
         let (import_rva, import_size) =
             directory(encoded, optional, optional_size, directory_count, 1)?;
         if import_rva != 0 || import_size != 0 {
@@ -271,8 +275,7 @@ impl<'a> PeImage<'a> {
             entry_rva,
             image_size,
             headers_size,
-            section_table,
-            section_count,
+            sections,
             relocation_rva,
             relocation_size,
         };
@@ -331,10 +334,10 @@ impl<'a> PeImage<'a> {
         self.headers_size
     }
     pub const fn section_count(&self) -> usize {
-        self.section_count
+        self.sections.len()
     }
     pub const fn load_region_count(&self) -> usize {
-        self.section_count + 1
+        self.section_count() + 1
     }
     /// Returns the final mapping plan. Region zero covers PE headers and is
     /// always read-only and non-executable; each later region mirrors one
@@ -411,7 +414,7 @@ impl<'a> PeImage<'a> {
         destination.fill(0);
         let headers = self.headers_size as usize;
         destination[..headers].copy_from_slice(&self.encoded[..headers]);
-        for index in 0..self.section_count {
+        for index in 0..self.section_count() {
             let section = self.section(index)?;
             let source = self.section_data(section)?;
             let start = section.virtual_address as usize;
@@ -470,7 +473,7 @@ impl<'a> PeImage<'a> {
     }
     fn rva_file_data(&self, rva: u32, size: u32) -> Result<&'a [u8], PeError> {
         let end = rva.checked_add(size).ok_or(PeError::InvalidRelocations)?;
-        for index in 0..self.section_count {
+        for index in 0..self.section_count() {
             let section = self.section(index)?;
             let raw_end = section
                 .virtual_address
@@ -490,20 +493,14 @@ impl<'a> PeImage<'a> {
         Err(PeError::InvalidRelocations)
     }
     pub fn section(&self, index: usize) -> Result<PeSection, PeError> {
-        if index >= self.section_count {
-            return Err(PeError::InvalidSection);
-        }
-        let at = self
-            .section_table
-            .checked_add(index.checked_mul(40).ok_or(PeError::Truncated)?)
-            .ok_or(PeError::Truncated)?;
-        let file_size = read_u32(self.encoded, at + 16)?;
+        let record = self.sections.get(index).ok_or(PeError::InvalidSection)?;
+        let file_size = u32::from_le_bytes(record[16..20].try_into().unwrap());
         Ok(PeSection {
-            virtual_size: read_u32(self.encoded, at + 8)?.max(file_size),
-            virtual_address: read_u32(self.encoded, at + 12)?,
+            virtual_size: u32::from_le_bytes(record[8..12].try_into().unwrap()).max(file_size),
+            virtual_address: u32::from_le_bytes(record[12..16].try_into().unwrap()),
             file_size,
-            file_offset: read_u32(self.encoded, at + 20)?,
-            characteristics: read_u32(self.encoded, at + 36)?,
+            file_offset: u32::from_le_bytes(record[20..24].try_into().unwrap()),
+            characteristics: u32::from_le_bytes(record[36..40].try_into().unwrap()),
         })
     }
     pub fn section_data(&self, section: PeSection) -> Result<&'a [u8], PeError> {
@@ -654,14 +651,12 @@ fn read_u32(bytes: &[u8], at: usize) -> Result<u32, PeError> {
             .map_err(|_| PeError::Truncated)?,
     ))
 }
-fn read_u64(bytes: &[u8], at: usize) -> Result<u64, PeError> {
-    Ok(u64::from_le_bytes(
-        bytes
-            .get(at..at.checked_add(8).ok_or(PeError::Truncated)?)
-            .ok_or(PeError::Truncated)?
-            .try_into()
-            .map_err(|_| PeError::Truncated)?,
-    ))
+/// Prove a complete record once so field reads use only fixed array offsets.
+fn fixed_prefix_at<const N: usize>(bytes: &[u8], at: usize) -> Result<&[u8; N], PeError> {
+    bytes
+        .get(at..)
+        .and_then(|remaining| remaining.first_chunk())
+        .ok_or(PeError::Truncated)
 }
 
 #[cfg(test)]
@@ -720,6 +715,26 @@ pub(crate) mod tests {
         pe[0x404..0x408].copy_from_slice(&12u32.to_le_bytes());
         pe[0x408..0x40a].copy_from_slice(&0xa000u16.to_le_bytes());
         pe
+    }
+
+    #[test]
+    fn rejects_truncated_records_and_out_of_range_section_indices() {
+        let pe = relocatable_pe();
+        assert!(PeImage::parse(&pe).is_ok());
+        for length in 0..pe.len() {
+            assert!(PeImage::parse(&pe[..length]).is_err(), "length {length}");
+        }
+        let image = PeImage::parse(&pe).unwrap();
+        assert_eq!(image.section_count(), 2);
+        assert_eq!(image.section(2), Err(PeError::InvalidSection));
+        assert_eq!(image.section(usize::MAX), Err(PeError::InvalidSection));
+
+        let mut bad = pe;
+        bad[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(PeImage::parse(&bad).err(), Some(PeError::Truncated));
+        bad = pe;
+        bad[0x94..0x96].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(PeImage::parse(&bad).err(), Some(PeError::Truncated));
     }
 
     #[test]
