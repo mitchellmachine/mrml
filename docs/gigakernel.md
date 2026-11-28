@@ -555,6 +555,12 @@ and leaves the parent unlinked on success or allocation failure. This
 does not modify the active root or establish permission to write tables
 on hardware.
 
+The remapper branch also reports its exact number of scratch frames,
+including extra tables when the virtual window crosses 2 MiB or 1 GiB
+boundaries. Its proposed backing must fit entirely in final-map host-table
+RAM without overlapping the separately assigned ECAM or supervisor slices.
+This check does not open the backing or establish live DMA exclusion.
+
 The same sampler passed against QEMU 11.1.3's q35 Intel IOMMU model in
 Arch WSL. The CPU was paused, with no disk, USB controller or physical
 device passed through. The fixture uses independently constructed DMAR, MCFG and memory
