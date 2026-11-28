@@ -133,6 +133,10 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         resolve_module_type_size(self.module, name, self.target.for_pointer_bits(pointer_bits)?)
     }
 
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        resolve_module_type_alignment(self.module, name, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
     fn resolves_external_core(&self) -> bool {
         self.module.resolves_external_core()
     }
@@ -153,7 +157,8 @@ pub enum SemanticErrorKind {
     UnknownScalarTypeAliasTarget,
     UnsupportedStructFieldType,
     UnsupportedSizeOfType,
-    ShadowedCoreSizeOfPath,
+    UnsupportedAlignOfType,
+    ShadowedCoreLayoutPath,
     RecursiveStructFieldType,
     CyclicTypeAlias,
     CyclicConstant,
@@ -484,6 +489,28 @@ pub(crate) fn resolve_module_type_size<
     }
 }
 
+pub(crate) fn resolve_module_type_alignment<
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    target: TargetLayout,
+) -> Option<u128> {
+    if name == "()" {
+        return Some(1);
+    }
+    if target.c_data_layout == CDataLayout::X86_64 {
+        let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
+        return Some(x86_64_c_field_layout(module, name, &mut states)?.alignment);
+    }
+    match resolve_module_type_name(module, name).ok()? {
+        ResolvedSourceType::Scalar("bool") => Some(1),
+        ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(1),
+        _ => None,
+    }
+}
+
 fn scalar_byte_size(name: &str, pointer_bits: u8) -> Option<u128> {
     match name {
         "bool" => Some(1),
@@ -571,7 +598,7 @@ fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {
             | ExprKind::Char(_)
             | ExprKind::ByteChar(_)
             | ExprKind::IntegerAssociatedConstant { .. }
-            | ExprKind::TypeSize { .. }
+            | ExprKind::TypeLayout { .. }
             | ExprKind::Unary {
                 operator: UnaryOperator::Negate | UnaryOperator::Not,
                 ..
@@ -951,7 +978,7 @@ fn check_scalar_constant_types<
             } => Some(ScalarConstantType::Integer(Some(
                 constant.result_type(integer_type),
             ))),
-            ExprKind::TypeSize { .. } => Some(ScalarConstantType::Integer(Some(IntegerType::Usize))),
+            ExprKind::TypeLayout { .. } => Some(ScalarConstantType::Integer(Some(IntegerType::Usize))),
             ExprKind::Unary { operator, operand } => type_of(operand).filter(|ty| {
                 matches!(ty, ScalarConstantType::Integer(_))
                     || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
@@ -1047,16 +1074,22 @@ fn evaluate_module_constant<
         })?;
     let values = ModuleConstantResolver { module, table, target };
     for expression in tree.nodes().iter().flatten() {
-        let ExprKind::TypeSize { query } = expression.kind else {
+        let ExprKind::TypeLayout { query } = expression.kind else {
             continue;
         };
         let (kind, span) = if let Some(span) = query
             .relative_core
             .filter(|_| !values.resolves_external_core())
         {
-            (SemanticErrorKind::ShadowedCoreSizeOfPath, span)
+            (SemanticErrorKind::ShadowedCoreLayoutPath, span)
         } else if query.value(&values, target.pointer_bits()).is_none() {
-            (SemanticErrorKind::UnsupportedSizeOfType, query.type_span)
+            let kind = match query.kind {
+                crate::expression::LayoutQueryKind::Size => SemanticErrorKind::UnsupportedSizeOfType,
+                crate::expression::LayoutQueryKind::Alignment => {
+                    SemanticErrorKind::UnsupportedAlignOfType
+                }
+            };
+            (kind, query.type_span)
         } else {
             continue;
         };
@@ -1234,6 +1267,7 @@ trait ModuleValueNames {
     fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str>;
     fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool;
     fn resolve_type_size(&self, name: &str, target: TargetLayout) -> Option<u128>;
+    fn resolve_type_alignment(&self, name: &str, target: TargetLayout) -> Option<u128>;
     fn resolves_external_core(&self) -> bool;
 }
 
@@ -1246,6 +1280,10 @@ impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
 
     fn resolve_type_size(&self, name: &str, target: TargetLayout) -> Option<u128> {
         resolve_module_type_size(self, name, target)
+    }
+
+    fn resolve_type_alignment(&self, name: &str, target: TargetLayout) -> Option<u128> {
+        resolve_module_type_alignment(self, name, target)
     }
 
     fn resolves_external_core(&self) -> bool {
@@ -1377,6 +1415,10 @@ impl ConstantResolver for ConstCallResolver<'_, '_> {
 
     fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
         self.module.resolve_type_size(name, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.module.resolve_type_alignment(name, self.target.for_pointer_bits(pointer_bits)?)
     }
 
     fn resolves_external_core(&self) -> bool {
@@ -2971,7 +3013,7 @@ fn expression_requires_typed_integer_evaluation<const MAX_NODES: usize>(
                 | ExprKind::IntegerEndianFrom { .. }
                 | ExprKind::IntegerFromBytes { .. }
                 | ExprKind::IntegerAssociatedConstant { .. }
-                | ExprKind::TypeSize { .. }
+                | ExprKind::TypeLayout { .. }
                 | ExprKind::IntegerWrappingShift { .. }
                 | ExprKind::IntegerWrappingPower { .. }
                 | ExprKind::IntegerBitTransform { .. }
@@ -3209,7 +3251,7 @@ fn inline_const_has_invalid_capture<const MAX_NODES: usize>(
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value, inside_inline_const),
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes, inside_inline_const),
         ExprKind::IntegerToBytes { base, .. } => recurse(base, inside_inline_const),
-        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeSize { .. } => false,
+        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => false,
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             recurse(base, inside_inline_const) || recurse(distance, inside_inline_const)
         }
@@ -3420,7 +3462,7 @@ fn expression_contains_call<const MAX_NODES: usize>(
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value),
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes),
         ExprKind::IntegerToBytes { base, .. } => recurse(base),
-        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeSize { .. } => false,
+        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => false,
         ExprKind::IntegerWrappingShift { base, distance, .. } => recurse(base) || recurse(distance),
         ExprKind::IntegerWrappingPower { base, exponent, .. } => recurse(base) || recurse(exponent),
         ExprKind::IntegerBitTransform { base, .. } => recurse(base),
@@ -3938,8 +3980,8 @@ fn evaluate_call_aware_integer<
             constant,
         } => integer_associated_constant_value(integer_type, constant, ty, context.target)
             .map_err(arithmetic_error)?,
-        ExprKind::TypeSize { query } => {
-            type_size_value(constants, query, ty, context.target).map_err(arithmetic_error)?
+        ExprKind::TypeLayout { query } => {
+            type_layout_value(constants, query, ty, context.target).map_err(arithmetic_error)?
         }
         ExprKind::IntegerBitTransform { base, transform } => {
             let base_type = integer_expression_type(context, tree, base, constants);
@@ -4957,8 +4999,8 @@ fn evaluate_signed_integer<R: ConstantResolver, const MAX_NODES: usize>(
             constant,
         } => integer_associated_constant_value(integer_type, constant, ty, target)
             .map_err(ExecutionError::Arithmetic)?,
-        ExprKind::TypeSize { query } => {
-            type_size_value(constants, query, ty, target).map_err(ExecutionError::Arithmetic)?
+        ExprKind::TypeLayout { query } => {
+            type_layout_value(constants, query, ty, target).map_err(ExecutionError::Arithmetic)?
         }
         ExprKind::IntegerWrappingShift {
             base,
@@ -5192,7 +5234,7 @@ fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usize>(
             integer_type,
             constant,
         } => Some(constant.result_type(integer_type)),
-        ExprKind::TypeSize { .. } => Some(crate::IntegerType::Usize),
+        ExprKind::TypeLayout { .. } => Some(crate::IntegerType::Usize),
         ExprKind::IntegerWrappingShift { base, .. } => {
             expression_integer_type(tree, base, constants)
         }
@@ -5997,9 +6039,9 @@ fn encode_signed(value: i128, bits: u8) -> Result<u128, ExecutionError> {
     Ok(value as u128 & signed_mask(bits))
 }
 
-fn type_size_value<R: ConstantResolver>(
+fn type_layout_value<R: ConstantResolver>(
     resolver: &R,
-    query: crate::TypeSizeQuery<'_>,
+    query: crate::TypeLayoutQuery<'_>,
     expected_type: crate::IntegerType,
     target: TargetLayout,
 ) -> Result<u128, ConstEvalError> {

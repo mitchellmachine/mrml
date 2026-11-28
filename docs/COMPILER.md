@@ -223,6 +223,8 @@ path still selects the external crate. On the native x86-64 targets,
 `#[repr(C)]` struct sizes include field alignment and trailing padding.
 Supported fields include integers, `bool`, `char`, empty structs, and other
 `#[repr(C)]` structs in the local module. Type aliases preserve these layouts.
+Both path forms of `align_of::<T>()` return the hosted x86-64 ABI alignment
+as `usize`. An integer array keeps its element alignment even at length zero.
 
 ## Post-Rust-2024 gap analysis
 

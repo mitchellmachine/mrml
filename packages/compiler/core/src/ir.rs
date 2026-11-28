@@ -16,7 +16,7 @@ pub enum Instruction<'source> {
     PushCharacter(char),
     PushTypedInteger(u128, IntegerType),
     LoadConstant(&'source str),
-    LoadTypeSize(crate::TypeSizeQuery<'source>),
+    LoadTypeLayout(crate::TypeLayoutQuery<'source>),
     CallConstant(&'source str, usize),
     Unary(UnaryOperator),
     NegateUnsuffixedLiteral,
@@ -230,7 +230,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         require_result_type: bool,
     ) -> Result<u128, ExecutionError> {
         for instruction in self.instructions().iter().flatten() {
-            if let Instruction::LoadTypeSize(query) = instruction
+            if let Instruction::LoadTypeLayout(query) = instruction
                 && query.value(resolver, self.pointer_bits).is_none()
             {
                 return Err(ExecutionError::UnknownConstant);
@@ -256,7 +256,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                         },
                     )?;
                 }
-                Instruction::LoadTypeSize(query) => {
+                Instruction::LoadTypeLayout(query) => {
                     let bits = query
                         .value(resolver, self.pointer_bits)
                         .ok_or(ExecutionError::UnknownConstant)?;
@@ -842,8 +842,8 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 let ty = constant.result_type(integer_type);
                 self.push(Instruction::PushTypedInteger(value, ty), expression.span)?;
             }
-            ExprKind::TypeSize { query } => {
-                self.push(Instruction::LoadTypeSize(query), query.type_span)?;
+            ExprKind::TypeLayout { query } => {
+                self.push(Instruction::LoadTypeLayout(query), query.type_span)?;
             }
             ExprKind::Array { .. }
             | ExprKind::ArrayRepeat { .. }
