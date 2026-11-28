@@ -584,8 +584,17 @@ release. The sampler reads CAP, ECAP, GSTS and RTADDR twice without
 following the root or writing registers. The separately gated writable
 diagnostic path is unchanged. The QEMU 11.1.3 `mrml usb test-dma-map` suite
 passed on Arch WSL, including valid and invalid release cases. This uses
-the existing fixture mappings, not the new detached branch, and is not
-evidence of production DMA exclusion.
+the fixture mappings and is not evidence of production DMA exclusion.
+
+The passive fixture loader now builds those exact Q35 device leaves in a
+detached subtree, verifies the whole subtree, and links it into the
+inactive root with a single parent entry. The device window has its own
+top-level paging slot; the DMA scratch RAM is outside it. The booted kernel
+independently checks the active leaves before the host release. An allocation failure or
+an existing alias cannot publish a partial window. This exercises the
+shared detached builder with real UEFI table pages and emulated devices,
+not a production scratch reservation, live root modification, or DMA
+containment. Writable and no-mapping specimens stay on their separate paths.
 
 The enrolled QEMU control without an IOMMU stopped at
 `HOST-DMA:INVENTORY-MISSING`. With the default QEMU 11.1.3 q35 machine and
