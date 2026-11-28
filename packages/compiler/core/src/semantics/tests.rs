@@ -24,12 +24,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_trait_and_value_names() {
-        let source = "trait Value {} const Value: u32 = 1;";
+    fn tracks_module_type_and_value_names_separately() {
+        let source = "trait Value {} const Value: u32 = 42;";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let table = analyze_constants::<4, 8, 4, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("Value"), Some(42));
+
+        let source = "trait Value {} trait Value {}";
         let module = Parser::new(source).parse_module::<4, 2>().unwrap();
         let error = analyze_constants::<4, 8, 4, 2>(&module, TargetLayout::X86_64).unwrap_err();
         assert_eq!(error.kind, SemanticErrorKind::DuplicateDefinition);
         assert_eq!(&source[error.span.start..error.span.end], "Value");
+        assert_eq!(error.span.start, source.rfind("Value").unwrap());
     }
 
     #[test]
