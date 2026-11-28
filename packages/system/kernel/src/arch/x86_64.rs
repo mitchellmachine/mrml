@@ -6,6 +6,7 @@ mod address_space;
 mod ap_online;
 mod ap_trampoline;
 mod block_guest;
+mod cet;
 mod context;
 mod descriptors;
 mod ept;
@@ -36,6 +37,7 @@ pub use ap_trampoline::{
 pub use block_guest::{
     NativeX86VirtualBlockPortIo, X86VirtualBlockGuestQueueTransport, X86VirtualBlockPortIo,
 };
+pub use cet::CetCapabilities;
 pub use context::{
     ContextError, InstalledEntryStack, USER_CODE_SELECTOR, USER_DATA_SELECTOR, USER_INITIAL_RFLAGS,
     UserContext, UserContextTable, enter_user_context, enter_user_context_on_stack,

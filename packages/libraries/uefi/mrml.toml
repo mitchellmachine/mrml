@@ -56,6 +56,9 @@ name = "q35-mmio-probe"
 [[feature]]
 name = "retained-envelope-boot"
 
+[[feature]]
+name = "kernel-ibt-entry-check"
+
 [[artifact]]
 kind = "lib"
 name = "mrml_uefi"
@@ -137,6 +140,11 @@ targets = ["UEFI"]
 [[feature_profile]]
 features = ["uefi-image", "package-boot", "retained-envelope-boot"]
 name = "package_boot_normal"
+targets = ["UEFI"]
+
+[[feature_profile]]
+features = ["uefi-image", "package-boot", "retained-envelope-boot", "kernel-ibt-entry-check"]
+name = "package_boot_normal_ibt_check"
 targets = ["UEFI"]
 
 [[feature_profile]]
