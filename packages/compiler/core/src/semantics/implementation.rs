@@ -12,16 +12,32 @@ pub const MAX_CONST_LOOP_ITERATIONS: usize = 65_536;
 const MAX_CONST_CALL_BINDINGS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CDataLayout {
+    Unspecified,
+    X86_64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetLayout {
     pointer_bits: u8,
+    c_data_layout: CDataLayout,
 }
 impl TargetLayout {
-    pub const X86_64: Self = Self { pointer_bits: 64 };
-    pub const NVPTX64: Self = Self { pointer_bits: 64 };
+    pub const X86_64: Self = Self {
+        pointer_bits: 64,
+        c_data_layout: CDataLayout::X86_64,
+    };
+    pub const NVPTX64: Self = Self {
+        pointer_bits: 64,
+        c_data_layout: CDataLayout::Unspecified,
+    };
 
     pub const fn new(pointer_bits: u8) -> Option<Self> {
         if matches!(pointer_bits, 16 | 32 | 64) {
-            Some(Self { pointer_bits })
+            Some(Self {
+                pointer_bits,
+                c_data_layout: CDataLayout::Unspecified,
+            })
         } else {
             None
         }
@@ -29,6 +45,14 @@ impl TargetLayout {
 
     pub const fn pointer_bits(self) -> u8 {
         self.pointer_bits
+    }
+
+    pub(crate) fn for_pointer_bits(self, pointer_bits: u8) -> Option<Self> {
+        if self.pointer_bits == pointer_bits {
+            Some(self)
+        } else {
+            Self::new(pointer_bits)
+        }
     }
 }
 
@@ -91,6 +115,7 @@ struct ModuleConstantResolver<
 > {
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     table: &'module ConstantTable<'source, MAX_CONSTANTS>,
+    target: TargetLayout,
 }
 
 impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
@@ -105,7 +130,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     }
 
     fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
-        resolve_module_type_size(self.module, name, pointer_bits)
+        resolve_module_type_size(self.module, name, self.target.for_pointer_bits(pointer_bits)?)
     }
 
     fn resolves_external_core(&self) -> bool {
@@ -444,17 +469,96 @@ pub(crate) fn resolve_module_type_size<
 >(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
-    pointer_bits: u8,
+    target: TargetLayout,
 ) -> Option<u128> {
     match resolve_module_type_name(module, name).ok()? {
-        ResolvedSourceType::Scalar("bool") => Some(1),
-        ResolvedSourceType::Scalar(name) => {
-            let bits = crate::IntegerType::from_name(name)?.bits(pointer_bits)?;
-            Some(u128::from(bits / 8))
-        }
+        ResolvedSourceType::Scalar(name) => scalar_byte_size(name, target.pointer_bits()),
         ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(0),
+        ResolvedSourceType::Struct { index, declaration }
+            if target.c_data_layout == CDataLayout::X86_64 =>
+        {
+            let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
+            Some(x86_64_c_struct_layout(module, index, declaration, &mut states)?.size)
+        }
         ResolvedSourceType::Struct { .. } => None,
     }
+}
+
+fn scalar_byte_size(name: &str, pointer_bits: u8) -> Option<u128> {
+    match name {
+        "bool" => Some(1),
+        "char" => Some(4),
+        _ => Some(u128::from(crate::IntegerType::from_name(name)?.bits(pointer_bits)? / 8)),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CStructLayout {
+    size: u128,
+    alignment: u128,
+}
+
+#[derive(Clone, Copy)]
+enum CLayoutState {
+    Unchecked,
+    Checking,
+    Complete(CStructLayout),
+}
+
+fn align_c_struct_size(size: u128, alignment: u128) -> Option<u128> {
+    let mask = alignment - 1;
+    Some(size.checked_add(mask)? & !mask)
+}
+
+fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    states: &mut [CLayoutState; MAX_ITEMS],
+) -> Option<CStructLayout> {
+    if crate::parser::flat_type_name(name) == Some(("char", false)) {
+        return Some(CStructLayout { size: 4, alignment: 4 });
+    }
+    match resolve_module_type_name(module, name).ok()? {
+        ResolvedSourceType::Scalar(name) => {
+            let size = scalar_byte_size(name, TargetLayout::X86_64.pointer_bits())?;
+            Some(CStructLayout { size, alignment: size })
+        }
+        ResolvedSourceType::Struct { index, declaration } => {
+            x86_64_c_struct_layout(module, index, declaration, states)
+        }
+    }
+}
+
+fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    index: usize,
+    declaration: &crate::StructDeclaration<'_>,
+    states: &mut [CLayoutState; MAX_ITEMS],
+) -> Option<CStructLayout> {
+    if declaration.fields().is_empty() {
+        return Some(CStructLayout { size: 0, alignment: 1 });
+    }
+    if !declaration.c_repr {
+        return None;
+    }
+    match states[index] {
+        CLayoutState::Checking => return None,
+        CLayoutState::Complete(layout) => return Some(layout),
+        CLayoutState::Unchecked => {}
+    }
+    states[index] = CLayoutState::Checking;
+    let mut layout = CStructLayout { size: 0, alignment: 1 };
+    for field in declaration.fields().iter().flatten() {
+        let field = x86_64_c_field_layout(module, field.ty.text, states)?;
+        layout.size = align_c_struct_size(layout.size, field.alignment)?.checked_add(field.size)?;
+        layout.alignment = layout.alignment.max(field.alignment);
+    }
+    layout.size = align_c_struct_size(layout.size, layout.alignment)?;
+    if layout.size > i64::MAX as u128 {
+        return None;
+    }
+    states[index] = CLayoutState::Complete(layout);
+    Some(layout)
 }
 
 fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {
@@ -941,7 +1045,7 @@ fn evaluate_module_constant<
                 end: constant.initializer_span.start + error.span.end,
             },
         })?;
-    let values = ModuleConstantResolver { module, table };
+    let values = ModuleConstantResolver { module, table, target };
     for expression in tree.nodes().iter().flatten() {
         let ExprKind::TypeSize { query } = expression.kind else {
             continue;
@@ -986,7 +1090,7 @@ fn evaluate_module_constant<
             || expression_requires_typed_integer_evaluation(&tree)
         {
             let resolver =
-                ConstCallResolver::from_constants(table, module).map_err(|kind| SemanticError {
+                ConstCallResolver::from_constants(table, module, target).map_err(|kind| SemanticError {
                     kind,
                     span: constant.initializer_span,
                 })?;
@@ -1023,7 +1127,7 @@ fn evaluate_module_constant<
         || expression_requires_typed_integer_evaluation(&tree);
     let call_value = if requires_typed_evaluation {
         let resolver =
-            ConstCallResolver::from_constants(table, module).map_err(|kind| SemanticError {
+            ConstCallResolver::from_constants(table, module, target).map_err(|kind| SemanticError {
                 kind,
                 span: constant.initializer_span,
             })?;
@@ -1129,7 +1233,7 @@ struct ConstCallArgument<'source> {
 trait ModuleValueNames {
     fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str>;
     fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool;
-    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128>;
+    fn resolve_type_size(&self, name: &str, target: TargetLayout) -> Option<u128>;
     fn resolves_external_core(&self) -> bool;
 }
 
@@ -1140,8 +1244,8 @@ impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
         Module::value_name(self, name)
     }
 
-    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
-        resolve_module_type_size(self, name, pointer_bits)
+    fn resolve_type_size(&self, name: &str, target: TargetLayout) -> Option<u128> {
+        resolve_module_type_size(self, name, target)
     }
 
     fn resolves_external_core(&self) -> bool {
@@ -1162,6 +1266,7 @@ impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
 #[derive(Clone, Copy)]
 struct ConstCallResolver<'source, 'module> {
     module: &'module dyn ModuleValueNames,
+    target: TargetLayout,
     arguments: [Option<ConstCallArgument<'source>>; MAX_CONST_CALL_BINDINGS],
     count: usize,
     constant_count: usize,
@@ -1171,9 +1276,11 @@ impl<'source, 'module> ConstCallResolver<'source, 'module> {
     fn from_constants<const MAX_CONSTANTS: usize>(
         constants: &ConstantTable<'source, MAX_CONSTANTS>,
         module: &'module dyn ModuleValueNames,
+        target: TargetLayout,
     ) -> Result<Self, SemanticErrorKind> {
         let mut resolver = Self {
             module,
+            target,
             arguments: [None; MAX_CONST_CALL_BINDINGS],
             count: 0,
             constant_count: 0,
@@ -1269,7 +1376,7 @@ impl ConstantResolver for ConstCallResolver<'_, '_> {
     }
 
     fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
-        self.module.resolve_type_size(name, pointer_bits)
+        self.module.resolve_type_size(name, self.target.for_pointer_bits(pointer_bits)?)
     }
 
     fn resolves_external_core(&self) -> bool {
@@ -1354,7 +1461,7 @@ pub(crate) fn evaluate_scalar_const_function<
     arguments: &[u128],
 ) -> Option<u128> {
     let context = ConstCallContext { module, target };
-    let mut resolver = ConstCallResolver::from_constants(constants, module).ok()?;
+    let mut resolver = ConstCallResolver::from_constants(constants, module, target).ok()?;
     let function = context.find_const_function(name, &resolver)?;
     if function.parameter_count() != arguments.len() {
         return None;

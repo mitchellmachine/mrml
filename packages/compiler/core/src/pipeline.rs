@@ -34,7 +34,11 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     }
 
     fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
-        crate::semantics::resolve_module_type_size(self.module, name, pointer_bits)
+        crate::semantics::resolve_module_type_size(
+            self.module,
+            name,
+            self.target.for_pointer_bits(pointer_bits)?,
+        )
     }
 
     fn resolves_external_core(&self) -> bool {
@@ -259,6 +263,12 @@ impl CompileError {
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructFieldSeparator) => {
                 "expected a comma between struct fields"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedCRepresentation) => {
+                "expected the supported `#[repr(C)]` attribute"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::CRepresentationRequiresStruct) => {
+                "`#[repr(C)]` requires a supported struct declaration"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateStructField) => {
                 "struct field name already declared"

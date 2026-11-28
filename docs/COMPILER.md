@@ -219,8 +219,10 @@ integer or Boolean type, or a zero-field struct, including imported names.
 Names resolve in the type namespace even when a value shares the spelling.
 Module initializers validate these type arguments in all branches.
 A local type or trait name `core` shadows the relative path. The absolute
-path still selects the external crate. Structs with fields require further
-layout support.
+path still selects the external crate. On the native x86-64 targets,
+`#[repr(C)]` struct sizes include field alignment and trailing padding.
+Supported fields include integers, `bool`, `char`, empty structs, and other
+`#[repr(C)]` structs in the local module. Type aliases preserve these layouts.
 
 ## Post-Rust-2024 gap analysis
 
