@@ -960,6 +960,7 @@ struct ConstCallArgument<'source> {
 
 trait ModuleValueNames {
     fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str>;
+    fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool;
 }
 
 impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
@@ -967,6 +968,16 @@ impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
 {
     fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str> {
         Module::value_name(self, name)
+    }
+
+    fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool {
+        find_declared_const_function(self, name).is_some_and(|function| {
+            function.parameter_count() == argument_count
+                && function
+                    .return_type
+                    .and_then(|ty| resolve_module_scalar_type_name(self, ty.text).ok())
+                    == Some("bool")
+        })
     }
 }
 
@@ -1089,6 +1100,11 @@ impl ConstantResolver for ConstCallResolver<'_, '_> {
     fn resolves_bool(&self, name: &str) -> bool {
         self.binding(name)
             .is_some_and(|argument| matches!(argument.ty, ConstCallType::Bool))
+    }
+
+    fn call_resolves_bool(&self, name: &str, argument_count: usize) -> bool {
+        !self.has_nonconstant_binding(name)
+            && self.module.const_call_returns_bool(name, argument_count)
     }
 }
 
@@ -1852,7 +1868,9 @@ fn evaluate_const_local<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         Some(name) => ConstCallType::Integer(
             crate::IntegerType::from_name(name).ok_or(SemanticErrorKind::UnsupportedConstCall)?,
         ),
-        None if tree.is_boolean_expression(tree.root(), 0) => ConstCallType::Bool,
+        None if tree.is_boolean_expression_with_resolver(tree.root(), 0, resolver) => {
+            ConstCallType::Bool
+        }
         None => ConstCallType::Integer(
             integer_expression_type(context, &tree, tree.root(), resolver)
                 .or(expected_integer)
