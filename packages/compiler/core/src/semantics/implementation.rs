@@ -1487,11 +1487,12 @@ fn evaluate_boolean_const_function_body<
     evaluate_boolean_const_expression(context, &tail, tail.root(), resolver, depth)
 }
 
-fn const_tail_local_integer_types<const MAX_LOCALS: usize>(
-    body: &crate::FunctionBody<'_, MAX_LOCALS>,
+fn const_tail_local_integer_types<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
+    body: &crate::FunctionBody<'source, MAX_PARAMETERS>,
     return_type: ConstCallType,
-) -> [Option<crate::IntegerType>; MAX_LOCALS] {
-    let mut types = [None; MAX_LOCALS];
+) -> [Option<crate::IntegerType>; MAX_PARAMETERS] {
+    let mut types = [None; MAX_PARAMETERS];
     let ConstCallType::Integer(ty) = return_type else {
         return types;
     };
@@ -1517,10 +1518,12 @@ fn const_tail_local_integer_types<const MAX_LOCALS: usize>(
             })
     {
         types[index] = Some(ty);
-        if local
-            .ty
-            .is_some_and(|local_ty| crate::IntegerType::from_name(local_ty.text) != Some(ty))
-        {
+        if local.ty.is_some_and(|local_ty| {
+            context
+                .scalar_type_name(local_ty.text)
+                .and_then(crate::IntegerType::from_name)
+                != Some(ty)
+        }) {
             break;
         }
         let initializer = local.parse_initializer::<1>().ok().and_then(|tree| {
@@ -1534,7 +1537,7 @@ fn const_tail_local_integer_types<const MAX_LOCALS: usize>(
             }
             Some(ExprKind::Integer(_)) => break,
             _ if local.ty.is_some() => break,
-            _ => return [None; MAX_LOCALS],
+            _ => return [None; MAX_PARAMETERS],
         }
     }
     types
@@ -1547,7 +1550,7 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
     resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<Option<u128>, SemanticErrorKind> {
-    let tail_types = const_tail_local_integer_types(body, return_type);
+    let tail_types = const_tail_local_integer_types(context, body, return_type);
     for statement in body.statements().iter().flatten() {
         match statement {
             crate::BodyStatement::Local(index) => {
@@ -1836,7 +1839,15 @@ fn evaluate_const_local<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     let tree = local
         .parse_initializer::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
-    let ty = match local.ty.map(|ty| ty.text) {
+    let declared_type = local
+        .ty
+        .map(|ty| {
+            context
+                .scalar_type_name(ty.text)
+                .ok_or(SemanticErrorKind::UnsupportedConstCall)
+        })
+        .transpose()?;
+    let ty = match declared_type {
         Some("bool") => ConstCallType::Bool,
         Some(name) => ConstCallType::Integer(
             crate::IntegerType::from_name(name).ok_or(SemanticErrorKind::UnsupportedConstCall)?,
@@ -1863,9 +1874,15 @@ fn evaluate_const_local<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
             resolver,
             depth,
         )?),
-        ConstCallType::Integer(ty) => {
-            evaluate_integer_const_expression(context, &tree, tree.root(), ty, resolver, depth)?
-        }
+        ConstCallType::Integer(ty) => evaluate_integer_const_expression_with_result_check(
+            context,
+            &tree,
+            tree.root(),
+            ty,
+            resolver,
+            depth,
+            declared_type.is_some(),
+        )?,
     };
     if local.name == "_" {
         Ok(())
@@ -2553,6 +2570,24 @@ fn evaluate_integer_const_expression<
     constants: &ConstCallResolver<'_, '_>,
     depth: ConstEvalDepth,
 ) -> Result<u128, SemanticErrorKind> {
+    evaluate_integer_const_expression_with_result_check(
+        context, tree, id, ty, constants, depth, false,
+    )
+}
+
+fn evaluate_integer_const_expression_with_result_check<
+    const MAX_EXPRESSION_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
+    tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
+    id: ExprId,
+    ty: crate::IntegerType,
+    constants: &ConstCallResolver<'_, '_>,
+    depth: ConstEvalDepth,
+    check_result_type: bool,
+) -> Result<u128, SemanticErrorKind> {
     if inline_const_has_invalid_capture(tree, id, constants, false, 0) {
         return Err(SemanticErrorKind::UnsupportedConstCall);
     }
@@ -2582,9 +2617,13 @@ fn evaluate_integer_const_expression<
             MAX_EXPRESSION_NODES,
         >(tree, context.target.pointer_bits(), Some(ty))
         .map_err(|error| SemanticErrorKind::Lowering(error.kind))?;
-        program
-            .execute_with_expected_integer::<_, MAX_CONSTANT_STACK_VALUES>(constants, Some(ty))
-            .map_err(SemanticErrorKind::Execution)
+        let result = if check_result_type {
+            program.execute_with_declared_integer::<_, MAX_CONSTANT_STACK_VALUES>(constants, ty)
+        } else {
+            program
+                .execute_with_expected_integer::<_, MAX_CONSTANT_STACK_VALUES>(constants, Some(ty))
+        };
+        result.map_err(SemanticErrorKind::Execution)
     }
 }
 
