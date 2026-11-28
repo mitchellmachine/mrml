@@ -47,8 +47,10 @@ pub struct AlignedTaskState(pub TaskStateSegment);
 /// storage.
 #[repr(C, align(4096))]
 pub struct CpuDescriptorState {
-    gdt: [u64; CPU_GDT_ENTRIES],
+    // Keep the complete IDT on its own page so future protection
+    // changes never cover the GDT, TSS, or CPU bookkeeping.
     idt: [InterruptGate; 256],
+    gdt: [u64; CPU_GDT_ENTRIES],
     task_state: AlignedTaskState,
     entry_stack_top: u64,
     cpu: u16,
@@ -634,6 +636,10 @@ mod tests {
     #[test]
     fn cpu_descriptor_state_is_aligned_private_and_unreadable_before_install() {
         assert_eq!(core::mem::align_of::<CpuDescriptorState>(), 4096);
+        assert_eq!(core::mem::size_of::<CpuDescriptorState>(), 8192);
+        assert_eq!(core::mem::size_of::<[InterruptGate; 256]>(), 4096);
+        assert_eq!(core::mem::offset_of!(CpuDescriptorState, idt), 0);
+        assert_eq!(core::mem::offset_of!(CpuDescriptorState, gdt), 4096);
         let first = CpuDescriptorState::empty(0);
         let second = CpuDescriptorState::empty(1);
         assert_eq!(first.cpu(), 0);
