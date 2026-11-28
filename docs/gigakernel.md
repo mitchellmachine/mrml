@@ -873,12 +873,35 @@ Normal BSP boot checks the installed IDTR after decoding the handoff
 envelope. The base must identify the dedicated kernel IDT page, and
 the limit must cover exactly that page. The verifier checks the loader
 root, supervisor RW/NX leaf permissions, and exclusive physical backing
-before continuing to release policy. This verifies the starting mapping
+before continuing to release policy. The verifier obtains the physical frame
+from the active leaf. The trusted loader constructs the relocated kernel
+mapping from the authenticated PE and its allocation, but the validated
+handoff carries neither an independent kernel physical/virtual placement
+record nor an IDT frame. The retained signed envelope describes the
+supervisor service. The kernel measurement and expected root cannot supply
+an independent expected IDT frame.
+
+This verifies the starting mapping
 for a future seal. Supervisor write protection and the runtime handoff
 still need separate verification before a seal can be installed.
 In signed disposable QEMU q35/TCG on Arch WSL, the normal-policy test
 reached `MRML:BOOT:IDT:CHECKED` and stopped at
 `MRML:BOOT:POLICY:SECURE-BOOT` under unenrolled OVMF.
+
+Same-toolchain `normal_boot` builds at `febb140b` and `1db2b341`
+used release floor 1 and rustc `6c709eb428d472a3c3d93681c1ba37d44a1c27cf`.
+The PE grew from 48,640 to 49,152 bytes and executable section bytes
+from 35,885 to 36,445. The mapped image remained 61,440 bytes.
+
+The two exact `normal_boot_observed` builds also booted under QEMU
+11.1.3 q35/TCG with private copies of the existing enrolled OVMF store
+and disposable certificate. The candidate emitted `IDT:CHECKED` before
+each policy gate. Both builds reached `POLICY:MEASUREMENT` without
+a TPM and `POLICY:ROLLBACK` with a fresh software TPM. With unenrolled
+OVMF both stopped at `POLICY:SECURE-BOOT`. This comparison exercised
+the enrolled policy path through rollback refusal. Neither image used
+a provisioned release journal, so the accepted-release and supervisor
+preflights were outside this comparison.
 
 ## Kernel address layout randomization
 
