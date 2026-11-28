@@ -63,11 +63,38 @@ pub struct IrProgram<'source, const MAX_INSTRUCTIONS: usize> {
     pointer_bits: u8,
 }
 
+// A nonnegative shift can be evaluated before its Rust integer type is known.
+#[derive(Clone, Copy)]
+struct RightShiftBounds {
+    operand_bits: u8,
+    distance: u8,
+}
+
+impl RightShiftBounds {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            operand_bits: self.operand_bits.max(other.operand_bits),
+            distance: self.distance.max(other.distance),
+        }
+    }
+
+    fn check(self, width: u8, signed: bool) -> Result<(), ConstEvalError> {
+        if self.distance >= width {
+            return Err(ConstEvalError::InvalidShift);
+        }
+        if self.operand_bits > width - u8::from(signed) {
+            return Err(ConstEvalError::Overflow);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum StackType {
     Untyped,
     // The stack value holds a magnitude until a signed operand type is known.
     NegatedLiteral,
+    UntypedRightShift(RightShiftBounds),
     Boolean,
     Integer(IntegerType),
 }
@@ -76,7 +103,9 @@ impl StackType {
     fn integer(self) -> Option<IntegerType> {
         match self {
             Self::Integer(ty) => Some(ty),
-            Self::Untyped | Self::NegatedLiteral | Self::Boolean => None,
+            Self::Untyped | Self::NegatedLiteral | Self::UntypedRightShift(_) | Self::Boolean => {
+                None
+            }
         }
     }
 }
@@ -88,7 +117,35 @@ struct StackValue {
 }
 
 impl StackValue {
+    fn right_shift_bounds(self) -> Option<RightShiftBounds> {
+        match self.ty {
+            StackType::UntypedRightShift(bounds) => Some(bounds),
+            _ => None,
+        }
+    }
+
+    fn check_right_shift_bounds(
+        self,
+        ty: IntegerType,
+        pointer_bits: u8,
+    ) -> Result<(), ConstEvalError> {
+        if let Some(bounds) = self.right_shift_bounds() {
+            bounds.check(
+                ty.bits(pointer_bits).ok_or(ConstEvalError::InvalidCast)?,
+                ty.is_signed(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn bits_without_type(self) -> Result<u128, ConstEvalError> {
+        if let Some(bounds) = self.right_shift_bounds() {
+            bounds.check(32, true)?;
+        }
+        self.bits_without_shift_check()
+    }
+
+    fn bits_without_shift_check(self) -> Result<u128, ConstEvalError> {
         if matches!(self.ty, StackType::NegatedLiteral) && self.bits != 0 {
             return Err(ConstEvalError::Overflow);
         }
@@ -175,7 +232,16 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     }
                     let mut arguments = [0u128; MAX_CALL_ARGUMENTS];
                     for index in (0..argument_count).rev() {
-                        arguments[index] = pop(&stack, &mut stack_len)?;
+                        let value = pop_typed(&stack, &mut stack_len)?;
+                        arguments[index] = if value.right_shift_bounds().is_some()
+                            && let Some(ty) =
+                                resolver.resolve_call_parameter_type(name, argument_count, index)
+                        {
+                            integer_operand(value, ty, self.pointer_bits)
+                        } else {
+                            value.bits_without_type()
+                        }
+                        .map_err(ExecutionError::Arithmetic)?;
                     }
                     let bits = resolver
                         .resolve_call(name, &arguments[..argument_count])
@@ -192,14 +258,18 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                 Instruction::Unary(operator) => {
                     let value = pop_typed(&stack, &mut stack_len)?;
                     let bits = value
-                        .bits_without_type()
+                        .bits_without_shift_check()
                         .map_err(ExecutionError::Arithmetic)?;
+                    let untyped = value
+                        .right_shift_bounds()
+                        .map_or(StackType::Untyped, StackType::UntypedRightShift);
                     let result = match operator {
-                        UnaryOperator::Negate => StackValue::from(
-                            0u128
+                        UnaryOperator::Negate => StackValue {
+                            bits: 0u128
                                 .checked_sub(bits)
                                 .ok_or(ExecutionError::Arithmetic(ConstEvalError::Overflow))?,
-                        ),
+                            ty: untyped,
+                        },
                         UnaryOperator::Not if matches!(value.ty, StackType::Boolean) => {
                             StackValue::from(bits == 0)
                         }
@@ -208,7 +278,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                             StackValue {
                                 bits: invert_integer(bits, ty, self.pointer_bits)
                                     .map_err(ExecutionError::Arithmetic)?,
-                                ty: ty.map_or(StackType::Untyped, StackType::Integer),
+                                ty: ty.map_or(untyped, StackType::Integer),
                             }
                         }
                         UnaryOperator::Dereference
@@ -268,9 +338,18 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                     )?;
                 }
                 Instruction::AscribeInteger(target, pointer_bits) => {
-                    let value = pop(&stack, &mut stack_len)?;
-                    let bits = ascribe_integer(value, target, pointer_bits)
+                    let value = pop_typed(&stack, &mut stack_len)?;
+                    value
+                        .check_right_shift_bounds(target, pointer_bits)
                         .map_err(ExecutionError::Arithmetic)?;
+                    let bits = ascribe_integer(
+                        value
+                            .bits_without_shift_check()
+                            .map_err(ExecutionError::Arithmetic)?,
+                        target,
+                        pointer_bits,
+                    )
+                    .map_err(ExecutionError::Arithmetic)?;
                     push(
                         &mut stack,
                         &mut stack_len,
@@ -333,7 +412,9 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         }
         let result = stack[0];
         match (result.ty, expected_type) {
-            (StackType::NegatedLiteral, Some(ty)) => integer_operand(result, ty, self.pointer_bits),
+            (StackType::NegatedLiteral | StackType::UntypedRightShift(_), Some(ty)) => {
+                integer_operand(result, ty, self.pointer_bits)
+            }
             _ => result.bits_without_type(),
         }
         .map_err(ExecutionError::Arithmetic)
@@ -347,7 +428,10 @@ fn integer_operand(
 ) -> Result<u128, ConstEvalError> {
     match value.ty {
         StackType::Integer(actual) if actual == ty => cast_integer(value.bits, ty, pointer_bits),
-        StackType::Untyped => ascribe_integer(value.bits, ty, pointer_bits),
+        StackType::Untyped | StackType::UntypedRightShift(_) => {
+            value.check_right_shift_bounds(ty, pointer_bits)?;
+            ascribe_integer(value.bits, ty, pointer_bits)
+        }
         StackType::NegatedLiteral => negate_signed_magnitude(value.bits, ty, pointer_bits),
         _ => Err(ConstEvalError::InvalidCast),
     }
@@ -364,27 +448,30 @@ fn uses_checked_integer_arithmetic(operator: BinaryOperator) -> bool {
     )
 }
 
-fn evaluate_stack_binary(
-    operator: BinaryOperator,
+fn evaluate_stack_right_shift(
     left: StackValue,
     right: StackValue,
     pointer_bits: u8,
 ) -> Result<StackValue, ConstEvalError> {
-    let left_type = left.ty.integer();
-    if operator == BinaryOperator::ShiftRight
-        && let Some(ty) = left_type
-            .or_else(|| matches!(left.ty, StackType::NegatedLiteral).then_some(IntegerType::I32))
-    {
-        let distance = match right.ty {
-            StackType::Integer(ty) => integer_operand(right, ty, pointer_bits)?,
-            StackType::Boolean => return Err(ConstEvalError::InvalidCast),
-            StackType::NegatedLiteral if right.bits != 0 => {
-                return Err(ConstEvalError::InvalidShift);
-            }
-            StackType::NegatedLiteral | StackType::Untyped => right.bits,
-        };
-        let width = ty.bits(pointer_bits).ok_or(ConstEvalError::InvalidCast)?;
-        if distance >= u128::from(width) {
+    let distance = match right.ty {
+        StackType::Integer(ty) => integer_operand(right, ty, pointer_bits)?,
+        StackType::Boolean => return Err(ConstEvalError::InvalidCast),
+        StackType::NegatedLiteral if right.bits != 0 => return Err(ConstEvalError::InvalidShift),
+        _ => right.bits_without_type()?,
+    };
+    let distance = u8::try_from(distance)
+        .ok()
+        .filter(|&distance| u32::from(distance) < u128::BITS)
+        .ok_or(ConstEvalError::InvalidShift)?;
+
+    let ty = match left.ty {
+        StackType::Integer(ty) => Some(ty),
+        StackType::NegatedLiteral => Some(IntegerType::I32),
+        StackType::Untyped | StackType::UntypedRightShift(_) => None,
+        StackType::Boolean => return Err(ConstEvalError::InvalidCast),
+    };
+    if let Some(ty) = ty {
+        if distance >= ty.bits(pointer_bits).ok_or(ConstEvalError::InvalidCast)? {
             return Err(ConstEvalError::InvalidShift);
         }
         let left = integer_operand(left, ty, pointer_bits)?;
@@ -399,7 +486,30 @@ fn evaluate_stack_binary(
         });
     }
 
-    let operand_type = left_type.or(right.ty.integer());
+    let current = RightShiftBounds {
+        operand_bits: (u128::BITS - left.bits.leading_zeros()) as u8,
+        distance,
+    };
+    let bounds = left
+        .right_shift_bounds()
+        .map_or(current, |prior| prior.merge(current));
+    Ok(StackValue {
+        bits: left.bits >> distance,
+        ty: StackType::UntypedRightShift(bounds),
+    })
+}
+
+fn evaluate_stack_binary(
+    operator: BinaryOperator,
+    left: StackValue,
+    right: StackValue,
+    pointer_bits: u8,
+) -> Result<StackValue, ConstEvalError> {
+    if operator == BinaryOperator::ShiftRight {
+        return evaluate_stack_right_shift(left, right, pointer_bits);
+    }
+
+    let operand_type = left.ty.integer().or(right.ty.integer());
     let signed_default = matches!(
         (left.ty, right.ty),
         (StackType::NegatedLiteral, _) | (_, StackType::NegatedLiteral)
@@ -447,6 +557,43 @@ fn evaluate_stack_binary(
             return Err(ConstEvalError::InvalidCast);
         }
     }
+    let bitwise = matches!(
+        operator,
+        BinaryOperator::BitAnd | BinaryOperator::BitOr | BinaryOperator::BitXor
+    );
+    let shift_bounds = if uses_checked_integer_arithmetic(operator) || bitwise {
+        match (left.right_shift_bounds(), right.right_shift_bounds()) {
+            (Some(left), Some(right)) => Some(left.merge(right)),
+            (left, right) => left.or(right),
+        }
+    } else if operator == BinaryOperator::ShiftLeft {
+        left.right_shift_bounds()
+    } else {
+        None
+    };
+    if let Some(bounds) = shift_bounds {
+        let left_bits = left.bits_without_shift_check()?;
+        let right_bits = if operator == BinaryOperator::ShiftLeft {
+            right.bits_without_type()?
+        } else {
+            right.bits_without_shift_check()?
+        };
+        let bits = evaluate_binary(operator, left_bits, right_bits)?;
+        if bitwise && let Some(ty) = operand_type {
+            bounds.check(
+                ty.bits(pointer_bits).ok_or(ConstEvalError::InvalidCast)?,
+                ty.is_signed(),
+            )?;
+            return Ok(StackValue {
+                bits: cast_integer(bits, ty, pointer_bits)?,
+                ty: StackType::Integer(ty),
+            });
+        }
+        return Ok(StackValue {
+            bits,
+            ty: StackType::UntypedRightShift(bounds),
+        });
+    }
     let comparison = matches!(
         operator,
         BinaryOperator::Equal
@@ -471,13 +618,11 @@ fn evaluate_stack_binary(
             right.bits_without_type()?,
         )
     }?;
-    let boolean_bitwise = matches!(
-        operator,
-        BinaryOperator::BitAnd | BinaryOperator::BitOr | BinaryOperator::BitXor
-    ) && matches!(
-        (left.ty, right.ty),
-        (StackType::Boolean, StackType::Boolean)
-    );
+    let boolean_bitwise = bitwise
+        && matches!(
+            (left.ty, right.ty),
+            (StackType::Boolean, StackType::Boolean)
+        );
     Ok(if comparison || boolean_bitwise {
         StackValue::from(bits != 0)
     } else {
@@ -1576,6 +1721,91 @@ mod tests {
                 expected.map_err(ExecutionError::Arithmetic),
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn positive_right_shift_checks_bounds_after_integer_inference() {
+        for (source, expected) in [
+            ("1 >> 31", Ok(0)),
+            ("4294967296 >> 32 == 1u64", Ok(1)),
+            ("1u64 == 4294967296 >> 32", Ok(1)),
+            ("((4294967296 >> 32) + 1) == 2u64", Ok(1)),
+            ("(if true { 4294967296 >> 32 } else { 0 }) == 1u64", Ok(1)),
+            ("(4294967296 >> 31) >> 1 == 1u64", Ok(1)),
+            ("((1 >> 32) << 2) == 0u64", Ok(1)),
+            ("(!(1 >> 32) & 255u64) == 255u64", Ok(1)),
+            ("1 >> 32", Err(ConstEvalError::InvalidShift)),
+            ("1 >> 32u64", Err(ConstEvalError::InvalidShift)),
+            ("2147483648 >> 31", Err(ConstEvalError::Overflow)),
+            ("1 >> 8 == 0u8", Err(ConstEvalError::InvalidShift)),
+            ("256 >> 7 == 2u8", Err(ConstEvalError::Overflow)),
+            ("(1 >> 32) as u64", Err(ConstEvalError::InvalidShift)),
+            ("(1 >> 32) + 1 == 1", Err(ConstEvalError::InvalidShift)),
+            (
+                "((1 >> 8) + (256 >> 7)) == 2u8",
+                Err(ConstEvalError::InvalidShift),
+            ),
+            ("((1 >> 8) >> 1) == 0u8", Err(ConstEvalError::InvalidShift)),
+        ] {
+            let tree = ExpressionParser::<32>::new(source).parse().unwrap();
+            for pointer_bits in [32, 64] {
+                let program =
+                    lower_expression_with_pointer_bits::<64, 32>(&tree, pointer_bits).unwrap();
+                assert_eq!(
+                    program.execute::<_, 16>(&NoConstants),
+                    expected.map_err(ExecutionError::Arithmetic),
+                    "{source} on {pointer_bits}-bit target"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn positive_right_shift_uses_resolved_integer_declarations() {
+        struct Resolver;
+
+        impl ConstantResolver for Resolver {
+            fn resolve(&self, name: &str) -> Option<u128> {
+                (name == "EXPECTED").then_some(1)
+            }
+
+            fn resolve_type(&self, name: &str) -> Option<IntegerType> {
+                (name == "EXPECTED").then_some(IntegerType::U64)
+            }
+
+            fn resolve_call(&self, name: &str, arguments: &[u128]) -> Option<u128> {
+                match (name, arguments) {
+                    ("expected", []) => Some(1),
+                    ("identity", [value]) => Some(*value),
+                    _ => None,
+                }
+            }
+
+            fn resolve_call_type(&self, name: &str, argument_count: usize) -> Option<IntegerType> {
+                matches!((name, argument_count), ("expected", 0) | ("identity", 1))
+                    .then_some(IntegerType::U64)
+            }
+
+            fn resolve_call_parameter_type(
+                &self,
+                name: &str,
+                argument_count: usize,
+                parameter_index: usize,
+            ) -> Option<IntegerType> {
+                (name == "identity" && argument_count == 1 && parameter_index == 0)
+                    .then_some(IntegerType::U64)
+            }
+        }
+
+        for source in [
+            "4294967296 >> 32 == EXPECTED",
+            "expected() == 4294967296 >> 32",
+            "identity(4294967296 >> 32)",
+        ] {
+            let tree = ExpressionParser::<32>::new(source).parse().unwrap();
+            let program = lower_expression::<64, 32>(&tree).unwrap();
+            assert_eq!(program.execute::<_, 16>(&Resolver), Ok(1), "{source}");
         }
     }
 
