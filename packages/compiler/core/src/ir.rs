@@ -13,6 +13,7 @@ const MAX_LOWERING_DEPTH: usize = 64;
 pub enum Instruction<'source> {
     PushInteger(u128),
     PushBoolean(bool),
+    PushCharacter(char),
     PushTypedInteger(u128, IntegerType),
     LoadConstant(&'source str),
     CallConstant(&'source str, usize),
@@ -97,6 +98,7 @@ enum StackType {
     NegatedLiteral,
     UntypedRightShift(RightShiftBounds),
     Boolean,
+    Character,
     Integer(IntegerType),
 }
 
@@ -104,9 +106,11 @@ impl StackType {
     fn integer(self) -> Option<IntegerType> {
         match self {
             Self::Integer(ty) => Some(ty),
-            Self::Untyped | Self::NegatedLiteral | Self::UntypedRightShift(_) | Self::Boolean => {
-                None
-            }
+            Self::Untyped
+            | Self::NegatedLiteral
+            | Self::UntypedRightShift(_)
+            | Self::Boolean
+            | Self::Character => None,
         }
     }
 }
@@ -172,6 +176,15 @@ impl From<bool> for StackValue {
     }
 }
 
+impl From<char> for StackValue {
+    fn from(value: char) -> Self {
+        Self {
+            bits: u128::from(value),
+            ty: StackType::Character,
+        }
+    }
+}
+
 impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS> {
     pub fn instructions(&self) -> &[Option<Instruction<'source>>] {
         &self.instructions[..self.instruction_count]
@@ -223,6 +236,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
             match instruction {
                 Instruction::PushInteger(value) => push(&mut stack, &mut stack_len, value)?,
                 Instruction::PushBoolean(value) => push(&mut stack, &mut stack_len, value)?,
+                Instruction::PushCharacter(value) => push(&mut stack, &mut stack_len, value)?,
                 Instruction::PushTypedInteger(bits, ty) => {
                     push(
                         &mut stack,
@@ -275,6 +289,9 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                 }
                 Instruction::Unary(operator) => {
                     let value = pop_typed(&stack, &mut stack_len)?;
+                    if matches!(value.ty, StackType::Character) {
+                        return Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast));
+                    }
                     let bits = value
                         .bits_without_shift_check()
                         .map_err(ExecutionError::Arithmetic)?;
@@ -431,7 +448,7 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
         let result = stack[0];
         if require_result_type
             && let Some(expected) = expected_type
-            && (matches!(result.ty, StackType::Boolean)
+            && (matches!(result.ty, StackType::Boolean | StackType::Character)
                 || result.ty.integer().is_some_and(|actual| actual != expected))
         {
             return Err(ExecutionError::IntegerResultTypeMismatch);
@@ -480,7 +497,7 @@ fn evaluate_stack_right_shift(
 ) -> Result<StackValue, ConstEvalError> {
     let distance = match right.ty {
         StackType::Integer(ty) => integer_operand(right, ty, pointer_bits)?,
-        StackType::Boolean => return Err(ConstEvalError::InvalidCast),
+        StackType::Boolean | StackType::Character => return Err(ConstEvalError::InvalidCast),
         StackType::NegatedLiteral if right.bits != 0 => return Err(ConstEvalError::InvalidShift),
         _ => right.bits_without_type()?,
     };
@@ -493,7 +510,7 @@ fn evaluate_stack_right_shift(
         StackType::Integer(ty) => Some(ty),
         StackType::NegatedLiteral => Some(IntegerType::I32),
         StackType::Untyped | StackType::UntypedRightShift(_) => None,
-        StackType::Boolean => return Err(ConstEvalError::InvalidCast),
+        StackType::Boolean | StackType::Character => return Err(ConstEvalError::InvalidCast),
     };
     if let Some(ty) = ty {
         if distance >= ty.bits(pointer_bits).ok_or(ConstEvalError::InvalidCast)? {
@@ -530,6 +547,22 @@ fn evaluate_stack_binary(
     right: StackValue,
     pointer_bits: u8,
 ) -> Result<StackValue, ConstEvalError> {
+    let comparison = matches!(
+        operator,
+        BinaryOperator::Equal
+            | BinaryOperator::NotEqual
+            | BinaryOperator::Less
+            | BinaryOperator::LessEqual
+            | BinaryOperator::Greater
+            | BinaryOperator::GreaterEqual
+    );
+    match (left.ty, right.ty) {
+        (StackType::Character, StackType::Character) if comparison => {}
+        (StackType::Character, _) | (_, StackType::Character) => {
+            return Err(ConstEvalError::InvalidCast);
+        }
+        _ => {}
+    }
     if operator == BinaryOperator::ShiftRight {
         return evaluate_stack_right_shift(left, right, pointer_bits);
     }
@@ -619,15 +652,6 @@ fn evaluate_stack_binary(
             ty: StackType::UntypedRightShift(bounds),
         });
     }
-    let comparison = matches!(
-        operator,
-        BinaryOperator::Equal
-            | BinaryOperator::NotEqual
-            | BinaryOperator::Less
-            | BinaryOperator::LessEqual
-            | BinaryOperator::Greater
-            | BinaryOperator::GreaterEqual
-    );
     let bits = if comparison && let Some(ty) = operand_type.or(signed_default) {
         // Bias sign-extended signed values for the unsigned comparison evaluator.
         let bias = if ty.is_signed() { 1u128 << 127 } else { 0 };
@@ -923,7 +947,11 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 self.push(Instruction::PushBoolean(value), expression.span)?;
             }
             ExprKind::Char(value) => {
-                self.push(Instruction::PushInteger(u128::from(value)), expression.span)?;
+                let value = char::from_u32(value).ok_or(IrError {
+                    kind: IrErrorKind::InvalidExpressionTree,
+                    span: expression.span,
+                })?;
+                self.push(Instruction::PushCharacter(value), expression.span)?;
             }
             ExprKind::ByteChar(value) => {
                 self.push(
