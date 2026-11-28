@@ -460,6 +460,36 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_alias_annotated_const_locals_without_losing_tail_inference() {
+        let source = "type Word = u16; type Flag = bool; \
+            const RESULT: Word = build(); const READY: Flag = ready(); \
+            const fn build() -> Word { \
+                let initial = 42; let final_value: crate::Word = initial; final_value \
+            } \
+            const fn ready() -> Flag { let value: self::Flag = true; value }";
+        let module = Parser::new(source).parse_module::<8, 2>().unwrap();
+        let table = analyze_constants::<2, 24, 8, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("RESULT"), Some(42));
+        assert_eq!(table.resolve("READY"), Some(1));
+
+        for source in [
+            "type Word = u16; type Small = u8; \
+                const RESULT: Word = build(); const fn build() -> Word { let value: Small = 42; value }",
+            "type Word = u16; const RESULT: Word = build(); \
+                const fn build() -> Word { let value: Word = 42u32; value }",
+            "const RESULT: u16 = build(); const fn build() -> u16 { let value: u16 = 42u32; value }",
+        ] {
+            let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+            let error =
+                analyze_constants::<1, 16, 4, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch)
+            );
+        }
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()
