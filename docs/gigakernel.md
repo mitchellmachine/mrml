@@ -470,6 +470,16 @@ service check. Its 187-byte trace has SHA-256
 Hosted tests cover a full 256-page range above 4 GiB and reject missing
 write-back coverage and a non-write-back overlap on the final page.
 
+The VT-d inventory preflight now compares the firmware DMAR and PCIe
+configuration descriptions against the exact host-table arena. It retains
+both scoped and segment-wide units, rejects missing segment coverage or
+unhandled remapping records, and rejects overlap with reserved DMA memory
+or a declared register/configuration window. This is a hosted-tested
+candidate inventory, not evidence that all DMA requesters are accounted for
+or blocked. Normal boot does not consume it yet. A later gate must verify
+live remapper ownership, block translations and drain stale device traffic
+before handing out any writable arena view.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.

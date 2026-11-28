@@ -1,6 +1,6 @@
 use core::sync::atomic::{Ordering, compiler_fence};
 
-use crate::{DeviceAddress, GranuleHardwareOutcome, PAGE_SIZE, PhysAddr};
+use crate::{DeviceAddress, GranuleHardwareOutcome, MemoryKind, MemoryRegion, PAGE_SIZE, PhysAddr};
 
 use super::{DmaIsolation, PreparedColdVtdRoot, SINGLE_REQUESTER_VTD_TABLE_PAGES};
 
@@ -583,6 +583,34 @@ pub struct DmarTopology<const UNITS: usize, const SCOPES: usize> {
     unit_count: usize,
     scope_count: usize,
     reserved_count: usize,
+    unhandled_structures: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootVtdInventoryError {
+    InvalidArena,
+    UnsupportedTopology,
+    SegmentMismatch,
+    UncoveredSegment,
+    ArenaOverlap,
+}
+
+/// Firmware-described remappers that a later deny-all transition would
+/// have to cover. This is not live ownership, DMA exclusion, or authority.
+#[derive(Debug)]
+pub struct BootVtdInventory<'a> {
+    arena: MemoryRegion,
+    units: &'a [Option<DmarUnit>],
+}
+
+impl BootVtdInventory<'_> {
+    pub const fn arena(&self) -> MemoryRegion {
+        self.arena
+    }
+
+    pub fn units(&self) -> impl Iterator<Item = &DmarUnit> {
+        self.units.iter().flatten()
+    }
 }
 
 impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
@@ -615,6 +643,7 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
             unit_count: 0,
             scope_count: 0,
             reserved_count: 0,
+            unhandled_structures: false,
         };
         let mut offset = DMAR_HEADER_BYTES;
         while offset < length {
@@ -636,7 +665,7 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
             match structure_type {
                 0 => topology.parse_drhd(&table[offset..end])?,
                 1 => topology.parse_rmrr(&table[offset..end])?,
-                _ => {}
+                _ => topology.unhandled_structures = true,
             }
             offset = end;
         }
@@ -652,6 +681,64 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
 
     pub fn reserved_regions(&self) -> impl Iterator<Item = &DmarReservedRegion> {
         self.reserved[..self.reserved_count].iter().flatten()
+    }
+
+    /// Cross-checks the DMAR inventory against the described PCI segments and
+    /// the exact host-table arena. Even a successful inventory does not prove
+    /// platform completeness or describe the live requester or translation
+    /// state. In particular ECAM availability is not DMA ownership.
+    pub fn boot_vtd_inventory<const ALLOCATIONS: usize>(
+        &self,
+        mcfg: &McfgTopology<ALLOCATIONS>,
+        arena: MemoryRegion,
+    ) -> Result<BootVtdInventory<'_>, BootVtdInventoryError> {
+        use BootVtdInventoryError::*;
+        let limit = 1u64 << self.host_address_width;
+        let start = arena.start().get();
+        let end = arena.end();
+        if arena.kind() != MemoryKind::BootHostTables
+            || start < 0x10_0000
+            || arena.pages() > 256
+            || end > limit.min(1 << 47)
+        {
+            return Err(InvalidArena);
+        }
+        if self.unhandled_structures
+            || self.units().any(|unit| {
+                unit.register_base.get() >= limit
+                    || self.scopes(unit).any(|scope| !matches!(scope.scope_type, 1..=4))
+            })
+        {
+            return Err(UnsupportedTopology);
+        }
+        let described = |segment| mcfg.allocations().any(|allocation| allocation.segment == segment);
+        if self.units().any(|unit| !described(unit.segment))
+            || self.reserved_regions().any(|region| !described(region.segment))
+        {
+            return Err(SegmentMismatch);
+        }
+        if mcfg.allocations().any(|allocation| {
+            !self.units().any(|unit| unit.include_all && unit.segment == allocation.segment)
+        }) {
+            return Err(UncoveredSegment);
+        }
+        let overlaps = |base, top| start < top && base < end;
+        if self.reserved_regions().any(|region| overlaps(region.base.get(), region.end_exclusive))
+            || self.units().any(|unit| {
+                let base = unit.register_base.get();
+                overlaps(base, base + PAGE_SIZE)
+            })
+            || mcfg.allocations().any(|allocation| {
+                let base = allocation.physical_start();
+                overlaps(base, base + allocation.bytes() as u64)
+            })
+        {
+            return Err(ArenaOverlap);
+        }
+        Ok(BootVtdInventory {
+            arena,
+            units: &self.units[..self.unit_count],
+        })
     }
 
     pub fn scopes(&self, unit: &DmarUnit) -> impl Iterator<Item = &DmarDeviceScope> {
@@ -1821,6 +1908,76 @@ mod tests {
         table[55] = 0x2f;
         finalize_table(&mut table);
         table
+    }
+
+    fn host_arena(base: u64, pages: u64) -> MemoryRegion {
+        MemoryRegion::new(PhysAddr::new(base).unwrap(), pages, MemoryKind::BootHostTables).unwrap()
+    }
+
+    #[test]
+    fn boot_inventory_keeps_scoped_and_fallback_units_and_checks_segment_coverage() {
+        use BootVtdInventoryError::*;
+        let arena = host_arena(0x20_0000, 256);
+        let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
+        let mut table = routing_dmar();
+        let topology = DmarTopology::<2, 2>::parse(&table).unwrap();
+        let candidate = topology.boot_vtd_inventory(&mcfg, arena).unwrap();
+        assert_eq!(candidate.arena(), arena);
+        assert!(candidate.units().map(|unit| unit.register_base.get()).eq([0xfed9_0000, 0xfeda_0000]));
+        table[78] = 0;
+        finalize_table(&mut table);
+        let topology = DmarTopology::<2, 2>::parse(&table).unwrap();
+        assert_eq!(topology.boot_vtd_inventory(&mcfg, arena).unwrap_err(), UncoveredSegment);
+        table[80] = 1;
+        finalize_table(&mut table);
+        let topology = DmarTopology::<2, 2>::parse(&table).unwrap();
+        assert_eq!(topology.boot_vtd_inventory(&mcfg, arena).unwrap_err(), SegmentMismatch);
+    }
+
+    #[test]
+    fn boot_inventory_rejects_unhandled_dmar_metadata_and_non_ram_apertures() {
+        use BootVtdInventoryError::*;
+        let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
+        let topology = DmarTopology::<1, 1>::parse(&dmar()).unwrap();
+        for base in [0xfed9_0000, 0xe200_0000] {
+            assert_eq!(
+                topology.boot_vtd_inventory(&mcfg, host_arena(base, 1)).unwrap_err(),
+                ArenaOverlap,
+            );
+        }
+        assert_eq!(
+            topology.boot_vtd_inventory(&mcfg, host_arena(1 << 47, 1)).unwrap_err(),
+            InvalidArena,
+        );
+        let mut table = [0u8; 80];
+        table[..72].copy_from_slice(&dmar());
+        table[4..8].copy_from_slice(&80u32.to_le_bytes());
+        table[72..76].copy_from_slice(&[5, 0, 8, 0]);
+        finalize_table(&mut table);
+        let topology = DmarTopology::<1, 1>::parse(&table).unwrap();
+        assert_eq!(
+            topology.boot_vtd_inventory(&mcfg, host_arena(0x20_0000, 1)).unwrap_err(),
+            UnsupportedTopology,
+        );
+    }
+
+    #[test]
+    fn boot_inventory_rejects_any_reserved_region_intersecting_the_arena() {
+        let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
+        let mut table = [0u8; 104];
+        table[..72].copy_from_slice(&dmar());
+        table[4..8].copy_from_slice(&104u32.to_le_bytes());
+        table[72..76].copy_from_slice(&[1, 0, 32, 0]);
+        table[80..88].copy_from_slice(&0x20_1000u64.to_le_bytes());
+        table[88..96].copy_from_slice(&0x20_1fffu64.to_le_bytes());
+        table[96..].copy_from_slice(&[1, 8, 0, 0, 0, 2, 4, 0]);
+        finalize_table(&mut table);
+        let topology = DmarTopology::<1, 2>::parse(&table).unwrap();
+        assert!(topology.boot_vtd_inventory(&mcfg, host_arena(0x20_0000, 1)).is_ok());
+        assert_eq!(
+            topology.boot_vtd_inventory(&mcfg, host_arena(0x20_0000, 2)).unwrap_err(),
+            BootVtdInventoryError::ArenaOverlap,
+        );
     }
 
     struct Config {
