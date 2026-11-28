@@ -798,8 +798,8 @@ pub enum ExprKind<'source> {
         integer_type: IntegerType,
         constant: IntegerAssociatedConstant,
     },
-    NamedTypeSize {
-        ty: crate::TypeRef<'source>,
+    TypeSize {
+        query: TypeSizeQuery<'source>,
     },
     IntegerWrappingShift {
         base: ExprId,
@@ -952,6 +952,37 @@ impl IntegerAssociatedConstant {
                 size
             }
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TypeSizeOperand<'source> {
+    Fixed(u128),
+    Integer(IntegerType, IntegerAssociatedConstant),
+    Named(crate::TypeRef<'source>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypeSizeQuery<'source> {
+    operand: TypeSizeOperand<'source>,
+    pub(crate) type_span: Span,
+    pub(crate) relative_core: Option<Span>,
+}
+
+impl TypeSizeQuery<'_> {
+    pub(crate) fn value<R: ConstantResolver>(
+        self,
+        resolver: &R,
+        pointer_bits: u8,
+    ) -> Option<u128> {
+        if self.relative_core.is_some() && !resolver.resolves_external_core() {
+            return None;
+        }
+        match self.operand {
+            TypeSizeOperand::Fixed(bytes) => Some(bytes),
+            TypeSizeOperand::Integer(ty, constant) => constant.value(ty, pointer_bits),
+            TypeSizeOperand::Named(ty) => resolver.resolve_type_size(ty.text, pointer_bits),
+        }
     }
 }
 
@@ -1288,7 +1319,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             | ExprKind::IntegerFromBytes { .. }
             | ExprKind::IntegerToBytes { .. }
             | ExprKind::IntegerAssociatedConstant { .. }
-            | ExprKind::NamedTypeSize { .. }
+            | ExprKind::TypeSize { .. }
             | ExprKind::IntegerWrappingShift { .. }
             | ExprKind::IntegerWrappingPower { .. }
             | ExprKind::IntegerBitTransform { .. }
@@ -1622,7 +1653,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             ExprKind::IntegerEndianFrom { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerFromBytes { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerToBytes { .. } => Err(ConstEvalError::InvalidExpressionTree),
-            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::NamedTypeSize { .. } => {
+            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeSize { .. } => {
                 Err(ConstEvalError::InvalidExpressionTree)
             }
             ExprKind::IntegerWrappingShift { .. } => Err(ConstEvalError::InvalidExpressionTree),
@@ -1984,7 +2015,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 integer_type,
                 constant,
             } => Some(constant.result_type(integer_type)),
-            ExprKind::NamedTypeSize { .. } => Some(IntegerType::Usize),
+            ExprKind::TypeSize { .. } => Some(IntegerType::Usize),
             ExprKind::Unary { operand, .. }
             | ExprKind::InlineConst { operand }
             | ExprKind::UnsafeBlock { operand }
@@ -2006,6 +2037,10 @@ pub trait ConstantResolver {
 
     fn resolve_type_size(&self, _: &str, _: u8) -> Option<u128> {
         None
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        true
     }
 
     fn resolves_bool(&self, _: &str) -> bool {
@@ -2438,7 +2473,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))
     }
 
-    fn integer_array_size_of(&mut self) -> Result<ExprKind<'source>, ExpressionError> {
+    fn integer_array_size_of(&mut self) -> Result<TypeSizeOperand<'source>, ExpressionError> {
         let element = self.take()?;
         let integer_type = element
             .and_then(Token::identifier)
@@ -2454,15 +2489,18 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
         }
         self.expect_size_of_token("]")?;
-        Ok(ExprKind::IntegerAssociatedConstant {
+        Ok(TypeSizeOperand::Integer(
             integer_type,
-            constant: IntegerAssociatedConstant::ArraySizeOf {
+            IntegerAssociatedConstant::ArraySizeOf {
                 elements: length.value,
             },
-        })
+        ))
     }
 
-    fn named_type_size(&mut self, first: Token<'source>) -> Result<ExprKind<'source>, ExpressionError> {
+    fn named_type_size(
+        &mut self,
+        first: Token<'source>,
+    ) -> Result<TypeSizeOperand<'source>, ExpressionError> {
         let member = if matches!(first.text, "self" | "crate") {
             self.expect_size_of_token("::")?;
             self.take()?
@@ -2481,39 +2519,58 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             kind: ExpressionErrorKind::InvalidExpressionTree,
             span,
         })?;
-        Ok(ExprKind::NamedTypeSize {
-            ty: crate::TypeRef { text, span },
-        })
+        Ok(TypeSizeOperand::Named(crate::TypeRef { text, span }))
     }
 
-    fn absolute_size_of(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
-        for text in ["core", "::", "mem", "::", "size_of", "::", "<"] {
+    fn size_of(
+        &mut self,
+        start: usize,
+        relative_core: Option<Span>,
+    ) -> Result<ExprId, ExpressionError> {
+        if relative_core.is_none() {
+            self.expect_size_of_token("core")?;
+        }
+        for text in ["::", "mem", "::", "size_of", "::", "<"] {
             self.expect_size_of_token(text)?;
         }
         let ty = self.take()?;
-        let usize_literal = |value| ExprKind::Integer(IntegerLiteral {
-            value,
-            suffix: Some("usize"),
-        });
-        let kind = if ty.is_some_and(|token| token.kind == TokenKind::OpenBracket) {
-            self.integer_array_size_of()?
-        } else if ty.is_some_and(|token| token.kind == TokenKind::OpenParen) {
-            self.expect_size_of_token(")")?;
-            usize_literal(0)
-        } else {
-            let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
-            let name = token
-                .identifier()
-                .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
-            match name.text {
-                "bool" => usize_literal(1),
-                "char" => usize_literal(4),
-                name => match IntegerType::from_name(name) {
-                    Some(integer_type) => ExprKind::IntegerAssociatedConstant {
-                        integer_type,
-                        constant: IntegerAssociatedConstant::SizeOf,
+        let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
+        let operand = match token.kind {
+            TokenKind::OpenBracket => self.integer_array_size_of()?,
+            TokenKind::OpenParen => {
+                self.expect_size_of_token(")")?;
+                TypeSizeOperand::Fixed(0)
+            }
+            _ => {
+                let name = token
+                    .identifier()
+                    .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
+                match name.text {
+                    "bool" => TypeSizeOperand::Fixed(1),
+                    "char" => TypeSizeOperand::Fixed(4),
+                    name => match IntegerType::from_name(name) {
+                        Some(integer_type) => {
+                            TypeSizeOperand::Integer(integer_type, IntegerAssociatedConstant::SizeOf)
+                        }
+                        None => self.named_type_size(token)?,
                     },
-                    None => self.named_type_size(token)?,
+                }
+            }
+        };
+        let kind = match operand {
+            TypeSizeOperand::Fixed(value) if relative_core.is_none() => {
+                ExprKind::Integer(IntegerLiteral { value, suffix: Some("usize") })
+            }
+            TypeSizeOperand::Integer(integer_type, constant) if relative_core.is_none() => {
+                ExprKind::IntegerAssociatedConstant { integer_type, constant }
+            }
+            _ => {
+                let type_span = match operand {
+                    TypeSizeOperand::Named(ty) => ty.span,
+                    _ => token.span,
+                };
+                ExprKind::TypeSize {
+                    query: TypeSizeQuery { operand, type_span, relative_core },
                 }
             }
         };
@@ -2536,7 +2593,13 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let token = self.take()?;
         match token {
             Some(token) if token.kind == TokenKind::PathSeparator => {
-                self.absolute_size_of(token.span.start)
+                self.size_of(token.span.start, None)
+            }
+            Some(token)
+                if token.identifier().is_some_and(|token| token.text == "core")
+                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator) =>
+            {
+                self.size_of(token.span.start, Some(token.span))
             }
             Some(token) if token.text == "break" => {
                 if self
@@ -3657,7 +3720,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             ExprKind::IntegerToBytes { base, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
             }
-            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::NamedTypeSize { .. } => {}
+            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeSize { .. } => {}
             ExprKind::IntegerWrappingShift { base, distance, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
                 self.substitute_identifier(distance, name, replacement, depth + 1)?;

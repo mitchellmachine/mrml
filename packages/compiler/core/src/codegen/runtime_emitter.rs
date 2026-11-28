@@ -4685,10 +4685,9 @@ impl<
                 self.emit_normalize()?;
                 self.width = previous_width;
             }
-            ExprKind::NamedTypeSize { ty } => {
-                let value = self
-                    .resolver
-                    .resolve_type_size(ty.text, crate::TargetLayout::X86_64.pointer_bits())
+            ExprKind::TypeSize { query } => {
+                let value = query
+                    .value(self.resolver, crate::TargetLayout::X86_64.pointer_bits())
                     .and_then(|value| u64::try_from(value).ok())
                     .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?;
                 self.emit(&[0x48, 0xb8])?;
