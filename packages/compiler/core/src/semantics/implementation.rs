@@ -293,7 +293,8 @@ fn unavailable_scalar_const_dependency<
                 target: crate::CastType::Integer(_),
                 ..
             }
-            | ExprKind::If { .. } => {}
+            | ExprKind::If { .. }
+            | ExprKind::Call { .. } => {}
             _ => return None,
         }
     }

@@ -91,6 +91,48 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_module_constants_in_scalar_call_arguments() {
+        let source = "use self::DELTA as EXTRA; \
+            const RESULT: i32 = select(READY, plus(crate::BASE, EXTRA)); \
+            const BASE: i32 = 40; const DELTA: i32 = 2; const READY: bool = true; \
+            const fn select(flag: bool, value: i32) -> i32 { if flag { value } else { 0 } } \
+            const fn plus(left: i32, right: i32) -> i32 { left + right }";
+        let module = Parser::new(source).parse_module::<8, 2>().unwrap();
+        let table = analyze_constants::<8, 32, 8, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(table.resolve("RESULT"), Some(42));
+
+        for (source, expected) in [
+            (
+                "const A: i32 = identity(B); const B: i32 = A; \
+                    const fn identity(value: i32) -> i32 { value }",
+                SemanticErrorKind::CyclicConstant,
+            ),
+            (
+                "const A: i32 = identity(B); const B: u32 = 42; \
+                    const fn identity(value: i32) -> i32 { value }",
+                SemanticErrorKind::Execution(ExecutionError::Arithmetic(
+                    ConstEvalError::InvalidCast,
+                )),
+            ),
+            (
+                "const A: i32 = identity(B, 0); const B: i32 = 42; \
+                    const fn identity(value: i32) -> i32 { value }",
+                SemanticErrorKind::UnsupportedConstCall,
+            ),
+            (
+                "const A: i32 = identity(B); const B: i32 = 42; \
+                    fn identity(value: i32) -> i32 { value }",
+                SemanticErrorKind::UnsupportedConstCall,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+            let error =
+                analyze_constants::<4, 32, 4, 2>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, expected);
+        }
+    }
+
+    #[test]
     fn rejects_unsupported_constant_types() {
         let unsupported = Parser::new("const A: f32 = 1;")
             .parse_module::<2, 2>()
