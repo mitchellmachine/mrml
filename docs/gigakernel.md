@@ -523,6 +523,14 @@ page per unit and can check the existing mappings for aliases in the
 expected CPU root. The plan is not wired into normal boot and does not
 read registers, establish ownership, or cover extended register offsets.
 
+A bounded observation helper now samples the four fixed capability, global
+status and root-address registers twice through a supplied read-only source.
+It rejects unavailable, width-invalid or changing samples and decodes the
+advertised layout without touching a dynamic offset or following a table
+address. Hosted tests use modeled values, not hardware reads. Matching
+samples are not evidence that translation is active, that the advertised
+aperture is mapped, or that DMA is contained.
+
 The enrolled QEMU control without an IOMMU stopped at
 `HOST-DMA:INVENTORY-MISSING`. With the default QEMU 11.1.3 q35 machine and
 an emulated Intel IOMMU, the kernel received the copied inventory and

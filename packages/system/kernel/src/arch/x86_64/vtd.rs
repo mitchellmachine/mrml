@@ -133,6 +133,76 @@ impl VtdRegisterLayout {
     }
 }
 
+/// Only fixed, read-only observations from the remapper's first page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VtdBootRegister {
+    Capability,
+    ExtendedCapability,
+    GlobalStatus,
+    RootTableAddress,
+}
+
+impl VtdBootRegister {
+    /// Exact register offset and read size in bytes, not an access grant.
+    pub const fn location(self) -> (usize, usize) {
+        match self {
+            Self::Capability => (CAP_OFFSET, 8),
+            Self::ExtendedCapability => (ECAP_OFFSET, 8),
+            Self::GlobalStatus => (GSTS_OFFSET, 4),
+            Self::RootTableAddress => (RTADDR_OFFSET, 8),
+        }
+    }
+}
+
+/// Copied register data from two matching samples. This is not a live
+/// ownership or translation proof and never authorizes a physical read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdBootObservation {
+    pub capability: u64,
+    pub extended_capability: u64,
+    pub global_status: u32,
+    pub root_table_address: u64,
+    pub advertised_layout: VtdRegisterLayout,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VtdBootObservationError {
+    Unavailable,
+    Unstable,
+    InvalidLayout(VtdError),
+}
+
+/// Sample exactly four fixed registers twice. The source must separately
+/// establish access to the same unit for every read and preserve read width.
+/// No dynamic offset is read and no table address is followed.
+pub fn sample_boot_vtd_fixed(
+    mut read: impl FnMut(VtdBootRegister) -> Option<u64>,
+) -> Result<VtdBootObservation, VtdBootObservationError> {
+    use VtdBootObservationError::{InvalidLayout, Unavailable, Unstable};
+    use VtdBootRegister::*;
+
+    let mut sample = || {
+        let capability = read(Capability).filter(|&v| v != u64::MAX).ok_or(Unavailable)?;
+        let extended = read(ExtendedCapability).filter(|&v| v != u64::MAX).ok_or(Unavailable)?;
+        let status = read(GlobalStatus).filter(|&v| v < u64::from(u32::MAX)).ok_or(Unavailable)?;
+        let root = read(RootTableAddress).filter(|&v| v != u64::MAX).ok_or(Unavailable)?;
+        Ok((capability, extended, status as u32, root))
+    };
+    let (capability, extended_capability, global_status, root_table_address) = sample()?;
+    if sample()? != (capability, extended_capability, global_status, root_table_address) {
+        return Err(Unstable);
+    }
+    let advertised_layout = VtdRegisterLayout::from_capabilities(capability, extended_capability)
+        .map_err(InvalidLayout)?;
+    Ok(VtdBootObservation {
+        capability,
+        extended_capability,
+        global_status,
+        root_table_address,
+        advertised_layout,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DmarError {
     Truncated,
@@ -2491,6 +2561,47 @@ mod tests {
         assert_eq!(
             topology.boot_vtd_inventory(&mcfg, host_arena(0x20_0000, 1)).unwrap_err(),
             UnsupportedTopology,
+        );
+    }
+
+    #[test]
+    fn fixed_remapper_observation_is_bounded_stable_and_read_width_aware() {
+        use VtdBootObservationError::*;
+        use VtdBootRegister::*;
+
+        let order = [Capability, ExtendedCapability, GlobalStatus, RootTableAddress];
+        assert_eq!(order.map(VtdBootRegister::location), [(8, 8), (16, 8), (28, 4), (32, 8)]);
+        // The derived aperture extends past the mapped first page. The
+        // sampler must never try to read a dynamic offset from that range.
+        let values = [0x300 << 24, 0x200 << 8, 0, 0];
+        let run = |override_read: Option<(usize, Option<u64>)>| {
+            let mut reads = 0;
+            let result = sample_boot_vtd_fixed(|register| {
+                assert!(reads < 8);
+                assert_eq!(register, order[reads % 4]);
+                let value = override_read.filter(|&(index, _)| index == reads)
+                    .map_or(Some(values[reads % 4]), |(_, value)| value);
+                reads += 1;
+                value
+            });
+            (result, reads)
+        };
+        let (ok, reads) = run(None);
+        assert_eq!(reads, 8);
+        let observation = ok.unwrap();
+        assert_eq!(observation.global_status, 0);
+        assert_eq!(observation.root_table_address, 0);
+        assert!(observation.advertised_layout.bytes() > PAGE_SIZE);
+        for (index, value) in values.into_iter().enumerate() {
+            assert_eq!(run(Some((4 + index, Some(value ^ 1)))), (Err(Unstable), 8));
+        }
+        assert_eq!(run(Some((5, None))), (Err(Unavailable), 6));
+        assert_eq!(run(Some((0, Some(u64::MAX)))), (Err(Unavailable), 1));
+        assert_eq!(run(Some((2, Some(1 << 32)))), (Err(Unavailable), 3));
+        assert_eq!(run(Some((2, Some(u32::MAX.into())))), (Err(Unavailable), 3));
+        assert_eq!(
+            sample_boot_vtd_fixed(|_| Some(0)),
+            Err(InvalidLayout(VtdError::InvalidRegisterLayout)),
         );
     }
 
