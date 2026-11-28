@@ -91,10 +91,14 @@ impl<'a> VerifiedExecutable<'a> {
 
 impl<'a> SignedArtifact<'a> {
     pub fn decode(encoded: &'a [u8]) -> Result<Self, ArtifactError> {
-        let fixed = SIGNED_ARTIFACT_HEADER_BYTES
-            .checked_add(LAMPORT_PUBLIC_KEY_BYTES)
-            .and_then(|length| length.checked_add(LAMPORT_SIGNATURE_BYTES))
-            .ok_or(ArtifactError::MalformedContainer)?;
+        Self::decode_measured(encoded).map(|(artifact, _)| artifact)
+    }
+
+    /// Return the computed payload measurement, not the digest supplied by
+    /// the container. Callers still need an independent trusted measurement
+    /// or signature verification to authenticate the payload.
+    pub(crate) fn decode_measured(encoded: &'a [u8]) -> Result<(Self, [u8; 64]), ArtifactError> {
+        let fixed = SIGNED_ARTIFACT_OVERHEAD_BYTES;
         if encoded.len() < fixed || &encoded[..16] != SIGNED_ARTIFACT_MAGIC {
             return Err(ArtifactError::MalformedContainer);
         }
@@ -140,13 +144,16 @@ impl<'a> SignedArtifact<'a> {
         if declared_digest != digest {
             return Err(ArtifactError::MalformedContainer);
         }
-        Ok(Self {
-            kind,
-            version,
-            public_key: &encoded[key_start..signature_start],
-            signature: &encoded[signature_start..payload_start],
-            payload,
-        })
+        Ok((
+            Self {
+                kind,
+                version,
+                public_key: &encoded[key_start..signature_start],
+                signature: &encoded[signature_start..payload_start],
+                payload,
+            },
+            digest,
+        ))
     }
 
     /// Confirms that this exact canonical container carries the payload from

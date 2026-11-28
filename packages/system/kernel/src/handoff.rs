@@ -630,21 +630,21 @@ impl BootHandoff {
     where
         F: FnMut(MemoryRegion),
     {
-        Self::decode_profile::<true, true, _>(input, emit)
+        Self::decode_profile::<true, true, true, _>(input, emit)
     }
 
     /// Normal boot accepts no QEMU USB PCI or copied DXE diagnostic records.
     /// The production specialization does not decode either record.
     pub fn decode_normal(input: &[u8]) -> Result<Self, HandoffError> {
-        Self::decode_profile::<false, true, _>(input, |_| ())
+        Self::decode_profile::<false, true, false, _>(input, |_| ())
     }
 
     /// Release kernel entry accepts only the envelope-only version-3 ABI.
     pub fn decode_envelope(input: &[u8]) -> Result<Self, HandoffError> {
-        Self::decode_profile::<false, false, _>(input, |_| ())
+        Self::decode_profile::<false, false, false, _>(input, |_| ())
     }
 
-    fn decode_profile<const DIAGNOSTICS: bool, const LEGACY: bool, F>(
+    fn decode_profile<const DIAGNOSTICS: bool, const LEGACY: bool, const EMIT_REGIONS: bool, F>(
         input: &[u8],
         mut emit: F,
     ) -> Result<Self, HandoffError>
@@ -925,6 +925,7 @@ impl BootHandoff {
         let mut previous_start = 0u64;
         let mut previous_end = 0u64;
         let mut framebuffer_is_mmio = false;
+        let mut retained_envelope_covered = envelope.is_none();
         let mut boot_dma = None;
         for index in 0..region_count {
             let region = decode_region(input, index)?;
@@ -938,6 +939,10 @@ impl BootHandoff {
             }
             previous_start = start;
             previous_end = region.end();
+            if !retained_envelope_covered {
+                retained_envelope_covered =
+                    envelope.is_some_and(|envelope| envelope_in_region(envelope, region));
+            }
             if region.kind() == MemoryKind::Mmio
                 && region.start().get() <= framebuffer.base().get()
                 && region.end() >= framebuffer.end()
@@ -951,12 +956,10 @@ impl BootHandoff {
         if dma_acpi_lengths.is_some() && boot_dma.is_none() {
             return Err(HandoffError::NonCanonical);
         }
-        if let Some(envelope) = envelope {
-            if envelope.version() != image_version || !(0..region_count).any(|index| {
-                decode_region(input, index).is_ok_and(|region| envelope_in_region(envelope, region))
-            }) {
-                return Err(HandoffError::NonCanonical);
-            }
+        // The envelope's release was set from image_version when decoded.
+        // The complete page-rounded envelope must fit in one eligible region.
+        if !retained_envelope_covered {
+            return Err(HandoffError::NonCanonical);
         }
         if let Some(service) = service {
             for (start, pages) in [
@@ -1015,8 +1018,12 @@ impl BootHandoff {
             flags & FLAG_COHERENT_RELEASE != 0,
         )
         .map_err(HandoffError::InvalidBootEvidence)?;
-        for index in 0..region_count {
-            emit(decode_region(input, index)?);
+        // Never emit a partial map for an invalid handoff. Entry points
+        // without a region sink do not need to decode the same map again.
+        if EMIT_REGIONS {
+            for index in 0..region_count {
+                emit(decode_region(input, index)?);
+            }
         }
         Ok(Self {
             evidence,
@@ -3293,10 +3300,28 @@ mod tests {
         assert_eq!(decoded.service(), None);
         let strict = BootHandoff::decode_envelope(&encoded[..end]).unwrap();
         assert_eq!(strict.supervisor_selection(), Some(selection));
+        let reservation = HANDOFF_HEADER_BYTES + HANDOFF_REGION_BYTES;
         let mut bad = encoded;
-        bad[HANDOFF_HEADER_BYTES + HANDOFF_REGION_BYTES + 16] = MemoryKind::Free as u8;
+        bad[reservation + 16] = MemoryKind::Kernel as u8;
+        assert!(BootHandoff::decode_envelope(&bad[..end]).is_ok());
+        bad[reservation + 16] = MemoryKind::Free as u8;
         assert_eq!(BootHandoff::decode_normal(&bad[..end]).err(), Some(HandoffError::NonCanonical));
         assert_eq!(BootHandoff::decode_envelope(&bad[..end]).err(), Some(HandoffError::NonCanonical));
+        // The start of the envelope is reserved but its last page is not.
+        bad = encoded;
+        let short_pages = envelope.artifact_length().div_ceil(crate::PAGE_SIZE) - 1;
+        bad[reservation + 8..reservation + 16].copy_from_slice(&short_pages.to_le_bytes());
+        assert_eq!(BootHandoff::decode_envelope(&bad[..end]).err(), Some(HandoffError::NonCanonical));
+        // Once coverage is found, the decoder must still reject later invalid records.
+        bad = encoded;
+        bad.copy_within(reservation..end, reservation + HANDOFF_REGION_BYTES);
+        let end_with_extra = end + HANDOFF_REGION_BYTES;
+        bad[16..20].copy_from_slice(&(end_with_extra as u32).to_le_bytes());
+        bad[20..22].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(
+            BootHandoff::decode_envelope(&bad[..end_with_extra]).err(),
+            Some(HandoffError::InvalidMemoryMap(MemoryError::Overlap))
+        );
         bad = encoded;
         bad[end - 1] ^= 1;
         assert_eq!(BootHandoff::decode_normal(&bad[..end]).err(), Some(HandoffError::NonCanonical));
