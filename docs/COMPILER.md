@@ -2542,6 +2542,12 @@ checks the declared width before a later operation can change its value. A
 conditional result supplies the type to both value branches. An explicit cast
 sets the result type after its operand has been evaluated.
 
+Integer casts in constant IR first interpret integer values using the source
+type's width and signedness, including the target width of `isize` and `usize`.
+This preserves sign extension when widening negative values from primitive
+associated constants, named constants, and const helpers to either signed or
+unsigned integers.
+
 ### Constant Boolean negation
 
 The constant IR retains Boolean types on literals, declared constants,
