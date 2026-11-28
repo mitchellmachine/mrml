@@ -1222,7 +1222,11 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     pub(crate) fn declares_value(&self, name: &str) -> bool {
-        self.items().iter().flatten().any(|item| match item {
+        self.value_item(name).is_some()
+    }
+
+    pub(crate) fn value_item(&self, name: &str) -> Option<&Item<'source, MAX_PARAMETERS>> {
+        self.items().iter().flatten().find(|item| match item {
             Item::Function(function) => function.name == name,
             Item::Const(constant) | Item::Static(constant) => constant.name == name,
             _ => false,
