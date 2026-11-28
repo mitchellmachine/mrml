@@ -15946,7 +15946,7 @@ fn validate_runtime_inline_const<
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value)?,
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes)?,
         ExprKind::IntegerToBytes { base, .. } => recurse(base)?,
-        ExprKind::IntegerAssociatedConstant { .. } => {}
+        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::NamedTypeSize { .. } => {}
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             recurse(base)?;
             recurse(distance)?;
@@ -18668,6 +18668,12 @@ fn runtime_non_binary_expression_type<
         } => Ok(RuntimeExpressionType::Integer(Some(
             constant.result_type(integer_type),
         ))),
+        ExprKind::NamedTypeSize { ty } => {
+            resolver
+                .resolve_type_size(ty.text, crate::TargetLayout::X86_64.pointer_bits())
+                .ok_or(CodegenErrorKind::UnsupportedRuntimeType)?;
+            Ok(RuntimeExpressionType::Integer(Some(crate::IntegerType::Usize)))
+        }
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             let base_type = runtime_expression_type_with_locals(
                 function,

@@ -316,6 +316,10 @@ impl<R: ConstantResolver> ConstantResolver for ConstantComparisonTypes<'_, '_, R
         }
     }
 
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_type_size(name, pointer_bits)
+    }
+
     fn resolve_call_type(&self, name: &str, argument_count: usize) -> Option<crate::IntegerType> {
         self.outer.resolve_call_type(name, argument_count)
     }
@@ -411,6 +415,10 @@ impl<R: ConstantResolver, const MAX_LOCALS: usize> ConstantResolver
             .find(|value| value.name == name)
             .map(|value| value.ty)
             .or_else(|| self.outer.resolve_type(name))
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.outer.resolve_type_size(name, pointer_bits)
     }
 
     fn resolves_bool(&self, name: &str) -> bool {

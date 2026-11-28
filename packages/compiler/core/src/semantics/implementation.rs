@@ -104,6 +104,10 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         self.table.resolve_type(self.module.value_name(name)?)
     }
 
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        resolve_module_type_size(self.module, name, pointer_bits)
+    }
+
     fn resolves_bool(&self, name: &str) -> bool {
         self.module
             .value_name(name)
@@ -119,6 +123,7 @@ pub enum SemanticErrorKind {
     CyclicImport,
     UnknownScalarTypeAliasTarget,
     UnsupportedStructFieldType,
+    UnsupportedSizeOfType,
     RecursiveStructFieldType,
     CyclicTypeAlias,
     CyclicConstant,
@@ -428,6 +433,25 @@ pub(crate) fn resolve_module_scalar_type_name<
     }
 }
 
+pub(crate) fn resolve_module_type_size<
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    pointer_bits: u8,
+) -> Option<u128> {
+    match resolve_module_type_name(module, name).ok()? {
+        ResolvedSourceType::Scalar("bool") => Some(1),
+        ResolvedSourceType::Scalar(name) => {
+            let bits = crate::IntegerType::from_name(name)?.bits(pointer_bits)?;
+            Some(u128::from(bits / 8))
+        }
+        ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(0),
+        ResolvedSourceType::Struct { .. } => None,
+    }
+}
+
 fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {
     matches!(
         kind,
@@ -438,6 +462,7 @@ fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {
             | ExprKind::Char(_)
             | ExprKind::ByteChar(_)
             | ExprKind::IntegerAssociatedConstant { .. }
+            | ExprKind::NamedTypeSize { .. }
             | ExprKind::Unary {
                 operator: UnaryOperator::Negate | UnaryOperator::Not,
                 ..
@@ -817,6 +842,7 @@ fn check_scalar_constant_types<
             } => Some(ScalarConstantType::Integer(Some(
                 constant.result_type(integer_type),
             ))),
+            ExprKind::NamedTypeSize { .. } => Some(ScalarConstantType::Integer(Some(IntegerType::Usize))),
             ExprKind::Unary { operator, operand } => type_of(operand).filter(|ty| {
                 matches!(ty, ScalarConstantType::Integer(_))
                     || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
@@ -910,6 +936,19 @@ fn evaluate_module_constant<
                 end: constant.initializer_span.start + error.span.end,
             },
         })?;
+    for expression in tree.nodes().iter().flatten() {
+        if let ExprKind::NamedTypeSize { ty } = expression.kind
+            && resolve_module_type_size(module, ty.text, target.pointer_bits()).is_none()
+        {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::UnsupportedSizeOfType,
+                span: Span {
+                    start: constant.initializer_span.start + ty.span.start,
+                    end: constant.initializer_span.start + ty.span.end,
+                },
+            });
+        }
+    }
     if allow_deferral
         && let Some(dependency) = check_scalar_const_dependencies(
             &tree,
@@ -1076,6 +1115,7 @@ struct ConstCallArgument<'source> {
 trait ModuleValueNames {
     fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str>;
     fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool;
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128>;
 }
 
 impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
@@ -1083,6 +1123,10 @@ impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
 {
     fn value_name<'lookup>(&'lookup self, name: &'lookup str) -> Option<&'lookup str> {
         Module::value_name(self, name)
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        resolve_module_type_size(self, name, pointer_bits)
     }
 
     fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool {
@@ -1203,6 +1247,10 @@ impl<'source, 'module> ConstCallResolver<'source, 'module> {
 impl ConstantResolver for ConstCallResolver<'_, '_> {
     fn resolve(&self, name: &str) -> Option<u128> {
         self.binding(name).map(|argument| argument.value)
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        self.module.resolve_type_size(name, pointer_bits)
     }
 
     fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
@@ -2793,6 +2841,7 @@ fn expression_requires_typed_integer_evaluation<const MAX_NODES: usize>(
                 | ExprKind::IntegerEndianFrom { .. }
                 | ExprKind::IntegerFromBytes { .. }
                 | ExprKind::IntegerAssociatedConstant { .. }
+                | ExprKind::NamedTypeSize { .. }
                 | ExprKind::IntegerWrappingShift { .. }
                 | ExprKind::IntegerWrappingPower { .. }
                 | ExprKind::IntegerBitTransform { .. }
@@ -3030,7 +3079,7 @@ fn inline_const_has_invalid_capture<const MAX_NODES: usize>(
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value, inside_inline_const),
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes, inside_inline_const),
         ExprKind::IntegerToBytes { base, .. } => recurse(base, inside_inline_const),
-        ExprKind::IntegerAssociatedConstant { .. } => false,
+        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::NamedTypeSize { .. } => false,
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             recurse(base, inside_inline_const) || recurse(distance, inside_inline_const)
         }
@@ -3241,7 +3290,7 @@ fn expression_contains_call<const MAX_NODES: usize>(
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value),
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes),
         ExprKind::IntegerToBytes { base, .. } => recurse(base),
-        ExprKind::IntegerAssociatedConstant { .. } => false,
+        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::NamedTypeSize { .. } => false,
         ExprKind::IntegerWrappingShift { base, distance, .. } => recurse(base) || recurse(distance),
         ExprKind::IntegerWrappingPower { base, exponent, .. } => recurse(base) || recurse(exponent),
         ExprKind::IntegerBitTransform { base, .. } => recurse(base),
@@ -3759,6 +3808,10 @@ fn evaluate_call_aware_integer<
             constant,
         } => integer_associated_constant_value(integer_type, constant, ty, context.target)
             .map_err(arithmetic_error)?,
+        ExprKind::NamedTypeSize { ty: query } => {
+            named_type_size_value(constants, query.text, ty, context.target)
+                .map_err(arithmetic_error)?
+        }
         ExprKind::IntegerBitTransform { base, transform } => {
             let base_type = integer_expression_type(context, tree, base, constants);
             if base_type.is_some_and(|base_type| base_type != ty)
@@ -4775,6 +4828,10 @@ fn evaluate_signed_integer<R: ConstantResolver, const MAX_NODES: usize>(
             constant,
         } => integer_associated_constant_value(integer_type, constant, ty, target)
             .map_err(ExecutionError::Arithmetic)?,
+        ExprKind::NamedTypeSize { ty: query } => {
+            named_type_size_value(constants, query.text, ty, target)
+                .map_err(ExecutionError::Arithmetic)?
+        }
         ExprKind::IntegerWrappingShift {
             base,
             distance,
@@ -5007,6 +5064,7 @@ fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usize>(
             integer_type,
             constant,
         } => Some(constant.result_type(integer_type)),
+        ExprKind::NamedTypeSize { .. } => Some(crate::IntegerType::Usize),
         ExprKind::IntegerWrappingShift { base, .. } => {
             expression_integer_type(tree, base, constants)
         }
@@ -5809,6 +5867,20 @@ fn encode_signed(value: i128, bits: u8) -> Result<u128, ExecutionError> {
         return Err(ExecutionError::Arithmetic(ConstEvalError::Overflow));
     }
     Ok(value as u128 & signed_mask(bits))
+}
+
+fn named_type_size_value<R: ConstantResolver>(
+    resolver: &R,
+    name: &str,
+    expected_type: crate::IntegerType,
+    target: TargetLayout,
+) -> Result<u128, ConstEvalError> {
+    if expected_type != crate::IntegerType::Usize {
+        return Err(ConstEvalError::InvalidCast);
+    }
+    resolver
+        .resolve_type_size(name, target.pointer_bits())
+        .ok_or(ConstEvalError::UnknownIdentifier)
 }
 
 fn integer_associated_constant_value(

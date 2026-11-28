@@ -1829,6 +1829,32 @@ mod tests {
     }
 
     #[test]
+    fn named_size_of_uses_the_type_namespace_and_checks_unchosen_branches() {
+        let module = Parser::new(concat!(
+            "const PTR_BYTES: usize = ::core::mem::size_of::<crate::Word>(); ",
+            "type Word = usize; const Word: u8 = 1; ",
+            "struct Empty; use self::Empty as Tag; ",
+            "const EMPTY_BYTES: usize = ::core::mem::size_of::<Tag>();",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        for (bits, pointer_bytes) in [(16, 2), (32, 4), (64, 8)] {
+            let target = TargetLayout::new(bits).unwrap();
+            let values = analyze_constants::<3, 8, 6, 1>(&module, target).unwrap();
+            assert_eq!(values.resolve("PTR_BYTES"), Some(pointer_bytes));
+            assert_eq!(values.resolve_type("PTR_BYTES"), Some(crate::IntegerType::Usize));
+            assert_eq!(values.resolve("EMPTY_BYTES"), Some(0));
+        }
+
+        const INVALID: &str =
+            "const BYTES: usize = if false { ::core::mem::size_of::<Missing>() } else { 42 };";
+        let module = Parser::new(INVALID).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "Missing");
+    }
+
+    #[test]
     fn evaluates_integer_width_cast_constants() {
         let module = Parser::new(
             "const TRUNCATED: u8 = 300u16.truncate::<u8>(); const SATURATED_HIGH: i8 = 300i16.saturating_truncate::<i8>(); const SATURATED_LOW: i8 = (-300i16).saturating_truncate::<i8>(); const WIDENED: i64 = (-42i8).widen::<i64>();",

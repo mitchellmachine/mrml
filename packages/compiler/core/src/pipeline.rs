@@ -33,6 +33,10 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         self.constants.resolve_type(self.module.value_name(name)?)
     }
 
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        crate::semantics::resolve_module_type_size(self.module, name, pointer_bits)
+    }
+
     fn resolves_bool(&self, name: &str) -> bool {
         self.module
             .value_name(name)
@@ -290,6 +294,9 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicImport) => {
                 "cycle in local import aliases"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedSizeOfType) => {
+                "unknown or unsupported local type in size_of"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType) => {
                 "unknown or unsupported struct field type"
