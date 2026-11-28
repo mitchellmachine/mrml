@@ -121,6 +121,12 @@ local initializer or tail expression selects the typed runtime emitter.
 A pure const helper can still run through constant evaluation. Inline const
 blocks retain their constant evaluation constraints.
 
+The flat source module also accepts `pub(crate)`, `pub(self)`, `pub(in crate)`,
+and `pub(in self)` on supported functions, constants, statics, and traits.
+These declarations are accessible within the module. Exported entry functions
+still require unqualified `pub`. Nested module visibility and visible imports
+are outside the current source subset.
+
 ## Post-Rust-2024 gap analysis
 
 The following classifications describe the current compiler, not the upstream

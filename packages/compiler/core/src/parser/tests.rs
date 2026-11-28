@@ -124,6 +124,75 @@ mod tests {
     }
 
     #[test]
+    fn parses_root_visibility_without_promoting_items_to_public() {
+        let source = "pub(crate) fn step() {} pub(self) const SEED: i32 = 42; \
+                      pub(in crate) static BASE: i32 = 41; pub(in self) trait Shape {}";
+        let module: TestModule<'_> = Parser::new(source).parse_module().unwrap();
+        let [
+            Some(Item::Function(step)),
+            Some(Item::Const(seed)),
+            Some(Item::Static(base)),
+            Some(Item::Trait(shape)),
+        ] = module.items()
+        else {
+            panic!("expected four restricted items");
+        };
+        assert!(!step.public);
+        assert!(!seed.public);
+        assert!(!base.public);
+        assert!(!shape.public);
+        assert_eq!(
+            [step.name, seed.name, base.name, shape.name],
+            ["step", "SEED", "BASE", "Shape"]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_unsupported_root_visibility() {
+        for (source, kind, token) in [
+            (
+                "pub(package) fn step() {}",
+                ParseErrorKind::UnsupportedVisibilityScope,
+                "package",
+            ),
+            (
+                "pub(super) const SEED: i32 = 42;",
+                ParseErrorKind::UnsupportedVisibilityScope,
+                "super",
+            ),
+            (
+                "pub(crate fn step() {}",
+                ParseErrorKind::ExpectedVisibilityDelimiter,
+                "fn",
+            ),
+            (
+                "pub(in crate::sub) fn step() {}",
+                ParseErrorKind::ExpectedVisibilityDelimiter,
+                "::",
+            ),
+            (
+                "pub(self) impl Shape for i32 {}",
+                ParseErrorKind::ExpectedItem,
+                "impl",
+            ),
+            (
+                "pub(crate) use self::step as next;",
+                ParseErrorKind::UnsupportedUsePath,
+                "use",
+            ),
+            (
+                "#[mrml_abi::export(version = 1)] pub(crate) fn step() {}",
+                ParseErrorKind::UnsupportedAttribute,
+                "fn",
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 0>().unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], token);
+        }
+    }
+
+    #[test]
     fn parses_bounded_marker_trait_declarations() {
         let source = "pub trait Sendable {} trait Local { /* marker */ }";
         let module: TestModule<'_> = Parser::new(source).parse_module().unwrap();

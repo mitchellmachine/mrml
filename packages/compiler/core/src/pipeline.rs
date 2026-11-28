@@ -202,6 +202,12 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedUseSeparator) => {
                 "expected `,` or `}` after an import alias"
             }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedVisibilityScope) => {
+                "expected `crate` or `self` as the visibility scope in the root module"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedVisibilityDelimiter) => {
+                "expected `)` after the root visibility scope"
+            }
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",

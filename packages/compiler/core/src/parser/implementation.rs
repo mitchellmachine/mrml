@@ -1259,6 +1259,8 @@ pub enum ParseErrorKind {
     UnsupportedEnumDeclaration,
     UnsupportedUsePath,
     ExpectedUseSeparator,
+    UnsupportedVisibilityScope,
+    ExpectedVisibilityDelimiter,
     UnsupportedAttribute,
     UnsupportedAbi,
     ExpectedAttributeDelimiter,
@@ -4591,10 +4593,25 @@ impl<'source> Parser<'source> {
                 return Err(self.error(ParseErrorKind::TooManyItems, token));
             }
             let (no_mangle, naked, export_abi) = self.function_attributes()?;
-            let public = self.take_text("pub")?.is_some();
+            let visibility = self.take_text("pub")?;
+            let restricted = visibility.is_some() && self.take_text("(")?.is_some();
+            if restricted {
+                self.take_text("in")?;
+                let scope = self.take()?;
+                if !scope.is_some_and(|token| matches!(token.text, "crate" | "self")) {
+                    return Err(self.error(ParseErrorKind::UnsupportedVisibilityScope, scope));
+                }
+                self.expect_kind(
+                    TokenKind::CloseParen,
+                    ParseErrorKind::ExpectedVisibilityDelimiter,
+                )?;
+            }
+            // Both restrictions admit the item throughout this flat source module.
+            // Only unqualified pub satisfies the public export checks.
+            let public = visibility.is_some() && !restricted;
             let keyword = self.take()?;
             if keyword.is_some_and(|token| token.text == "use") {
-                if public || no_mangle || naked || export_abi.is_some() {
+                if visibility.is_some() || no_mangle || naked || export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
                 }
                 self.use_declaration(&mut module)?;
@@ -4753,7 +4770,7 @@ impl<'source> Parser<'source> {
                 Some("trait") if !no_mangle && !naked => {
                     Item::Trait(self.trait_declaration(public)?)
                 }
-                Some("impl") if !no_mangle && !naked && !public => {
+                Some("impl") if !no_mangle && !naked && visibility.is_none() => {
                     Item::TraitImplementation(self.trait_implementation()?)
                 }
                 _ => return Err(self.error(ParseErrorKind::ExpectedItem, keyword)),
