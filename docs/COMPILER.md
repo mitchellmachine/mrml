@@ -103,7 +103,9 @@ The experimental source pipeline supports private `use self::name as alias;`
 and `use crate::name as alias;` declarations for directly declared functions,
 constants, and statics in its flat module. A compiled function uses the
 original declaration's type and value through either name. Aliases share
-the module's duplicate-name check and do not create object symbols.
+the module's duplicate-name check and do not create object symbols. A local
+alias can target another alias, including one declared later. The resolver
+bounds the chain by the number of source items and diagnoses cycles.
 External paths and unsupported import forms produce errors at the source.
 
 ## Post-Rust-2024 gap analysis
