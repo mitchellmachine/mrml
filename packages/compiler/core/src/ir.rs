@@ -403,21 +403,20 @@ fn evaluate_stack_binary(
             | BinaryOperator::Greater
             | BinaryOperator::GreaterEqual
     );
-    let left_negated = matches!(left.ty, StackType::NegatedLiteral);
-    let right_negated = matches!(right.ty, StackType::NegatedLiteral);
     let bits = if comparison
-        && let Some(ty) = left_type
-            .filter(|ty| ty.is_signed() || right_negated)
-            .or(right_type.filter(|ty| ty.is_signed() || left_negated))
-            .or((left_negated || right_negated).then_some(IntegerType::I32))
-    {
-        // Sign extension and a common sign-bit bias let the unsigned evaluator
-        // reuse its existing comparison operators for signed operands.
-        let sign = 1u128 << 127;
+        && let Some(ty) = left_type.or(right_type).or_else(|| {
+            matches!(
+                (left.ty, right.ty),
+                (StackType::NegatedLiteral, _) | (_, StackType::NegatedLiteral)
+            )
+            .then_some(IntegerType::I32)
+        }) {
+        // Bias sign-extended signed values for the unsigned comparison evaluator.
+        let bias = if ty.is_signed() { 1u128 << 127 } else { 0 };
         evaluate_binary(
             operator,
-            integer_operand(left, ty, pointer_bits)? ^ sign,
-            integer_operand(right, ty, pointer_bits)? ^ sign,
+            integer_operand(left, ty, pointer_bits)? ^ bias,
+            integer_operand(right, ty, pointer_bits)? ^ bias,
         )
     } else {
         evaluate_binary(
@@ -1256,6 +1255,48 @@ mod tests {
         let program = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
         assert_eq!(program.execute::<_, 16>(&Resolver), Ok(1));
         assert_eq!(execute("0xffu8 > 0u8"), Ok(1));
+    }
+
+    #[test]
+    fn unsigned_comparisons_check_inferred_operand_ranges() {
+        for (source, expected) in [
+            ("0u8 < 255", 1),
+            ("255 > 0u8", 1),
+            ("255 == u8::MAX", 1),
+            ("0u8 == 0", 1),
+            ("u16::MAX > u16::MAX", 0),
+            ("1u128 < u128::MAX", 1),
+            ("u128::MAX > 1", 1),
+            ("i8::MIN < -1", 1),
+        ] {
+            assert_eq!(execute(source), Ok(expected), "{source}");
+        }
+
+        for (source, error) in [
+            ("0u8 < 256", ConstEvalError::Overflow),
+            ("256 > 0u8", ConstEvalError::Overflow),
+            ("0u8 == 256", ConstEvalError::Overflow),
+            ("256 == 0u8", ConstEvalError::Overflow),
+            ("1u8 == 1u16", ConstEvalError::InvalidCast),
+            ("-0 == 0u8", ConstEvalError::InvalidCast),
+        ] {
+            assert_eq!(
+                execute(source),
+                Err(ExecutionError::Arithmetic(error)),
+                "{source}"
+            );
+        }
+
+        let tree = ExpressionParser::<16>::new("0usize < 4294967296")
+            .parse()
+            .unwrap();
+        let narrow = lower_expression_with_pointer_bits::<32, 16>(&tree, 32).unwrap();
+        let wide = lower_expression_with_pointer_bits::<32, 16>(&tree, 64).unwrap();
+        assert_eq!(
+            narrow.execute::<_, 16>(&NoConstants),
+            Err(ExecutionError::Arithmetic(ConstEvalError::Overflow))
+        );
+        assert_eq!(wide.execute::<_, 16>(&NoConstants), Ok(1));
     }
 
     #[test]
