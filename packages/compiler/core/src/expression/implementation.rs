@@ -1663,7 +1663,18 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                     UnaryOperator::Not if self.is_boolean_expression(operand, depth + 1) => {
                         Ok(u128::from(value == 0))
                     }
-                    UnaryOperator::Not => Ok(!value),
+                    UnaryOperator::Not => {
+                        let operand_kind = self
+                            .expression(operand)
+                            .ok_or(ConstEvalError::InvalidExpressionTree)?
+                            .kind;
+                        validate_not_literal(operand_kind, 64)?;
+                        invert_integer(
+                            value,
+                            self.resolved_integer_type(operand, resolver, depth + 1),
+                            64,
+                        )
+                    }
                     UnaryOperator::Dereference
                     | UnaryOperator::AddressOf
                     | UnaryOperator::AddressOfMut => Err(ConstEvalError::InvalidExpressionTree),
@@ -1876,7 +1887,13 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
         }
         match self.expression(id)?.kind {
             ExprKind::Integer(literal) => literal.suffix.and_then(IntegerType::from_name),
+            ExprKind::ByteChar(_) => Some(IntegerType::U8),
             ExprKind::Identifier(name) => resolver.resolve_type(name),
+            ExprKind::Call {
+                callee,
+                argument_count,
+                ..
+            } => resolver.resolve_call_type(callee, argument_count),
             ExprKind::Cast {
                 target: CastType::Integer(integer_type),
                 ..
@@ -1962,6 +1979,30 @@ pub enum ConstEvalError {
     ArrayIndexOutOfBounds,
     InvalidRangeType,
     InvalidRangeBounds,
+}
+
+pub(crate) fn validate_not_literal(
+    operand: ExprKind<'_>,
+    pointer_bits: u8,
+) -> Result<(), ConstEvalError> {
+    match operand {
+        ExprKind::Integer(literal) => {
+            if let Some(ty) = literal.suffix.and_then(IntegerType::from_name) {
+                ascribe_integer(literal.value, ty, pointer_bits)?;
+            }
+            Ok(())
+        }
+        ExprKind::Char(_) => Err(ConstEvalError::InvalidExpressionTree),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn invert_integer(
+    value: u128,
+    ty: Option<IntegerType>,
+    pointer_bits: u8,
+) -> Result<u128, ConstEvalError> {
+    ty.map_or(Ok(!value), |ty| cast_integer(!value, ty, pointer_bits))
 }
 
 pub(crate) fn cast_integer(

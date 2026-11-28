@@ -2514,6 +2514,16 @@ passed 650 unit, 1 component, 10 conformance, and 349 replacement tests (1,010
 total). Byte/raw-byte/C strings, literal pooling, larger data or relocation
 capacities, and general static data remain outside this checkpoint.
 
+### Constant integer inversion
+
+Constant IR retains the operand type of explicitly suffixed integers and byte
+literals. Bitwise `!` uses that width for the result, including the target
+width for `usize` and `isize`. Integer `BITS` constants carry `u32`, and the
+same inversion rule handles typed named constants and integer casts. The
+expression evaluator shares the width rule for operands it can resolve.
+Direct character operands and out-of-range suffixed literal operands fail
+at the operand. Boolean negation uses its existing path.
+
 ### Direct string and byte-string literal queries
 
 The experimental runtime emitter supports direct literal length and emptiness
