@@ -211,7 +211,7 @@ pub fn analyze_constants<
             }
             Item::UseAlias(alias) => {
                 let targets = module.import_targets(item_index);
-                if targets.value.is_none() && targets.scalar_type.is_none() {
+                if targets.value.is_none() && targets.type_alias.is_none() {
                     let kind = if module.value_name(alias.target).is_none() {
                         SemanticErrorKind::CyclicImport
                     } else {
@@ -222,7 +222,7 @@ pub fn analyze_constants<
                         span: alias.target_span,
                     });
                 }
-                if targets.scalar_type.is_some() && crate::parser::is_primitive_type_name(alias.name)
+                if targets.type_alias.is_some() && crate::parser::is_primitive_type_name(alias.name)
                 {
                     return Err(SemanticError {
                         kind: SemanticErrorKind::PrimitiveTypeImportShadow,
@@ -230,7 +230,7 @@ pub fn analyze_constants<
                     });
                 }
                 let namespaces = (u8::from(targets.value.is_some()) * VALUE_NAMESPACE)
-                    | (u8::from(targets.scalar_type.is_some()) * TYPE_NAMESPACE);
+                    | (u8::from(targets.type_alias.is_some()) * TYPE_NAMESPACE);
                 (alias.name, alias.name_span, namespaces)
             }
             Item::TraitImplementation(_) => continue,
@@ -252,7 +252,7 @@ pub fn analyze_constants<
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
             Item::TypeAlias(alias) => {
-                resolve_module_scalar_type_name(module, alias.target.text).map_err(|kind| {
+                resolve_module_type_name(module, alias.target.text).map_err(|kind| {
                     SemanticError {
                         kind,
                         span: alias.target.span,
@@ -334,38 +334,93 @@ fn validate_struct_fields<
     states[item_index] = StructFieldState::Checking;
     // A declaration is traversed only while its field types are unchecked.
     for field in declaration.fields().iter().flatten() {
-        let name = crate::parser::flat_type_name(field.ty.text);
-        let nested = name.and_then(|(name, _)| {
-            module
-                .items()
-                .iter()
-                .enumerate()
-                .find_map(|(index, item)| match item {
-                    Some(Item::Struct(declaration)) if declaration.name == name => {
-                        Some((index, declaration))
-                    }
-                    _ => None,
-                })
-        });
-        if let Some((nested_index, nested)) = nested {
-            if states[nested_index] == StructFieldState::Checking {
+        if crate::parser::flat_type_name(field.ty.text) == Some(("char", false)) {
+            continue;
+        }
+        match resolve_module_type_name(module, field.ty.text) {
+            Ok(ResolvedSourceType::Scalar(_)) => {}
+            Ok(ResolvedSourceType::Struct { index, declaration }) => {
+                if states[index] == StructFieldState::Checking {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::RecursiveStructFieldType,
+                        span: field.ty.span,
+                    });
+                }
+                validate_struct_fields(module, index, declaration, states)?;
+            }
+            Err(kind) => {
                 return Err(SemanticError {
-                    kind: SemanticErrorKind::RecursiveStructFieldType,
+                    kind: if kind == SemanticErrorKind::CyclicTypeAlias {
+                        kind
+                    } else {
+                        SemanticErrorKind::UnsupportedStructFieldType
+                    },
                     span: field.ty.span,
                 });
             }
-            validate_struct_fields(module, nested_index, nested, states)?;
-        } else if name != Some(("char", false))
-            && resolve_module_scalar_type_name(module, field.ty.text).is_err()
-        {
-            return Err(SemanticError {
-                kind: SemanticErrorKind::UnsupportedStructFieldType,
-                span: field.ty.span,
-            });
         }
     }
     states[item_index] = StructFieldState::Checked;
     Ok(())
+}
+
+pub(crate) enum ResolvedSourceType<'module, 'source> {
+    Scalar(&'source str),
+    Struct {
+        index: usize,
+        declaration: &'module crate::StructDeclaration<'source>,
+    },
+}
+
+impl<'source> ResolvedSourceType<'_, 'source> {
+    pub(crate) fn name(&self) -> &'source str {
+        match self {
+            Self::Scalar(name) => name,
+            Self::Struct { declaration, .. } => declaration.name,
+        }
+    }
+}
+
+pub(crate) fn resolve_module_type_name<
+    'module,
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    mut name: &'source str,
+) -> Result<ResolvedSourceType<'module, 'source>, SemanticErrorKind> {
+    let is_primitive =
+        |candidate: &str| candidate == "bool" || crate::IntegerType::from_name(candidate).is_some();
+    for _ in 0..=module.item_count() {
+        if is_primitive(name) {
+            return Ok(ResolvedSourceType::Scalar(name));
+        }
+        let (identifier, qualified) = crate::parser::flat_type_name(name)
+            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
+        if !qualified && is_primitive(identifier) {
+            return Ok(ResolvedSourceType::Scalar(identifier));
+        }
+        if let Some(structure) = module
+            .items()
+            .iter()
+            .enumerate()
+            .find_map(|(index, item)| match item {
+                Some(Item::Struct(declaration)) if declaration.name == identifier => {
+                    Some(ResolvedSourceType::Struct { index, declaration })
+                }
+                _ => None,
+            })
+        {
+            return Ok(structure);
+        }
+        name = module
+            .type_alias(identifier)
+            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?
+            .target
+            .text;
+    }
+    Err(SemanticErrorKind::CyclicTypeAlias)
 }
 
 pub(crate) fn resolve_module_scalar_type_name<
@@ -374,26 +429,14 @@ pub(crate) fn resolve_module_scalar_type_name<
     const MAX_PARAMETERS: usize,
 >(
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
-    mut name: &'source str,
+    name: &'source str,
 ) -> Result<&'source str, SemanticErrorKind> {
-    let is_primitive =
-        |candidate: &str| candidate == "bool" || crate::IntegerType::from_name(candidate).is_some();
-    for _ in 0..=module.item_count() {
-        if is_primitive(name) {
-            return Ok(name);
+    match resolve_module_type_name(module, name)? {
+        ResolvedSourceType::Scalar(name) => Ok(name),
+        ResolvedSourceType::Struct { .. } => {
+            Err(SemanticErrorKind::UnknownScalarTypeAliasTarget)
         }
-        let (identifier, qualified) = crate::parser::flat_type_name(name)
-            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
-        if !qualified && is_primitive(identifier) {
-            return Ok(identifier);
-        }
-        name = module
-            .scalar_type_alias(identifier)
-            .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?
-            .target
-            .text;
     }
-    Err(SemanticErrorKind::CyclicTypeAlias)
 }
 
 fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {

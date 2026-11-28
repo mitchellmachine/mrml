@@ -1284,7 +1284,7 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ImportTargets<'source> {
     pub(crate) value: Option<&'source str>,
-    pub(crate) scalar_type: Option<&'source str>,
+    pub(crate) type_alias: Option<&'source str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1335,17 +1335,17 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             })
     }
 
-    fn declared_scalar_type_alias(&self, name: &str) -> Option<&TypeAlias<'source>> {
+    fn declared_type_alias(&self, name: &str) -> Option<&TypeAlias<'source>> {
         self.items().iter().flatten().find_map(|item| match item {
             Item::TypeAlias(alias) if alias.name == name => Some(alias),
             _ => None,
         })
     }
 
-    pub(crate) fn scalar_type_alias(&self, name: &str) -> Option<&TypeAlias<'source>> {
-        self.declared_scalar_type_alias(name).or_else(|| {
-            let name = self.imported_name(name, |targets| targets.scalar_type)?;
-            self.declared_scalar_type_alias(name)
+    pub(crate) fn type_alias(&self, name: &str) -> Option<&TypeAlias<'source>> {
+        self.declared_type_alias(name).or_else(|| {
+            let name = self.imported_name(name, |targets| targets.type_alias)?;
+            self.declared_type_alias(name)
         })
     }
 
@@ -1364,11 +1364,11 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                             .then_some(alias.target)
                             .or_else(|| self.imported_name(alias.target, |targets| targets.value))
                     }),
-                    scalar_type: previous.scalar_type.or_else(|| {
-                        self.declared_scalar_type_alias(alias.target)
+                    type_alias: previous.type_alias.or_else(|| {
+                        self.declared_type_alias(alias.target)
                             .map(|declaration| declaration.name)
                             .or_else(|| {
-                                self.imported_name(alias.target, |targets| targets.scalar_type)
+                                self.imported_name(alias.target, |targets| targets.type_alias)
                             })
                     }),
                 };

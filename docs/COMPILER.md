@@ -101,11 +101,11 @@ research.
 
 The experimental source pipeline supports private `use self::name as alias;`
 and `use crate::name as alias;` declarations for functions, constants,
-statics, and scalar type aliases in its flat module. Each import binds in the
+statics, and type aliases in its flat module. Each import binds in the
 namespaces of its target. A type binding can share a name with a value
 binding, and duplicate definitions are checked within each namespace.
 Functions and constants use the original declaration through either name.
-Imported scalar types retain their underlying type identity. Imports produce
+Imported type aliases retain their underlying type identity. Imports produce
 no object symbols. Local aliases can target another import declared before
 or after them. Resolution is bounded by the item count and diagnoses cycles.
 Importing traits or shadowing primitive type names with type imports is outside
@@ -196,10 +196,12 @@ The semicolon and tuple forms also reserve a constructor name in the value
 namespace. The braced form can share its name with a scalar value declaration.
 This support covers declarations with ordinary or raw identifiers. Named and
 tuple structs can declare up to eight fields. Field types include integers,
-`bool`, `char`, local scalar type aliases, and other supported structs.
+`bool`, `char`, local type aliases, and other supported structs.
 Direct struct fields can refer to declarations later in the same module.
 The compiler identifies fields that make a struct recursively contain itself
-by value and reports the field type that closes the cycle. Named field
+by value and reports the field type that closes the cycle. A type alias to a
+local struct retains the original struct identity in fields and trait
+implementations, including through a local import of the alias. Named field
 identifiers must be unique. The parser accepts the flat visibility forms on
 fields and preserves their source order and type spans. Generic structs,
 struct imports, and runtime construction remain outside this subset.
