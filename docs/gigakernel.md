@@ -531,6 +531,19 @@ address. Hosted tests use modeled values, not hardware reads. Matching
 samples are not evidence that translation is active, that the advertised
 aperture is mapped, or that DMA is contained.
 
+The same sampler passed against QEMU 11.1.3's q35 Intel IOMMU model in
+Arch WSL. The CPU was paused, with no disk, USB controller or physical
+device passed through. The fixture issued exactly eight fixed register
+reads and observed that translation and the root pointer were inactive
+and the root address was zero. It issued no register writes. This tests
+the emulated register interface only; it does not test installed CPU
+mappings, guest launch or hardware DMA containment. The existing
+emulated USB keyboard check passed in the same run.
+
+Run the package with `mrml test org.mrml.test.usb-fat32-qtest --target linux`,
+then invoke its `mrml_usb_fat32_qtest_tests` test binary with
+`--ignored --nocapture --test-threads=1` to exercise both opt-in checks.
+
 The enrolled QEMU control without an IOMMU stopped at
 `HOST-DMA:INVENTORY-MISSING`. With the default QEMU 11.1.3 q35 machine and
 an emulated Intel IOMMU, the kernel received the copied inventory and

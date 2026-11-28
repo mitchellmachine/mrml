@@ -333,6 +333,8 @@ where
 enum Mode<'a> {
     Hosted(&'a mut dyn FnMut(&mut ProbePartition<'_>)),
     Bulk(&'a mut dyn FnMut(ProbePipe<'_>)),
+    #[cfg(test)]
+    VtdRead,
     Preflight(&'a mut dyn FnMut(&mut dyn PreflightIo)),
     Command(u8, &'a mut dyn FnMut(&mut dyn CommandIo)),
     Keyboard(&'a mut Option<[mrml_input_usb_keyboard::KeyPress; 3]>),
@@ -342,6 +344,41 @@ enum Mode<'a> {
 #[ignore = "requires a disposable QEMU xHCI and USB keyboard"]
 fn live_qemu_usb_keyboard_reaches_desktop() {
     assert_eq!(capture_emulated_keyboard().map(|key| key.usage), [0x28, 0x0b, 0x0c]);
+}
+
+#[test]
+#[ignore = "requires a disposable QEMU Intel IOMMU"]
+fn live_qemu_reads_fixed_vtd_registers_without_writes() {
+    exercise_qemu(false, Mode::VtdRead);
+}
+
+#[cfg(test)]
+fn observe_vtd_reset(qtest: &mut Qtest) {
+    use mrml_kernel::arch::x86_64::sample_boot_vtd_fixed;
+
+    // q35's Intel IOMMU has a fixed emulated register page. The CPU is
+    // stopped; this fixture has no assigned PCI devices, disk or firmware execution.
+    const BASE: usize = 0xfed9_0000;
+    let mut reads = 0;
+    let observation = sample_boot_vtd_fixed(|register| {
+        let (offset, bytes) = register.location();
+        assert!(offset + bytes <= PAGE_SIZE as usize);
+        let op = match bytes {
+            4 => "readl",
+            8 => "readq",
+            _ => unreachable!(),
+        };
+        reads += 1;
+        let line = qtest.call(&format!("{op} {:#x}", BASE + offset)).unwrap();
+        let hex = line.trim().strip_prefix("OK 0x").unwrap();
+        u64::from_str_radix(hex, 16).ok()
+    }).expect("stable fixed registers from the QEMU Intel IOMMU");
+    assert_eq!(reads, 8);
+    assert_ne!(observation.capability, 0);
+    assert_ne!(observation.extended_capability, 0);
+    assert_eq!(observation.global_status & 0xc000_0000, 0);
+    assert_eq!(observation.root_table_address, 0);
+    std::eprintln!("QEMU VT-d: 8 fixed reads, translation and root pointer inactive");
 }
 
 /// Return the three decoded presses from the retired disposable USB fixture.
@@ -390,22 +427,29 @@ pub fn with_emulated_bulk_write_probe(
 
 fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
     let keyboard = matches!(external, Mode::Keyboard(_));
+    #[cfg(test)]
+    let vtd_read = matches!(external, Mode::VtdRead);
+    #[cfg(not(test))]
+    let vtd_read = false;
     let controller_arg = if super_speed {
         "qemu-xhci,id=xhci,addr=03.0"
     } else {
         "qemu-xhci,id=xhci,addr=03.0,p3=0"
     };
-    let dir = std::env::temp_dir().join(format!("mrml-xhci-qtest-{}", std::process::id()));
+    let fixture = if vtd_read { "vtd" } else { "xhci" };
+    let dir = std::env::temp_dir().join(format!("mrml-{fixture}-qtest-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let _fixture = FixtureDir(dir.clone());
     let sock = dir.join("qtest.sock");
     let qmp_sock = dir.join("qmp.sock");
     let media = dir.join("media.img");
     let mut expected = synthetic_image();
-    fs::File::create_new(&media)
-        .unwrap()
-        .write_all(&expected)
-        .unwrap();
+    if !vtd_read {
+        fs::File::create_new(&media)
+            .unwrap()
+            .write_all(&expected)
+            .unwrap();
+    }
     let mut command = Command::new("qemu-system-x86_64");
     command
         .args([
@@ -420,15 +464,18 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
             "none",
             "-serial",
             "none",
-            "-device",
-            controller_arg,
         ]);
+    if vtd_read {
+        command.args(["-S", "-device", "intel-iommu"]);
+    } else {
+        command.args(["-device", controller_arg]);
+    }
     if keyboard {
         let rom = dir.join("halt.rom");
         fs::write(&rom, [0xf4; 65536]).unwrap();
         command.args(["-no-reboot", "-bios"]).arg(rom)
             .args(["-device", "usb-kbd,id=keyboard,bus=xhci.0,port=1,usb_version=1"]);
-    } else {
+    } else if !vtd_read {
         command
             .args(["-S", "-drive"])
             .arg(format!("if=none,format=raw,id=media,file={}", media.display()))
@@ -470,6 +517,11 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
         .get_ref()
         .set_write_timeout(Some(Duration::from_secs(2)))
         .unwrap();
+    #[cfg(test)]
+    if vtd_read {
+        observe_vtd_reset(&mut qtest);
+        return;
+    }
     let mut qmp = Qmp::open(&qmp_sock);
     // Configure only the explicitly created emulated controller.
     let snapshot = qtest.enumerate_xhci();
@@ -587,6 +639,8 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
         Err(ProjectionError::Assignment)
     ));
     let external = match external {
+        #[cfg(test)]
+        Mode::VtdRead => unreachable!(),
         Mode::Preflight(probe) => {
             run_preflight(&mut projected, probe);
             projected.revoke_after_halt().unwrap();
