@@ -21,6 +21,7 @@ const IOTLB_ACTUAL_SHIFT: u32 = 57;
 const ACTUAL_MASK: u64 = 0b11;
 const IOTLB_DRAIN_READS: u64 = 1 << 49;
 const IOTLB_DRAIN_WRITES: u64 = 1 << 48;
+const CAP_EXPLICIT_DRAIN: u64 = (1 << 55) | (1 << 54);
 const IOTLB_OFFSET_DELTA: usize = 8;
 const FIXED_ACCESS_END: usize = FSTS_OFFSET + size_of::<u32>();
 const VTD_PERMISSION_MASK: u64 = 0b11;
@@ -49,6 +50,7 @@ pub enum VtdError {
     DrainUnsupported,
     ColdUnsupported,
     ColdNotReset,
+    ColdStateChanged,
     ApertureInvalidationUnsupported,
     InvalidRegisterLayout,
     InsufficientRegisterAperture,
@@ -1746,8 +1748,7 @@ impl<R: VtdRegisterIo> VtdInvalidator<R> {
     ) -> Result<bool, VtdError> {
         // The bounded aperture backend requires explicit read/write drain
         // support; other capability profiles are not admitted here.
-        let required = (1u64 << 55) | (1u64 << 54);
-        if self.registers.read64(CAP_OFFSET) & required != required {
+        if self.registers.read64(CAP_OFFSET) & CAP_EXPLICIT_DRAIN != CAP_EXPLICIT_DRAIN {
             return Err(VtdError::DrainUnsupported);
         }
 
@@ -1793,20 +1794,7 @@ impl<R: VtdRegisterIo> VtdInvalidator<R> {
 
     fn activate_cold_legacy_root_inner(&mut self, root: u64) -> Result<(), ColdVtdActivationError> {
         use ColdVtdActivationError::{Rejected, Uncertain};
-        let capability = self.registers.read64(CAP_OFFSET);
-        let revision = (self.registers.read32(0) >> 4) & 0xf;
-        // Admit the 48-bit adjusted guest width used by the prepared image.
-        // Reject remappers that require an unimplemented write-buffer flush.
-        if !(1..6).contains(&revision) || capability & (1 << 10) == 0 || capability & (1 << 4) != 0
-        {
-            return Err(Rejected(VtdError::ColdUnsupported));
-        }
-        if self.registers.read32(GSTS_OFFSET) != 0 || self.registers.read64(RTADDR_OFFSET) != 0 {
-            return Err(Rejected(VtdError::ColdNotReset));
-        }
-        // Use only legacy register invalidation with explicit drain support.
-        // A PreparedColdVtdRoot already proves synchronized table stores.
-        self.ready_for_dma_drain(true).map_err(Rejected)?;
+        self.require_stable_cold_state().map_err(Rejected)?;
 
         self.registers.write64(RTADDR_OFFSET, root);
         if self.registers.read64(RTADDR_OFFSET) != root {
@@ -1832,6 +1820,52 @@ impl<R: VtdRegisterIo> VtdInvalidator<R> {
         self.require_healthy().map_err(Uncertain)?;
         if self.registers.read64(RTADDR_OFFSET) != root {
             return Err(Uncertain(VtdError::InvalidCompletion));
+        }
+        Ok(())
+    }
+
+    /// Read-only pre-write gate. This does not grant ownership or prove DMA
+    /// isolation; the activation caller must already have quiesced requesters.
+    fn require_stable_cold_state(&mut self) -> Result<(), VtdError> {
+        let mut read = || {
+            let revision = self.registers.read32(0);
+            let cap = self.registers.read64(CAP_OFFSET);
+            let ecap = self.registers.read64(ECAP_OFFSET);
+            if !(1..6).contains(&((revision >> 4) & 0xf))
+                || cap & (1 << 10) == 0
+                || cap & (1 << 4) != 0
+            {
+                return Err(VtdError::ColdUnsupported);
+            }
+            if cap & CAP_EXPLICIT_DRAIN != CAP_EXPLICIT_DRAIN {
+                return Err(VtdError::DrainUnsupported);
+            }
+            let layout = VtdRegisterLayout::from_capabilities(cap, ecap)?;
+            layout.require_aperture(self.registers.register_bytes())?;
+            if layout.iotlb_offset != self.iotlb_offset
+                || layout.fault_offset != self.fault_offset
+                || layout.fault_records != self.fault_records
+            {
+                return Err(VtdError::ColdStateChanged);
+            }
+            // Do not follow RTADDR or touch any capability-derived offset until
+            // the current geometry agrees with the bound register layout.
+            if self.registers.read32(GSTS_OFFSET) != 0 || self.registers.read64(RTADDR_OFFSET) != 0 {
+                return Err(VtdError::ColdNotReset);
+            }
+            if self.registers.read32(FSTS_OFFSET) & FAULT_STATUS_MASK != 0 {
+                return Err(VtdError::FaultPending);
+            }
+            let context = self.registers.read64(CCMD_OFFSET);
+            let iotlb = self.registers.read64(self.iotlb_offset);
+            if (context | iotlb) & COMMAND_PENDING != 0 {
+                return Err(VtdError::Busy);
+            }
+            Ok((revision, cap, ecap, context, iotlb))
+        };
+        let first = read()?;
+        if first != read()? {
+            return Err(VtdError::ColdStateChanged);
         }
         Ok(())
     }
@@ -2137,6 +2171,10 @@ mod tests {
         root: u64,
         status: u32,
         cap: u64,
+        ecap: u64,
+        fault: u32,
+        sample_count: u8,
+        change_on_second_sample: bool,
         ecmd: u64,
         iotlb: u64,
         operations: [u8; 5],
@@ -2150,6 +2188,10 @@ mod tests {
                 root: 0,
                 status: 0,
                 cap: (1 << 10) | (3 << 54),
+                ecap: 0x20 << 8,
+                fault: 0,
+                sample_count: 0,
+                change_on_second_sample: false,
                 ecmd: 0,
                 iotlb: 0,
                 operations: [0; 5],
@@ -2170,16 +2212,21 @@ mod tests {
         }
         fn read32(&mut self, offset: usize) -> u32 {
             match offset {
-                0 => 0x10,
+                0 => {
+                    self.sample_count += 1;
+                    0x10
+                }
                 GSTS_OFFSET => self.status,
-                FSTS_OFFSET => 0,
+                FSTS_OFFSET => self.fault,
                 _ => panic!("unexpected cold read32"),
             }
         }
         fn read64(&mut self, offset: usize) -> u64 {
             match offset {
                 CAP_OFFSET => self.cap | (0x40 << 24),
-                ECAP_OFFSET => 0x20 << 8,
+                ECAP_OFFSET => {
+                    self.ecap | u64::from(self.change_on_second_sample && self.sample_count == 2)
+                }
                 RTADDR_OFFSET => self.root,
                 CCMD_OFFSET => self.ecmd,
                 0x208 => self.iotlb,
@@ -2298,6 +2345,29 @@ mod tests {
                 unit.activate_cold_legacy_root_inner(0x20_0000),
                 Err(Rejected(expected))
             );
+            assert_eq!(unit.into_registers().count, 0);
+        }
+    }
+
+    #[test]
+    fn cold_activation_rejects_changed_layout_faults_and_inflight_commands_without_writes() {
+        use ColdVtdActivationError::Rejected;
+        for (scenario, expected) in [
+            (0, VtdError::ColdStateChanged),
+            (1, VtdError::ColdStateChanged),
+            (2, VtdError::FaultPending),
+            (3, VtdError::Busy),
+            (4, VtdError::Busy),
+        ] {
+            let mut unit = VtdInvalidator::new(ColdRegisters::reset(), 3).unwrap();
+            match scenario {
+                0 => unit.registers.ecap = 0x30 << 8,
+                1 => unit.registers.change_on_second_sample = true,
+                2 => unit.registers.fault = 1,
+                3 => unit.registers.ecmd = COMMAND_PENDING,
+                _ => unit.registers.iotlb = COMMAND_PENDING,
+            }
+            assert_eq!(unit.activate_cold_legacy_root_inner(0x20_0000), Err(Rejected(expected)));
             assert_eq!(unit.into_registers().count, 0);
         }
     }
