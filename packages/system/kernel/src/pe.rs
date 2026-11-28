@@ -433,6 +433,24 @@ impl<'a> PeImage<'a> {
             .ok_or(PeError::InvalidImageSize)
     }
 
+    /// True when the parsed image carries a real DIR64 base relocation.
+    /// Padding-only relocation tables do not qualify for a required ASLR policy.
+    pub fn has_base_relocations(&self) -> bool {
+        if self.relocation_size == 0 {
+            return false;
+        }
+        let Ok(bytes) = self.rva_file_data(self.relocation_rva, self.relocation_size) else {
+            return false;
+        };
+        let mut found = false;
+        walk_relocations(bytes, self.image_size, |_, kind| {
+            found |= kind == 10;
+            Ok(())
+        })
+        .is_ok()
+            && found
+    }
+
     fn validate_relocations(&self) -> Result<(), PeError> {
         if (self.relocation_rva == 0) != (self.relocation_size == 0) {
             return Err(PeError::InvalidRelocations);
@@ -877,6 +895,10 @@ pub(crate) mod tests {
     fn applies_only_bounded_dir64_relocations() {
         let encoded = relocatable_pe();
         let image = PeImage::parse(&encoded).unwrap();
+        assert!(image.has_base_relocations());
+        let mut padding_only = encoded;
+        padding_only[0x408..0x40a].copy_from_slice(&0u16.to_le_bytes());
+        assert!(!PeImage::parse(&padding_only).unwrap().has_base_relocations());
         let mut loaded = [0u8; 0x3000];
         assert_eq!(
             image.materialize_at(&mut loaded, 0x0000_0001_4001_1000),
