@@ -1230,6 +1230,20 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     pub(crate) fn value_name<'name>(&'name self, mut name: &'name str) -> Option<&'name str> {
+        if name.contains("::") {
+            let mut tokens = Lexer::new(name);
+            let root = tokens.next_token().ok()??;
+            let separator = tokens.next_token().ok()??;
+            if !matches!(root.text, "self" | "crate") || separator.kind != TokenKind::PathSeparator
+            {
+                return None;
+            }
+            let member = tokens.next_token().ok()??.value_identifier()?;
+            if member.text == "_" || tokens.next_token().ok()?.is_some() {
+                return None;
+            }
+            name = member.text;
+        }
         for _ in 0..=self.item_count {
             let Some(target) = self.items().iter().flatten().find_map(|item| match item {
                 Item::UseAlias(alias) if alias.name == name => Some(alias.target),
@@ -4473,69 +4487,9 @@ impl<'source> Parser<'source> {
 
     fn value_identifier(&mut self) -> Result<Token<'source>, ParseError> {
         let token = self.take()?;
-        let Some(identifier) = token.and_then(Token::identifier) else {
-            return Err(self.error(ParseErrorKind::ExpectedIdentifier, token));
-        };
-        if token.is_some_and(|token| {
-            token.kind == TokenKind::Identifier
-                && matches!(
-                    token.text,
-                    "as" | "break"
-                        | "const"
-                        | "continue"
-                        | "crate"
-                        | "else"
-                        | "enum"
-                        | "extern"
-                        | "false"
-                        | "fn"
-                        | "for"
-                        | "if"
-                        | "impl"
-                        | "in"
-                        | "let"
-                        | "loop"
-                        | "match"
-                        | "mod"
-                        | "move"
-                        | "mut"
-                        | "pub"
-                        | "ref"
-                        | "return"
-                        | "self"
-                        | "Self"
-                        | "static"
-                        | "struct"
-                        | "super"
-                        | "trait"
-                        | "true"
-                        | "type"
-                        | "unsafe"
-                        | "use"
-                        | "where"
-                        | "while"
-                        | "async"
-                        | "await"
-                        | "dyn"
-                        | "abstract"
-                        | "become"
-                        | "box"
-                        | "do"
-                        | "final"
-                        | "gen"
-                        | "macro"
-                        | "override"
-                        | "priv"
-                        | "try"
-                        | "typeof"
-                        | "unsized"
-                        | "virtual"
-                        | "yield"
-                )
-        }) {
-            return Err(self.error(ParseErrorKind::ExpectedIdentifier, token));
-        }
-        Ok(identifier)
+        token
+            .and_then(Token::value_identifier)
+            .ok_or_else(|| self.error(ParseErrorKind::ExpectedIdentifier, token))
     }
 
     fn use_identifier(&mut self) -> Result<Token<'source>, ParseError> {
