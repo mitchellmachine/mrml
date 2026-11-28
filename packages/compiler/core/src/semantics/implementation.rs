@@ -509,6 +509,37 @@ struct ConstCallContext<'module, 'source, const MAX_ITEMS: usize, const MAX_PARA
     target: TargetLayout,
 }
 
+impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
+    ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>
+{
+    fn find_const_function(
+        &self,
+        symbol_count: usize,
+        name: &str,
+        constants: &ConstCallResolver<'_>,
+    ) -> Option<(usize, &crate::Function<'source, MAX_PARAMETERS>)> {
+        if constants.has_nonconstant_binding(name) {
+            return None;
+        }
+        let name = self.module.value_name(name)?;
+        self.module
+            .items()
+            .get(..symbol_count)?
+            .iter()
+            .enumerate()
+            .find_map(|(index, item)| match item.as_ref()? {
+                Item::Function(function)
+                    if function.name == name
+                        && function.constant
+                        && function.abi == crate::FunctionAbi::Rust =>
+                {
+                    Some((index, function))
+                }
+                _ => None,
+            })
+    }
+}
+
 pub(crate) fn evaluate_scalar_const_function<
     'source,
     const MAX_CONSTANTS: usize,
@@ -664,23 +695,14 @@ fn evaluate_integer_const_call<
     else {
         return Err(SemanticErrorKind::UnsupportedConstCall);
     };
-    let (function_index, function) = context.module.items()[..symbol_count]
-        .iter()
-        .enumerate()
-        .find_map(|(index, item)| match item.as_ref()? {
-            Item::Function(function) if function.name == callee => Some((index, function)),
-            _ => None,
-        })
+    let (function_index, function) = context
+        .find_const_function(symbol_count, callee, constants)
         .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
     let return_type = function
         .return_type
         .and_then(|return_type| crate::IntegerType::from_name(return_type.text))
         .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-    if !function.constant
-        || function.abi != crate::FunctionAbi::Rust
-        || function.parameter_count() != argument_count
-        || return_type != declared_type
-    {
+    if function.parameter_count() != argument_count || return_type != declared_type {
         return Err(SemanticErrorKind::UnsupportedConstCall);
     }
     let mut values = [None; MAX_PARAMETERS];
@@ -774,17 +796,10 @@ fn evaluate_boolean_const_call<
     else {
         return Err(SemanticErrorKind::UnsupportedConstCall);
     };
-    let (function_index, function) = context.module.items()[..symbol_count]
-        .iter()
-        .enumerate()
-        .find_map(|(index, item)| match item.as_ref()? {
-            Item::Function(function) if function.name == callee => Some((index, function)),
-            _ => None,
-        })
+    let (function_index, function) = context
+        .find_const_function(symbol_count, callee, constants)
         .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-    if !function.constant
-        || function.abi != crate::FunctionAbi::Rust
-        || function.parameter_count() != argument_count
+    if function.parameter_count() != argument_count
         || !function
             .return_type
             .is_some_and(|return_type| return_type.text == "bool")
@@ -3510,21 +3525,12 @@ fn integer_expression_type<
         ExprKind::InlineConst { operand } => {
             integer_expression_type(context, symbol_count, tree, operand, constants)
         }
-        ExprKind::Call { callee, .. } => context.module.items()[..symbol_count]
-            .iter()
-            .flatten()
-            .find_map(|item| match item {
-                Item::Function(function)
-                    if function.name == callee
-                        && function.constant
-                        && function.abi == crate::FunctionAbi::Rust =>
-                {
-                    function
-                        .return_type
-                        .and_then(|return_type| crate::IntegerType::from_name(return_type.text))
-                }
-                _ => None,
-            }),
+        ExprKind::Call { callee, .. } => {
+            let (_, function) = context.find_const_function(symbol_count, callee, constants)?;
+            function
+                .return_type
+                .and_then(|return_type| crate::IntegerType::from_name(return_type.text))
+        }
         _ => expression_integer_type(tree, id, constants),
     }
 }

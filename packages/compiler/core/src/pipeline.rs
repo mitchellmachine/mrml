@@ -537,6 +537,38 @@ mod tests {
     }
 
     #[test]
+    fn constant_initializers_can_call_imported_const_helpers() {
+        let sources = [
+            concat!(
+                "use crate::step as make; use self::make as build; ",
+                "const fn step(value: i32) -> i32 { value + 2 } ",
+                "const VALUE: i32 = build(40); ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+            ),
+            concat!(
+                "use self::identity as check; const fn identity(value: bool) -> bool { value } ",
+                "const FLAG: bool = check(true); ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+                "{ if FLAG { 42 } else { 0 } }",
+            ),
+        ];
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(control, "answer", format).unwrap();
+            for source in sources {
+                let object = compile(source, "answer", format).unwrap();
+                assert_eq!(object.bytes(), control.bytes(), "{source}");
+            }
+        }
+        let shadowed = concat!(
+            "use self::step as make; const fn step(value: i32) -> i32 { value + 2 } ",
+            "const fn inner(make: i32) -> i32 { make(40) } const VALUE: i32 = inner(1); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        assert!(compile(shadowed, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
     fn scalar_constant_initializers_can_read_imported_values() {
         let sources = [
             concat!(
