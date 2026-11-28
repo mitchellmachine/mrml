@@ -11941,43 +11941,22 @@ fn preanalyze_runtime_body_declarations<
     }
     let mut locals: [Option<RuntimeLocal<'source>>; MAX_PARAMETERS] = [None; MAX_PARAMETERS];
     let mut local_count = 0usize;
-    let mut saw_loop = false;
     for (statement_index, statement) in body.statements().iter().flatten().enumerate() {
-        if matches!(statement, crate::BodyStatement::Loop(_)) {
-            saw_loop = true;
-            break;
-        }
         facts.current_ownership_event_location =
             RuntimeOwnershipEventLocation::TopLevelStatement(statement_index);
-        preanalyze_runtime_top_level_statement::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
-            function,
-            resolver,
-            body,
-            *statement,
-            statement_index,
-            operand_type,
-            body_start,
-            facts,
-            &mut locals,
-            &mut local_count,
-        )?;
-    }
-    for (statement_index, statement) in body.statements().iter().flatten().enumerate() {
         if let crate::BodyStatement::Loop(index) = statement {
             let loop_statement = body
                 .while_loops()
                 .get(*index)
-                .and_then(|value| *value)
+                .and_then(Option::as_ref)
                 .ok_or(CodegenError {
                     kind: CodegenErrorKind::InvalidRuntimePlaceFacts,
                     span: body.tail_span,
                 })?;
-            facts.current_ownership_event_location =
-                RuntimeOwnershipEventLocation::TopLevelStatement(statement_index);
             preanalyze_runtime_loop_declarations::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
                 function,
                 resolver,
-                &loop_statement,
+                loop_statement,
                 operand_type,
                 body_start,
                 facts,
@@ -11985,31 +11964,19 @@ fn preanalyze_runtime_body_declarations<
                 local_count,
                 statement_index,
             )?;
-        }
-    }
-    if saw_loop {
-        let mut after_first_loop = false;
-        for (statement_index, statement) in body.statements().iter().flatten().enumerate() {
-            if matches!(statement, crate::BodyStatement::Loop(_)) {
-                after_first_loop = true;
-                continue;
-            }
-            if after_first_loop {
-                facts.current_ownership_event_location =
-                    RuntimeOwnershipEventLocation::TopLevelStatement(statement_index);
-                preanalyze_runtime_top_level_statement::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
-                    function,
-                    resolver,
-                    body,
-                    *statement,
-                    statement_index,
-                    operand_type,
-                    body_start,
-                    facts,
-                    &mut locals,
-                    &mut local_count,
-                )?;
-            }
+        } else {
+            preanalyze_runtime_top_level_statement::<R, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(
+                function,
+                resolver,
+                body,
+                *statement,
+                statement_index,
+                operand_type,
+                body_start,
+                facts,
+                &mut locals,
+                &mut local_count,
+            )?;
         }
     }
     if !tail_diverges && !body.tail_expression.is_empty() {

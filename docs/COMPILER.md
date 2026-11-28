@@ -212,8 +212,9 @@ Local and access facts now live in a standalone fixed-capacity
 code state. Before the prologue is emitted, a bounded analysis pass types the
 supported leading straight-line local-declaration prefix and assigns each named
 binding its stable ID, mutability, type, and translated declaration span. The
-pass mirrors the emitter's complete supported declaration order: pre-loop top-
-level statements, each parsed loop, then post-loop top-level statements. Within
+pass mirrors the emitter by visiting each top-level statement in source order,
+including local declarations and assignments between loops. The parser also
+preserves a final value-yielding loop expression after statement loops. Within
 a loop it retains direct loop locals, copies the active loop environment for
 nested-loop and conditional-arm actions, and restores the outer environment for
 the next loop. The fact-ID sequence remains monotonic across every discarded

@@ -159,6 +159,39 @@ fn let_patterns_in_statement_conditions_reach_the_object_pipeline() {
 }
 
 #[test]
+fn interleaved_statements_preserve_scalar_loops_and_loop_tail_values() {
+    for source in [
+        r#"
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                let mut value: i32 = 0;
+                while value < 1 { value += 1; }
+                let limit: i32 = 3;
+                while value < limit { value += 1; }
+                if value == 3 { 42 } else { 0 }
+            }
+        "#,
+        r#"
+            #[unsafe(no_mangle)] pub extern "C" fn probe() -> i32 {
+                let mut value: i32 = 0;
+                while value < 1 { value += 1; }
+                loop { break value + 41; }
+            }
+        "#,
+    ] {
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile_source_function::<4096, 4096, 64, 16, 64, 256>(
+                source,
+                "probe",
+                format,
+                TargetLayout::X86_64,
+            )
+            .expect("interleaved loops and loop values reach the object pipeline");
+            assert!(!object.is_empty());
+        }
+    }
+}
+
+#[test]
 fn conditional_assignment_before_exhaustive_return_reaches_the_object_pipeline() {
     let source = r#"
         #[unsafe(no_mangle)]

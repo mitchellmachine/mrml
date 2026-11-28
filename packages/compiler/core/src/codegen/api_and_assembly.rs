@@ -1171,8 +1171,8 @@ pub fn compile_x86_64_runtime_function_with_options<
     };
     emitter.emit_prologue(validated_body)?;
     for statement in body.statements().iter().flatten() {
-        match statement {
-            crate::BodyStatement::Loop(_) => break,
+        let loop_index = match statement {
+            crate::BodyStatement::Loop(index) => *index,
             crate::BodyStatement::Local(index) => {
                 let local = body.locals()[*index].unwrap();
                 emitter.emit_local::<MAX_EXPRESSION_NODES>(
@@ -1180,6 +1180,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     operand_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::Assignment(index) => {
                 let assignment = body.assignments()[*index].unwrap();
@@ -1187,6 +1188,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     &assignment,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::ConditionalReturn(index) => {
                 let conditional = body.conditional_returns()[*index].unwrap();
@@ -1195,6 +1197,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     expected_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::ConditionalReturnElse(index) => {
                 let conditional = body.conditional_return_elses()[*index].unwrap();
@@ -1203,6 +1206,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     expected_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::ConditionalAssignment(index) => {
                 let conditional = body.conditional_assignments()[*index].unwrap();
@@ -1212,6 +1216,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     operand_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::Expression(index) => {
                 let statement = body.expression_statements()[*index].unwrap();
@@ -1219,6 +1224,7 @@ pub fn compile_x86_64_runtime_function_with_options<
                     &statement,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
             crate::BodyStatement::Return(index) => {
                 let return_statement = body.returns()[*index].unwrap();
@@ -1227,10 +1233,14 @@ pub fn compile_x86_64_runtime_function_with_options<
                     expected_type,
                     function.body_expression_span.start,
                 )?;
+                continue;
             }
-        }
-    }
-    for loop_statement in body.while_loops().iter().flatten() {
+        };
+        let loop_statement = body
+            .while_loops()
+            .get(loop_index)
+            .and_then(Option::as_ref)
+            .ok_or(emitter.error(CodegenErrorKind::InvalidRuntimePlaceFacts))?;
         let condition_tree = loop_statement
             .parse_condition::<MAX_EXPRESSION_NODES>()
             .map_err(|error| CodegenError {
@@ -2169,68 +2179,6 @@ pub fn compile_x86_64_runtime_function_with_options<
         emitter.truncate_scoped_locals(local_checkpoint)?;
         for patch in exit_patches[..exit_count].iter().flatten().copied() {
             emitter.patch_forward_branch(patch)?;
-        }
-    }
-    let mut saw_loop_statement = false;
-    for statement in body.statements().iter().flatten() {
-        match statement {
-            crate::BodyStatement::Loop(_) => saw_loop_statement = true,
-            crate::BodyStatement::Local(index) if saw_loop_statement => {
-                let local = body.locals()[*index].unwrap();
-                emitter.emit_local::<MAX_EXPRESSION_NODES>(
-                    &local,
-                    operand_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::Assignment(index) if saw_loop_statement => {
-                let assignment = body.assignments()[*index].unwrap();
-                emitter.emit_assignment::<MAX_EXPRESSION_NODES>(
-                    &assignment,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::ConditionalReturn(index) if saw_loop_statement => {
-                let conditional = body.conditional_returns()[*index].unwrap();
-                emitter.emit_conditional_return::<MAX_EXPRESSION_NODES>(
-                    &conditional,
-                    expected_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::ConditionalReturnElse(index) if saw_loop_statement => {
-                let conditional = body.conditional_return_elses()[*index].unwrap();
-                emitter.emit_conditional_return_else::<MAX_EXPRESSION_NODES>(
-                    &conditional,
-                    expected_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::ConditionalAssignment(index) if saw_loop_statement => {
-                let conditional = body.conditional_assignments()[*index].unwrap();
-                emitter.emit_conditional_assignment::<MAX_EXPRESSION_NODES>(
-                    &conditional,
-                    expected_type,
-                    operand_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::Expression(index) if saw_loop_statement => {
-                let statement = body.expression_statements()[*index].unwrap();
-                emitter.emit_expression_statement::<MAX_EXPRESSION_NODES>(
-                    &statement,
-                    function.body_expression_span.start,
-                )?;
-            }
-            crate::BodyStatement::Return(index) if saw_loop_statement => {
-                let return_statement = body.returns()[*index].unwrap();
-                emitter.emit_return::<MAX_EXPRESSION_NODES>(
-                    &return_statement,
-                    expected_type,
-                    function.body_expression_span.start,
-                )?;
-            }
-            _ => {}
         }
     }
     if x86_64_body_tail_diverges(&body) {
