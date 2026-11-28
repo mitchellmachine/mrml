@@ -772,8 +772,14 @@ current gates.
    requester containment, then verify revocation and drain before reusing RAM.
 2. Enable SMEP where supported and seal runtime-immutable boot tables
    read-only. Add SMAP once the legitimate copy paths are verified.
-3. Keep mutually untrusted microVMs off sibling hardware threads initially,
-   then add measured CPU-specific speculation mitigations at VM boundaries.
+3. Keep mutually untrusted microVMs off sibling hardware threads initially.
+   Verify enhanced IBRS (eIBRS) on supported CPUs for host-side branch
+   prediction restrictions and use IBPB at trust-domain switches where the
+   CPU-specific policy requires it. Check separate branch-history mitigations
+   and measure overhead; do not treat eIBRS as a replacement for IBPB or
+   as proof of complete Spectre protection. These controls belong in
+   Gigakernel/VMM policy, not in the Rust compiler.
+   See [Linux's Spectre mitigation notes](https://docs.kernel.org/admin-guide/hw-vuln/spectre.html).
 4. Finish enforced IBT and shadow stacks across interrupts and VM transitions.
    Independently test compiler stack probes against the kernel's guard pages.
 
@@ -783,6 +789,12 @@ register aperture, the root and global status must be clear, and pending
 faults or invalidation commands reject the attempt without writing a
 register. This is an extra guard on the diagnostic path, not proof of
 production ownership or that requesters have been quiesced.
+
+A separate PCI preflight now couples the owner-pinned requester census with
+two bus-master checks around each verified route lookup. It rejects an
+enabled requester, an unavailable command register, or a changed identity.
+This does not clear PCI command bits, prove outstanding DMA has drained,
+or grant configuration ownership. Normal boot does not invoke it yet.
 
 ## Kernel address layout randomization
 
