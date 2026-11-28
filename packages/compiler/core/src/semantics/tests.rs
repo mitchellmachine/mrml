@@ -1910,7 +1910,7 @@ mod tests {
         let misplaced = Parser::new("#[repr(C)] const VALUE: u8 = 0;")
             .parse_module::<1, 1>()
             .unwrap_err();
-        assert_eq!(misplaced.kind, crate::ParseErrorKind::CRepresentationRequiresStruct);
+        assert_eq!(misplaced.kind, crate::ParseErrorKind::RepresentationRequiresStruct);
     }
 
     #[test]
@@ -1963,6 +1963,31 @@ mod tests {
         let error = analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
         assert_eq!(error.kind, SemanticErrorKind::UnsupportedOffsetOfField);
         assert_eq!(&MISSING[error.span.start..error.span.end], "missing");
+    }
+
+    #[test]
+    fn c_struct_layout_applies_explicit_alignment_as_a_minimum() {
+        let module = Parser::new(concat!(
+            "#[repr(align(4096))] struct Marker; ",
+            "#[repr(C)] struct Outer { tag: u8, marker: Marker } ",
+            "#[repr(C, align(1))] struct Wide(u128); ",
+            "const SIZE: usize = core::mem::size_of::<Outer>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Outer, marker); ",
+            "const MARKER: usize = core::mem::align_of::<Marker>(); ",
+            "const WIDE: usize = core::mem::align_of::<Wide>();",
+        ))
+        .parse_module::<7, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 8, 7, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(4096));
+        assert_eq!(values.resolve("OFFSET"), Some(4096));
+        assert_eq!(values.resolve("MARKER"), Some(4096));
+        assert_eq!(values.resolve("WIDE"), Some(16));
+
+        const INVALID: &str = "#[repr(C, align(3))] struct Packet(u8);";
+        let error = Parser::new(INVALID).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::InvalidRepresentationAlignment);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "3");
     }
 
     #[test]

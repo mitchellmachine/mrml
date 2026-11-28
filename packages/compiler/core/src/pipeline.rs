@@ -281,11 +281,14 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructFieldSeparator) => {
                 "expected a comma between struct fields"
             }
-            CompileErrorKind::Parse(ParseErrorKind::ExpectedCRepresentation) => {
-                "expected the supported `#[repr(C)]` attribute"
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedStructRepresentation) => {
+                "expected `C` or `align(N)` in the supported repr attribute"
             }
-            CompileErrorKind::Parse(ParseErrorKind::CRepresentationRequiresStruct) => {
-                "`#[repr(C)]` requires a supported struct declaration"
+            CompileErrorKind::Parse(ParseErrorKind::InvalidRepresentationAlignment) => {
+                "expected an unsuffixed power-of-two alignment from 1 to 2^29"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::RepresentationRequiresStruct) => {
+                "the supported repr attribute requires a struct declaration"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateStructField) => {
                 "struct field name already declared"
