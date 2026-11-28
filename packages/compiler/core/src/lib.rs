@@ -121,7 +121,7 @@ pub use parser::{
     MAX_SOURCE_TRAIT_ARGUMENTS, MAX_STRUCT_FIELDS, MAX_TRAIT_ASSOCIATED_TYPES,
     MAX_TRAIT_SUPERTRAITS, Module,
     NestedLoopBlock, NestedLoopControlTarget, NestedLoopUnconditionalControl, Parameter,
-    ParseError, ParseErrorKind, Parser, StructDeclaration, StructField,
+    EnumDeclaration, ParseError, ParseErrorKind, Parser, StructDeclaration, StructField,
     TraitAssociatedTypeDeclaration,
     TraitAssociatedTypeImplementation, TraitDeclaration, TraitImplementation,
     TraitImplementationWherePredicate, TraitProjectionTypeRef, TraitSupertrait, TypeAlias, TypeRef,

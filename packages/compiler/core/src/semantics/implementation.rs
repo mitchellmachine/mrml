@@ -247,6 +247,7 @@ pub fn analyze_constants<
             }
             Item::Trait(declaration) => (declaration.name, declaration.name_span, TYPE_NAMESPACE),
             Item::TypeAlias(alias) => (alias.name, alias.name_span, TYPE_NAMESPACE),
+            Item::Enum(declaration) => (declaration.name, declaration.name_span, TYPE_NAMESPACE),
             Item::Struct(declaration) => {
                 let namespaces = if declaration.has_value_constructor {
                     TYPE_NAMESPACE | VALUE_NAMESPACE
@@ -298,7 +299,7 @@ pub fn analyze_constants<
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
             Item::TypeAlias(alias) => {
-                resolve_module_type_name(module, alias.target.text).map_err(|kind| {
+                resolve_layout_leaf(module, alias.target.text, target).map_err(|kind| {
                     SemanticError {
                         kind,
                         span: alias.target.span,
@@ -312,6 +313,7 @@ pub fn analyze_constants<
             }
             Item::Function(_)
             | Item::UseAlias(_)
+            | Item::Enum(_)
             | Item::Trait(_)
             | Item::TraitImplementation(_) => {
                 continue;
@@ -381,52 +383,34 @@ fn validate_struct_fields<
     states[item_index] = StructFieldState::Checking;
     let mut contains_aligned_struct = declaration.repr_align.is_some();
     for field in declaration.fields().iter().flatten() {
-        let array = crate::parser::flat_array_type(field.ty.text);
-        let name = if let Some((element, length)) = array {
-            if length > maximum_unsigned_value("usize", target) {
-                return Err(SemanticError {
-                    kind: SemanticErrorKind::UnsupportedStructFieldType,
-                    span: field.ty.span,
-                });
-            }
-            element
-        } else {
-            field.ty.text
-        };
-        if crate::parser::flat_type_name(name) == Some(("char", false)) {
+        let (leaf, through_array) =
+            resolve_layout_leaf(module, field.ty.text, target).map_err(|kind| SemanticError {
+                kind: if kind == SemanticErrorKind::CyclicTypeAlias {
+                    kind
+                } else {
+                    SemanticErrorKind::UnsupportedStructFieldType
+                },
+                span: field.ty.span,
+            })?;
+        let ResolvedSourceType::Struct { index, declaration: nested } = leaf else {
             continue;
+        };
+        if states[index] == StructFieldState::Checking {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::RecursiveStructFieldType,
+                span: field.ty.span,
+            });
         }
-        match resolve_module_type_name(module, name) {
-            Ok(ResolvedSourceType::Scalar(_)) => {}
-            Ok(ResolvedSourceType::Struct { index, declaration: nested }) => {
-                if states[index] == StructFieldState::Checking {
-                    return Err(SemanticError {
-                        kind: SemanticErrorKind::RecursiveStructFieldType,
-                        span: field.ty.span,
-                    });
-                }
-                let aligned = validate_struct_fields(module, index, nested, target, states)?;
-                // Rust's packed representation check follows direct struct fields.
-                if array.is_none() && aligned {
-                    if declaration.repr_pack.is_some() {
-                        return Err(SemanticError {
-                            kind: SemanticErrorKind::PackedStructContainsAlignedStruct,
-                            span: field.ty.span,
-                        });
-                    }
-                    contains_aligned_struct = true;
-                }
-            }
-            Err(kind) => {
+        let aligned = validate_struct_fields(module, index, nested, target, states)?;
+        // Rust's packed representation check follows direct struct fields.
+        if !through_array && aligned {
+            if declaration.repr_pack.is_some() {
                 return Err(SemanticError {
-                    kind: if kind == SemanticErrorKind::CyclicTypeAlias {
-                        kind
-                    } else {
-                        SemanticErrorKind::UnsupportedStructFieldType
-                    },
+                    kind: SemanticErrorKind::PackedStructContainsAlignedStruct,
                     span: field.ty.span,
                 });
             }
+            contains_aligned_struct = true;
         }
     }
     states[item_index] = StructFieldState::Checked { contains_aligned_struct };
@@ -435,6 +419,14 @@ fn validate_struct_fields<
 
 pub(crate) enum ResolvedSourceType<'module, 'source> {
     Scalar(&'source str),
+    Character,
+    Unit,
+    Enum(&'module crate::EnumDeclaration<'source>),
+    Array {
+        source: &'source str,
+        shape: crate::parser::FixedArrayType<'source>,
+        alias_index: Option<usize>,
+    },
     Struct {
         index: usize,
         declaration: &'module crate::StructDeclaration<'source>,
@@ -445,6 +437,10 @@ impl<'source> ResolvedSourceType<'_, 'source> {
     pub(crate) fn name(&self) -> &'source str {
         match self {
             Self::Scalar(name) => name,
+            Self::Character => "char",
+            Self::Unit => "()",
+            Self::Enum(declaration) => declaration.name,
+            Self::Array { source, .. } => source,
             Self::Struct { declaration, .. } => declaration.name,
         }
     }
@@ -461,21 +457,63 @@ pub(crate) fn resolve_module_type_name<
 ) -> Result<ResolvedSourceType<'module, 'source>, SemanticErrorKind> {
     let is_primitive =
         |candidate: &str| candidate == "bool" || crate::IntegerType::from_name(candidate).is_some();
+    let mut alias_index = None;
     for _ in 0..=module.item_count() {
         if is_primitive(name) {
             return Ok(ResolvedSourceType::Scalar(name));
         }
+        if let Some(shape) = crate::parser::fixed_array_type(name) {
+            return Ok(ResolvedSourceType::Array { source: name, shape, alias_index });
+        }
+        if crate::parser::is_unit_type(name) {
+            return Ok(ResolvedSourceType::Unit);
+        }
         let (identifier, qualified) = crate::parser::flat_type_name(name)
             .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
-        if !qualified && is_primitive(identifier) {
-            return Ok(ResolvedSourceType::Scalar(identifier));
+        if !qualified {
+            if is_primitive(identifier) {
+                return Ok(ResolvedSourceType::Scalar(identifier));
+            }
+            if identifier == "char" {
+                return Ok(ResolvedSourceType::Character);
+            }
         }
         match module.type_item(identifier) {
             Some((index, Item::Struct(declaration))) => {
                 return Ok(ResolvedSourceType::Struct { index, declaration });
             }
-            Some((_, Item::TypeAlias(alias))) => name = alias.target.text,
+            Some((_, Item::Enum(declaration))) => return Ok(ResolvedSourceType::Enum(declaration)),
+            Some((index, Item::TypeAlias(alias))) => {
+                name = alias.target.text;
+                alias_index = Some(index);
+            }
             _ => return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget),
+        }
+    }
+    Err(SemanticErrorKind::CyclicTypeAlias)
+}
+
+fn resolve_layout_leaf<
+    'module,
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    mut name: &'source str,
+    target: TargetLayout,
+) -> Result<(ResolvedSourceType<'module, 'source>, bool), SemanticErrorKind> {
+    let mut through_array = false;
+    // Each repeated step uses a local alias after peeling a direct array.
+    for _ in 0..=module.item_count().saturating_add(1) {
+        match resolve_module_type_name(module, name)? {
+            ResolvedSourceType::Array { shape, .. } => {
+                shape.byte_size(0, target.pointer_bits())
+                    .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
+                name = shape.element;
+                through_array = true;
+            }
+            leaf => return Ok((leaf, through_array)),
         }
     }
     Err(SemanticErrorKind::CyclicTypeAlias)
@@ -491,9 +529,7 @@ pub(crate) fn resolve_module_scalar_type_name<
 ) -> Result<&'source str, SemanticErrorKind> {
     match resolve_module_type_name(module, name)? {
         ResolvedSourceType::Scalar(name) => Ok(name),
-        ResolvedSourceType::Struct { .. } => {
-            Err(SemanticErrorKind::UnknownScalarTypeAliasTarget)
-        }
+        _ => Err(SemanticErrorKind::UnknownScalarTypeAliasTarget),
     }
 }
 
@@ -505,14 +541,29 @@ pub(crate) fn resolve_module_type_size<
     name: &str,
     target: TargetLayout,
 ) -> Option<u128> {
+    if target.c_data_layout == CDataLayout::X86_64 {
+        let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
+        return Some(x86_64_c_field_layout(module, name, &mut states)?.size);
+    }
+    portable_type_size(module, name, target, module.item_count().saturating_add(1))
+}
+
+fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    target: TargetLayout,
+    remaining_arrays: usize,
+) -> Option<u128> {
     match resolve_module_type_name(module, name).ok()? {
         ResolvedSourceType::Scalar(name) => scalar_byte_size(name, target.pointer_bits()),
+        ResolvedSourceType::Character => Some(4),
+        ResolvedSourceType::Unit => Some(0),
+        ResolvedSourceType::Enum(_) => Some(1),
         ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(0),
-        ResolvedSourceType::Struct { index, declaration }
-            if target.c_data_layout == CDataLayout::X86_64 =>
-        {
-            let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
-            Some(x86_64_c_struct_layout(module, index, declaration, &mut states)?.size)
+        ResolvedSourceType::Array { shape, .. } => {
+            let remaining = remaining_arrays.checked_sub(1)?;
+            let size = portable_type_size(module, shape.element, target, remaining)?;
+            shape.byte_size(size, target.pointer_bits())
         }
         ResolvedSourceType::Struct { .. } => None,
     }
@@ -526,15 +577,18 @@ pub(crate) fn resolve_module_type_alignment<
     name: &str,
     target: TargetLayout,
 ) -> Option<u128> {
-    if name == "()" {
-        return Some(1);
-    }
     if target.c_data_layout == CDataLayout::X86_64 {
         let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
         return Some(x86_64_c_field_layout(module, name, &mut states)?.alignment);
     }
-    match resolve_module_type_name(module, name).ok()? {
-        ResolvedSourceType::Scalar("bool") => Some(1),
+    let (leaf, through_array) = resolve_layout_leaf(module, name, target).ok()?;
+    if through_array {
+        resolve_module_type_size(module, name, target)?;
+    }
+    match leaf {
+        ResolvedSourceType::Scalar("bool")
+        | ResolvedSourceType::Unit
+        | ResolvedSourceType::Enum(_) => Some(1),
         ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => {
             Some(declaration.minimum_alignment())
         }
@@ -631,24 +685,31 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     name: &str,
     states: &mut [CLayoutState; MAX_ITEMS],
 ) -> Option<CStructLayout> {
-    if let Some((element, length)) = crate::parser::flat_array_type(name) {
-        let layout = x86_64_c_field_layout(module, element, states)?;
-        return Some(CStructLayout {
-            size: crate::expression::array_byte_size(
-                layout.size,
-                length,
-                TargetLayout::X86_64.pointer_bits(),
-            )?,
-            alignment: layout.alignment,
-        });
-    }
-    if crate::parser::flat_type_name(name) == Some(("char", false)) {
-        return Some(CStructLayout { size: 4, alignment: 4 });
-    }
     match resolve_module_type_name(module, name).ok()? {
         ResolvedSourceType::Scalar(name) => {
             let size = scalar_byte_size(name, TargetLayout::X86_64.pointer_bits())?;
             Some(CStructLayout { size, alignment: size })
+        }
+        ResolvedSourceType::Character => Some(CStructLayout { size: 4, alignment: 4 }),
+        ResolvedSourceType::Unit => Some(CStructLayout { size: 0, alignment: 1 }),
+        ResolvedSourceType::Enum(_) => Some(CStructLayout { size: 1, alignment: 1 }),
+        ResolvedSourceType::Array { shape, alias_index, .. } => {
+            if let Some(index) = alias_index {
+                match states[index] {
+                    CLayoutState::Checking => return None,
+                    CLayoutState::Complete(layout) => return Some(layout),
+                    CLayoutState::Unchecked => states[index] = CLayoutState::Checking,
+                }
+            }
+            let element = x86_64_c_field_layout(module, shape.element, states)?;
+            let layout = CStructLayout {
+                size: shape.byte_size(element.size, TargetLayout::X86_64.pointer_bits())?,
+                alignment: element.alignment,
+            };
+            if let Some(index) = alias_index {
+                states[index] = CLayoutState::Complete(layout);
+            }
+            Some(layout)
         }
         ResolvedSourceType::Struct { index, declaration } => {
             x86_64_c_struct_layout(module, index, declaration, states)
