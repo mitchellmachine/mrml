@@ -95,7 +95,8 @@ pub use vtd::{
     CompleteVtdRoutes, DmarDeviceScope, DmarError, DmarReservedRegion, DmarTopology, DmarUnit, EcamCommandError,
     ColdVtdActivationError, EcamSegments, McfgAllocation, McfgError, McfgTopology, NativeEcamSegment, NativeVtdMmio,
     PciConfigSpace, PciPathElement, VtdDmaIsolation, VtdDmaSet, VtdError, VtdFaultSnapshot,
-    VtdInvalidator, VtdRegisterIo, VtdRegisterLayout, VtdRequesterRoute,
+    VtdBootObservation, VtdBootObservationError, VtdBootRegister, VtdInvalidator,
+    VtdRegisterIo, VtdRegisterLayout, VtdRequesterRoute, sample_boot_vtd_fixed,
 };
 pub use vtd_tables::{
     BootVtdTables, DirectVtdTables, SINGLE_REQUESTER_VTD_TABLE_PAGES, VerifiedVtdUnit, VtdApertureInstallError, VtdApertureRevokeError,
