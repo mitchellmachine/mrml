@@ -1566,6 +1566,17 @@ impl ActivePageTables {
         )
     }
 
+    pub(super) fn verify_ecam_table_backing(
+        &self,
+        expected_root: PhysAddr,
+        ecam: MemoryRegion,
+        supervisor: MemoryRegion,
+    ) -> Result<(), PageTableBuildError> {
+        verify_ecam_table_backing_from_store(
+            &IdentityMappedPageTables, self.root, expected_root, ecam, supervisor,
+        )
+    }
+
     /// Verify the exact boot-private CPU mappings as one preflight. This
     /// reads page-table entries only. It does not prove cache type, stale
     /// translation retirement, exclusive Rust references, or DMA exclusion.
@@ -1939,6 +1950,22 @@ fn verify_active_mapping_from_store<S: PageTableStore>(
 }
 
 const BOOT_ALIAS_MAX_TABLES: usize = 1024;
+
+fn verify_ecam_table_backing_from_store(
+    store: &impl PageTableStore,
+    root: PhysAddr,
+    expected_root: PhysAddr,
+    ecam: MemoryRegion,
+    supervisor: MemoryRegion,
+) -> Result<(), PageTableBuildError> {
+    if ecam.start().get() < supervisor.end() && supervisor.start().get() < ecam.end() {
+        return Err(PageTableBuildError::PhysicalAlias);
+    }
+    for region in [ecam, supervisor] {
+        verify_boot_host_table_arena_from_store(store, root, expected_root, region)?;
+    }
+    Ok(())
+}
 
 fn check_detached_ecam_table(
     store: &impl PageTableStore,
@@ -3225,6 +3252,45 @@ mod tests {
                 sentinel,
             );
         }
+    }
+
+    #[test]
+    fn ecam_table_backing_checks_both_separate_identity_ranges_without_writes() {
+        let mut builder = PageTableBuilder::new(Tables {
+            pages: [[0; 512]; 8],
+            used: 0,
+        }).unwrap();
+        let root = builder.root();
+        let region = |start| {
+            MemoryRegion::new(PhysAddr::new(start).unwrap(), 2, MemoryKind::BootHostTables).unwrap()
+        };
+        let ecam = region(0x40_0000);
+        let supervisor = region(ecam.end());
+        let verify = |builder: &PageTableBuilder<Tables>, expected, peer| {
+            verify_ecam_table_backing_from_store(builder.store(), root, expected, ecam, peer)
+        };
+        let identity = |region: MemoryRegion| {
+            Mapping::new(
+                VirtAddr::new(region.start().get()).unwrap(), region.start(), region.pages(),
+                PagePermissions::KERNEL_LOW_READ_WRITE,
+            ).unwrap()
+        };
+        builder.map(identity(ecam)).unwrap();
+        assert_eq!(verify(&builder, root, supervisor), Err(PageTableBuildError::MappingMismatch));
+        assert_eq!(verify(&builder, root, ecam), Err(PageTableBuildError::PhysicalAlias));
+        builder.map(identity(supervisor)).unwrap();
+        let before = builder.store().pages;
+        assert_eq!(verify(&builder, root, supervisor), Ok(()));
+        assert_eq!(verify(&builder, ecam.start(), supervisor), Err(PageTableBuildError::MappingMismatch));
+        assert_eq!(builder.store().pages, before);
+        builder.map_page(
+            VirtAddr::new(0xffff_d900_0000_0000).unwrap(),
+            PhysAddr::new(supervisor.end() - PAGE_SIZE).unwrap(),
+            PagePermissions::KERNEL_READ,
+        ).unwrap();
+        let before = builder.store().pages;
+        assert_eq!(verify(&builder, root, supervisor), Err(PageTableBuildError::PhysicalAlias));
+        assert_eq!(builder.store().pages, before);
     }
 
     #[test]

@@ -20,11 +20,14 @@ pub enum PlatformMmioError {
 /// metadata, not ownership of writable RAM or evidence of DMA exclusion.
 #[derive(Debug, Eq, PartialEq)]
 #[must_use]
-pub struct BootEcamTableReservation(MemoryRegion);
+pub struct BootEcamTableReservation {
+    region: MemoryRegion,
+    supervisor: MemoryRegion,
+}
 
 impl BootEcamTableReservation {
     pub const fn region(&self) -> MemoryRegion {
-        self.0
+        self.region
     }
 }
 
@@ -144,16 +147,43 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
         if !is_host_table_extent(candidate) || !is_host_table_extent(supervisor) {
             return Err(OutsideHostTables);
         }
-        let overlaps = |start, end| candidate.start().get() < end && start < candidate.end();
-        if overlaps(supervisor.start().get(), supervisor.end())
-            || self.mappings().any(|mapping| {
-                let start = mapping.physical_start().get();
-                overlaps(start, start + mapping.pages() * PAGE_SIZE)
-            })
+        if (candidate.start().get() < supervisor.end()
+            && supervisor.start().get() < candidate.end())
+            || self.overlaps_ecam(candidate)
+            || self.overlaps_ecam(supervisor)
         {
             return Err(Overlap);
         }
-        Ok(BootEcamTableReservation(candidate))
+        Ok(BootEcamTableReservation { region: candidate, supervisor })
+    }
+
+    fn overlaps_ecam(&self, region: MemoryRegion) -> bool {
+        self.mappings().any(|mapping| {
+            let start = mapping.physical_start().get();
+            region.start().get() < start + mapping.pages() * PAGE_SIZE && start < region.end()
+        })
+    }
+
+    /// Check both reserved slices in the independently expected active root.
+    /// Requires exact, unaliased supervisor RW/NX identity leaves for the RAM
+    /// and a still-vacant ECAM slot. No RAM is opened, written, or assigned;
+    /// effective write-back cache type and DMA exclusion are separate gates.
+    pub fn check_active_table_backing(
+        &self,
+        reservation: &BootEcamTableReservation,
+        active: &ActivePageTables,
+        expected_root: PhysAddr,
+    ) -> Result<(), PlatformMmioError> {
+        if reservation.region.pages() != self.table_frames
+            || self.overlaps_ecam(reservation.region)
+            || self.overlaps_ecam(reservation.supervisor)
+        {
+            return Err(PlatformMmioError::MappingMismatch);
+        }
+        active
+            .verify_ecam_table_backing(expected_root, reservation.region, reservation.supervisor)
+            .map_err(|_| PlatformMmioError::PageTable)?;
+        self.check_vacant(active, expected_root)
     }
 
     /// Verify that the exact boot root has an unused slot for a detached
