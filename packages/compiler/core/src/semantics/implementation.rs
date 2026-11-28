@@ -119,6 +119,7 @@ pub enum SemanticErrorKind {
     CyclicImport,
     UnknownScalarTypeAliasTarget,
     UnsupportedStructFieldType,
+    RecursiveStructFieldType,
     CyclicTypeAlias,
     CyclicConstant,
     UnresolvedConstantName,
@@ -160,6 +161,7 @@ pub fn analyze_constants<
     const VALUE_NAMESPACE: u8 = 1;
     const TYPE_NAMESPACE: u8 = 2;
     let mut symbols = [None; MAX_ITEMS];
+    let mut struct_states = [StructFieldState::Unchecked; MAX_ITEMS];
     let mut table = ConstantTable {
         constants: [None; MAX_CONSTANTS],
         count: 0,
@@ -259,16 +261,7 @@ pub fn analyze_constants<
                 continue;
             }
             Item::Struct(declaration) => {
-                for field in declaration.fields().iter().flatten() {
-                    let name = field.ty.text;
-                    let is_char = crate::parser::flat_type_name(name) == Some(("char", false));
-                    if !is_char && resolve_module_scalar_type_name(module, name).is_err() {
-                        return Err(SemanticError {
-                            kind: SemanticErrorKind::UnsupportedStructFieldType,
-                            span: field.ty.span,
-                        });
-                    }
-                }
+                validate_struct_fields(module, item_index, declaration, &mut struct_states)?;
                 continue;
             }
             Item::Function(_)
@@ -316,6 +309,63 @@ pub fn analyze_constants<
             .sort_unstable_by_key(|constant| constant.map(|constant| constant.span.start));
     }
     Ok(table)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StructFieldState {
+    Unchecked,
+    Checking,
+    Checked,
+}
+
+fn validate_struct_fields<
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    item_index: usize,
+    declaration: &crate::StructDeclaration<'source>,
+    states: &mut [StructFieldState; MAX_ITEMS],
+) -> Result<(), SemanticError> {
+    if states[item_index] == StructFieldState::Checked {
+        return Ok(());
+    }
+    states[item_index] = StructFieldState::Checking;
+    // A declaration is traversed only while its field types are unchecked.
+    for field in declaration.fields().iter().flatten() {
+        let name = crate::parser::flat_type_name(field.ty.text);
+        let nested = name.and_then(|(name, _)| {
+            module
+                .items()
+                .iter()
+                .enumerate()
+                .find_map(|(index, item)| match item {
+                    Some(Item::Struct(declaration)) if declaration.name == name => {
+                        Some((index, declaration))
+                    }
+                    _ => None,
+                })
+        });
+        if let Some((nested_index, nested)) = nested {
+            if states[nested_index] == StructFieldState::Checking {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::RecursiveStructFieldType,
+                    span: field.ty.span,
+                });
+            }
+            validate_struct_fields(module, nested_index, nested, states)?;
+        } else if name != Some(("char", false))
+            && resolve_module_scalar_type_name(module, field.ty.text).is_err()
+        {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::UnsupportedStructFieldType,
+                span: field.ty.span,
+            });
+        }
+    }
+    states[item_index] = StructFieldState::Checked;
+    Ok(())
 }
 
 pub(crate) fn resolve_module_scalar_type_name<
