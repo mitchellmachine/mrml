@@ -696,6 +696,7 @@ pub enum BootVtdInventoryError {
     PolicyPinMismatch,
     ConfigUnavailable,
     RequesterMismatch,
+    BusMasterEnabled(DeviceAddress),
     RouteNotVerified(DmarError),
 }
 
@@ -1208,8 +1209,20 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
         arena: MemoryRegion,
         expected: &[BootPciRequester],
         config: &mut C,
+        require_bus_master_off: bool,
     ) -> Result<(), BootVtdInventoryError> {
         use BootVtdInventoryError::*;
+        let check_command = |space: &mut C, address| {
+            if require_bus_master_off {
+                let command = space.read_u32(address, 4)
+                    .filter(|value| *value != u32::MAX)
+                    .ok_or(ConfigUnavailable)?;
+                if command & (1 << 2) != 0 {
+                    return Err(BusMasterEnabled(address));
+                }
+            }
+            Ok(())
+        };
         self.check_boot_vtd_metadata(mcfg, arena)?;
         validate_boot_pci_requesters(mcfg, expected)?;
         let mut route_reads = McfgBoundedReader { mcfg, config };
@@ -1228,10 +1241,12 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
                     if identity != wanted.vendor_device {
                         return Err(RequesterMismatch);
                     }
+                    check_command(route_reads.config, address)?;
                     let unit = self.unit_for_requester(address, &mut route_reads).map_err(RouteNotVerified)?;
                     if unit.register_base != wanted.remapper {
                         return Err(RequesterMismatch);
                     }
+                    check_command(route_reads.config, address)?;
                     if route_reads.config.read_u32(address, 0).ok_or(ConfigUnavailable)? != identity {
                         return Err(RequesterMismatch);
                     }
@@ -1254,7 +1269,20 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
         arena: MemoryRegion,
         config: &mut C,
     ) -> Result<(), BootVtdInventoryError> {
-        self.check_boot_pci_requesters(policy.mcfg, arena, policy.expected, config)
+        self.check_boot_pci_requesters(policy.mcfg, arena, policy.expected, config, false)
+    }
+
+    /// Reconcile the owner-pinned census and require bus mastering off on
+    /// both sides of each route check. This is only a read-only preflight:
+    /// the caller must independently hold exclusive configuration ownership,
+    /// keep topology stable, and prove outstanding transactions have drained.
+    pub fn check_pinned_boot_pci_bus_master_off<C: PciConfigSpace, const ALLOCATIONS: usize>(
+        &self,
+        policy: &PinnedBootPciPolicy<'_, ALLOCATIONS>,
+        arena: MemoryRegion,
+        config: &mut C,
+    ) -> Result<(), BootVtdInventoryError> {
+        self.check_boot_pci_requesters(policy.mcfg, arena, policy.expected, config, true)
     }
 
     pub fn scopes(&self, unit: &DmarUnit) -> impl Iterator<Item = &DmarDeviceScope> {
@@ -2626,7 +2654,7 @@ mod tests {
             dmar.check_boot_pci_requesters(
                 &mcfg, arena, expected, &mut Census {
                     ids: [observed, extra], reads: 0, replacement,
-                },
+                }, false,
             )
         };
         let absent = Some(u32::MAX);
@@ -2656,9 +2684,63 @@ mod tests {
         let outside = DmarTopology::<1, 1>::parse(&table).unwrap();
         let mut source = Census { ids: [identity, absent], reads: 0, replacement: None };
         assert_eq!(
-            outside.check_boot_pci_requesters(&mcfg, arena, &[expected], &mut source),
+            outside.check_boot_pci_requesters(&mcfg, arena, &[expected], &mut source, false),
             Err(RouteNotVerified(DmarError::ConfigReadFailed)),
         );
+    }
+
+    #[test]
+    fn boot_bus_master_preflight_rejects_enabled_changed_or_unavailable_command() {
+        use BootVtdInventoryError::*;
+        struct Census {
+            address: DeviceAddress,
+            commands: [Option<u32>; 2],
+            command_reads: usize,
+        }
+        impl PciConfigSpace for Census {
+            fn read_u32(&mut self, address: DeviceAddress, offset: u16) -> Option<u32> {
+                if address != self.address {
+                    assert_eq!(offset, 0);
+                    return Some(u32::MAX);
+                }
+                match offset {
+                    0 => Some(0x1234_8086),
+                    4 => {
+                        let command = self.commands[self.command_reads];
+                        self.command_reads += 1;
+                        command
+                    }
+                    _ => panic!("unexpected configuration access"),
+                }
+            }
+        }
+        let mut table = dmar();
+        table[52] = 0;
+        table[64..72].copy_from_slice(&[1, 8, 0, 0, 0, 0x20, 3, 7]);
+        finalize_table(&mut table);
+        let dmar = DmarTopology::<1, 1>::parse(&table).unwrap();
+        let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
+        let arena = host_arena(0x20_0000, 256);
+        let address = DeviceAddress::new(0, 0x20, 3, 7).unwrap();
+        let expected = [BootPciRequester {
+            address,
+            vendor_device: 0x1234_8086,
+            remapper: PhysAddr::new(0xfed9_0000).unwrap(),
+        }];
+        let policy = PinnedBootPciPolicy::bind(
+            PinnedBootPciPolicy::digest(&mcfg, &expected).unwrap(), &mcfg, &expected,
+        ).unwrap();
+        for (commands, result, reads) in [
+            ([Some(0), Some(0x0010_0002)], Ok(()), 2),
+            ([Some(4), Some(0)], Err(BusMasterEnabled(address)), 1),
+            ([Some(0), Some(4)], Err(BusMasterEnabled(address)), 2),
+            ([Some(0), None], Err(ConfigUnavailable), 2),
+            ([Some(u32::MAX), Some(0)], Err(ConfigUnavailable), 1),
+        ] {
+            let mut config = Census { address, commands, command_reads: 0 };
+            assert_eq!(dmar.check_pinned_boot_pci_bus_master_off(&policy, arena, &mut config), result);
+            assert_eq!(config.command_reads, reads);
+        }
     }
 
     #[test]
