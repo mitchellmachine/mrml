@@ -1,6 +1,6 @@
 use core::sync::atomic::{Ordering, compiler_fence};
 
-use crate::{DeviceAddress, GranuleHardwareOutcome, MemoryKind, MemoryRegion, PAGE_SIZE, PhysAddr};
+use crate::{DeviceAddress, GranuleHardwareOutcome, MemoryKind, MemoryMap, MemoryRegion, PAGE_SIZE, PhysAddr};
 
 use super::{DmaIsolation, PreparedColdVtdRoot, SINGLE_REQUESTER_VTD_TABLE_PAGES};
 
@@ -687,6 +687,9 @@ pub enum BootVtdInventoryError {
     UncoveredSegment,
     ArenaOverlap,
     ApertureOverlap,
+    RegisterExtentUnavailable,
+    RegisterExtentNotMmio,
+    InvalidRegisterExtent,
     InvalidRequesterInventory,
     PolicyPinMismatch,
     ConfigUnavailable,
@@ -1046,6 +1049,59 @@ impl<const UNITS: usize, const SCOPES: usize> DmarTopology<UNITS, SCOPES> {
             return Err(BootVtdInventoryError::UncoveredSegment);
         }
         Ok(inventory)
+    }
+
+    /// Validate the entire advertised register footprint of each boot unit
+    /// before it can be considered for mapping. Layouts must come from an
+    /// independently scoped source keyed by the exact segment and base.
+    /// This check does not map, read, or authorize device registers.
+    pub fn check_boot_vtd_register_ranges<const ALLOCATIONS: usize>(
+        &self,
+        mcfg: &McfgTopology<ALLOCATIONS>,
+        arena: MemoryRegion,
+        memory: &MemoryMap<'_>,
+        mut layout: impl FnMut(u16, PhysAddr) -> Option<VtdRegisterLayout>,
+    ) -> Result<[Option<MemoryRegion>; UNITS], BootVtdInventoryError> {
+        use BootVtdInventoryError::*;
+
+        let inventory = self.boot_vtd_inventory(mcfg, arena)?;
+        let mut checked: [Option<MemoryRegion>; UNITS] = [None; UNITS];
+        for (index, unit) in inventory.units().enumerate() {
+            let pages = layout(unit.segment, unit.register_base)
+                .ok_or(RegisterExtentUnavailable)?
+                .pages();
+            let range = MemoryRegion::new(unit.register_base, pages, MemoryKind::Mmio)
+                .map_err(|_| InvalidRegisterExtent)?;
+            if range.end() > 1u64 << self.host_address_width {
+                return Err(InvalidRegisterExtent);
+            }
+            let intersects = |start, end| range.start().get() < end && start < range.end();
+            if intersects(arena.start().get(), arena.end()) {
+                return Err(ArenaOverlap);
+            }
+            if self.units().any(|peer| {
+                let base = peer.register_base.get();
+                peer.register_base != unit.register_base && intersects(base, base + PAGE_SIZE)
+            }) || checked[..index].iter().flatten().any(|prior| {
+                intersects(prior.start().get(), prior.end())
+            }) || self.reserved_regions().any(|reserved| {
+                intersects(reserved.base.get(), reserved.end_exclusive)
+            }) || mcfg.allocations().any(|allocation| {
+                let base = allocation.physical_start();
+                intersects(base, base + allocation.bytes() as u64)
+            }) {
+                return Err(ApertureOverlap);
+            }
+            if !memory.regions().iter().any(|region| {
+                region.kind() == MemoryKind::Mmio
+                    && region.start() <= range.start()
+                    && range.end() <= region.end()
+            }) {
+                return Err(RegisterExtentNotMmio);
+            }
+            checked[index] = Some(range);
+        }
+        Ok(checked)
     }
 
     fn check_boot_vtd_metadata<const ALLOCATIONS: usize>(
@@ -2668,6 +2724,51 @@ mod tests {
             let start = VirtAddr::new(address).unwrap();
             assert_eq!(BootVtdReadPlan::<2>::new(&inventory, &memory, start).unwrap_err(), PlatformMmioError::InvalidRange);
         }
+    }
+
+    #[test]
+    fn boot_register_extension_checks_every_page_and_rejects_conflicts() {
+        use BootVtdInventoryError::*;
+
+        let mcfg = McfgTopology::<1>::parse(&mcfg()).unwrap();
+        let arena = host_arena(0x20_0000, 1);
+        let mut table = routing_dmar();
+        // Make the units adjacent after the first unit's two-page extent.
+        table[82..90].copy_from_slice(&0xfed9_2000u64.to_le_bytes());
+        finalize_table(&mut table);
+        let dmar = DmarTopology::<2, 2>::parse(&table).unwrap();
+        let small = VtdRegisterLayout::from_capabilities(0x40 << 24, 0x20 << 8).unwrap();
+        let two = VtdRegisterLayout::from_capabilities(0x100 << 24, 0x20 << 8).unwrap();
+        let three = VtdRegisterLayout::from_capabilities(0x200 << 24, 0x20 << 8).unwrap();
+        let region = |base, pages, kind| MemoryRegion::new(PhysAddr::new(base).unwrap(), pages, kind).unwrap();
+        let regions = [region(0xfed9_0000, 3, MemoryKind::Mmio)];
+        let check = |topology: &DmarTopology<2, 2>, regions: &[MemoryRegion], first, second| {
+            let map = MemoryMap::new(regions).unwrap();
+            topology.check_boot_vtd_register_ranges(&mcfg, arena, &map, |segment, base| {
+                assert_eq!(segment, 0);
+                if base == topology.units().next().unwrap().register_base { first } else { second }
+            })
+        };
+        assert_eq!(check(&dmar, &regions, Some(two), Some(small)).unwrap(), [
+            Some(region(0xfed9_0000, 2, MemoryKind::Mmio)),
+            Some(region(0xfed9_2000, 1, MemoryKind::Mmio)),
+        ]);
+        assert_eq!(check(&dmar, &regions, Some(two), None), Err(RegisterExtentUnavailable));
+        assert_eq!(check(&dmar, &regions, Some(three), Some(small)), Err(ApertureOverlap));
+        let split = [
+            region(0xfed9_0000, 1, MemoryKind::Mmio),
+            region(0xfed9_1000, 1, MemoryKind::Reserved),
+            region(0xfed9_2000, 1, MemoryKind::Mmio),
+        ];
+        assert_eq!(check(&dmar, &split, Some(two), Some(small)), Err(RegisterExtentNotMmio));
+        table[56..64].copy_from_slice(&0xe1ff_f000u64.to_le_bytes());
+        finalize_table(&mut table);
+        let dmar = DmarTopology::<2, 2>::parse(&table).unwrap();
+        assert_eq!(check(&dmar, &regions, Some(two), Some(small)), Err(ApertureOverlap));
+        table[56..64].copy_from_slice(&0x1f_f000u64.to_le_bytes());
+        finalize_table(&mut table);
+        let dmar = DmarTopology::<2, 2>::parse(&table).unwrap();
+        assert_eq!(check(&dmar, &regions, Some(two), Some(small)), Err(ArenaOverlap));
     }
 
     #[test]
