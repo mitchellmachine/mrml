@@ -1,7 +1,7 @@
 use crate::{DeviceAddress, MemoryKind, MemoryMap, MemoryRegion, PAGE_SIZE, PhysAddr};
 
 use super::{
-    ActivePageTables, DmarTopology, Mapping, McfgTopology, PagePermissions, PinnedBootPciPolicy,
+    ActivePageTables, BootVtdInventory, DmarTopology, Mapping, McfgTopology, PagePermissions, PinnedBootPciPolicy,
     VirtAddr, VtdRegisterLayout, VtdRequesterRoute,
 };
 
@@ -234,6 +234,72 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
             return Err(PlatformMmioError::MappingMismatch);
         }
         for mapping in self.mappings() {
+            active
+                .verify_read_only_mmio_leaves(mapping)
+                .map_err(|_| PlatformMmioError::PageTable)?;
+        }
+        Ok(())
+    }
+}
+
+/// Read-only candidate translations for each fixed VT-d register page in
+/// a checked boot inventory. A plan maps nothing and grants no MMIO access.
+#[derive(Debug)]
+pub struct BootVtdReadPlan<const UNITS: usize> {
+    mappings: [Option<(u16, Mapping)>; UNITS],
+}
+
+impl<const UNITS: usize> BootVtdReadPlan<UNITS> {
+    pub fn new(
+        inventory: &BootVtdInventory<'_>,
+        memory: &MemoryMap<'_>,
+        virtual_start: VirtAddr,
+    ) -> Result<Self, PlatformMmioError> {
+        use PlatformMmioError::{InvalidRange, ManifestFull, OutsideFirmwareMmio};
+        let slot = virtual_start.pml4_index();
+        if slot < 256 {
+            return Err(InvalidRange);
+        }
+        let mut mappings = [None; UNITS];
+        for (index, unit) in inventory.units().enumerate() {
+            let entry = mappings.get_mut(index).ok_or(ManifestFull)?;
+            let base = unit.register_base.get();
+            let end = base.checked_add(PAGE_SIZE).ok_or(InvalidRange)?;
+            if !memory.regions().iter().any(|region| {
+                region.kind() == MemoryKind::Mmio
+                    && region.start().get() <= base
+                    && end <= region.end()
+            }) {
+                return Err(OutsideFirmwareMmio);
+            }
+            let offset = (index as u64).checked_mul(PAGE_SIZE).ok_or(InvalidRange)?;
+            let address = virtual_start.get().checked_add(offset).ok_or(InvalidRange)?;
+            let address = VirtAddr::new(address).map_err(|_| InvalidRange)?;
+            if address.pml4_index() != slot {
+                return Err(InvalidRange);
+            }
+            let mapping = Mapping::new(address, unit.register_base, 1, PagePermissions::KERNEL_MMIO_READ)
+                .map_err(|_| InvalidRange)?;
+            *entry = Some((unit.segment, mapping));
+        }
+        Ok(Self { mappings })
+    }
+
+    pub fn mappings(&self) -> impl Iterator<Item = (u16, Mapping)> + '_ {
+        self.mappings.iter().flatten().copied()
+    }
+
+    /// Verify an existing exact CPU mapping without issuing a register
+    /// access token. This checks neither live CPU cache policy nor VT-d state.
+    pub fn check_active_leaves(
+        &self,
+        active: &ActivePageTables,
+        expected_root: PhysAddr,
+    ) -> Result<(), PlatformMmioError> {
+        if active.root() != expected_root {
+            return Err(PlatformMmioError::MappingMismatch);
+        }
+        for (_, mapping) in self.mappings() {
             active
                 .verify_read_only_mmio_leaves(mapping)
                 .map_err(|_| PlatformMmioError::PageTable)?;
