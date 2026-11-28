@@ -82,6 +82,35 @@ impl<const MAX_CONSTANTS: usize> ConstantResolver for ConstantTable<'_, MAX_CONS
     }
 }
 
+struct ModuleConstantResolver<
+    'module,
+    'source,
+    const MAX_CONSTANTS: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+> {
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    table: &'module ConstantTable<'source, MAX_CONSTANTS>,
+}
+
+impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
+    ConstantResolver for ModuleConstantResolver<'_, '_, MAX_CONSTANTS, MAX_ITEMS, MAX_PARAMETERS>
+{
+    fn resolve(&self, name: &str) -> Option<u128> {
+        self.table.resolve(self.module.value_name(name)?)
+    }
+
+    fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
+        self.table.resolve_type(self.module.value_name(name)?)
+    }
+
+    fn resolves_bool(&self, name: &str) -> bool {
+        self.module
+            .value_name(name)
+            .is_some_and(|name| self.table.resolves_bool(name))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SemanticErrorKind {
     DuplicateDefinition,
@@ -166,6 +195,10 @@ pub fn analyze_constants<
                 span: constant.name_span,
             });
         }
+        let values = ModuleConstantResolver {
+            module,
+            table: &table,
+        };
         if constant.ty.text == "bool" {
             let tree = constant
                 .parse_initializer::<MAX_EXPRESSION_NODES>()
@@ -197,7 +230,7 @@ pub fn analyze_constants<
                     span: constant.initializer_span,
                 })?
             } else {
-                evaluate_boolean_constant(&tree, tree.root(), &table, 0).map_err(|error| {
+                evaluate_boolean_constant(&tree, tree.root(), &values, 0).map_err(|error| {
                     SemanticError {
                         kind: SemanticErrorKind::Execution(error),
                         span: constant.initializer_span,
@@ -268,7 +301,7 @@ pub fn analyze_constants<
         let value = if let Some(value) = call_value {
             value
         } else if integer_type.is_signed() {
-            evaluate_signed_integer(&tree, tree.root(), integer_type, target, &table, 0).map_err(
+            evaluate_signed_integer(&tree, tree.root(), integer_type, target, &values, 0).map_err(
                 |error| SemanticError {
                     kind: if error == ExecutionError::Arithmetic(ConstEvalError::Overflow) {
                         SemanticErrorKind::ConstantOutOfRange
@@ -292,7 +325,7 @@ pub fn analyze_constants<
             })?;
             program
                 .execute_with_expected_integer::<_, MAX_CONSTANT_STACK_VALUES>(
-                    &table,
+                    &values,
                     Some(integer_type),
                 )
                 .map_err(|error| SemanticError {
