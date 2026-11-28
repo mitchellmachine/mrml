@@ -119,6 +119,8 @@ pub enum SemanticErrorKind {
     CyclicConstant,
     UnresolvedConstantName,
     ExpectedBooleanOperand,
+    ConditionalConstantTypeMismatch,
+    ConditionalConstantResultTypeMismatch,
     TooManyConstants,
     UnsupportedConstantType,
     ConstantOutOfRange,
@@ -267,6 +269,7 @@ fn check_scalar_const_dependencies<
     tree: &ExpressionTree<'source, MAX_EXPRESSION_NODES>,
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     table: &ConstantTable<'source, MAX_CONSTANTS>,
+    result_type: ScalarConstantType,
 ) -> Result<Option<&'source str>, SemanticError> {
     let mut pending = None;
     let mut unresolved = None;
@@ -321,60 +324,167 @@ fn check_scalar_const_dependencies<
             span,
         });
     }
-    check_scalar_logical_operands(tree, &ModuleBooleanTypes { module })?;
+    check_scalar_constant_types(tree, module, result_type)?;
     Ok(pending)
 }
 
-struct ModuleBooleanTypes<'module, 'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> {
-    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ScalarConstantType {
+    Integer(Option<crate::IntegerType>),
+    Bool,
+    Char,
 }
 
-impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ConstantResolver
-    for ModuleBooleanTypes<'_, '_, MAX_ITEMS, MAX_PARAMETERS>
-{
-    fn resolve(&self, _: &str) -> Option<u128> {
-        None
+impl ScalarConstantType {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "bool" => Some(Self::Bool),
+            "char" => Some(Self::Char),
+            _ => crate::IntegerType::from_name(name).map(|ty| Self::Integer(Some(ty))),
+        }
     }
 
-    fn resolves_bool(&self, name: &str) -> bool {
-        matches!(
-            self.module.value_name(name).and_then(|name| self.module.value_item(name)),
-            Some(Item::Const(constant) | Item::Static(constant)) if constant.ty.text == "bool"
-        )
-    }
-
-    fn call_resolves_bool(&self, name: &str, _: usize) -> bool {
-        matches!(
-            self.module.value_name(name).and_then(|name| self.module.value_item(name)),
-            Some(Item::Function(function))
-                if function.return_type.is_some_and(|ty| ty.text == "bool")
-        )
+    fn common_type(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Integer(None), ty @ Self::Integer(_))
+            | (ty @ Self::Integer(_), Self::Integer(None)) => Some(ty),
+            (left, right) if left == right => Some(left),
+            _ => None,
+        }
     }
 }
 
-fn check_scalar_logical_operands<R: ConstantResolver, const MAX_NODES: usize>(
+fn check_scalar_constant_types<
+    const MAX_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
     tree: &ExpressionTree<'_, MAX_NODES>,
-    types: &R,
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    result_type: ScalarConstantType,
 ) -> Result<(), SemanticError> {
-    for expression in tree.nodes().iter().flatten() {
-        let ExprKind::Binary {
-            operator: BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr,
-            left,
-            right,
-        } = expression.kind
-        else {
+    use crate::IntegerType;
+
+    let declaration = |name| {
+        module
+            .value_name(name)
+            .and_then(|name| module.value_item(name))
+    };
+    // In this scalar subset, the parser appends parents after their operands.
+    let mut types = [None; MAX_NODES];
+    for (index, expression) in tree.nodes().iter().enumerate() {
+        let Some(expression) = expression else {
             continue;
         };
-        for operand in [left, right] {
-            if !tree.is_boolean_expression_with_resolver(operand, 0, types) {
-                return Err(SemanticError {
-                    kind: SemanticErrorKind::ExpectedBooleanOperand,
-                    span: tree
-                        .expression(operand)
-                        .map_or(expression.span, |node| node.span),
-                });
+        let type_of = |id: ExprId| types.get(id.index()).copied().flatten();
+        let operand_span = |id| {
+            tree.expression(id)
+                .map_or(expression.span, |operand| operand.span)
+        };
+        let inferred = match expression.kind {
+            ExprKind::Identifier(name) => match declaration(name) {
+                Some(Item::Const(constant) | Item::Static(constant)) => {
+                    ScalarConstantType::from_name(constant.ty.text)
+                }
+                _ => None,
+            },
+            ExprKind::Call { callee, .. } => match declaration(callee) {
+                Some(Item::Function(function)) => function
+                    .return_type
+                    .and_then(|ty| ScalarConstantType::from_name(ty.text)),
+                _ => None,
+            },
+            ExprKind::Integer(literal) => Some(ScalarConstantType::Integer(
+                literal.suffix.and_then(IntegerType::from_name),
+            )),
+            ExprKind::Bool(_) => Some(ScalarConstantType::Bool),
+            ExprKind::Char(_) => Some(ScalarConstantType::Char),
+            ExprKind::ByteChar(_) => Some(ScalarConstantType::Integer(Some(IntegerType::U8))),
+            ExprKind::IntegerAssociatedConstant {
+                integer_type,
+                constant,
+            } => {
+                let ty = match constant {
+                    crate::expression::IntegerAssociatedConstant::Bits => IntegerType::U32,
+                    _ => integer_type,
+                };
+                Some(ScalarConstantType::Integer(Some(ty)))
             }
+            ExprKind::Unary { operator, operand } => type_of(operand).filter(|ty| {
+                matches!(ty, ScalarConstantType::Integer(_))
+                    || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
+            }),
+            ExprKind::Cast {
+                target: crate::CastType::Integer(ty),
+                ..
+            } => Some(ScalarConstantType::Integer(Some(ty))),
+            ExprKind::Binary {
+                operator,
+                left,
+                right,
+            } => match operator {
+                BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr => {
+                    for operand in [left, right] {
+                        if type_of(operand) != Some(ScalarConstantType::Bool) {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::ExpectedBooleanOperand,
+                                span: operand_span(operand),
+                            });
+                        }
+                    }
+                    Some(ScalarConstantType::Bool)
+                }
+                BinaryOperator::Equal
+                | BinaryOperator::NotEqual
+                | BinaryOperator::Less
+                | BinaryOperator::LessEqual
+                | BinaryOperator::Greater
+                | BinaryOperator::GreaterEqual => Some(ScalarConstantType::Bool),
+                BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
+                    type_of(left).filter(|ty| matches!(ty, ScalarConstantType::Integer(_)))
+                }
+                _ => {
+                    let common_type = type_of(left)
+                        .zip(type_of(right))
+                        .and_then(|(left, right)| left.common_type(right));
+                    common_type.filter(|ty| {
+                        matches!(ty, ScalarConstantType::Integer(_))
+                            || (*ty == ScalarConstantType::Bool
+                                && matches!(
+                                    operator,
+                                    BinaryOperator::BitAnd
+                                        | BinaryOperator::BitOr
+                                        | BinaryOperator::BitXor
+                                ))
+                    })
+                }
+            },
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let arms = type_of(then_branch).zip(type_of(else_branch));
+                match arms {
+                    Some((left, right)) => Some(left.common_type(right).ok_or(SemanticError {
+                        kind: SemanticErrorKind::ConditionalConstantTypeMismatch,
+                        span: operand_span(else_branch),
+                    })?),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        if index == tree.root().index()
+            && matches!(expression.kind, ExprKind::If { .. })
+            && inferred.is_some_and(|ty| ty.common_type(result_type).is_none())
+        {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::ConditionalConstantResultTypeMismatch,
+                span: expression.span,
+            });
         }
+        types[index] = inferred;
     }
     Ok(())
 }
@@ -417,12 +527,19 @@ fn evaluate_module_constant<
             },
         })?;
     if allow_deferral
-        && let Some(dependency) =
-            check_scalar_const_dependencies(&tree, module, table).map_err(|mut error| {
-                error.span.start += constant.initializer_span.start;
-                error.span.end += constant.initializer_span.start;
-                error
-            })?
+        && let Some(dependency) = check_scalar_const_dependencies(
+            &tree,
+            module,
+            table,
+            integer_type.map_or(ScalarConstantType::Bool, |ty| {
+                ScalarConstantType::Integer(Some(ty))
+            }),
+        )
+        .map_err(|mut error| {
+            error.span.start += constant.initializer_span.start;
+            error.span.end += constant.initializer_span.start;
+            error
+        })?
     {
         return Ok(ModuleConstantEvaluation::Awaiting(dependency));
     }
