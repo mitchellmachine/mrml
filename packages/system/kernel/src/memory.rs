@@ -25,6 +25,7 @@ pub enum MemoryKind {
     Acpi,
     Reserved,
     BootDma,
+    BootHostTables,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
