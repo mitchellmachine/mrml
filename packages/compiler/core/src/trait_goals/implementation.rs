@@ -639,21 +639,33 @@ impl<'source> SourceTraitImplementationTable<'source> {
             generic_associated_types: GenericTraitAssociatedTypeDatabase::EMPTY,
         };
         let mut slots = table.scalar_aliases.iter_mut();
-        for item in module.items().iter().flatten() {
-            let Item::TypeAlias(alias) = item else {
-                continue;
+        for (item_index, item) in module.items().iter().enumerate() {
+            let (name, name_span, target, target_span) = match item {
+                Some(Item::TypeAlias(alias)) => {
+                    (alias.name, alias.name_span, alias.target.text, alias.target.span)
+                }
+                Some(Item::UseAlias(alias)) => {
+                    let target = module
+                        .import_targets(item_index)
+                        .scalar_type
+                        .and_then(|name| module.scalar_type_alias(name));
+                    let Some(target) = target else {
+                        continue;
+                    };
+                    (alias.name, alias.name_span, target.target.text, alias.target_span)
+                }
+                _ => continue,
             };
-            let target =
-                crate::semantics::resolve_module_scalar_type_name(module, alias.target.text)
-                    .map_err(|_| SourceTraitImplementationError {
-                        kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
-                        span: alias.target.span,
-                    })?;
+            let target = crate::semantics::resolve_module_scalar_type_name(module, target)
+                .map_err(|_| SourceTraitImplementationError {
+                    kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
+                    span: target_span,
+                })?;
             let slot = slots.next().ok_or(SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::TooManyTypes,
-                span: alias.name_span,
+                span: name_span,
             })?;
-            *slot = Some((alias.name, target));
+            *slot = Some((name, target));
         }
         for item in module.items().iter().flatten() {
             match item {

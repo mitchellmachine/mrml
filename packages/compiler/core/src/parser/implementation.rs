@@ -1210,6 +1210,11 @@ pub struct TypeAlias<'source> {
     pub target: TypeRef<'source>,
 }
 
+pub(crate) fn is_primitive_type_name(name: &str) -> bool {
+    matches!(name, "bool" | "char" | "str" | "f16" | "f32" | "f64" | "f128")
+        || crate::IntegerType::from_name(name).is_some()
+}
+
 pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
     let mut tokens = Lexer::new(text);
     let first = tokens.next_token().ok()??;
@@ -1240,9 +1245,16 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
     TraitImplementation(TraitImplementation<'source>),
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ImportTargets<'source> {
+    pub(crate) value: Option<&'source str>,
+    pub(crate) scalar_type: Option<&'source str>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> {
     items: [Option<Item<'source, MAX_PARAMETERS>>; MAX_ITEMS],
+    import_targets: [ImportTargets<'source>; MAX_ITEMS],
     item_count: usize,
 }
 
@@ -1269,6 +1281,70 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         })
     }
 
+    pub(crate) fn import_targets(&self, item_index: usize) -> ImportTargets<'source> {
+        self.import_targets[item_index]
+    }
+
+    fn imported_name(
+        &self,
+        name: &str,
+        target: impl Fn(ImportTargets<'source>) -> Option<&'source str>,
+    ) -> Option<&'source str> {
+        self.items()
+            .iter()
+            .zip(self.import_targets.iter().copied())
+            .find_map(|(item, targets)| match item {
+                Some(Item::UseAlias(alias)) if alias.name == name => target(targets),
+                _ => None,
+            })
+    }
+
+    fn declared_scalar_type_alias(&self, name: &str) -> Option<&TypeAlias<'source>> {
+        self.items().iter().flatten().find_map(|item| match item {
+            Item::TypeAlias(alias) if alias.name == name => Some(alias),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn scalar_type_alias(&self, name: &str) -> Option<&TypeAlias<'source>> {
+        self.declared_scalar_type_alias(name).or_else(|| {
+            let name = self.imported_name(name, |targets| targets.scalar_type)?;
+            self.declared_scalar_type_alias(name)
+        })
+    }
+
+    fn resolve_import_targets(&mut self) {
+        // Each pass can resolve at least one more link in a forward import chain.
+        for _ in 0..self.item_count {
+            let mut changed = false;
+            for index in 0..self.item_count {
+                let Some(Item::UseAlias(alias)) = self.items[index] else {
+                    continue;
+                };
+                let previous = self.import_targets[index];
+                let current = ImportTargets {
+                    value: previous.value.or_else(|| {
+                        self.declares_value(alias.target)
+                            .then_some(alias.target)
+                            .or_else(|| self.imported_name(alias.target, |targets| targets.value))
+                    }),
+                    scalar_type: previous.scalar_type.or_else(|| {
+                        self.declared_scalar_type_alias(alias.target)
+                            .map(|declaration| declaration.name)
+                            .or_else(|| {
+                                self.imported_name(alias.target, |targets| targets.scalar_type)
+                            })
+                    }),
+                };
+                changed |= current != previous;
+                self.import_targets[index] = current;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     pub(crate) fn value_name<'name>(&'name self, mut name: &'name str) -> Option<&'name str> {
         if name.contains("::") {
             let mut tokens = Lexer::new(name);
@@ -1284,6 +1360,13 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             }
             name = member.text;
         }
+        if self.declares_value(name) {
+            return Some(name);
+        }
+        if let Some(target) = self.imported_name(name, |targets| targets.value) {
+            return Some(target);
+        }
+        // Retain the unresolved path for missing-target and cycle diagnostics.
         for _ in 0..=self.item_count {
             let Some(target) = self.items().iter().flatten().find_map(|item| match item {
                 Item::UseAlias(alias) if alias.name == name => Some(alias.target),
@@ -3967,11 +4050,7 @@ impl<'source> Parser<'source> {
 
     fn type_alias(&mut self) -> Result<TypeAlias<'source>, ParseError> {
         let name = self.value_identifier()?;
-        if matches!(
-            name.text,
-            "_" | "bool" | "char" | "str" | "f16" | "f32" | "f64" | "f128"
-        ) || crate::IntegerType::from_name(name.text).is_some()
-        {
+        if name.text == "_" || is_primitive_type_name(name.text) {
             return Err(self.error(ParseErrorKind::UnsupportedScalarTypeAlias, Some(name)));
         }
         if self.take_text("=")?.is_none() {
@@ -4634,6 +4713,7 @@ impl<'source> Parser<'source> {
         self.crate_attributes()?;
         let mut module = Module {
             items: [None; MAX_ITEMS],
+            import_targets: [ImportTargets::default(); MAX_ITEMS],
             item_count: 0,
         };
         while self.peek()?.is_some() {
@@ -4866,6 +4946,7 @@ impl<'source> Parser<'source> {
             module.items[module.item_count] = Some(item);
             module.item_count += 1;
         }
+        module.resolve_import_targets();
         Ok(module)
     }
 }

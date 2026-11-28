@@ -258,7 +258,10 @@ impl CompileError {
                 "constant result must match the declared integer type. Use an explicit cast to convert it"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
-                "import target is not a local function, constant, or static"
+                "expected a local function, constant, static, or scalar type alias as import target"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::PrimitiveTypeImportShadow) => {
+                "importing a scalar type under a primitive type name is unsupported"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicImport) => {
                 "cycle in local import aliases"
@@ -836,6 +839,67 @@ mod tests {
         ] {
             let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
             assert_eq!(error.kind, CompileErrorKind::Semantic(kind));
+        }
+    }
+
+    #[test]
+    fn scalar_type_imports_resolve_independently_of_values() {
+        macro_rules! with_export {
+            ($declarations:literal $(,)?) => {
+                concat!(
+                    $declarations,
+                    " #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT as i32 }",
+                )
+            };
+        }
+        let sources = [
+            with_export!(
+                "use crate::Middle as Final; use self::Origin as Middle; type Origin = u16; \
+                const RESULT: self::Final = 42;",
+            ),
+            with_export!(
+                "type Origin = u16; const Origin: u16 = 42; use self::Origin as Word; \
+                const RESULT: Word = Word;",
+            ),
+            with_export!(
+                "type Origin = u16; const BASE: u16 = 42; \
+                use self::BASE as Word; use crate::Origin as Word; \
+                const RESULT: Word = Word;",
+            ),
+            with_export!(
+                "type Origin = u16; use crate::Origin as Word; const Word: u16 = 42; \
+                const RESULT: Word = Word;",
+            ),
+            with_export!("type r#type = u16; use crate::r#type as Word; const RESULT: self::Word = 42;"),
+        ];
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let direct = compile(with_export!("const RESULT: u16 = 42;"), "answer", format).unwrap();
+            for source in sources {
+                let actual = compile(source, "answer", format).unwrap();
+                assert_eq!(actual.bytes(), direct.bytes(), "{source}");
+            }
+        }
+        for (source, kind, token) in [
+            (
+                with_export!("type Origin = u16; type Word = u32; use self::Origin as Word;"),
+                SemanticErrorKind::DuplicateDefinition,
+                "Word",
+            ),
+            (
+                with_export!("use self::u16 as Word;"),
+                SemanticErrorKind::UnknownUseTarget,
+                "u16",
+            ),
+            (
+                with_export!("type Origin = u16; use self::Origin as u8;"),
+                SemanticErrorKind::PrimitiveTypeImportShadow,
+                "u8",
+            ),
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Semantic(kind), "{source}");
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], token);
         }
     }
 
