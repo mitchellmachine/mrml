@@ -235,6 +235,15 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::InlineOnNakedFunction) => {
                 "`#[inline]` is incompatible with `#[unsafe(naked)]`"
             }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidExportName) => {
+                "expected `export_name = \"name\"` with a nonempty raw or unescaped string"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExportNameRequiresFunction) => {
+                "`export_name` requires a supported function declaration"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ConflictingExportName) => {
+                "conflicting export name attributes"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedIdentifier) => "expected an identifier",
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
@@ -369,6 +378,33 @@ pub fn compile_source_function_with_options<
     target: TargetLayout,
     options: CodegenOptions,
 ) -> Result<ObjectFile<MAX_OBJECT_BYTES>, CompileError> {
+    compile_source_function_with_symbol::<
+        MAX_OBJECT_BYTES,
+        MAX_CODE_BYTES,
+        MAX_ITEMS,
+        MAX_PARAMETERS,
+        MAX_CONSTANTS,
+        MAX_EXPRESSION_NODES,
+    >(source, function_name, format, target, options)
+    .map(|(object, _)| object)
+}
+
+/// Compiles the selected Rust function and returns its emitted object symbol.
+pub fn compile_source_function_with_symbol<
+    'source,
+    const MAX_OBJECT_BYTES: usize,
+    const MAX_CODE_BYTES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    source: &'source str,
+    function_name: &str,
+    format: ObjectFormat,
+    target: TargetLayout,
+    options: CodegenOptions,
+) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
     let module = Parser::new(source)
         .parse_module::<MAX_ITEMS, MAX_PARAMETERS>()
         .map_err(|error| CompileError {
@@ -422,6 +458,7 @@ pub fn compile_source_function_with_options<
         constants: &constants,
         target,
     };
+    let symbol = function.object_symbol();
     let object = if function.naked {
         let mut relocations = [X86_64PcRelativeRelocation {
             offset: 0,
@@ -450,15 +487,15 @@ pub fn compile_source_function_with_options<
             relocation_count += 1;
         }
         match (format, relocation_count) {
-            (ObjectFormat::Elf64, 0) => emit_elf64_x86_64(function.name, &output.code),
-            (ObjectFormat::Coff, 0) => emit_x86_64_coff(function.name, &output.code),
+            (ObjectFormat::Elf64, 0) => emit_elf64_x86_64(symbol, &output.code),
+            (ObjectFormat::Coff, 0) => emit_x86_64_coff(symbol, &output.code),
             (ObjectFormat::Elf64, count) => emit_elf64_x86_64_with_relocations(
-                function.name,
+                symbol,
                 &output.code,
                 &relocations[..count],
             ),
             (ObjectFormat::Coff, count) => emit_x86_64_coff_with_relocations(
-                function.name,
+                symbol,
                 &output.code,
                 &relocations[..count],
             ),
@@ -488,26 +525,27 @@ pub fn compile_source_function_with_options<
         }
         let relocation_count = output.readonly_relocations().len();
         match (format, relocation_count) {
-            (ObjectFormat::Elf64, 0) => emit_elf64_x86_64(function.name, &output.code),
-            (ObjectFormat::Coff, 0) => emit_x86_64_coff(function.name, &output.code),
+            (ObjectFormat::Elf64, 0) => emit_elf64_x86_64(symbol, &output.code),
+            (ObjectFormat::Coff, 0) => emit_x86_64_coff(symbol, &output.code),
             (ObjectFormat::Elf64, count) => emit_elf64_x86_64_with_readonly_data(
-                function.name,
+                symbol,
                 &output.code,
                 output.readonly_data(),
                 &relocations[..count],
             ),
             (ObjectFormat::Coff, count) => emit_x86_64_coff_with_readonly_data(
-                function.name,
+                symbol,
                 &output.code,
                 output.readonly_data(),
                 &relocations[..count],
             ),
         }
     };
-    object.map_err(|error| CompileError {
+    let object = object.map_err(|error| CompileError {
         kind: CompileErrorKind::Object(error),
         span: Some(function.name_span),
-    })
+    })?;
+    Ok((object, symbol))
 }
 
 #[cfg(test)]
@@ -629,6 +667,38 @@ mod tests {
             for source in [BARE, MODES] {
                 let actual = compile(source, "answer", format).unwrap();
                 assert_eq!(actual.bytes(), expected.bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_export_names_select_the_object_symbol() {
+        const CONTROL: &str =
+            "#[unsafe(no_mangle)] pub extern \"C\" fn ordinary_answer() -> i32 { 42 }";
+        const PUBLIC: &str =
+            "#[unsafe(export_name = \"ordinary_answer\")] pub extern \"C\" fn source() -> i32 { 42 }";
+        const PRIVATE: &str = r##"
+            #[unsafe(export_name = r#"ordinary_answer"#)]
+            extern "C" fn source() -> i32 { 42 }
+        "##;
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let control = compile(CONTROL, "ordinary_answer", format).unwrap();
+            for source in [PUBLIC, PRIVATE] {
+                let (object, symbol) =
+                    compile_source_function_with_symbol::<1024, 256, 8, 4, 8, 32>(
+                        source,
+                        "source",
+                        format,
+                        TargetLayout::X86_64,
+                        CodegenOptions::CHECKED,
+                    )
+                    .unwrap();
+                assert_eq!(symbol, "ordinary_answer");
+                assert_eq!(object.bytes(), control.bytes());
+                assert_eq!(
+                    compile(source, symbol, format).unwrap_err().kind,
+                    CompileErrorKind::FunctionNotFound
+                );
             }
         }
     }
