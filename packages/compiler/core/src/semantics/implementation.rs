@@ -398,6 +398,18 @@ pub fn analyze_constants<
         table.constants[..table.count]
             .sort_unstable_by_key(|constant| constant.map(|constant| constant.span.start));
     }
+    let lookup = |name: &str| table.resolve(name);
+    for item in module.items().iter().flatten() {
+        let Item::Struct(declaration) = item else { continue };
+        for field in declaration.fields().iter().flatten() {
+            resolve_layout_leaf(module, field.ty.text, target, Some(&lookup)).map_err(|_| {
+                SemanticError {
+                    kind: SemanticErrorKind::UnsupportedStructFieldType,
+                    span: field.ty.span,
+                }
+            })?;
+        }
+    }
     Ok(table)
 }
 
@@ -582,9 +594,8 @@ fn resolve_layout_leaf<
         match resolved {
             ResolvedSourceType::Array { shape, .. } => {
                 shape
-                    .byte_size(0, target.pointer_bits(), |name| {
-                        let name = module_array_length_name(module, name)?;
-                        constants.map_or(Some(0), |lookup| lookup(name))
+                    .byte_size(0, target.pointer_bits(), |text| {
+                        resolve_array_length(module, text, target.pointer_bits(), constants)
                     })
                     .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
                 name = shape.element;
@@ -634,6 +645,74 @@ fn module_array_length_name<'source, const MAX_ITEMS: usize, const MAX_PARAMETER
         .then_some(constant.name)
 }
 
+struct ArrayLengthValues<'a>(&'a dyn Fn(&str) -> Option<u128>);
+
+impl ConstantResolver for ArrayLengthValues<'_> {
+    fn resolve(&self, name: &str) -> Option<u128> {
+        (self.0)(name)
+    }
+
+    fn resolve_type(&self, _name: &str) -> Option<crate::IntegerType> {
+        Some(crate::IntegerType::Usize)
+    }
+}
+
+fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    text: &str,
+    pointer_bits: u8,
+    constants: Option<&dyn Fn(&str) -> Option<u128>>,
+) -> Option<u128> {
+    if let Some((name, _)) = crate::parser::flat_type_name(text) {
+        let name = module_array_length_name(module, name)?;
+        return constants.map_or(Some(0), |lookup| lookup(name));
+    }
+    let expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
+        .parse()
+        .ok()?;
+    let mut uses_named_values = false;
+    let mut negates = false;
+    for node in expression.nodes().iter().flatten() {
+        match node.kind {
+            ExprKind::Identifier(name) => {
+                module_array_length_name(module, name)?;
+                uses_named_values = true;
+            }
+            ExprKind::Unary { operator: UnaryOperator::Negate, .. } => negates = true,
+            ExprKind::Integer(_)
+            | ExprKind::IntegerAssociatedConstant { .. }
+            | ExprKind::Unary { operator: UnaryOperator::Not, .. }
+            | ExprKind::Binary { .. } => {}
+            _ => return None,
+        }
+    }
+    let length_type = crate::IntegerType::Usize;
+    if uses_named_values {
+        let expected = ScalarConstantType::Integer(Some(length_type));
+        let inferred = check_scalar_constant_types(&expression, module, expected).ok()?;
+        if negates || inferred.is_some_and(|inferred| inferred.common_type(expected).is_none()) {
+            return None;
+        }
+        if constants.is_none() {
+            return Some(0);
+        }
+    }
+    let lookup = |name: &str| {
+        let lookup = constants?;
+        lookup(module_array_length_name(module, name)?)
+    };
+    lower_expression_with_expected_integer::<
+        MAX_CONSTANT_IR_INSTRUCTIONS,
+        MAX_CONST_FUNCTION_EXPRESSION_NODES,
+    >(&expression, pointer_bits, Some(length_type))
+    .ok()?
+    .execute_with_declared_integer::<_, MAX_CONSTANT_STACK_VALUES>(
+        &ArrayLengthValues(&lookup),
+        length_type,
+    )
+    .ok()
+}
+
 fn array_layout_byte_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     shape: crate::parser::FixedArrayType<'_>,
@@ -641,8 +720,8 @@ fn array_layout_byte_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     pointer_bits: u8,
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<u128> {
-    shape.byte_size(element_size, pointer_bits, |name| {
-        constants(module_array_length_name(module, name)?)
+    shape.byte_size(element_size, pointer_bits, |text| {
+        resolve_array_length(module, text, pointer_bits, Some(constants))
     })
 }
 
@@ -954,7 +1033,7 @@ fn check_scalar_const_dependencies<
     const MAX_ITEMS: usize,
     const MAX_PARAMETERS: usize,
 >(
-    tree: &ExpressionTree<'source, MAX_EXPRESSION_NODES>,
+    tree: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     table: &ConstantTable<'source, MAX_CONSTANTS>,
     result_type: ScalarConstantType,
@@ -998,7 +1077,7 @@ fn check_scalar_const_dependencies<
             span,
         });
     }
-    check_scalar_constant_types(tree, module, result_type)?;
+    let _ = check_scalar_constant_types(tree, module, result_type)?;
     Ok(pending.or_else(|| unavailable_scalar_const_helper_dependency(tree, module, table)))
 }
 
@@ -1010,7 +1089,7 @@ fn scan_scalar_const_references<
     const MAX_ITEMS: usize,
     const MAX_PARAMETERS: usize,
 >(
-    tree: &ExpressionTree<'source, MAX_NODES>,
+    tree: &ExpressionTree<'_, MAX_NODES>,
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     table: &ConstantTable<'source, MAX_CONSTANTS>,
     is_local: impl Fn(&str) -> bool,
@@ -1058,7 +1137,7 @@ fn unavailable_scalar_const_helper_dependency<
     const MAX_ITEMS: usize,
     const MAX_PARAMETERS: usize,
 >(
-    tree: &ExpressionTree<'source, MAX_NODES>,
+    tree: &ExpressionTree<'_, MAX_NODES>,
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     table: &ConstantTable<'source, MAX_CONSTANTS>,
 ) -> Option<&'source str> {
@@ -1233,7 +1312,7 @@ fn check_scalar_constant_types<
     tree: &ExpressionTree<'_, MAX_NODES>,
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     result_type: ScalarConstantType,
-) -> Result<(), SemanticError> {
+) -> Result<Option<ScalarConstantType>, SemanticError> {
     use crate::IntegerType;
 
     let declaration = |name| {
@@ -1366,7 +1445,7 @@ fn check_scalar_constant_types<
         }
         types[index] = inferred;
     }
-    Ok(())
+    Ok(types[tree.root().index()])
 }
 
 enum ModuleConstantEvaluation<'source> {
@@ -1461,8 +1540,11 @@ fn evaluate_module_constant<
         }
     })?;
     let integer_type = crate::IntegerType::from_name(ty);
-    let mut tree = constant
-        .parse_initializer::<MAX_EXPRESSION_NODES>()
+    let cast_types = |name: &str| {
+        resolve_module_scalar_type_name(module, name).ok().and_then(crate::IntegerType::from_name)
+    };
+    let mut tree = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(constant.initializer)
+        .parse_module_initializer(Some(&cast_types))
         .map_err(|error| SemanticError {
             kind: SemanticErrorKind::Expression(error.kind),
             span: Span {

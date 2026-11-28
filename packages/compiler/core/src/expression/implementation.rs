@@ -2261,6 +2261,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     range_validation_count: usize,
     source_len: usize,
     enum_variant_paths: bool,
+    integer_cast_types: Option<&'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync)>,
 }
 
 impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
@@ -2274,13 +2275,16 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             range_validation_count: 0,
             source_len: source.len(),
             enum_variant_paths: false,
+            integer_cast_types: None,
         }
     }
 
     pub(crate) fn parse_module_initializer(
         mut self,
+        integer_cast_types: Option<&'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync)>,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
         self.enum_variant_paths = true;
+        self.integer_cast_types = integer_cast_types;
         self.parse()
     }
 
@@ -2524,29 +2528,32 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
 
     fn array_layout_length(&mut self) -> Result<(Option<u128>, Token<'source>), ExpressionError> {
         self.expect_layout_token(";")?;
-        let token = self
-            .take()?
-            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, None))?;
-        let value = if token.kind == TokenKind::Integer {
-            let length = decode_integer(token)?;
+        let first = self.take()?;
+        let first = first
+            .filter(|token| !matches!(token.kind, TokenKind::OpenBracket | TokenKind::CloseBracket))
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, first))?;
+        if first.kind == TokenKind::Integer
+            && self.peek()?.is_some_and(|token| token.kind == TokenKind::CloseBracket)
+        {
+            let length = decode_integer(first)?;
             if length.suffix.is_some_and(|suffix| suffix != "usize") {
-                return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
+                return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(first)));
             }
-            Some(length.value)
-        } else if matches!(token.text, "crate" | "self") {
-            self.expect_layout_token("::")?;
-            let member = self.take()?;
-            if !member
-                .and_then(Token::value_identifier)
-                .is_some_and(|name| name.text != "_")
-            {
-                return Err(self.error(ExpressionErrorKind::ExpectedExpression, member));
+            return Ok((Some(length.value), self.expect_layout_token("]")?));
+        }
+
+        loop {
+            let token = self
+                .take()?
+                .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, None))?;
+            match token.kind {
+                TokenKind::CloseBracket => return Ok((None, token)),
+                TokenKind::OpenBracket => {
+                    return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
+                }
+                _ => {}
             }
-            None
-        } else {
-            return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(token)));
-        };
-        Ok((value, self.expect_layout_token("]")?))
+        }
     }
 
     fn array_layout_operand(
@@ -2574,8 +2581,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             self.expect_layout_token(")")?;
         } else if element.text == "*" {
             self.layout_pointer_type(element, nesting + 1)?;
+        } else if matches!(element.text, "fn" | "unsafe" | "extern") {
+            self.layout_function_pointer_type(element)?;
         } else {
-            self.layout_type_name(element)?;
+            self.flat_type_ref(element)?;
         }
         let (mut length, mut close) = self.array_layout_length()?;
         for _ in 1..dimensions {
@@ -2603,7 +2612,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         Ok((TypeLayoutOperand::Named(crate::TypeRef { text, span }), span))
     }
 
-    fn layout_type_name(
+    fn flat_type_ref(
         &mut self,
         first: Token<'source>,
     ) -> Result<crate::TypeRef<'source>, ExpressionError> {
@@ -2656,7 +2665,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let end = match first.kind {
             TokenKind::OpenParen => self.expect_layout_token(")")?.span.end,
             TokenKind::OpenBracket => self.array_layout_operand(first, nesting + 1)?.1.end,
-            _ => self.layout_type_name(first)?.span.end,
+            _ => self.flat_type_ref(first)?.span.end,
         };
         let span = Span { start: star.span.start, end };
         let text = self.lexer.source_text(span).ok_or(ExpressionError {
@@ -2673,7 +2682,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let mut end = first.span.end;
         let mut parentheses = 0usize;
         while let Some(token) = self.peek()? {
-            if parentheses == 0 && (token.text == ">" || token.kind == TokenKind::Comma) {
+            if parentheses == 0
+                && (token.text == ">" || matches!(token.kind, TokenKind::Comma | TokenKind::Semicolon))
+            {
                 break;
             }
             match token.kind {
@@ -2736,7 +2747,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         };
         let first = self.take()?;
         let first = first.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, first))?;
-        let ty = self.layout_type_name(first)?;
+        let ty = self.flat_type_ref(first)?;
         self.expect_layout_token(",")?;
         let field = self.offset_field_token()?;
         let mut fields = field.span;
@@ -2808,7 +2819,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                         Some(integer_type) => {
                             TypeLayoutOperand::Integer(integer_type, IntegerAssociatedConstant::SizeOf)
                         }
-                        None => TypeLayoutOperand::Named(self.layout_type_name(token)?),
+                        None => TypeLayoutOperand::Named(self.flat_type_ref(token)?),
                     },
                 }
             }
@@ -7005,11 +7016,20 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             };
             let (target, end) = if first.text == "char" {
                 (CastType::Char, first.span.end)
-            } else if first.kind == TokenKind::Identifier {
-                let Some(integer_type) = IntegerType::from_name(first.text) else {
+            } else if let Some(integer_type) = IntegerType::from_name(first.text) {
+                (CastType::Integer(integer_type), first.span.end)
+            } else if first.kind == TokenKind::Identifier
+                || (first.kind == TokenKind::RawIdentifier && self.integer_cast_types.is_some())
+            {
+                let Some(resolve_type) = self.integer_cast_types else {
                     return Err(self.error(ExpressionErrorKind::UnsupportedCastType, Some(first)));
                 };
-                (CastType::Integer(integer_type), first.span.end)
+                let ty = self.flat_type_ref(first)?;
+                let integer_type = resolve_type(ty.text).ok_or(ExpressionError {
+                    kind: ExpressionErrorKind::UnsupportedCastType,
+                    span: ty.span,
+                })?;
+                (CastType::Integer(integer_type), ty.span.end)
             } else if first.text == "*" {
                 let qualifier = self.take()?;
                 let Some(qualifier) = qualifier.filter(|token| {

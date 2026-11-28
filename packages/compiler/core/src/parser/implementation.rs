@@ -1201,7 +1201,7 @@ impl<'source> ConstItem<'source> {
     pub fn parse_initializer<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.initializer).parse_module_initializer()
+        ExpressionParser::new(self.initializer).parse_module_initializer(None)
     }
 }
 
@@ -1388,27 +1388,21 @@ impl FixedArrayType<'_> {
             }
             let first = tokens.next_token().ok()??;
             let mut close = tokens.next_token().ok()??;
-            let length = if first.kind == TokenKind::Integer {
+            let length = if first.kind == TokenKind::Integer
+                && close.kind == TokenKind::CloseBracket
+            {
                 let literal = crate::expression::decode_integer(first).ok()?;
                 if literal.suffix.is_some_and(|suffix| suffix != "usize") {
                     return None;
                 }
                 literal.value
             } else {
-                let end = if close.kind == TokenKind::PathSeparator {
-                    let member = tokens.next_token().ok()??;
+                while close.kind != TokenKind::CloseBracket {
                     close = tokens.next_token().ok()??;
-                    member.span.end
-                } else {
-                    first.span.end
-                };
-                let name = self.lengths.get(first.span.start..end)?;
-                flat_type_name(name)?;
-                resolve_length(name)?
+                }
+                let expression = self.lengths.get(first.span.start..close.span.start)?;
+                resolve_length(expression)?
             };
-            if close.kind != TokenKind::CloseBracket {
-                return None;
-            }
             size = crate::expression::array_byte_size(size, length, pointer_bits)?;
         }
         tokens.next_token().ok()?.is_none().then_some(size)
@@ -1432,7 +1426,7 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
         return None;
     }
     let mut separator = tokens.next_token().ok()??;
-    let end = if first.text == "*" {
+    let end = if first.text == "*" || matches!(first.text, "fn" | "unsafe" | "extern") {
         let mut depth = 0usize;
         loop {
             if separator.kind == TokenKind::Semicolon && depth == 0 {
@@ -1472,6 +1466,7 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
     if flat_type_name(element).is_none()
         && !is_unit_type(element)
         && thin_pointer_pointee(element).is_none()
+        && scalar_function_pointer_type(element).is_none()
     {
         return None;
     }

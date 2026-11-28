@@ -2261,6 +2261,34 @@ mod tests {
     }
 
     #[test]
+    fn declared_array_length_arithmetic_uses_checked_target_width() {
+        let module = Parser::new(concat!(
+            "type Data = [[u16; (1 + 2) * 2]; 2usize]; ",
+            "const SIZE: usize = core::mem::size_of::<Data>();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        for target in [TargetLayout::new(16).unwrap(), TargetLayout::X86_64] {
+            let values = analyze_constants::<1, 8, 2, 1>(&module, target).unwrap();
+            assert_eq!(values.resolve("SIZE"), Some(24));
+        }
+
+        let overflow = Parser::new("type Data = [(); 65535usize + 1usize];")
+            .parse_module::<1, 1>()
+            .unwrap();
+        assert!(analyze_constants::<1, 8, 1, 1>(&overflow, TargetLayout::X86_64).is_ok());
+        let error = analyze_constants::<1, 8, 1, 1>(&overflow, TargetLayout::new(16).unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+
+        let wrong_type = Parser::new("type Data = [u8; 1u16 + 2u16];")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&wrong_type, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
     fn direct_array_layout_queries_resolve_qualified_named_lengths() {
         let module = Parser::new(concat!(
             "const SIZE: usize = ::core::mem::size_of::<[[u16; crate::COUNT]; 2]>(); ",
@@ -2279,6 +2307,109 @@ mod tests {
         let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
         assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
         assert_eq!(&INVALID[error.span.start..error.span.end], "[u8; crate::MISSING]");
+    }
+
+    #[test]
+    fn direct_array_layout_queries_resolve_unqualified_named_lengths() {
+        let module = Parser::new(concat!(
+            "const SIZE: usize = core::mem::size_of::<[[u16; COLS]; r#type]>(); ",
+            "use crate::COUNT as COLS; ",
+            "const r#type: usize = 3; ",
+            "const COUNT: usize = 2; ",
+            "const ALIGNMENT: usize = core::mem::align_of::<[u16; COUNT]>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 8, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(12));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(2));
+
+        const INVALID: &str = concat!(
+            "const COUNT: u16 = 2; ",
+            "const SIZE: usize = core::mem::size_of::<[u8; COUNT]>();",
+        );
+        let module = Parser::new(INVALID).parse_module::<2, 1>().unwrap();
+        let error = analyze_constants::<2, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "[u8; COUNT]");
+    }
+
+    #[test]
+    fn direct_array_layout_queries_evaluate_checked_length_arithmetic() {
+        let module = Parser::new(concat!(
+            "const SIZE: usize = core::mem::size_of::<[[u16; (1 + 2) * 2]; 2usize]>(); ",
+            "const ALIGNMENT: usize = core::mem::align_of::<[bool; 84usize / 2]>(); ",
+            "const POINTER: usize = core::mem::size_of::<*const [u16; 1usize << 3u32]>();",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        for target in [TargetLayout::new(16).unwrap(), TargetLayout::X86_64] {
+            let values = analyze_constants::<3, 8, 3, 1>(&module, target).unwrap();
+            assert_eq!(values.resolve("SIZE"), Some(24));
+            assert_eq!(values.resolve("ALIGNMENT"), Some(1));
+            assert_eq!(values.resolve("POINTER"), Some(u128::from(target.pointer_bits() / 8)));
+        }
+
+        const INVALID: &str =
+            "const SIZE: usize = core::mem::size_of::<[u8; 1usize / 0usize]>();";
+        let module = Parser::new(INVALID).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "[u8; 1usize / 0usize]");
+    }
+
+    #[test]
+    fn array_length_arithmetic_resolves_names_and_defers_unused_alias_values() {
+        let module = Parser::new(concat!(
+            "type Data = [u16; N * 2]; ",
+            "const SIZE: usize = core::mem::size_of::<Data>() + ",
+            "core::mem::size_of::<[u8; crate::N + r#type]>(); ",
+            "const r#type: usize = 5; use crate::COUNT as N; ",
+            "const COUNT: usize = 3;",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 16, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(20));
+
+        let bits16 = TargetLayout::new(16).unwrap();
+        let unused = Parser::new("const N: usize = 65535; type Data = [(); N + 1];")
+            .parse_module::<2, 1>()
+            .unwrap();
+        assert!(analyze_constants::<1, 8, 2, 1>(&unused, bits16).is_ok());
+
+        const OVERFLOW: &str = concat!(
+            "const N: usize = 65535; ",
+            "#[repr(C)] struct Data { bytes: [(); N + 1] }",
+        );
+        let module = Parser::new(OVERFLOW).parse_module::<2, 1>().unwrap();
+        assert!(analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::X86_64).is_ok());
+        let error = analyze_constants::<1, 8, 2, 1>(&module, bits16).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedStructFieldType);
+        assert_eq!(&OVERFLOW[error.span.start..error.span.end], "[(); N + 1]");
+    }
+
+    #[test]
+    fn arrays_with_inline_function_pointer_elements_use_target_pointer_size() {
+        let module = Parser::new(concat!(
+            "type Callbacks = [unsafe extern \"C\" fn(value: u8) -> bool; COUNT + 1]; ",
+            "const COUNT: usize = 2; ",
+            "const SIZE: usize = core::mem::size_of::<Callbacks>(); ",
+            "const NESTED: usize = core::mem::size_of::<[[fn(i16) -> i32; 2]; 3]>();",
+        ))
+        .parse_module::<4, 1>()
+        .unwrap();
+        for target in [TargetLayout::new(16).unwrap(), TargetLayout::X86_64] {
+            let values = analyze_constants::<3, 12, 4, 1>(&module, target).unwrap();
+            let pointer_size = u128::from(target.pointer_bits() / 8);
+            assert_eq!(values.resolve("SIZE"), Some(3 * pointer_size));
+            assert_eq!(values.resolve("NESTED"), Some(6 * pointer_size));
+        }
+
+        const INVALID: &str = "type Callbacks = [extern \"invalid\" fn(); 2];";
+        let error = Parser::new(INVALID).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::UnsupportedScalarTypeAlias);
+        assert_eq!(&INVALID[error.span.start..error.span.end], "[extern \"invalid\" fn(); 2]");
     }
 
     #[test]
@@ -2530,6 +2661,34 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind, SemanticErrorKind::ConstantOutOfRange, "{source}");
         }
+    }
+
+    #[test]
+    fn module_constant_cast_targets_resolve_integer_type_aliases() {
+        let module = Parser::new(concat!(
+            "const WORD: Word = 298u32 as crate::Alias; ",
+            "use self::Word as Alias; ",
+            "type Word = u16; ",
+            "type r#type = i32; ",
+            "const SIGNED: i32 = (-1i8) as r#type; ",
+            "static NARROW: u8 = 298u16 as self::Byte; ",
+            "type Byte = u8;",
+        ))
+        .parse_module::<7, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 12, 7, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("WORD"), Some(298));
+        assert_eq!(values.resolve("SIGNED"), Some(u128::from(u32::MAX)));
+        assert_eq!(values.resolve("NARROW"), Some(42));
+
+        const INVALID: &str = "const VALUE: u8 = 1 as crate::Missing;";
+        let module = Parser::new(INVALID).parse_module::<1, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SemanticErrorKind::Expression(crate::ExpressionErrorKind::UnsupportedCastType),
+        );
+        assert_eq!(&INVALID[error.span.start..error.span.end], "crate::Missing");
     }
 
     #[test]

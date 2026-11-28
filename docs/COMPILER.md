@@ -218,10 +218,17 @@ Local type aliases can name arrays, including arrays of other aliases, and
 preserve those layouts in queries and struct fields. The compiler diagnoses
 alias cycles even when an array in the cycle has length zero.
 Array fields and aliases can use local `usize` constants or immutable
-statics as lengths, including qualified and renamed imports. A direct
-constant layout query can wait for referenced length values before evaluation.
-A direct array type in a layout query can use a `crate::` or `self::`
-qualified length, including in nested arrays.
+statics as lengths, including qualified and renamed imports. Declared array
+types also accept checked arithmetic on integer literals, primitive integer
+associated constants, and local `usize` constants and immutable statics.
+The result must be `usize` at the selected target width. Forward references
+can defer a layout query. Named lengths in struct fields are evaluated
+when module constants have values, and named lengths in type aliases are
+evaluated when their layout is needed.
+A direct array type in a module constant layout query accepts the same
+length expressions, including in nested arrays and pointer pointees.
+Local and imported length names can be unqualified or use `crate::` or
+`self::`.
 A fieldless enum with a signed or unsigned integer representation has
 that integer's size and native alignment. `isize` and `usize` use the
 selected target's pointer width and check each discriminant against it.
@@ -260,8 +267,9 @@ cycles through type aliases. A fixed array can contain pointer types
 directly, including pointers to other fixed arrays.
 Function pointer types also use the target pointer width for size.
 Rust and C signatures can use scalar primitive or unit parameters,
-with optional names, and scalar primitive, unit, or never return types. They can appear in layout
-queries, C struct fields, and local aliases.
+with optional names, and scalar primitive, unit, or never return types.
+They can appear in layout queries, C struct fields, local aliases, and
+fixed-array element types, including in nested arrays.
 Both path forms of `align_of::<T>()` return the hosted x86-64 ABI alignment
 as `usize`. An array keeps its element alignment even at length zero.
 The relative and absolute forms of `core::mem::offset_of!` return `usize`
@@ -2789,7 +2797,10 @@ This includes directly negated literals. The inferred type checks the literal's
 range and rejects unsigned negation, including `-0`. An explicit literal
 suffix keeps its own type and permits conversions such as `256u16 as u8`.
 Narrowing to a signed integer in a module initializer keeps the low bits of
-the source value after checking the source range.
+the source value after checking the source range. Cast targets in module
+constant and static initializers can name local or imported integer type
+aliases, including `crate::` and `self::` paths. The resolved integer type
+supplies the same width and literal inference as a primitive cast target.
 
 ### Constant Boolean negation
 
