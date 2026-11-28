@@ -120,6 +120,9 @@ module, including declarations later than the call. The eight-call nesting
 bound applies. Module constant values are still evaluated in declaration order.
 Const helper arguments are evaluated in the caller's scope. Each helper body
 starts with the available module constants and its own parameters.
+Value expressions can read a scalar module value or alias as `self::NAME`
+or `crate::NAME`. The qualifier selects the flat module's value namespace,
+including for raw identifiers and paths with trivia between tokens.
 
 In zero-argument exported functions, a supported non-const helper in a
 local initializer or tail expression selects the typed runtime emitter.
