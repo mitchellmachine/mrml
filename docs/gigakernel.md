@@ -578,6 +578,15 @@ Run the package with `mrml test org.mrml.test.usb-fat32-qtest --target linux`,
 then invoke its `mrml_usb_fat32_qtest_tests` test binary with
 `--ignored --nocapture --test-threads=1` to exercise both opt-in checks.
 
+The signed q35 UEFI diagnostics now also run the fixed VT-d sampler
+through the booted CPU's verified read-only mapping after the private host
+release. The sampler reads CAP, ECAP, GSTS and RTADDR twice without
+following the root or writing registers. The separately gated writable
+diagnostic path is unchanged. The QEMU 11.1.3 `mrml usb test-dma-map` suite
+passed on Arch WSL, including valid and invalid release cases. This uses
+the existing fixture mappings, not the new detached branch, and is not
+evidence of production DMA exclusion.
+
 The enrolled QEMU control without an IOMMU stopped at
 `HOST-DMA:INVENTORY-MISSING`. With the default QEMU 11.1.3 q35 machine and
 an emulated Intel IOMMU, the kernel received the copied inventory and
