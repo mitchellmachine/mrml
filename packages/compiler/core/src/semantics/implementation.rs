@@ -165,6 +165,7 @@ pub enum SemanticErrorKind {
     UnsupportedOffsetOfField,
     ShadowedCoreLayoutPath,
     RecursiveStructFieldType,
+    PackedStructContainsAlignedStruct,
     CyclicTypeAlias,
     CyclicConstant,
     UnresolvedConstantName,
@@ -360,7 +361,7 @@ pub fn analyze_constants<
 enum StructFieldState {
     Unchecked,
     Checking,
-    Checked,
+    Checked { contains_aligned_struct: bool },
 }
 
 fn validate_struct_fields<
@@ -373,14 +374,15 @@ fn validate_struct_fields<
     declaration: &crate::StructDeclaration<'source>,
     target: TargetLayout,
     states: &mut [StructFieldState; MAX_ITEMS],
-) -> Result<(), SemanticError> {
-    if states[item_index] == StructFieldState::Checked {
-        return Ok(());
+) -> Result<bool, SemanticError> {
+    if let StructFieldState::Checked { contains_aligned_struct } = states[item_index] {
+        return Ok(contains_aligned_struct);
     }
     states[item_index] = StructFieldState::Checking;
-    // A declaration is traversed only while its field types are unchecked.
+    let mut contains_aligned_struct = declaration.repr_align.is_some();
     for field in declaration.fields().iter().flatten() {
-        let name = if let Some((element, length)) = crate::parser::flat_array_type(field.ty.text) {
+        let array = crate::parser::flat_array_type(field.ty.text);
+        let name = if let Some((element, length)) = array {
             if length > maximum_unsigned_value("usize", target) {
                 return Err(SemanticError {
                     kind: SemanticErrorKind::UnsupportedStructFieldType,
@@ -396,14 +398,24 @@ fn validate_struct_fields<
         }
         match resolve_module_type_name(module, name) {
             Ok(ResolvedSourceType::Scalar(_)) => {}
-            Ok(ResolvedSourceType::Struct { index, declaration }) => {
+            Ok(ResolvedSourceType::Struct { index, declaration: nested }) => {
                 if states[index] == StructFieldState::Checking {
                     return Err(SemanticError {
                         kind: SemanticErrorKind::RecursiveStructFieldType,
                         span: field.ty.span,
                     });
                 }
-                validate_struct_fields(module, index, declaration, target, states)?;
+                let aligned = validate_struct_fields(module, index, nested, target, states)?;
+                // Rust's packed representation check follows direct struct fields.
+                if array.is_none() && aligned {
+                    if declaration.repr_pack.is_some() {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::PackedStructContainsAlignedStruct,
+                            span: field.ty.span,
+                        });
+                    }
+                    contains_aligned_struct = true;
+                }
             }
             Err(kind) => {
                 return Err(SemanticError {
@@ -417,8 +429,8 @@ fn validate_struct_fields<
             }
         }
     }
-    states[item_index] = StructFieldState::Checked;
-    Ok(())
+    states[item_index] = StructFieldState::Checked { contains_aligned_struct };
+    Ok(contains_aligned_struct)
 }
 
 pub(crate) enum ResolvedSourceType<'module, 'source> {
@@ -567,10 +579,12 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
         let mut offset = 0;
         for earlier in declaration.fields()[..index].iter().flatten() {
             let layout = x86_64_c_field_layout(module, earlier.ty.text, &mut states)?;
-            offset = align_c_struct_size(offset, layout.alignment)?.checked_add(layout.size)?;
+            offset = align_c_struct_size(offset, declaration.field_alignment(layout.alignment))?
+                .checked_add(layout.size)?;
         }
         let layout = x86_64_c_field_layout(module, member.ty.text, &mut states)?;
-        total_offset = total_offset.checked_add(align_c_struct_size(offset, layout.alignment)?)?;
+        let offset = align_c_struct_size(offset, declaration.field_alignment(layout.alignment))?;
+        total_offset = total_offset.checked_add(offset)?;
         match path.next_token().ok()? {
             None => return Some(total_offset),
             Some(separator) if separator.kind == crate::TokenKind::Dot => {
@@ -669,8 +683,9 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     };
     for field in declaration.fields().iter().flatten() {
         let field = x86_64_c_field_layout(module, field.ty.text, states)?;
-        layout.size = align_c_struct_size(layout.size, field.alignment)?.checked_add(field.size)?;
-        layout.alignment = layout.alignment.max(field.alignment);
+        let alignment = declaration.field_alignment(field.alignment);
+        layout.size = align_c_struct_size(layout.size, alignment)?.checked_add(field.size)?;
+        layout.alignment = layout.alignment.max(alignment);
     }
     layout.size = align_c_struct_size(layout.size, layout.alignment)?;
     if layout.size > i64::MAX as u128 {

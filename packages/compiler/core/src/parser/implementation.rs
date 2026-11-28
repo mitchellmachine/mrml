@@ -1235,6 +1235,7 @@ pub struct StructDeclaration<'source> {
     pub public: bool,
     pub c_repr: bool,
     pub repr_align: Option<u32>,
+    pub repr_pack: Option<u32>,
     pub name: &'source str,
     pub name_span: Span,
     pub has_value_constructor: bool,
@@ -1249,6 +1250,11 @@ impl<'source> StructDeclaration<'source> {
 
     pub(crate) fn minimum_alignment(&self) -> u128 {
         u128::from(self.repr_align.unwrap_or(1))
+    }
+
+    pub(crate) fn field_alignment(&self, natural: u128) -> u128 {
+        self.repr_pack
+            .map_or(natural, |limit| natural.min(u128::from(limit)))
     }
 }
 
@@ -1486,6 +1492,8 @@ pub enum ParseErrorKind {
     ExpectedStructFieldSeparator,
     ExpectedStructRepresentation,
     InvalidRepresentationAlignment,
+    ConflictingPackedRepresentation,
+    ConflictingPackedAndAlignedRepresentation,
     RepresentationRequiresStruct,
     DuplicateStructField,
     TooManyStructFields,
@@ -1583,6 +1591,7 @@ struct ItemAttributes<'source> {
     representation: Option<Token<'source>>,
     c_repr: bool,
     repr_align: Option<u32>,
+    repr_pack: Option<u32>,
 }
 
 fn export_name_literal(token: Token<'_>) -> Option<&str> {
@@ -4110,7 +4119,30 @@ impl<'source> Parser<'source> {
                     let alignment = self.representation_alignment()?;
                     attributes.repr_align = Some(attributes.repr_align.unwrap_or(1).max(alignment));
                 }
+                Some("packed") => {
+                    let alignment = if self
+                        .peek()?
+                        .is_some_and(|token| token.kind == TokenKind::OpenParen)
+                    {
+                        self.representation_alignment()?
+                    } else {
+                        1
+                    };
+                    if attributes.repr_pack.is_some_and(|previous| previous != alignment) {
+                        return Err(self.error(
+                            ParseErrorKind::ConflictingPackedRepresentation,
+                            hint,
+                        ));
+                    }
+                    attributes.repr_pack = Some(alignment);
+                }
                 _ => return Err(self.error(ParseErrorKind::ExpectedStructRepresentation, hint)),
+            }
+            if attributes.repr_align.is_some() && attributes.repr_pack.is_some() {
+                return Err(self.error(
+                    ParseErrorKind::ConflictingPackedAndAlignedRepresentation,
+                    hint,
+                ));
             }
             if self.take_text(")")?.is_some() {
                 break;
@@ -4856,6 +4888,7 @@ impl<'source> Parser<'source> {
         public: bool,
         c_repr: bool,
         repr_align: Option<u32>,
+        repr_pack: Option<u32>,
     ) -> Result<StructDeclaration<'source>, ParseError> {
         let is_struct = keyword.text == "struct";
         let name = self.take()?;
@@ -4884,6 +4917,7 @@ impl<'source> Parser<'source> {
                 public,
                 c_repr,
                 repr_align,
+                repr_pack,
                 name: identifier.text,
                 name_span: identifier.span,
                 has_value_constructor: opening.kind != TokenKind::OpenBrace,
@@ -5020,6 +5054,7 @@ impl<'source> Parser<'source> {
                 representation,
                 c_repr,
                 repr_align,
+                repr_pack,
             } = self.item_attributes()?;
             let visibility = self.visibility()?;
             // Only unqualified pub satisfies the public export checks.
@@ -5061,7 +5096,7 @@ impl<'source> Parser<'source> {
                 && export_abi.is_none()
             {
                 let declaration =
-                    self.aggregate_declaration(keyword, public, c_repr, repr_align)?;
+                    self.aggregate_declaration(keyword, public, c_repr, repr_align, repr_pack)?;
                 module.items[module.item_count] = Some(Item::Struct(declaration));
                 module.item_count += 1;
                 continue;
