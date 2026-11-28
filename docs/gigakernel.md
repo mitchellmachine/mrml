@@ -491,6 +491,14 @@ stopped at `HOST-DMA:INVENTORY-REJECTED`. That machine reported only an
 explicitly scoped remapping unit, not an include-all fallback. Neither
 control started a guest or modified the arena.
 
+A separate hosted-tested check handles explicit PCI routing without accepting
+a firmware list as complete. It compares every conventional requester ID in
+bounded ECAM windows with an independently supplied set of expected device
+IDs and remapper bindings. A missing, extra, changed, or unrouted device
+fails the check. Normal boot does not call it yet: ownership of the config
+windows, stable topology, requester aliases, and traffic outside those
+windows still need independent evidence.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.
