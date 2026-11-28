@@ -80,6 +80,10 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
         self.mappings.iter().flatten().copied()
     }
 
+    pub(super) const fn slot(&self) -> usize {
+        self.slot
+    }
+
     /// Verify that the exact boot root has an unused slot for a detached
     /// branch and no existing leaf or table frame in any planned ECAM range.
     /// No branch is allocated or published by this check.
