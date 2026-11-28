@@ -2554,6 +2554,11 @@ before a later operation can change its value. A conditional result supplies
 the type to both value branches. An explicit cast sets the result type after
 its operand has been evaluated.
 
+A constant remainder with a directly negated unsuffixed literal defaults to
+`i32` when neither operand supplies an integer type. The default has the same
+32-bit range on both target pointer widths. An explicit or declared integer
+type takes precedence.
+
 Integer casts in constant IR first interpret integer values using the source
 type's width and signedness, including the target width of `isize` and `usize`.
 This preserves sign extension when widening negative values from primitive
