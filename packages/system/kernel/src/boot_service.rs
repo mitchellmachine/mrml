@@ -708,13 +708,44 @@ impl<'image> ReservedSupervisorMemory<'image> {
     /// root by retaining a side handle to its backing.
     pub fn install_host_window<Store: crate::arch::x86_64::PageTableStore>(
         self,
-        mut builder: crate::arch::x86_64::PageTableBuilder<Store>,
+        builder: crate::arch::x86_64::PageTableBuilder<Store>,
         start: crate::arch::x86_64::VirtAddr,
     ) -> Result<
         (crate::arch::x86_64::PageTableBuilder<Store>, InstalledSupervisorHostWindow<'image>),
         SupervisorBootstrapError,
     > {
+        self.install_host_window_inner(builder, start, false)
+    }
+
+    /// Build the window under one entirely unused high-half root slot,
+    /// without editing any existing branch or initializing guest bytes.
+    /// The caller owns the inactive builder and its exclusive table arena,
+    /// separate from guest backing. Failure abandons the builder and arena.
+    pub fn install_fresh_host_window<Store: crate::arch::x86_64::PageTableStore>(
+        self,
+        builder: crate::arch::x86_64::PageTableBuilder<Store>,
+        start: crate::arch::x86_64::VirtAddr,
+    ) -> Result<
+        (crate::arch::x86_64::PageTableBuilder<Store>, InstalledSupervisorHostWindow<'image>),
+        SupervisorBootstrapError,
+    > {
+        self.install_host_window_inner(builder, start, true)
+    }
+
+    fn install_host_window_inner<Store: crate::arch::x86_64::PageTableStore>(
+        self,
+        mut builder: crate::arch::x86_64::PageTableBuilder<Store>,
+        start: crate::arch::x86_64::VirtAddr,
+        fresh: bool,
+    ) -> Result<
+        (crate::arch::x86_64::PageTableBuilder<Store>, InstalledSupervisorHostWindow<'image>),
+        SupervisorBootstrapError,
+    > {
         let mappings = self.host_mappings(start)?;
+        if fresh {
+            builder.prepare_fresh_boot_private_paths(mappings.0)
+                .map_err(SupervisorBootstrapError::HostMapping)?;
+        }
         builder
             .install_boot_private_mappings(mappings.0)
             .map_err(SupervisorBootstrapError::HostMapping)?;
@@ -1354,11 +1385,23 @@ mod tests {
                 Some(SupervisorBootstrapError::InvalidLayout),
             );
         }
+        let mut host_tables = [[0; 512]; 4];
+        let builder = crate::arch::x86_64::PageTableBuilder::new(OfflineTableArena {
+            pages: &mut host_tables,
+            base: 0x600000,
+            count: 0,
+        }).unwrap();
+        let (builder, installed) = reservation.install_fresh_host_window(builder, va(window).unwrap()).unwrap();
+        assert_eq!(installed.root(), builder.root());
+        assert_eq!(installed.mappings().mappings(), host.mappings());
+        for mapping in installed.mappings().mappings() {
+            builder.verify_mapped(*mapping).unwrap();
+        }
         let mut image = [0xa5; 12288];
         let mut stack = [0xa5; 8192];
         let mut linear = [[u64::MAX; 512]; 8];
         let mut ept = [[u64::MAX; 512]; 8];
-        let memory = reservation.initialize(SupervisorBackingViews {
+        let memory = installed.reservation.initialize(SupervisorBackingViews {
             image: &mut image, stack: &mut stack, linear: &mut linear, ept: &mut ept,
         }).unwrap();
         assert_eq!(memory.entry(), BASE + 2 * PAGE_SIZE);
