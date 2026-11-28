@@ -2,7 +2,8 @@ use crate::{DeviceAddress, MemoryKind, MemoryMap, MemoryRegion, PAGE_SIZE, PhysA
 
 use super::{
     ActivePageTables, BootVtdInventory, DmarTopology, Mapping, McfgTopology, PagePermissions, PinnedBootPciPolicy,
-    VirtAddr, VtdRegisterLayout, VtdRequesterRoute,
+    VirtAddr, VtdBootObservation, VtdBootObservationError, VtdBootRegister,
+    VtdRegisterLayout, VtdRequesterRoute, sample_boot_vtd_fixed,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -287,6 +288,22 @@ impl<const UNITS: usize> BootVtdReadPlan<UNITS> {
 
     pub fn mappings(&self) -> impl Iterator<Item = (u16, Mapping)> + '_ {
         self.mappings.iter().flatten().copied()
+    }
+
+    /// Collect only a complete set of fixed observations, in inventory
+    /// order. The reader must independently establish stable read-only
+    /// access to each exact mapping. No CPU or device authority is issued.
+    pub fn observe_fixed(
+        &self,
+        mut read: impl FnMut(u16, Mapping, VtdBootRegister) -> Option<u64>,
+    ) -> Result<[Option<VtdBootObservation>; UNITS], (u16, PhysAddr, VtdBootObservationError)> {
+        let mut observations = [None; UNITS];
+        for (output, (segment, mapping)) in observations.iter_mut().zip(self.mappings()) {
+            let observation = sample_boot_vtd_fixed(|register| read(segment, mapping, register))
+                .map_err(|error| (segment, mapping.physical_start(), error))?;
+            *output = Some(observation);
+        }
+        Ok(observations)
     }
 
     /// Verify an existing exact CPU mapping without issuing a register

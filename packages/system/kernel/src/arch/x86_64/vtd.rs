@@ -2625,6 +2625,36 @@ mod tests {
                 && entry.pages() == 1 && entry.permissions() == PagePermissions::KERNEL_MMIO_READ
         }));
         assert_eq!(plan.mappings().count(), 2);
+        // Sample every exact unit, rather than allowing one stable unit
+        // to stand in for the complete inventory.
+        use super::{VtdBootRegister, VtdBootObservationError};
+        let mut reads = [0; 2];
+        let mut sample = |fail_second: bool| {
+            plan.observe_fixed(|segment, mapping, register| {
+                assert_eq!(segment, 0);
+                let i = usize::from(mapping.physical_start() == second.start());
+                assert_eq!(mapping.physical_start(), regions[i].start());
+                assert_eq!(mapping.virtual_start().get(), start.get() + i as u64 * PAGE_SIZE);
+                reads[i] += 1;
+                if fail_second && i == 1 {
+                    return None;
+                }
+                Some(match register {
+                    VtdBootRegister::Capability => 0x40 << 24,
+                    VtdBootRegister::ExtendedCapability => 0x20 << 8,
+                    VtdBootRegister::GlobalStatus => 0,
+                    VtdBootRegister::RootTableAddress => i as u64 * PAGE_SIZE,
+                })
+            })
+        };
+        let [one, two] = sample(false).unwrap();
+        assert_eq!(one.unwrap().root_table_address, 0);
+        assert_eq!(two.unwrap().root_table_address, PAGE_SIZE);
+        assert_eq!(
+            sample(true),
+            Err((0, second.start(), VtdBootObservationError::Unavailable)),
+        );
+        assert_eq!(reads, [16, 9]);
         assert_eq!(BootVtdReadPlan::<1>::new(&inventory, &memory, start).unwrap_err(), PlatformMmioError::ManifestFull);
         for regions in [
             [first, mmio(0xfeda_0000, MemoryKind::Reserved)],
