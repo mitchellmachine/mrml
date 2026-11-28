@@ -9,7 +9,7 @@ use mrml_runtime::{
     MappedFile, Text, Vector, canonical_path, join_path, mrml_println as println, parent_path,
 };
 #[cfg(test)]
-use mrml_rustc::PeImportTarget;
+use mrml_rustc::{PeImportTarget, compile_source_function_with_options};
 use mrml_rustc::{
     CodegenOptions, CoffObjectSymbolKind, CoffSectionIdentity, CoffShortImportKind,
     CoffTextComdatSelection, CompileError, CompileErrorKind, ElfSelectedDefinitions,
@@ -19,7 +19,7 @@ use mrml_rustc::{
     MAX_LINK_RELOCATIONS, MAX_PE_READONLY_RELOCATIONS, MAX_PE_RUNTIME_FUNCTIONS, ObjectFormat,
     PeDataKind, PeImageRelativeTarget, PeReadonlyAbsoluteRelocation, PeRuntimeFunction,
     PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, TargetLayout,
-    compile_source_function_with_options, decode_unix_archive,
+    compile_source_function_with_symbol, decode_unix_archive,
     decode_x86_64_coff_readonly_absolute_relocations_with_section_identities_from_inventory,
     decode_x86_64_coff_runtime_functions_with_section_identities,
     decode_x86_64_coff_section_identity_readonly_fragment,
@@ -372,7 +372,7 @@ fn application_main() -> Result<()> {
         EmitKind::Pe => ObjectFormat::Coff,
         EmitKind::ElfExecutable => ObjectFormat::Elf64,
     };
-    let object = compile_source_function_with_options::<
+    let (object, symbol) = compile_source_function_with_symbol::<
         MAX_OBJECT_BYTES,
         MAX_CODE_BYTES,
         MAX_ITEMS,
@@ -403,20 +403,22 @@ fn application_main() -> Result<()> {
                 &[0],
                 &[None],
                 &[true],
-                function,
+                symbol,
                 output,
             )?;
         }
         EmitKind::ElfExecutable => {
-            write_linked_elf(&[object.bytes()], &[0], &[0], function, output)?;
+            write_linked_elf(&[object.bytes()], &[0], &[0], symbol, output)?;
         }
     }
     Ok(())
 }
 
 fn format_compile_error(input: &str, source: &str, error: CompileError) -> mrml_error::Error {
-    if let CompileErrorKind::Parse(_) = error.kind
-        && let Some(prefix) = error.span.and_then(|span| source.get(..span.start))
+    if matches!(
+        error.kind,
+        CompileErrorKind::Parse(_) | CompileErrorKind::Semantic(_)
+    ) && let Some(prefix) = error.span.and_then(|span| source.get(..span.start))
     {
         let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
         let line_start = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
@@ -3307,6 +3309,25 @@ mod tests {
         );
         assert!(error.as_str().contains("Use the upstream Rust compiler"));
         assert!(error.as_str().ends_with("at bytes 23..33"));
+    }
+
+    #[test]
+    fn formats_semantic_errors_with_utf8_columns_and_crlf_lines() {
+        let source = "// caf\u{e9}\r\n\r\n/* \u{3bb} */ const VALUE: u16 = true;";
+        let error = compile_source_function_with_options::<512, 128, 2, 1, 2, 8>(
+            source,
+            "probe",
+            ObjectFormat::Coff,
+            TargetLayout::X86_64,
+            CodegenOptions::CHECKED,
+        )
+        .unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::Semantic(_)));
+        let diagnostic = format_compile_error("constants.rs", source, error);
+        assert!(diagnostic.as_str().starts_with(
+            "constants.rs:3:28: constant result must match the declared integer type."
+        ));
+        assert!(diagnostic.as_str().ends_with("at bytes 40..44"));
     }
 
     #[test]

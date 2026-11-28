@@ -952,6 +952,20 @@ mod tests {
             SourceTraitImplementationErrorKind::Goal(TraitGoalError::OverlappingImplementation)
         );
 
+        let imported_overlap = Parser::new(concat!(
+            "type Scalar = u32; use self::Scalar as Alias; ",
+            "trait Value {} impl Value for Alias {} impl Value for u32 {}",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&imported_overlap).unwrap();
+        let error =
+            SourceTraitImplementationTable::from_module(&imported_overlap, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::Goal(TraitGoalError::OverlappingImplementation)
+        );
+
         let type_overflow = concat!(
             "trait Value {} ",
             "impl Value for T00 {} impl Value for T01 {} impl Value for T02 {} impl Value for T03 {} ",

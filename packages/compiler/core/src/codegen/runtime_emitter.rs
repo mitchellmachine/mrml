@@ -33,6 +33,35 @@ enum ReadonlyStringLiteralKind {
     C,
 }
 
+fn string_literal_receiver<'source, const MAX_NODES: usize>(
+    tree: &crate::ExpressionTree<'source, MAX_NODES>,
+    receiver: crate::ExprId,
+) -> Option<(&'source str, ReadonlyStringLiteralKind)> {
+    match tree.expression(receiver)?.kind {
+        ExprKind::String(literal) => Some((literal, ReadonlyStringLiteralKind::Utf8)),
+        ExprKind::ByteString(literal) => Some((literal, ReadonlyStringLiteralKind::Bytes)),
+        ExprKind::StrAsBytes { base } => match tree.expression(base)?.kind {
+            ExprKind::String(literal) => Some((literal, ReadonlyStringLiteralKind::Utf8)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn has_literal_slice_query<const MAX_NODES: usize>(
+    tree: &crate::ExpressionTree<'_, MAX_NODES>,
+) -> bool {
+    tree.nodes()
+        .iter()
+        .flatten()
+        .any(|expression| match expression.kind {
+            ExprKind::SliceLen { base } | ExprKind::SliceIsEmpty { base } => {
+                string_literal_receiver(tree, base).is_some()
+            }
+            _ => false,
+        })
+}
+
 impl<
     'tree,
     'source: 'tree,
@@ -3340,7 +3369,8 @@ impl<
             ExprKind::RangeIndex { .. } => {
                 return Err(self.error(CodegenErrorKind::RuntimeExpressionUnsupported));
             }
-            ExprKind::SliceLen { base } => {
+            ExprKind::SliceLen { base } | ExprKind::SliceIsEmpty { base } => {
+                let is_empty_query = matches!(expression.kind, ExprKind::SliceIsEmpty { .. });
                 let base_type = runtime_expression_type_with_locals(
                     self.function,
                     self.resolver,
@@ -3359,42 +3389,29 @@ impl<
                 ) {
                     return Err(self.error(CodegenErrorKind::RuntimeTypeMismatch));
                 }
-                if let Some((_, length)) = self.append_c_string_byte_view(tree, base)? {
-                    self.emit(&[0x48, 0xb8])?;
-                    self.emit(&(length as u64).to_le_bytes())?;
-                    return Ok(());
-                }
-                let source = reference_source_name(tree, base)
-                    .ok_or(self.error(CodegenErrorKind::RuntimeExpressionUnsupported))?;
-                self.emit_slice_length(source)?;
-            }
-            ExprKind::SliceIsEmpty { base } => {
-                let base_type = runtime_expression_type_with_locals(
-                    self.function,
-                    self.resolver,
-                    &self.locals[..self.saved_locals],
-                    tree,
-                    base,
-                    depth + 1,
-                )
-                .map_err(|kind| self.error(kind))?;
-                if !matches!(
-                    base_type,
-                    RuntimeExpressionType::Reference {
-                        target: RuntimeReferenceTarget::Slice(_) | RuntimeReferenceTarget::Str,
-                        ..
+                let literal_length =
+                    if let Some((literal, kind)) = string_literal_receiver(tree, base) {
+                        let mut decoded = [0u8; MAX_X86_64_READONLY_DATA_BYTES];
+                        Some(self.decode_readonly_string_literal(literal, kind, &mut decoded)?)
+                    } else {
+                        self.append_c_string_byte_view(tree, base)?
+                            .map(|(_, length)| length)
+                    };
+                if let Some(length) = literal_length {
+                    if is_empty_query {
+                        self.emit(&[0xb8, u8::from(length == 0), 0, 0, 0])?;
+                    } else {
+                        self.emit(&[0x48, 0xb8])?;
+                        self.emit(&(length as u64).to_le_bytes())?;
                     }
-                ) {
-                    return Err(self.error(CodegenErrorKind::RuntimeTypeMismatch));
-                }
-                if let Some((_, length)) = self.append_c_string_byte_view(tree, base)? {
-                    self.emit(&[0xb8, u8::from(length == 0), 0, 0, 0])?;
                     return Ok(());
                 }
                 let source = reference_source_name(tree, base)
                     .ok_or(self.error(CodegenErrorKind::RuntimeExpressionUnsupported))?;
                 self.emit_slice_length(source)?;
-                self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0])?;
+                if is_empty_query {
+                    self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0])?;
+                }
             }
             ExprKind::StrAsBytes { base } => {
                 self.emit_expression(tree, base, depth + 1)?;
@@ -4655,31 +4672,26 @@ impl<
                 integer_type,
                 constant,
             } => {
-                let source_width = runtime_width(integer_type.name())
+                let width = runtime_width(constant.result_type(integer_type).name())
                     .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?;
-                let value = match constant {
-                    crate::expression::IntegerAssociatedConstant::Minimum
-                        if source_width.signed =>
-                    {
-                        1u64 << (source_width.bits - 1)
-                    }
-                    crate::expression::IntegerAssociatedConstant::Minimum => 0,
-                    crate::expression::IntegerAssociatedConstant::Maximum => source_width.maximum,
-                    crate::expression::IntegerAssociatedConstant::Bits => {
-                        u64::from(source_width.bits)
-                    }
-                };
+                let value = constant
+                    .value(integer_type, crate::TargetLayout::X86_64.pointer_bits())
+                    .and_then(|value| u64::try_from(value).ok())
+                    .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?;
                 let previous_width = self.width;
-                self.width = if constant == crate::expression::IntegerAssociatedConstant::Bits {
-                    runtime_width("u32")
-                        .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?
-                } else {
-                    source_width
-                };
+                self.width = width;
                 self.emit(&[0x48, 0xb8])?;
                 self.emit(&value.to_le_bytes())?;
                 self.emit_normalize()?;
                 self.width = previous_width;
+            }
+            ExprKind::TypeLayout { query } => {
+                let value = query
+                    .value(self.resolver, crate::TargetLayout::X86_64.pointer_bits())
+                    .and_then(|value| u64::try_from(value).ok())
+                    .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?;
+                self.emit(&[0x48, 0xb8])?;
+                self.emit(&value.to_le_bytes())?;
             }
             ExprKind::IntegerWrappingShift {
                 base,
@@ -5816,6 +5828,24 @@ impl<
                     depth + 1,
                 )
                 .map_err(|kind| self.error(kind))?;
+                if target == crate::CastType::Char {
+                    match operand_type {
+                        RuntimeExpressionType::Char => {
+                            return self.emit_expression(tree, operand, depth + 1);
+                        }
+                        RuntimeExpressionType::Integer(Some(crate::IntegerType::U8) | None) => {
+                            let width = runtime_width("u8")
+                                .ok_or(self.error(CodegenErrorKind::UnsupportedRuntimeType))?;
+                            let previous_width = self.width;
+                            self.width = width;
+                            let result = self.emit_expression(tree, operand, depth + 1);
+                            self.width = previous_width;
+                            result?;
+                            return self.emit_normalize_width(width);
+                        }
+                        _ => return Err(self.error(CodegenErrorKind::RuntimeTypeMismatch)),
+                    }
+                }
                 let wide_integer = matches!(
                     operand_type,
                     RuntimeExpressionType::Integer(Some(
@@ -10587,6 +10617,17 @@ impl<
         literal: &str,
         kind: ReadonlyStringLiteralKind,
     ) -> Result<(usize, usize), CodegenError> {
+        let mut decoded = [0u8; MAX_X86_64_READONLY_DATA_BYTES];
+        let decoded_length = self.decode_readonly_string_literal(literal, kind, &mut decoded)?;
+        self.intern_readonly_string_bytes(&decoded[..decoded_length])
+    }
+
+    fn decode_readonly_string_literal(
+        &self,
+        literal: &str,
+        kind: ReadonlyStringLiteralKind,
+        decoded: &mut [u8; MAX_X86_64_READONLY_DATA_BYTES],
+    ) -> Result<usize, CodegenError> {
         // Normalize source CRLF without changing the token or its source span.
         fn take_source_byte(bytes: &[u8], index: &mut usize) -> Option<u8> {
             let byte = *bytes.get(*index)?;
@@ -10602,7 +10643,6 @@ impl<
         }
 
         let malformed = self.error(CodegenErrorKind::RuntimeExpressionUnsupported);
-        let mut decoded = [0u8; MAX_X86_64_READONLY_DATA_BYTES];
         let mut decoded_length = 0usize;
         let capacity_error = self.error(CodegenErrorKind::OutputTooSmall);
         let mut push = |byte| {
@@ -10667,7 +10707,7 @@ impl<
                 *output = 0;
                 decoded_length += 1;
             }
-            return self.intern_readonly_string_bytes(&decoded[..decoded_length]);
+            return Ok(decoded_length);
         }
         let cooked_prefix = match kind {
             ReadonlyStringLiteralKind::Utf8 => "\"",
@@ -10741,7 +10781,7 @@ impl<
             *output = 0;
             decoded_length += 1;
         }
-        self.intern_readonly_string_bytes(&decoded[..decoded_length])
+        Ok(decoded_length)
     }
 
     fn append_c_string_byte_view<const MAX_NODES: usize>(

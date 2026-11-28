@@ -7,6 +7,8 @@ pub struct Span {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TokenKind {
     Identifier,
+    RawIdentifier,
+    ReservedKeyword,
     Lifetime,
     Integer,
     String,
@@ -40,7 +42,81 @@ pub struct Token<'source> {
     pub span: Span,
 }
 
-impl Token<'_> {
+impl<'source> Token<'source> {
+    pub(crate) fn identifier(self) -> Option<Self> {
+        match self.kind {
+            TokenKind::Identifier => Some(self),
+            TokenKind::RawIdentifier => Some(Self {
+                kind: TokenKind::Identifier,
+                text: self.text.strip_prefix("r#")?,
+                span: self.span,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn value_identifier(self) -> Option<Self> {
+        if self.kind == TokenKind::Identifier
+            && matches!(
+                self.text,
+                "as" | "break"
+                    | "const"
+                    | "continue"
+                    | "crate"
+                    | "else"
+                    | "enum"
+                    | "extern"
+                    | "false"
+                    | "fn"
+                    | "for"
+                    | "if"
+                    | "impl"
+                    | "in"
+                    | "let"
+                    | "loop"
+                    | "match"
+                    | "mod"
+                    | "move"
+                    | "mut"
+                    | "pub"
+                    | "ref"
+                    | "return"
+                    | "self"
+                    | "Self"
+                    | "static"
+                    | "struct"
+                    | "super"
+                    | "trait"
+                    | "true"
+                    | "type"
+                    | "unsafe"
+                    | "use"
+                    | "where"
+                    | "while"
+                    | "async"
+                    | "await"
+                    | "dyn"
+                    | "abstract"
+                    | "become"
+                    | "box"
+                    | "do"
+                    | "final"
+                    | "gen"
+                    | "macro"
+                    | "override"
+                    | "priv"
+                    | "try"
+                    | "typeof"
+                    | "unsized"
+                    | "virtual"
+                    | "yield"
+            )
+        {
+            return None;
+        }
+        self.identifier()
+    }
+
     /// Reads the canonical decimal spelling of a tuple field, such as `0` or `12`.
     pub(crate) fn tuple_field_index(self) -> Option<usize> {
         if self.kind != TokenKind::Integer || (self.text.len() > 1 && self.text.starts_with('0')) {
@@ -56,6 +132,7 @@ pub enum LexErrorKind {
     UnterminatedCharacter,
     UnterminatedString,
     RawStringDelimiterTooLong,
+    InvalidRawIdentifier,
     UnexpectedByte,
 }
 
@@ -81,6 +158,10 @@ impl<'source> Lexer<'source> {
 
     pub const fn position(&self) -> usize {
         self.position
+    }
+
+    pub(crate) fn source_text(&self, span: Span) -> Option<&'source str> {
+        self.source.get(span.start..span.end)
     }
 
     fn bytes(&self) -> &'source [u8] {
@@ -332,7 +413,23 @@ impl<'source> Lexer<'source> {
                 .map(Some);
         }
         if byte.is_ascii_alphabetic() || byte == b'_' {
-            self.position += 1;
+            let raw = self.bytes().get(start..start + 2) == Some(b"r#");
+            let name_start = if raw { start + 2 } else { start };
+            if raw
+                && !self
+                    .bytes()
+                    .get(name_start)
+                    .is_some_and(|value| value.is_ascii_alphabetic() || *value == b'_')
+            {
+                return Err(LexError {
+                    kind: LexErrorKind::InvalidRawIdentifier,
+                    span: Span {
+                        start,
+                        end: name_start,
+                    },
+                });
+            }
+            self.position = name_start + 1;
             while self
                 .bytes()
                 .get(self.position)
@@ -340,7 +437,24 @@ impl<'source> Lexer<'source> {
             {
                 self.position += 1;
             }
-            return Ok(Some(self.finish(start, TokenKind::Identifier)));
+            let name = &self.source[name_start..self.position];
+            let kind = if raw {
+                if matches!(name, "_" | "self" | "Self" | "super" | "crate") {
+                    return Err(LexError {
+                        kind: LexErrorKind::InvalidRawIdentifier,
+                        span: Span {
+                            start,
+                            end: self.position,
+                        },
+                    });
+                }
+                TokenKind::RawIdentifier
+            } else if name == "gen" {
+                TokenKind::ReservedKeyword
+            } else {
+                TokenKind::Identifier
+            };
+            return Ok(Some(self.finish(start, kind)));
         }
         if byte.is_ascii_digit() {
             self.position += 1;
@@ -534,6 +648,37 @@ mod tests {
                 (TokenKind::Identifier, "rust"),
             ],
         );
+    }
+
+    #[test]
+    fn raw_identifiers_preserve_spelling_and_distinguish_rust_2024_keyword() {
+        let source = r##"r#gen gen r#"text"# r#_name r#true"##;
+        assert_tokens(
+            source,
+            &[
+                (TokenKind::RawIdentifier, "r#gen"),
+                (TokenKind::ReservedKeyword, "gen"),
+                (TokenKind::String, r##"r#"text"#"##),
+                (TokenKind::RawIdentifier, "r#_name"),
+                (TokenKind::RawIdentifier, "r#true"),
+            ],
+        );
+        let token = Lexer::new(source).next_token().unwrap().unwrap();
+        assert_eq!(token.identifier().unwrap().text, "gen");
+        assert_eq!(token.identifier().unwrap().span, token.span);
+
+        for source in ["r#_", "r#self", "r#Self", "r#super", "r#crate", "r#"] {
+            assert_eq!(
+                Lexer::new(source).next_token(),
+                Err(LexError {
+                    kind: LexErrorKind::InvalidRawIdentifier,
+                    span: Span {
+                        start: 0,
+                        end: source.len()
+                    },
+                }),
+            );
+        }
     }
 
     #[test]

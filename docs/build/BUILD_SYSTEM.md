@@ -106,13 +106,18 @@ The public frontend now exposes the first bounded experimental linker route:
 `mrml compiler mrml-rustc-experimental link-elf INPUT... --entry NAME -o
 OUTPUT [--release]`. Companion `compile-elf`, `link-pe`, and `compile-pe`
 operations route supported Rust source or explicit COFF inputs through the same
-custom compiler and MRML-owned ELF64 or PE32+ serializer. All build the declared
+custom compiler and MRML-owned ELF64 or PE32+ serializer.
+`compile-elf-object` and `compile-coff-object` take the same `INPUT --function
+NAME -o OUTPUT [--release]` arguments and emit relocatable objects that can be
+passed to the corresponding link command. All build the declared
 compiler driver through the native dependency graph; Linux child execution
 receives the driver's explicit bounded 32 MiB stack requirement. The mode name is mandatory,
 `MrmlRustcProduction` fails as unavailable, and upstream rustc remains the
 production compiler/linker for ordinary `mrml build` actions. This is explicit
 development-tool integration, not satisfaction of the production profile gate
-or permission to fall back.
+or permission to fall back. A source parser or module semantic error with
+a span reports its input path, line, and character column. The diagnostic
+also includes the original byte offsets.
 
 ```text
 Complexity impact: LOW

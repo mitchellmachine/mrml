@@ -163,6 +163,7 @@ pub struct Function<'source, const MAX_PARAMETERS: usize> {
     pub naked: bool,
     pub name: &'source str,
     pub name_span: Span,
+    export_name: Option<&'source str>,
     parameters: [Option<Parameter<'source>>; MAX_PARAMETERS],
     parameter_count: usize,
     pub return_type: Option<TypeRef<'source>>,
@@ -174,12 +175,29 @@ pub struct Function<'source, const MAX_PARAMETERS: usize> {
 }
 
 impl<'source, const MAX_PARAMETERS: usize> Function<'source, MAX_PARAMETERS> {
+    pub(crate) fn object_symbol(&self) -> &'source str {
+        self.export_name.unwrap_or(self.name)
+    }
+
+    pub(crate) const fn has_native_export_name(&self) -> bool {
+        self.export_name.is_some() || (self.public && self.no_mangle)
+    }
+
     pub fn parameters(&self) -> &[Option<Parameter<'source>>] {
         &self.parameters[..self.parameter_count]
     }
 
     pub const fn parameter_count(&self) -> usize {
         self.parameter_count
+    }
+
+    pub(crate) fn map_signature_type_names(&mut self, map: impl Fn(&'source str) -> &'source str) {
+        for parameter in self.parameters[..self.parameter_count].iter_mut().flatten() {
+            parameter.ty.text = map(parameter.ty.text);
+        }
+        if let Some(return_type) = &mut self.return_type {
+            return_type.text = map(return_type.text);
+        }
     }
 
     pub fn where_predicates(&self) -> &[Option<FunctionWherePredicate<'source>>] {
@@ -332,7 +350,7 @@ impl<'source> ConditionalAssignmentBranch<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 }
 
@@ -365,7 +383,7 @@ impl<'source> ConditionalReturn<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 
     pub fn parse_value<const MAX_NODES: usize>(
@@ -417,7 +435,7 @@ impl<'source> ConditionalLoopArm<'source> {
         &self,
     ) -> Result<Option<ExpressionTree<'source, MAX_NODES>>, ExpressionError> {
         self.condition
-            .map(|condition| ExpressionParser::new(condition).parse())
+            .map(|condition| ExpressionParser::new(condition).parse_condition())
             .transpose()
     }
 }
@@ -504,7 +522,7 @@ impl<'source> NestedLoopConditionalBlock<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 }
 
@@ -521,8 +539,7 @@ impl<'source> NestedLoopConditionalArm<'source> {
         &self,
     ) -> Result<Option<ExpressionTree<'source, MAX_NODES>>, ExpressionError> {
         self.condition
-            .map(ExpressionParser::new)
-            .map(|parser| parser.parse())
+            .map(|condition| ExpressionParser::new(condition).parse_condition())
             .transpose()
     }
 
@@ -650,7 +667,7 @@ impl<'source> ConditionalLoopBlock<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 }
 
@@ -672,7 +689,7 @@ impl<'source> ConditionalLoopControl<'source> {
     pub fn parse_condition<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.condition).parse()
+        ExpressionParser::new(self.condition).parse_condition()
     }
 }
 
@@ -741,7 +758,7 @@ impl<'source> WhileLoop<'source> {
         &self,
     ) -> Result<Option<ExpressionTree<'source, MAX_NODES>>, ExpressionError> {
         self.condition
-            .map(|condition| ExpressionParser::new(condition).parse())
+            .map(|condition| ExpressionParser::new(condition).parse_condition())
             .transpose()
     }
 
@@ -1188,7 +1205,115 @@ impl<'source> ConstItem<'source> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UseAlias<'source> {
+    pub target: &'source str,
+    pub target_span: Span,
+    pub name: &'source str,
+    pub name_span: Span,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypeAlias<'source> {
+    pub name: &'source str,
+    pub name_span: Span,
+    pub target: TypeRef<'source>,
+}
+
+pub const MAX_STRUCT_FIELDS: usize = 8;
+const MAX_STRUCT_ALIGNMENT: u32 = 1 << 29;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StructField<'source> {
+    pub public: bool,
+    pub name: Option<&'source str>,
+    pub name_span: Option<Span>,
+    pub ty: TypeRef<'source>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StructDeclaration<'source> {
+    pub public: bool,
+    pub c_repr: bool,
+    pub repr_align: Option<u32>,
+    pub name: &'source str,
+    pub name_span: Span,
+    pub has_value_constructor: bool,
+    fields: [Option<StructField<'source>>; MAX_STRUCT_FIELDS],
+    field_count: usize,
+}
+
+impl<'source> StructDeclaration<'source> {
+    pub fn fields(&self) -> &[Option<StructField<'source>>] {
+        &self.fields[..self.field_count]
+    }
+
+    pub(crate) fn minimum_alignment(&self) -> u128 {
+        u128::from(self.repr_align.unwrap_or(1))
+    }
+}
+
+pub(crate) fn is_primitive_type_name(name: &str) -> bool {
+    matches!(name, "bool" | "char" | "str" | "f16" | "f32" | "f64" | "f128")
+        || crate::IntegerType::from_name(name).is_some()
+}
+
+pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
+    let mut tokens = Lexer::new(text);
+    let first = tokens.next_token().ok()??;
+    let separator = tokens.next_token().ok()?;
+    let (name, qualified) = if let Some(separator) = separator {
+        if !matches!(first.text, "self" | "crate") || separator.kind != TokenKind::PathSeparator {
+            return None;
+        }
+        let member = tokens.next_token().ok()??;
+        if tokens.next_token().ok()?.is_some() {
+            return None;
+        }
+        (member.value_identifier()?, true)
+    } else {
+        (first.value_identifier()?, false)
+    };
+    (name.text != "_").then_some((name.text, qualified))
+}
+
+pub(crate) fn flat_array_type(text: &str) -> Option<(&str, u128)> {
+    let mut tokens = Lexer::new(text);
+    if tokens.next_token().ok()??.kind != TokenKind::OpenBracket {
+        return None;
+    }
+    let first = tokens.next_token().ok()??;
+    let mut separator = tokens.next_token().ok()??;
+    let end = if separator.kind == TokenKind::PathSeparator {
+        let member = tokens.next_token().ok()??;
+        separator = tokens.next_token().ok()??;
+        member.span.end
+    } else {
+        first.span.end
+    };
+    if separator.kind != TokenKind::Semicolon {
+        return None;
+    }
+    let element = text.get(first.span.start..end)?;
+    flat_type_name(element)?;
+    let length = tokens.next_token().ok()??;
+    if length.kind != TokenKind::Integer {
+        return None;
+    }
+    let length = crate::expression::decode_integer(length).ok()?;
+    if length.suffix.is_some_and(|suffix| suffix != "usize")
+        || tokens.next_token().ok()??.kind != TokenKind::CloseBracket
+        || tokens.next_token().ok()?.is_some()
+    {
+        return None;
+    }
+    Some((element, length.value))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Item<'source, const MAX_PARAMETERS: usize> {
+    UseAlias(UseAlias<'source>),
+    TypeAlias(TypeAlias<'source>),
+    Struct(StructDeclaration<'source>),
     Function(Function<'source, MAX_PARAMETERS>),
     Const(ConstItem<'source>),
     Static(ConstItem<'source>),
@@ -1196,9 +1321,16 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
     TraitImplementation(TraitImplementation<'source>),
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ImportTargets<'source> {
+    pub(crate) value: Option<&'source str>,
+    pub(crate) type_index: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> {
     items: [Option<Item<'source, MAX_PARAMETERS>>; MAX_ITEMS],
+    import_targets: [ImportTargets<'source>; MAX_ITEMS],
     item_count: usize,
 }
 
@@ -1212,6 +1344,135 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     pub const fn item_count(&self) -> usize {
         self.item_count
     }
+
+    pub(crate) fn declares_value(&self, name: &str) -> bool {
+        self.value_item(name).is_some()
+    }
+
+    pub(crate) fn value_item(&self, name: &str) -> Option<&Item<'source, MAX_PARAMETERS>> {
+        self.items().iter().flatten().find(|item| match item {
+            Item::Function(function) => function.name == name,
+            Item::Const(constant) | Item::Static(constant) => constant.name == name,
+            _ => false,
+        })
+    }
+
+    pub(crate) fn import_targets(&self, item_index: usize) -> ImportTargets<'source> {
+        self.import_targets[item_index]
+    }
+
+    fn imported_target<T>(
+        &self,
+        name: &str,
+        target: impl Fn(ImportTargets<'source>) -> Option<T>,
+    ) -> Option<T> {
+        self.items()
+            .iter()
+            .zip(self.import_targets.iter().copied())
+            .find_map(|(item, targets)| match item {
+                Some(Item::UseAlias(alias)) if alias.name == name => target(targets),
+                _ => None,
+            })
+    }
+
+    fn declared_type_index(&self, name: &str) -> Option<usize> {
+        self.items().iter().position(|item| match item {
+            Some(Item::TypeAlias(alias)) => alias.name == name,
+            Some(Item::Struct(declaration)) => declaration.name == name,
+            _ => false,
+        })
+    }
+
+    pub(crate) fn type_item(&self, name: &str) -> Option<(usize, &Item<'source, MAX_PARAMETERS>)> {
+        let index = self
+            .declared_type_index(name)
+            .or_else(|| self.imported_target(name, |targets| targets.type_index))?;
+        Some((index, self.items[index].as_ref()?))
+    }
+
+    pub(crate) fn resolves_external_core(&self) -> bool {
+        self.type_item("core").is_none()
+            && !self.items().iter().flatten().any(|item| {
+                matches!(item, Item::Trait(declaration) if declaration.name == "core")
+            })
+    }
+
+    fn resolve_import_targets(&mut self) {
+        // Each pass can resolve at least one more link in a forward import chain.
+        for _ in 0..self.item_count {
+            let mut changed = false;
+            for index in 0..self.item_count {
+                let Some(Item::UseAlias(alias)) = self.items[index] else {
+                    continue;
+                };
+                let previous = self.import_targets[index];
+                let direct_type = self.declared_type_index(alias.target);
+                let constructor = direct_type.and_then(|index| match &self.items[index] {
+                    Some(Item::Struct(declaration)) if declaration.has_value_constructor => {
+                        Some(declaration.name)
+                    }
+                    _ => None,
+                });
+                let current = ImportTargets {
+                    // Constructor names participate in import binding and duplicate checks.
+                    // The scalar evaluator still only looks up functions, constants, and statics.
+                    value: previous.value.or_else(|| {
+                        self.declares_value(alias.target)
+                            .then_some(alias.target)
+                            .or(constructor)
+                            .or_else(|| self.imported_target(alias.target, |targets| targets.value))
+                    }),
+                    type_index: previous
+                        .type_index
+                        .or(direct_type)
+                        .or_else(|| self.imported_target(alias.target, |targets| targets.type_index)),
+                };
+                changed |= current != previous;
+                self.import_targets[index] = current;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn value_name<'name>(&'name self, mut name: &'name str) -> Option<&'name str> {
+        if name.contains("::") {
+            let mut tokens = Lexer::new(name);
+            let root = tokens.next_token().ok()??;
+            let separator = tokens.next_token().ok()??;
+            if !matches!(root.text, "self" | "crate") || separator.kind != TokenKind::PathSeparator
+            {
+                return None;
+            }
+            let member = tokens.next_token().ok()??.value_identifier()?;
+            if member.text == "_" || tokens.next_token().ok()?.is_some() {
+                return None;
+            }
+            name = member.text;
+        }
+        if self.declares_value(name) {
+            return Some(name);
+        }
+        if let Some(target) = self.imported_target(name, |targets| targets.value) {
+            return Some(target);
+        }
+        // Retain the unresolved path for missing-target and cycle diagnostics.
+        for _ in 0..=self.item_count {
+            let Some(target) = self.items().iter().flatten().find_map(|item| match item {
+                Item::UseAlias(alias) if alias.name == name => Some(alias.target),
+                _ => None,
+            }) else {
+                return Some(name);
+            };
+            // The duplicate-name check diagnoses a declaration colliding with its alias.
+            if self.declares_value(name) {
+                return Some(name);
+            }
+            name = target;
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1221,10 +1482,28 @@ pub enum ParseErrorKind {
     ExpectedStructName,
     ExpectedEnumName,
     ExpectedStructBody,
+    ExpectedStructFieldColon,
+    ExpectedStructFieldSeparator,
+    ExpectedStructRepresentation,
+    InvalidRepresentationAlignment,
+    RepresentationRequiresStruct,
+    DuplicateStructField,
+    TooManyStructFields,
     ExpectedEnumBody,
     UnsupportedStructDeclaration,
     UnsupportedEnumDeclaration,
+    UnsupportedUsePath,
+    UnsupportedScalarTypeAlias,
+    ExpectedUseSeparator,
+    UnsupportedVisibilityScope,
+    ExpectedVisibilityDelimiter,
     UnsupportedAttribute,
+    InvalidInlineMode,
+    InlineRequiresFunction,
+    InlineOnNakedFunction,
+    InvalidExportName,
+    ExportNameRequiresFunction,
+    ConflictingExportName,
     UnsupportedAbi,
     ExpectedAttributeDelimiter,
     ExpectedIdentifier,
@@ -1278,7 +1557,7 @@ impl ParseErrorKind {
             Self::ExpectedStructBody => Some("expected `{`, `(`, or `;` after the struct name"),
             Self::ExpectedEnumBody => Some("expected `{` after the enum name"),
             Self::UnsupportedStructDeclaration => Some(
-                "struct declarations are unsupported by the experimental MRML compiler. Use the upstream Rust compiler for this source",
+                "the experimental MRML compiler supports non-generic struct declarations with ordinary type names",
             ),
             Self::UnsupportedEnumDeclaration => Some(
                 "enum declarations are unsupported by the experimental MRML compiler. Use the upstream Rust compiler for this source",
@@ -1292,6 +1571,35 @@ impl ParseErrorKind {
 pub struct ParseError {
     pub kind: ParseErrorKind,
     pub span: Span,
+}
+
+#[derive(Default)]
+struct ItemAttributes<'source> {
+    no_mangle: bool,
+    naked: bool,
+    export_abi: Option<FunctionAbi>,
+    export_name: Option<Token<'source>>,
+    inline_hint: Option<Token<'source>>,
+    representation: Option<Token<'source>>,
+    c_repr: bool,
+    repr_align: Option<u32>,
+}
+
+fn export_name_literal(token: Token<'_>) -> Option<&str> {
+    if token.kind != TokenKind::String {
+        return None;
+    }
+    let name = if let Some(raw) = token.text.strip_prefix('r') {
+        let (hashes, body) = raw.split_once('"')?;
+        body.strip_suffix(hashes)?.strip_suffix('"')?
+    } else {
+        let body = token.text.strip_prefix('"')?.strip_suffix('"')?;
+        if body.contains('\\') {
+            return None;
+        }
+        body
+    };
+    (!name.is_empty() && !name.as_bytes().contains(&0)).then_some(name)
 }
 
 pub struct Parser<'source> {
@@ -1438,7 +1746,7 @@ impl<'source> BodyParser<'source> {
             self.take()?;
         }
         let name = self.take()?;
-        let Some(name) = name.filter(|token| token.kind == TokenKind::Identifier) else {
+        let Some(name) = name.and_then(Token::identifier) else {
             return Err(self.error(ParseErrorKind::ExpectedIdentifier, name));
         };
         if mutable && name.text == "_" {
@@ -1535,24 +1843,21 @@ impl<'source> BodyParser<'source> {
         let Some(first) = self.peek()? else {
             return Ok(false);
         };
-        if first.kind != TokenKind::Identifier && first.text != "*" {
+        if first.identifier().is_none() && first.text != "*" {
             return Ok(false);
         }
         let mut probe = self.clone();
         probe.take()?;
         let (name, dereference) = if first.text == "*" {
-            let Some(name) = probe.take()? else {
+            let Some(name) = probe.take()?.and_then(Token::identifier) else {
                 return Ok(false);
             };
-            if name.kind != TokenKind::Identifier {
-                return Ok(false);
-            }
             (name, true)
         } else {
             if matches!(first.text, "if" | "while" | "loop" | "let") {
                 return Ok(false);
             }
-            (first, false)
+            (first.identifier().unwrap(), false)
         };
         let (projection, target_end, invalid_projection) = if dereference {
             (
@@ -1608,21 +1913,18 @@ impl<'source> BodyParser<'source> {
         let Some(first) = self.peek()? else {
             return Ok(None);
         };
-        if first.kind != TokenKind::Identifier && first.text != "*" {
+        if first.identifier().is_none() && first.text != "*" {
             return Ok(None);
         }
         let mut probe = self.clone();
         probe.take()?;
         let (name, dereference) = if first.text == "*" {
-            let Some(name) = probe.take()? else {
+            let Some(name) = probe.take()?.and_then(Token::identifier) else {
                 return Ok(None);
             };
-            if name.kind != TokenKind::Identifier {
-                return Ok(None);
-            }
             (name, true)
         } else {
-            (first, false)
+            (first.identifier().unwrap(), false)
         };
         let (projection, target_end, invalid_projection) = if dereference {
             (
@@ -2287,7 +2589,7 @@ impl<'source> BodyParser<'source> {
                 return Ok(true);
             }
         }
-        if first.kind == TokenKind::Identifier {
+        if first.identifier().is_some() {
             let mut assignment_probe = self.clone();
             let name = assignment_probe.take()?.unwrap();
             assignment_probe.assignment_projection(name.span.end)?;
@@ -2347,6 +2649,22 @@ impl<'source> BodyParser<'source> {
         Ok(true)
     }
 
+    fn parse_non_loop_statements<const MAX_LOCALS: usize>(
+        &mut self,
+        body: &mut FunctionBody<'source, MAX_LOCALS>,
+    ) -> Result<(), ParseError> {
+        // Restart at the more specific forms after each statement.
+        while self.parse_local(body)?
+            || self.parse_assignment(body)?
+            || self.parse_conditional_return_else(body)?
+            || self.parse_conditional_return(body)?
+            || self.parse_conditional_assignment(body)?
+            || self.parse_return(body)?
+            || self.parse_expression_statement(body)?
+        {}
+        Ok(())
+    }
+
     fn parse<const MAX_LOCALS: usize, const MAX_EXPRESSION_NODES: usize>(
         mut self,
     ) -> Result<FunctionBody<'source, MAX_LOCALS>, ParseError> {
@@ -2374,40 +2692,29 @@ impl<'source> BodyParser<'source> {
             implicit_unit: false,
             tail_diverges: false,
         };
-        loop {
-            let before = body.statement_count;
-            while self.parse_local(&mut body)? {}
-            while self.parse_assignment(&mut body)? {}
-            while self.parse_conditional_return_else(&mut body)? {}
-            while self.parse_conditional_return(&mut body)? {}
-            while self.parse_conditional_assignment(&mut body)? {}
-            while self.parse_return(&mut body)? {}
-            while self.parse_expression_statement(&mut body)? {}
-            if body.statement_count == before {
-                break;
+        let tail = loop {
+            self.parse_non_loop_statements(&mut body)?;
+            let tail = self.peek()?;
+            let Some(header) = tail.filter(|token| {
+                matches!(token.text, "while" | "loop") || token.kind == TokenKind::Lifetime
+            }) else {
+                break tail;
+            };
+            if header.text == "loop" || header.kind == TokenKind::Lifetime {
+                let tail_end = self.source.trim_end().len();
+                let candidate = &self.source[header.span.start..tail_end];
+                if ExpressionParser::<MAX_EXPRESSION_NODES>::new(candidate)
+                    .parse()
+                    .is_ok()
+                {
+                    body.tail_span = Span {
+                        start: header.span.start,
+                        end: tail_end,
+                    };
+                    body.tail_expression = candidate;
+                    return Ok(body);
+                }
             }
-        }
-        let mut tail = self.peek()?;
-        if let Some(tail_token) =
-            tail.filter(|token| token.text == "loop" || token.kind == TokenKind::Lifetime)
-        {
-            let tail_end = self.source.trim_end().len();
-            let candidate = &self.source[tail_token.span.start..tail_end];
-            if ExpressionParser::<MAX_EXPRESSION_NODES>::new(candidate)
-                .parse()
-                .is_ok()
-            {
-                body.tail_span = Span {
-                    start: tail_token.span.start,
-                    end: tail_end,
-                };
-                body.tail_expression = candidate;
-                return Ok(body);
-            }
-        }
-        while self.peek()?.is_some_and(|token| {
-            matches!(token.text, "while" | "loop") || token.kind == TokenKind::Lifetime
-        }) {
             let mut probe = self.clone();
             let label = if probe
                 .peek()?
@@ -3074,23 +3381,7 @@ impl<'source> BodyParser<'source> {
             body.while_loops[body.while_loop_count] = Some(loop_statement);
             body.while_loop_count += 1;
             self = probe;
-        }
-        if body.while_loop_count != 0 {
-            loop {
-                let before = body.statement_count;
-                while self.parse_local(&mut body)? {}
-                while self.parse_assignment(&mut body)? {}
-                while self.parse_conditional_return_else(&mut body)? {}
-                while self.parse_conditional_return(&mut body)? {}
-                while self.parse_conditional_assignment(&mut body)? {}
-                while self.parse_return(&mut body)? {}
-                while self.parse_expression_statement(&mut body)? {}
-                if body.statement_count == before {
-                    break;
-                }
-            }
-            tail = self.peek()?;
-        }
+        };
         let tail_end = self.source.trim_end().len();
         if let Some(tail) = tail {
             body.tail_span = Span {
@@ -3609,7 +3900,7 @@ impl<'source> Parser<'source> {
         no_mangle: bool,
         naked: bool,
     ) -> Result<Function<'source, MAX_PARAMETERS>, ParseError> {
-        let name = self.identifier()?;
+        let name = self.value_identifier()?;
         self.expect_kind(
             TokenKind::OpenParen,
             ParseErrorKind::ExpectedParameterSeparator,
@@ -3625,7 +3916,7 @@ impl<'source> Parser<'source> {
                     let token = self.peek()?;
                     return Err(self.error(ParseErrorKind::TooManyParameters, token));
                 }
-                let parameter_name = self.identifier()?;
+                let parameter_name = self.value_identifier()?;
                 self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedParameterSeparator)?;
                 let ty = self.type_until(&[TokenKind::Comma, TokenKind::CloseParen])?;
                 parameters[parameter_count] = Some(Parameter {
@@ -3746,6 +4037,7 @@ impl<'source> Parser<'source> {
             naked,
             name: name.text,
             name_span: name.span,
+            export_name: None,
             parameters,
             parameter_count,
             return_type,
@@ -3790,10 +4082,50 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
-    fn function_attributes(&mut self) -> Result<(bool, bool, Option<FunctionAbi>), ParseError> {
-        let mut no_mangle = false;
-        let mut naked = false;
-        let mut export_abi = None;
+    fn representation_alignment(&mut self) -> Result<u32, ParseError> {
+        self.expect_kind(TokenKind::OpenParen, ParseErrorKind::InvalidRepresentationAlignment)?;
+        let token = self.take()?;
+        let value = token
+            .filter(|token| token.kind == TokenKind::Integer)
+            .and_then(|token| crate::expression::decode_integer(token).ok())
+            .filter(|literal| literal.suffix.is_none())
+            .and_then(|literal| u32::try_from(literal.value).ok())
+            .filter(|value| value.is_power_of_two() && *value <= MAX_STRUCT_ALIGNMENT)
+            .ok_or_else(|| self.error(ParseErrorKind::InvalidRepresentationAlignment, token))?;
+        self.expect_kind(TokenKind::CloseParen, ParseErrorKind::InvalidRepresentationAlignment)?;
+        Ok(value)
+    }
+
+    fn struct_representation(
+        &mut self,
+        attribute: Token<'source>,
+        attributes: &mut ItemAttributes<'source>,
+    ) -> Result<(), ParseError> {
+        self.expect_kind(TokenKind::OpenParen, ParseErrorKind::ExpectedStructRepresentation)?;
+        loop {
+            let hint = self.take()?;
+            match hint.and_then(Token::identifier).map(|hint| hint.text) {
+                Some("C") if !attributes.c_repr => attributes.c_repr = true,
+                Some("align") => {
+                    let alignment = self.representation_alignment()?;
+                    attributes.repr_align = Some(attributes.repr_align.unwrap_or(1).max(alignment));
+                }
+                _ => return Err(self.error(ParseErrorKind::ExpectedStructRepresentation, hint)),
+            }
+            if self.take_text(")")?.is_some() {
+                break;
+            }
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedStructRepresentation)?;
+            if self.take_text(")")?.is_some() {
+                break;
+            }
+        }
+        attributes.representation = Some(attribute);
+        Ok(())
+    }
+
+    fn item_attributes(&mut self) -> Result<ItemAttributes<'source>, ParseError> {
+        let mut attributes = ItemAttributes::default();
         while self.take_text("#")?.is_some() {
             self.expect_kind(
                 TokenKind::OpenBracket,
@@ -3806,7 +4138,7 @@ impl<'source> Parser<'source> {
                     return Err(self.error(ParseErrorKind::UnsupportedAttribute, separator));
                 }
                 let attribute = self.identifier()?;
-                if attribute.text != "export" || export_abi.is_some() {
+                if attribute.text != "export" || attributes.export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(attribute)));
                 }
                 self.expect_kind(
@@ -3829,7 +4161,22 @@ impl<'source> Parser<'source> {
                     TokenKind::CloseParen,
                     ParseErrorKind::ExpectedAttributeDelimiter,
                 )?;
-                export_abi = Some(FunctionAbi::MrmlV1);
+                attributes.export_abi = Some(FunctionAbi::MrmlV1);
+            } else if namespace.text == "repr" {
+                self.struct_representation(namespace, &mut attributes)?;
+            } else if namespace.text == "inline" {
+                if self.take_text("(")?.is_some() {
+                    let mode = self.take()?;
+                    if !mode
+                        .and_then(Token::identifier)
+                        .is_some_and(|mode| matches!(mode.text, "always" | "never"))
+                    {
+                        return Err(self.error(ParseErrorKind::InvalidInlineMode, mode));
+                    }
+                    self.take_text(",")?;
+                    self.expect_kind(TokenKind::CloseParen, ParseErrorKind::InvalidInlineMode)?;
+                }
+                attributes.inline_hint = Some(namespace);
             } else {
                 if namespace.text != "unsafe" {
                     return Err(
@@ -3842,8 +4189,26 @@ impl<'source> Parser<'source> {
                 )?;
                 let attribute = self.identifier()?;
                 match attribute.text {
-                    "no_mangle" if !no_mangle => no_mangle = true,
-                    "naked" if !naked => naked = true,
+                    "no_mangle" if !attributes.no_mangle => attributes.no_mangle = true,
+                    "export_name" if attributes.export_name.is_none() => {
+                        if self.take_text("=")?.is_none() {
+                            let next = self.peek()?;
+                            return Err(self.error(ParseErrorKind::InvalidExportName, next));
+                        }
+                        let value = self.take()?;
+                        let Some((token, text)) =
+                            value.and_then(|token| Some((token, export_name_literal(token)?)))
+                        else {
+                            return Err(self.error(ParseErrorKind::InvalidExportName, value));
+                        };
+                        attributes.export_name = Some(Token { text, ..token });
+                    }
+                    "export_name" => {
+                        return Err(
+                            self.error(ParseErrorKind::ConflictingExportName, Some(attribute))
+                        );
+                    }
+                    "naked" if !attributes.naked => attributes.naked = true,
                     _ => {
                         return Err(
                             self.error(ParseErrorKind::UnsupportedAttribute, Some(attribute))
@@ -3860,11 +4225,43 @@ impl<'source> Parser<'source> {
                 ParseErrorKind::ExpectedAttributeDelimiter,
             )?;
         }
-        Ok((no_mangle, naked, export_abi))
+        if attributes.naked
+            && let Some(hint) = attributes.inline_hint
+        {
+            return Err(self.error(ParseErrorKind::InlineOnNakedFunction, Some(hint)));
+        }
+        if attributes.export_abi.is_some() && let Some(name) = attributes.export_name {
+            return Err(self.error(ParseErrorKind::ConflictingExportName, Some(name)));
+        }
+        Ok(attributes)
+    }
+
+    fn type_alias(&mut self) -> Result<TypeAlias<'source>, ParseError> {
+        let name = self.value_identifier()?;
+        if name.text == "_" || is_primitive_type_name(name.text) {
+            return Err(self.error(ParseErrorKind::UnsupportedScalarTypeAlias, Some(name)));
+        }
+        if self.take_text("=")?.is_none() {
+            let token = self.peek()?;
+            return Err(self.error(ParseErrorKind::ExpectedEquals, token));
+        }
+        let target = self.type_until(&[TokenKind::Semicolon])?;
+        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+        if flat_type_name(target.text).is_none() {
+            return Err(ParseError {
+                kind: ParseErrorKind::UnsupportedScalarTypeAlias,
+                span: target.span,
+            });
+        }
+        Ok(TypeAlias {
+            name: name.text,
+            name_span: name.span,
+            target,
+        })
     }
 
     fn const_item(&mut self, public: bool) -> Result<ConstItem<'source>, ParseError> {
-        let name = self.identifier()?;
+        let name = self.value_identifier()?;
         self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedType)?;
         let ty = self.type_until_text("=")?;
         if self.take_text("=")?.is_none() {
@@ -4383,25 +4780,127 @@ impl<'source> Parser<'source> {
         })
     }
 
-    fn unsupported_aggregate_declaration(
+    // A restricted visibility is explicit, but does not create a public export.
+    fn visibility(&mut self) -> Result<Option<bool>, ParseError> {
+        if self.take_text("pub")?.is_none() {
+            return Ok(None);
+        }
+        if self.take_text("(")?.is_none() {
+            return Ok(Some(true));
+        }
+        self.take_text("in")?;
+        let scope = self.take()?;
+        if !scope.is_some_and(|token| matches!(token.text, "crate" | "self")) {
+            return Err(self.error(ParseErrorKind::UnsupportedVisibilityScope, scope));
+        }
+        self.expect_kind(
+            TokenKind::CloseParen,
+            ParseErrorKind::ExpectedVisibilityDelimiter,
+        )?;
+        Ok(Some(false))
+    }
+
+    fn struct_fields(
+        &mut self,
+        declaration: &mut StructDeclaration<'source>,
+        named: bool,
+    ) -> Result<(), ParseError> {
+        let (closing_kind, closing_text) = if named {
+            (TokenKind::CloseBrace, "}")
+        } else {
+            (TokenKind::CloseParen, ")")
+        };
+        while self.take_text(closing_text)?.is_none() {
+            if declaration.field_count == MAX_STRUCT_FIELDS {
+                let field = self.peek()?;
+                return Err(self.error(ParseErrorKind::TooManyStructFields, field));
+            }
+            let public = self.visibility()?.unwrap_or(false);
+            let name = if named {
+                let name = self.value_identifier()?;
+                if name.text == "_" {
+                    return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(name)));
+                }
+                self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedStructFieldColon)?;
+                if declaration
+                    .fields()
+                    .iter()
+                    .flatten()
+                    .any(|prior| prior.name == Some(name.text))
+                {
+                    return Err(self.error(ParseErrorKind::DuplicateStructField, Some(name)));
+                }
+                Some(name)
+            } else {
+                None
+            };
+            let ty = self.type_until(&[TokenKind::Comma, closing_kind])?;
+            declaration.fields[declaration.field_count] = Some(StructField {
+                public,
+                name: name.map(|name| name.text),
+                name_span: name.map(|name| name.span),
+                ty,
+            });
+            declaration.field_count += 1;
+            if self.take_text(closing_text)?.is_some() {
+                return Ok(());
+            }
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedStructFieldSeparator)?;
+        }
+        Ok(())
+    }
+
+    fn aggregate_declaration(
         &mut self,
         keyword: Token<'source>,
-    ) -> Result<ParseError, ParseError> {
+        public: bool,
+        c_repr: bool,
+        repr_align: Option<u32>,
+    ) -> Result<StructDeclaration<'source>, ParseError> {
         let is_struct = keyword.text == "struct";
         let name = self.take()?;
-        let Some(name) = name.filter(|token| {
-            token.kind == TokenKind::Identifier
-                && !matches!(token.text, "_" | "fn" | "struct" | "enum" | "pub" | "where")
-        }) else {
+        let Some(identifier) = name
+            .and_then(Token::value_identifier)
+            .filter(|token| token.text != "_")
+        else {
             let kind = if is_struct {
                 ParseErrorKind::ExpectedStructName
             } else {
                 ParseErrorKind::ExpectedEnumName
             };
-            return Ok(self.error(kind, name));
+            return Err(self.error(kind, name));
         };
 
         let next = self.peek()?;
+        if is_struct
+            && !is_primitive_type_name(identifier.text)
+            && let Some(opening) = next
+            && matches!(
+                opening.kind,
+                TokenKind::Semicolon | TokenKind::OpenBrace | TokenKind::OpenParen
+            )
+        {
+            let mut declaration = StructDeclaration {
+                public,
+                c_repr,
+                repr_align,
+                name: identifier.text,
+                name_span: identifier.span,
+                has_value_constructor: opening.kind != TokenKind::OpenBrace,
+                fields: [None; MAX_STRUCT_FIELDS],
+                field_count: 0,
+            };
+            self.take()?;
+            match opening.kind {
+                TokenKind::OpenBrace => self.struct_fields(&mut declaration, true)?,
+                TokenKind::OpenParen => {
+                    self.struct_fields(&mut declaration, false)?;
+                    self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+                }
+                _ => {}
+            }
+            return Ok(declaration);
+        }
         let has_body_start = next.is_some_and(|token| {
             matches!(token.text, "{" | "<" | "where")
                 || (is_struct && matches!(token.kind, TokenKind::OpenParen | TokenKind::Semicolon))
@@ -4414,12 +4913,12 @@ impl<'source> Parser<'source> {
             };
             let span = next.map_or(
                 Span {
-                    start: name.span.end,
-                    end: name.span.end,
+                    start: identifier.span.end,
+                    end: identifier.span.end,
                 },
                 |token| token.span,
             );
-            return Ok(ParseError { kind, span });
+            return Err(ParseError { kind, span });
         }
 
         let kind = if is_struct {
@@ -4427,13 +4926,73 @@ impl<'source> Parser<'source> {
         } else {
             ParseErrorKind::UnsupportedEnumDeclaration
         };
-        Ok(ParseError {
+        Err(ParseError {
             kind,
             span: Span {
                 start: keyword.span.start,
-                end: name.span.end,
+                end: identifier.span.end,
             },
         })
+    }
+
+    fn value_identifier(&mut self) -> Result<Token<'source>, ParseError> {
+        let token = self.take()?;
+        token
+            .and_then(Token::value_identifier)
+            .ok_or_else(|| self.error(ParseErrorKind::ExpectedIdentifier, token))
+    }
+
+    fn use_identifier(&mut self) -> Result<Token<'source>, ParseError> {
+        let identifier = self.value_identifier()?;
+        if identifier.text == "_" {
+            return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(identifier)));
+        }
+        Ok(identifier)
+    }
+
+    fn use_alias(&mut self) -> Result<UseAlias<'source>, ParseError> {
+        let target = self.use_identifier()?;
+        let as_keyword = self.take()?;
+        if !as_keyword.is_some_and(|token| token.text == "as") {
+            return Err(self.error(ParseErrorKind::UnsupportedUsePath, as_keyword));
+        }
+        let name = self.use_identifier()?;
+        Ok(UseAlias {
+            target: target.text,
+            target_span: target.span,
+            name: name.text,
+            name_span: name.span,
+        })
+    }
+
+    fn use_declaration<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        &mut self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    ) -> Result<(), ParseError> {
+        let root = self.take()?;
+        if !root.is_some_and(|token| matches!(token.text, "self" | "crate")) {
+            return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
+        }
+        self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+        let grouped = self.take_text("{")?.is_some();
+        loop {
+            if grouped && self.take_text("}")?.is_some() {
+                break;
+            }
+            if module.item_count == MAX_ITEMS {
+                let token = self.peek()?;
+                return Err(self.error(ParseErrorKind::TooManyItems, token));
+            }
+            let alias = self.use_alias()?;
+            module.items[module.item_count] = Some(Item::UseAlias(alias));
+            module.item_count += 1;
+            if !grouped || self.take_text("}")?.is_some() {
+                break;
+            }
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedUseSeparator)?;
+        }
+        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+        Ok(())
     }
 
     pub fn parse_module<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
@@ -4444,6 +5003,7 @@ impl<'source> Parser<'source> {
         self.crate_attributes()?;
         let mut module = Module {
             items: [None; MAX_ITEMS],
+            import_targets: [ImportTargets::default(); MAX_ITEMS],
             item_count: 0,
         };
         while self.peek()?.is_some() {
@@ -4451,16 +5011,60 @@ impl<'source> Parser<'source> {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyItems, token));
             }
-            let (no_mangle, naked, export_abi) = self.function_attributes()?;
-            let public = self.take_text("pub")?.is_some();
+            let ItemAttributes {
+                no_mangle,
+                naked,
+                export_abi,
+                export_name,
+                inline_hint,
+                representation,
+                c_repr,
+                repr_align,
+            } = self.item_attributes()?;
+            let visibility = self.visibility()?;
+            // Only unqualified pub satisfies the public export checks.
+            let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
+            if let Some(representation) = representation
+                && !keyword.is_some_and(|token| token.text == "struct")
+            {
+                return Err(self.error(
+                    ParseErrorKind::RepresentationRequiresStruct,
+                    Some(representation),
+                ));
+            }
+            if let Some(hint) = inline_hint
+                && keyword.is_some_and(|token| {
+                    !matches!(token.text, "fn" | "const" | "extern" | "unsafe")
+                })
+            {
+                return Err(self.error(ParseErrorKind::InlineRequiresFunction, Some(hint)));
+            }
+            if let Some(name) = export_name
+                && keyword.is_some_and(|token| {
+                    !matches!(token.text, "fn" | "const" | "extern" | "unsafe")
+                })
+            {
+                return Err(self.error(ParseErrorKind::ExportNameRequiresFunction, Some(name)));
+            }
+            if keyword.is_some_and(|token| token.text == "use") {
+                if visibility.is_some() || no_mangle || naked || export_abi.is_some() {
+                    return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
+                }
+                self.use_declaration(&mut module)?;
+                continue;
+            }
             if let Some(keyword) = keyword
                 && matches!(keyword.text, "struct" | "enum")
                 && !no_mangle
                 && !naked
                 && export_abi.is_none()
             {
-                return Err(self.unsupported_aggregate_declaration(keyword)?);
+                let declaration =
+                    self.aggregate_declaration(keyword, public, c_repr, repr_align)?;
+                module.items[module.item_count] = Some(Item::Struct(declaration));
+                module.item_count += 1;
+                continue;
             }
             let item = match keyword.map(|token| token.text) {
                 Some("fn") => Item::Function(self.function(
@@ -4561,7 +5165,14 @@ impl<'source> Parser<'source> {
                             _ => return Err(self.error(ParseErrorKind::ExpectedItem, qualifier)),
                         }
                     }
-                    _ if !no_mangle && !naked => Item::Const(self.const_item(public)?),
+                    _ if !no_mangle && !naked => {
+                        if let Some(hint) = inline_hint {
+                            return Err(
+                                self.error(ParseErrorKind::InlineRequiresFunction, Some(hint))
+                            );
+                        }
+                        Item::Const(self.const_item(public)?)
+                    }
                     _ => {
                         let token = self.peek()?;
                         return Err(self.error(ParseErrorKind::ExpectedItem, token));
@@ -4604,10 +5215,11 @@ impl<'source> Parser<'source> {
                     }
                 }
                 Some("static") if !no_mangle && !naked => Item::Static(self.const_item(public)?),
+                Some("type") if !no_mangle && !naked => Item::TypeAlias(self.type_alias()?),
                 Some("trait") if !no_mangle && !naked => {
                     Item::Trait(self.trait_declaration(public)?)
                 }
-                Some("impl") if !no_mangle && !naked && !public => {
+                Some("impl") if !no_mangle && !naked && visibility.is_none() => {
                     Item::TraitImplementation(self.trait_implementation()?)
                 }
                 _ => return Err(self.error(ParseErrorKind::ExpectedItem, keyword)),
@@ -4631,9 +5243,20 @@ impl<'source> Parser<'source> {
             } else {
                 item
             };
+            let item = match (item, export_name) {
+                (Item::Function(mut function), Some(name)) => {
+                    function.export_name = Some(name.text);
+                    Item::Function(function)
+                }
+                (_, Some(name)) => {
+                    return Err(self.error(ParseErrorKind::ExportNameRequiresFunction, Some(name)));
+                }
+                (item, None) => item,
+            };
             module.items[module.item_count] = Some(item);
             module.item_count += 1;
         }
+        module.resolve_import_targets();
         Ok(module)
     }
 }
