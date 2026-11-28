@@ -2544,6 +2544,144 @@ mod tests {
     }
 
     #[test]
+    fn represented_enum_discriminants_evaluate_checked_integer_expressions() {
+        let module = Parser::new(concat!(
+            "#[repr(u8)] enum State { Start = 1 + 2, Next, Other = (137u8 << 1) | 0 } ",
+            "#[repr(i8)] enum Delta { Low = -(2 + 3), Next, ",
+            "High = (127i8 << 1) + ((6i8 / 2i8) >> (160 - 158)) } ",
+            "#[repr(u16)] enum Limit { First = u16::MAX - 1, Last } ",
+            "const START: u8 = State::Start as u8; ",
+            "const NEXT: u8 = State::Next as u8; ",
+            "const OTHER: u8 = State::Other as u8; ",
+            "const NEGATIVE: i32 = Delta::Next as i32; ",
+            "const SHIFTED: i8 = Delta::High as i8; ",
+            "const MAXIMUM: u16 = Limit::Last as u16;",
+        ))
+        .parse_module::<9, 1>()
+        .unwrap();
+        let values = analyze_constants::<6, 12, 9, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("START"), Some(3));
+        assert_eq!(values.resolve("NEXT"), Some(4));
+        assert_eq!(values.resolve("OTHER"), Some(18));
+        assert_eq!(values.resolve("NEGATIVE"), Some(u128::from((-4i32) as u32)));
+        assert_eq!(values.resolve("SHIFTED"), Some(254));
+        assert_eq!(values.resolve("MAXIMUM"), Some(65535));
+
+        for invalid in [
+            "#[repr(u8)] enum Bad { A = (255 + 1) - 1 }",
+            "#[repr(i8)] enum Bad { A = (-128i8) / -1i8 }",
+            "#[repr(u8)] enum Bad { A = 1u16 + 2u16 }",
+            "#[repr(u8)] enum Bad { A = 7 / 0 }",
+            "#[repr(i8)] enum Bad { A = 1i8 >> 256 }",
+            "#[repr(i8)] enum Bad { A = 1i8 >> 256u16 }",
+        ] {
+            let error = Parser::new(invalid).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(error.kind, crate::ParseErrorKind::InvalidEnumDiscriminantExpression);
+        }
+    }
+
+    #[test]
+    fn layout_prelude_respects_the_value_namespace_in_module_initializers() {
+        let module = Parser::new(concat!(
+            "#![no_std] type size_of = u16; ",
+            "#[repr(C)] struct Pair { tag: u8, value: u32 } ",
+            "const SIZE: usize = r#size_of::<Pair>(); ",
+            "const ALIGNMENT: usize = align_of::<size_of>();",
+        ))
+        .parse_module::<4, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 8, 4, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+        assert_eq!(values.resolve("ALIGNMENT"), Some(2));
+
+        for source in [
+            "const fn size_of() -> usize { 42 } const OUT: usize = size_of::<u16>();",
+            "struct size_of(u16); const OUT: usize = size_of::<u16>();",
+            concat!(
+                "const fn measure() -> usize { 42 } use self::measure as align_of; ",
+                "const OUT: usize = align_of::<u16>();",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let error = analyze_constants::<1, 8, 3, 1>(&module, TargetLayout::X86_64).unwrap_err();
+            assert!(matches!(error.kind, SemanticErrorKind::Expression(_)));
+        }
+    }
+
+    #[test]
+    fn core_memory_imports_bind_layout_functions_in_the_value_namespace() {
+        let module = Parser::new(concat!(
+            "use self::width as measure; ",
+            "use ::core::mem::{size_of as width, align_of}; ",
+            "type width = u16; ",
+            "const OUT: usize = measure::<measure>() + align_of::<u32>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 8, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(6));
+
+        const INVALID: &str = concat!(
+            "const fn size_of() -> usize { 42 } ",
+            "use core::mem::size_of as width; ",
+            "const OUT: usize = width();",
+        );
+        let module = Parser::new(INVALID).parse_module::<3, 1>().unwrap();
+        assert!(analyze_constants::<1, 8, 3, 1>(&module, TargetLayout::X86_64).is_err());
+
+        const SHADOWED: &str = "struct core; use core::mem::size_of;";
+        let module = Parser::new(SHADOWED).parse_module::<2, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::ShadowedCoreLayoutPath);
+        assert_eq!(&SHADOWED[error.span.start..error.span.end], "core");
+    }
+
+    #[test]
+    fn imported_offset_of_macros_use_a_separate_namespace() {
+        let module = Parser::new(concat!(
+            "use self::layout as measure; ",
+            "use ::core::mem::{offset_of as layout, size_of as layout}; ",
+            "#[repr(C)] struct Pair { first:u8, last:u32 } ",
+            "const OUT: usize = measure![Pair,last,] + measure::<Pair>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 8, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(12));
+
+        const DUPLICATE: &str = "use core::mem::{offset_of, offset_of as offset_of};";
+        let module = Parser::new(DUPLICATE).parse_module::<2, 1>().unwrap();
+        let error = analyze_constants::<1, 8, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::DuplicateDefinition);
+
+        const INVALID: &str = concat!(
+            "const fn offset_of() -> usize { 42 } ",
+            "use core::mem::offset_of as at; ",
+            "const OUT: usize = at();",
+        );
+        let module = Parser::new(INVALID).parse_module::<3, 1>().unwrap();
+        assert!(analyze_constants::<1, 8, 3, 1>(&module, TargetLayout::X86_64).is_err());
+    }
+
+    #[test]
+    fn qualified_layout_queries_resolve_module_imports() {
+        let module = Parser::new(concat!(
+            "use core::mem::{size_of as layout, offset_of as layout}; ",
+            "#[repr(C)] struct Pair { first:u8, last:u32 } ",
+            "const OUT: usize = self /* local */ :: r#layout::<Pair>() + crate::layout!(Pair,last);",
+        ))
+        .parse_module::<4, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 8, 4, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(12));
+
+        let module = Parser::new("const OUT: usize = crate::size_of::<u16>();")
+            .parse_module::<1, 1>()
+            .unwrap();
+        assert!(analyze_constants::<1, 8, 1, 1>(&module, TargetLayout::X86_64).is_err());
+    }
+
+    #[test]
     fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
         let module = Parser::new(concat!(
             "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",

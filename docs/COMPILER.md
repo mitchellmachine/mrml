@@ -114,7 +114,12 @@ the supported subset.
 A single-level group such as `use self::{BASE as seed, step as advance};`
 uses the same local alias rules. Each member counts toward the module item
 limit, and the group supports a trailing comma.
-External paths and unsupported import forms produce errors at the source.
+Private imports of `size_of`, `align_of`, and `offset_of` from `core::mem`
+can use an absolute or relative path, an optional alias, and a single-level group.
+The functions bind in the value namespace and take explicit type arguments.
+The `offset_of` macro binds in a separate macro namespace. Scalar module
+initializers can call all three imports by their local names or through
+`self::` and `crate::`. Other external imports produce a source error.
 Boolean and integer constant initializers, const-helper bodies, and inline
 const blocks can read previously evaluated module constants through their
 aliases. Local bindings keep precedence. Initializers can also call
@@ -262,11 +267,18 @@ alignment and rounds the enum size. A packed struct caps placement alignment
 for an enum field and uses the full enum size. A supported transparent enum
 has one variant. Up to one primitive scalar field contributes to its layout,
 and any unit fields occupy zero bytes.
+Explicit discriminants under a fixed-width integer representation can use
+closed integer arithmetic, bitwise operations, and the primitive constants
+`MIN`, `MAX`, and `BITS`. The evaluator bounds the expression to 16 nodes and
+checks intermediate arithmetic in the inferred integer types.
 Constant initializers and ordinary native expressions use the same value
 and result type. A type argument can name a local alias of a supported
 integer or Boolean type, or a zero-field struct, including imported names.
 Names resolve in the type namespace even when a value shares the spelling.
 Module initializers validate these type arguments in all branches.
+Scalar module initializers can use the Rust prelude functions
+`size_of::<T>()` and `align_of::<T>()`. Module declarations and imports in
+the value namespace take precedence.
 A local type or trait name `core` shadows the relative path. The absolute
 path still selects the external crate. On the native x86-64 targets,
 `#[repr(C)]` struct sizes include field alignment and trailing padding.

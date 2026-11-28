@@ -241,6 +241,12 @@ pub fn analyze_constants<
 ) -> Result<ConstantTable<'source, MAX_CONSTANTS>, SemanticError> {
     const VALUE_NAMESPACE: u8 = 1;
     const TYPE_NAMESPACE: u8 = 2;
+    const MACRO_NAMESPACE: u8 = 4;
+    if let Some(span) = module.relative_core_layout_import
+        && !module.resolves_external_core()
+    {
+        return Err(SemanticError { kind: SemanticErrorKind::ShadowedCoreLayoutPath, span });
+    }
     let mut symbols = [None; MAX_ITEMS];
     let mut struct_states = [StructFieldState::Unchecked; MAX_ITEMS];
     let mut table = ConstantTable {
@@ -293,7 +299,9 @@ pub fn analyze_constants<
             }
             Item::UseAlias(alias) => {
                 let targets = module.import_targets(item_index);
-                if targets.value.is_none() && targets.type_index.is_none() {
+                let has_value = targets.value.is_some() || targets.layout.function.is_some();
+                let has_macro = targets.layout.offset_of;
+                if !has_value && !has_macro && targets.type_index.is_none() {
                     let kind = if module.value_name(alias.target).is_none() {
                         SemanticErrorKind::CyclicImport
                     } else {
@@ -311,8 +319,9 @@ pub fn analyze_constants<
                         span: alias.name_span,
                     });
                 }
-                let namespaces = (u8::from(targets.value.is_some()) * VALUE_NAMESPACE)
-                    | (u8::from(targets.type_index.is_some()) * TYPE_NAMESPACE);
+                let namespaces = (u8::from(has_value) * VALUE_NAMESPACE)
+                    | (u8::from(targets.type_index.is_some()) * TYPE_NAMESPACE)
+                    | (u8::from(has_macro) * MACRO_NAMESPACE);
                 (alias.name, alias.name_span, namespaces)
             }
             Item::TraitImplementation(_) => continue,
@@ -1620,8 +1629,9 @@ fn evaluate_module_constant<
     let cast_types = |name: &str| {
         resolve_module_scalar_type_name(module, name).ok().and_then(crate::IntegerType::from_name)
     };
+    let layout_names = |name: &str| module.layout_names(name);
     let mut tree = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(constant.initializer)
-        .parse_module_initializer(Some(&cast_types))
+        .parse_module_initializer(Some(&cast_types), Some(&layout_names))
         .map_err(|error| SemanticError {
             kind: SemanticErrorKind::Expression(error.kind),
             span: Span {
@@ -4134,6 +4144,20 @@ fn expression_contains_call<const MAX_NODES: usize>(
     }
 }
 
+pub(crate) fn evaluate_closed_integer<const MAX_EXPRESSION_NODES: usize>(
+    expression: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
+    ty: crate::IntegerType,
+) -> Result<u128, SemanticErrorKind> {
+    let target = TargetLayout::X86_64;
+    let module = Module::<0, 0>::empty();
+    let table = ConstantTable::<0> { constants: [], count: 0 };
+    let constants = ConstCallResolver::from_constants(&table, &module, target)?;
+    let context = ConstCallContext { module: &module, target };
+    evaluate_call_aware_integer(
+        &context, expression, expression.root(), ty, &constants, ConstEvalDepth::ROOT,
+    )
+}
+
 fn evaluate_call_aware_integer<
     const MAX_EXPRESSION_NODES: usize,
     const MAX_ITEMS: usize,
@@ -4260,8 +4284,8 @@ fn evaluate_call_aware_integer<
                 operator,
                 BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight
             ) {
-                let right_type =
-                    integer_expression_type(context, tree, right, constants).unwrap_or(ty);
+                let right_type = integer_expression_type(context, tree, right, constants)
+                    .unwrap_or(crate::IntegerType::I32);
                 evaluate_call_aware_integer(context, tree, right, right_type, constants, depth)?
             } else {
                 recurse(right)?
@@ -5014,15 +5038,11 @@ fn evaluate_call_aware_unsigned_binary(
         BinaryOperator::BitOr => Ok(left | right),
         BinaryOperator::BitXor => Ok(left ^ right),
         BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
-            let distance = u32::try_from(right).map_err(|_| ConstEvalError::InvalidShift)?;
-            if distance >= u32::from(bits) {
+            if right >= u128::from(bits) {
                 return Err(ConstEvalError::InvalidShift);
             }
-            if operator == BinaryOperator::ShiftLeft {
-                checked(left.checked_shl(distance))
-            } else {
-                Ok(left >> distance)
-            }
+            let left_shift = operator == BinaryOperator::ShiftLeft;
+            Ok(shift_integer_bits(left, right, bits, left_shift, false, false))
         }
         _ => Err(ConstEvalError::InvalidCast),
     }
@@ -5054,15 +5074,11 @@ fn evaluate_call_aware_signed_binary(
         BinaryOperator::BitOr => Ok(left_bits | right_bits),
         BinaryOperator::BitXor => Ok(left_bits ^ right_bits),
         BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
-            let distance = u32::try_from(right).map_err(|_| ConstEvalError::InvalidShift)?;
-            if distance >= u32::from(bits) {
+            if right_bits >= u128::from(bits) {
                 return Err(ConstEvalError::InvalidShift);
             }
-            if operator == BinaryOperator::ShiftLeft {
-                encode(left.checked_shl(distance))
-            } else {
-                encode(left.checked_shr(distance))
-            }
+            let left_shift = operator == BinaryOperator::ShiftLeft;
+            Ok(shift_integer_bits(left_bits, right_bits, bits, left_shift, true, false))
         }
         _ => Err(ConstEvalError::InvalidCast),
     }
