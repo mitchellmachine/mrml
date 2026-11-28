@@ -1576,7 +1576,10 @@ unsafe fn launch_after_exit(
     };
     let mut dmar = [0; MAX_HANDOFF_DMA_ACPI_TABLE_BYTES];
     let mut mcfg = [0; MAX_HANDOFF_DMA_ACPI_TABLE_BYTES];
-    let dma_acpi = if transition.boot_dma.is_some() {
+    let copy_dma_inventory = transition.boot_dma.is_some();
+    #[cfg(feature = "retained-envelope-boot")]
+    let copy_dma_inventory = copy_dma_inventory || transition.boot_host_tables.is_some();
+    let dma_acpi = if copy_dma_inventory {
         use mrml_kernel::arch::x86_64::{AcpiError, copy_dmar, copy_mcfg};
         match copy_dmar(&mut acpi_memory, acpi_root, &mut dmar) {
             Ok(dmar_len) => match copy_mcfg(&mut acpi_memory, acpi_root, &mut mcfg) {
@@ -2571,7 +2574,9 @@ fn enter_kernel(
         installed_recovery_sata_route, isolation_override, madt, handoff,
     )
     .map_err(|_| LOAD_ERROR)?;
-    let handoff_length = if let Some((dmar, mcfg)) = dma_acpi {
+    let handoff_length = if let Some((dmar, mcfg)) = dma_acpi
+        && transition.boot_dma.is_some()
+    {
         append_boot_dma_acpi(handoff_length, dmar, mcfg, handoff).map_err(|_| LOAD_ERROR)?
     } else {
         handoff_length
@@ -2592,8 +2597,15 @@ fn enter_kernel(
         handoff_length
     };
     let handoff_length = if let Some(selection) = supervisor_selection {
-        mrml_kernel::append_boot_supervisor_selection(handoff_length, selection, handoff)
-            .map_err(|_| LOAD_ERROR)?
+        if let Some((dmar, mcfg)) = dma_acpi
+            && transition.boot_dma.is_none()
+        {
+            mrml_kernel::append_boot_supervisor_inventory(handoff_length, selection, dmar, mcfg, handoff)
+                .map_err(|_| LOAD_ERROR)?
+        } else {
+            mrml_kernel::append_boot_supervisor_selection(handoff_length, selection, handoff)
+                .map_err(|_| LOAD_ERROR)?
+        }
     } else {
         handoff_length
     };

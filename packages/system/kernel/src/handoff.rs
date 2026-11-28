@@ -988,8 +988,12 @@ impl BootHandoff {
         if !framebuffer_is_mmio {
             return Err(HandoffError::FramebufferOutsideMmio);
         }
-        if dma_acpi_lengths.is_some() && boot_dma.is_none() {
-            return Err(HandoffError::NonCanonical);
+        if dma_acpi_lengths.is_some() {
+            match (boot_dma, boot_host_tables) {
+                (Some(_), None) => {}
+                (None, Some(_)) if envelope_only && supervisor_selection.is_some() => {}
+                _ => return Err(HandoffError::NonCanonical),
+            }
         }
         // The envelope's release was set from image_version when decoded.
         // The complete page-rounded envelope must fit in one eligible region.
@@ -1115,6 +1119,7 @@ pub fn append_boot_dma_acpi(
     let handoff = decode_for_append(&output[..length])?;
     if handoff.supervisor_selection().is_some()
         || handoff.boot_dma().is_none()
+        || handoff.boot_host_tables().is_some()
         || handoff.dma_acpi_lengths.is_some()
     {
         return Err(HandoffError::NonCanonical);
@@ -1122,12 +1127,17 @@ pub fn append_boot_dma_acpi(
     let flags = read_u16(output, 22) | FLAG_DMA_ACPI;
     output[22..24].copy_from_slice(&flags.to_le_bytes());
     output[16..20].copy_from_slice(&(total as u32).to_le_bytes());
-    let start = length + DMA_ACPI_LENGTH_BYTES;
-    output[length..length + 2].copy_from_slice(&(dmar.len() as u16).to_le_bytes());
-    output[length + 2..start].copy_from_slice(&(mcfg.len() as u16).to_le_bytes());
-    output[start..start + dmar.len()].copy_from_slice(dmar);
-    output[start + dmar.len()..total].copy_from_slice(mcfg);
+    write_dma_acpi(&mut output[length..total], dmar, mcfg);
     Ok(total)
+}
+
+fn write_dma_acpi(trailer: &mut [u8], dmar: &[u8], mcfg: &[u8]) {
+    let (lengths, tables) = trailer.split_at_mut(DMA_ACPI_LENGTH_BYTES);
+    lengths[..2].copy_from_slice(&(dmar.len() as u16).to_le_bytes());
+    lengths[2..].copy_from_slice(&(mcfg.len() as u16).to_le_bytes());
+    let (out_dmar, out_mcfg) = tables.split_at_mut(dmar.len());
+    out_dmar.copy_from_slice(dmar);
+    out_mcfg.copy_from_slice(mcfg);
 }
 
 fn validate_usb_pci_record(record: &[u8; BOOT_USB_PCI_RECORD_BYTES]) -> Result<(), HandoffError> {
@@ -1264,7 +1274,38 @@ pub fn append_boot_supervisor_selection(
     selection: BootSupervisorSelection,
     output: &mut [u8],
 ) -> Result<usize, HandoffError> {
-    let total = length
+    append_supervisor_trailers(length, selection, None, output)
+}
+
+/// Atomically appends firmware DMAR/MCFG metadata and an enrolled selection
+/// to a v3 handoff with a host-table arena, but no diagnostic DMA allocation.
+/// The copied bytes confer no access or isolation authority.
+pub fn append_boot_supervisor_inventory(
+    length: usize,
+    selection: BootSupervisorSelection,
+    dmar: &[u8],
+    mcfg: &[u8],
+    output: &mut [u8],
+) -> Result<usize, HandoffError> {
+    append_supervisor_trailers(length, selection, Some((dmar, mcfg)), output)
+}
+
+fn append_supervisor_trailers(
+    length: usize,
+    selection: BootSupervisorSelection,
+    inventory: Option<(&[u8], &[u8])>,
+    output: &mut [u8],
+) -> Result<usize, HandoffError> {
+    let inventory_bytes = if let Some((dmar, mcfg)) = inventory {
+        validate_dma_acpi_tables(dmar, mcfg)?;
+        DMA_ACPI_LENGTH_BYTES + dmar.len() + mcfg.len()
+    } else {
+        0
+    };
+    let selection_start = length
+        .checked_add(inventory_bytes)
+        .ok_or(HandoffError::NonCanonical)?;
+    let total = selection_start
         .checked_add(SUPERVISOR_TRAILER_BYTES)
         .filter(|&size| size <= output.len() && size <= MAX_HANDOFF_BYTES)
         .ok_or(HandoffError::NonCanonical)?;
@@ -1272,14 +1313,26 @@ pub fn append_boot_supervisor_selection(
     if handoff.supervisor_selection().is_some() {
         return Err(HandoffError::NonCanonical);
     }
-    let flags = read_u16(output, 22);
+    let mut flags = read_u16(output, 22);
+    if inventory.is_some() {
+        if handoff.boot_host_tables().is_none()
+            || handoff.boot_dma().is_some()
+            || handoff.dma_acpi_lengths.is_some()
+        {
+            return Err(HandoffError::NonCanonical);
+        }
+        flags |= FLAG_DMA_ACPI;
+    }
     validate_supervisor_selection(
         selection, flags, handoff.evidence().image_version(), handoff.retained_envelope(),
     )?;
     let record = selection.encode();
     let recorded_digest = mrml_crypto::Sha3_512::digest(&record);
-    output[length..length + record.len()].copy_from_slice(&record);
-    output[length + record.len()..total].copy_from_slice(&recorded_digest);
+    if let Some((dmar, mcfg)) = inventory {
+        write_dma_acpi(&mut output[length..selection_start], dmar, mcfg);
+    }
+    output[selection_start..selection_start + record.len()].copy_from_slice(&record);
+    output[selection_start + record.len()..total].copy_from_slice(&recorded_digest);
     if !output.starts_with(ENVELOPE_HANDOFF_MAGIC) {
         output[..16].copy_from_slice(SUPERVISOR_HANDOFF_MAGIC);
     }
