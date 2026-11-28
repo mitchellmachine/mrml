@@ -304,7 +304,7 @@ impl<const UNITS: usize> BootVtdReadPlan<UNITS> {
         Ok(Self { mappings })
     }
 
-    pub fn mappings(&self) -> impl Iterator<Item = (u16, Mapping)> + '_ {
+    pub fn mappings(&self) -> impl Iterator<Item = (u16, Mapping)> + Clone + '_ {
         self.mappings.iter().flatten().copied()
     }
 
