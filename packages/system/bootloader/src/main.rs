@@ -1380,7 +1380,7 @@ unsafe extern "sysv64" fn mrml_user_call_dispatch(frame: *mut UserCallFrame) {
             halt();
         }
         let terminated = runtime.terminate_current().unwrap_or_else(|_| halt());
-        if terminated.task != current || terminated.next != ScheduleOutcome::Idle {
+        if terminated.task() != current || terminated.outcome() != ScheduleOutcome::Idle {
             halt();
         }
         asm!(

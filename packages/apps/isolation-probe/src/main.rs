@@ -11,6 +11,15 @@ global_asm!(
         .section .text$a,"xr"
         .global efi_main
     efi_main:
+        // Ensure the signed probe actually uses a relocated absolute address.
+        // RIP-relative address formation alone would not check DIR64 fixups.
+        lea rax, [rip + efi_main]
+        cmp rax, [rip + .Labsolute_entry]
+        jne .Ltrap
+        push rax
+        pop rdi
+        cmp rax, rdi
+        jne .Ltrap
         mov rax, 3
         xor rdi, rdi
         xor rsi, rsi
@@ -19,7 +28,12 @@ global_asm!(
         xor r8, r8
         xor r9, r9
         int 0x80
+    .Ltrap:
         ud2
+        .section .rdata,"dr"
+        .balign 8
+    .Labsolute_entry:
+        .quad efi_main
     "#
 );
 

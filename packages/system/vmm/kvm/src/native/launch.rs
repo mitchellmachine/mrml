@@ -1,7 +1,8 @@
 #[cfg(test)]
 use mrml_kernel::arch::x86_64::PRIVILEGE_STACK_ARENA_PAGES;
 use mrml_kernel::arch::x86_64::{
-    Mapping, PagePermissions, PageTableBuilder, PerCpuPrivilegeStacks, PrivilegeStackLayout,
+    ApplicationAslrLayout, Mapping, PagePermissions, PageTableBuilder, PerCpuPrivilegeStacks,
+    PrivilegeStackLayout,
     VirtAddr,
 };
 use mrml_kernel::{
@@ -572,7 +573,7 @@ impl<const N: usize> PreparedKvmGuest<N> {
             || application.version() != executable.artifact().version()
             || application.measurement() != *executable.artifact().digest()
             || application.image_pages().checked_mul(PAGE_SIZE) != Some(image_bytes)
-            || application.image_virtual() != executable.image().image_base()
+            || !ApplicationAslrLayout::matches_image(executable.image(), application)
             || application.entry()
                 != application
                     .image_virtual()

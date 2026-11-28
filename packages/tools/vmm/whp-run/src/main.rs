@@ -31,7 +31,9 @@ use mrml_deployment::{
 };
 use mrml_error::{Result, anyhow};
 #[cfg(target_os = "windows")]
-use mrml_kernel::arch::x86_64::{Mapping, PRIVILEGE_STACK_ARENA_PAGES, PagePermissions, VirtAddr};
+use mrml_kernel::arch::x86_64::{
+    ApplicationAslrLayout, Mapping, PRIVILEGE_STACK_ARENA_PAGES, PagePermissions, VirtAddr,
+};
 #[cfg(all(target_os = "windows", feature = "cuda"))]
 use mrml_kernel::verify_gpu_kernel_bundle;
 #[cfg(target_os = "windows")]
@@ -2133,7 +2135,7 @@ fn application_main() -> Result<()> {
     }
     let application_package_id = if arguments.len() == 9 {
         match arguments[5].as_str() {
-            "application-probe" => Some("org.mrml.app.isolation-probe"),
+            "application-probe" | "application-aslr-probe" => Some("org.mrml.app.isolation-probe"),
             "gui-application-probe" => Some("org.mrml.app.gui-probe"),
             _ => None,
         }
@@ -2230,7 +2232,7 @@ fn application_main() -> Result<()> {
         && !smp_periodic_balance_mode
     {
         return Err(anyhow!(
-            "usage: mrml-whp-run KERNEL.mrp PACKAGE.public KERNEL.public MINIMUM_VERSION MODE [SYSTEM.mrs SYSTEM_RELEASE.public | ARTIFACT.signed ARTIFACT.public ARTIFACT_MINIMUM_VERSION | CONSUMER.signed CONSUMER.public CONSUMER_MINIMUM PROVIDER.signed PROVIDER.public PROVIDER_MINIMUM GENERAL_SYSTEM.mrs GENERAL_SYSTEM.public]\n       MODE component-release-inputs writes GENERATION.bin CATALOG.bin RUNTIME.bin in the final three positions after verifying the same component inputs\n       mrml-whp-run --verify-boot-artifacts KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public\n       mrml-whp-run --export-cuda-bundle OUTPUT.ptx\n       mrml-whp-run --guest-cet"
+            "usage: mrml-whp-run KERNEL.mrp PACKAGE.public KERNEL.public MINIMUM_VERSION MODE [SYSTEM.mrs SYSTEM_RELEASE.public | ARTIFACT.signed ARTIFACT.public ARTIFACT_MINIMUM_VERSION | CONSUMER.signed CONSUMER.public CONSUMER_MINIMUM PROVIDER.signed PROVIDER.public PROVIDER_MINIMUM GENERAL_SYSTEM.mrs GENERAL_SYSTEM.public]\n       MODE component-release-inputs writes GENERATION.bin CATALOG.bin RUNTIME.bin in the final three positions after verifying the same component inputs\n       mrml-whp-run --verify-boot-artifacts KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public\n       mrml-whp-run --export-cuda-bundle OUTPUT.ptx\n       mrml-whp-run --guest-cet\n       MODE application-aslr-probe requires a relocatable signed application"
         ));
     }
     let minimum_version = arguments[4]
@@ -2422,7 +2424,16 @@ fn application_main() -> Result<()> {
             .checked_add(PAGE_SIZE - 1)
             .ok_or_else(|| anyhow!("application image-page rounding overflow"))?
             / PAGE_SIZE;
-        let image_virtual = application.image().image_base();
+        let (image_virtual, stack_top) = if arguments[5] == "application-aslr-probe" {
+            let mut random = [0u8; 6];
+            mrml_runtime::fill_random(&mut random)
+                .map_err(|_| anyhow!("operating-system ASLR entropy failed"))?;
+            let placement = ApplicationAslrLayout::choose(application.image(), random)
+                .map_err(|error| anyhow!("required application ASLR rejected: {:?}", error))?;
+            (placement.image_base(), placement.stack_top())
+        } else {
+            (application.image().image_base(), APPLICATION_STACK_TOP)
+        };
         Some(
             ApplicationLaunch::new(
                 PhysAddr::new(APPLICATION_ARTIFACT_PHYSICAL)
@@ -2438,7 +2449,7 @@ fn application_main() -> Result<()> {
                 PhysAddr::new(APPLICATION_STACK_PHYSICAL)
                     .map_err(|_| anyhow!("invalid application stack address"))?,
                 8,
-                APPLICATION_STACK_TOP,
+                stack_top,
                 PhysAddr::new(APPLICATION_TABLE_PHYSICAL)
                     .map_err(|_| anyhow!("invalid application table address"))?,
                 32,

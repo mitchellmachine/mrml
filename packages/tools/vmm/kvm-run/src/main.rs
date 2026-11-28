@@ -20,7 +20,9 @@ use mrml_deployment::{
 };
 use mrml_error::{Result, anyhow};
 #[cfg(target_os = "linux")]
-use mrml_kernel::arch::x86_64::{Mapping, PRIVILEGE_STACK_ARENA_PAGES, PagePermissions, VirtAddr};
+use mrml_kernel::arch::x86_64::{
+    ApplicationAslrLayout, Mapping, PRIVILEGE_STACK_ARENA_PAGES, PagePermissions, VirtAddr,
+};
 #[cfg(target_os = "linux")]
 use mrml_kernel::{
     ActiveMicrovmProjectionPlan, AdmittedApplicationGuestFactory, AffinityDeadlineVmBackend,
@@ -1106,7 +1108,7 @@ impl LaunchMode {
     fn parse(value: &str) -> Result<Self> {
         match value {
             "boot" => Ok(Self::Boot),
-            "application-probe" => Ok(Self::ApplicationProbe),
+            "application-probe" | "application-aslr-probe" => Ok(Self::ApplicationProbe),
             "gui-application-probe" => Ok(Self::GuiApplicationProbe),
             "fault-probe" => Ok(Self::FaultProbe),
             "timer-probe" => Ok(Self::TimerProbe),
@@ -1141,7 +1143,7 @@ impl LaunchMode {
             "smp-service-migration-probe" => Ok(Self::SmpServiceMigrationProbe),
             "smp-periodic-balance-probe" => Ok(Self::SmpPeriodicBalanceProbe),
             _ => Err(anyhow!(
-                "mode must be boot, application-probe, gui-application-probe, fault-probe, timer-probe, preemption-probe, user-probe, service-probe, certificate-service-probe, deadline-receive-probe, deadline-receive-message-probe, deadline-receive-cancel-probe, deadline-receive-cancel-denied-probe, deadline-receive-cancel-replay-probe, invalid-return-probe, buffer-drift-probe, component-service-probe, component-release-inputs, block-service-probe, block-guest-driver-probe, pci-configuration-probe, service-restart-request-probe, fat32-ready-probe, fat32-data-probe, fat32-restart-probe, service-preemption-probe, gpu-benchmark, smp-probe, smp-scheduler-probe, smp-ipi-probe, smp-service-migration-probe, smp-periodic-balance-probe, scanout-service-probe, or scanout-service-denied-probe"
+                "mode must be boot, application-probe, application-aslr-probe, gui-application-probe, fault-probe, timer-probe, preemption-probe, user-probe, service-probe, certificate-service-probe, deadline-receive-probe, deadline-receive-message-probe, deadline-receive-cancel-probe, deadline-receive-cancel-denied-probe, deadline-receive-cancel-replay-probe, invalid-return-probe, buffer-drift-probe, component-service-probe, component-release-inputs, block-service-probe, block-guest-driver-probe, pci-configuration-probe, service-restart-request-probe, fat32-ready-probe, fat32-data-probe, fat32-restart-probe, service-preemption-probe, gpu-benchmark, smp-probe, smp-scheduler-probe, smp-ipi-probe, smp-service-migration-probe, smp-periodic-balance-probe, scanout-service-probe, or scanout-service-denied-probe"
             )),
         }
     }
@@ -2617,7 +2619,16 @@ fn application_main() -> Result<()> {
             .checked_add(PAGE_SIZE - 1)
             .ok_or_else(|| anyhow!("application image-page rounding overflow"))?
             / PAGE_SIZE;
-        let image_virtual = application.image().image_base();
+        let (image_virtual, stack_top) = if arguments[5] == "application-aslr-probe" {
+            let mut random = [0u8; 6];
+            mrml_runtime::fill_random(&mut random)
+                .map_err(|_| anyhow!("operating-system ASLR entropy failed"))?;
+            let placement = ApplicationAslrLayout::choose(application.image(), random)
+                .map_err(|error| anyhow!("required application ASLR rejected: {:?}", error))?;
+            (placement.image_base(), placement.stack_top())
+        } else {
+            (application.image().image_base(), APPLICATION_STACK_TOP)
+        };
         Some(
             ApplicationLaunch::new(
                 PhysAddr::new(APPLICATION_ARTIFACT_PHYSICAL)
@@ -2633,7 +2644,7 @@ fn application_main() -> Result<()> {
                 PhysAddr::new(APPLICATION_STACK_PHYSICAL)
                     .map_err(|_| anyhow!("invalid application stack address"))?,
                 8,
-                APPLICATION_STACK_TOP,
+                stack_top,
                 PhysAddr::new(APPLICATION_TABLE_PHYSICAL)
                     .map_err(|_| anyhow!("invalid application table address"))?,
                 32,
