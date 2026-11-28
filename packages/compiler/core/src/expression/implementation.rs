@@ -915,6 +915,31 @@ pub enum IntegerAssociatedConstant {
     Minimum,
     Maximum,
     Bits,
+    SizeOf,
+}
+
+impl IntegerAssociatedConstant {
+    pub(crate) const fn result_type(self, integer_type: IntegerType) -> IntegerType {
+        match self {
+            Self::Minimum | Self::Maximum => integer_type,
+            Self::Bits => IntegerType::U32,
+            Self::SizeOf => IntegerType::Usize,
+        }
+    }
+
+    pub(crate) fn value(self, integer_type: IntegerType, pointer_bits: u8) -> Option<u128> {
+        let bits = integer_type.bits(pointer_bits)?;
+        Some(match self {
+            Self::Minimum if integer_type.is_signed() => 1u128 << (bits - 1),
+            Self::Minimum => 0,
+            Self::Maximum => {
+                let mask = u128::MAX >> (128 - bits);
+                if integer_type.is_signed() { mask >> 1 } else { mask }
+            }
+            Self::Bits => u128::from(bits),
+            Self::SizeOf => u128::from(bits / 8),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1939,9 +1964,12 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 target: ScalarType::Integer(integer_type),
                 ..
             }
-            | ExprKind::IntegerAssociatedConstant { integer_type, .. }
             | ExprKind::IntegerEndianFrom { integer_type, .. }
             | ExprKind::IntegerFromBytes { integer_type, .. } => Some(integer_type),
+            ExprKind::IntegerAssociatedConstant {
+                integer_type,
+                constant,
+            } => Some(constant.result_type(integer_type)),
             ExprKind::Unary { operand, .. }
             | ExprKind::InlineConst { operand }
             | ExprKind::UnsafeBlock { operand }
@@ -2384,12 +2412,46 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         })
     }
 
+    fn expect_size_of_token(&mut self, text: &str) -> Result<Token<'source>, ExpressionError> {
+        let token = self.take()?;
+        token
+            .filter(|token| token.identifier().unwrap_or(*token).text == text)
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))
+    }
+
+    fn absolute_integer_size_of(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
+        for text in ["core", "::", "mem", "::", "size_of", "::", "<"] {
+            self.expect_size_of_token(text)?;
+        }
+        let ty = self.take()?;
+        let integer_type = ty
+            .and_then(Token::identifier)
+            .and_then(|token| IntegerType::from_name(token.text))
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
+        if self.peek()?.is_some_and(|token| token.kind == TokenKind::Comma) {
+            self.take()?;
+        }
+        self.expect_size_of_token(">")?;
+        self.expect_size_of_token("(")?;
+        let close = self.expect_size_of_token(")")?;
+        self.push(Expr {
+            kind: ExprKind::IntegerAssociatedConstant {
+                integer_type,
+                constant: IntegerAssociatedConstant::SizeOf,
+            },
+            span: Span { start, end: close.span.end },
+        })
+    }
+
     fn atom(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
         if depth == MAX_EXPRESSION_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, self.lookahead));
         }
         let token = self.take()?;
         match token {
+            Some(token) if token.kind == TokenKind::PathSeparator => {
+                self.absolute_integer_size_of(token.span.start)
+            }
             Some(token) if token.text == "break" => {
                 if self
                     .peek()?
