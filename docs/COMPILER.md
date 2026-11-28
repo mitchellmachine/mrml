@@ -2514,6 +2514,14 @@ passed 650 unit, 1 component, 10 conformance, and 349 replacement tests (1,010
 total). Byte/raw-byte/C strings, literal pooling, larger data or relocation
 capacities, and general static data remain outside this checkpoint.
 
+### Const helpers under the public compiler stack budget
+
+The x86-64 frontend completes body classification before entering constant
+or typed runtime emission. Constant helper evaluation therefore runs without
+the classification and typed runtime body storage in its caller's stack frame.
+Direct scalar helpers, nested helper calls, and helpers with a local statement
+compile through the debug driver within the configured 32 MiB stack budget.
+
 ### Constant integer inversion
 
 Constant IR retains the operand type of explicitly suffixed integers and byte
