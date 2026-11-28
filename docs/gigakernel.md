@@ -536,6 +536,13 @@ source. A missing or unstable observation rejects the entire set and
 identifies the exact unit that failed. A successful set still does not
 establish read authority, ownership or containment.
 
+The advertised register footprint can now be checked beyond the first
+page. Every unit needs a layout associated with its exact segment and
+base. Its full page-rounded footprint must be classified as MMIO and
+must avoid other remappers, ECAM, firmware reserved DMA ranges and the
+host table arena. This is a geometry check, not a live mapping or
+device ownership claim. Normal boot does not yet call it.
+
 The same sampler passed against QEMU 11.1.3's q35 Intel IOMMU model in
 Arch WSL. The CPU was paused, with no disk, USB controller or physical
 device passed through. The fixture issued exactly eight fixed register
