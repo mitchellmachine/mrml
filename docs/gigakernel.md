@@ -534,6 +534,11 @@ with the device PAT index and no physical aliases in that root. It does not
 install mappings, verify the CPU's live memory type or retired translations,
 or read device registers. Normal boot does not use this plan yet.
 
+All windows must fit in one high-half PML4 slot. Before building a detached
+branch, a read-only check can verify that the exact boot root's slot is zero
+and that no existing leaf or page-table frame covers any ECAM page. It does
+not allocate or publish the branch.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.

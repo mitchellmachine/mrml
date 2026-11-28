@@ -22,6 +22,7 @@ pub enum PlatformMmioError {
 #[derive(Debug)]
 pub struct BootEcamReadPlan<const WINDOWS: usize> {
     mappings: [Option<Mapping>; WINDOWS],
+    slot: usize,
 }
 
 impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
@@ -33,7 +34,11 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
         use PlatformMmioError::{InvalidRange, OutsideFirmwareMmio};
         let mut mappings = [None; WINDOWS];
         let mut next = virtual_start.get();
-        for (slot, window) in mappings.iter_mut().zip(policy.windows()) {
+        let slot = virtual_start.pml4_index();
+        if slot < 256 {
+            return Err(InvalidRange);
+        }
+        for (entry, window) in mappings.iter_mut().zip(policy.windows()) {
             let physical = window.physical_start();
             let bytes = window.bytes() as u64;
             let end = physical.checked_add(bytes).ok_or(InvalidRange)?;
@@ -53,7 +58,7 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
             if covered < end {
                 return Err(OutsideFirmwareMmio);
             }
-            *slot = Some(
+            *entry = Some(
                 Mapping::new(
                     VirtAddr::new(next).map_err(|_| InvalidRange)?,
                     PhysAddr::new(physical).map_err(|_| InvalidRange)?,
@@ -63,12 +68,29 @@ impl<const WINDOWS: usize> BootEcamReadPlan<WINDOWS> {
                 .map_err(|_| InvalidRange)?,
             );
             next = next.checked_add(bytes).ok_or(InvalidRange)?;
+            let last = VirtAddr::new(next - PAGE_SIZE).map_err(|_| InvalidRange)?;
+            if last.pml4_index() != slot {
+                return Err(InvalidRange);
+            }
         }
-        Ok(Self { mappings })
+        Ok(Self { mappings, slot })
     }
 
     pub fn mappings(&self) -> impl Iterator<Item = Mapping> + '_ {
         self.mappings.iter().flatten().copied()
+    }
+
+    /// Verify that the exact boot root has an unused slot for a detached
+    /// branch and no existing leaf or table frame in any planned ECAM range.
+    /// No branch is allocated or published by this check.
+    pub fn check_vacant(
+        &self,
+        active: &ActivePageTables,
+        expected_root: PhysAddr,
+    ) -> Result<(), PlatformMmioError> {
+        active
+            .verify_vacant_boot_window(expected_root, self.slot, self.mappings())
+            .map_err(|_| PlatformMmioError::PageTable)
     }
 
     /// Check every complete mapping against the independently expected boot
@@ -1349,7 +1371,11 @@ mod tests {
                 PlatformMmioError::OutsideFirmwareMmio,
             );
         }
-        for address in [0x0040_0000, 0xffff_ffff_fff0_0000] {
+        for address in [
+            0x0040_0000,
+            0xffff_d97f_fff0_0000,
+            0xffff_ffff_fff0_0000,
+        ] {
             assert_eq!(
                 BootEcamReadPlan::new(&policy, &memory, VirtAddr::new(address).unwrap()).unwrap_err(),
                 PlatformMmioError::InvalidRange,
