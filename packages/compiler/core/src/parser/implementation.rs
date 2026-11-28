@@ -182,6 +182,15 @@ impl<'source, const MAX_PARAMETERS: usize> Function<'source, MAX_PARAMETERS> {
         self.parameter_count
     }
 
+    pub(crate) fn map_signature_type_names(&mut self, map: impl Fn(&'source str) -> &'source str) {
+        for parameter in self.parameters[..self.parameter_count].iter_mut().flatten() {
+            parameter.ty.text = map(parameter.ty.text);
+        }
+        if let Some(return_type) = &mut self.return_type {
+            return_type.text = map(return_type.text);
+        }
+    }
+
     pub fn where_predicates(&self) -> &[Option<FunctionWherePredicate<'source>>] {
         &self.where_predicates[..self.where_predicate_count]
     }
