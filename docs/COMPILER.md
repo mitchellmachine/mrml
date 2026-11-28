@@ -2514,6 +2514,15 @@ passed 650 unit, 1 component, 10 conformance, and 349 replacement tests (1,010
 total). Byte/raw-byte/C strings, literal pooling, larger data or relocation
 capacities, and general static data remain outside this checkpoint.
 
+### Checked typed integer arithmetic in constant IR
+
+The constant IR uses the concrete operand type for integer addition,
+subtraction, and multiplication. A fitting nonnegative literal without a
+suffix can take the other operand's type. The result carries its width into later operations
+and casts. Mixing explicit integer types or exceeding the result type's range
+causes an error. An out-of-range positive integer literal fails at its source
+span. The directly negated signed minimum remains valid.
+
 ### Constant Boolean negation
 
 The constant IR retains Boolean types on literals, declared constants,
