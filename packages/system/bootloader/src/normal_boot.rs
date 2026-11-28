@@ -68,6 +68,14 @@ pub(super) fn enter(
         observe(b"MRML:BOOT:HOST-DMA:INVENTORY-REJECTED\n");
         super::halt();
     };
+    #[cfg(feature = "owner-pci-policy")]
+    {
+        if !check_embedded_pci_policy(&mcfg) {
+            observe(b"MRML:BOOT:HOST-DMA:OWNER-POLICY-REJECTED\n");
+            super::halt();
+        }
+        observe(b"MRML:BOOT:HOST-DMA:OWNER-POLICY-CHECKED\n");
+    }
     if dmar.boot_vtd_inventory(&mcfg, arena).is_err() {
         observe(b"MRML:BOOT:HOST-DMA:INVENTORY-REJECTED\n");
         super::halt();
@@ -82,6 +90,45 @@ pub(super) fn enter(
     // Inventory is not proof of live DMA exclusion. Do not write the arena,
     // install guest mappings, or start a VM.
     super::halt()
+}
+
+#[cfg(feature = "owner-pci-policy")]
+fn check_embedded_pci_policy<const ALLOCATIONS: usize>(mcfg: &McfgTopology<ALLOCATIONS>) -> bool {
+    use mrml_kernel::{
+        DeviceAddress,
+        arch::x86_64::{
+            BootPciRequester, MAX_BOOT_PCI_POLICY_BYTES, MAX_BOOT_PCI_POLICY_REQUESTERS,
+            PinnedBootPciPolicy,
+        },
+    };
+    const POLICY: &[u8] = include_bytes!(env!("MRML_OWNER_PCI_POLICY_FILE"));
+    const _: () = assert!(!POLICY.is_empty() && POLICY.len() <= MAX_BOOT_PCI_POLICY_BYTES);
+    const PIN: &[u8] = env!("MRML_OWNER_PCI_POLICY_PIN_HEX").as_bytes();
+    const _: () = assert!(PIN.len() == 128);
+
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut owner_pin = [0; 64];
+    for (slot, pair) in owner_pin.iter_mut().zip(PIN.as_chunks::<2>().0) {
+        let (Some(high), Some(low)) = (nibble(pair[0]), nibble(pair[1])) else {
+            return false;
+        };
+        *slot = (high << 4) | low;
+    }
+    let empty = BootPciRequester {
+        address: DeviceAddress::new(0, 0, 0, 0).unwrap(),
+        vendor_device: 0,
+        remapper: PhysAddr::new(0).unwrap(),
+    };
+    let mut scratch = [empty; MAX_BOOT_PCI_POLICY_REQUESTERS];
+    // The trusted owner supplies the file and pin independently before the
+    // exact kernel PE is authenticated as part of the coherent release.
+    // A match only checks policy and firmware window geometry; no PCI reads.
+    PinnedBootPciPolicy::decode_pinned(owner_pin, mcfg, POLICY, &mut scratch).is_ok()
 }
 
 fn check_retained_service(handoff: &BootHandoff) -> bool {

@@ -1,6 +1,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(all(feature = "owner-pci-policy", not(feature = "production-policy")))]
+compile_error!("owner-pci-policy requires the authenticated production boot path");
+
 #[cfg(all(feature = "ahci-service-manager-probe", not(feature = "service-probe")))]
 compile_error!("ahci-service-manager-probe requires service-probe");
 
