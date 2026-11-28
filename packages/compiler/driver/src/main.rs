@@ -9,7 +9,7 @@ use mrml_runtime::{
     MappedFile, Text, Vector, canonical_path, join_path, mrml_println as println, parent_path,
 };
 #[cfg(test)]
-use mrml_rustc::PeImportTarget;
+use mrml_rustc::{PeImportTarget, compile_source_function_with_options};
 use mrml_rustc::{
     CodegenOptions, CoffObjectSymbolKind, CoffSectionIdentity, CoffShortImportKind,
     CoffTextComdatSelection, CompileError, CompileErrorKind, ElfSelectedDefinitions,
@@ -19,7 +19,7 @@ use mrml_rustc::{
     MAX_LINK_RELOCATIONS, MAX_PE_READONLY_RELOCATIONS, MAX_PE_RUNTIME_FUNCTIONS, ObjectFormat,
     PeDataKind, PeImageRelativeTarget, PeReadonlyAbsoluteRelocation, PeRuntimeFunction,
     PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, TargetLayout,
-    compile_source_function_with_options, decode_unix_archive,
+    compile_source_function_with_symbol, decode_unix_archive,
     decode_x86_64_coff_readonly_absolute_relocations_with_section_identities_from_inventory,
     decode_x86_64_coff_runtime_functions_with_section_identities,
     decode_x86_64_coff_section_identity_readonly_fragment,
@@ -372,7 +372,7 @@ fn application_main() -> Result<()> {
         EmitKind::Pe => ObjectFormat::Coff,
         EmitKind::ElfExecutable => ObjectFormat::Elf64,
     };
-    let object = compile_source_function_with_options::<
+    let (object, symbol) = compile_source_function_with_symbol::<
         MAX_OBJECT_BYTES,
         MAX_CODE_BYTES,
         MAX_ITEMS,
@@ -403,12 +403,12 @@ fn application_main() -> Result<()> {
                 &[0],
                 &[None],
                 &[true],
-                function,
+                symbol,
                 output,
             )?;
         }
         EmitKind::ElfExecutable => {
-            write_linked_elf(&[object.bytes()], &[0], &[0], function, output)?;
+            write_linked_elf(&[object.bytes()], &[0], &[0], symbol, output)?;
         }
     }
     Ok(())

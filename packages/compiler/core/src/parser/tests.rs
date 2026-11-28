@@ -939,10 +939,20 @@ mod tests {
 
     #[test]
     fn rejects_unknown_attributes_and_abis() {
-        let attribute = Parser::new("#[unsafe(export_name)] fn answer() {}")
+        let attribute = Parser::new("#[unsafe(unrecognized)] fn answer() {}")
             .parse_module::<2, 2>()
             .unwrap_err();
         assert_eq!(attribute.kind, ParseErrorKind::UnsupportedAttribute);
+
+        const MISSING: &str = "#[unsafe(export_name)] fn answer() {}";
+        let missing = Parser::new(MISSING).parse_module::<2, 2>().unwrap_err();
+        assert_eq!(missing.kind, ParseErrorKind::InvalidExportName);
+        assert_eq!(&MISSING[missing.span.start..missing.span.end], ")");
+
+        const NON_STRING: &str = "#[unsafe(export_name = 17)] fn answer() {}";
+        let non_string = Parser::new(NON_STRING).parse_module::<2, 2>().unwrap_err();
+        assert_eq!(non_string.kind, ParseErrorKind::InvalidExportName);
+        assert_eq!(&NON_STRING[non_string.span.start..non_string.span.end], "17");
         let abi = Parser::new("extern \"system\" fn answer() {}")
             .parse_module::<2, 2>()
             .unwrap_err();

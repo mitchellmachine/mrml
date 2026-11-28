@@ -170,9 +170,9 @@ blocks retain their constant evaluation constraints.
 
 The flat source module also accepts `pub(crate)`, `pub(self)`, `pub(in crate)`,
 and `pub(in self)` on supported functions, constants, statics, and traits.
-These declarations are accessible within the module. Exported entry functions
-still require unqualified `pub`. Nested module visibility and visible imports
-are outside the current source subset.
+These declarations are accessible within the module. Entry functions exported
+with `#[unsafe(no_mangle)]` require unqualified `pub`. Nested module visibility
+and visible imports are outside the current source subset.
 
 Supported functions, including `const fn`, accept `#[inline]`, `#[inline(always)]`,
 and `#[inline(never)]`. The parenthesized modes accept a trailing comma.
@@ -181,6 +181,13 @@ The backend emits the same object bytes with these hints.
 Function, constant, static, and parameter names use the reserved keyword
 check shared with value imports. Raw identifiers keep their normalized
 spelling for lookup, and supported parameters can use a wildcard.
+
+For supported C ABI functions, `#[unsafe(export_name = "answer_symbol")]`
+sets the emitted PE/COFF or ELF symbol. The public frontend's `--function`
+argument selects the Rust declaration name. The selected symbol becomes the
+entry when that frontend emits an executable. Private C ABI functions can
+also export an explicit symbol. The current literal subset accepts raw and
+unescaped strings. The versioned MRML ABI retains its prescribed symbol.
 
 ## Post-Rust-2024 gap analysis
 

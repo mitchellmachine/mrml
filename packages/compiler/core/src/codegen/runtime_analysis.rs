@@ -2,7 +2,7 @@ fn validate_stable_export<const MAX_PARAMETERS: usize>(
     function: &Function<'_, MAX_PARAMETERS>,
     abi: X86_64Abi,
 ) -> Result<(), CodegenError> {
-    if !function.public || !function.no_mangle {
+    if !function.has_native_export_name() {
         return Err(CodegenError {
             kind: CodegenErrorKind::StableExportRequired,
             span: function.name_span,

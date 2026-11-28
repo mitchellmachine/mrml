@@ -127,7 +127,7 @@ pub use parser::{
 };
 pub use pipeline::{
     CompileError, CompileErrorKind, ObjectFormat, compile_source_function,
-    compile_source_function_with_options,
+    compile_source_function_with_options, compile_source_function_with_symbol,
 };
 pub use semantics::{
     Constant, ConstantTable, MAX_CONST_CALL_DEPTH, MAX_CONST_FUNCTION_EXPRESSION_NODES,

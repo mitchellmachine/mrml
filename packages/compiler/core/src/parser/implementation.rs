@@ -163,6 +163,7 @@ pub struct Function<'source, const MAX_PARAMETERS: usize> {
     pub naked: bool,
     pub name: &'source str,
     pub name_span: Span,
+    export_name: Option<&'source str>,
     parameters: [Option<Parameter<'source>>; MAX_PARAMETERS],
     parameter_count: usize,
     pub return_type: Option<TypeRef<'source>>,
@@ -174,6 +175,14 @@ pub struct Function<'source, const MAX_PARAMETERS: usize> {
 }
 
 impl<'source, const MAX_PARAMETERS: usize> Function<'source, MAX_PARAMETERS> {
+    pub(crate) fn object_symbol(&self) -> &'source str {
+        self.export_name.unwrap_or(self.name)
+    }
+
+    pub(crate) const fn has_native_export_name(&self) -> bool {
+        self.export_name.is_some() || (self.public && self.no_mangle)
+    }
+
     pub fn parameters(&self) -> &[Option<Parameter<'source>>] {
         &self.parameters[..self.parameter_count]
     }
@@ -1403,6 +1412,9 @@ pub enum ParseErrorKind {
     InvalidInlineMode,
     InlineRequiresFunction,
     InlineOnNakedFunction,
+    InvalidExportName,
+    ExportNameRequiresFunction,
+    ConflictingExportName,
     UnsupportedAbi,
     ExpectedAttributeDelimiter,
     ExpectedIdentifier,
@@ -1477,7 +1489,25 @@ struct FunctionAttributes<'source> {
     no_mangle: bool,
     naked: bool,
     export_abi: Option<FunctionAbi>,
+    export_name: Option<Token<'source>>,
     inline_hint: Option<Token<'source>>,
+}
+
+fn export_name_literal(token: Token<'_>) -> Option<&str> {
+    if token.kind != TokenKind::String {
+        return None;
+    }
+    let name = if let Some(raw) = token.text.strip_prefix('r') {
+        let (hashes, body) = raw.split_once('"')?;
+        body.strip_suffix(hashes)?.strip_suffix('"')?
+    } else {
+        let body = token.text.strip_prefix('"')?.strip_suffix('"')?;
+        if body.contains('\\') {
+            return None;
+        }
+        body
+    };
+    (!name.is_empty() && !name.as_bytes().contains(&0)).then_some(name)
 }
 
 pub struct Parser<'source> {
@@ -3915,6 +3945,7 @@ impl<'source> Parser<'source> {
             naked,
             name: name.text,
             name_span: name.span,
+            export_name: None,
             parameters,
             parameter_count,
             return_type,
@@ -4023,6 +4054,24 @@ impl<'source> Parser<'source> {
                 let attribute = self.identifier()?;
                 match attribute.text {
                     "no_mangle" if !attributes.no_mangle => attributes.no_mangle = true,
+                    "export_name" if attributes.export_name.is_none() => {
+                        if self.take_text("=")?.is_none() {
+                            let next = self.peek()?;
+                            return Err(self.error(ParseErrorKind::InvalidExportName, next));
+                        }
+                        let value = self.take()?;
+                        let Some((token, text)) =
+                            value.and_then(|token| Some((token, export_name_literal(token)?)))
+                        else {
+                            return Err(self.error(ParseErrorKind::InvalidExportName, value));
+                        };
+                        attributes.export_name = Some(Token { text, ..token });
+                    }
+                    "export_name" => {
+                        return Err(
+                            self.error(ParseErrorKind::ConflictingExportName, Some(attribute))
+                        );
+                    }
                     "naked" if !attributes.naked => attributes.naked = true,
                     _ => {
                         return Err(
@@ -4044,6 +4093,9 @@ impl<'source> Parser<'source> {
             && let Some(hint) = attributes.inline_hint
         {
             return Err(self.error(ParseErrorKind::InlineOnNakedFunction, Some(hint)));
+        }
+        if attributes.export_abi.is_some() && let Some(name) = attributes.export_name {
+            return Err(self.error(ParseErrorKind::ConflictingExportName, Some(name)));
         }
         Ok(attributes)
     }
@@ -4725,6 +4777,7 @@ impl<'source> Parser<'source> {
                 no_mangle,
                 naked,
                 export_abi,
+                export_name,
                 inline_hint,
             } = self.function_attributes()?;
             let visibility = self.take_text("pub")?;
@@ -4750,6 +4803,13 @@ impl<'source> Parser<'source> {
                 })
             {
                 return Err(self.error(ParseErrorKind::InlineRequiresFunction, Some(hint)));
+            }
+            if let Some(name) = export_name
+                && keyword.is_some_and(|token| {
+                    !matches!(token.text, "fn" | "const" | "extern" | "unsafe")
+                })
+            {
+                return Err(self.error(ParseErrorKind::ExportNameRequiresFunction, Some(name)));
             }
             if keyword.is_some_and(|token| token.text == "use") {
                 if visibility.is_some() || no_mangle || naked || export_abi.is_some() {
@@ -4942,6 +5002,16 @@ impl<'source> Parser<'source> {
                 }
             } else {
                 item
+            };
+            let item = match (item, export_name) {
+                (Item::Function(mut function), Some(name)) => {
+                    function.export_name = Some(name.text);
+                    Item::Function(function)
+                }
+                (_, Some(name)) => {
+                    return Err(self.error(ParseErrorKind::ExportNameRequiresFunction, Some(name)));
+                }
+                (item, None) => item,
             };
             module.items[module.item_count] = Some(item);
             module.item_count += 1;

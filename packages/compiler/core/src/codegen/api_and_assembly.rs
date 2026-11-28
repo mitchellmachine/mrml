@@ -500,7 +500,7 @@ pub fn compile_x86_64_constant_function<
     function: &Function<'source, MAX_PARAMETERS>,
     resolver: &R,
 ) -> Result<MachineCode<MAX_BYTES>, CodegenError> {
-    if !function.public || function.abi != FunctionAbi::C || !function.no_mangle {
+    if function.abi != FunctionAbi::C || !function.has_native_export_name() {
         return Err(CodegenError {
             kind: CodegenErrorKind::StableExportRequired,
             span: function.name_span,
