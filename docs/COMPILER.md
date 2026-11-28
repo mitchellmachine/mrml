@@ -2561,10 +2561,14 @@ declared integer type takes precedence.
 
 A constant right shift retains the left operand's type. It extends the sign
 for signed values and shifts in zeros for unsigned values. A declared result
-type can supply the left operand's type, and a directly negated unsuffixed
-left operand defaults to `i32` when no type is available. The shift distance
-may have its own integer type and must be nonnegative and smaller than the
-left operand's width, including the target width for `isize` and `usize`.
+type can supply the left operand's type. A nonnegative unsuffixed shift
+retains its original operand and distance bounds until a surrounding
+comparison, arithmetic operation, or const-helper parameter supplies an
+integer type. In the constant function path, a typed assignment or an
+annotated local alias can also supply that type. A shift without a supplied
+type uses the fixed `i32` range. The distance may have its own integer type and must be nonnegative and
+smaller than the left operand's width, including the target width for
+`isize` and `usize`.
 
 Integer casts in constant IR first interpret integer values using the source
 type's width and signedness, including the target width of `isize` and `usize`.
