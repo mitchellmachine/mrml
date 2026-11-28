@@ -796,6 +796,14 @@ enabled requester, an unavailable command register, or a changed identity.
 This does not clear PCI command bits, prove outstanding DMA has drained,
 or grant configuration ownership. Normal boot does not invoke it yet.
 
+After that census, the selected owner-listed PCIe function can also be checked
+for pending transactions. The read-only check bounds the capability walk,
+rejects malformed, missing and duplicate PCIe records, and checks Device
+Status twice with identity and bus-master rechecks. This is one observation
+for a conventional PCIe endpoint, not proof that posted writes drained or
+that all traffic is isolated. It does not activate a remapper. See Linux's
+[PCIe pending-transaction check](https://github.com/torvalds/linux/blob/master/drivers/pci/pci.c).
+
 ## Kernel address layout randomization
 
 The x86-64 UEFI loader uses a fresh boot RNG sample, separate from its
