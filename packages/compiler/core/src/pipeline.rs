@@ -226,6 +226,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedVisibilityDelimiter) => {
                 "expected `)` after the root visibility scope"
             }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidInlineMode) => {
+                "expected one inline mode, `always` or `never`"
+            }
             CompileErrorKind::Parse(ParseErrorKind::InlineRequiresFunction) => {
                 "`#[inline]` requires a function declaration"
             }
@@ -611,15 +614,19 @@ mod tests {
     }
 
     #[test]
-    fn bare_inline_hints_preserve_supported_function_object_bytes() {
+    fn inline_hints_preserve_supported_function_object_bytes() {
         const PLAIN: &str = "fn add_one(value: i32) -> i32 { value + 1 } \
             #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
-        const ANNOTATED: &str = "#[inline] fn add_one(value: i32) -> i32 { value + 1 } \
+        const BARE: &str = "#[inline] fn add_one(value: i32) -> i32 { value + 1 } \
             #[inline] #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
+        const MODES: &str = "#[inline(always,)] fn add_one(value: i32) -> i32 { value + 1 } \
+            #[inline(r#never)] #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { add_one(41) }";
         for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
             let expected = compile(PLAIN, "answer", format).unwrap();
-            let actual = compile(ANNOTATED, "answer", format).unwrap();
-            assert_eq!(actual.bytes(), expected.bytes());
+            for source in [BARE, MODES] {
+                let actual = compile(source, "answer", format).unwrap();
+                assert_eq!(actual.bytes(), expected.bytes());
+            }
         }
     }
 

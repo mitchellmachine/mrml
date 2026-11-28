@@ -1317,6 +1317,7 @@ pub enum ParseErrorKind {
     UnsupportedVisibilityScope,
     ExpectedVisibilityDelimiter,
     UnsupportedAttribute,
+    InvalidInlineMode,
     InlineRequiresFunction,
     InlineOnNakedFunction,
     UnsupportedAbi,
@@ -3914,6 +3915,17 @@ impl<'source> Parser<'source> {
                 )?;
                 attributes.export_abi = Some(FunctionAbi::MrmlV1);
             } else if namespace.text == "inline" {
+                if self.take_text("(")?.is_some() {
+                    let mode = self.take()?;
+                    if !mode
+                        .and_then(Token::identifier)
+                        .is_some_and(|mode| matches!(mode.text, "always" | "never"))
+                    {
+                        return Err(self.error(ParseErrorKind::InvalidInlineMode, mode));
+                    }
+                    self.take_text(",")?;
+                    self.expect_kind(TokenKind::CloseParen, ParseErrorKind::InvalidInlineMode)?;
+                }
                 attributes.inline_hint = Some(namespace);
             } else {
                 if namespace.text != "unsafe" {
