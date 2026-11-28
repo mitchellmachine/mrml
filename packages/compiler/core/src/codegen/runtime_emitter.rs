@@ -4685,7 +4685,7 @@ impl<
                 self.emit_normalize()?;
                 self.width = previous_width;
             }
-            ExprKind::TypeSize { query } => {
+            ExprKind::TypeLayout { query } => {
                 let value = query
                     .value(self.resolver, crate::TargetLayout::X86_64.pointer_bits())
                     .and_then(|value| u64::try_from(value).ok())

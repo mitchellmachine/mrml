@@ -38,7 +38,7 @@ pub use expression::{
     BinaryOperator, CallArrayElement, CastType, ConstEvalError, ConstantResolver, Expr, ExprId,
     ExprKind, ExpressionError, ExpressionErrorKind, ExpressionParser, ExpressionTree,
     IntegerLiteral, IntegerType, NoConstants, PointerPointee, RuntimeCallParameter,
-    RuntimeCallTarget, ScalarType, TypeSizeQuery, UnaryOperator,
+    RuntimeCallTarget, ScalarType, TypeLayoutQuery, UnaryOperator,
 };
 pub use ir::{
     ExecutionError, Instruction, IrError, IrErrorKind, IrProgram, lower_expression,
