@@ -115,7 +115,9 @@ receives the driver's explicit bounded 32 MiB stack requirement. The mode name i
 `MrmlRustcProduction` fails as unavailable, and upstream rustc remains the
 production compiler/linker for ordinary `mrml build` actions. This is explicit
 development-tool integration, not satisfaction of the production profile gate
-or permission to fall back.
+or permission to fall back. A source parser or module semantic error with
+a span reports its input path, line, and character column. The diagnostic
+also includes the original byte offsets.
 
 ```text
 Complexity impact: LOW
