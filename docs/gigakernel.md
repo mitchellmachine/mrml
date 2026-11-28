@@ -815,7 +815,12 @@ be translated into absent functions. The normal Q35 DMAR also lacks an
 include-all unit for its advertised segment. A signed live integration
 needs a complete disposable census mapping and a matching synthetic
 routing policy, or a separate typed fixture that identifies which inputs
-are synthetic. Keep the result separate from ownership, posted-write
+are synthetic. The existing ECAM builder and verifier only prepare
+an unlinked branch and require complete final-memory-map MMIO coverage.
+The signed Q35 loader publishes only its fixed diagnostic window.
+There is no loader path that reserves and publishes the complete
+read-only ECAM mapping and validates it again in the booted kernel.
+Keep the result separate from ownership, posted-write
 drain, remapper activation and DMA authorization.
 
 The typed pending-status observation reports the selected requester and
@@ -863,6 +868,17 @@ those protections. With the dedicated IDT page, the signed
 `MRML:BOOT:POLICY:SECURE-BOOT` under unenrolled OVMF. The matching
 normal release stayed at 35,885 executable bytes, 48,640 file bytes
 and 61,440 mapped bytes.
+
+Normal BSP boot checks the installed IDTR after decoding the handoff
+envelope. The base must identify the dedicated kernel IDT page, and
+the limit must cover exactly that page. The verifier checks the loader
+root, supervisor RW/NX leaf permissions, and exclusive physical backing
+before continuing to release policy. This verifies the starting mapping
+for a future seal. Supervisor write protection and the runtime handoff
+still need separate verification before a seal can be installed.
+In signed disposable QEMU q35/TCG on Arch WSL, the normal-policy test
+reached `MRML:BOOT:IDT:CHECKED` and stopped at
+`MRML:BOOT:POLICY:SECURE-BOOT` under unenrolled OVMF.
 
 ## Kernel address layout randomization
 
