@@ -415,8 +415,10 @@ fn application_main() -> Result<()> {
 }
 
 fn format_compile_error(input: &str, source: &str, error: CompileError) -> mrml_error::Error {
-    if let CompileErrorKind::Parse(_) = error.kind
-        && let Some(prefix) = error.span.and_then(|span| source.get(..span.start))
+    if matches!(
+        error.kind,
+        CompileErrorKind::Parse(_) | CompileErrorKind::Semantic(_)
+    ) && let Some(prefix) = error.span.and_then(|span| source.get(..span.start))
     {
         let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
         let line_start = prefix.rsplit_once('\n').map_or(prefix, |(_, line)| line);
@@ -3307,6 +3309,25 @@ mod tests {
         );
         assert!(error.as_str().contains("Use the upstream Rust compiler"));
         assert!(error.as_str().ends_with("at bytes 23..33"));
+    }
+
+    #[test]
+    fn formats_semantic_errors_with_utf8_columns_and_crlf_lines() {
+        let source = "// caf\u{e9}\r\n\r\n/* \u{3bb} */ const VALUE: u16 = true;";
+        let error = compile_source_function_with_options::<512, 128, 2, 1, 2, 8>(
+            source,
+            "probe",
+            ObjectFormat::Coff,
+            TargetLayout::X86_64,
+            CodegenOptions::CHECKED,
+        )
+        .unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::Semantic(_)));
+        let diagnostic = format_compile_error("constants.rs", source, error);
+        assert!(diagnostic.as_str().starts_with(
+            "constants.rs:3:28: constant result must match the declared integer type."
+        ));
+        assert!(diagnostic.as_str().ends_with("at bytes 40..44"));
     }
 
     #[test]
