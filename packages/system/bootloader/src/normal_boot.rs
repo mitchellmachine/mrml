@@ -21,9 +21,13 @@ pub(super) fn enter(
     let idt = mrml_kernel::arch::x86_64::VirtAddr::new(
         core::ptr::addr_of!(super::CPU0_DESCRIPTORS) as u64,
     ).unwrap_or_else(|_| super::halt());
+    let Some(frame) = handoff.kernel_placement().and_then(|image| image.image_frame(idt.get())) else {
+        observe(b"MRML:BOOT:IDT:REJECTED\n");
+        super::halt();
+    };
     // SAFETY: normal entry is the sole BSP at CPL0 after installing the
     // dedicated IDT and checking the loader root, with interrupts disabled.
-    if unsafe { active.verify_boot_idt(expected_root, idt) }.is_err() {
+    if unsafe { active.verify_boot_idt(expected_root, idt, frame) }.is_err() {
         observe(b"MRML:BOOT:IDT:REJECTED\n");
         super::halt();
     }
