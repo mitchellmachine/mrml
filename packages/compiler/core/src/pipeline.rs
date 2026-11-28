@@ -269,6 +269,15 @@ impl CompileError {
             CompileErrorKind::Semantic(
                 SemanticErrorKind::ConditionalConstantResultTypeMismatch,
             ) => "conditional result type does not match the constant declaration",
+            CompileErrorKind::Semantic(SemanticErrorKind::InvalidScalarConstCallTarget) => {
+                "expected a supported const function in scalar constant"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstCallArityMismatch) => {
+                "incorrect number of arguments for scalar const call"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ScalarConstCallArgumentTypeMismatch) => {
+                "scalar const call argument type does not match the parameter"
+            }
             CompileErrorKind::Semantic(_) => "semantic analysis failed",
             CompileErrorKind::TraitDeclaration(_) => "trait declaration admission failed",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
