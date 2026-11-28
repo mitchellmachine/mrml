@@ -377,8 +377,9 @@ fn evaluate_stack_binary(
     )
     .then_some(IntegerType::I32);
     if uses_checked_integer_arithmetic(operator) {
-        let remainder_default = signed_default.filter(|_| operator == BinaryOperator::Remainder);
-        if let Some(ty) = operand_type.or(remainder_default) {
+        let arithmetic_default = signed_default
+            .filter(|_| matches!(operator, BinaryOperator::Divide | BinaryOperator::Remainder));
+        if let Some(ty) = operand_type.or(arithmetic_default) {
             let left = integer_operand(left, ty, pointer_bits)?;
             let right = integer_operand(right, ty, pointer_bits)?;
             let bits = if ty.is_signed() {
@@ -1575,6 +1576,39 @@ mod tests {
             Err(ExecutionError::Arithmetic(ConstEvalError::Overflow))
         );
         assert_eq!(wide.execute::<_, 16>(&NoConstants), Ok(0));
+    }
+
+    #[test]
+    fn division_with_untyped_negative_literals_defaults_to_fixed_i32() {
+        for (source, expected) in [
+            ("-7 / 3", Ok(-2i128 as u128)),
+            ("7 / -3", Ok(-2i128 as u128)),
+            ("-7 / -3", Ok(2)),
+            ("-1 / 3", Ok(0)),
+            ("-0 / 3", Ok(0)),
+            ("-2147483648 / 1", Ok(i32::MIN as i128 as u128)),
+            ("2147483647 / -1", Ok(-2147483647i128 as u128)),
+            ("(-25 / 3) / 2", Ok(-4i128 as u128)),
+            ("-2147483649i64 / -1", Ok(2147483649)),
+            ("65536 / 8 == 8192u32", Ok(1)),
+            ("-2147483648 / -1", Err(ConstEvalError::Overflow)),
+            ("-2147483649 / 3", Err(ConstEvalError::Overflow)),
+            ("2147483648 / -2", Err(ConstEvalError::Overflow)),
+            ("-7 / 0", Err(ConstEvalError::DivisionByZero)),
+            ("7 / -0", Err(ConstEvalError::DivisionByZero)),
+            ("0u8 / -0", Err(ConstEvalError::InvalidCast)),
+        ] {
+            let tree = ExpressionParser::<32>::new(source).parse().unwrap();
+            for pointer_bits in [32, 64] {
+                let program =
+                    lower_expression_with_pointer_bits::<64, 32>(&tree, pointer_bits).unwrap();
+                assert_eq!(
+                    program.execute::<_, 16>(&NoConstants),
+                    expected.map_err(ExecutionError::Arithmetic),
+                    "{source} on {pointer_bits}-bit target"
+                );
+            }
+        }
     }
 
     #[test]
