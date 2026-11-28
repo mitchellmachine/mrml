@@ -137,6 +137,10 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         resolve_module_type_alignment(self.module, name, self.target.for_pointer_bits(pointer_bits)?)
     }
 
+    fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
+        resolve_module_field_offset(self.module, name, fields, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
     fn resolves_external_core(&self) -> bool {
         self.module.resolves_external_core()
     }
@@ -158,6 +162,7 @@ pub enum SemanticErrorKind {
     UnsupportedStructFieldType,
     UnsupportedSizeOfType,
     UnsupportedAlignOfType,
+    UnsupportedOffsetOfField,
     ShadowedCoreLayoutPath,
     RecursiveStructFieldType,
     CyclicTypeAlias,
@@ -508,6 +513,62 @@ pub(crate) fn resolve_module_type_alignment<
         ResolvedSourceType::Scalar("bool") => Some(1),
         ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => Some(1),
         _ => None,
+    }
+}
+
+pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &str,
+    fields: &str,
+    target: TargetLayout,
+) -> Option<u128> {
+    if target.c_data_layout != CDataLayout::X86_64 {
+        return None;
+    }
+    let ResolvedSourceType::Struct { index, mut declaration } =
+        resolve_module_type_name(module, name).ok()?
+    else {
+        return None;
+    };
+    let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
+    x86_64_c_struct_layout(module, index, declaration, &mut states)?;
+    let mut path = crate::Lexer::new(fields);
+    let mut total_offset = 0u128;
+    loop {
+        let member = path.next_token().ok()??;
+        let index = if member.kind == crate::TokenKind::Integer {
+            let index = member.tuple_field_index()?;
+            if declaration.fields().get(index)?.as_ref()?.name.is_some() {
+                return None;
+            }
+            index
+        } else {
+            let name = member.value_identifier()?.text;
+            declaration
+                .fields()
+                .iter()
+                .position(|field| field.is_some_and(|field| field.name == Some(name)))?
+        };
+        let member = declaration.fields().get(index)?.as_ref()?;
+        let mut offset = 0;
+        for earlier in declaration.fields()[..index].iter().flatten() {
+            let layout = x86_64_c_field_layout(module, earlier.ty.text, &mut states)?;
+            offset = align_c_struct_size(offset, layout.alignment)?.checked_add(layout.size)?;
+        }
+        let layout = x86_64_c_field_layout(module, member.ty.text, &mut states)?;
+        total_offset = total_offset.checked_add(align_c_struct_size(offset, layout.alignment)?)?;
+        match path.next_token().ok()? {
+            None => return Some(total_offset),
+            Some(separator) if separator.kind == crate::TokenKind::Dot => {
+                let ResolvedSourceType::Struct { declaration: nested, .. } =
+                    resolve_module_type_name(module, member.ty.text).ok()?
+                else {
+                    return None;
+                };
+                declaration = nested;
+            }
+            Some(_) => return None,
+        }
     }
 }
 
@@ -1088,8 +1149,11 @@ fn evaluate_module_constant<
                 crate::expression::LayoutQueryKind::Alignment => {
                     SemanticErrorKind::UnsupportedAlignOfType
                 }
+                crate::expression::LayoutQueryKind::FieldOffset(_) => {
+                    SemanticErrorKind::UnsupportedOffsetOfField
+                }
             };
-            (kind, query.type_span)
+            (kind, query.operand_span)
         } else {
             continue;
         };
@@ -1268,6 +1332,7 @@ trait ModuleValueNames {
     fn const_call_returns_bool(&self, name: &str, argument_count: usize) -> bool;
     fn resolve_type_size(&self, name: &str, target: TargetLayout) -> Option<u128>;
     fn resolve_type_alignment(&self, name: &str, target: TargetLayout) -> Option<u128>;
+    fn resolve_field_offset(&self, name: &str, fields: &str, target: TargetLayout) -> Option<u128>;
     fn resolves_external_core(&self) -> bool;
 }
 
@@ -1284,6 +1349,10 @@ impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ModuleValueNames
 
     fn resolve_type_alignment(&self, name: &str, target: TargetLayout) -> Option<u128> {
         resolve_module_type_alignment(self, name, target)
+    }
+
+    fn resolve_field_offset(&self, name: &str, fields: &str, target: TargetLayout) -> Option<u128> {
+        resolve_module_field_offset(self, name, fields, target)
     }
 
     fn resolves_external_core(&self) -> bool {
@@ -1419,6 +1488,10 @@ impl ConstantResolver for ConstCallResolver<'_, '_> {
 
     fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
         self.module.resolve_type_alignment(name, self.target.for_pointer_bits(pointer_bits)?)
+    }
+
+    fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
+        self.module.resolve_field_offset(name, fields, self.target.for_pointer_bits(pointer_bits)?)
     }
 
     fn resolves_external_core(&self) -> bool {

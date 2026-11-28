@@ -225,6 +225,9 @@ Supported fields include integers, `bool`, `char`, empty structs, and other
 `#[repr(C)]` structs in the local module. Type aliases preserve these layouts.
 Both path forms of `align_of::<T>()` return the hosted x86-64 ABI alignment
 as `usize`. An integer array keeps its element alignment even at length zero.
+The relative and absolute forms of `core::mem::offset_of!` return `usize`
+offsets for named fields and canonical tuple indices in supported
+`#[repr(C)]` structs. A field path can reach into nested C structs.
 
 ## Post-Rust-2024 gap analysis
 

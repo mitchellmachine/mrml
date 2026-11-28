@@ -843,7 +843,7 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
                 self.push(Instruction::PushTypedInteger(value, ty), expression.span)?;
             }
             ExprKind::TypeLayout { query } => {
-                self.push(Instruction::LoadTypeLayout(query), query.type_span)?;
+                self.push(Instruction::LoadTypeLayout(query), query.operand_span)?;
             }
             ExprKind::Array { .. }
             | ExprKind::ArrayRepeat { .. }

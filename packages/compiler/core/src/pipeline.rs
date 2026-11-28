@@ -49,6 +49,15 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         )
     }
 
+    fn resolve_field_offset(&self, name: &str, fields: &str, pointer_bits: u8) -> Option<u128> {
+        crate::semantics::resolve_module_field_offset(
+            self.module,
+            name,
+            fields,
+            self.target.for_pointer_bits(pointer_bits)?,
+        )
+    }
+
     fn resolves_external_core(&self) -> bool {
         self.module.resolves_external_core()
     }
@@ -322,6 +331,9 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedAlignOfType) => {
                 "unknown or unsupported type in align_of"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedOffsetOfField) => {
+                "unknown field or unsupported struct layout in offset_of"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::ShadowedCoreLayoutPath) => {
                 "local type name `core` shadows this path. Use `::core` for the external crate"
