@@ -1482,6 +1482,17 @@ impl ActivePageTables {
         verify_physical_coverage_from_store(&IdentityMappedPageTables, self.root, start, pages, None)
     }
 
+    pub(super) fn verify_vacant_boot_window(
+        &self,
+        expected_root: PhysAddr,
+        slot: usize,
+        mappings: impl Iterator<Item = Mapping>,
+    ) -> Result<(), PageTableBuildError> {
+        verify_vacant_boot_window_from_store(
+            &IdentityMappedPageTables, self.root, expected_root, slot, mappings,
+        )
+    }
+
     /// Check the exact single-page mapping proposed for passive PCI sampling.
     /// The expected root must come from the diagnostic's own page-table build,
     /// not from this snapshot. No register reads or mapping changes occur.
@@ -1804,6 +1815,27 @@ fn verify_active_mapping_from_store<S: PageTableStore>(
 }
 
 const BOOT_ALIAS_MAX_TABLES: usize = 1024;
+
+fn verify_vacant_boot_window_from_store<S: PageTableStore>(
+    store: &S,
+    root: PhysAddr,
+    expected_root: PhysAddr,
+    slot: usize,
+    mappings: impl Iterator<Item = Mapping>,
+) -> Result<(), PageTableBuildError> {
+    if root != expected_root || !(256..512).contains(&slot) {
+        return Err(PageTableBuildError::MappingMismatch);
+    }
+    if store.read(root, slot)? != 0 {
+        return Err(PageTableBuildError::AlreadyMapped);
+    }
+    for mapping in mappings {
+        verify_physical_coverage_from_store(
+            store, root, mapping.physical_start(), mapping.pages(), None,
+        )?;
+    }
+    Ok(())
+}
 
 fn verify_passive_pci_mapping_from_store<S: PageTableStore>(
     store: &S,
@@ -3069,6 +3101,44 @@ mod tests {
         ).unwrap();
         let before = builder.store().pages;
         assert_eq!(check(&builder, root, arena), Err(PageTableBuildError::PhysicalAlias));
+        assert_eq!(builder.store().pages, before);
+    }
+
+    #[test]
+    fn vacant_boot_window_rejects_existing_entries_and_aliases_without_writes() {
+        let mut builder = PageTableBuilder::new(Tables {
+            pages: [[0; 512]; 8],
+            used: 0,
+        }).unwrap();
+        let root = builder.root();
+        let va = VirtAddr::new(0xffff_d900_0000_0000).unwrap();
+        let slot = va.pml4_index();
+        let phys = |address| PhysAddr::new(address).unwrap();
+        let candidate = |at| {
+            Mapping::new(va, at, 2, PagePermissions::KERNEL_MMIO_READ).unwrap()
+        };
+        let check = |builder: &PageTableBuilder<Tables>, expected, second| {
+            verify_vacant_boot_window_from_store(
+                builder.store(), root, expected, slot,
+                [candidate(phys(0xe000_0000)), candidate(second)].into_iter(),
+            )
+        };
+        let other = phys(0xe001_0000);
+        assert_eq!(check(&builder, root, other), Ok(()));
+        assert_eq!(check(&builder, other, other), Err(PageTableBuildError::MappingMismatch));
+        assert_eq!(check(&builder, root, root), Err(PageTableBuildError::PhysicalAlias));
+        builder.store.write(root, slot, 1 << 9).unwrap();
+        let before = builder.store().pages;
+        assert_eq!(check(&builder, root, other), Err(PageTableBuildError::AlreadyMapped));
+        assert_eq!(builder.store().pages, before);
+        builder.store.write(root, slot, 0).unwrap();
+        builder.map_page(
+            VirtAddr::new(0xffff_a000_0000_0000).unwrap(),
+            phys(other.get() + PAGE_SIZE),
+            PagePermissions::KERNEL_READ,
+        ).unwrap();
+        let before = builder.store().pages;
+        assert_eq!(check(&builder, root, other), Err(PageTableBuildError::PhysicalAlias));
         assert_eq!(builder.store().pages, before);
     }
 
