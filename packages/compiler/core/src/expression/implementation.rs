@@ -1911,7 +1911,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
         Ok(value)
     }
 
-    fn resolved_integer_type<R: ConstantResolver>(
+    pub(crate) fn resolved_integer_type<R: ConstantResolver>(
         &self,
         id: ExprId,
         resolver: &R,

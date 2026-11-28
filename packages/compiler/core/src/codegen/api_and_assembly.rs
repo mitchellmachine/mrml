@@ -235,6 +235,155 @@ fn annotated_constant_alias_types<const MAX_LOCALS: usize>(
     types
 }
 
+struct ConstantComparisonTypes<'state, 'source, R> {
+    outer: &'state R,
+    locals: &'state [Option<crate::LocalBinding<'source>>],
+    origins: &'state [usize],
+    known: &'state [Option<crate::IntegerType>],
+}
+
+impl<R: ConstantResolver> ConstantComparisonTypes<'_, '_, R> {
+    fn local_origin(&self, name: &str) -> Option<usize> {
+        self.locals
+            .iter()
+            .rposition(|local| local.is_some_and(|local| local.name == name))
+            .map(|index| self.origins[index])
+    }
+
+    fn collect<const MAX_NODES: usize>(
+        &self,
+        tree: &crate::ExpressionTree<'_, MAX_NODES>,
+        inferred: &mut [Option<crate::IntegerType>],
+    ) -> Result<(), Span> {
+        // Closures and inline const blocks have their own binding contexts.
+        if tree.nodes().iter().flatten().any(|expression| {
+            matches!(
+                expression.kind,
+                ExprKind::Closure { .. } | ExprKind::InlineConst { .. }
+            )
+        }) {
+            return Ok(());
+        }
+        for expression in tree.nodes().iter().flatten() {
+            let ExprKind::Binary {
+                operator:
+                    crate::BinaryOperator::Equal
+                    | crate::BinaryOperator::NotEqual
+                    | crate::BinaryOperator::Less
+                    | crate::BinaryOperator::LessEqual
+                    | crate::BinaryOperator::Greater
+                    | crate::BinaryOperator::GreaterEqual,
+                left,
+                right,
+            } = expression.kind
+            else {
+                continue;
+            };
+            for (local, peer) in [(left, right), (right, left)] {
+                let Some(ExprKind::Identifier(name)) =
+                    tree.expression(local).map(|operand| operand.kind)
+                else {
+                    continue;
+                };
+                let (Some(origin), Some(ty)) = (
+                    self.local_origin(name),
+                    tree.resolved_integer_type(peer, self, 0),
+                ) else {
+                    continue;
+                };
+                if self.known[origin]
+                    .or(inferred[origin])
+                    .is_some_and(|existing| existing != ty)
+                {
+                    return Err(expression.span);
+                }
+                inferred[origin] = Some(ty);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: ConstantResolver> ConstantResolver for ConstantComparisonTypes<'_, '_, R> {
+    fn resolve(&self, name: &str) -> Option<u128> {
+        self.outer.resolve(name)
+    }
+
+    fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
+        match self.local_origin(name) {
+            Some(origin) => self.known[origin],
+            None => self.outer.resolve_type(name),
+        }
+    }
+
+    fn resolve_call_type(&self, name: &str, argument_count: usize) -> Option<crate::IntegerType> {
+        self.outer.resolve_call_type(name, argument_count)
+    }
+}
+
+fn compared_constant_local_types<
+    R: ConstantResolver,
+    const MAX_LOCALS: usize,
+    const MAX_NODES: usize,
+>(
+    body: &crate::FunctionBody<'_, MAX_LOCALS>,
+    resolver: &R,
+) -> Result<[Option<crate::IntegerType>; MAX_LOCALS], Span> {
+    let locals = body.locals();
+    let mut origins = [0; MAX_LOCALS];
+    let mut known = [None; MAX_LOCALS];
+    let mut inferred = [None; MAX_LOCALS];
+
+    for (index, binding) in locals.iter().enumerate() {
+        origins[index] = index;
+        let Some(binding) = binding else { continue };
+        let Ok(tree) = binding.parse_initializer::<MAX_NODES>() else {
+            continue;
+        };
+        let context = ConstantComparisonTypes {
+            outer: resolver,
+            locals: &locals[..index],
+            origins: &origins,
+            known: &known,
+        };
+        context
+            .collect(&tree, &mut inferred)
+            .map_err(|span| translate_span(binding.initializer_span.start, span))?;
+        let origin = match tree
+            .expression(tree.root())
+            .map(|expression| expression.kind)
+        {
+            Some(ExprKind::Identifier(name)) => context.local_origin(name).unwrap_or(index),
+            _ => index,
+        };
+        let ty = binding
+            .ty
+            .and_then(|ty| crate::IntegerType::from_name(ty.text))
+            .or_else(|| tree.resolved_integer_type(tree.root(), &context, 0));
+        origins[index] = origin;
+        if let Some(ty) = ty {
+            if inferred[origin].is_some_and(|existing| existing != ty) {
+                return Err(binding.name_span);
+            }
+            known[origin] = known[origin].or(Some(ty));
+        }
+    }
+
+    if let Ok(tree) = body.parse_tail::<MAX_NODES>() {
+        let context = ConstantComparisonTypes {
+            outer: resolver,
+            locals,
+            origins: &origins,
+            known: &known,
+        };
+        context
+            .collect(&tree, &mut inferred)
+            .map_err(|span| translate_span(body.tail_span.start, span))?;
+    }
+
+    Ok(origins.map(|origin| inferred[origin]))
+}
+
 struct LocalResolver<'values, 'source, R, const MAX_LOCALS: usize> {
     outer: &'values R,
     values: &'values [Option<ConstantLocal<'source>>; MAX_LOCALS],
@@ -385,6 +534,12 @@ pub fn compile_x86_64_constant_function<
     let mut local_values: [Option<ConstantLocal<'source>>; MAX_PARAMETERS] = [None; MAX_PARAMETERS];
     let mut local_count = 0usize;
     let alias_types = annotated_constant_alias_types(&body);
+    let comparison_types =
+        compared_constant_local_types::<_, MAX_PARAMETERS, MAX_EXPRESSION_NODES>(&body, resolver)
+            .map_err(|span| CodegenError {
+            kind: CodegenErrorKind::RuntimeTypeMismatch,
+            span: translate_span(function.body_expression_span.start, span),
+        })?;
     for (local_index, local) in body.locals().iter().enumerate() {
         let Some(local) = local else { continue };
         let tree = local
@@ -432,6 +587,9 @@ pub fn compile_x86_64_constant_function<
                 )
             })
         });
+        let inferred_type = comparison_types[local_index]
+            .filter(|_| matches!(expression_type, RuntimeExpressionType::Integer(None)))
+            .or(inferred_shift_type);
         let local_type = if let Some(ty) = local.ty {
             let integer_type = crate::IntegerType::from_name(ty.text).ok_or(CodegenError {
                 kind: CodegenErrorKind::UnsupportedRuntimeType,
@@ -463,7 +621,7 @@ pub fn compile_x86_64_constant_function<
                 }
                 RuntimeExpressionType::Integer(Some(ty)) => ty,
                 RuntimeExpressionType::Integer(None) => {
-                    inferred_shift_type.unwrap_or(return_integer_type)
+                    inferred_type.unwrap_or(return_integer_type)
                 }
                 RuntimeExpressionType::Bool | RuntimeExpressionType::Char => {
                     return Err(CodegenError {
@@ -485,7 +643,7 @@ pub fn compile_x86_64_constant_function<
                 span: translate_span(function.body_expression_span.start, local.initializer_span),
             });
         }
-        let expected_integer = local.ty.map(|_| local_type).or(inferred_shift_type);
+        let expected_integer = local.ty.map(|_| local_type).or(inferred_type);
         let program = lower_expression_with_expected_integer::<
             MAX_FUNCTION_IR_INSTRUCTIONS,
             MAX_EXPRESSION_NODES,
