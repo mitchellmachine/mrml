@@ -89,7 +89,7 @@ pub use vmx::{
     VmxLaunchOutcome, VmxLongModeGuest, VmxPrerequisites, VmxState,
 };
 pub use vtd::{
-    BootPciRequester, BootVtdInventory, BootVtdInventoryError,
+    BootPciRequester, BootVtdInventory, BootVtdInventoryError, PinnedBootPciPolicy,
     CompleteVtdRoutes, DmarDeviceScope, DmarError, DmarReservedRegion, DmarTopology, DmarUnit, EcamCommandError,
     ColdVtdActivationError, EcamSegments, McfgAllocation, McfgError, McfgTopology, NativeEcamSegment, NativeVtdMmio,
     PciConfigSpace, PciPathElement, VtdDmaIsolation, VtdDmaSet, VtdError, VtdFaultSnapshot,

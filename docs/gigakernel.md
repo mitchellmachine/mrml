@@ -499,6 +499,12 @@ fails the check. Normal boot does not call it yet: ownership of the config
 windows, stable topology, requester aliases, and traffic outside those
 windows still need independent evidence.
 
+The expected list and exact ECAM windows can now be matched to an
+independently authenticated owner pin before use by the requester check.
+The versioned digest binds window geometry and each function's identity and
+remapper address. The kernel has no normal-boot source for that pin yet.
+Neither a matching pin nor a matching PCI scan proves live DMA exclusion.
+
 1. Connect authenticated recovery to the first admitted supervisor microVM
    on the normal boot path. Verify launch and clean retirement of one real
    service before moving supervision policy out of the kernel.
