@@ -283,10 +283,10 @@ impl CompileError {
                 "name already defined in this namespace"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
-                "expected a local function, constant, static, or scalar type alias as import target"
+                "expected a local function, constant, static, or type alias as import target"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::PrimitiveTypeImportShadow) => {
-                "importing a scalar type under a primitive type name is unsupported"
+                "importing a type alias under a primitive type name is unsupported"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicImport) => {
                 "cycle in local import aliases"
@@ -298,7 +298,10 @@ impl CompileError {
                 "recursive struct field would give the type infinite size"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownScalarTypeAliasTarget) => {
-                "unknown scalar type alias target"
+                "unknown local type alias target"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedConstantType) => {
+                "constant type is outside the supported scalar subset"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicTypeAlias) => {
                 "cycle in local type aliases"
@@ -820,6 +823,53 @@ mod tests {
             let span = error.span.unwrap();
             assert_eq!(&source[span.start..span.end], name);
             assert_eq!(span.start, source.rfind(name).unwrap());
+        }
+    }
+
+    #[test]
+    fn local_struct_aliases_preserve_nominal_type_identity() {
+        const CONTROL: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        const ALIASED: &str = concat!(
+            "struct Pack(Member); struct r#type; type Name = self::r#type; ",
+            "use crate::Name as Member; trait Tagged {} impl Tagged for Member {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(ALIASED, "answer", format).unwrap().bytes(),
+                compile(CONTROL, "answer", format).unwrap().bytes()
+            );
+        }
+
+        const OVERLAP: &str = concat!(
+            "struct r#type; type Name = r#type; trait Tagged {} ",
+            "impl Tagged for r#type {} impl Tagged for Name {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(OVERLAP, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            CompileErrorKind::TraitImplementation(error)
+                if error.kind
+                    == crate::SourceTraitImplementationErrorKind::Goal(
+                        crate::TraitGoalError::OverlappingImplementation
+                    )
+        ));
+
+        for (source, expected) in [
+            (
+                "type Alias = Node; struct Node { next: Alias }",
+                SemanticErrorKind::RecursiveStructFieldType,
+            ),
+            (
+                "struct Leaf; type Alias = Leaf; const VALUE: Alias = 42;",
+                SemanticErrorKind::UnsupportedConstantType,
+            ),
+        ] {
+            let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Semantic(expected));
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], "Alias");
         }
     }
 

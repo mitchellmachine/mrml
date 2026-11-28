@@ -615,7 +615,7 @@ pub struct SourceTraitImplementationError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceTraitImplementationTable<'source> {
-    scalar_aliases: [Option<(&'source str, &'source str)>; MAX_SOURCE_TRAIT_TYPES],
+    type_names: [Option<(&'source str, &'source str)>; MAX_SOURCE_TRAIT_TYPES],
     types: [Option<SourceTraitType<'source>>; MAX_SOURCE_TRAIT_TYPES],
     type_count: usize,
     implementations: TraitImplementationDatabase,
@@ -630,7 +630,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<Self, SourceTraitImplementationError> {
         let mut table = Self {
-            scalar_aliases: [None; MAX_SOURCE_TRAIT_TYPES],
+            type_names: [None; MAX_SOURCE_TRAIT_TYPES],
             types: [None; MAX_SOURCE_TRAIT_TYPES],
             type_count: 0,
             implementations: TraitImplementationDatabase::EMPTY,
@@ -638,29 +638,38 @@ impl<'source> SourceTraitImplementationTable<'source> {
             generic_implementations: GenericTraitImplementationDatabase::EMPTY,
             generic_associated_types: GenericTraitAssociatedTypeDatabase::EMPTY,
         };
-        let mut slots = table.scalar_aliases.iter_mut();
+        let mut slots = table.type_names.iter_mut();
         for (item_index, item) in module.items().iter().enumerate() {
-            let (name, name_span, target, target_span) = match item {
-                Some(Item::TypeAlias(alias)) => {
-                    (alias.name, alias.name_span, alias.target.text, alias.target.span)
+            let (name, name_span, target) = match item {
+                Some(Item::Struct(declaration)) => {
+                    (declaration.name, declaration.name_span, None)
                 }
+                Some(Item::TypeAlias(alias)) => (
+                    alias.name,
+                    alias.name_span,
+                    Some((alias.target.text, alias.target.span)),
+                ),
                 Some(Item::UseAlias(alias)) => {
                     let target = module
                         .import_targets(item_index)
-                        .scalar_type
-                        .and_then(|name| module.scalar_type_alias(name));
+                        .type_alias
+                        .and_then(|name| module.type_alias(name));
                     let Some(target) = target else {
                         continue;
                     };
-                    (alias.name, alias.name_span, target.target.text, alias.target_span)
+                    (alias.name, alias.name_span, Some((target.target.text, alias.target_span)))
                 }
                 _ => continue,
             };
-            let target = crate::semantics::resolve_module_scalar_type_name(module, target)
-                .map_err(|_| SourceTraitImplementationError {
-                    kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
-                    span: target_span,
-                })?;
+            let target = match target {
+                Some((target, span)) => crate::semantics::resolve_module_type_name(module, target)
+                    .map_err(|_| SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
+                        span,
+                    })?
+                    .name(),
+                None => name,
+            };
             let slot = slots.next().ok_or(SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::TooManyTypes,
                 span: name_span,
@@ -1525,19 +1534,19 @@ impl<'source> SourceTraitImplementationTable<'source> {
         &self.types[..self.type_count]
     }
 
-    fn scalar_alias_target(&self, name: &str) -> Option<&'source str> {
-        if self.scalar_aliases[0].is_none() {
+    fn canonical_type_name(&self, name: &str) -> Option<&'source str> {
+        if self.type_names[0].is_none() {
             return None;
         }
         let (name, _) = crate::parser::flat_type_name(name)?;
-        self.scalar_aliases
+        self.type_names
             .iter()
             .flatten()
             .find_map(|(alias, target)| (*alias == name).then_some(*target))
     }
 
     pub fn get_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
-        let name = self.scalar_alias_target(name).unwrap_or(name);
+        let name = self.canonical_type_name(name).unwrap_or(name);
         self.types()
             .iter()
             .flatten()
@@ -1856,7 +1865,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         source_type: TypeRef<'source>,
     ) -> Result<TraitTypeId, SourceTraitImplementationError> {
         let name = self
-            .scalar_alias_target(source_type.text)
+            .canonical_type_name(source_type.text)
             .unwrap_or(source_type.text);
         if !supported_source_trait_type(name) {
             return Err(SourceTraitImplementationError {
