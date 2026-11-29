@@ -127,26 +127,7 @@ pub struct Parameter<'source> {
     pub ty: TypeRef<'source>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FunctionWherePredicate<'source> {
-    Implemented {
-        self_type: TypeRef<'source>,
-        trait_name: &'source str,
-        trait_name_span: Span,
-        trait_arguments: [Option<TypeRef<'source>>; MAX_SOURCE_TRAIT_ARGUMENTS],
-        trait_argument_count: usize,
-    },
-    ProjectionEquality {
-        self_type: TypeRef<'source>,
-        trait_name: &'source str,
-        trait_name_span: Span,
-        trait_arguments: [Option<TypeRef<'source>>; MAX_SOURCE_TRAIT_ARGUMENTS],
-        trait_argument_count: usize,
-        associated_type: &'source str,
-        associated_type_span: Span,
-        expected_type: TypeRef<'source>,
-    },
-}
+pub use self::TraitImplementationWherePredicate as FunctionWherePredicate;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FunctionAbi {
@@ -4548,80 +4529,8 @@ impl<'source> Parser<'source> {
         } else {
             None
         };
-        let mut where_predicates = [None; MAX_FUNCTION_WHERE_PREDICATES];
-        let mut where_predicate_count = 0usize;
-        if self.take_text("where")?.is_some() {
-            loop {
-                if where_predicate_count == MAX_FUNCTION_WHERE_PREDICATES {
-                    let token = self.peek()?;
-                    return Err(self.error(ParseErrorKind::TooManyWherePredicates, token));
-                }
-                let predicate = if self.take_text("<")?.is_some() {
-                    let self_type = self.type_until_text("as")?;
-                    let as_token = self.take()?;
-                    if !as_token.is_some_and(|token| token.text == "as") {
-                        return Err(self.error(ParseErrorKind::ExpectedIdentifier, as_token));
-                    }
-                    let trait_name = self.local_trait_reference()?;
-                    let (trait_arguments, trait_argument_count, consumed_projection_close) =
-                        self.source_trait_arguments()?;
-                    if !consumed_projection_close {
-                        let close = self.take()?;
-                        if !close.is_some_and(|token| token.text == ">") {
-                            return Err(self.error(ParseErrorKind::ExpectedType, close));
-                        }
-                    }
-                    let separator = self.take()?;
-                    if !separator.is_some_and(|token| token.text == "::") {
-                        return Err(self.error(ParseErrorKind::ExpectedIdentifier, separator));
-                    }
-                    let associated_type = self.named_identifier()?;
-                    let equals = self.take()?;
-                    if !equals.is_some_and(|token| token.text == "=") {
-                        return Err(self.error(ParseErrorKind::ExpectedType, equals));
-                    }
-                    let expected_type = self.type_until_kind_or_text(TokenKind::OpenBrace, ",")?;
-                    FunctionWherePredicate::ProjectionEquality {
-                        self_type,
-                        trait_name: trait_name.text,
-                        trait_name_span: trait_name.span,
-                        trait_arguments,
-                        trait_argument_count,
-                        associated_type: associated_type.text,
-                        associated_type_span: associated_type.span,
-                        expected_type,
-                    }
-                } else {
-                    let self_type = self.type_until(&[TokenKind::Colon])?;
-                    self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedColon)?;
-                    let trait_name = self.local_trait_reference()?;
-                    let (trait_arguments, trait_argument_count, consumed_outer_close) =
-                        self.source_trait_arguments()?;
-                    if consumed_outer_close {
-                        let token = self.peek()?;
-                        return Err(self.error(ParseErrorKind::ExpectedBody, token));
-                    }
-                    FunctionWherePredicate::Implemented {
-                        self_type,
-                        trait_name: trait_name.text,
-                        trait_name_span: trait_name.span,
-                        trait_arguments,
-                        trait_argument_count,
-                    }
-                };
-                where_predicates[where_predicate_count] = Some(predicate);
-                where_predicate_count += 1;
-                if self.take_text(",")?.is_none() {
-                    break;
-                }
-                if self
-                    .peek()?
-                    .is_some_and(|token| token.kind == TokenKind::OpenBrace)
-                {
-                    break;
-                }
-            }
-        }
+        let (where_predicates, where_predicate_count) =
+            self.where_predicates(ParseErrorKind::ExpectedType)?;
         let body = self.body()?;
         let untrimmed = &self.source[body.start + 1..body.end - 1];
         let body_expression = untrimmed.trim();
@@ -4945,8 +4854,9 @@ impl<'source> Parser<'source> {
         })
     }
 
-    fn trait_where_predicates(
+    fn where_predicates(
         &mut self,
+        projection_equals_error: ParseErrorKind,
     ) -> Result<
         (
             [Option<TraitImplementationWherePredicate<'source>>; MAX_FUNCTION_WHERE_PREDICATES],
@@ -4986,7 +4896,7 @@ impl<'source> Parser<'source> {
                 let associated_type = self.named_identifier()?;
                 let equals = self.take()?;
                 if !equals.is_some_and(|token| token.text == "=") {
-                    return Err(self.error(ParseErrorKind::ExpectedEquals, equals));
+                    return Err(self.error(projection_equals_error, equals));
                 }
                 let expected_type = self.type_until_kind_or_text(TokenKind::OpenBrace, ",")?;
                 Some(TraitImplementationWherePredicate::ProjectionEquality {
@@ -5262,7 +5172,8 @@ impl<'source> Parser<'source> {
                 }
             }
         }
-        let (explicit_predicates, explicit_predicate_count) = self.trait_where_predicates()?;
+        let (explicit_predicates, explicit_predicate_count) =
+            self.where_predicates(ParseErrorKind::ExpectedEquals)?;
         if where_predicate_count + explicit_predicate_count > MAX_FUNCTION_WHERE_PREDICATES {
             let token = self.peek()?;
             return Err(self.error(ParseErrorKind::TooManyWherePredicates, token));
@@ -5396,7 +5307,8 @@ impl<'source> Parser<'source> {
             return Err(self.error(ParseErrorKind::ExpectedFor, for_keyword));
         }
         let self_type = self.type_until_kind_or_text(TokenKind::OpenBrace, "where")?;
-        let (explicit_predicates, explicit_predicate_count) = self.trait_where_predicates()?;
+        let (explicit_predicates, explicit_predicate_count) =
+            self.where_predicates(ParseErrorKind::ExpectedEquals)?;
         if where_predicate_count + explicit_predicate_count > MAX_FUNCTION_WHERE_PREDICATES {
             let token = self.peek()?;
             return Err(self.error(ParseErrorKind::TooManyWherePredicates, token));
