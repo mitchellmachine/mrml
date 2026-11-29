@@ -91,6 +91,13 @@ package = "org.mrml.service.compositor"
 scope = "compile"
 test_only = true
 
+[[dependency]]
+alias = "mrml_interface_graphics_render_v1"
+compile_name = "mrml-interface-graphics-render-v1"
+package = "org.mrml.interface.graphics.render"
+scope = "compile"
+test_only = true
+
 [[build_input]]
 fingerprint = "fnv1a64:07cfb9d8b9ec012a"
 id = "native-link.native.c"

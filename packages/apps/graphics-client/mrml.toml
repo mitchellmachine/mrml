@@ -1,0 +1,62 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.app.graphics-client"
+kind = "application"
+name = "mrml-graphics-client"
+profile = "system-application"
+
+[isolation]
+default = "microvm"
+minimum = "microvm"
+must_run = false
+reason = "Requires admitted cross-VM graphics task transport"
+runtime_class = "unsupported-blocker"
+supported = ["microvm"]
+
+[[requires]]
+binding = "dynamic"
+fingerprint = "32fc043ed892e54ed341b0081a9d8a15bd88999272df92c9ffe2bbcf91bff8e8"
+form = "isolated-service"
+generation = 1
+interface = "org.mrml.interface.graphics.render"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[artifact]]
+kind = "bin"
+name = "mrml-graphics-client"
+
+[rust]
+crate_name = "mrml_graphics_client"
+crate_type = "none"
+source = "-"
+
+[[binary]]
+crate_name = "mrml_graphics_client"
+output = "mrml-graphics-client"
+self_extern = false
+source = "packages/apps/graphics-client/src/main.rs"
+targets = ["MRML_NATIVE"]
+
+[[target_triple]]
+target = "MRML_NATIVE"
+triple = "x86_64-unknown-uefi"
+
+[[dependency]]
+alias = "mrml_interface_graphics_render_v1"
+compile_name = "mrml-interface-graphics-render-v1"
+package = "org.mrml.interface.graphics.render"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_task_ipc"
+compile_name = "mrml-task-ipc"
+package = "org.mrml.library.task-ipc"
+scope = "compile"
+targets = ["MRML_NATIVE"]

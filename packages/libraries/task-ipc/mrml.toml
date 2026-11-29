@@ -1,0 +1,26 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.library.task-ipc"
+kind = "library"
+name = "mrml-task-ipc"
+profile = "library"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_task_ipc"
+
+[rust]
+crate_name = "mrml_task_ipc"
+crate_type = "lib"
+source = "packages/libraries/task-ipc/src/lib.rs"
+
+[[projected_build]]
+targets = ["UEFI"]
