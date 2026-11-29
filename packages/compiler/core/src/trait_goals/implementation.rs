@@ -608,6 +608,7 @@ pub enum SourceTraitImplementationErrorKind {
     UnknownPremiseTrait,
     DuplicatePremise,
     UnsupportedAssociatedTypeProjection,
+    UnresolvedAssociatedTypeProjection,
     Goal(TraitGoalError),
 }
 
@@ -1353,6 +1354,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
             }
             implementation_index += 1;
         }
+        // Retain source spans at the matching lowered value indices until all implementations are available.
+        let mut projection_spans = [None; MAX_TRAIT_ASSOCIATED_TYPE_VALUES];
         let mut generic_implementation_index = 0u32;
         for item in module.items().iter().flatten() {
             let Item::TraitImplementation(implementation) = item else {
@@ -1437,6 +1440,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         source_bound_type(value_type, implementation, &table)?,
                     )
                 };
+                let value_index = table.generic_associated_types.value_count;
                 table
                     .generic_associated_types
                     .insert(&table.generic_implementations, value)
@@ -1444,6 +1448,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: source_value.name_span,
                     })?;
+                if projection.is_some() {
+                    projection_spans[value_index] = Some(source_value.value.span);
+                }
             }
             for associated_id in declaration.associated_types().iter().flatten() {
                 if seen[..seen_count].contains(&Some(*associated_id)) {
@@ -1571,7 +1578,58 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     span: implementation.trait_name_span,
                 })?;
         }
+        table.prove_concrete_associated_type_values(&projection_spans)?;
         Ok(table)
+    }
+
+    fn prove_concrete_associated_type_values(
+        &self,
+        projection_spans: &[Option<Span>; MAX_TRAIT_ASSOCIATED_TYPE_VALUES],
+    ) -> Result<(), SourceTraitImplementationError> {
+        for (span, value) in projection_spans
+            .iter()
+            .zip(&self.generic_associated_types.values)
+        {
+            let (Some(span), Some(value)) = (*span, *value) else {
+                continue;
+            };
+            let owner = self
+                .generic_implementations
+                .find(value.implementation_id)
+                .unwrap()
+                .implementation;
+            if owner.parameter_count() != 0
+                || !owner.premises().is_empty()
+                || !owner.projection_premises().is_empty()
+            {
+                continue;
+            }
+            let GenericTraitAssociatedTypeTerm::Projection(projection) = value.value else {
+                unreachable!();
+            };
+            let goal_error = |kind| SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::Goal(kind),
+                span,
+            };
+            let goal = instantiate_bound_goal(projection.goal, &[]).map_err(goal_error)?;
+            let solution = normalize_concrete_trait_projection(
+                &self.implementations,
+                &self.generic_implementations,
+                &TraitWhereClauseDatabase::EMPTY,
+                &self.associated_types,
+                &self.generic_associated_types,
+                goal,
+                projection.associated_type_id,
+            )
+            .map_err(goal_error)?;
+            if !matches!(solution, TraitProjectionSolution::Unique(_)) {
+                return Err(SourceTraitImplementationError {
+                    kind: SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection,
+                    span,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn types(&self) -> &[Option<SourceTraitType<'source>>] {
