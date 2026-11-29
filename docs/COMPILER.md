@@ -127,7 +127,8 @@ resolve to primitives or declared local types and aliases. Unknown names do
 not introduce nominal types. Raw spellings of primitive names, such as
 `r#u8`, resolve to the same primitive. An associated type definition written
 as `type Output = Self;` resolves to the implementing type in concrete and
-generic implementations.
+generic implementations. The unit type `()` has one identity across direct
+uses and aliases in trait positions.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
 implementations. Use `self::` or `crate::` to refer to a module trait with the
