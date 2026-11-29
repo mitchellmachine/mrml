@@ -26,6 +26,18 @@ allowance.
 If you'd like to donate, contact [mitchellrenouf@mrml.ca](mailto:mitchellrenouf@mrml.ca).
 MRML remains dedicated to the public domain under CC0.
 
+## Intellectual property jurisdiction
+
+MRML is maintained in Canada. Canadian law is the starting point for the
+project's intellectual property review. MRML does not adopt foreign IP rules
+as project-wide policy or seek routine review under them. If you raise a
+foreign IP concern, identify the specific right, jurisdiction, and activity
+you believe brings it into scope. This policy does not displace laws that
+actually apply to a particular activity or distribution.
+
+See [Reverse Engineering for Interoperability](docs/REVERSE_ENGINEERING.md)
+for the review and release process.
+
 ## The Gigakernel and Total MicroVM isolation
 
 MRML's only operating mode for ordinary applications and services is
