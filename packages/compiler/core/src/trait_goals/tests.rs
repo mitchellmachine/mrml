@@ -401,6 +401,30 @@ mod tests {
     }
 
     #[test]
+    fn implementation_where_predicates_resolve_contextual_self() {
+        let source = concat!(
+            "trait Gate<Input> { type Value; } trait Mark {} ",
+            "impl Gate<u8> for u8 { type Value = u8; } ",
+            "impl Mark for u8 where Self: Gate<Self, Value = Self> {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let wrong = source.replace("type Value = u8;", "type Value = u16;");
+        let module = Parser::new(&wrong).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::ConcreteWherePredicate(
+                SourceTraitObligationErrorKind::ProjectionMismatch
+            )
+        );
+        assert_eq!(&wrong[error.span.start..error.span.end], "Self");
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",
