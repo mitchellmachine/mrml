@@ -252,6 +252,37 @@ mod tests {
     }
 
     #[test]
+    fn where_bound_lists_require_each_trait_and_respect_the_predicate_limit() {
+        let source = concat!(
+            "trait Left { type Output; } trait Right {} ",
+            "impl Left for u8 { type Output = u16; } impl Right for u8 {} ",
+            "fn check() where u8: Left<Output = u16> + Right + {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let Some(Item::Function(function)) = &module.items()[4] else {
+            panic!("expected function");
+        };
+        assert_eq!(function.where_predicate_count(), 3);
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let missing = source.replace("impl Right for u8 {}", "");
+        let module = Parser::new(&missing).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+        assert_eq!(&missing[error.span.start..error.span.end], "Right");
+
+        let over_limit = "fn check() where u8: A + B + C + D + E + F + G + H + I {}";
+        let error = Parser::new(over_limit).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::TooManyWherePredicates);
+    }
+
+    #[test]
     fn source_trait_identity_admission_rejects_duplicates_and_overflow() {
         let duplicate = Parser::new("trait Same {} trait Same {}")
             .parse_module::<65, 1>()

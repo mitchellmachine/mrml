@@ -4912,21 +4912,30 @@ impl<'source> Parser<'source> {
             } else {
                 let predicate_self = self.type_until(&[TokenKind::Colon])?;
                 self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedColon)?;
-                let predicate_trait = self.local_trait_reference()?;
-                let (trait_arguments, trait_argument_count, consumed_outer_close) =
-                    self.source_trait_arguments()?;
-                if consumed_outer_close {
-                    let token = self.peek()?;
-                    return Err(self.error(ParseErrorKind::ExpectedBody, token));
+                loop {
+                    let predicate_trait = self.local_trait_reference()?;
+                    let (trait_arguments, trait_argument_count, consumed_outer_close) =
+                        self.source_trait_arguments()?;
+                    if consumed_outer_close {
+                        let token = self.peek()?;
+                        return Err(self.error(ParseErrorKind::ExpectedBody, token));
+                    }
+                    self.push_implemented_trait_bound(
+                        predicate_self,
+                        predicate_trait,
+                        trait_arguments,
+                        trait_argument_count,
+                        &mut where_predicates,
+                        &mut where_predicate_count,
+                    )?;
+                    if self.take_text("+")?.is_none()
+                        || self.peek()?.is_some_and(|token| {
+                            token.text == "," || token.kind == TokenKind::OpenBrace
+                        })
+                    {
+                        break;
+                    }
                 }
-                self.push_implemented_trait_bound(
-                    predicate_self,
-                    predicate_trait,
-                    trait_arguments,
-                    trait_argument_count,
-                    &mut where_predicates,
-                    &mut where_predicate_count,
-                )?;
                 None
             };
             if let Some(predicate) = predicate {
