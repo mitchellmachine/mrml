@@ -1610,9 +1610,6 @@ impl<'source> SourceTraitImplementationTable<'source> {
             }
             let id = GenericTraitImplementationId::new(generic_implementation_index);
             generic_implementation_index += 1;
-            if !implementation.generic_parameters().is_empty() {
-                continue;
-            }
             table
                 .prove_predicates(
                     implementation.where_predicates(),
@@ -1623,6 +1620,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     kind: SourceTraitImplementationErrorKind::ConcreteWherePredicate(error.kind),
                     span: error.span,
                 })?;
+            if !implementation.generic_parameters().is_empty() {
+                continue;
+            }
             let declaration = traits.get(implementation.trait_name).unwrap();
             if declaration.where_predicate_count() != 0 {
                 table
@@ -1782,12 +1782,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
         traits: &SourceTraitDeclarationTable<'source>,
         implementation: Option<&crate::TraitImplementation<'source>>,
     ) -> Result<(), SourceTraitObligationError> {
-        let resolve_type = |source| {
-            let source = implementation.map_or(source, |implementation| {
+        let context_type = |source| {
+            implementation.map_or(source, |implementation| {
                 implementation_context_type(source, implementation)
-            });
-            self.get_type(source.text)
+            })
         };
+        let resolve_type = |source| self.get_type(context_type(source).text);
         for predicate in predicates.iter().flatten() {
             let (
                 self_type_ref,
@@ -1840,6 +1840,22 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     ),
                     span: trait_name_span,
                 });
+            }
+            if let Some(implementation) = implementation {
+                let parameters = implementation.generic_parameters();
+                let is_parameter = |source| {
+                    parameters.contains(&Some(source_parameter_name(context_type(source).text)))
+                };
+                if is_parameter(self_type_ref)
+                    || trait_arguments[..trait_argument_count]
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .any(is_parameter)
+                    || projection.is_some_and(|(_, _, expected)| is_parameter(expected))
+                {
+                    continue;
+                }
             }
             let trait_id = declaration.id;
             let self_type = resolve_type(self_type_ref)

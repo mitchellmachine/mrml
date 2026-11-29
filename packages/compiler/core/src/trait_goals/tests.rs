@@ -401,6 +401,49 @@ mod tests {
     }
 
     #[test]
+    fn generic_implementations_check_concrete_where_predicates_at_admission() {
+        let source = concat!(
+            "trait Gate<Input> { type Value; } trait Mark<T> {} ",
+            "impl Gate<u8> for u8 { type Value = u16; } ",
+            "impl<T> Mark<T> for u8 where Self: Gate<u8, Value = u16> {}",
+        );
+        for bound in [
+            "Self: Gate<u8, Value = u16>",
+            "T: Gate<u8>",
+            "Self: Gate<(T)>",
+            "Self: Gate<u8, Value = T>",
+        ] {
+            let source = source.replace("Self: Gate<u8, Value = u16>", bound);
+            let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        }
+
+        for (bound, kind, spelling) in [
+            (
+                "Self: Gate<u32>",
+                SourceTraitObligationErrorKind::Unsatisfied,
+                "Gate",
+            ),
+            (
+                "Self: Gate<u8, Value = u32>",
+                SourceTraitObligationErrorKind::ProjectionMismatch,
+                "u32",
+            ),
+        ] {
+            let source = source.replace("Self: Gate<u8, Value = u16>", bound);
+            let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::ConcreteWherePredicate(kind)
+            );
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
     fn implementation_where_predicates_resolve_contextual_self() {
         let source = concat!(
             "trait Gate<Input> { type Value; } trait Mark {} ",
