@@ -151,6 +151,28 @@ mod tests {
     }
 
     #[test]
+    fn raw_trait_and_associated_type_names_share_normalized_identity() {
+        let source = concat!(
+            "trait r#gen { type r#type; } use r#gen as Label; ",
+            "impl Label for u8 { type r#type = u16; } ",
+            "trait Wrap { type Output; } ",
+            "impl Wrap for u8 where u8: self::r#gen<r#type = u16> { ",
+            "type Output = <u8 as crate::r#gen>::r#type; } ",
+            "fn check() where u8: Wrap {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        assert_eq!(traits.get("gen").unwrap().id, traits.get("Label").unwrap().id);
+        let implementations = SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = "trait Label {} impl<Label> r#Label for Label {}";
+        let error = Parser::new(source).parse_module::<2, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::TypeParameterUsedAsTrait);
+        assert_eq!(&source[error.span.start..error.span.end], "r#Label");
+    }
+
+    #[test]
     fn source_trait_identity_admission_rejects_duplicates_and_overflow() {
         let duplicate = Parser::new("trait Same {} trait Same {}")
             .parse_module::<65, 1>()
