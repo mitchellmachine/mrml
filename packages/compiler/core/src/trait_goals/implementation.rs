@@ -766,32 +766,28 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             intern_type(value)?;
                         }
                     }
-                    for predicate in implementation.where_predicates().iter().flatten() {
-                        if !implementation
-                            .generic_parameters()
-                            .contains(&Some(source_parameter_name(predicate.self_type().text)))
-                        {
-                            intern_type(predicate.self_type())?;
-                        }
-                        for argument in predicate.trait_arguments().iter().flatten() {
+                    let mut intern_predicate_type =
+                        |source| -> Result<(), SourceTraitImplementationError> {
+                            let source = implementation_context_type(source, implementation);
                             if !implementation
                                 .generic_parameters()
-                                .contains(&Some(source_parameter_name(argument.text)))
+                                .contains(&Some(source_parameter_name(source.text)))
                             {
-                                intern_type(*argument)?;
+                                intern_type(source)?;
                             }
+                            Ok(())
+                        };
+                    for predicate in implementation.where_predicates().iter().flatten() {
+                        intern_predicate_type(predicate.self_type())?;
+                        for argument in predicate.trait_arguments().iter().flatten() {
+                            intern_predicate_type(*argument)?;
                         }
                         if let crate::TraitImplementationWherePredicate::ProjectionEquality {
                             expected_type,
                             ..
                         } = predicate
                         {
-                            if !implementation
-                                .generic_parameters()
-                                .contains(&Some(source_parameter_name(expected_type.text)))
-                            {
-                                intern_type(*expected_type)?;
-                            }
+                            intern_predicate_type(*expected_type)?;
                         }
                     }
                 }
@@ -1071,6 +1067,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: implementation.trait_name_span,
                     })?;
+            let lower_predicate_type = |source| {
+                let source = implementation_context_type(source, implementation);
+                source_bound_type(source, implementation, &table)
+            };
             for (predicate_index, predicate) in implementation
                 .where_predicates()
                 .iter()
@@ -1102,11 +1102,11 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 }
                 let mut premise = BoundImplementedTraitGoal::new(
                     premise_trait.id,
-                    source_bound_type(predicate.self_type(), implementation, &table)?,
+                    lower_predicate_type(predicate.self_type())?,
                 );
                 for argument in predicate.trait_arguments().iter().flatten() {
                     premise
-                        .push_argument(source_bound_type(*argument, implementation, &table)?)
+                        .push_argument(lower_predicate_type(*argument)?)
                         .map_err(|kind| SourceTraitImplementationError {
                             kind: SourceTraitImplementationErrorKind::Goal(kind),
                             span: argument.span,
@@ -1137,7 +1137,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                 kind: SourceTraitImplementationErrorKind::UnknownAssociatedType,
                                 span: *associated_type_span,
                             })?;
-                        let expected = source_bound_type(*expected_type, implementation, &table)?;
+                        let expected = lower_predicate_type(*expected_type)?;
                         clause
                             .push_projection_premise(
                                 BoundTraitProjection::new(premise, associated.id),
@@ -1597,7 +1597,11 @@ impl<'source> SourceTraitImplementationTable<'source> {
             };
             if implementation.generic_parameters().is_empty() {
                 table
-                    .prove_predicates(implementation.where_predicates(), traits)
+                    .prove_predicates(
+                        implementation.where_predicates(),
+                        traits,
+                        Some(implementation),
+                    )
                     .map_err(|error| SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::ConcreteWherePredicate(
                             error.kind,
@@ -1713,14 +1717,21 @@ impl<'source> SourceTraitImplementationTable<'source> {
         function: &Function<'source, MAX_PARAMETERS>,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<(), SourceTraitObligationError> {
-        self.prove_predicates(function.where_predicates(), traits)
+        self.prove_predicates(function.where_predicates(), traits, None)
     }
 
     fn prove_predicates(
         &self,
         predicates: &[Option<FunctionWherePredicate<'source>>],
         traits: &SourceTraitDeclarationTable<'source>,
+        implementation: Option<&crate::TraitImplementation<'source>>,
     ) -> Result<(), SourceTraitObligationError> {
+        let resolve_type = |source| {
+            let source = implementation.map_or(source, |implementation| {
+                implementation_context_type(source, implementation)
+            });
+            self.get_type(source.text)
+        };
         for predicate in predicates.iter().flatten() {
             let (
                 self_type_ref,
@@ -1775,8 +1786,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 });
             }
             let trait_id = declaration.id;
-            let self_type = self
-                .get_type(self_type_ref.text)
+            let self_type = resolve_type(self_type_ref)
                 .ok_or(SourceTraitObligationError {
                     kind: SourceTraitObligationErrorKind::UnknownType,
                     span: self_type_ref.span,
@@ -1785,12 +1795,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
             let mut source_goal =
                 ImplementedTraitGoal::new(trait_id, TraitGoalType::Concrete(self_type));
             for argument in trait_arguments[..trait_argument_count].iter().flatten() {
-                let argument_type =
-                    self.get_type(argument.text)
-                        .ok_or(SourceTraitObligationError {
-                            kind: SourceTraitObligationErrorKind::UnknownType,
-                            span: argument.span,
-                        })?;
+                let argument_type = resolve_type(*argument).ok_or(SourceTraitObligationError {
+                    kind: SourceTraitObligationErrorKind::UnknownType,
+                    span: argument.span,
+                })?;
                 source_goal
                     .push_argument(TraitGoalType::Concrete(argument_type.id))
                     .map_err(|kind| SourceTraitObligationError {
@@ -1833,11 +1841,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         span: associated_span,
                     })?;
                 let expected_type =
-                    self.get_type(expected_type_ref.text)
-                        .ok_or(SourceTraitObligationError {
-                            kind: SourceTraitObligationErrorKind::UnknownType,
-                            span: expected_type_ref.span,
-                        })?;
+                    resolve_type(expected_type_ref).ok_or(SourceTraitObligationError {
+                        kind: SourceTraitObligationErrorKind::UnknownType,
+                        span: expected_type_ref.span,
+                    })?;
                 match normalize_concrete_trait_projection(
                     &self.implementations,
                     &self.generic_implementations,
