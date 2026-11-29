@@ -131,7 +131,9 @@ as `type Output = Self;` resolves to the implementing type in concrete and
 generic implementations. The unit type `()` has one identity across direct
 uses and aliases in trait positions. An explicit associated type projection
 in an unconditional concrete implementation must resolve during admission,
-including when no function refers to it.
+including when no function refers to it. An explicit associated type
+projection can use `Self` as the receiver or trait argument. The projection
+must resolve concretely or have a matching bound in its implementation.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
 implementations. Use `self::` or `crate::` to refer to a module trait with the

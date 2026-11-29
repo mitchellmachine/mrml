@@ -346,6 +346,37 @@ mod tests {
     }
 
     #[test]
+    fn self_in_associated_projection_operands_uses_contextual_proof() {
+        let source = concat!(
+            "trait Map<Input> { type Value; } trait Forward { type Value; } ",
+            "impl Map<u8> for u8 { type Value = u16; } ",
+            "impl<T: Map<T>> Forward for T { type Value = <Self as Map<Self>>::Value; } ",
+        );
+        let valid = source.replace(
+            "::Value; } ",
+            "::Value; } fn check() where u8: Forward<Value = u16> {}",
+        );
+        let module = Parser::new(&valid).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let unbounded = source.replace("T: Map<T>", "T");
+        let module = Parser::new(&unbounded).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+        );
+        assert_eq!(
+            &unbounded[error.span.start..error.span.end],
+            "<Self as Map<Self>>::Value"
+        );
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",

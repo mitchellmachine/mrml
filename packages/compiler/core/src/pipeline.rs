@@ -435,7 +435,7 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection,
                 ..
-            }) => "could not resolve the concrete associated type projection",
+            }) => "could not resolve the associated type projection",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
             CompileErrorKind::TraitObligation(_) => "trait obligation proof failed",
             CompileErrorKind::FunctionNotFound => "requested function was not found",
@@ -2116,7 +2116,7 @@ mod tests {
         ));
         assert_eq!(
             error.message(),
-            "could not resolve the concrete associated type projection"
+            "could not resolve the associated type projection"
         );
     }
 
