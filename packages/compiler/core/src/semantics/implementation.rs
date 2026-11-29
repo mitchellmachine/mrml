@@ -757,6 +757,8 @@ fn closed_array_length_node(kind: ExprKind<'_>) -> bool {
         kind,
         ExprKind::Integer(_)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::ByteChar(_)
             | ExprKind::IntegerAssociatedConstant { .. }
             | ExprKind::Unary {
                 operator: UnaryOperator::Negate | UnaryOperator::Not,
