@@ -8,6 +8,7 @@ pub mod compute;
 pub mod guest_service;
 pub mod render_queue;
 pub mod task_projection;
+pub mod transfer;
 
 pub use mrml_interface_gui_surface_v1::SurfaceFormat;
 pub use mrml_kernel::Color;
