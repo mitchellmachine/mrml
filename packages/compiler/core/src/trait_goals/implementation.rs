@@ -1748,7 +1748,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         .find(value.implementation_id)
                         .unwrap()
                         .implementation;
-                    if !owner.premises().contains(&Some(projection.goal)) {
+                    if !owner.premises().contains(&Some(projection.goal))
+                        && !self
+                            .prove_rigid_associated_type_projection(
+                                projection,
+                                owner.parameter_count(),
+                            )
+                            .map_err(goal_error)?
+                    {
                         return Err(unresolved);
                     }
                 }
@@ -1769,6 +1776,35 @@ impl<'source> SourceTraitImplementationTable<'source> {
             }
         }
         Ok(())
+    }
+
+    fn prove_rigid_associated_type_projection(
+        &self,
+        projection: BoundTraitProjection,
+        parameter_count: usize,
+    ) -> Result<bool, TraitGoalError> {
+        let universe = TraitUniverseIndex::ROOT.next()?;
+        let goal = TraitWhereClause::new(parameter_count, projection.goal)?
+            .instantiate_rigid(universe)?
+            .consequence;
+        let environment = TraitProjectionEnvironment {
+            exact_implementations: &self.implementations,
+            generic_implementations: &self.generic_implementations,
+            clauses: &TraitWhereClauseDatabase::EMPTY,
+            exact_values: &self.associated_types,
+            generic_values: &self.generic_associated_types,
+        };
+        let solution = environment.normalize_rigid_inner(
+            ConcreteTraitProjectionGoal {
+                goal,
+                associated_type_id: projection.associated_type_id,
+            },
+            &mut [None; MAX_TRAIT_PROJECTION_DEPTH],
+            0,
+            &mut [None; MAX_TRAIT_PROOF_DEPTH],
+            0,
+        )?;
+        Ok(matches!(solution, InferredProjectionValueSolution::Unique(_)))
     }
 
     pub fn types(&self) -> &[Option<SourceTraitType<'source>>] {
