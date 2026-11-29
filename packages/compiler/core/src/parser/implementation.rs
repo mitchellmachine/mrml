@@ -1207,6 +1207,13 @@ impl<'source> ConstItem<'source> {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum UseScope {
+    Root,
+    Local,
+    CoreMemory,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UseAlias<'source> {
     pub target: &'source str,
@@ -5970,64 +5977,74 @@ impl<'source> Parser<'source> {
         })
     }
 
+    fn use_tree<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        &mut self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        scope: UseScope,
+        group_depth: usize,
+    ) -> Result<(), ParseError> {
+        if let Some(open) = self.take_text("{")? {
+            if group_depth == MAX_DELIMITER_DEPTH {
+                return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(open)));
+            }
+            while self.take_text("}")?.is_none() {
+                self.use_tree(module, scope, group_depth + 1)?;
+                if self.take_text("}")?.is_some() {
+                    break;
+                }
+                self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedUseSeparator)?;
+            }
+            return Ok(());
+        }
+
+        let absolute = scope == UseScope::Root && self.take_text("::")?.is_some();
+        let target = self.take()?;
+        if scope == UseScope::Root
+            && (absolute || !self.peek()?.is_some_and(|token| token.text == "as"))
+        {
+            let root_name = target.map(|token| token.identifier().unwrap_or(token).text);
+            let scope = match (absolute, root_name) {
+                (_, Some("core")) => UseScope::CoreMemory,
+                (false, Some("self" | "crate")) => UseScope::Local,
+                _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, target)),
+            };
+            self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+            if scope == UseScope::CoreMemory {
+                let module_name = self.take()?.and_then(Token::identifier);
+                if !module_name.is_some_and(|name| name.text == "mem") {
+                    return Err(self.error(ParseErrorKind::UnsupportedUsePath, target));
+                }
+                self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+                if !absolute && let Some(root) = target {
+                    module.relative_core_layout_import.get_or_insert(root.span);
+                }
+            }
+            return self.use_tree(module, scope, group_depth);
+        }
+
+        if module.item_count == MAX_ITEMS {
+            return Err(self.error(ParseErrorKind::TooManyItems, target));
+        }
+        let kind = if scope == UseScope::Root {
+            ParseErrorKind::UnsupportedUsePath
+        } else {
+            ParseErrorKind::ExpectedIdentifier
+        };
+        let target = target
+            .and_then(Token::value_identifier)
+            .filter(|target| target.text != "_")
+            .ok_or_else(|| self.error(kind, target))?;
+        let alias = self.use_alias(target, scope == UseScope::CoreMemory)?;
+        module.items[module.item_count] = Some(Item::UseAlias(alias));
+        module.item_count += 1;
+        Ok(())
+    }
+
     fn use_declaration<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         &mut self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     ) -> Result<(), ParseError> {
-        let absolute = self.take_text("::")?.is_some();
-        let mut first_target = None;
-        let (core_memory, grouped) = if !absolute && self.take_text("{")?.is_some() {
-            (false, true)
-        } else {
-            let root = self.take()?;
-            if !absolute && self.peek()?.is_some_and(|token| token.text == "as") {
-                first_target = Some(
-                    root.and_then(Token::value_identifier)
-                        .filter(|target| target.text != "_")
-                        .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, root))?,
-                );
-                (false, false)
-            } else {
-                let root_name = root.map(|token| token.identifier().unwrap_or(token).text);
-                let core_memory = match (absolute, root_name) {
-                    (_, Some("core")) => true,
-                    (false, Some("self" | "crate")) => false,
-                    _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, root)),
-                };
-                self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-                if core_memory {
-                    let module_name = self.take()?.and_then(Token::identifier);
-                    if !module_name.is_some_and(|name| name.text == "mem") {
-                        return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
-                    }
-                    self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-                    if !absolute && let Some(root) = root {
-                        module.relative_core_layout_import.get_or_insert(root.span);
-                    }
-                }
-                (core_memory, self.take_text("{")?.is_some())
-            }
-        };
-        loop {
-            if grouped && self.take_text("}")?.is_some() {
-                break;
-            }
-            if module.item_count == MAX_ITEMS {
-                let token = self.peek()?;
-                return Err(self.error(ParseErrorKind::TooManyItems, token));
-            }
-            let target = match first_target.take() {
-                Some(target) => target,
-                None => self.use_identifier()?,
-            };
-            let alias = self.use_alias(target, core_memory)?;
-            module.items[module.item_count] = Some(Item::UseAlias(alias));
-            module.item_count += 1;
-            if !grouped || self.take_text("}")?.is_some() {
-                break;
-            }
-            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedUseSeparator)?;
-        }
+        self.use_tree(module, UseScope::Root, 0)?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
         Ok(())
     }

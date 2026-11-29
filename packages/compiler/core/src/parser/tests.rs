@@ -2691,6 +2691,34 @@ mod tests {
     }
 
     #[test]
+    fn nested_use_groups_preserve_scope_order_and_bounds() {
+        let source = "use {self::{BASE as value, step as next}, ::core::mem::{size_of as bytes},};";
+        let module = Parser::new(source).parse_module::<3, 2>().unwrap();
+        assert_eq!(module.item_count(), 3);
+        for (item, (target, name)) in module
+            .items()
+            .iter()
+            .zip([("BASE", "value"), ("step", "next"), ("size_of", "bytes")])
+        {
+            let Some(Item::UseAlias(alias)) = item else {
+                panic!("expected import alias");
+            };
+            assert_eq!((alias.target, alias.name), (target, name));
+            assert_eq!(&source[alias.target_span.start..alias.target_span.end], target);
+        }
+        let error = Parser::new(source).parse_module::<2, 2>().unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::TooManyItems);
+        assert_eq!(&source[error.span.start..error.span.end], "size_of");
+
+        let mut deep = [b'{'; 4 + MAX_DELIMITER_DEPTH + 1];
+        deep[..4].copy_from_slice(b"use ");
+        let source = core::str::from_utf8(&deep).unwrap();
+        let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::NestingLimitExceeded);
+        assert_eq!(error.span.start, 4 + MAX_DELIMITER_DEPTH);
+    }
+
+    #[test]
     fn rejects_unsupported_import_paths_and_missing_types() {
         let item = Parser::new("use module::Value;")
             .parse_module::<2, 2>()
