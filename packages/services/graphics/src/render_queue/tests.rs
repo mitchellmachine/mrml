@@ -3,6 +3,8 @@ use mrml_kernel::{
     MemoryPoolTable, ObjectId, PAGE_SIZE, PhysicalExtent, reserve_microvm_peer_page_projection,
 };
 
+mod peer_pair;
+
 struct Fixture {
     caps: CapabilitySpace<12>,
     _memory: MemoryPoolTable<1, 1, 2>,
