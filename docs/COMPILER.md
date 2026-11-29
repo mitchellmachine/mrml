@@ -110,8 +110,10 @@ Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
 Imported traits retain their declaration identity in implementations, bounds,
 and associated type projections. Those positions accept bare local trait names
-and `self::` or `crate::` paths. The driver reports a file, line, and column for
-trait errors that have a source span. A direct or imported trait name is
+and `self::` or `crate::` paths. Trait and associated type names accept
+Rust 2024 raw identifiers such as `r#gen`. Bindings and projections use
+their normalized names and keep the original spelling in source spans.
+The driver reports a file, line, and column for trait errors that have a source span. A direct or imported trait name is
 rejected where those checks require a concrete type.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
