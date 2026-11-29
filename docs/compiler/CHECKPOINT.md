@@ -84,7 +84,10 @@ selection.
   (`Bound runtime place projection facts`), `308c781`
   (`Record stable runtime identifier reads`), and `099b11c` (`Retain bounded
   runtime place facts`).
-- Current build/oracle: `docs/compiler/oracles/ORACLE-0004.md`, rustc
+- Current standalone development oracle: [Oracle 5](oracles/ORACLE-0005.md),
+  selected by verified install prefix on Windows and Linux.
+- Previous upstream oracle and current hosted CI fallback:
+  `docs/compiler/oracles/ORACLE-0004.md`, rustc
   `1.102.0-nightly`, full commit `6c709eb428d472a3c3d93681c1ba37d44a1c27cf`,
   dated 2026-11-25 and distributed as `nightly-2026-11-26`. Arch WSL2
   passed all 1,357 compiler tests. Native Windows passed 1,339 core tests.

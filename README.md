@@ -89,8 +89,9 @@ generation and Windows shadow-stack defaults, an opt-in application profile
 with a linked-binary verifier, and follow-up fixes for AMD64 UEFI packaging.
 Windows shadow-stack activation was tested. On Linux, linked CET markers are
 not proof of enforcement; activation depends on the loader and hardware.
-The follow-up is a release candidate, not MRML's default: normal builds still
-use the upstream nightly pinned in [rust-toolchain.toml](rust-toolchain.toml).
+[Standalone Oracle 5](docs/compiler/oracles/ORACLE-0005.md) is the Windows
+and Linux development oracle. Hosted CI retains the upstream fallback pinned
+in [rust-toolchain.toml](rust-toolchain.toml).
 
 For secure-boot bring-up in disposable VMs, we had to patch two different
 layers. The [Windows QEMU/WHPX fork](https://github.com/mitchellmachine/qemu-cet)

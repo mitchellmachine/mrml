@@ -98,36 +98,12 @@ path = "packages/compiler/core/tests/semantic_execution.rs"
 reason = "Embed the repository-controlled identity attribute facade compiled by the pinned rustc differential execution test."
 
 [[build_input]]
-fingerprint = "fnv1a64:119cf59b03a62643"
-id = "external-command.verify-oracle.rustup"
+fingerprint = "fnv1a64:ea0fbaf11e852f22"
+id = "external-command.oracle-command.program"
 kind = "external-command"
-line = 35
+line = 504
 path = "packages/compiler/core/tests/semantic_execution.rs"
-reason = "Resolve the pinned reference rustc executable used by the compiler semantic differential test harness."
-
-[[build_input]]
-fingerprint = "fnv1a64:ad0a238cc5f06705"
-id = "external-command.pinned-rust-lld.rustup"
-kind = "external-command"
-line = 309
-path = "packages/compiler/core/tests/semantic_execution.rs"
-reason = "Resolve the exact pinned Windows rustc sysroot so its bundled linker and runtime can execute the shared-source oracle."
-
-[[build_input]]
-fingerprint = "fnv1a64:d9efde265940314b"
-id = "external-command.mrml-v1-facade.rustup"
-kind = "external-command"
-line = 344
-path = "packages/compiler/core/tests/semantic_execution.rs"
-reason = "Compile the repository-controlled MRML ABI attribute facade with the exact pinned rustc oracle."
-
-[[build_input]]
-fingerprint = "fnv1a64:d9efdd2659402f98"
-id = "external-command.mrml-v1-shared-source.rustup"
-kind = "external-command"
-line = 370
-path = "packages/compiler/core/tests/semantic_execution.rs"
-reason = "Compile the same attributed scalar source into an executable with the exact pinned rustc oracle."
+reason = "Probe compiler identity and compile differential fixtures with explicitly selected standalone Oracle 5 or the pinned upstream rustup oracle when no prefix is set."
 
 [[build_input]]
 fingerprint = "fnv1a64:bb114a4fca503825"

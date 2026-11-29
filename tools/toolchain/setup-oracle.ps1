@@ -3,6 +3,31 @@ param()
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
+
+# The standalone bundle already includes its matching GNU LLVM toolchain.
+if ($env:MRML_ORACLE5_ROOT) {
+    $Prefix = $env:MRML_ORACLE5_ROOT
+    if (-not [IO.Path]::IsPathFullyQualified($Prefix)) { throw "Oracle 5 prefix must be absolute" }
+    $Bin = Join-Path $Prefix "bin"
+    $Mingw = Join-Path $Prefix "llvm-mingw\bin"
+    $Rustc = Join-Path $Bin "rustc.exe"
+    if (-not (Test-Path -LiteralPath (Join-Path $Bin "cargo.exe") -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $Mingw "clang.exe") -PathType Leaf)) {
+        throw "Oracle 5 requires its bundled Cargo and LLVM-MinGW"
+    }
+    $Version = & $Rustc -Vv
+    if ($LASTEXITCODE -ne 0 -or
+        $Version -cnotcontains "commit-hash: df75c16c97e310baa8accd9e056daa44cc2450c2" -or
+        $Version -cnotcontains "host: x86_64-pc-windows-gnullvm") {
+        throw "Wrong Oracle 5 compiler identity"
+    }
+    $env:PATH = "$Bin;$Mingw;$env:PATH"
+    if ($env:GITHUB_PATH) { $Bin, $Mingw >> $env:GITHUB_PATH }
+    if ($env:GITHUB_ENV) { "MRML_ORACLE5_ROOT=$Prefix" >> $env:GITHUB_ENV }
+    Write-Host "MRML standalone Oracle 5 ready"
+    return
+}
+
 $ToolchainFile = Join-Path $RepoRoot "rust-toolchain.toml"
 $ToolchainText = Get-Content -Raw -LiteralPath $ToolchainFile
 
@@ -47,9 +72,7 @@ foreach ($Target in (Get-TomlArray "targets")) {
     }
 }
 
-$OracleFile = Get-ChildItem -LiteralPath (Join-Path $RepoRoot "docs\compiler\oracles") -Filter "ORACLE-*.md" |
-    Sort-Object Name -Descending | Select-Object -First 1
-if (-not $OracleFile) { throw "No oracle record found" }
+$OracleFile = Get-Item -LiteralPath (Join-Path $RepoRoot "docs\compiler\oracles\ORACLE-0004.md")
 $OracleText = Get-Content -Raw -LiteralPath $OracleFile.FullName
 $CommitMatch = [regex]::Match($OracleText, '(?m)^- full commit: `([0-9a-f]{40})`\r?$')
 if (-not $CommitMatch.Success) { throw "Could not read the full commit from $($OracleFile.Name)" }

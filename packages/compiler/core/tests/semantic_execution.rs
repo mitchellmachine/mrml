@@ -24,6 +24,7 @@ const TOOLCHAIN: &str = "nightly-2026-11-26-x86_64-pc-windows-gnullvm";
 #[cfg(not(target_os = "windows"))]
 const TOOLCHAIN: &str = "nightly-2026-11-26-x86_64-unknown-linux-gnu";
 const COMMIT: &str = "6c709eb428d472a3c3d93681c1ba37d44a1c27cf";
+const ORACLE5_COMMIT: &str = "df75c16c97e310baa8accd9e056daa44cc2450c2";
 static ORACLE: Once = Once::new();
 static ORACLE_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -485,14 +486,47 @@ const MRML_V1_SPLIT_SLICE_SOURCE: &str = "#[mrml_abi::export(version = 1)] pub f
 #[cfg(not(target_os = "windows"))]
 const MRML_V1_SPLIT_SLICE_SOURCE: &str = "#[mrml_abi::export(version = 1)] pub fn probe(a: u64, b: u64, c: u64, d: u64, e: u64, input: &[u8]) -> u64 { a + b * 2 + c * 3 + d * 4 + e * 5 + input.len() as u64 }";
 
+fn oracle_command() -> (Command, &'static str) {
+    let prefix = std::env::var_os("MRML_ORACLE5_ROOT");
+    let program = if let Some(prefix) = &prefix {
+        let prefix = Path::new(prefix);
+        assert!(prefix.is_absolute(), "Oracle 5 requires an absolute prefix");
+        let rustc = prefix
+            .join("bin")
+            .join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+        assert!(rustc.is_file(), "Oracle 5 rustc is missing");
+        rustc
+    } else {
+        PathBuf::from("rustup")
+    };
+    let mut command = Command::new(program);
+    if prefix.is_some() {
+        (command, ORACLE5_COMMIT)
+    } else {
+        command.args(["run", TOOLCHAIN, "rustc"]);
+        (command, COMMIT)
+    }
+}
+
 fn verify_oracle() {
     ORACLE.call_once(|| {
-        let output = Command::new("rustup")
-            .args(["run", TOOLCHAIN, "rustc", "-Vv"])
-            .output()
-            .expect("launch pinned rustc");
+        let (mut command, expected) = oracle_command();
+        let output = command.arg("-Vv").output().expect("launch pinned rustc");
         assert!(output.status.success());
-        assert!(String::from_utf8(output.stdout).unwrap().contains(COMMIT));
+        let version = String::from_utf8(output.stdout).expect("pinned rustc version is UTF-8");
+        let mut commits = version
+            .lines()
+            .filter_map(|line| line.strip_prefix("commit-hash: "));
+        assert_eq!(commits.next(), Some(expected));
+        assert!(commits.next().is_none());
+        let host = TOOLCHAIN
+            .strip_prefix("nightly-2026-11-26-")
+            .expect("pinned host");
+        let mut hosts = version
+            .lines()
+            .filter_map(|line| line.strip_prefix("host: "));
+        assert_eq!(hosts.next(), Some(host));
+        assert!(hosts.next().is_none());
     });
 }
 fn u16_at(b: &[u8], o: usize) -> u16 {
@@ -627,6 +661,8 @@ fn object_image(object: &[u8]) -> ObjectImage {
 struct Executable {
     pointer: *mut u8,
     length: usize,
+    #[cfg(target_os = "windows")]
+    text_length: usize,
 }
 impl Executable {
     fn load(image: ObjectImage) -> Self {
@@ -660,7 +696,12 @@ impl Executable {
             };
         }
         protect(pointer, length);
-        Self { pointer, length }
+        Self {
+            pointer,
+            length,
+            #[cfg(target_os = "windows")]
+            text_length: image.code.len(),
+        }
     }
 }
 impl Drop for Executable {
@@ -675,6 +716,100 @@ unsafe extern "system" {
     fn VirtualProtect(a: *mut c_void, n: usize, protection: u32, old: *mut u32) -> i32;
     fn VirtualFree(a: *mut c_void, n: usize, kind: u32) -> i32;
     fn SetErrorMode(mode: u32) -> u32;
+    fn AddVectoredExceptionHandler(
+        first: u32,
+        handler: unsafe extern "system" fn(*mut TrapExceptionPointers) -> i32,
+    ) -> *mut c_void;
+    fn RemoveVectoredExceptionHandler(handler: *mut c_void) -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+}
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct TrapExceptionPointers {
+    record: *const TrapExceptionRecord,
+    context: *mut c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct TrapExceptionRecord {
+    code: u32,
+    flags: u32,
+    nested_record: *const c_void,
+    address: *const u8,
+}
+
+#[cfg(target_os = "windows")]
+static TRAP_TEXT: std::sync::OnceLock<(usize, usize, u32)> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+struct TrapObserver<'a> {
+    handler: *mut c_void,
+    _image: &'a Executable,
+}
+
+#[cfg(target_os = "windows")]
+impl<'a> TrapObserver<'a> {
+    fn install(image: &'a Executable) -> Self {
+        let start = image.pointer as usize;
+        TRAP_TEXT
+            .set((
+                start,
+                start.checked_add(image.text_length).unwrap(),
+                // SAFETY: this parameter-free API returns the caller thread ID.
+                unsafe { GetCurrentThreadId() },
+            ))
+            .expect("one generated trap probe per isolated process");
+        // SAFETY: the static callback matches the Windows ABI and is unregistered before the image is freed.
+        let handler = unsafe { AddVectoredExceptionHandler(1, observe_generated_ud2) };
+        assert!(!handler.is_null(), "install generated trap observer");
+        Self {
+            handler,
+            _image: image,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TrapObserver<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this is the owned handle from one successful registration.
+        unsafe { RemoveVectoredExceptionHandler(self.handler) };
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn observe_generated_ud2(info: *mut TrapExceptionPointers) -> i32 {
+    const ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
+    // libtest's panic-abort subprocess success exit code. Only an observed
+    // UD2 in the active probe gets this code; returning from the probe panics.
+    const LIBTEST_PROBE_OK: u32 = 50;
+    let Some(&(start, end, thread)) = TRAP_TEXT.get() else {
+        return 0;
+    };
+    // SAFETY: Windows passes readable exception records for the duration of the callback.
+    let Some(record) = (unsafe { info.as_ref().and_then(|info| info.record.as_ref()) }) else {
+        return 0;
+    };
+    let address = record.address as usize;
+    if record.code == ILLEGAL_INSTRUCTION
+        // SAFETY: this parameter-free API returns the caller thread ID.
+        && unsafe { GetCurrentThreadId() } == thread
+        && address >= start
+        && address
+            .checked_add(2)
+            .is_some_and(|end_of_opcode| end_of_opcode <= end)
+        // SAFETY: the active thread owns this still-mapped readable text, and both bytes are in range.
+        && unsafe { record.address.read() == 0x0f && record.address.add(1).read() == 0x0b }
+    {
+        // Finish the isolated child before Windows unwinds through the
+        // generated code. Never resume execution or alter its CET policy.
+        // SAFETY: GetCurrentProcess returns the current disposable test child pseudo-handle.
+        unsafe { TerminateProcess(GetCurrentProcess(), LIBTEST_PROBE_OK) };
+    }
+    0 // Continue searching for every other exception.
 }
 #[cfg(target_os = "windows")]
 fn allocate(n: usize) -> *mut u8 {
@@ -767,8 +902,9 @@ impl Drop for OracleDirectory {
 
 #[cfg(target_os = "windows")]
 fn pinned_rust_lld() -> PathBuf {
-    let sysroot = Command::new("rustup")
-        .args(["run", TOOLCHAIN, "rustc", "--print", "sysroot"])
+    let (mut command, _) = oracle_command();
+    let sysroot = command
+        .args(["--print", "sysroot"])
         .output()
         .expect("locate pinned rustc sysroot");
     assert!(sysroot.status.success());
@@ -806,9 +942,7 @@ fn rustc_mrml_v1_observations(source: &str, driver: &str) -> Vec<u64> {
         "#![feature(disjoint_bitor)]\n"
     } else if source.contains(".unchecked_div_exact(") {
         "#![feature(exact_div)]\n"
-    } else if source.contains(".unchecked_shl_exact(")
-        || source.contains(".unchecked_shr_exact(")
-    {
+    } else if source.contains(".unchecked_shl_exact(") || source.contains(".unchecked_shr_exact(") {
         "#![feature(exact_bitshifts)]\n"
     } else if source.contains(".unchecked_add(")
         || source.contains(".unchecked_sub(")
@@ -846,11 +980,8 @@ fn rustc_mrml_v1_observations(source: &str, driver: &str) -> Vec<u64> {
         format!("{oracle_features}{source}\nfn main() {{ {driver} }}"),
     )
     .expect("write shared oracle source");
-    let mut facade_command = Command::new("rustup");
+    let (mut facade_command, _) = oracle_command();
     facade_command.args([
-        "run",
-        TOOLCHAIN,
-        "rustc",
         "--edition=2024",
         "--crate-name",
         "mrml_abi",
@@ -872,8 +1003,8 @@ fn rustc_mrml_v1_observations(source: &str, driver: &str) -> Vec<u64> {
         "{}",
         String::from_utf8_lossy(&facade.stderr)
     );
-    let mut oracle_command = Command::new("rustup");
-    oracle_command.args(["run", TOOLCHAIN, "rustc", "--edition=2024", "--extern"]);
+    let (mut oracle_command, _) = oracle_command();
+    oracle_command.args(["--edition=2024", "--extern"]);
     oracle_command.arg(format!("mrml_abi={}", facade_library.display()));
     #[cfg(target_os = "windows")]
     oracle_command
@@ -5927,6 +6058,7 @@ fn subslice_then_index_bounds_report_isolated_traps() {
         unsafe { SetErrorMode(0x0001 | 0x0002) };
         let (start, index) = if case == "range" { (5, 0) } else { (1, 3) };
         let mut values = [10, 20, 30, 40];
+        let _observer = TrapObserver::install(&code);
         let _ = unsafe { probe(&mut values, start, index) };
         panic!("nested bounds trap unexpectedly returned");
     }
@@ -5942,18 +6074,12 @@ fn subslice_then_index_bounds_report_isolated_traps() {
             .env(CHILD, case)
             .output()
             .expect("launch isolated nested-bounds probe");
-        assert_eq!(
-            output.status.code(),
-            Some(101),
-            "unexpected Windows {case} test status: {}",
-            output.status
-        );
-        let stdout = String::from_utf8(output.stdout).expect("UTF-8 child test stdout");
-        let stderr = String::from_utf8(output.stderr).expect("UTF-8 child test stderr");
         assert!(
-            stdout.contains("unexpected return code -1073741795")
-                || stderr.contains("unexpected return code -1073741795"),
-            "missing Windows {case} illegal-instruction status; stdout: {stdout}; stderr: {stderr}"
+            output.status.success(),
+            "generated UD2 was not observed for {case}: {}; stdout: {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }
@@ -6062,12 +6188,7 @@ fn inclusive_subslice_then_index_bounds_report_isolated_traps() {
 
     #[cfg(not(target_os = "windows"))]
     {
-        for (start, end, index) in [
-            (0, usize::MAX, 0),
-            (3, 1, 0),
-            (0, 4, 0),
-            (1, 3, 3),
-        ] {
+        for (start, end, index) in [(0, usize::MAX, 0), (3, 1, 0), (0, 4, 0), (1, 3, 3)] {
             let pid = unsafe { fork() };
             assert!(pid >= 0, "fork failed");
             if pid == 0 {
@@ -6100,6 +6221,7 @@ fn inclusive_subslice_then_index_bounds_report_isolated_traps() {
             _ => (1, 3, 3),
         };
         let mut values = [10, 20, 30, 40];
+        let _observer = TrapObserver::install(&code);
         let _ = unsafe { probe(&mut values, start, end, index) };
         panic!("inclusive nested bounds trap unexpectedly returned");
     }
@@ -6115,18 +6237,12 @@ fn inclusive_subslice_then_index_bounds_report_isolated_traps() {
             .env(CHILD, case)
             .output()
             .expect("launch isolated inclusive nested-bounds probe");
-        assert_eq!(
-            output.status.code(),
-            Some(101),
-            "unexpected Windows {case} test status: {}",
-            output.status
-        );
-        let stdout = String::from_utf8(output.stdout).expect("UTF-8 child test stdout");
-        let stderr = String::from_utf8(output.stderr).expect("UTF-8 child test stderr");
         assert!(
-            stdout.contains("unexpected return code -1073741795")
-                || stderr.contains("unexpected return code -1073741795"),
-            "missing Windows {case} illegal-instruction status; stdout: {stdout}; stderr: {stderr}"
+            output.status.success(),
+            "generated UD2 was not observed for {case}: {}; stdout: {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }
@@ -6147,25 +6263,12 @@ fn inclusive_slice_subslice_then_index_bounds_report_isolated_traps() {
 
     #[cfg(not(target_os = "windows"))]
     {
-        for (start, end, index) in [
-            (0, usize::MAX, 0),
-            (3, 1, 0),
-            (0, 4, 0),
-            (1, 3, 3),
-        ] {
+        for (start, end, index) in [(0, usize::MAX, 0), (3, 1, 0), (0, 4, 0), (1, 3, 3)] {
             let pid = unsafe { fork() };
             assert!(pid >= 0, "fork failed");
             if pid == 0 {
                 let mut values = [10, 20, 30, 40];
-                let _ = unsafe {
-                    probe(
-                        values.as_mut_ptr(),
-                        values.len(),
-                        start,
-                        end,
-                        index,
-                    )
-                };
+                let _ = unsafe { probe(values.as_mut_ptr(), values.len(), start, end, index) };
                 unsafe { _exit(120) }
             }
             let mut status = 0;
@@ -6194,6 +6297,7 @@ fn inclusive_slice_subslice_then_index_bounds_report_isolated_traps() {
         };
         let mut values = [10, 20, 30, 40];
         let slice = [values.as_mut_ptr() as usize, values.len()];
+        let _observer = TrapObserver::install(&code);
         let _ = unsafe { probe(slice.as_ptr(), start, end, index) };
         panic!("inclusive slice bounds trap unexpectedly returned");
     }
@@ -6209,18 +6313,12 @@ fn inclusive_slice_subslice_then_index_bounds_report_isolated_traps() {
             .env(CHILD, case)
             .output()
             .expect("launch isolated inclusive slice-bounds probe");
-        assert_eq!(
-            output.status.code(),
-            Some(101),
-            "unexpected Windows {case} test status: {}",
-            output.status
-        );
-        let stdout = String::from_utf8(output.stdout).expect("UTF-8 child test stdout");
-        let stderr = String::from_utf8(output.stderr).expect("UTF-8 child test stderr");
         assert!(
-            stdout.contains("unexpected return code -1073741795")
-                || stderr.contains("unexpected return code -1073741795"),
-            "missing Windows {case} illegal-instruction status; stdout: {stdout}; stderr: {stderr}"
+            output.status.success(),
+            "generated UD2 was not observed for {case}: {}; stdout: {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }
@@ -6276,6 +6374,7 @@ fn checked_overflow_reports_an_isolated_trap_exit() {
     #[cfg(target_os = "windows")]
     if std::env::var_os(CHILD).is_some() {
         unsafe { SetErrorMode(0x0001 | 0x0002) };
+        let _observer = TrapObserver::install(&code);
         let _ = unsafe { probe(u32::MAX) };
         panic!("checked overflow unexpectedly returned");
     }
@@ -6291,27 +6390,13 @@ fn checked_overflow_reports_an_isolated_trap_exit() {
         .output()
         .expect("launch isolated semantic trap probe");
     #[cfg(target_os = "windows")]
-    let status = output.status;
-    #[cfg(target_os = "windows")]
     assert!(
-        !status.success(),
-        "generated overflow trap unexpectedly returned"
+        output.status.success(),
+        "generated UD2 was not observed: {}; stdout: {}; stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
-    #[cfg(target_os = "windows")]
-    {
-        assert_eq!(
-            status.code(),
-            Some(101),
-            "unexpected Windows test status: {status}"
-        );
-        let stdout = String::from_utf8(output.stdout).expect("UTF-8 child test stdout");
-        let stderr = String::from_utf8(output.stderr).expect("UTF-8 child test stderr");
-        assert!(
-            stdout.contains("unexpected return code -1073741795")
-                || stderr.contains("unexpected return code -1073741795"),
-            "missing Windows illegal-instruction status; stdout: {stdout}; stderr: {stderr}"
-        );
-    }
 }
 
 #[test]
