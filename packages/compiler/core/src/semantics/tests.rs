@@ -3633,6 +3633,58 @@ mod tests {
     }
 
     #[test]
+    fn module_declarations_resolve_qualified_core_primitive_types() {
+        let module = Parser::new(concat!(
+            "type Word = ::core::primitive::u16; const VALUE: Word = 42; ",
+            "const READY: core::primitive::bool = true; ",
+            "type Float = core::primitive::f64; const SIZE: usize = size_of::<Float>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 12, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("VALUE"), Some(42));
+        assert_eq!(values.resolve("READY"), Some(1));
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        for source in [
+            "struct core; const VALUE: core::primitive::u16 = 42;",
+            "const VALUE: core::primitive::Missing = 42;",
+            "const VALUE: core::primitive::u16::Missing = 42;",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::UnsupportedConstantType);
+        }
+    }
+
+    #[test]
+    fn layout_queries_and_casts_resolve_qualified_primitive_types() {
+        let module = Parser::new(concat!(
+            "type Words = [core::primitive::u16; 3]; ",
+            "const BYTES: usize = size_of::<Words>(); ",
+            "const ALIGN: usize = align_of::<::core::primitive::u32>(); ",
+            "const INLINE: usize = size_of::<[::core::primitive::u16; 4]>(); ",
+            "const VALUE: u8 = 298u16 as ::core::primitive::u8;",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<4, 16, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("BYTES"), Some(6));
+        assert_eq!(values.resolve("ALIGN"), Some(4));
+        assert_eq!(values.resolve("INLINE"), Some(8));
+        assert_eq!(values.resolve("VALUE"), Some(42));
+
+        for source in [
+            "struct core; const SIZE: usize = size_of::<core::primitive::u16>();",
+            "const SIZE: usize = size_of::<::core::primitive::Missing>();",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+        }
+    }
+
+    #[test]
     fn module_constant_cast_targets_resolve_integer_type_aliases() {
         let module = Parser::new(concat!(
             "const WORD: Word = 298u32 as crate::Alias; ",

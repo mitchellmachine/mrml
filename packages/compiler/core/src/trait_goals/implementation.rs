@@ -1,3 +1,4 @@
+use crate::parser::core_primitive_path;
 use crate::{
     Function, FunctionWherePredicate, Item, MAX_FUNCTION_WHERE_PREDICATES,
     MAX_TRAIT_ASSOCIATED_TYPES, MAX_TRAIT_SUPERTRAITS, Module, Span, TypeRef,
@@ -1576,7 +1577,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         'source: 'name,
     {
         if let Some(path) = core_primitive_path(name) {
-            return if path.absolute || self.external_core_visible { path.member } else { None };
+            return path.resolve(self.external_core_visible);
         }
         if self.type_names[0].is_some()
             && let Some((alias_name, _)) = crate::parser::flat_type_name(name)
@@ -2241,40 +2242,6 @@ fn push_source_bound_trait_defaults(
             })?;
     }
     Ok(())
-}
-
-struct CorePrimitivePath<'source> {
-    member: Option<&'source str>,
-    absolute: bool,
-}
-
-fn core_primitive_path(name: &str) -> Option<CorePrimitivePath<'_>> {
-    use crate::TokenKind::PathSeparator;
-
-    let mut tokens = crate::Lexer::new(name);
-    let first = tokens.next_token().ok()??;
-    let absolute = first.kind == PathSeparator;
-    let root = if absolute { tokens.next_token().ok()?? } else { first };
-    if root.identifier()?.text != "core"
-        || tokens.next_token().ok()??.kind != PathSeparator
-        || tokens.next_token().ok()??.identifier()?.text != "primitive"
-    {
-        return None;
-    }
-
-    let mut parse_member = || {
-        if tokens.next_token().ok()??.kind != PathSeparator {
-            return None;
-        }
-        let member = tokens.next_token().ok()??.identifier()?.text;
-        if tokens.next_token().ok()?.is_some() {
-            return None;
-        }
-        (matches!(member, "bool" | "char" | "str" | "f32" | "f64")
-            || crate::IntegerType::from_name(member).is_some())
-            .then_some(member)
-    };
-    Some(CorePrimitivePath { member: parse_member(), absolute })
 }
 
 fn supported_source_trait_type(name: &str) -> bool {
