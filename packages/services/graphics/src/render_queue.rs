@@ -2,7 +2,7 @@
 //! must supply the authoritative descriptor, its exclusive backing, and the
 //! capability space for this binding. Retire the binding before replacing the
 //! backing, policy, provider or device generation.
-use crate::{Color, Error, ImageMut, Rect, SurfaceFormat};
+use crate::{Error, ImageMut, SurfaceFormat};
 use mrml_interface_graphics_render_v1 as wire;
 use mrml_kernel::{
     Capability, CapabilitySpace, GraphicsBufferDescriptor, GraphicsFormat,
@@ -117,21 +117,8 @@ impl<'a> CpuRenderProvider<'a> {
         } else if caps.authorize_exact(self.write, Rights::WRITE) != Ok(self.descriptor.object()) {
             Err(wire::ReplaceOpaqueError::PermissionDenied)
         } else {
-            wire::ReplaceOpaqueRequest::decode(&snapshot[..length]).and_then(|request| {
-                let [blue, green, red, _] = request.rgb.to_le_bytes();
-                self.image
-                    .replace_opaque(
-                        Rect {
-                            x: request.x,
-                            y: request.y,
-                            width: request.width,
-                            height: request.height,
-                        },
-                        Color { red, green, blue },
-                    )
-                    .map_err(|_| wire::ReplaceOpaqueError::InvalidRequest)?;
-                Ok(u64::from(request.width) * u64::from(request.height))
-            })
+            wire::ReplaceOpaqueRequest::decode(&snapshot[..length])
+                .and_then(|request| self.image.apply_opaque(request))
         };
         self.queue
             .respond(

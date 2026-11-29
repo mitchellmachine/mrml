@@ -12657,3 +12657,49 @@ introduces no new transport, authentication scheme, image-sharing mechanism,
 presentation path or rendering algorithm. The broader graphics mechanisms
 retain their **TRIGGERED** review before implementation.
 [Operation and evidence](../gpu/graphics-api/RENDER_QUEUE.md)
+
+## 2026-11-29 - CPU graphics guest packaging and two-peer diagnostic
+
+Patent review: **NOT_TRIGGERED** for packaging the existing rectangle executor,
+using MRML's existing buffered task calls, and testing its peer queue between
+two diagnostic VMs. This work reuses bounded copies, the exact write grant,
+one-use signing, VM routes and existing mapping retirement. The broader native
+graphics and hardware mechanisms retain their prior **TRIGGERED** review gates.
+[Guest handoff evidence](../gpu/graphics-api/GUEST_HANDOFF.md)
+
+## 2026-11-29 - Graphics task construction and CPL3 client
+
+Patent review: **NOT_TRIGGERED** for the client, shared slice-based syscall
+shim, and local task construction adapter. They use existing buffered IPC,
+exact-rights checks, atomic construction projection, ancestry-based revocation,
+and reserved launch registers. They do not introduce a cross-VM transport.
+The remote endpoint delivery and general graphics mechanisms retain their
+**TRIGGERED** gates. [Task projection evidence](../gpu/graphics-api/GUEST_HANDOFF.md)
+
+## 2026-11-29 - Same signed CPU reference under WHP and KVM
+
+Patent review: **NOT_TRIGGERED** for comparing reference words and observing a
+final intercepted test-port marker on the two existing VMMs. This diagnostic
+adds no transport, shader, rendering or scheduling mechanism.
+[Evidence](../gpu/graphics-api/CPU_REFERENCE.md)
+
+## 2026-11-29 - Bounded CPU integer reference and ray review
+
+Patent review: **NOT_TRIGGERED** for the internal CPU evaluator. The service
+selects typed, straight-line integer arithmetic on disjoint borrowed slices.
+Forward operands, excessive dimensions and excess work reject before output.
+The broader compiler and shader admission work remains **TRIGGERED**.
+[Compute evidence](../gpu/graphics-api/CPU_REFERENCE.md)
+
+Patent review: **TRIGGERED** for ray acceleration. The published Canadian
+application CA2609283A1 describes recursively refining axis-aligned boxes in
+the intersection calculation in claims 1 and 15. The proposed CPU oracle
+would visit each triangle directly, retain the nearest valid hit and stop
+after a fixed number of tests. It would build no box hierarchy or recursive
+refinement. This is a candidate design-around for that limitation only.
+The CIPO application record returned HTTP 429 on 2026-11-29. Canadian
+status, issued claims, any other material rights and grant terms remain
+unverified. The ray implementation remains pending that review.
+[Published application and claims](https://patents.google.com/patent/CA2609283A1/en)
+· [CIPO record](https://brevets-patents.ic.gc.ca/opic-cipo/cpd/eng/patent/2609283/summary.html)
+· [Ray contract](../gpu/graphics-api/PROFILES.md)

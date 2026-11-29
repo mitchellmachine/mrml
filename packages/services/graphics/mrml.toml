@@ -13,7 +13,7 @@ profile = "system-service"
 default = "microvm"
 minimum = "microvm"
 must_run = false
-reason = "CPU execution and render queue are staged; ordinary client IPC and graphics-service admission are pending"
+reason = "One-shot userspace service image available; ordinary cross-VM endpoint installation and release admission are pending"
 runtime_class = "unsupported-blocker"
 supported = ["microvm"]
 
@@ -28,6 +28,13 @@ environment = "windows"
 [[target]]
 arch = "x86_64"
 environment = "linux"
+
+[[provides]]
+binding = "dynamic"
+fingerprint = "32fc043ed892e54ed341b0081a9d8a15bd88999272df92c9ffe2bbcf91bff8e8"
+form = "isolated-service"
+generation = 1
+interface = "org.mrml.interface.graphics.render"
 
 [[artifact]]
 kind = "lib"
@@ -47,6 +54,39 @@ crate_name = "mrml_graphics_cpu_probe"
 output = "mrml-graphics-cpu-probe"
 self_extern = true
 source = "packages/services/graphics/src/guest_probe.rs"
+targets = ["MRML_NATIVE"]
+
+[[artifact]]
+kind = "bin"
+name = "mrml-graphics-service"
+
+[[binary]]
+crate_name = "mrml_graphics_service"
+output = "mrml-graphics-service"
+self_extern = true
+source = "packages/services/graphics/src/service_main.rs"
+targets = ["MRML_NATIVE"]
+
+[[artifact]]
+kind = "bin"
+name = "mrml-graphics-queue-client-probe"
+
+[[binary]]
+crate_name = "mrml_graphics_queue_client_probe"
+output = "mrml-graphics-queue-client-probe"
+self_extern = false
+source = "packages/services/graphics/src/queue_probe/client.rs"
+targets = ["MRML_NATIVE"]
+
+[[artifact]]
+kind = "bin"
+name = "mrml-graphics-queue-provider-probe"
+
+[[binary]]
+crate_name = "mrml_graphics_queue_provider_probe"
+output = "mrml-graphics-queue-provider-probe"
+self_extern = true
+source = "packages/services/graphics/src/queue_probe/provider.rs"
 targets = ["MRML_NATIVE"]
 
 [[target_triple]]
@@ -70,6 +110,13 @@ alias = "mrml_interface_graphics_render_v1"
 compile_name = "mrml-interface-graphics-render-v1"
 package = "org.mrml.interface.graphics.render"
 scope = "compile"
+
+[[dependency]]
+alias = "mrml_task_ipc"
+compile_name = "mrml-task-ipc"
+package = "org.mrml.library.task-ipc"
+scope = "compile"
+targets = ["MRML_NATIVE"]
 
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
