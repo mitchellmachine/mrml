@@ -2670,6 +2670,27 @@ mod tests {
     }
 
     #[test]
+    fn root_use_aliases_share_the_same_spans_and_item_bound() {
+        let source = "use FIRST as FINAL; use {BASE as FIRST, helper as step,};";
+        let module = Parser::new(source).parse_module::<3, 2>().unwrap();
+        assert_eq!(module.item_count(), 3);
+        for (item, (target, name)) in module
+            .items()
+            .iter()
+            .zip([("FIRST", "FINAL"), ("BASE", "FIRST"), ("helper", "step")])
+        {
+            let Some(Item::UseAlias(alias)) = item else {
+                panic!("expected import alias");
+            };
+            assert_eq!((alias.target, alias.name), (target, name));
+            assert_eq!(&source[alias.target_span.start..alias.target_span.end], target);
+        }
+        let error = Parser::new(source).parse_module::<2, 2>().unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::TooManyItems);
+        assert_eq!(&source[error.span.start..error.span.end], "helper");
+    }
+
+    #[test]
     fn rejects_unsupported_import_paths_and_missing_types() {
         let item = Parser::new("use module::Value;")
             .parse_module::<2, 2>()
