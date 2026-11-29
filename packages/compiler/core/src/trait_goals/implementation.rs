@@ -1585,7 +1585,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if let Some(path) = core_primitive_path(name) {
             return path.resolve(self.external_core_visible);
         }
-        let (member, qualified) = crate::parser::flat_type_name(name)?;
+        let Some((member, qualified)) = crate::parser::flat_type_name(name) else {
+            return crate::parser::is_unit_type(name).then_some("()");
+        };
         self.type_names
             .iter()
             .map_while(Option::as_ref)
@@ -2270,6 +2272,9 @@ fn source_parameter_name(spelling: &str) -> &str {
 fn supported_source_trait_type(name: &str) -> bool {
     if let Some(path) = core_primitive_path(name) {
         return path.member.is_some();
+    }
+    if crate::parser::is_unit_type(name) {
+        return true;
     }
     !name.is_empty()
         && name.split("::").all(|segment| {
