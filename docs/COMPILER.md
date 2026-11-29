@@ -101,16 +101,20 @@ research.
 
 The experimental source pipeline supports private `use self::name as alias;`
 and `use crate::name as alias;` declarations for functions, constants,
-statics, type aliases, and structs in its flat module. Each import binds in the
-namespaces of its target. A type binding can share a name with a value
+statics, type aliases, structs, enums, and traits in its flat module. Each import
+binds in the namespaces of its target. A type binding can share a name with a value
 binding, and duplicate definitions are checked within each namespace.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
+Imported traits retain their declaration identity in implementations, bounds,
+and associated type projections. Those positions accept bare local trait names
+and `self::` or `crate::` paths. The driver reports a file, line, and column for
+trait errors that have a source span. A direct or imported trait name is
+rejected where those checks require a concrete type.
 Tuple and unit struct imports also bind their constructor names. Imports produce
 no object symbols. Local aliases can target another import declared before
 or after them. Resolution is bounded by the item count and diagnoses cycles.
-Importing traits or shadowing primitive type names with type imports is outside
-the supported subset.
+Type imports that shadow primitive type names are outside the supported subset.
 A single-level group such as `use self::{BASE as seed, step as advance};`
 uses the same local alias rules. Each member counts toward the module item
 limit, and the group supports a trailing comma.
@@ -226,9 +230,19 @@ preserve those layouts in queries and struct fields. The compiler diagnoses
 alias cycles even when an array in the cycle has length zero.
 Array fields and aliases can use local `usize` constants or immutable
 statics as lengths, including qualified and renamed imports. Declared array
-types also accept checked arithmetic on integer literals, primitive integer
-associated constants, and local `usize` constants and immutable statics.
-The result must be `usize` at the selected target width. Forward references
+types also accept checked integer arithmetic and casts on literals,
+primitive associated constants, and named integer constants or immutable
+statics. Character and byte literals can be cast to integers. Cast targets in
+declared array types can use local integer aliases, including forward and
+imported names. Named operands retain their declared integer types,
+including checked signed negation before a cast. A length can use `size_of`
+for scalar and unit types, including local aliases. Hosted x86-64 lengths
+also support `align_of` for those types. The result must be `usize` at the
+selected target width. Conditional lengths check both arms and the Boolean
+condition before evaluating the selected arm. Named values in either arm
+participate in dependency checks. Expression-only braced and inline const
+lengths can sequence supported scalar expressions. They evaluate discarded expressions
+and use the final expression as the length. Forward references
 can defer a layout query. Named lengths in struct fields are evaluated
 when module constants have values, and named lengths in type aliases are
 evaluated when their layout is needed.
@@ -258,7 +272,12 @@ size and alignment when all discriminants fit one C `int` or C
 Wider discriminants require an explicit integer representation, following
 rustc's future-compatibility lint `repr_c_enums_larger_than_int`.
 On hosted x86-64, an enum with an integer or C representation can have
-up to eight primitive scalar or unit fields in each tuple or named-field variant.
+up to eight fields in each tuple or named-field variant. A field can be a
+primitive scalar, unit, or a fixed array of those types. Lengths can use
+bounded closed integer arithmetic, integer casts, and primitive associated
+constants, with a checked `usize` result.
+The layout checks each field's placement and the final size against the hosted
+x86-64 object-size limit.
 An integer representation puts its tag first in each variant. A C
 representation puts a tag before the aligned union of the variant payloads.
 Combined C and integer hints use the explicit integer for that tag and allow
@@ -267,8 +286,8 @@ implicit discriminants. The layout can be used in queries, arrays, and C
 struct fields. On supported enum forms, `repr(align(N))` raises the outer
 alignment and rounds the enum size. A packed struct caps placement alignment
 for an enum field and uses the full enum size. A supported transparent enum
-has one variant. Up to one primitive scalar field contributes to its layout,
-and any unit fields occupy zero bytes.
+has one variant. At most one field can contribute nonzero size or alignment
+greater than one. A zero-length array retains its element alignment.
 Explicit discriminants under a fixed-width integer representation can use
 closed integer arithmetic, bitwise operations, and the primitive constants
 `MIN`, `MAX`, and `BITS`. The evaluator bounds the expression to 16 nodes and
@@ -322,6 +341,11 @@ alignment. Type aliases and struct fields in this subset require an explicit
 `'static` lifetime. References can name recursive struct types and fixed
 arrays whose lengths depend on module constants. Fixed arrays can also
 contain sized references as elements.
+References and raw pointers directly to `str` or `[T]` use two words for
+the address and length on hosted x86-64, with one-word alignment. An outer
+reference to a reference value still uses one word. Named aliases preserve
+the distinction between fixed arrays and slices. Layout queries require a
+sized operand, and slice elements require sized types.
 Function pointer types also use the target pointer width for size.
 Rust and C signatures can use scalar primitive or unit parameters,
 with optional names, and scalar primitive, unit, or never return types.

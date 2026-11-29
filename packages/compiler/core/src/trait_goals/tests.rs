@@ -22,6 +22,48 @@ mod tests {
     }
 
     #[test]
+    fn local_trait_imports_keep_one_trait_identity() {
+        let source = concat!(
+            "use self::{Value as First}; use crate::First as Second; ",
+            "trait Value { type Output; } ",
+            "impl Second for u16 { type Output = u8; } ",
+            "fn check() where u16: First {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        assert_eq!(traits.len(), 1);
+        assert_eq!(traits.get("Value"), traits.get("First"));
+        assert_eq!(traits.get("Value"), traits.get("Second"));
+        let implementations = SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = concat!(
+            "trait Value {} use self::Value as Alias; ",
+            "trait Describe {} impl Describe for self::Alias {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitImplementationErrorKind::TraitUsedAsConcreteType);
+        assert_eq!(&source[error.span.start..error.span.end], "self::Alias");
+    }
+
+    #[test]
+    fn qualified_trait_references_use_the_local_trait_namespace() {
+        let source = concat!(
+            "trait Label { type Value; } use self::Label as Alias; ",
+            "impl crate /* local */ :: Alias for u16 { type Value = u8; } ",
+            "trait Wrapper: self::Label { type Result; } ",
+            "impl self::Wrapper for u16 { type Result = <u16 as crate::Alias>::Value; } ",
+            "fn check() where u16: crate::Wrapper {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations = SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
     fn source_trait_identity_admission_rejects_duplicates_and_overflow() {
         let duplicate = Parser::new("trait Same {} trait Same {}")
             .parse_module::<65, 1>()

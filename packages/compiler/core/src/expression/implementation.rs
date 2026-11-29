@@ -2306,6 +2306,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     range_validation_count: usize,
     source_len: usize,
     enum_variant_paths: bool,
+    allow_block_bindings: bool,
     layout_names: Option<LayoutResolver<'source>>,
     integer_cast_types: Option<&'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync)>,
 }
@@ -2321,6 +2322,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             range_validation_count: 0,
             source_len: source.len(),
             enum_variant_paths: false,
+            allow_block_bindings: true,
             layout_names: None,
             integer_cast_types: None,
         }
@@ -2339,6 +2341,19 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
 
     pub(crate) fn with_layout_names(mut self, layout_names: LayoutResolver<'source>) -> Self {
         self.layout_names = Some(layout_names);
+        self
+    }
+
+    pub(crate) fn with_integer_cast_types(
+        mut self,
+        resolve_type: &'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync),
+    ) -> Self {
+        self.integer_cast_types = Some(resolve_type);
+        self
+    }
+
+    pub(crate) fn without_block_bindings(mut self) -> Self {
+        self.allow_block_bindings = false;
         self
     }
 
@@ -2614,6 +2629,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         &mut self,
         opening: Token<'source>,
         nesting: usize,
+        allow_slice: bool,
     ) -> Result<(TypeLayoutOperand<'source>, Span), ExpressionError> {
         if nesting == crate::parser::MAX_DELIMITER_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(opening)));
@@ -2640,10 +2656,16 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         } else {
             self.flat_type_ref(element)?;
         }
-        let (mut length, mut close) = self.array_layout_length()?;
         for _ in 1..dimensions {
-            (length, close) = self.array_layout_length()?;
+            self.array_layout_length()?;
         }
+        let (length, close) = if allow_slice
+            && self.peek()?.is_some_and(|token| token.kind == TokenKind::CloseBracket)
+        {
+            (None, self.expect_layout_token("]")?)
+        } else {
+            self.array_layout_length()?
+        };
         let span = Span { start: opening.span.start, end: close.span.end };
         if dimensions == 1
             && let Some(length) = length
@@ -2725,7 +2747,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }
         let end = match first.kind {
             TokenKind::OpenParen => self.expect_layout_token(")")?.span.end,
-            TokenKind::OpenBracket => self.array_layout_operand(first, nesting + 1)?.1.end,
+            TokenKind::OpenBracket => self.array_layout_operand(first, nesting + 1, true)?.1.end,
             _ => self.flat_type_ref(first)?.span.end,
         };
         let span = Span { start: outer.span.start, end };
@@ -2869,7 +2891,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let ty = self.take()?;
         let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
         let operand = match token.kind {
-            TokenKind::OpenBracket => self.array_layout_operand(token, 0)?.0,
+            TokenKind::OpenBracket => self.array_layout_operand(token, 0, false)?.0,
             _ if matches!(token.text, "*" | "&" | "&&") => {
                 TypeLayoutOperand::Named(self.layout_indirection_type(token, 0)?)
             }
@@ -3602,6 +3624,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         depth: usize,
     ) -> Result<(), ExpressionError> {
         let let_token = self.take()?;
+        if !self.allow_block_bindings {
+            // Substitution can discard an unused initializer from the executable tree.
+            return Err(self.error(ExpressionErrorKind::ExpectedExpression, let_token));
+        }
         if *binding_count == MAX_INLINE_CONST_BINDINGS {
             return Err(self.error(ExpressionErrorKind::TooManyInlineConstBindings, let_token));
         }
