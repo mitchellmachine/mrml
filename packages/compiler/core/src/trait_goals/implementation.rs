@@ -235,7 +235,11 @@ impl<'source> SourceTraitDeclarationTable<'source> {
         let mut import_count = 0;
         for (index, item) in module.items().iter().enumerate() {
             let Some(Item::UseAlias(alias)) = item else { continue };
-            let Some(target) = module.import_targets(index).type_index else { continue };
+            let Some(crate::parser::TypeBinding::Declaration(target)) =
+                module.import_targets(index).type_binding
+            else {
+                continue;
+            };
             let Some(Item::Trait(declaration)) = &module.items()[target] else { continue };
             let id = table.get(declaration.name).unwrap().id;
             let slot = table.imports.get_mut(import_count)
@@ -666,47 +670,47 @@ impl<'source> SourceTraitImplementationTable<'source> {
         };
         let mut slots = table.type_names.iter_mut();
         for (item_index, item) in module.items().iter().enumerate() {
-            let (name, name_span, definition, target_span) = match item {
-                Some(definition @ Item::Struct(declaration)) => (
-                    declaration.name,
-                    declaration.name_span,
-                    definition,
-                    declaration.name_span,
+            let declaration = crate::parser::TypeBinding::Declaration(item_index);
+            let (name, name_span, binding, target_span) = match item {
+                Some(Item::Struct(structure)) => (
+                    structure.name,
+                    structure.name_span,
+                    declaration,
+                    structure.name_span,
                 ),
-                Some(definition @ Item::Enum(declaration)) => (
-                    declaration.name,
-                    declaration.name_span,
-                    definition,
-                    declaration.name_span,
+                Some(Item::Enum(enumeration)) => (
+                    enumeration.name,
+                    enumeration.name_span,
+                    declaration,
+                    enumeration.name_span,
                 ),
-                Some(definition @ Item::TypeAlias(alias)) => {
-                    (alias.name, alias.name_span, definition, alias.target.span)
+                Some(Item::TypeAlias(alias)) => {
+                    (alias.name, alias.name_span, declaration, alias.target.span)
                 }
                 Some(Item::UseAlias(alias)) => {
-                    let Some(definition) = module
-                        .import_targets(item_index)
-                        .type_index
-                        .and_then(|index| module.items()[index].as_ref())
-                    else {
+                    let Some(binding) = module.import_targets(item_index).type_binding else {
                         continue;
                     };
-                    (alias.name, alias.name_span, definition, alias.target_span)
+                    (alias.name, alias.name_span, binding, alias.target_span)
                 }
                 _ => continue,
             };
-            let target = match definition {
-                Item::Struct(declaration) => declaration.name,
-                Item::Enum(declaration) => declaration.name,
-                Item::TypeAlias(alias) => crate::semantics::resolve_module_type_name(
-                    module,
-                    alias.target.text,
-                )
-                .map_err(|_| SourceTraitImplementationError {
-                    kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
-                    span: target_span,
-                })?
-                .name(),
-                _ => continue,
+            let target = match binding {
+                crate::parser::TypeBinding::Primitive(primitive) => primitive,
+                crate::parser::TypeBinding::Declaration(index) => match &module.items()[index] {
+                    Some(Item::Struct(structure)) => structure.name,
+                    Some(Item::Enum(enumeration)) => enumeration.name,
+                    Some(Item::TypeAlias(alias)) => crate::semantics::resolve_module_type_name(
+                        module,
+                        alias.target.text,
+                    )
+                    .map_err(|_| SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
+                        span: target_span,
+                    })?
+                    .name(),
+                    _ => continue,
+                },
             };
             let slot = slots.next().ok_or(SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::TooManyTypes,

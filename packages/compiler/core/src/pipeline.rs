@@ -247,7 +247,7 @@ impl CompileError {
                 "expected a simple type alias with a non-primitive name"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
-                "expected a local alias or a `core::mem` import of `size_of`, `align_of`, or `offset_of`"
+                "expected a local alias, a supported `core::primitive` import, or a `core::mem` layout import"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedUseSeparator) => {
                 "expected `,` or `}` after an import alias"
@@ -356,9 +356,10 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedOffsetOfField) => {
                 "unknown field or unsupported struct layout in offset_of"
             }
-            CompileErrorKind::Semantic(SemanticErrorKind::ShadowedCoreLayoutPath) => {
-                "local type name `core` shadows this path. Use `::core` for the external crate"
-            }
+            CompileErrorKind::Semantic(
+                SemanticErrorKind::ShadowedCoreLayoutPath
+                | SemanticErrorKind::ShadowedCorePrimitivePath,
+            ) => "local type name `core` shadows this path. Use `::core` for the external crate",
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType) => {
                 "unknown or unsupported struct field type"
             }
@@ -2096,6 +2097,27 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn core_primitive_imports_bind_through_local_aliases() {
+        let source = concat!(
+            "use self::Byte as Number; use core::primitive::{u8 as Byte, u16}; ",
+            "trait Mark {} impl Mark for Number {} ",
+            "const VALUE: Number = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where u8: Mark { VALUE as i32 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let shadowed = source.replace("use self::Byte", "struct core; use self::Byte");
+        let error = compile(&shadowed, "answer", ObjectFormat::Coff).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::ShadowedCorePrimitivePath)
+        );
     }
 
     #[test]
