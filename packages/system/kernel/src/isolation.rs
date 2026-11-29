@@ -3311,6 +3311,19 @@ pub fn prepare_isolation_service_route<const DOMAINS: usize>(
 }
 
 impl<E> RoutedIsolationService<E> {
+    pub const fn spec(&self) -> IsolationServiceSpec {
+        IsolationServiceSpec {
+            domain: self.domain,
+            interface: self.interface,
+            interface_generation: self.interface_generation,
+            provider_generation: self.provider_generation,
+            system_generation: self.system_generation,
+            policy_generation: self.policy_generation,
+            class: self.class,
+            placement: self.placement,
+        }
+    }
+
     /// Recheck this exact launch in the authoritative table that admitted it.
     /// A matching domain identifier after retirement and reuse is not enough.
     pub fn is_live_in<const N: usize>(&self, admission: &IsolationAdmissionTable<N>) -> bool {
@@ -3652,6 +3665,7 @@ impl PreparedIsolationApplicationRoute {
             return Err((self, error, endpoint));
         }
         Ok(RoutedIsolationApplication {
+            launch: self.launch,
             endpoint,
             spec: self.spec,
         })
@@ -3660,11 +3674,37 @@ impl PreparedIsolationApplicationRoute {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct RoutedIsolationApplication<E> {
+    launch: PreparedIsolationLaunch,
     endpoint: E,
     spec: IsolationApplicationSpec,
 }
 
 impl<E> RoutedIsolationApplication<E> {
+    /// Use the authoritative table retained by the supervisor for this route.
+    pub fn is_live_in<const N: usize>(&self, admission: &IsolationAdmissionTable<N>) -> bool {
+        admission.slots.get(self.launch.slot).and_then(Option::as_ref).is_some_and(|slot| {
+            slot.state == LaunchState::Running
+                && slot.generation == self.launch.slot_generation
+                && slot.record.domain == self.spec.domain
+                && slot.record.system_generation == self.spec.system_generation
+                && slot.record.policy_generation == self.spec.policy_generation
+                && slot.record.class == TotalMicrovmClass::MicrovmEligible
+                && slot.record.placement == self.spec.placement
+        })
+    }
+
+    /// Retire only this incarnation, even if a later launch reuses its domain.
+    pub fn retire_in<const N: usize>(
+        &self,
+        admission: &mut IsolationAdmissionTable<N>,
+    ) -> Result<(), IsolationLaunchError> {
+        if !self.is_live_in(admission) {
+            return Err(IsolationLaunchError::StaleLaunch);
+        }
+        admission.slots[self.launch.slot] = None;
+        Ok(())
+    }
+
     pub const fn endpoint(&self) -> &E {
         &self.endpoint
     }
@@ -4816,6 +4856,22 @@ mod tests {
             ),
             Err(IsolationApplicationSpecError::InvalidArtifactDigest)
         );
+    }
+
+    #[test]
+    fn retired_application_cannot_validate_or_retire_an_identical_relaunch() {
+        let mut table =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, SYSTEM_GENERATION, 7)
+                .unwrap();
+        let spec = application_spec(IsolationPlacement::Microvm);
+        let mut backend = backend();
+        let first = route_isolation_application(&mut table, &mut backend, spec).unwrap();
+        assert!(first.is_live_in(&table));
+        first.retire_in(&mut table).unwrap();
+        assert!(!first.is_live_in(&table));
+        let second = route_isolation_application(&mut table, &mut backend, spec).unwrap();
+        assert_eq!(first.retire_in(&mut table), Err(IsolationLaunchError::StaleLaunch));
+        assert!(second.is_live_in(&table));
     }
 
     #[test]
