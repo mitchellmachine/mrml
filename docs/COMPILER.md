@@ -162,6 +162,8 @@ the flat module can name `bool` or a primitive integer type, including
 through forward aliases and `self` or `crate` paths. Those declarations
 use the underlying type.
 The trait type table uses the same identity for the alias and its target.
+Explicit `self::` and `crate::` type references in trait positions must
+resolve to a type binding in the flat module.
 Supported primitive types share an identity with their qualified
 `core::primitive` and `::core::primitive` spellings in trait checking and
 module declaration types. Scalar declarations, type alias targets, and
