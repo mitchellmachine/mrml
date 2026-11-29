@@ -637,6 +637,7 @@ pub struct SourceTraitImplementationError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceTraitImplementationTable<'source> {
     type_names: [Option<(&'source str, &'source str)>; MAX_SOURCE_TRAIT_TYPES],
+    external_core_visible: bool,
     types: [Option<SourceTraitType<'source>>; MAX_SOURCE_TRAIT_TYPES],
     type_count: usize,
     implementations: TraitImplementationDatabase,
@@ -652,6 +653,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
     ) -> Result<Self, SourceTraitImplementationError> {
         let mut table = Self {
             type_names: [None; MAX_SOURCE_TRAIT_TYPES],
+            external_core_visible: module.resolves_external_core(),
             types: [None; MAX_SOURCE_TRAIT_TYPES],
             type_count: 0,
             implementations: TraitImplementationDatabase::EMPTY,
@@ -1569,19 +1571,26 @@ impl<'source> SourceTraitImplementationTable<'source> {
         &self.types[..self.type_count]
     }
 
-    fn canonical_type_name(&self, name: &str) -> Option<&'source str> {
-        if self.type_names[0].is_none() {
-            return None;
+    fn canonical_type_name<'name>(&self, name: &'name str) -> Option<&'name str>
+    where
+        'source: 'name,
+    {
+        if let Some(path) = core_primitive_path(name) {
+            return if path.absolute || self.external_core_visible { path.member } else { None };
         }
-        let (name, _) = crate::parser::flat_type_name(name)?;
-        self.type_names
-            .iter()
-            .flatten()
-            .find_map(|(alias, target)| (*alias == name).then_some(*target))
+        if self.type_names[0].is_some()
+            && let Some((alias_name, _)) = crate::parser::flat_type_name(name)
+            && let Some(target) = self.type_names.iter().flatten().find_map(|(alias, target)| {
+                (*alias == alias_name).then_some(*target)
+            })
+        {
+            return Some(target);
+        }
+        Some(name)
     }
 
     pub fn get_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
-        let name = self.canonical_type_name(name).unwrap_or(name);
+        let name = self.canonical_type_name(name)?;
         self.types()
             .iter()
             .flatten()
@@ -1910,13 +1919,11 @@ impl<'source> SourceTraitImplementationTable<'source> {
         }
         let name = self
             .canonical_type_name(source_type.text)
-            .unwrap_or(source_type.text);
-        if !supported_source_trait_type(name) {
-            return Err(SourceTraitImplementationError {
+            .filter(|name| supported_source_trait_type(name))
+            .ok_or(SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
                 span: source_type.span,
-            });
-        }
+            })?;
         if let Some(known) = self.get_type(name) {
             return Ok(known.id);
         }
@@ -2236,7 +2243,44 @@ fn push_source_bound_trait_defaults(
     Ok(())
 }
 
+struct CorePrimitivePath<'source> {
+    member: Option<&'source str>,
+    absolute: bool,
+}
+
+fn core_primitive_path(name: &str) -> Option<CorePrimitivePath<'_>> {
+    use crate::TokenKind::PathSeparator;
+
+    let mut tokens = crate::Lexer::new(name);
+    let first = tokens.next_token().ok()??;
+    let absolute = first.kind == PathSeparator;
+    let root = if absolute { tokens.next_token().ok()?? } else { first };
+    if root.identifier()?.text != "core"
+        || tokens.next_token().ok()??.kind != PathSeparator
+        || tokens.next_token().ok()??.identifier()?.text != "primitive"
+    {
+        return None;
+    }
+
+    let mut parse_member = || {
+        if tokens.next_token().ok()??.kind != PathSeparator {
+            return None;
+        }
+        let member = tokens.next_token().ok()??.identifier()?.text;
+        if tokens.next_token().ok()?.is_some() {
+            return None;
+        }
+        (matches!(member, "bool" | "char" | "str" | "f32" | "f64")
+            || crate::IntegerType::from_name(member).is_some())
+            .then_some(member)
+    };
+    Some(CorePrimitivePath { member: parse_member(), absolute })
+}
+
 fn supported_source_trait_type(name: &str) -> bool {
+    if let Some(path) = core_primitive_path(name) {
+        return path.member.is_some();
+    }
     !name.is_empty()
         && name.split("::").all(|segment| {
             let mut bytes = segment.bytes();

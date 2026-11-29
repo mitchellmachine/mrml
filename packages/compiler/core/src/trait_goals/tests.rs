@@ -109,6 +109,48 @@ mod tests {
     }
 
     #[test]
+    fn qualified_primitive_types_share_trait_identity() {
+        let source = concat!(
+            "trait Label {} impl Label for u32 {} ",
+            "fn check() where core::primitive::u32: Label {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations = SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let id = implementations.get_type("u32").unwrap().id;
+        assert_eq!(implementations.get_type("core::primitive::u32").unwrap().id, id);
+        assert_eq!(implementations.get_type("::core::primitive::u32").unwrap().id, id);
+
+        let source = "trait Label {} impl Label for u32 {} impl Label for core::primitive::u32 {}";
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::Goal(TraitGoalError::OverlappingImplementation),
+        );
+
+        for source in [
+            "struct core; trait Label {} impl Label for core::primitive::u32 {}",
+            "trait Label {} impl Label for core::primitive::Missing {}",
+            "trait Label {} impl Label for core::primitive::u32::Missing {}",
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, SourceTraitImplementationErrorKind::UnsupportedSelfType);
+        }
+
+        let source = "struct core; trait Label {} impl Label for ::core::primitive::u32 {}";
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations = SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert!(implementations.get_type("u32").is_some());
+        assert!(implementations.get_type("core::primitive::u32").is_none());
+    }
+
+    #[test]
     fn source_trait_identity_admission_rejects_duplicates_and_overflow() {
         let duplicate = Parser::new("trait Same {} trait Same {}")
             .parse_module::<65, 1>()
