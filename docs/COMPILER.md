@@ -58,8 +58,9 @@ Each oracle generation records the rustc version, full commit, date, edition and
 default behavior, Polonius state, trait-solver state, relevant unstable feature
 state, MRML-relevant semantic deltas, and conformance outcome under
 `docs/compiler/oracles/`. Preserve the initial
-[ORACLE-0001](compiler/oracles/ORACLE-0001.md); the current default build and
-behavioral reference is [ORACLE-0004](compiler/oracles/ORACLE-0004.md).
+[ORACLE-0001](compiler/oracles/ORACLE-0001.md). Windows and Linux development
+use standalone [ORACLE-0005](compiler/oracles/ORACLE-0005.md). Hosted CI can use
+[ORACLE-0004](compiler/oracles/ORACLE-0004.md) as its recorded fallback.
 
 An oracle is a reproducible observation point, not a permanent compatibility
 ceiling. To advance it:
@@ -111,6 +112,9 @@ and associated type projections. Those positions accept bare local trait names
 and `self::` or `crate::` paths. The driver reports a file, line, and column for
 trait errors that have a source span. A direct or imported trait name is
 rejected where those checks require a concrete type.
+Type parameters shadow bare trait references in implementation headers,
+supertraits and bounds. Use `self::` or `crate::` to refer to a module trait
+with the same name.
 Tuple and unit struct imports also bind their constructor names. Imports produce
 no object symbols. Local aliases can target another import declared before
 or after them. Resolution is bounded by the item count and diagnoses cycles.
