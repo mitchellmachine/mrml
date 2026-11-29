@@ -119,8 +119,9 @@ bindings such as `where u8: Source<Output = u16>`. The checker proves both
 the trait bound and its associated type equality, including when the bound
 also has positional type arguments. A `where` predicate on a function, trait,
 or implementation can combine bounds with `+`. Each bound and associated type
-equality counts toward the existing predicate limit. The bounded checker still
-rejects repeated identical predicates.
+equality counts toward the existing predicate limit, including repeats.
+Function bounds may repeat, and every requested associated type equality
+must hold.
 The driver reports a file, line, and column for trait errors that have a source span. A direct or imported trait name is
 rejected where those checks require a concrete type. Concrete type names must
 resolve to primitives or declared local types and aliases. Unknown names do
