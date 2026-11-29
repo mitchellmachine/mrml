@@ -381,6 +381,37 @@ mod tests {
     }
 
     #[test]
+    fn abstract_self_projections_share_the_blanket_implementation_proof() {
+        let source = concat!(
+            "trait Map<Input> { type Value; } trait Forward<T> { type Output; } ",
+            "impl<T> Map<T> for T { type Value = T; } ",
+            "impl<T> Forward<T> for T { type Output = <Self as Map<Self>>::Value; } ",
+            "fn check() where u8: Forward<u8, Output = u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let distinct = source.replace(
+            "impl<T> Forward<T> for T { type Output = <Self as Map<Self>>::Value; }",
+            "impl<S,T> Forward<T> for S { type Output = <Self as Map<T>>::Value; }",
+        );
+        let module = Parser::new(&distinct).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+        );
+        assert_eq!(
+            &distinct[error.span.start..error.span.end],
+            "<Self as Map<T>>::Value"
+        );
+    }
+
+    #[test]
     fn self_in_associated_projection_operands_uses_contextual_proof() {
         let source = concat!(
             "trait Map<Input> { type Value; } trait Forward { type Value; } ",
