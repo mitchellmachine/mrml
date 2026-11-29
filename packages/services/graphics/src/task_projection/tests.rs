@@ -136,6 +136,17 @@ fn failed_second_grant_does_not_publish_the_first() {
 }
 
 #[test]
+fn supervisor_cannot_be_installed_as_the_local_transport_peer() {
+    let mut t = Tasks::new();
+    t.peer = t.supervisor;
+    assert_eq!(
+        t.stage(RenderTaskRole::Client),
+        Err(ProjectionError::InvalidEndpoint)
+    );
+    assert_eq!(t.runtime.context(t.task).unwrap().r13, 0);
+}
+
+#[test]
 fn quarantined_and_stale_tasks_cannot_receive_an_endpoint() {
     let mut t = Tasks::new();
     let expected = t.peer;

@@ -5,7 +5,7 @@ pub use mrml_interface_gui_surface_v1::{
 };
 use mrml_kernel::{
     Capability, ControlEvent, Endpoint, GraphicsProtocolError, SurfaceDataPlaneBinding, TaskId,
-    TaskRuntime, TaskRuntimeError, admit_surface_interface_commit,
+    TaskRuntime, TaskRuntimeError,
 };
 
 use crate::GraphicsObjectRegistry;
@@ -41,7 +41,7 @@ fn send_response<const TASKS: usize, const CAPS: usize>(
         .map_err(SurfaceNativeTransportError::Runtime)
 }
 
-fn commit_error_for_graphics(error: GraphicsProtocolError) -> abi::CommitError {
+pub(crate) fn commit_error_for_graphics(error: GraphicsProtocolError) -> abi::CommitError {
     match error {
         GraphicsProtocolError::InvalidCapability => abi::CommitError::PermissionDenied,
         GraphicsProtocolError::InvalidIdentity
@@ -92,11 +92,10 @@ pub fn serve_native_surface_once<const TASKS: usize, const CAPS: usize, const OB
             return Err(SurfaceNativeTransportError::Protocol(error));
         }
     };
-    let admitted = match admit_surface_interface_commit(
+    let binding = match registry.admit_commit(
         runtime
             .capabilities(service)
             .map_err(SurfaceNativeTransportError::Runtime)?,
-        registry,
         envelope,
         state,
     ) {
@@ -114,7 +113,6 @@ pub fn serve_native_surface_once<const TASKS: usize, const CAPS: usize, const OB
             return Err(SurfaceNativeTransportError::Admission(error));
         }
     };
-    let binding = admitted.into_data_plane();
     send_response(
         runtime,
         service,
@@ -386,7 +384,7 @@ pub fn serve_microvm_surface_once<
             return Err(SurfaceMicrovmServiceError::Protocol(error));
         }
     };
-    let admitted = match admit_surface_interface_commit(capabilities, registry, envelope, state) {
+    let binding = match registry.admit_commit(capabilities, envelope, state) {
         Ok(admitted) => admitted,
         Err(error) => {
             queue
@@ -398,7 +396,6 @@ pub fn serve_microvm_surface_once<
             return Err(SurfaceMicrovmServiceError::Admission(error));
         }
     };
-    let binding = admitted.into_data_plane();
     queue
         .host_complete(ticket, abi::encode_commit_response(Ok(binding.serial())))
         .map_err(SurfaceMicrovmServiceError::Queue)?;
