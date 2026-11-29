@@ -117,10 +117,17 @@ Type parameters in trait declarations and implementations also normalize
 raw identifiers in binder lookup. Function bounds accept associated type
 bindings such as `where u8: Source<Output = u16>`. The checker proves both
 the trait bound and its associated type equality, including when the bound
-also has positional type arguments. The bounded checker still rejects repeated
-identical predicates.
+also has positional type arguments. A `where` predicate on a function, trait,
+or implementation can combine bounds with `+`. Each bound and associated type
+equality counts toward the existing predicate limit. The bounded checker still
+rejects repeated identical predicates.
 The driver reports a file, line, and column for trait errors that have a source span. A direct or imported trait name is
-rejected where those checks require a concrete type.
+rejected where those checks require a concrete type. Concrete type names must
+resolve to primitives or declared local types and aliases. Unknown names do
+not introduce nominal types. Raw spellings of primitive names, such as
+`r#u8`, resolve to the same primitive. An associated type definition written
+as `type Output = Self;` resolves to the implementing type in concrete and
+generic implementations.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
 implementations. Use `self::` or `crate::` to refer to a module trait with the

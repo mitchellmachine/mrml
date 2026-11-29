@@ -731,7 +731,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         }
                     }
                     for associated in implementation.associated_types().iter().flatten() {
-                        let projection = associated.value.parse_trait_projection().map_err(|_| {
+                        let value =
+                            implementation_associated_value_type(associated.value, implementation);
+                        let projection = value.parse_trait_projection().map_err(|_| {
                             SourceTraitImplementationError {
                                 kind: SourceTraitImplementationErrorKind::UnsupportedAssociatedTypeProjection,
                                 span: associated.value.span,
@@ -754,9 +756,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             }
                         } else if !implementation
                             .generic_parameters()
-                            .contains(&Some(source_parameter_name(associated.value.text)))
+                            .contains(&Some(source_parameter_name(value.text)))
                         {
-                            intern_type(associated.value)?;
+                            intern_type(value)?;
                         }
                     }
                     for predicate in implementation.where_predicates().iter().flatten() {
@@ -1282,7 +1284,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 }
                 seen[seen_count] = Some(associated.id);
                 seen_count += 1;
-                let value = table.get_type(source_value.value.text).unwrap().id;
+                let value_type =
+                    implementation_associated_value_type(source_value.value, implementation);
+                let value = table.get_type(value_type.text).unwrap().id;
                 table
                     .associated_types
                     .insert(
@@ -1425,10 +1429,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         BoundTraitProjection::new(goal, projected_associated.id),
                     )
                 } else {
+                    let value_type =
+                        implementation_associated_value_type(source_value.value, implementation);
                     GenericTraitAssociatedTypeValue::new(
                         GenericTraitImplementationId::new(generic_implementation_index),
                         associated.id,
-                        source_bound_type(source_value.value, implementation, &table)?,
+                        source_bound_type(value_type, implementation, &table)?,
                     )
                 };
                 table
@@ -1579,20 +1585,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if let Some(path) = core_primitive_path(name) {
             return path.resolve(self.external_core_visible);
         }
-        let Some((member, qualified)) = crate::parser::flat_type_name(name) else {
-            let mut tokens = crate::Lexer::new(name);
-            let local_path = tokens.next_token().ok().flatten().is_some_and(|token| {
-                matches!(token.text, "self" | "crate")
-            }) && tokens.next_token().ok().flatten().is_some_and(|token| {
-                token.kind == crate::TokenKind::PathSeparator
-            });
-            return (!local_path).then_some(name);
-        };
+        let (member, qualified) = crate::parser::flat_type_name(name)?;
         self.type_names
             .iter()
             .map_while(Option::as_ref)
             .find_map(|(alias, target)| (*alias == member).then_some(*target))
-            .or_else(|| (!qualified).then_some(name))
+            .or_else(|| {
+                (!qualified && crate::parser::is_primitive_type_name(member)).then_some(member)
+            })
     }
 
     pub fn get_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
@@ -2089,6 +2089,20 @@ fn source_implementation_predicates_same(
             },
         ) => left_associated == right_associated && left_expected.text == right_expected.text,
         _ => false,
+    }
+}
+
+fn implementation_associated_value_type<'source>(
+    value: TypeRef<'source>,
+    implementation: &crate::TraitImplementation<'source>,
+) -> TypeRef<'source> {
+    if value.text == "Self" {
+        TypeRef {
+            text: implementation.self_type.text,
+            span: value.span,
+        }
+    } else {
+        value
     }
 }
 
