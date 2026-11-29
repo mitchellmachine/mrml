@@ -108,6 +108,10 @@ can share a name with a value binding, and duplicate definitions are checked
 within each namespace.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
+Imports from `core::primitive` bind supported primitive types in the type
+namespace, including through groups and local alias chains. Imported names
+retain the primitive's identity in constants, signatures, and trait checks.
+Use `::core::primitive` when a local type name shadows the external crate.
 Imported traits retain their declaration identity in implementations, bounds,
 and associated type projections. Those positions accept bare local trait names
 and `self::` or `crate::` paths. Trait and associated type names accept
@@ -139,6 +143,8 @@ when no function uses that implementation. Within implementation predicates,
 `Self` resolves to the implementing type, including in trait arguments and
 associated type bindings. The same substitution applies to trait arguments
 in the implementation header before checking for overlapping implementations.
+Declared raw type names such as `r#gen` also work in trait defaults and bounds.
+Direct references and local aliases share one type identity.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
 implementations. Use `self::` or `crate::` to refer to a module trait with the

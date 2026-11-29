@@ -451,6 +451,31 @@ mod tests {
     }
 
     #[test]
+    fn raw_nominal_trait_types_share_one_canonical_identity() {
+        let source = concat!(
+            "struct r#gen; type Alias = r#gen; trait Mark<T = r#gen> {} ",
+            "impl Mark for u8 {} ",
+            "fn check() where u8: Mark<Alias>, u8: Mark<r#gen> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let nominal = implementations.get_type("r#gen").unwrap();
+        assert_eq!(implementations.get_type("Alias").unwrap().id, nominal.id);
+        assert_eq!(
+            implementations
+                .types()
+                .iter()
+                .flatten()
+                .filter(|ty| ty.name == nominal.name)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",
