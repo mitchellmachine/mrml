@@ -81,6 +81,29 @@ A hosted library or tool does not establish native MRML OS support.
 hardware bring-up. macOS host support and ARM64 (AArch64) support are planned;
 neither is currently a supported target.
 
+## Toolchain and test-platform forks
+
+MRML develops and tests a [rustc fork](https://github.com/mitchellmachine/rustc-cet)
+alongside its own experimental compiler. The fork adds x86-64 CET code
+generation and Windows shadow-stack defaults, an opt-in application profile
+with a linked-binary verifier, and follow-up fixes for AMD64 UEFI packaging.
+Windows shadow-stack activation was tested. On Linux, linked CET markers are
+not proof of enforcement; activation depends on the loader and hardware.
+The follow-up is a release candidate, not MRML's default: normal builds still
+use the upstream nightly pinned in [rust-toolchain.toml](rust-toolchain.toml).
+
+For secure-boot bring-up in disposable VMs, we had to patch two different
+layers. The Windows QEMU/WHPX fork fixes an early firmware boot fault without
+disabling CET or ignoring faults. A separate opt-in OVMF fork describes the
+Q35 PCIe configuration window as uncached device memory so MRML can validate
+it. These changes do not bypass Secure Boot or grant DMA access. The stock
+firmware refusal remains a test control, and normal MRML boot still rejects
+the scoped VT-d topology when it cannot prove segment-wide DMA coverage.
+
+See the [contribution guide](docs/human/CONTRIBUTING.md#toolchain-and-test-platform-forks)
+for when to use each fork and the [Gigakernel notes](docs/gigakernel.md#qemu-and-ovmf-for-secure-boot-testing)
+for exact test results.
+
 ## Contributing and security review
 
 Effective work across MRML requires either advanced systems and security

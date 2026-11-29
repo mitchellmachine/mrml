@@ -39,6 +39,37 @@ amendment instead of bypassing the rule.
 - Keep boundaries narrow and auditable. Treat parsers, arithmetic, external
   data, device input, manifests, artifacts, and host responses as hostile.
 
+## Toolchain and test-platform forks
+
+- **Rust:** Use the pinned upstream nightly in
+  [rust-toolchain.toml](../../rust-toolchain.toml) for ordinary work.
+  The [rustc fork](https://github.com/mitchellmachine/rustc-cet) is a separate
+  hardening and toolchain-validation effort, not MRML's own compiler.
+  The published [Oracle 6](https://github.com/mitchellmachine/rustc-cet/releases/tag/oracle-6)
+  and the signed [follow-up candidate source](https://github.com/mitchellmachine/rustc-cet/commit/df75c16c97e310baa8accd9e056daa44cc2450c2)
+  are different revisions. The follow-up preserves Linux ELF IBT and
+  shadow-stack markers with compatible link inputs, adds packaged AMD64 UEFI
+  libraries, and passes a full-standard-library KCFI test. Use it only in an
+  isolated toolchain for targeted checks. Record its exact source and hashes;
+  report linked metadata, process activation, and guest boot separately.
+- **Windows QEMU (WHPX):** Use the patched local fork when reproducing
+  the affected stock OVMF boot on Windows. It avoids a redundant write
+  request only when every vCPU already reports the exact locked
+  IA32_FEATURE_CONTROL value. It does not ignore faults or turn off CET.
+  Separate WHP probes tested IBT and shadow stacks; those are not tests of
+  the Gigakernel's own CET enforcement.
+- **OVMF:** Use the separate patched local firmware only as an opt-in,
+  disposable Q35 fixture for the PCIe configuration-space (ECAM) check.
+  Preserve stock OVMF as the negative control. Neither fork supplies
+  DMA authorization or replaces MRML's normal Secure Boot, release, and
+  IOMMU checks.
+
+For test reports, record the accelerator, firmware build and opt-in setting,
+CPU flags, and terminal boot stage. See the [Gigakernel fork evidence](../gigakernel.md#qemu-and-ovmf-for-secure-boot-testing)
+for upstream and local commit IDs. These are separate upstream-derived
+toolchain and test projects under their own licenses, not dependencies to
+copy into the CC0 MRML source tree.
+
 ## Security and authority
 
 Names and provenance identify objects; capabilities authorize operations.
