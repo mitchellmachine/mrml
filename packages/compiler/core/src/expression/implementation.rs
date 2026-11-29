@@ -2306,6 +2306,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     range_validation_count: usize,
     source_len: usize,
     enum_variant_paths: bool,
+    allow_block_bindings: bool,
     layout_names: Option<LayoutResolver<'source>>,
     integer_cast_types: Option<&'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync)>,
 }
@@ -2321,6 +2322,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             range_validation_count: 0,
             source_len: source.len(),
             enum_variant_paths: false,
+            allow_block_bindings: true,
             layout_names: None,
             integer_cast_types: None,
         }
@@ -2339,6 +2341,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
 
     pub(crate) fn with_layout_names(mut self, layout_names: LayoutResolver<'source>) -> Self {
         self.layout_names = Some(layout_names);
+        self
+    }
+
+    pub(crate) fn without_block_bindings(mut self) -> Self {
+        self.allow_block_bindings = false;
         self
     }
 
@@ -3609,6 +3616,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         depth: usize,
     ) -> Result<(), ExpressionError> {
         let let_token = self.take()?;
+        if !self.allow_block_bindings {
+            // Substitution can discard an unused initializer from the executable tree.
+            return Err(self.error(ExpressionErrorKind::ExpectedExpression, let_token));
+        }
         if *binding_count == MAX_INLINE_CONST_BINDINGS {
             return Err(self.error(ExpressionErrorKind::TooManyInlineConstBindings, let_token));
         }

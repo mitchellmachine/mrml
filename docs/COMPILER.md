@@ -232,7 +232,9 @@ statics. Named operands retain their declared integer types, including
 checked signed negation before a cast. The result must be `usize` at the
 selected target width. Conditional lengths check both arms and the Boolean
 condition before evaluating the selected arm. Named values in either arm
-participate in dependency checks. Forward references
+participate in dependency checks. Expression-only braced and inline const
+lengths can sequence supported scalar expressions. They evaluate discarded expressions
+and use the final expression as the length. Forward references
 can defer a layout query. Named lengths in struct fields are evaluated
 when module constants have values, and named lengths in type aliases are
 evaluated when their layout is needed.
