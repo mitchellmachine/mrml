@@ -3080,6 +3080,25 @@ mod tests {
     }
 
     #[test]
+    fn named_signed_array_lengths_check_negation_before_casting() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u16; (-(COUNT + 1)) as usize]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "const COUNT: i8 = -5;",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        let module = Parser::new("const COUNT: u8 = 3; type Invalid = [u8; (-COUNT) as usize];")
+            .parse_module::<2, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
     fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
         let module = Parser::new(concat!(
             "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",

@@ -318,12 +318,29 @@ impl<'source, const MAX_INSTRUCTIONS: usize> IrProgram<'source, MAX_INSTRUCTIONS
                         .right_shift_bounds()
                         .map_or(StackType::Untyped, StackType::UntypedRightShift);
                     let result = match operator {
-                        UnaryOperator::Negate => StackValue {
-                            bits: 0u128
-                                .checked_sub(bits)
-                                .ok_or(ExecutionError::Arithmetic(ConstEvalError::Overflow))?,
-                            ty: untyped,
-                        },
+                        UnaryOperator::Negate => {
+                            if let Some(ty) = value.ty.integer() {
+                                if !ty.is_signed() {
+                                    return Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast));
+                                }
+                                evaluate_stack_binary(
+                                    BinaryOperator::Subtract,
+                                    StackValue { bits: 0, ty: value.ty },
+                                    value,
+                                    self.pointer_bits,
+                                )
+                                .map_err(ExecutionError::Arithmetic)?
+                            } else if matches!(value.ty, StackType::Boolean) {
+                                return Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast));
+                            } else {
+                                StackValue {
+                                    bits: 0u128.checked_sub(bits).ok_or(
+                                        ExecutionError::Arithmetic(ConstEvalError::Overflow),
+                                    )?,
+                                    ty: untyped,
+                                }
+                            }
+                        }
                         UnaryOperator::Not if matches!(value.ty, StackType::Boolean) => {
                             StackValue::from(bits == 0)
                         }

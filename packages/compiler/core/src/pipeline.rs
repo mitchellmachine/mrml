@@ -398,6 +398,9 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::ExpectedIntegerBinaryOperand) => {
                 "expected an integer binary operand in scalar constant"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::NegationRequiresSignedInteger) => {
+                "unary `-` requires a signed integer operand"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::IncompatibleScalarBinaryOperands) => {
                 "incompatible scalar binary operands"
             }
