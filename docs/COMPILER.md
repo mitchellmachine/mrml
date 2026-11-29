@@ -141,9 +141,10 @@ must resolve concretely or have a matching bound in its implementation.
 Trait declarations and implementations check explicit `where` predicates
 at admission when all their types are concrete. This also applies to generic
 declarations and implementations. Predicates that depend on a generic
-parameter are checked when selecting the implementation. Concrete
-implementations also check requirements inherited
-from their trait declarations. Within implementation predicates, `Self`
+parameter are checked when selecting the implementation. Impl admission also
+checks inherited trait requirements that are concrete after substituting
+`Self` and the implemented trait arguments, including in generic impls.
+Within implementation predicates, `Self`
 resolves to the implementing type, including in trait arguments and
 associated type bindings. The same substitution applies to trait arguments
 in the implementation header before checking for overlapping implementations.
