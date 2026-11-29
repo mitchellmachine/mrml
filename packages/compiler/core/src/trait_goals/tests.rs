@@ -467,6 +467,32 @@ mod tests {
     }
 
     #[test]
+    fn conditional_generic_implementations_use_local_trait_requirements() {
+        let source = concat!(
+            "trait Gate { type Output; } ",
+            "trait Ready where Self: Gate<Output = u8> {} ",
+            "trait Mark<T>: Gate<Output = u8> {} ",
+            "impl<T: Ready> Mark<T> for T {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let wrong = source.replace(
+            "trait Mark<T>: Gate<Output = u8>",
+            "trait Mark<T>: Gate<Output = u16>",
+        );
+        let module = Parser::new(&wrong).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
+        );
+        assert_eq!(&wrong[error.span.start..error.span.end], "Mark");
+    }
+
+    #[test]
     fn unconditional_generic_implementations_prove_abstract_inherited_bounds() {
         let source = concat!(
             "trait Gate<Input> {} trait Mark<T>: Gate<T> {} ",
