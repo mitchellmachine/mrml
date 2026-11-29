@@ -3,6 +3,7 @@
 mod boot_panel;
 mod boot_scanout;
 pub use boot_scanout::publish_total_guest_panel;
+pub mod presentation;
 mod scanout_probe;
 mod transport;
 
@@ -94,6 +95,7 @@ impl GraphicsRegistryGeneration {
 struct Entry {
     generation: u32,
     object: Option<RegisteredGraphicsObject>,
+    last_serial: u64,
     reusable: bool,
 }
 
@@ -102,6 +104,7 @@ impl Entry {
         Self {
             generation: registry_generation.first_handle_generation(),
             object: None,
+            last_serial: 0,
             reusable: true,
         }
     }
@@ -153,6 +156,7 @@ impl<const N: usize> GraphicsObjectRegistry<N> {
         let handle =
             OpaqueHandle::new(index, entry.generation).ok_or(GraphicsRegistryError::Full)?;
         entry.object = Some(object);
+        entry.last_serial = 0;
         Ok(handle)
     }
 
@@ -180,6 +184,29 @@ impl<const N: usize> GraphicsObjectRegistry<N> {
         self.entry(handle)?
             .object
             .ok_or(GraphicsRegistryError::InvalidHandle)
+    }
+
+    /// The serial belongs to the live surface registration. Changing a caller
+    /// endpoint or its source buffer must not reset it.
+    pub(crate) fn admit_commit<const C: usize>(
+        &mut self,
+        capabilities: &mrml_kernel::CapabilitySpace<C>,
+        envelope: mrml_interface_gui_surface_v1::CommitEnvelope,
+        state: mrml_interface_gui_surface_v1::SurfaceState,
+    ) -> Result<mrml_kernel::SurfaceDataPlaneBinding, GraphicsProtocolError> {
+        let handle = envelope.surface;
+        let binding = mrml_kernel::admit_surface_interface_commit(capabilities, self, envelope, state)?
+            .into_data_plane();
+        let entry = self.entry_mut(handle).map_err(|_| GraphicsProtocolError::InvalidIdentity)?;
+        if binding.serial() <= entry.last_serial {
+            return Err(GraphicsProtocolError::InvalidGeneration);
+        }
+        entry.last_serial = binding.serial();
+        Ok(binding)
+    }
+
+    pub(crate) fn current_serial(&self, handle: OpaqueHandle) -> Option<u64> {
+        self.entry(handle).ok().map(|entry| entry.last_serial)
     }
 
     fn entry(&self, handle: OpaqueHandle) -> Result<&Entry, GraphicsRegistryError> {

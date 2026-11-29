@@ -79,6 +79,33 @@ extern "efiapi" fn efi_main() -> ! {
         .unwrap();
     report_bytes(&pixels);
 
+    let mut padded = [0x5e; 24];
+    let mut bgra = ImageMut::new(&mut padded, 2, 2, 12, SurfaceFormat::Bgra8Srgb).unwrap();
+    let stripe = Rect {
+        x: 1,
+        y: 0,
+        width: 1,
+        height: 2,
+    };
+    let color = Color {
+        red: black_box(0x12),
+        green: 0x34,
+        blue: 0x56,
+    };
+    bgra.replace_opaque(stripe, color).unwrap();
+    assert!(
+        bgra.replace_opaque(
+            Rect {
+                x: 0,
+                width: 3,
+                ..stripe
+            },
+            black
+        )
+        .is_err()
+    );
+    report_bytes(&padded);
+
     let mut result = [0; 4];
     increment_u32(black_box(&[0, 1, 41, u32::MAX]), &mut result).unwrap();
     for value in result {
