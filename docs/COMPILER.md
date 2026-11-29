@@ -139,9 +139,10 @@ including when no function refers to it. An explicit associated type
 projection can use `Self` as the receiver or trait argument. The projection
 must resolve concretely or have a matching bound in its implementation.
 A concrete implementation's explicit `where` predicates are checked even
-when no function uses that implementation. Within implementation predicates,
-`Self` resolves to the implementing type, including in trait arguments and
-associated type bindings. The same substitution applies to trait arguments
+when no function uses that implementation. Concrete implementations also
+check requirements inherited from their trait declarations. Within
+implementation predicates, `Self` resolves to the implementing type,
+including in trait arguments and associated type bindings. The same substitution applies to trait arguments
 in the implementation header before checking for overlapping implementations.
 Declared raw type names such as `r#gen` also work in trait defaults and bounds.
 Direct references and local aliases share one type identity.
