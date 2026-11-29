@@ -231,7 +231,9 @@ primitive associated constants, and named integer constants or immutable
 statics. Character and byte literals can be cast to integers. Cast targets in
 declared array types can use local integer aliases, including forward and
 imported names. Named operands retain their declared integer types,
-including checked signed negation before a cast. The result must be `usize` at the
+including checked signed negation before a cast. A length can use `size_of`
+for scalar and unit types, including local aliases. Hosted x86-64 lengths
+also support `align_of` for those types. The result must be `usize` at the
 selected target width. Conditional lengths check both arms and the Boolean
 condition before evaluating the selected arm. Named values in either arm
 participate in dependency checks. Expression-only braced and inline const
