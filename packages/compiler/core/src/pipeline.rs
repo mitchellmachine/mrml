@@ -442,6 +442,10 @@ impl CompileError {
                 ..
             }) => "could not prove a concrete where predicate on this implementation",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::ConcreteDeclarationWherePredicate(_),
+                ..
+            }) => "could not prove a concrete where predicate on this trait declaration",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
             }) => "could not prove the trait declaration bounds for this implementation",
