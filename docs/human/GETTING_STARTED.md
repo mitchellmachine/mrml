@@ -29,25 +29,29 @@ tests, and dated evidence to determine what works.
 
 ## 3. Select the pinned Rust toolchain
 
-The repository provides an idempotent setup script. On Linux, run:
+For x86-64 Linux and Windows development, install the signed standalone
+[Oracle 5 bundle](../compiler/oracles/ORACLE-0005.md) and verify its checksums
+before unpacking. Point `MRML_ORACLE5_ROOT` at the absolute installation
+directory containing `bin` before sourcing the setup helper. For example,
+on Linux:
 
 ```sh
+export MRML_ORACLE5_ROOT=/absolute/path/to/oracle-5
 source tools/toolchain/setup-oracle.sh
 ```
 
-In PowerShell, run:
+In Windows PowerShell:
 
 ```powershell
+$env:MRML_ORACLE5_ROOT = 'C:\path\to\oracle-5'
 . .\tools\toolchain\setup-oracle.ps1
-$env:Path = "$(rustc --print sysroot)\bin;$env:Path"
 ```
 
-These scripts check the existing setup before making changes. The repository's
-toolchain lock is authoritative; do not silently substitute a newer compiler
-for release or oracle work. On Windows, the script selects Rust's x86-64
-GNU/LLVM target (`gnullvm`) and its `rust-mingw` component. Adding the sysroot's
-`bin` directory lets test binaries find the toolchain's runtime DLLs. The
-Windows checks below do not require MSVC or the Windows SDK.
+The helpers verify the exact compiler commit and host and put the bundle on
+PATH. The Windows bundle includes LLVM-MinGW; no MSVC or Windows SDK is
+required. Do not leave `MRML_ORACLE5_ROOT` unset for standalone setup: that
+selects the separate Oracle 4 rustup fallback retained for hosted CI. Do
+not substitute an arbitrary installed nightly for either pin.
 
 ## 4. Bootstrap the build tool
 

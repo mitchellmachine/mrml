@@ -329,26 +329,19 @@ Bootstrap the repository-owned frontend once with the pinned toolchain:
 cargo build --locked
 ```
 
-Idempotent environment helpers install any missing components and targets from
-`rust-toolchain.toml`, then verify rustc against the newest immutable oracle
-record under `docs/compiler/oracles/`:
+For standalone x86-64 Linux and Windows development, verify and install
+Oracle 5 as described in docs/compiler/oracles/ORACLE-0005.md. Set
+MRML_ORACLE5_ROOT to the absolute installation prefix before sourcing
+tools/toolchain/setup-oracle.sh (Linux) or dot-sourcing
+tools/toolchain/setup-oracle.ps1 (Windows). Each helper checks the exact
+selected compiler commit and host and exports the appropriate PATH.
 
-```text
-# Linux/Unix; source it to retain RUSTUP_TOOLCHAIN
-source tools/toolchain/setup-oracle.sh
-
-# Native Windows PowerShell; dot-source it to retain the environment
-. .\tools\toolchain\setup-oracle.ps1
-
-# Windows GNU/LLVM toolchain hosted under Wine; toolchain coverage only
-source tools/toolchain/setup-wine-oracle.sh
-```
-
-The Wine helper installs Windows rustup inside the selected `WINEPREFIX` only
-when it is absent and exports the toolchain DLL directory through `WINEPATH`.
-None of these helpers changes rustup's global default. They follow the exact
-repository pin on future oracle upgrades; “latest” means the latest oracle
-committed in this checkout, never an unpinned upstream nightly.
+An unset MRML_ORACLE5_ROOT selects the Oracle 4 upstream rustup fallback
+pinned by rust-toolchain.toml and docs/compiler/oracles/ORACLE-0004.md.
+The Wine helper remains a separate Oracle 4 toolchain-coverage path. It
+installs Windows rustup in the selected WINEPREFIX if needed and exports
+the DLL directory through WINEPATH. The helpers do not change rustup's
+global default or select an oracle by filename order.
 
 Then use the generated frontend rather than Cargo for workspace components:
 
@@ -436,7 +429,7 @@ the repository or undoing its invariants.
    and performance impact. Do not test the Windows VMM locally; use the retained
    native GitHub Actions gate where relevant.
 8. For compiler work, read [COMPILER.md](docs/COMPILER.md), preserve the prior
-   oracle records, and use the [current oracle](docs/compiler/oracles/ORACLE-0003.md).
+   oracle records, and use the [current standalone oracle](docs/compiler/oracles/ORACLE-0005.md).
    Rust 2024 is the
    floor; prioritize modern/future semantics and do not infer old-edition,
    stable-Rust, every-nightly, or unstable-Rust-ABI compatibility.
