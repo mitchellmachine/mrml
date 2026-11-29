@@ -613,6 +613,7 @@ pub enum SourceTraitImplementationErrorKind {
     DuplicatePremise,
     UnsupportedAssociatedTypeProjection,
     UnresolvedAssociatedTypeProjection,
+    AmbiguousAssociatedTypeProjection,
     ConcreteWherePredicate(SourceTraitObligationErrorKind),
     ConcreteDeclarationWherePredicate(SourceTraitObligationErrorKind),
     UnsatisfiedDeclarationRequirements,
@@ -748,6 +749,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     }
                     for associated in implementation.associated_types().iter().flatten() {
                         let value = implementation_context_type(associated.value, implementation);
+                        if value.self_associated_type().is_some() {
+                            continue;
+                        }
                         let projection = value.parse_trait_projection().map_err(|_| {
                             SourceTraitImplementationError {
                                 kind: SourceTraitImplementationErrorKind::UnsupportedAssociatedTypeProjection,
@@ -1406,6 +1410,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 }
                 seen[seen_count] = Some(associated.id);
                 seen_count += 1;
+                let shorthand = source_value.value.self_associated_type();
                 let projection = source_value.value.parse_trait_projection().map_err(|_| {
                     SourceTraitImplementationError {
                         kind:
@@ -1413,7 +1418,19 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         span: source_value.value.span,
                     }
                 })?;
-                let value = if let Some(projection) = projection {
+                let value = if let Some(member) = shorthand {
+                    let id = GenericTraitImplementationId::new(generic_implementation_index);
+                    let owner = table
+                        .generic_implementations
+                        .find(id)
+                        .unwrap()
+                        .implementation;
+                    GenericTraitAssociatedTypeValue::new_projection(
+                        id,
+                        associated.id,
+                        table.resolve_self_associated_type(owner, member, traits)?,
+                    )
+                } else if let Some(projection) = projection {
                     let projected_trait = traits.get(projection.trait_name).ok_or(
                         SourceTraitImplementationError {
                             kind: SourceTraitImplementationErrorKind::UnknownTrait,
@@ -1474,7 +1491,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: source_value.name_span,
                     })?;
-                if projection.is_some() {
+                if projection.is_some() || shorthand.is_some() {
                     projection_checks[value_index] = Some(source_value.value.span);
                 }
             }
@@ -1774,6 +1791,58 @@ impl<'source> SourceTraitImplementationTable<'source> {
             }
         }
         Ok(true)
+    }
+
+    fn resolve_self_associated_type(
+        &self,
+        owner: TraitWhereClause,
+        member: TypeRef<'source>,
+        traits: &SourceTraitDeclarationTable<'source>,
+    ) -> Result<BoundTraitProjection, SourceTraitImplementationError> {
+        let goal_error = |kind| SourceTraitImplementationError {
+            kind: SourceTraitImplementationErrorKind::Goal(kind),
+            span: member.span,
+        };
+        let universe = TraitUniverseIndex::ROOT.next().map_err(goal_error)?;
+        let own_goal = owner
+            .instantiate_rigid(universe)
+            .map_err(goal_error)?
+            .consequence;
+        let scope = self
+            .source_trait_assumptions(&[Some(own_goal)], &[], traits)
+            .map_err(goal_error)?;
+        let mut matches = scope.implemented.iter().flatten().filter_map(|goal| {
+            traits
+                .get_associated_type(goal.trait_id, member.text)
+                .map(|associated| (*goal, associated.id))
+        });
+        let (goal, associated) = matches.next().ok_or(SourceTraitImplementationError {
+            kind: SourceTraitImplementationErrorKind::UnknownAssociatedType,
+            span: member.span,
+        })?;
+        if matches.next().is_some() {
+            return Err(SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::AmbiguousAssociatedTypeProjection,
+                span: member.span,
+            });
+        }
+        let mut bound = BoundImplementedTraitGoal::new(goal.trait_id, owner.consequence.self_type);
+        for argument in goal.arguments().iter().flatten() {
+            let argument = match argument {
+                TraitGoalType::Concrete(ty) => BoundTraitGoalType::Concrete(*ty),
+                TraitGoalType::Placeholder(placeholder)
+                    if placeholder.universe == universe
+                        && (placeholder.id.get() as usize) < owner.parameter_count() =>
+                {
+                    BoundTraitGoalType::Parameter(TraitGenericParameterId::new(
+                        placeholder.id.get() as u8,
+                    ))
+                }
+                _ => return Err(goal_error(TraitGoalError::InvalidGoal)),
+            };
+            bound.push_argument(argument).map_err(goal_error)?;
+        }
+        Ok(BoundTraitProjection::new(bound, associated))
     }
 
     fn source_trait_assumptions(
@@ -2434,7 +2503,10 @@ fn source_implementation_is_exact_fact(
             .associated_types()
             .iter()
             .flatten()
-            .any(|value| matches!(value.value.parse_trait_projection(), Ok(Some(_))))
+            .any(|value| {
+                value.value.self_associated_type().is_some()
+                    || matches!(value.value.parse_trait_projection(), Ok(Some(_)))
+            })
 }
 
 fn source_implementation_predicates_same(

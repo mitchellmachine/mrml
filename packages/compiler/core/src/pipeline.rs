@@ -438,6 +438,14 @@ impl CompileError {
                 ..
             }) => "could not resolve the associated type projection",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::AmbiguousAssociatedTypeProjection,
+                ..
+            }) => "qualify the ambiguous associated type as <Self as Trait>::Type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnknownAssociatedType,
+                ..
+            }) => "unknown associated type in implementation",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::ConcreteWherePredicate(_),
                 ..
             }) => "could not prove a concrete where predicate on this implementation",
