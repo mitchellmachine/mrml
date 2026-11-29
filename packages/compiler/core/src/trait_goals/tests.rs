@@ -401,6 +401,45 @@ mod tests {
     }
 
     #[test]
+    fn trait_declarations_check_concrete_where_predicates_at_admission() {
+        let source = concat!(
+            "trait Gate<Input = u8> { type Value; } ",
+            "trait Mark<T> where u16: Gate<Value = u32> {} ",
+            "impl Gate<u8> for u16 { type Value = u32; }",
+        );
+        for bound in [
+            "u16: Gate<Value = u32>",
+            "u16: Gate<(T)>",
+            "Self: Gate",
+            "u16: Gate<Value = Self>",
+        ] {
+            let source = source.replace("u16: Gate<Value = u32>", bound);
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        }
+
+        for (bound, kind, spelling) in [
+            ("u8: Gate", SourceTraitObligationErrorKind::Unsatisfied, "Gate"),
+            (
+                "u16: Gate<Value = u64>",
+                SourceTraitObligationErrorKind::ProjectionMismatch,
+                "u64",
+            ),
+        ] {
+            let source = source.replace("u16: Gate<Value = u32>", bound);
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::ConcreteDeclarationWherePredicate(kind)
+            );
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
     fn generic_implementations_check_concrete_where_predicates_at_admission() {
         let source = concat!(
             "trait Gate<Input> { type Value; } trait Mark<T> {} ",

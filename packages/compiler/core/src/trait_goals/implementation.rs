@@ -614,6 +614,7 @@ pub enum SourceTraitImplementationErrorKind {
     UnsupportedAssociatedTypeProjection,
     UnresolvedAssociatedTypeProjection,
     ConcreteWherePredicate(SourceTraitObligationErrorKind),
+    ConcreteDeclarationWherePredicate(SourceTraitObligationErrorKind),
     UnsatisfiedDeclarationRequirements,
     Goal(TraitGoalError),
 }
@@ -640,6 +641,13 @@ pub struct SourceTraitObligationError {
 pub struct SourceTraitImplementationError {
     pub kind: SourceTraitImplementationErrorKind,
     pub span: Span,
+}
+
+#[derive(Clone, Copy)]
+enum SourcePredicateContext<'source, 'scope> {
+    Function,
+    Declaration(&'scope crate::TraitDeclaration<'source>),
+    Implementation(&'scope crate::TraitImplementation<'source>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1602,8 +1610,24 @@ impl<'source> SourceTraitImplementationTable<'source> {
         table.check_source_associated_type_projections(&projection_checks)?;
         let mut generic_implementation_index = 0u32;
         for item in module.items().iter().flatten() {
-            let Item::TraitImplementation(implementation) = item else {
-                continue;
+            let implementation = match item {
+                Item::Trait(declaration) => {
+                    table
+                        .prove_predicates(
+                            declaration.where_predicates(),
+                            traits,
+                            SourcePredicateContext::Declaration(declaration),
+                        )
+                        .map_err(|error| SourceTraitImplementationError {
+                            kind: SourceTraitImplementationErrorKind::ConcreteDeclarationWherePredicate(
+                                error.kind,
+                            ),
+                            span: error.span,
+                        })?;
+                    continue;
+                }
+                Item::TraitImplementation(implementation) => implementation,
+                _ => continue,
             };
             if source_implementation_is_exact_fact(implementation, traits) {
                 continue;
@@ -1614,7 +1638,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 .prove_predicates(
                     implementation.where_predicates(),
                     traits,
-                    Some(implementation),
+                    SourcePredicateContext::Implementation(implementation),
                 )
                 .map_err(|error| SourceTraitImplementationError {
                     kind: SourceTraitImplementationErrorKind::ConcreteWherePredicate(error.kind),
@@ -1773,19 +1797,36 @@ impl<'source> SourceTraitImplementationTable<'source> {
         function: &Function<'source, MAX_PARAMETERS>,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<(), SourceTraitObligationError> {
-        self.prove_predicates(function.where_predicates(), traits, None)
+        self.prove_predicates(
+            function.where_predicates(),
+            traits,
+            SourcePredicateContext::Function,
+        )
     }
 
     fn prove_predicates(
         &self,
         predicates: &[Option<FunctionWherePredicate<'source>>],
         traits: &SourceTraitDeclarationTable<'source>,
-        implementation: Option<&crate::TraitImplementation<'source>>,
+        context: SourcePredicateContext<'source, '_>,
     ) -> Result<(), SourceTraitObligationError> {
-        let context_type = |source| {
-            implementation.map_or(source, |implementation| {
+        let parameters = match context {
+            SourcePredicateContext::Function => &[],
+            SourcePredicateContext::Declaration(declaration) => declaration.generic_parameters(),
+            SourcePredicateContext::Implementation(implementation) => {
+                implementation.generic_parameters()
+            }
+        };
+        let context_type = |source| match context {
+            SourcePredicateContext::Implementation(implementation) => {
                 implementation_context_type(source, implementation)
-            })
+            }
+            _ => source,
+        };
+        let is_parameter = |source| {
+            let name = context_type(source).text;
+            (matches!(context, SourcePredicateContext::Declaration(_)) && is_source_self_type(name))
+                || parameters.contains(&Some(source_parameter_name(name)))
         };
         let resolve_type = |source| self.get_type(context_type(source).text);
         for predicate in predicates.iter().flatten() {
@@ -1841,21 +1882,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     span: trait_name_span,
                 });
             }
-            if let Some(implementation) = implementation {
-                let parameters = implementation.generic_parameters();
-                let is_parameter = |source| {
-                    parameters.contains(&Some(source_parameter_name(context_type(source).text)))
-                };
-                if is_parameter(self_type_ref)
-                    || trait_arguments[..trait_argument_count]
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .any(is_parameter)
-                    || projection.is_some_and(|(_, _, expected)| is_parameter(expected))
-                {
-                    continue;
-                }
+            if is_parameter(self_type_ref)
+                || trait_arguments[..trait_argument_count]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .any(is_parameter)
+                || projection.is_some_and(|(_, _, expected)| is_parameter(expected))
+            {
+                continue;
             }
             let trait_id = declaration.id;
             let self_type = resolve_type(self_type_ref)
