@@ -114,7 +114,11 @@ and `self::` or `crate::` paths. Trait and associated type names accept
 Rust 2024 raw identifiers such as `r#gen`. Bindings and projections use
 their normalized names and keep the original spelling in source spans.
 Type parameters in trait declarations and implementations also normalize
-raw identifiers in binder lookup.
+raw identifiers in binder lookup. Function bounds accept associated type
+bindings such as `where u8: Source<Output = u16>`. The checker proves both
+the trait bound and its associated type equality, including when the bound
+also has positional type arguments. The bounded checker still rejects repeated
+identical predicates.
 The driver reports a file, line, and column for trait errors that have a source span. A direct or imported trait name is
 rejected where those checks require a concrete type.
 Type parameters shadow bare trait references in implementation headers,
