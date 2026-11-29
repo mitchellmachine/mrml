@@ -1579,15 +1579,20 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if let Some(path) = core_primitive_path(name) {
             return path.resolve(self.external_core_visible);
         }
-        if self.type_names[0].is_some()
-            && let Some((alias_name, _)) = crate::parser::flat_type_name(name)
-            && let Some(target) = self.type_names.iter().flatten().find_map(|(alias, target)| {
-                (*alias == alias_name).then_some(*target)
-            })
-        {
-            return Some(target);
-        }
-        Some(name)
+        let Some((member, qualified)) = crate::parser::flat_type_name(name) else {
+            let mut tokens = crate::Lexer::new(name);
+            let local_path = tokens.next_token().ok().flatten().is_some_and(|token| {
+                matches!(token.text, "self" | "crate")
+            }) && tokens.next_token().ok().flatten().is_some_and(|token| {
+                token.kind == crate::TokenKind::PathSeparator
+            });
+            return (!local_path).then_some(name);
+        };
+        self.type_names
+            .iter()
+            .map_while(Option::as_ref)
+            .find_map(|(alias, target)| (*alias == member).then_some(*target))
+            .or_else(|| (!qualified).then_some(name))
     }
 
     pub fn get_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
