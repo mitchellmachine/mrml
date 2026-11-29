@@ -2425,11 +2425,13 @@ mod tests {
         let error = compile(&missing, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
             })
         ));
+        let span = error.span.unwrap();
+        assert_eq!(&missing[span.start..span.end], "Child");
     }
 
     #[test]

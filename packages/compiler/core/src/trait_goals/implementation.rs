@@ -1644,11 +1644,11 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     kind: SourceTraitImplementationErrorKind::ConcreteWherePredicate(error.kind),
                     span: error.span,
                 })?;
-            if !implementation.generic_parameters().is_empty() {
-                continue;
-            }
             let declaration = traits.get(implementation.trait_name).unwrap();
-            if declaration.where_predicate_count() != 0 {
+            if declaration.where_predicate_count() != 0
+                || (implementation.generic_parameter_count() != 0
+                    && !declaration.supertraits().is_empty())
+            {
                 table
                     .check_concrete_declaration_requirements(id, implementation.trait_name_span)?;
             }
@@ -1670,21 +1670,49 @@ impl<'source> SourceTraitImplementationTable<'source> {
             kind: SourceTraitImplementationErrorKind::Goal(kind),
             span,
         };
-        let goal = instantiate_bound_goal(clause.consequence, &[]).map_err(goal_error)?;
-        let solution = solve_concrete_trait_goal_with_projection_environment(
-            &self.implementations,
-            &self.generic_implementations,
-            &TraitWhereClauseDatabase::EMPTY,
-            &self.associated_types,
-            &self.generic_associated_types,
-            goal,
-        )
-        .map_err(goal_error)?;
-        if solution != TraitProofSolution::Proven {
-            return Err(SourceTraitImplementationError {
-                kind: SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
-                span,
-            });
+        let unsatisfied = SourceTraitImplementationError {
+            kind: SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
+            span,
+        };
+        for premise in clause.premises().iter().flatten() {
+            let Some(goal) = instantiate_concrete_bound_goal(*premise).map_err(goal_error)? else {
+                continue;
+            };
+            let solution = solve_concrete_trait_goal_with_projection_environment(
+                &self.implementations,
+                &self.generic_implementations,
+                &TraitWhereClauseDatabase::EMPTY,
+                &self.associated_types,
+                &self.generic_associated_types,
+                goal,
+            )
+            .map_err(goal_error)?;
+            if solution != TraitProofSolution::Proven {
+                return Err(unsatisfied);
+            }
+        }
+        for (projection, expected) in clause.projection_premises().iter().flatten() {
+            let BoundTraitGoalType::Concrete(expected) = expected else {
+                continue;
+            };
+            let Some(goal) =
+                instantiate_concrete_bound_goal(projection.goal).map_err(goal_error)?
+            else {
+                continue;
+            };
+            let solution = normalize_concrete_trait_projection(
+                &self.implementations,
+                &self.generic_implementations,
+                &TraitWhereClauseDatabase::EMPTY,
+                &self.associated_types,
+                &self.generic_associated_types,
+                goal,
+                projection.associated_type_id,
+            )
+            .map_err(goal_error)?;
+            if solution != TraitProjectionSolution::Unique(*expected) {
+                return Err(unsatisfied);
+            }
         }
         Ok(())
     }
@@ -6048,6 +6076,16 @@ fn validate_bound_type(
         }
     }
     Ok(())
+}
+
+fn instantiate_concrete_bound_goal(
+    goal: BoundImplementedTraitGoal,
+) -> Result<Option<ImplementedTraitGoal>, TraitGoalError> {
+    match instantiate_bound_goal(goal, &[]) {
+        Ok(goal) => Ok(Some(goal)),
+        Err(TraitGoalError::UnboundGenericParameter) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn instantiate_bound_goal(
