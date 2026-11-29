@@ -377,6 +377,30 @@ mod tests {
     }
 
     #[test]
+    fn concrete_implementation_bounds_are_checked_without_function_uses() {
+        let source = concat!(
+            "trait Gate { type Value; } trait Mark {} ",
+            "impl Mark for u8 where u8: Gate<Value = u16> {} ",
+            "impl Gate for u8 { type Value = u16; }",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let wrong = source.replace("Gate<Value = u16>", "Gate<Value = u32>");
+        let module = Parser::new(&wrong).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::ConcreteWherePredicate(
+                SourceTraitObligationErrorKind::ProjectionMismatch
+            )
+        );
+        assert_eq!(&wrong[error.span.start..error.span.end], "u32");
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",
@@ -1187,14 +1211,12 @@ mod tests {
         let missing = satisfied.replace("impl Parent<u32> for u32 {} ", "");
         let module = Parser::new(&missing).parse_module::<10, 1>().unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
-        let implementations =
-            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
         assert_eq!(
-            implementations
-                .prove_module(&module, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::Unsatisfied
+            error.kind,
+            SourceTraitImplementationErrorKind::ConcreteWherePredicate(
+                SourceTraitObligationErrorKind::Unsatisfied
+            )
         );
 
         let overlap = Parser::new(concat!(
