@@ -12646,3 +12646,14 @@ composition or DMA mechanism. The broader native GPU API, VirtualGPU, and
 ray-acceleration mechanisms remain **TRIGGERED** before implementation under
 the [Canadian review policy](README.md). This scope decision is technical
 triage. [CPU evidence](../gpu/graphics-api/CPU_REFERENCE.md)
+
+## 2026-11-29 - Single-image CPU render call
+
+Patent review: **NOT_TRIGGERED** for this staged adapter. It encodes five
+fixed scalar fields in the existing versioned call format, checks an existing
+peer queue and image write capability, and calls the already reviewed private
+rectangle renderer. The response reports the number of covered pixels. It
+introduces no new transport, authentication scheme, image-sharing mechanism,
+presentation path or rendering algorithm. The broader graphics mechanisms
+retain their **TRIGGERED** review before implementation.
+[Operation and evidence](../gpu/graphics-api/RENDER_QUEUE.md)
