@@ -3141,6 +3141,26 @@ mod tests {
     }
 
     #[test]
+    fn array_length_literal_casts_preserve_character_values_and_byte_width() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u8; ('\\u{1234}' as u8) as usize]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "const BYTE: usize = size_of::<[u8; (b'\\x06' + 2) as usize]>();",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(52));
+        assert_eq!(values.resolve("BYTE"), Some(8));
+
+        for source in ["type Invalid = [u8; 'A'];", "type Invalid = [u8; b'A'];"] {
+            let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+            let error = analyze_constants::<1, 12, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+        }
+    }
+
+    #[test]
     fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
         let module = Parser::new(concat!(
             "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",
