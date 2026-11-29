@@ -1680,6 +1680,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
     where
         'source: 'name,
     {
+        let name = crate::parser::ungrouped_type(name);
         if let Some(path) = core_primitive_path(name) {
             return path.resolve(self.external_core_visible);
         }
@@ -2309,6 +2310,7 @@ fn source_parameter_name(spelling: &str) -> &str {
 }
 
 fn supported_source_trait_type(name: &str) -> bool {
+    let name = crate::parser::ungrouped_type(name);
     if let Some(path) = core_primitive_path(name) {
         return path.member.is_some();
     }
