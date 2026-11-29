@@ -1763,6 +1763,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             Some(Item::TypeAlias(alias)) => alias.name == name,
             Some(Item::Struct(declaration)) => declaration.name == name,
             Some(Item::Enum(declaration)) => declaration.name == name,
+            Some(Item::Trait(declaration)) => declaration.name == name,
             _ => false,
         })
     }
@@ -1804,9 +1805,6 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
 
     pub(crate) fn resolves_external_core(&self) -> bool {
         self.type_item("core").is_none()
-            && !self.items().iter().flatten().any(|item| {
-                matches!(item, Item::Trait(declaration) if declaration.name == "core")
-            })
     }
 
     fn resolve_import_targets(&mut self) {

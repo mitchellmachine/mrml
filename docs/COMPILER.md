@@ -101,16 +101,18 @@ research.
 
 The experimental source pipeline supports private `use self::name as alias;`
 and `use crate::name as alias;` declarations for functions, constants,
-statics, type aliases, and structs in its flat module. Each import binds in the
-namespaces of its target. A type binding can share a name with a value
+statics, type aliases, structs, enums, and traits in its flat module. Each import
+binds in the namespaces of its target. A type binding can share a name with a value
 binding, and duplicate definitions are checked within each namespace.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
+Imported traits retain their declaration identity in implementations, bounds,
+and associated type projections. A direct or imported trait name is rejected
+where those checks require a concrete type.
 Tuple and unit struct imports also bind their constructor names. Imports produce
 no object symbols. Local aliases can target another import declared before
 or after them. Resolution is bounded by the item count and diagnoses cycles.
-Importing traits or shadowing primitive type names with type imports is outside
-the supported subset.
+Type imports that shadow primitive type names are outside the supported subset.
 A single-level group such as `use self::{BASE as seed, step as advance};`
 uses the same local alias rules. Each member counts toward the module item
 limit, and the group supports a trailing comma.
