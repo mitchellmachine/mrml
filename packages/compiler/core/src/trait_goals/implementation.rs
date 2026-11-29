@@ -614,6 +614,7 @@ pub enum SourceTraitImplementationErrorKind {
     UnsupportedAssociatedTypeProjection,
     UnresolvedAssociatedTypeProjection,
     ConcreteWherePredicate(SourceTraitObligationErrorKind),
+    UnsatisfiedDeclarationRequirements,
     Goal(TraitGoalError),
 }
 
@@ -1599,26 +1600,69 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 })?;
         }
         table.check_source_associated_type_projections(&projection_checks)?;
+        let mut generic_implementation_index = 0u32;
         for item in module.items().iter().flatten() {
             let Item::TraitImplementation(implementation) = item else {
                 continue;
             };
-            if implementation.generic_parameters().is_empty() {
+            if source_implementation_is_exact_fact(implementation, traits) {
+                continue;
+            }
+            let id = GenericTraitImplementationId::new(generic_implementation_index);
+            generic_implementation_index += 1;
+            if !implementation.generic_parameters().is_empty() {
+                continue;
+            }
+            table
+                .prove_predicates(
+                    implementation.where_predicates(),
+                    traits,
+                    Some(implementation),
+                )
+                .map_err(|error| SourceTraitImplementationError {
+                    kind: SourceTraitImplementationErrorKind::ConcreteWherePredicate(error.kind),
+                    span: error.span,
+                })?;
+            let declaration = traits.get(implementation.trait_name).unwrap();
+            if declaration.where_predicate_count() != 0 {
                 table
-                    .prove_predicates(
-                        implementation.where_predicates(),
-                        traits,
-                        Some(implementation),
-                    )
-                    .map_err(|error| SourceTraitImplementationError {
-                        kind: SourceTraitImplementationErrorKind::ConcreteWherePredicate(
-                            error.kind,
-                        ),
-                        span: error.span,
-                    })?;
+                    .check_concrete_declaration_requirements(id, implementation.trait_name_span)?;
             }
         }
         Ok(table)
+    }
+
+    fn check_concrete_declaration_requirements(
+        &self,
+        implementation: GenericTraitImplementationId,
+        span: Span,
+    ) -> Result<(), SourceTraitImplementationError> {
+        let clause = self
+            .generic_implementations
+            .find(implementation)
+            .unwrap()
+            .implementation;
+        let goal_error = |kind| SourceTraitImplementationError {
+            kind: SourceTraitImplementationErrorKind::Goal(kind),
+            span,
+        };
+        let goal = instantiate_bound_goal(clause.consequence, &[]).map_err(goal_error)?;
+        let solution = solve_concrete_trait_goal_with_projection_environment(
+            &self.implementations,
+            &self.generic_implementations,
+            &TraitWhereClauseDatabase::EMPTY,
+            &self.associated_types,
+            &self.generic_associated_types,
+            goal,
+        )
+        .map_err(goal_error)?;
+        if solution != TraitProofSolution::Proven {
+            return Err(SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
+                span,
+            });
+        }
+        Ok(())
     }
 
     fn check_source_associated_type_projections(
