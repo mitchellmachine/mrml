@@ -287,6 +287,38 @@ mod tests {
     }
 
     #[test]
+    fn unit_trait_types_share_identity_through_aliases_and_defaults() {
+        let source = concat!(
+            "trait Record<T = ()> { type Value; } type Unit = (); ",
+            "impl Record for Unit { type Value = Self; } ",
+            "fn check() where ( /* unit */ ): Record<(), Value = ()> {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let identity = implementations.get_type("()").unwrap().id;
+        assert_eq!(implementations.get_type("Unit").unwrap().id, identity);
+        assert_eq!(
+            implementations.get_type("( /* unit */ )").unwrap().id,
+            identity
+        );
+
+        let duplicate = concat!(
+            "trait Mark {} type Unit = (); ",
+            "impl Mark for Unit {} impl Mark for () {}",
+        );
+        let module = Parser::new(duplicate).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::Goal(TraitGoalError::OverlappingImplementation)
+        );
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",
