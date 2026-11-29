@@ -2970,6 +2970,239 @@ mod tests {
     }
 
     #[test]
+    fn string_and_slice_layouts_include_metadata_only_for_unsized_pointees() {
+        let module = Parser::new(concat!(
+            "type Bytes = [u8]; type View = &'static Bytes; ",
+            "const DIRECT: usize = size_of::<View>(); ",
+            "const NESTED: usize = size_of::<&&str>(); ",
+            "const ALIGN: usize = align_of::<*mut [[u16; 2]]>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 12, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("DIRECT"), Some(16));
+        assert_eq!(values.resolve("NESTED"), Some(8));
+        assert_eq!(values.resolve("ALIGN"), Some(8));
+
+        let module = Parser::new("const SIZE: usize = size_of::<&[str]>();")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+    }
+
+    #[test]
+    fn fixed_enum_payload_arrays_preserve_stride_alignment_and_size_bounds() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] enum Packet { Data([u8; 70000]), Empty } ",
+            "#[repr(transparent)] enum Aligned { Empty([u32; 0], ()) } ",
+            "const SIZE: usize = size_of::<Packet>(); ",
+            "const ALIGN: usize = align_of::<Aligned>();",
+        ))
+        .parse_module::<4, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 4, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(70004));
+        assert_eq!(values.resolve("ALIGN"), Some(4));
+
+        let error = Parser::new("#[repr(transparent)] enum Packet { Data([u32; 0], u8) }")
+            .parse_module::<1, 1>()
+            .unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::TooManyTransparentEnumFields);
+
+        let error = Parser::new(
+            "#[repr(C)] enum Packet { Data([u8; 1152921504606846976], [u8; 1152921504606846976]) }",
+        )
+        .parse_module::<1, 1>()
+        .unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::EnumPayloadLayoutOverflow);
+    }
+
+    #[test]
+    fn enum_payload_arrays_evaluate_checked_closed_usize_lengths() {
+        let module = Parser::new(concat!(
+            "#[repr(transparent)] enum Matrix { Data([[u16; 1 + 1]; usize::MAX & 3]) } ",
+            "const SIZE: usize = size_of::<Matrix>(); ",
+            "const ALIGN: usize = align_of::<Matrix>();",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(12));
+        assert_eq!(values.resolve("ALIGN"), Some(2));
+
+        for source in [
+            "#[repr(C)] enum Invalid { Data([u8; 1usize << 64u32]) }",
+            "#[repr(C)] enum Invalid { Data([u8; 2u8 + 3u8]) }",
+        ] {
+            let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(error.kind, crate::ParseErrorKind::UnsupportedEnumPayload);
+        }
+    }
+
+    #[test]
+    fn array_length_integer_casts_require_a_usize_result() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u16; (u32::BITS as usize) / 8]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "const BYTE: usize = size_of::<[u8; ((-1i8) as u8) as usize]>();",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+        assert_eq!(values.resolve("BYTE"), Some(255));
+
+        let module = Parser::new("type Invalid = [u8; 3usize as u8];")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
+    fn named_array_length_operands_preserve_their_integer_type() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u16; (COUNT + 1) as usize]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "const COUNT: u8 = 3;",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        let module = Parser::new("const COUNT: u8 = 3; type Invalid = [u8; COUNT + 1];")
+            .parse_module::<2, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
+    fn named_signed_array_lengths_check_negation_before_casting() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u16; (-(COUNT + 1)) as usize]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "const COUNT: i8 = -5;",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        let module = Parser::new("const COUNT: u8 = 3; type Invalid = [u8; (-COUNT) as usize];")
+            .parse_module::<2, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
+    fn conditional_array_lengths_check_both_arms_and_wait_for_named_values() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u16; if WIDE { 4 } else { 2 }]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "const WIDE: bool = true;",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        let module = Parser::new("type Invalid = [u8; if true { 4 } else { false }];")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
+    fn array_length_blocks_evaluate_discarded_expressions_and_type_the_tail() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u16; const { 1 + 1; if WIDE { 4 } else { 2 } }]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "const WIDE: bool = true;",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        for source in [
+            "type Invalid = [u8; const { 1 / 0; 4 }];",
+            "type Invalid = [u8; const { 4u8 }];",
+            "type Invalid = [u8; const { let _unused = 1 / 0; 4 }];",
+        ] {
+            let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+            let error = analyze_constants::<1, 12, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+        }
+    }
+
+    #[test]
+    fn array_length_literal_casts_preserve_character_values_and_byte_width() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u8; ('\\u{1234}' as u8) as usize]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "const BYTE: usize = size_of::<[u8; (b'\\x06' + 2) as usize]>();",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(52));
+        assert_eq!(values.resolve("BYTE"), Some(8));
+
+        for source in ["type Invalid = [u8; 'A'];", "type Invalid = [u8; b'A'];"] {
+            let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+            let error = analyze_constants::<1, 12, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+        }
+    }
+
+    #[test]
+    fn array_length_cast_targets_resolve_integer_aliases() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u16; (259u16 as Narrow) as self::Len]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "type Narrow = u8; type Count = usize; use self::Count as Len;",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 12, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(6));
+
+        let module = Parser::new("type Narrow = u8; type Invalid = [u8; 3usize as Narrow];")
+            .parse_module::<2, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
+    fn declared_array_lengths_can_query_scalar_layouts() {
+        let module = Parser::new(concat!(
+            "use core::mem::{align_of as align, size_of as size}; ",
+            "type Items = [u16; self::align::<Word>() + size::<()>()]; ",
+            "const SIZE: usize = size_of::<Items>(); type Word = u32;",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 24, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        for source in [
+            "type Bad = [u8; if true { 3 } else { align_of::<str>() }];",
+            "type Bad = [u8; core::mem::size_of::<Bad>()];",
+            "struct core; type Bad = [u8; core::mem::size_of::<u32>()];",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let error = analyze_constants::<1, 24, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget, "{source}");
+        }
+    }
+
+    #[test]
     fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
         let module = Parser::new(concat!(
             "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",
