@@ -2,6 +2,10 @@
 #![cfg_attr(not(test), no_main)]
 #![cfg_attr(test, allow(dead_code))]
 
+#[cfg(target_os = "windows")]
+#[path = "../../task_package.rs"]
+mod task_package;
+
 // A recovered component startup holds several bounded admission and
 // capability tables at once. Reserve an 8 MiB stack for the hosted runner,
 // matching the Linux test host limit instead of the 1 MiB PE default.
@@ -45,7 +49,7 @@ use mrml_kernel::{
     GpuQueueIdentity, GpuQueueReceiver, GpuResourceResponse, GpuResourceResponseSender,
     GpuSharedQueueLayout, GpuVmmQueueBridge, GuestMemory, HypercallRouter, InterruptPolicy,
     IsolationAdmissionTable, IsolationApplicationBackend, IsolationApplicationSpec, IsolationMode,
-    IsolationPlacement, IsolationUnavailableReason, MAX_APPLICATION_IMAGE_BYTES,
+    IsolationPlacement, IsolationUnavailableReason,
     MAX_COMPONENT_IMAGE_REGIONS, MemoryPoolTable, MicrovmPageProjectionKind,
     MicrovmProjectionDescriptor, MicrovmProjectionKind, MicrovmProjectionPlan,
     MicrovmProjectionRequirements, ObjectId, PAGE_SIZE, PreparedMicrovmApplicationBackend,
@@ -2092,6 +2096,10 @@ fn read_kernel_package(
 fn application_main() -> Result<()> {
     let total_started = Instant::now();
     let arguments = mrml_runtime::command_arguments();
+    if task_package::verify_request(&arguments)? {
+        return Ok(());
+    }
+    let (arguments, package_input) = task_package::application_input(&arguments)?;
     if arguments.len() == 3 && arguments[1] == "--export-cuda-bundle" {
         #[cfg(feature = "cuda")]
         {
@@ -2232,7 +2240,7 @@ fn application_main() -> Result<()> {
         && !smp_periodic_balance_mode
     {
         return Err(anyhow!(
-            "usage: mrml-whp-run KERNEL.mrp PACKAGE.public KERNEL.public MINIMUM_VERSION MODE [SYSTEM.mrs SYSTEM_RELEASE.public | ARTIFACT.signed ARTIFACT.public ARTIFACT_MINIMUM_VERSION | CONSUMER.signed CONSUMER.public CONSUMER_MINIMUM PROVIDER.signed PROVIDER.public PROVIDER_MINIMUM GENERAL_SYSTEM.mrs GENERAL_SYSTEM.public]\n       MODE component-release-inputs writes GENERATION.bin CATALOG.bin RUNTIME.bin in the final three positions after verifying the same component inputs\n       mrml-whp-run --verify-boot-artifacts KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public\n       mrml-whp-run --export-cuda-bundle OUTPUT.ptx\n       mrml-whp-run --guest-cet\n       MODE application-aslr-probe requires a relocatable signed application"
+            "usage: mrml-whp-run KERNEL.mrp PACKAGE.public KERNEL.public MINIMUM_VERSION MODE [SYSTEM.mrs SYSTEM_RELEASE.public | ARTIFACT.signed ARTIFACT.public ARTIFACT_MINIMUM_VERSION | CONSUMER.signed CONSUMER.public CONSUMER_MINIMUM PROVIDER.signed PROVIDER.public PROVIDER_MINIMUM GENERAL_SYSTEM.mrs GENERAL_SYSTEM.public]\n       MODE component-release-inputs writes GENERATION.bin CATALOG.bin RUNTIME.bin in the final three positions after verifying the same component inputs\n       mrml-whp-run --verify-boot-artifacts KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public\n       mrml-whp-run --export-cuda-bundle OUTPUT.ptx\n       mrml-whp-run --guest-cet\n       MODE application-aslr-probe requires a relocatable signed application\n       Application modes accept APP.mrp with the suffix --application-package PACKAGE_ROOT PACKAGE_MINIMUM PURPOSE\n       mrml-whp-run --verify-task-package ROLE ID PURPOSE PACKAGE PACKAGE_ROOT PACKAGE_MINIMUM IMAGE_ROOT IMAGE_MINIMUM"
         ));
     }
     let minimum_version = arguments[4]
@@ -2312,46 +2320,13 @@ fn application_main() -> Result<()> {
             ));
         }
     }
-    let application_bundle = if application_mode {
-        Some(mrml_runtime::read_file_bounded(
-            &arguments[6],
-            SIGNED_ARTIFACT_OVERHEAD_BYTES + MAX_APPLICATION_IMAGE_BYTES as usize,
-        )?)
-    } else {
-        None
-    };
-    let application_public = if application_mode {
-        let public = mrml_runtime::read_file_bounded(&arguments[7], LAMPORT_PUBLIC_KEY_BYTES)?;
-        if public.len() != LAMPORT_PUBLIC_KEY_BYTES {
-            return Err(anyhow!("invalid application public-key length"));
-        }
-        Some(public)
-    } else {
-        None
-    };
-    let application_executable = match (&application_bundle, &application_public) {
-        (Some(bundle), Some(public)) => {
-            let minimum = arguments[8]
-                .parse::<u64>()
-                .ok()
-                .filter(|version| *version != 0)
-                .ok_or_else(|| anyhow!("application minimum version must be nonzero"))?;
-            let root = TrustRoot::new(
-                ArtifactKind::ApplicationImage,
-                Sha3_512::digest(public),
-                minimum,
-            );
-            let signed = SignedArtifact::decode(bundle)
-                .map_err(|_| anyhow!("invalid signed application bundle"))?;
-            Some(
-                signed
-                    .verify_executable(&root, ArtifactKind::ApplicationImage)
-                    .map_err(|_| anyhow!("application signature or PE policy rejected"))?,
-            )
-        }
-        (None, None) => None,
-        _ => return Err(anyhow!("incomplete application verification inputs")),
-    };
+    let application_bundle = application_package_id
+        .map(|id| task_package::application_bundle(&arguments[6], id, package_input))
+        .transpose()?;
+    let application_executable = application_bundle
+        .as_ref()
+        .map(|bundle| task_package::application_image(bundle, &arguments[7], &arguments[8]))
+        .transpose()?;
     let provider_bundle = if component_service_mode {
         Some(mrml_runtime::read_file_bounded(
             &arguments[9],
