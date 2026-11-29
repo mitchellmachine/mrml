@@ -3180,6 +3180,29 @@ mod tests {
     }
 
     #[test]
+    fn declared_array_lengths_can_query_scalar_layouts() {
+        let module = Parser::new(concat!(
+            "use core::mem::{align_of as align, size_of as size}; ",
+            "type Items = [u16; self::align::<Word>() + size::<()>()]; ",
+            "const SIZE: usize = size_of::<Items>(); type Word = u32;",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 24, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        for source in [
+            "type Bad = [u8; if true { 3 } else { align_of::<str>() }];",
+            "type Bad = [u8; core::mem::size_of::<Bad>()];",
+            "struct core; type Bad = [u8; core::mem::size_of::<u32>()];",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let error = analyze_constants::<1, 24, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget, "{source}");
+        }
+    }
+
+    #[test]
     fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
         let module = Parser::new(concat!(
             "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",
