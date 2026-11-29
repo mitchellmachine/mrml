@@ -12,6 +12,30 @@ die() {
     return 1 2>/dev/null || exit 1
 }
 
+
+# Oracle 5 is installed and signature-checked separately; do not bootstrap
+# rustup on a standalone host. Hosted CI's upstream fallback remains Oracle 4.
+if [ -n "${MRML_ORACLE5_ROOT:-}" ]; then
+    case "$MRML_ORACLE5_ROOT" in /*) ;; *) die "Oracle 5 prefix must be absolute" ;; esac
+    oracle_rustc="$MRML_ORACLE5_ROOT/bin/rustc"
+    [ -x "$oracle_rustc" ] && [ -x "$MRML_ORACLE5_ROOT/bin/cargo" ] ||
+        die "Oracle 5 rustc and cargo must be installed in the selected prefix"
+    oracle_identity=$("$oracle_rustc" -Vv) || die "could not identify Oracle 5"
+    printf '%s\n' "$oracle_identity" | grep -Fxq 'commit-hash: df75c16c97e310baa8accd9e056daa44cc2450c2' ||
+        die "wrong Oracle 5 source commit"
+    printf '%s\n' "$oracle_identity" | grep -Fxq 'host: x86_64-unknown-linux-gnu' ||
+        die "wrong Oracle 5 host"
+    export PATH="$MRML_ORACLE5_ROOT/bin:$PATH"
+    if [ -n "${GITHUB_PATH:-}" ]; then
+        printf '%s\n' "$MRML_ORACLE5_ROOT/bin" >>"$GITHUB_PATH"
+    fi
+    if [ -n "${GITHUB_ENV:-}" ]; then
+        printf 'MRML_ORACLE5_ROOT=%s\n' "$MRML_ORACLE5_ROOT" >>"$GITHUB_ENV"
+    fi
+    printf 'MRML standalone Oracle 5 ready\n'
+    return 0 2>/dev/null || exit 0
+fi
+
 export PATH="$HOME/.cargo/bin:$PATH"
 if ! command -v rustup >/dev/null 2>&1; then
     [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] ||
@@ -59,8 +83,7 @@ while IFS= read -r target; do
     fi
 done < <(read_toml_array targets)
 
-# Bash glob expansion is portable to macOS; BSD find lacks -printf.
-oracle_file=$(printf '%s\n' "$repo_root"/docs/compiler/oracles/ORACLE-*.md | LC_ALL=C sort | tail -n 1)
+oracle_file="$repo_root/docs/compiler/oracles/ORACLE-0004.md"
 [ -f "$oracle_file" ] || die "no oracle record found"
 expected_commit=$(sed -n -E 's/^- full commit: `([0-9a-f]{40})`[[:space:]]*$/\1/p' "$oracle_file")
 [ -n "$expected_commit" ] || die "could not read the full commit from $oracle_file"

@@ -41,17 +41,14 @@ amendment instead of bypassing the rule.
 
 ## Toolchain and test-platform forks
 
-- **Rust:** Use the pinned upstream nightly in
-  [rust-toolchain.toml](../../rust-toolchain.toml) for ordinary work.
-  The [rustc fork](https://github.com/mitchellmachine/rustc-cet) is a separate
-  hardening and toolchain-validation effort, not MRML's own compiler.
-  The published [Oracle 6](https://github.com/mitchellmachine/rustc-cet/releases/tag/oracle-6)
-  and the signed [follow-up candidate source](https://github.com/mitchellmachine/rustc-cet/commit/df75c16c97e310baa8accd9e056daa44cc2450c2)
-  are different revisions. The follow-up preserves Linux ELF IBT and
-  shadow-stack markers with compatible link inputs, adds packaged AMD64 UEFI
-  libraries, and passes a full-standard-library KCFI test. Use it only in an
-  isolated toolchain for targeted checks. Record its exact source and hashes;
-  report linked metadata, process activation, and guest boot separately.
+- **Rust:** Use [standalone Oracle 5](../compiler/oracles/ORACLE-0005.md)
+  for MRML development on Windows and Linux. It comes from the
+  [rustc fork](https://github.com/mitchellmachine/rustc-cet), not MRML's own
+  experimental compiler. Set `MRML_ORACLE5_ROOT` to the verified installation;
+  the build tool and differential tests reject any other compiler identity.
+  Hosted CI retains the upstream Oracle 4 fallback in
+  [rust-toolchain.toml](../../rust-toolchain.toml). Record linked CET metadata,
+  process activation, and guest boot as separate observations.
 - **Windows QEMU (WHPX):** Use the [patched fork](https://github.com/mitchellmachine/qemu-cet)
   ([development prerelease](https://github.com/mitchellmachine/qemu-cet/releases/tag/v11.1.0-cet-dev.1)) when reproducing
   the affected stock OVMF boot on Windows. It avoids a redundant write

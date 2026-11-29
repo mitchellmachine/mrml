@@ -17,7 +17,7 @@ docs/compiler/probes/static_tls.rs	1	0	0	0	0	1	Oracle static TLS probe requires 
 docs/compiler/probes/thin_archive_entry.rs	1	0	0	1	0	1	Oracle thin-archive entry probe requires one external function call boundary; count growth remains blocked.
 docs/compiler/probes/thin_archive_helper.rs	1	0	0	1	0	1	Oracle thin-archive helper probe requires one external function call boundary; count growth remains blocked.
 docs/compiler/probes/windows_core_consumer.rs	1	0	0	0	0	1	Oracle Windows core consumer probe requires one intrinsic termination boundary; count growth remains blocked.
-packages/compiler/core/tests/semantic_execution.rs	390	11	0	62	0	390	Baseline-admitted compiler oracle execution boundary; exact count growth remains blocked pending focused file-level invariant review.
+packages/compiler/core/tests/semantic_execution.rs	397	11	0	64	0	390	Existing compiler oracle execution boundary plus one Windows test-child observer; it reads only the active fixture text on the owning thread and terminates only on an observed in-range UD2. No new undocumented blocks or production boundaries.
 packages/experiments/mrml-vbs-enclave/src/lib.rs	37	0	4	6	0	10	Baseline-admitted low-level repository boundary; count growth is blocked pending focused file-level invariant review.
 packages/gpu/tensor/cuda_ptx/kernels.rs	1	37	0	28	0	1	Baseline-admitted accelerator, media, or GPU ABI boundary; count growth is blocked pending focused file-level invariant review.
 packages/gpu/tensor/src/cuda.rs	86	36	8	29	0	86	Baseline-admitted accelerator, media, or GPU ABI boundary; count growth is blocked pending focused file-level invariant review.
