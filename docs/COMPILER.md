@@ -146,6 +146,9 @@ declarations and implementations. Predicates that depend on a generic
 parameter are checked when selecting the implementation. Impl admission also
 checks inherited trait requirements that are concrete after substituting
 `Self` and the implemented trait arguments, including in generic impls.
+For an unconditional generic impl, the compiler also proves inherited
+requirements on its abstract types by assigning a distinct rigid type to
+each generic parameter and checking the resulting trait goal.
 Within implementation predicates, `Self`
 resolves to the implementing type, including in trait arguments and
 associated type bindings. The same substitution applies to trait arguments

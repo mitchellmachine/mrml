@@ -1649,17 +1649,23 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 || (implementation.generic_parameter_count() != 0
                     && !declaration.supertraits().is_empty())
             {
-                table
-                    .check_concrete_declaration_requirements(id, implementation.trait_name_span)?;
+                let prove_abstract = implementation.generic_parameter_count() != 0
+                    && implementation.where_predicate_count() == 0;
+                table.check_declaration_requirements(
+                    id,
+                    implementation.trait_name_span,
+                    prove_abstract,
+                )?;
             }
         }
         Ok(table)
     }
 
-    fn check_concrete_declaration_requirements(
+    fn check_declaration_requirements(
         &self,
         implementation: GenericTraitImplementationId,
         span: Span,
+        prove_abstract: bool,
     ) -> Result<(), SourceTraitImplementationError> {
         let clause = self
             .generic_implementations
@@ -1674,6 +1680,27 @@ impl<'source> SourceTraitImplementationTable<'source> {
             kind: SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
             span,
         };
+        if prove_abstract {
+            let universe = TraitUniverseIndex::ROOT.next().map_err(goal_error)?;
+            let goal = clause
+                .instantiate_rigid(universe)
+                .map_err(goal_error)?
+                .consequence;
+            let solution = solve_rigid_trait_goal_with_projection_environment(
+                &self.implementations,
+                &self.generic_implementations,
+                &TraitWhereClauseDatabase::EMPTY,
+                &self.associated_types,
+                &self.generic_associated_types,
+                goal,
+            )
+            .map_err(goal_error)?;
+            return if solution == TraitProofSolution::Proven {
+                Ok(())
+            } else {
+                Err(unsatisfied)
+            };
+        }
         for premise in clause.premises().iter().flatten() {
             let Some(goal) = instantiate_concrete_bound_goal(*premise).map_err(goal_error)? else {
                 continue;

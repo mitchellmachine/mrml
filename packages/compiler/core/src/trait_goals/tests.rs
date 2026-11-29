@@ -467,6 +467,40 @@ mod tests {
     }
 
     #[test]
+    fn unconditional_generic_implementations_prove_abstract_inherited_bounds() {
+        let source = concat!(
+            "trait Gate<Input> {} trait Mark<T>: Gate<T> {} ",
+            "impl<T> Mark<T> for T {} ",
+            "impl<T> Gate<T> for T {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for wrong in [
+            source.replace("impl<T> Gate<T> for T {}", "impl Gate<u8> for u8 {}"),
+            source.replace("impl<T> Mark<T> for T {}", "impl<S,T> Mark<T> for S {}"),
+        ] {
+            let module = Parser::new(&wrong).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
+            );
+            assert_eq!(&wrong[error.span.start..error.span.end], "Mark");
+        }
+
+        let conditional = concat!(
+            "trait Gate<Input> {} trait Mark<T>: Gate<T> {} ",
+            "impl<T: Gate<T>> Mark<T> for T {}",
+        );
+        let module = Parser::new(conditional).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+    }
+
+    #[test]
     fn generic_implementations_check_inherited_concrete_bounds_at_admission() {
         let source = concat!(
             "trait Gate<Input> { type Value; } ",
@@ -1202,14 +1236,10 @@ mod tests {
         let missing = generic.replace("impl<T> Parent<T> for T {} ", "");
         let module = Parser::new(&missing).parse_module::<10, 1>().unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
-        let implementations =
-            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
         assert_eq!(
-            implementations
-                .prove_module(&module, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::Unsatisfied
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
         );
 
         let projection = concat!(
@@ -1227,14 +1257,10 @@ mod tests {
         let mismatch = projection.replace("type Output = T", "type Output = u8");
         let module = Parser::new(&mismatch).parse_module::<10, 1>().unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
-        let implementations =
-            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
         assert_eq!(
-            implementations
-                .prove_module(&module, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::Unsatisfied
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
         );
 
         let exact = concat!(
@@ -1321,14 +1347,10 @@ mod tests {
         let missing = source.replace("impl<T> Visible for T {} ", "");
         let module = Parser::new(&missing).parse_module::<10, 1>().unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
-        let implementations =
-            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
         assert_eq!(
-            implementations
-                .prove_module(&module, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::Unsatisfied
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
         );
 
         let duplicate = Parser::new(concat!(
@@ -1428,7 +1450,7 @@ mod tests {
     fn proves_inherited_source_supertrait_premises() {
         let satisfied = concat!(
             "trait Parent {} trait Child<Input>: Parent {} ",
-            "impl Parent for u32 {} impl<T> Child<T> for T {} ",
+            "impl Parent for u32 {} impl<T: Parent> Child<T> for T {} ",
             "fn check() where u32: Child<u32> {}"
         );
         let module = Parser::new(satisfied).parse_module::<10, 1>().unwrap();
@@ -1463,7 +1485,7 @@ mod tests {
         implementations.prove_module(&module, &traits).unwrap();
 
         let duplicate_explicit = satisfied.replace(
-            "impl<T> Child<T> for T {}",
+            "impl<T: Parent> Child<T> for T {}",
             "impl<T> Child<T> for T where T: Parent {}",
         );
         let module = Parser::new(&duplicate_explicit)
