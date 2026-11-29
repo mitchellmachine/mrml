@@ -57,6 +57,18 @@ and [placement rules](docs/ISOLATION_PLACEMENT.md).
 
 **2026-11-28 UTC · source commit [ec1bd7c71f3b5f2d749ba0af17e4d404da5e7ca7](https://github.com/mitchellmachine/mrml/commit/ec1bd7c71f3b5f2d749ba0af17e4d404da5e7ca7).** QEMU verified a signed desktop microVM's terminal echo on emulated VGA, including a separate test with emulated keyboard events. The [Chromebook candidate](docs/platform/UEFI_BOOT_MANAGEMENT.md#dragonair-desktop-scanout-check) uses synthetic input and has not run on the Chromebook. The two xHCI admission routes, five input decoders, and emulated USB write are separate checks; none proves physical input or storage.
 
+### Security snapshot
+
+![Gigakernel security layers: owner-controlled boot, signed microVM admission, memory protections, control-flow hardening, affected-CPU mitigations, and the remaining DMA ownership gate](docs/images/gigakernel-security-2026-11-29.svg)
+
+**2026-11-29 UTC · GitHub baseline [fe55ba651ad6a1f92191e47956ebd861595b2442](https://github.com/mitchellmachine/mrml/commit/fe55ba651ad6a1f92191e47956ebd861595b2442).** The architecture image above remains a historical snapshot. This companion diagram also labels results from separate development fixtures, not features shipped by that baseline:
+
+- **Memory and isolation:** Cold QEMU boots placed the same signed kernel at different virtual bases. The same signed service ran at two selected bases on Windows WHP and Linux KVM, with write/execute separation, an unmapped stack guard, and clean retirement. Service relocation is not production ASLR; trusted seed transfer and normal supervisor admission are still pending.
+- **Control flow and CPU mitigations:** IBT landing-target checks and an experimental PE32+ KCFI fixture are not production kernel CET or KCFI enforcement. Hosted Intel and AMD checks cover selected affected CPU cases. Live eIBRS and IBPB enforcement across trust domains is still pending.
+- **Device and boot boundary:** Strict boot fails closed when it cannot establish DMA coverage and exclusive ownership. The full authenticated service startup has not been verified, and hosted tests are not proof of isolation from the host.
+
+See the [security model](docs/SECURITY.md) for trust assumptions and the [Gigakernel guide](docs/gigakernel.md) for evidence and limits.
+
 ## Software for Windows and Linux
 
 You can run parts of MRML directly on x86-64 Windows and Linux without

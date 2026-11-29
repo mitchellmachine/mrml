@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="865" viewBox="0 0 960 865" role="img" aria-labelledby="title description">
+  <title id="title">MRML Gigakernel security layers</title>
+  <desc id="description">Dated evidence snapshot. Owner-controlled boot policy authenticates the system before the Gigakernel can admit signed workloads to isolated microVMs. Virtual-machine tests exercise boot policy, service isolation, address placement and retirement. Control-flow hardening and affected-CPU mitigations have partial evidence. Live DMA ownership and the normal strict boot of all services remain unverified. Hosted tests do not establish security against the host.</desc>
+  <defs>
+    <style>
+      text { font-family: system-ui, sans-serif; fill: #f2f7ff; }
+      .eyebrow { font-size: 14px; font-weight: 700; letter-spacing: 2px; fill: #91ddff; }
+      .heading { font-size: 40px; font-weight: 750; }
+      .label { font-size: 23px; font-weight: 700; }
+      .tag { font-size: 12px; font-weight: 750; letter-spacing: 1.15px; }
+      .focus { font-size: 15px; font-weight: 620; fill: #e4eefb; }
+      .body { font-size: 15px; fill: #becde0; }
+      .mono { font-family: monospace; font-size: 14px; fill: #becde0; }
+      .card { fill: #17253a; stroke: #334a65; }
+      .tested { fill: #91ddff; }
+      .partial { fill: #e2c2ff; }
+      .blocked { fill: #ffce8e; }
+      .rail { fill: none; stroke-width: 3; stroke-linecap: round; }
+      .rail.tested { stroke: #91ddff; }
+      .rail.partial { stroke: #e2c2ff; }
+      .rail.blocked { stroke: #ffce8e; }
+    </style>
+  </defs>
+
+  <rect width="960" height="865" rx="20" fill="#101927"/>
+  <text x="28" y="38" class="eyebrow">MRML / X86-64 / SECURITY SNAPSHOT</text>
+  <text x="28" y="84" class="heading">Gigakernel security layers</text>
+  <text x="28" y="112" class="body">29 Nov 2026 UTC &#x2022; GitHub baseline <tspan class="mono">fe55ba65</tspan> &#x2022; Separate development checks labeled in the README</text>
+
+  <rect x="28" y="141" width="904" height="81" rx="13" fill="#112c42" stroke="#49758e"/>
+  <text x="48" y="169" class="tag tested">TRUST FLOW</text>
+  <text x="48" y="201" class="focus">Owner-selected boot policy</text>
+  <path d="M267 195 h43 m-6-6 6 6-6 6" fill="none" stroke="#91ddff" stroke-width="2"/>
+  <text x="335" y="201" class="focus">Gigakernel admission &amp; enforcement</text>
+  <path d="M644 195 h43 m-6-6 6 6-6 6" fill="none" stroke="#91ddff" stroke-width="2"/>
+  <text x="712" y="201" class="focus">Isolated service microVMs</text>
+
+  <g transform="translate(28 247)">
+    <rect width="442" height="142" rx="13" class="card"/>
+    <path d="M0 14 V128" class="tested rail"/>
+    <text x="18" y="28" class="tested tag">01 / POLICY + VM EVIDENCE</text>
+    <text x="18" y="58" class="label">Boot &amp; owner trust</text>
+    <text x="18" y="82" class="focus">Secure Boot · TPM measurements · rollback floor</text>
+    <text x="18" y="108" class="body">Enrolled OVMF exercised the boot-policy gates.</text>
+    <text x="18" y="127" class="body">A signed image alone never authorizes a workload.</text>
+  </g>
+  <g transform="translate(490 247)">
+    <rect width="442" height="142" rx="13" class="card"/>
+    <path d="M0 14 V128" class="tested rail"/>
+    <text x="18" y="28" class="tested tag">02 / SIGNED GUEST TESTS</text>
+    <text x="18" y="58" class="label">Isolation &amp; authority</text>
+    <text x="18" y="82" class="focus">Hardware microVMs · scoped capabilities</text>
+    <text x="18" y="108" class="body">WHP and KVM exercised signed service execution</text>
+    <text x="18" y="127" class="body">and resource revocation on clean retirement.</text>
+  </g>
+  <g transform="translate(28 407)">
+    <rect width="442" height="142" rx="13" class="card"/>
+    <path d="M0 14 V128" class="tested rail"/>
+    <text x="18" y="28" class="tested tag">03 / CONTROLLED VM TESTS</text>
+    <text x="18" y="58" class="label">Memory &amp; placement</text>
+    <text x="18" y="82" class="focus">Write or execute · stack guards · address randomization</text>
+    <text x="18" y="108" class="body">KASLR moved the signed kernel across cold QEMU boots.</text>
+    <text x="18" y="127" class="body">Service relocation passed at two bases on WHP and KVM.</text>
+  </g>
+  <g transform="translate(490 407)">
+    <rect width="442" height="142" rx="13" class="card"/>
+    <path d="M0 14 V128" class="partial rail"/>
+    <text x="18" y="28" class="partial tag">04 / EXPERIMENTAL</text>
+    <text x="18" y="58" class="label">Control-flow integrity</text>
+    <text x="18" y="82" class="focus">CET indirect branch tracking · shadow stacks · KCFI</text>
+    <text x="18" y="108" class="body">IBT target checks and a PE32+ KCFI fixture exist.</text>
+    <text x="18" y="127" class="body">Full kernel enforcement is not established.</text>
+  </g>
+  <g transform="translate(28 567)">
+    <rect width="442" height="142" rx="13" class="card"/>
+    <path d="M0 14 V128" class="partial rail"/>
+    <text x="18" y="28" class="partial tag">05 / HOSTED TESTS</text>
+    <text x="18" y="58" class="label">CPU mitigations</text>
+    <text x="18" y="82" class="focus">x86-64 · Intel and AMD · affected CPUs only</text>
+    <text x="18" y="108" class="body">Coverage depends on CPU identity and microcode.</text>
+    <text x="18" y="127" class="body">Live eIBRS and IBPB across domains are pending.</text>
+  </g>
+  <g transform="translate(490 567)">
+    <rect width="442" height="142" rx="13" class="card"/>
+    <path d="M0 14 V128" class="blocked rail"/>
+    <text x="18" y="28" class="blocked tag">06 / STRICT BOOT GATE</text>
+    <text x="18" y="58" class="label">Device containment</text>
+    <text x="18" y="82" class="focus">IOMMU · DMA coverage · ownership transfer</text>
+    <text x="18" y="108" class="body">Inventory checks can reject unsafe topology.</text>
+    <text x="18" y="127" class="body">Exclusive live DMA ownership remains unproven.</text>
+  </g>
+
+  <rect x="28" y="728" width="904" height="108" rx="13" fill="#212638" stroke="#745f4b"/>
+  <text x="48" y="759" class="tag blocked">EVIDENCE BOUNDARY</text>
+  <text x="48" y="787" class="body">Strict Total MicroVM isolation is the only ordinary workload mode. There is no native fallback.</text>
+  <text x="48" y="811" class="body">Normal strict boot of all services is not yet verified. Hosted tests do not establish security against the host.</text>
+</svg>
