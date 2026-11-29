@@ -4,6 +4,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod compute;
 pub mod guest_service;
 pub mod render_queue;
 pub mod task_projection;
@@ -22,6 +23,7 @@ pub enum Error {
     Limit,
     LengthMismatch,
     InvalidImage,
+    InvalidOperand,
     Raster(FramebufferError),
 }
 
@@ -143,13 +145,15 @@ impl<'a> ImageMut<'a> {
 /// internal backend operation, not a general shader loader or a graph opcode.
 pub fn increment_u32(source: &[u32], target: &mut [u32]) -> Result<(), Error> {
     check_count(source.len(), MAX_INVOCATIONS)?;
-    if source.len() != target.len() {
-        return Err(Error::LengthMismatch);
-    }
-    for (input, output) in source.iter().zip(target) {
-        *output = input.wrapping_add(1);
-    }
-    Ok(())
+    use compute::{WordOp, WordProgram};
+    let ops = [WordOp::Input, WordOp::Constant(1), WordOp::Add(0, 1)];
+    WordProgram::new(&ops)?.dispatch(
+        [source.len() as u32, 1, 1],
+        [1; 3],
+        source,
+        target,
+        MAX_INVOCATIONS * ops.len(),
+    )
 }
 
 #[cfg(test)]

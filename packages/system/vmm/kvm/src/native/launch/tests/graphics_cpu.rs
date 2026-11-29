@@ -99,6 +99,10 @@ fn check_reference(image: &[u8], signed: &[u8], root: TrustRoot) {
         2,
         42,
         0,
+        14,
+        1,
+        0xffff_fffc,
+        49,
         u32::from_le_bytes(*b"DONE"),
     ];
     for value in expected {

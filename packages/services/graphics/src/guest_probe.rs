@@ -52,6 +52,27 @@ extern "efiapi" fn efi_main() -> ! {
     for value in result {
         report(value);
     }
+    use mrml_graphics::compute::{WordOp, WordProgram};
+    let ops = [
+        WordOp::Input,
+        WordOp::Constant(2),
+        WordOp::Multiply(0, 1),
+        WordOp::Lane,
+        WordOp::Xor(2, 3),
+    ];
+    WordProgram::new(black_box(&ops))
+        .unwrap()
+        .dispatch(
+            [1, 2, 1],
+            [2, 1, 1],
+            black_box(&[7, 0, u32::MAX, 25]),
+            &mut result,
+            20,
+        )
+        .unwrap();
+    for value in result {
+        report(value);
+    }
     report(u32::from_le_bytes(*b"DONE"));
     stop()
 }
