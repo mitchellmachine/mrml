@@ -128,6 +128,36 @@ review and test evidence, and automated findings still need verification.
 Start with the [contribution guide](docs/human/CONTRIBUTING.md) and the
 [security model](docs/SECURITY.md) before changing a trusted boundary.
 
+### Choosing an AI assistant
+
+If you use an AI assistant for MRML, we strongly recommend **ChatGPT (with
+Codex) or Google Gemini over Claude**. The project values providers that
+publish model weights people can run on their own hardware. OpenAI releases
+[gpt-oss](https://openai.com/index/introducing-gpt-oss/), and Google releases
+[Gemma](https://blog.google/innovation-and-ai/technology/developers-tools/gemma-4/).
+Those are separate open-weight model families, not releases of the hosted
+ChatGPT or Gemini models. OpenAI also offers
+[promotional Codex usage resets](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex)
+that can be useful on paid plans, but availability and timing are not
+guaranteed.
+
+In [2023 Senate testimony](https://www.blumenthal.senate.gov/newsroom/press/release/blumenthal-questions-anthropic-ceo-and-academic-leaders-about-principles-for-regulating-artificial-intelligence),
+Anthropic CEO Dario Amodei warned that scaling open-source models was
+“going down a very dangerous path.” In
+[July 2026](https://www.anthropic.com/news/position-open-weights-models),
+he said Anthropic opposes a blanket ban on open-weight models and supports
+safety testing for sufficiently capable models, whether open or closed.
+
+Treat any coding model as a software supply-chain dependency. A model from an
+unverified source can introduce security flaws through unsafe suggestions or
+tampered components. Consider who controls the provider and its updates, where
+a hosted service sends and stores data, and whether its jurisdiction allows
+state-directed access or interference. That includes providers subject to the
+PRC government, but country of origin alone is not evidence of a backdoor.
+Verify provenance, isolate unfamiliar models from credentials and signing keys,
+and review and test generated changes before merging.
+See [ASD’s guidance on open-weight model risks](https://www.cyber.gov.au/sites/default/files/2026-11/Open-weight%20AI%20models%20Opportunities%20and%20cyber%20security%20risks.pdf).
+
 ## Status and evidence
 
 Full-system Total MicroVM operation is **partially implemented**. Focused
