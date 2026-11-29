@@ -5942,8 +5942,11 @@ impl<'source> Parser<'source> {
         Ok(identifier)
     }
 
-    fn use_alias(&mut self, core_memory: bool) -> Result<UseAlias<'source>, ParseError> {
-        let target = self.use_identifier()?;
+    fn use_alias(
+        &mut self,
+        target: Token<'source>,
+        core_memory: bool,
+    ) -> Result<UseAlias<'source>, ParseError> {
         let layout = if core_memory {
             crate::expression::LayoutNames::from_import(target.text)
                 .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, Some(target)))?
@@ -5972,25 +5975,39 @@ impl<'source> Parser<'source> {
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     ) -> Result<(), ParseError> {
         let absolute = self.take_text("::")?.is_some();
-        let root = self.take()?;
-        let root_name = root.map(|token| token.identifier().unwrap_or(token).text);
-        let core_memory = match (absolute, root_name) {
-            (_, Some("core")) => true,
-            (false, Some("self" | "crate")) => false,
-            _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, root)),
+        let mut first_target = None;
+        let (core_memory, grouped) = if !absolute && self.take_text("{")?.is_some() {
+            (false, true)
+        } else {
+            let root = self.take()?;
+            if !absolute && self.peek()?.is_some_and(|token| token.text == "as") {
+                first_target = Some(
+                    root.and_then(Token::value_identifier)
+                        .filter(|target| target.text != "_")
+                        .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, root))?,
+                );
+                (false, false)
+            } else {
+                let root_name = root.map(|token| token.identifier().unwrap_or(token).text);
+                let core_memory = match (absolute, root_name) {
+                    (_, Some("core")) => true,
+                    (false, Some("self" | "crate")) => false,
+                    _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, root)),
+                };
+                self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+                if core_memory {
+                    let module_name = self.take()?.and_then(Token::identifier);
+                    if !module_name.is_some_and(|name| name.text == "mem") {
+                        return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
+                    }
+                    self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+                    if !absolute && let Some(root) = root {
+                        module.relative_core_layout_import.get_or_insert(root.span);
+                    }
+                }
+                (core_memory, self.take_text("{")?.is_some())
+            }
         };
-        self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-        if core_memory {
-            let module_name = self.take()?.and_then(Token::identifier);
-            if !module_name.is_some_and(|name| name.text == "mem") {
-                return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
-            }
-            self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-            if !absolute && let Some(root) = root {
-                module.relative_core_layout_import.get_or_insert(root.span);
-            }
-        }
-        let grouped = self.take_text("{")?.is_some();
         loop {
             if grouped && self.take_text("}")?.is_some() {
                 break;
@@ -5999,7 +6016,11 @@ impl<'source> Parser<'source> {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyItems, token));
             }
-            let alias = self.use_alias(core_memory)?;
+            let target = match first_target.take() {
+                Some(target) => target,
+                None => self.use_identifier()?,
+            };
+            let alias = self.use_alias(target, core_memory)?;
             module.items[module.item_count] = Some(Item::UseAlias(alias));
             module.item_count += 1;
             if !grouped || self.take_text("}")?.is_some() {

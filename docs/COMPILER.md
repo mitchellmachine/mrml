@@ -100,8 +100,9 @@ research.
 
 ## Single-module imports
 
-The experimental source pipeline supports private `use self::name as alias;`
-and `use crate::name as alias;` declarations for functions, constants,
+The experimental source pipeline supports private `use name as alias;`,
+`use self::name as alias;`, and `use crate::name as alias;` declarations for
+functions, constants,
 statics, type aliases, structs, enums, and traits in its flat module. Each import
 binds in the namespaces of its target. A type binding can share a name with a value
 binding, and duplicate definitions are checked within each namespace.
@@ -120,9 +121,10 @@ Tuple and unit struct imports also bind their constructor names. Imports produce
 no object symbols. Local aliases can target another import declared before
 or after them. Resolution is bounded by the item count and diagnoses cycles.
 Type imports that shadow primitive type names are outside the supported subset.
-A single-level group such as `use self::{BASE as seed, step as advance};`
-uses the same local alias rules. Each member counts toward the module item
-limit, and the group supports a trailing comma.
+A single-level group such as `use {BASE as seed, step as advance};` or
+`use self::{BASE as seed, step as advance};` uses the same local alias rules.
+Each member counts toward the module item limit, and the group supports a
+trailing comma.
 Private imports of `size_of`, `align_of`, and `offset_of` from `core::mem`
 can use an absolute or relative path, an optional alias, and a single-level group.
 The functions bind in the value namespace and take explicit type arguments.
