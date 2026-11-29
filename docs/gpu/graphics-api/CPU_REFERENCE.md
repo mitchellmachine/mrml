@@ -36,4 +36,34 @@ MRML_GRAPHICS_CPU_PROBE=target/mrml-native/mrml_native-x86_64-unknown-uefi/relea
 
 **One live probe passed.** The harness signs the image with a disposable fixture key, verifies it, prepares a device-free VM at the existing high-half guest address, and commits a Total-mode diagnostic route before entry. The host checks fourteen exact 32-bit values and a final halt. Two words carry the transfer result, eight words carry the two black/red/red/black rows, and four words carry [1, 2, 42, 0]. The harness retires the route after dropping the guest. The first launch attempt with the PE's preferred base failed at mapping, before guest entry. The passing fixture uses the established diagnostic relocation address. [Guest entry](../../../packages/services/graphics/src/guest_probe.rs) · [KVM test](../../../packages/system/vmm/kvm/src/native/launch/tests/graphics_cpu.rs)
 
-This is evidence of executing the CPU operations inside a signed diagnostic VM. The image writes results to a single intercepted test port with no device forwarding. The normal supervised graphics service, authenticated client submission, WHP parity, physical output, DMA/IOMMU behavior and hardware acceleration each need independent evidence. [Acceptance matrix](ACCEPTANCE.md)
+This is evidence of executing the CPU operations inside a signed diagnostic VM. The image writes results to a single intercepted test port with no device forwarding. The normal supervised graphics service, authenticated client submission, two-peer WHP transport, physical output, DMA/IOMMU behavior and hardware acceleration each need independent evidence. [Acceptance matrix](ACCEPTANCE.md)
+
+## Same signed image on WHP and nested KVM
+
+On 2026-11-29 the native WHP partition and nested KVM ran the same signed
+`VmImage` and independently supplied public root. The PE SHA-256 was
+`16aeac10cc2c107c99942e76a8ef82665041af4f979c58e389678342b009bbf3`,
+and the signed envelope SHA-256 was
+`98a7258b5ad53487ea31717a4c72f1bfaf40a1fe7b77b53335f39d3379920daf`.
+Each backend checked the fourteen data words and the final four-byte `DONE`
+marker before retiring the VM. In the first WHP attempt the data matched,
+but a final wait for a halt exit expired. The explicit completion marker
+makes success observable before teardown on both backends. KVM also checked
+the following halt. This exercises private CPU execution in one VM per backend.
+
+Build the native Graphics package, then use `mrml-sign keygen` with a fresh
+test key and `mrml-sign sign-bundle vm 1 IMAGE PRIVATE BUNDLE`. Set
+`MRML_GRAPHICS_CPU_PROBE`, `MRML_GRAPHICS_CPU_SIGNED` and
+`MRML_GRAPHICS_CPU_PUBLIC` to the PE, signed bundle and separate public key.
+The following commands passed from the checkout root.
+
+```text
+.\target\debug\mrml.exe test org.mrml.system.vmm-whp --target windows --release
+.\target\mrml-native\windows\release\mrml_whp_tests.exe --ignored --exact native::launch::tests::graphics_cpu::live_signed_cpu_reference --nocapture
+./target/linux-bootstrap/debug/mrml test org.mrml.system.vmm-kvm --target linux --release
+./target/mrml-native/linux/release/mrml_kvm_tests --ignored --exact native::launch::tests::graphics_cpu::live_packaged_cpu_reference --nocapture
+```
+
+WHP passed 29 default tests and the selected live reference check. KVM passed
+25 default tests and the selected live reference check. The independent
+[two-peer queue](GUEST_HANDOFF.md) result remains specific to nested KVM.

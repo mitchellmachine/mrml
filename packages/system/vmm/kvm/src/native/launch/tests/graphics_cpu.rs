@@ -18,10 +18,37 @@ fn live_signed_graphics_cpu_transfer_render_compute() {
     write_signed_fixture_bytes(&image, ArtifactKind::VmImage, &mut signed, 57);
     let public = &signed[SIGNED_ARTIFACT_HEADER_BYTES..][..LAMPORT_PUBLIC_KEY_BYTES];
     let root = TrustRoot::new(ArtifactKind::VmImage, Sha3_512::digest(public), 1);
-    let artifact = SignedArtifact::decode(&signed).unwrap();
+    check_reference(&image, &signed, root);
+}
+
+#[test]
+#[ignore = "requires live KVM and the separately signed CPU reference used for WHP parity"]
+fn live_packaged_cpu_reference() {
+    let read = |name, limit| {
+        let path =
+            mrml_runtime::environment_variable(name).expect("set the reference fixture paths");
+        mrml_runtime::read_file_bounded(path.as_str(), limit).unwrap()
+    };
+    let image = read("MRML_GRAPHICS_CPU_PROBE", 1024 * 1024);
+    let signed = read(
+        "MRML_GRAPHICS_CPU_SIGNED",
+        SIGNED_ARTIFACT_OVERHEAD_BYTES + 1024 * 1024,
+    );
+    let public = read("MRML_GRAPHICS_CPU_PUBLIC", LAMPORT_PUBLIC_KEY_BYTES);
+    assert_eq!(public.len(), LAMPORT_PUBLIC_KEY_BYTES);
+    check_reference(
+        &image,
+        &signed,
+        TrustRoot::new(ArtifactKind::VmImage, Sha3_512::digest(&public), 1),
+    );
+}
+
+fn check_reference(image: &[u8], signed: &[u8], root: TrustRoot) {
+    let artifact = SignedArtifact::decode(signed).unwrap();
     let executable = artifact
         .verify_executable(&root, ArtifactKind::VmImage)
         .unwrap();
+    assert_eq!(executable.artifact().digest(), &Sha3_512::digest(image));
     let layout = KvmLaunchLayout::new(
         0x10_0000,
         16,
@@ -72,6 +99,7 @@ fn live_signed_graphics_cpu_transfer_render_compute() {
         2,
         42,
         0,
+        u32::from_le_bytes(*b"DONE"),
     ];
     for value in expected {
         assert!(route.is_live_in(&admission));
