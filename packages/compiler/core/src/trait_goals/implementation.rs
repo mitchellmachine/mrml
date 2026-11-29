@@ -1474,14 +1474,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: source_value.name_span,
                     })?;
-                if let Some(projection) = projection {
-                    let uses_self = is_source_self_type(projection.self_type.text)
-                        || projection
-                            .trait_arguments()
-                            .iter()
-                            .flatten()
-                            .any(|argument| is_source_self_type(argument.text));
-                    projection_checks[value_index] = Some((source_value.value.span, uses_self));
+                if projection.is_some() {
+                    projection_checks[value_index] = Some(source_value.value.span);
                 }
             }
             for associated_id in declaration.associated_types().iter().flatten() {
@@ -1611,7 +1605,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     span: implementation.trait_name_span,
                 })?;
         }
-        table.check_source_associated_type_projections(&projection_checks)?;
+        table.check_source_associated_type_projections(&projection_checks, traits)?;
         let mut generic_implementation_index = 0u32;
         for item in module.items().iter().flatten() {
             let implementation = match item {
@@ -1757,26 +1751,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
             return Ok(true);
         }
         let assumptions = self.source_trait_assumptions(known_traits, known_projections, traits)?;
-        let environment = TraitProjectionEnvironment {
-            assumptions: Some(&assumptions),
-            exact_implementations: &self.implementations,
-            generic_implementations: &self.generic_implementations,
-            clauses: &TraitWhereClauseDatabase::EMPTY,
-            exact_values: &self.associated_types,
-            generic_values: &self.generic_associated_types,
-        };
+        let environment = self.rigid_projection_environment(&assumptions);
         for goal in required_traits.iter().flatten() {
-            let proof = solve_rigid_trait_goal_with_generics_inner(
-                environment.exact_implementations,
-                environment.generic_implementations,
-                environment.clauses,
-                Some(environment),
-                None,
-                *goal,
-                &mut [None; MAX_TRAIT_PROOF_DEPTH],
-                0,
-            )?;
-            if proof != TraitProofSolution::Proven {
+            if environment.prove_rigid_goal(*goal)? != TraitProofSolution::Proven {
                 return Ok(false);
             }
         }
@@ -1906,13 +1883,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
 
     fn check_source_associated_type_projections(
         &self,
-        projection_checks: &[Option<(Span, bool)>; MAX_TRAIT_ASSOCIATED_TYPE_VALUES],
+        projection_checks: &[Option<Span>; MAX_TRAIT_ASSOCIATED_TYPE_VALUES],
+        traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<(), SourceTraitImplementationError> {
         for (check, value) in projection_checks
             .iter()
             .zip(&self.generic_associated_types.values)
         {
-            let (Some((span, uses_self)), Some(value)) = (*check, *value) else {
+            let (Some(span), Some(value)) = (*check, *value) else {
                 continue;
             };
             let GenericTraitAssociatedTypeTerm::Projection(projection) = value.value else {
@@ -1929,22 +1907,16 @@ impl<'source> SourceTraitImplementationTable<'source> {
             let Some(goal) =
                 instantiate_concrete_bound_goal(projection.goal).map_err(goal_error)?
             else {
-                if uses_self {
-                    let owner = self
-                        .generic_implementations
-                        .find(value.implementation_id)
-                        .unwrap()
-                        .implementation;
-                    if !owner.premises().contains(&Some(projection.goal))
-                        && !self
-                            .prove_rigid_associated_type_projection(
-                                projection,
-                                owner.parameter_count(),
-                            )
-                            .map_err(goal_error)?
-                    {
-                        return Err(unresolved);
-                    }
+                let owner = self
+                    .generic_implementations
+                    .find(value.implementation_id)
+                    .unwrap()
+                    .implementation;
+                if !self
+                    .prove_rigid_projection_trait(projection, owner, traits)
+                    .map_err(goal_error)?
+                {
+                    return Err(unresolved);
                 }
                 continue;
             };
@@ -1965,23 +1937,26 @@ impl<'source> SourceTraitImplementationTable<'source> {
         Ok(())
     }
 
-    fn prove_rigid_associated_type_projection(
+    fn prove_rigid_projection_trait(
         &self,
         projection: BoundTraitProjection,
-        parameter_count: usize,
+        owner: TraitWhereClause,
+        traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<bool, TraitGoalError> {
         let universe = TraitUniverseIndex::ROOT.next()?;
-        let goal = TraitWhereClause::new(parameter_count, projection.goal)?
+        let goal = TraitWhereClause::new(owner.parameter_count(), projection.goal)?
             .instantiate_rigid(universe)?
             .consequence;
-        let environment = TraitProjectionEnvironment {
-            assumptions: None,
-            exact_implementations: &self.implementations,
-            generic_implementations: &self.generic_implementations,
-            clauses: &TraitWhereClauseDatabase::EMPTY,
-            exact_values: &self.associated_types,
-            generic_values: &self.generic_associated_types,
-        };
+        let owner = owner.instantiate_rigid(universe)?;
+        let assumptions = self.source_trait_assumptions(
+            owner.premises.predicates(),
+            owner.projection_premises.predicates(),
+            traits,
+        )?;
+        let environment = self.rigid_projection_environment(&assumptions);
+        if environment.prove_rigid_goal(goal)? != TraitProofSolution::Proven {
+            return Ok(false);
+        }
         let solution = environment.normalize_rigid_inner(
             ConcreteTraitProjectionGoal {
                 goal,
@@ -1992,7 +1967,25 @@ impl<'source> SourceTraitImplementationTable<'source> {
             &mut [None; MAX_TRAIT_PROOF_DEPTH],
             0,
         )?;
-        Ok(matches!(solution, InferredProjectionValueSolution::Unique(_)))
+        // An assumed trait can leave its associated value opaque.
+        Ok(matches!(
+            solution,
+            InferredProjectionValueSolution::Unique(_) | InferredProjectionValueSolution::NoSolution
+        ))
+    }
+
+    fn rigid_projection_environment<'a>(
+        &'a self,
+        assumptions: &'a TraitProofAssumptions,
+    ) -> TraitProjectionEnvironment<'a> {
+        TraitProjectionEnvironment {
+            assumptions: Some(assumptions),
+            exact_implementations: &self.implementations,
+            generic_implementations: &self.generic_implementations,
+            clauses: &TraitWhereClauseDatabase::EMPTY,
+            exact_values: &self.associated_types,
+            generic_values: &self.generic_associated_types,
+        }
     }
 
     pub fn types(&self) -> &[Option<SourceTraitType<'source>>] {
@@ -7207,6 +7200,22 @@ struct TraitProjectionEnvironment<'a> {
 }
 
 impl TraitProjectionEnvironment<'_> {
+    fn prove_rigid_goal(
+        self,
+        goal: ImplementedTraitGoal,
+    ) -> Result<TraitProofSolution, TraitGoalError> {
+        solve_rigid_trait_goal_with_generics_inner(
+            self.exact_implementations,
+            self.generic_implementations,
+            self.clauses,
+            Some(self),
+            None,
+            goal,
+            &mut [None; MAX_TRAIT_PROOF_DEPTH],
+            0,
+        )
+    }
+
     fn normalize_rigid_inner(
         self,
         projection: ConcreteTraitProjectionGoal,
