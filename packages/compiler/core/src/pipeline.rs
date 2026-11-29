@@ -440,7 +440,11 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::ConcreteWherePredicate(_),
                 ..
-            }) => "could not prove the concrete implementation where predicate",
+            }) => "could not prove a concrete where predicate on this implementation",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::ConcreteDeclarationWherePredicate(_),
+                ..
+            }) => "could not prove a concrete where predicate on this trait declaration",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
@@ -2421,11 +2425,13 @@ mod tests {
         let error = compile(&missing, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
             })
         ));
+        let span = error.span.unwrap();
+        assert_eq!(&missing[span.start..span.end], "Child");
     }
 
     #[test]
@@ -2536,7 +2542,7 @@ mod tests {
         ));
         assert_eq!(
             error.message(),
-            "could not prove the concrete implementation where predicate"
+            "could not prove a concrete where predicate on this implementation"
         );
     }
 
