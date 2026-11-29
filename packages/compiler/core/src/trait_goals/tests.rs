@@ -173,6 +173,29 @@ mod tests {
     }
 
     #[test]
+    fn raw_type_parameter_references_share_binder_identity() {
+        let source = concat!(
+            "trait Mark<r#gen> {} ",
+            "impl<r#gen> Mark<r#gen> for r#gen {} ",
+            "fn check() where u8: Mark<u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations = SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = "trait Mark<T> {} impl<T, r#T> Mark<r#T> for T {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitImplementationErrorKind::DuplicateGenericParameter);
+
+        let source = "trait Mark {} impl<r#Mark> Mark for Mark {}";
+        let error = Parser::new(source).parse_module::<2, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::TypeParameterUsedAsTrait);
+    }
+
+    #[test]
     fn source_trait_identity_admission_rejects_duplicates_and_overflow() {
         let duplicate = Parser::new("trait Same {} trait Same {}")
             .parse_module::<65, 1>()
