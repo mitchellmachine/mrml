@@ -3215,6 +3215,7 @@ mod tests {
     mod xhci_lifecycle;
     mod desktop_guest;
     mod graphics_cpu;
+    mod graphics_queue;
 
     #[test]
     fn live_two_vm_peer_page_shares_and_retires_exact_backing() {

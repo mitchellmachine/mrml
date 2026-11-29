@@ -13,7 +13,7 @@ profile = "system-service"
 default = "microvm"
 minimum = "microvm"
 must_run = false
-reason = "CPU execution and render queue are staged; ordinary client IPC and graphics-service admission are pending"
+reason = "One-shot userspace service image available; ordinary cross-VM endpoint installation and release admission are pending"
 runtime_class = "unsupported-blocker"
 supported = ["microvm"]
 
@@ -47,6 +47,39 @@ crate_name = "mrml_graphics_cpu_probe"
 output = "mrml-graphics-cpu-probe"
 self_extern = true
 source = "packages/services/graphics/src/guest_probe.rs"
+targets = ["MRML_NATIVE"]
+
+[[artifact]]
+kind = "bin"
+name = "mrml-graphics-service"
+
+[[binary]]
+crate_name = "mrml_graphics_service"
+output = "mrml-graphics-service"
+self_extern = true
+source = "packages/services/graphics/src/service_main.rs"
+targets = ["MRML_NATIVE"]
+
+[[artifact]]
+kind = "bin"
+name = "mrml-graphics-queue-client-probe"
+
+[[binary]]
+crate_name = "mrml_graphics_queue_client_probe"
+output = "mrml-graphics-queue-client-probe"
+self_extern = false
+source = "packages/services/graphics/src/queue_probe/client.rs"
+targets = ["MRML_NATIVE"]
+
+[[artifact]]
+kind = "bin"
+name = "mrml-graphics-queue-provider-probe"
+
+[[binary]]
+crate_name = "mrml_graphics_queue_provider_probe"
+output = "mrml-graphics-queue-provider-probe"
+self_extern = true
+source = "packages/services/graphics/src/queue_probe/provider.rs"
 targets = ["MRML_NATIVE"]
 
 [[target_triple]]

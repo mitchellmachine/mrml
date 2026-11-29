@@ -9,6 +9,7 @@
 | Sample, blend, commit, present and recover | [GPU-1 desktop](DESKTOP.md) |
 | Compute, tensors, ray tracing and compiler boundaries | [Execution profiles](PROFILES.md) |
 | Submit an opaque rectangle to one writable image | [Staged render queue](RENDER_QUEUE.md) |
+| Signed client draw, revoked write and CPL3 service packaging | [Two-guest handoff](GUEST_HANDOFF.md) |
 | Implemented CPU operations and signed guest test | [CPU reference backend](CPU_REFERENCE.md) |
 | Reference vectors, evidence, open decisions and review | [Acceptance](ACCEPTANCE.md) |
 
