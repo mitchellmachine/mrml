@@ -560,6 +560,10 @@ pub(crate) fn resolve_module_type_name<
         |candidate: &str| candidate == "bool" || crate::IntegerType::from_name(candidate).is_some();
     let mut alias_index = None;
     for _ in 0..=module.item_count() {
+        if let Some(path) = crate::parser::core_primitive_path(name) {
+            name = path.resolve(module.resolves_external_core())
+                .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
+        }
         if is_primitive(name) {
             return Ok(ResolvedSourceType::Scalar(name));
         }

@@ -1275,6 +1275,44 @@ pub(crate) fn is_primitive_type_name(name: &str) -> bool {
         || crate::IntegerType::from_name(name).is_some()
 }
 
+pub(crate) struct CorePrimitivePath<'source> {
+    pub(crate) member: Option<&'source str>,
+    absolute: bool,
+}
+
+impl<'source> CorePrimitivePath<'source> {
+    pub(crate) fn resolve(self, external_core_visible: bool) -> Option<&'source str> {
+        if self.absolute || external_core_visible { self.member } else { None }
+    }
+}
+
+pub(crate) fn core_primitive_path(name: &str) -> Option<CorePrimitivePath<'_>> {
+    let mut tokens = Lexer::new(name);
+    let first = tokens.next_token().ok()??;
+    let absolute = first.kind == TokenKind::PathSeparator;
+    let root = if absolute { tokens.next_token().ok()?? } else { first };
+    if root.identifier()?.text != "core"
+        || tokens.next_token().ok()??.kind != TokenKind::PathSeparator
+        || tokens.next_token().ok()??.identifier()?.text != "primitive"
+    {
+        return None;
+    }
+
+    let mut parse_member = || {
+        if tokens.next_token().ok()??.kind != TokenKind::PathSeparator {
+            return None;
+        }
+        let member = tokens.next_token().ok()??.identifier()?.text;
+        if tokens.next_token().ok()?.is_some() {
+            return None;
+        }
+        (matches!(member, "bool" | "char" | "str" | "f32" | "f64")
+            || crate::IntegerType::from_name(member).is_some())
+            .then_some(member)
+    };
+    Some(CorePrimitivePath { member: parse_member(), absolute })
+}
+
 pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
     let mut tokens = Lexer::new(text);
     let first = tokens.next_token().ok()??;
@@ -4855,6 +4893,7 @@ impl<'source> Parser<'source> {
         let target = self.type_until(&[TokenKind::Semicolon])?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
         if flat_type_name(target.text).is_none()
+            && core_primitive_path(target.text).is_none()
             && !is_unit_type(target.text)
             && fixed_array_type(target.text).is_none()
             && slice_type(target.text).is_none()
