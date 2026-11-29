@@ -12633,3 +12633,16 @@ this corrects selection ordering, without a new cryptographic mechanism.
 Patent review: **NOT_TRIGGERED**. A fixed integer bitmap corrects request
 arrival ordering in the existing authenticated channel. No new cryptographic
 primitive, protocol wire format or authority mechanism is introduced.
+
+## 2026-11-29 - Graphics service CPU reference executor
+
+Patent review: **NOT_TRIGGERED** for the private CPU executor increment. Its
+implementation uses ordinary bounded slice fill/copy, the existing pixel
+renderer with an opaque-alpha store, and independent wrapping integer
+increments. The device-free diagnostic uses the existing signed KVM launch
+path and compares fixed output words. It introduces no shader compiler,
+acceleration structure, scheduling optimization, graph transport, display
+composition or DMA mechanism. The broader native GPU API, VirtualGPU, and
+ray-acceleration mechanisms remain **TRIGGERED** before implementation under
+the [Canadian review policy](README.md). This scope decision is technical
+triage. [CPU evidence](../gpu/graphics-api/CPU_REFERENCE.md)
