@@ -137,7 +137,8 @@ must resolve concretely or have a matching bound in its implementation.
 A concrete implementation's explicit `where` predicates are checked even
 when no function uses that implementation. Within implementation predicates,
 `Self` resolves to the implementing type, including in trait arguments and
-associated type bindings.
+associated type bindings. The same substitution applies to trait arguments
+in the implementation header before checking for overlapping implementations.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
 implementations. Use `self::` or `crate::` to refer to a module trait with the
