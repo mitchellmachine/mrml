@@ -4,6 +4,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod render_queue;
+
 pub use mrml_interface_gui_surface_v1::SurfaceFormat;
 pub use mrml_kernel::Color;
 use mrml_kernel::{FramebufferError, FramebufferLayout, FramebufferSurface, PixelFormat};
