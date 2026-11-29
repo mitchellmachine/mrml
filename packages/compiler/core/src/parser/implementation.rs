@@ -1304,6 +1304,23 @@ pub(crate) fn core_primitive_path(name: &str) -> Option<CorePrimitivePath<'_>> {
     Some(CorePrimitivePath { member: parse_member(), absolute })
 }
 
+pub(crate) fn ungrouped_type(mut text: &str) -> &str {
+    for _ in 0..MAX_DELIMITER_DEPTH {
+        let mut parser = Parser::new(text);
+        if !matches!(parser.take_text("("), Ok(Some(_))) {
+            break;
+        }
+        let Ok(inner) = parser.type_until(&[TokenKind::Comma, TokenKind::CloseParen]) else {
+            break;
+        };
+        if !matches!(parser.take_text(")"), Ok(Some(_))) || !matches!(parser.peek(), Ok(None)) {
+            break;
+        }
+        text = inner.text;
+    }
+    text
+}
+
 pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
     let mut tokens = Lexer::new(text);
     let first = tokens.next_token().ok()??;
@@ -4853,14 +4870,15 @@ impl<'source> Parser<'source> {
         }
         let target = self.type_until(&[TokenKind::Semicolon])?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
-        if flat_type_name(target.text).is_none()
-            && core_primitive_path(target.text).is_none()
-            && !is_unit_type(target.text)
-            && fixed_array_type(target.text).is_none()
-            && slice_type(target.text).is_none()
-            && raw_pointer_pointee(target.text).is_none()
-            && reference_pointee(target.text).is_none()
-            && scalar_function_pointer_type(target.text).is_none()
+        let target_type = ungrouped_type(target.text);
+        if flat_type_name(target_type).is_none()
+            && core_primitive_path(target_type).is_none()
+            && !is_unit_type(target_type)
+            && fixed_array_type(target_type).is_none()
+            && slice_type(target_type).is_none()
+            && raw_pointer_pointee(target_type).is_none()
+            && reference_pointee(target_type).is_none()
+            && scalar_function_pointer_type(target_type).is_none()
         {
             return Err(ParseError {
                 kind: ParseErrorKind::UnsupportedScalarTypeAlias,

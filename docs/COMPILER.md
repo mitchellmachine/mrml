@@ -145,6 +145,9 @@ associated type bindings. The same substitution applies to trait arguments
 in the implementation header before checking for overlapping implementations.
 Declared raw type names such as `r#gen` also work in trait defaults and bounds.
 Direct references and local aliases share one type identity.
+Grouping parentheses around a supported concrete type preserve its identity
+in aliases, constants, signatures, and trait positions. An inner comma
+preserves tuple syntax.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
 implementations. Use `self::` or `crate::` to refer to a module trait with the
