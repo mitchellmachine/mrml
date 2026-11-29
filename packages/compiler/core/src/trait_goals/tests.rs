@@ -1690,7 +1690,7 @@ mod tests {
     }
 
     #[test]
-    fn source_function_obligations_reject_missing_unknown_and_duplicate_predicates() {
+    fn source_function_obligations_check_missing_unknown_and_repeated_bounds() {
         let missing = Parser::new("trait Visible {} fn check() where u32: Visible {}")
             .parse_module::<4, 1>()
             .unwrap();
@@ -1725,25 +1725,42 @@ mod tests {
             SourceTraitObligationErrorKind::UnknownTrait
         );
 
-        let duplicate = Parser::new(concat!(
+        let repeated = Parser::new(concat!(
             "trait Visible {} impl Visible for u32 {} ",
             "fn check() where u32: Visible, u32: Visible {}"
         ))
         .parse_module::<5, 1>()
         .unwrap();
-        let traits = SourceTraitDeclarationTable::from_module(&duplicate).unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&repeated).unwrap();
         let implementations =
-            SourceTraitImplementationTable::from_module(&duplicate, &traits).unwrap();
-        let Some(Item::Function(function)) = duplicate.items()[2] else {
-            panic!("expected function")
-        };
-        assert_eq!(
-            implementations
-                .prove_function(&function, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::DuplicatePredicate
+            SourceTraitImplementationTable::from_module(&repeated, &traits).unwrap();
+        implementations.prove_module(&repeated, &traits).unwrap();
+    }
+
+    #[test]
+    fn repeated_associated_type_bindings_must_each_hold() {
+        let source = concat!(
+            "trait Record { type Value; } ",
+            "impl Record for u8 { type Value = u16; } ",
+            "fn check() where u8: Record<Value = u16, Value = u16> {}",
         );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let conflict = source.replace("Value = u16>", "Value = u32>");
+        let module = Parser::new(&conflict).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitObligationErrorKind::ProjectionMismatch
+        );
+        assert_eq!(&conflict[error.span.start..error.span.end], "u32");
     }
 
     fn concrete_clause(
