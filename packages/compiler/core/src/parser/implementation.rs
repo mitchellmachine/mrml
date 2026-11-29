@@ -1287,7 +1287,7 @@ pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
     (name.text != "_").then_some((name.text, qualified))
 }
 
-pub(crate) fn thin_pointer_pointee(text: &str) -> Option<&str> {
+pub(crate) fn raw_pointer_pointee(text: &str) -> Option<&str> {
     let mut tokens = Lexer::new(text);
     if tokens.next_token().ok()??.text != "*" {
         return None;
@@ -1305,7 +1305,7 @@ pub(crate) fn thin_pointer_pointee(text: &str) -> Option<&str> {
     .then_some(pointee)
 }
 
-pub(crate) fn thin_reference_pointee(text: &str) -> Option<(&str, bool)> {
+pub(crate) fn reference_pointee(text: &str) -> Option<(&str, bool)> {
     let mut tokens = Lexer::new(text);
     let reference = tokens.next_token().ok()??;
     if reference.text == "&&" {
@@ -1441,6 +1441,34 @@ impl FixedArrayType<'_> {
     }
 }
 
+pub(crate) fn slice_type(text: &str) -> Option<&str> {
+    let mut tokens = Lexer::new(text);
+    let open = tokens.next_token().ok()??;
+    if open.kind != TokenKind::OpenBracket {
+        return None;
+    }
+    let mut depth = 0;
+    let close = loop {
+        let token = tokens.next_token().ok()??;
+        match token.kind {
+            TokenKind::CloseBracket if depth == 0 => break token,
+            TokenKind::Semicolon if depth == 0 => return None,
+            TokenKind::OpenBracket | TokenKind::OpenParen => {
+                if depth == MAX_DELIMITER_DEPTH {
+                    return None;
+                }
+                depth += 1;
+            }
+            TokenKind::CloseBracket | TokenKind::CloseParen => {
+                depth = depth.checked_sub(1)?;
+            }
+            _ => {}
+        }
+    };
+    let element = text.get(open.span.end..close.span.start)?.trim();
+    (!element.is_empty() && tokens.next_token().ok()?.is_none()).then_some(element)
+}
+
 pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
     let mut tokens = Lexer::new(text);
     let mut dimensions = 0;
@@ -1497,8 +1525,8 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
     let element = text.get(first.span.start..end)?;
     if flat_type_name(element).is_none()
         && !is_unit_type(element)
-        && thin_pointer_pointee(element).is_none()
-        && thin_reference_pointee(element).is_none()
+        && raw_pointer_pointee(element).is_none()
+        && reference_pointee(element).is_none()
         && scalar_function_pointer_type(element).is_none()
     {
         return None;
@@ -1534,19 +1562,32 @@ fn native_enum_byte_size(discriminants: &[u128], zero: u128) -> u8 {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct HostedEnumLayout {
-    pub(crate) size: u16,
-    pub(crate) alignment: u16,
+    pub(crate) size: u128,
+    pub(crate) alignment: u128,
 }
 
 impl HostedEnumLayout {
-    fn append(&mut self, field: Self) {
-        // A variant has at most MAX_STRUCT_FIELDS primitive fields, each at most 16 bytes.
-        self.size = self.size.next_multiple_of(field.alignment) + field.size;
+    // ORACLE-0004 accepts hosted x86-64 object sizes below this bound.
+    const MAX_SIZE_EXCLUSIVE: u128 = 1 << 61;
+
+    fn append(&mut self, field: Self) -> Option<()> {
+        let size = self.size.checked_next_multiple_of(field.alignment)?.checked_add(field.size)?;
+        if size >= Self::MAX_SIZE_EXCLUSIVE {
+            return None;
+        }
+        self.size = size;
         self.alignment = self.alignment.max(field.alignment);
+        Some(())
     }
 
-    fn padded(self) -> Self {
-        Self { size: self.size.next_multiple_of(self.alignment), ..self }
+    pub(crate) fn padded_to(self, minimum_alignment: u128) -> Option<Self> {
+        let alignment = self.alignment.max(minimum_alignment);
+        let size = self.size.checked_next_multiple_of(alignment)?;
+        (size < Self::MAX_SIZE_EXCLUSIVE).then_some(Self { size, alignment })
+    }
+
+    fn contributes_layout(self) -> bool {
+        self.size != 0 || self.alignment > 1
     }
 }
 
@@ -1561,6 +1602,18 @@ struct ParsedEnumVariant<'source> {
     value: u128,
     payload_layout: Option<HostedEnumLayout>,
     explicit_discriminant: Option<Token<'source>>,
+}
+
+fn hosted_enum_payload_layout(text: &str) -> Option<HostedEnumLayout> {
+    if let Some(shape) = fixed_array_type(text) {
+        let element_size = u128::from(hosted_enum_payload_bytes(shape.element)?);
+        let size = shape.byte_size(element_size, 64, |length| {
+            crate::semantics::resolve_closed_array_length(length, 64)
+        })?;
+        return Some(HostedEnumLayout { size, alignment: element_size.max(1) });
+    }
+    let size = u128::from(hosted_enum_payload_bytes(text)?);
+    Some(HostedEnumLayout { size, alignment: size.max(1) })
 }
 
 fn hosted_enum_payload_bytes(text: &str) -> Option<u8> {
@@ -1874,6 +1927,7 @@ pub enum ParseErrorKind {
     ExpectedEnumVariantName,
     ExpectedEnumVariantSeparator,
     UnsupportedEnumPayload,
+    EnumPayloadLayoutOverflow,
     ExplicitEnumDiscriminantRequiresIntegerRepresentation,
     InvalidEnumDiscriminant,
     InvalidEnumDiscriminantExpression,
@@ -1975,7 +2029,10 @@ impl ParseErrorKind {
                 "expected a comma after an enum variant",
             ),
             Self::UnsupportedEnumPayload => Some(
-                "expected a primitive scalar or unit payload field",
+                "expected a primitive scalar, unit, or fixed array payload with closed usize lengths",
+            ),
+            Self::EnumPayloadLayoutOverflow => Some(
+                "enum payload layout exceeds the hosted x86-64 object size limit",
             ),
             Self::ExplicitEnumDiscriminantRequiresIntegerRepresentation => Some(
                 "explicit discriminants in an enum with payloads require an integer representation",
@@ -4755,8 +4812,9 @@ impl<'source> Parser<'source> {
         if flat_type_name(target.text).is_none()
             && !is_unit_type(target.text)
             && fixed_array_type(target.text).is_none()
-            && thin_pointer_pointee(target.text).is_none()
-            && thin_reference_pointee(target.text).is_none()
+            && slice_type(target.text).is_none()
+            && raw_pointer_pointee(target.text).is_none()
+            && reference_pointee(target.text).is_none()
             && scalar_function_pointer_type(target.text).is_none()
         {
             return Err(ParseError {
@@ -5460,7 +5518,7 @@ impl<'source> Parser<'source> {
         representation: EnumPayloadLayout,
     ) -> Result<HostedEnumLayout, ParseError> {
         let tag_size = match representation {
-            EnumPayloadLayout::Fields { tag_size } => tag_size,
+            EnumPayloadLayout::Fields { tag_size } => u128::from(tag_size),
             EnumPayloadLayout::Transparent => 0,
         };
         let named = opening.kind == TokenKind::OpenBrace;
@@ -5484,19 +5542,23 @@ impl<'source> Parser<'source> {
                 names[index] = Some(name.text);
             }
             let ty = self.type_until(&[TokenKind::Comma, closing_kind])?;
-            let size = u16::from(hosted_enum_payload_bytes(ty.text).ok_or(ParseError {
+            let field = hosted_enum_payload_layout(ty.text).ok_or(ParseError {
                 kind: ParseErrorKind::UnsupportedEnumPayload,
                 span: ty.span,
-            })?);
-            if matches!(representation, EnumPayloadLayout::Transparent) && layout.size != 0
-                && size != 0
+            })?;
+            if matches!(representation, EnumPayloadLayout::Transparent)
+                && layout.contributes_layout()
+                && field.contributes_layout()
             {
                 return Err(ParseError {
                     kind: ParseErrorKind::TooManyTransparentEnumFields,
                     span: ty.span,
                 });
             }
-            layout.append(HostedEnumLayout { size, alignment: size.max(1) });
+            layout.append(field).ok_or(ParseError {
+                kind: ParseErrorKind::EnumPayloadLayoutOverflow,
+                span: ty.span,
+            })?;
             if self.take_text(closing_text)?.is_some() {
                 return Ok(layout);
             }
@@ -5690,19 +5752,21 @@ impl<'source> Parser<'source> {
         if hosted_data_layout.is_none() && let Some(hint) = combined_repr {
             return Err(self.error(ParseErrorKind::ConflictingEnumRepresentation, Some(hint)));
         }
-        let hosted_data_layout = hosted_data_layout.map(|union| {
-            let union = union.padded();
-            if c_repr {
-                let mut tagged = HostedEnumLayout {
-                    size: hosted_tag_size,
-                    alignment: hosted_tag_size,
-                };
-                tagged.append(union);
-                tagged.padded()
+        let hosted_data_layout = if let Some(union) = hosted_data_layout {
+            let overflow = || self.error(ParseErrorKind::EnumPayloadLayoutOverflow, Some(name));
+            let union = union.padded_to(1).ok_or_else(overflow)?;
+            let layout = if c_repr {
+                let tag = u128::from(hosted_tag_size);
+                let mut tagged = HostedEnumLayout { size: tag, alignment: tag };
+                tagged.append(union).ok_or_else(overflow)?;
+                tagged
             } else {
                 union
-            }
-        });
+            };
+            Some(layout.padded_to(repr_align.map_or(1, u128::from)).ok_or_else(overflow)?)
+        } else {
+            None
+        };
         Ok(EnumDeclaration {
             public,
             name: name.text,

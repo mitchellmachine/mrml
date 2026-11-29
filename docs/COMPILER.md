@@ -226,9 +226,10 @@ preserve those layouts in queries and struct fields. The compiler diagnoses
 alias cycles even when an array in the cycle has length zero.
 Array fields and aliases can use local `usize` constants or immutable
 statics as lengths, including qualified and renamed imports. Declared array
-types also accept checked arithmetic on integer literals, primitive integer
-associated constants, and local `usize` constants and immutable statics.
-The result must be `usize` at the selected target width. Forward references
+types also accept checked integer arithmetic and casts on literals,
+primitive associated constants, and named integer constants or immutable
+statics. Named operands retain their declared integer types. The result
+must be `usize` at the selected target width. Forward references
 can defer a layout query. Named lengths in struct fields are evaluated
 when module constants have values, and named lengths in type aliases are
 evaluated when their layout is needed.
@@ -258,7 +259,12 @@ size and alignment when all discriminants fit one C `int` or C
 Wider discriminants require an explicit integer representation, following
 rustc's future-compatibility lint `repr_c_enums_larger_than_int`.
 On hosted x86-64, an enum with an integer or C representation can have
-up to eight primitive scalar or unit fields in each tuple or named-field variant.
+up to eight fields in each tuple or named-field variant. A field can be a
+primitive scalar, unit, or a fixed array of those types. Lengths can use
+bounded closed integer arithmetic, integer casts, and primitive associated
+constants, with a checked `usize` result.
+The layout checks each field's placement and the final size against the hosted
+x86-64 object-size limit.
 An integer representation puts its tag first in each variant. A C
 representation puts a tag before the aligned union of the variant payloads.
 Combined C and integer hints use the explicit integer for that tag and allow
@@ -267,8 +273,8 @@ implicit discriminants. The layout can be used in queries, arrays, and C
 struct fields. On supported enum forms, `repr(align(N))` raises the outer
 alignment and rounds the enum size. A packed struct caps placement alignment
 for an enum field and uses the full enum size. A supported transparent enum
-has one variant. Up to one primitive scalar field contributes to its layout,
-and any unit fields occupy zero bytes.
+has one variant. At most one field can contribute nonzero size or alignment
+greater than one. A zero-length array retains its element alignment.
 Explicit discriminants under a fixed-width integer representation can use
 closed integer arithmetic, bitwise operations, and the primitive constants
 `MIN`, `MAX`, and `BITS`. The evaluator bounds the expression to 16 nodes and
@@ -322,6 +328,11 @@ alignment. Type aliases and struct fields in this subset require an explicit
 `'static` lifetime. References can name recursive struct types and fixed
 arrays whose lengths depend on module constants. Fixed arrays can also
 contain sized references as elements.
+References and raw pointers directly to `str` or `[T]` use two words for
+the address and length on hosted x86-64, with one-word alignment. An outer
+reference to a reference value still uses one word. Named aliases preserve
+the distinction between fixed arrays and slices. Layout queries require a
+sized operand, and slice elements require sized types.
 Function pointer types also use the target pointer width for size.
 Rust and C signatures can use scalar primitive or unit parameters,
 with optional names, and scalar primitive, unit, or never return types.

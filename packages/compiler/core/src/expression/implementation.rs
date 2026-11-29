@@ -2614,6 +2614,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         &mut self,
         opening: Token<'source>,
         nesting: usize,
+        allow_slice: bool,
     ) -> Result<(TypeLayoutOperand<'source>, Span), ExpressionError> {
         if nesting == crate::parser::MAX_DELIMITER_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(opening)));
@@ -2640,10 +2641,16 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         } else {
             self.flat_type_ref(element)?;
         }
-        let (mut length, mut close) = self.array_layout_length()?;
         for _ in 1..dimensions {
-            (length, close) = self.array_layout_length()?;
+            self.array_layout_length()?;
         }
+        let (length, close) = if allow_slice
+            && self.peek()?.is_some_and(|token| token.kind == TokenKind::CloseBracket)
+        {
+            (None, self.expect_layout_token("]")?)
+        } else {
+            self.array_layout_length()?
+        };
         let span = Span { start: opening.span.start, end: close.span.end };
         if dimensions == 1
             && let Some(length) = length
@@ -2725,7 +2732,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }
         let end = match first.kind {
             TokenKind::OpenParen => self.expect_layout_token(")")?.span.end,
-            TokenKind::OpenBracket => self.array_layout_operand(first, nesting + 1)?.1.end,
+            TokenKind::OpenBracket => self.array_layout_operand(first, nesting + 1, true)?.1.end,
             _ => self.flat_type_ref(first)?.span.end,
         };
         let span = Span { start: outer.span.start, end };
@@ -2869,7 +2876,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let ty = self.take()?;
         let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
         let operand = match token.kind {
-            TokenKind::OpenBracket => self.array_layout_operand(token, 0)?.0,
+            TokenKind::OpenBracket => self.array_layout_operand(token, 0, false)?.0,
             _ if matches!(token.text, "*" | "&" | "&&") => {
                 TypeLayoutOperand::Named(self.layout_indirection_type(token, 0)?)
             }
