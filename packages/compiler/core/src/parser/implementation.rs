@@ -1207,6 +1207,13 @@ impl<'source> ConstItem<'source> {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum UseScope {
+    Root,
+    Local,
+    CoreMemory,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UseAlias<'source> {
     pub target: &'source str,
@@ -1961,6 +1968,7 @@ pub enum ParseErrorKind {
     ExpectedBody,
     UnsupportedTraitBody,
     ExpectedFor,
+    TypeParameterUsedAsTrait,
     UnsupportedTraitImplementationBody,
     UnknownLoopLabel,
     UnexpectedClosingDelimiter,
@@ -4011,6 +4019,32 @@ impl<'source> Parser<'source> {
         })
     }
 
+    fn validate_trait_reference_scope(
+        &self,
+        name: &str,
+        span: Span,
+        parameters: &[Option<&str>],
+    ) -> Result<(), ParseError> {
+        // The span of a qualified reference includes its prefix and separator.
+        if parameters.contains(&Some(name))
+            && self.source.get(span.start..span.end) == Some(name)
+        {
+            return Err(ParseError { kind: ParseErrorKind::TypeParameterUsedAsTrait, span });
+        }
+        Ok(())
+    }
+
+    fn validate_trait_bound_scopes(
+        &self,
+        bounds: &[Option<TraitImplementationWherePredicate<'source>>],
+        parameters: &[Option<&str>],
+    ) -> Result<(), ParseError> {
+        for bound in bounds.iter().flatten() {
+            self.validate_trait_reference_scope(bound.trait_name(), bound.trait_name_span(), parameters)?;
+        }
+        Ok(())
+    }
+
     fn expect_kind(
         &mut self,
         kind: TokenKind,
@@ -5120,6 +5154,11 @@ impl<'source> Parser<'source> {
                     return Err(self.error(ParseErrorKind::TooManySupertraits, token));
                 }
                 let supertrait = self.local_trait_reference()?;
+                self.validate_trait_reference_scope(
+                    supertrait.text,
+                    supertrait.span,
+                    &generic_parameters[..generic_parameter_count],
+                )?;
                 let (mut arguments, mut argument_count, consumed_outer_close) =
                     self.source_trait_arguments()?;
                 if consumed_outer_close {
@@ -5184,6 +5223,10 @@ impl<'source> Parser<'source> {
         where_predicates[where_predicate_count..where_predicate_count + explicit_predicate_count]
             .copy_from_slice(&explicit_predicates[..explicit_predicate_count]);
         where_predicate_count += explicit_predicate_count;
+        self.validate_trait_bound_scopes(
+            &where_predicates[..where_predicate_count],
+            &generic_parameters[..generic_parameter_count],
+        )?;
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
         let mut associated_types = [None; MAX_TRAIT_ASSOCIATED_TYPES];
         let mut associated_type_count = 0usize;
@@ -5290,6 +5333,11 @@ impl<'source> Parser<'source> {
             }
         }
         let trait_name = self.local_trait_reference()?;
+        self.validate_trait_reference_scope(
+            trait_name.text,
+            trait_name.span,
+            &generic_parameters[..generic_parameter_count],
+        )?;
         let (trait_arguments, trait_argument_count, consumed_outer_close) =
             self.source_trait_arguments()?;
         if consumed_outer_close {
@@ -5309,6 +5357,10 @@ impl<'source> Parser<'source> {
         where_predicates[where_predicate_count..where_predicate_count + explicit_predicate_count]
             .copy_from_slice(&explicit_predicates[..explicit_predicate_count]);
         where_predicate_count += explicit_predicate_count;
+        self.validate_trait_bound_scopes(
+            &where_predicates[..where_predicate_count],
+            &generic_parameters[..generic_parameter_count],
+        )?;
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
         let mut associated_types = [None; MAX_TRAIT_ASSOCIATED_TYPES];
         let mut associated_type_count = 0usize;
@@ -5333,6 +5385,15 @@ impl<'source> Parser<'source> {
                 return Err(self.error(ParseErrorKind::ExpectedEquals, equals));
             }
             let value = self.type_until(&[TokenKind::Semicolon])?;
+            if generic_parameter_count != 0
+                && let Ok(Some(projection)) = value.parse_trait_projection()
+            {
+                self.validate_trait_reference_scope(
+                    projection.trait_name,
+                    projection.trait_name_span,
+                    &generic_parameters[..generic_parameter_count],
+                )?;
+            }
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
             associated_types[associated_type_count] = Some(TraitAssociatedTypeImplementation {
                 name: associated.text,
@@ -5888,8 +5949,11 @@ impl<'source> Parser<'source> {
         Ok(identifier)
     }
 
-    fn use_alias(&mut self, core_memory: bool) -> Result<UseAlias<'source>, ParseError> {
-        let target = self.use_identifier()?;
+    fn use_alias(
+        &mut self,
+        target: Token<'source>,
+        core_memory: bool,
+    ) -> Result<UseAlias<'source>, ParseError> {
         let layout = if core_memory {
             crate::expression::LayoutNames::from_import(target.text)
                 .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, Some(target)))?
@@ -5913,46 +5977,74 @@ impl<'source> Parser<'source> {
         })
     }
 
+    fn use_tree<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        &mut self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        scope: UseScope,
+        group_depth: usize,
+    ) -> Result<(), ParseError> {
+        if let Some(open) = self.take_text("{")? {
+            if group_depth == MAX_DELIMITER_DEPTH {
+                return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(open)));
+            }
+            while self.take_text("}")?.is_none() {
+                self.use_tree(module, scope, group_depth + 1)?;
+                if self.take_text("}")?.is_some() {
+                    break;
+                }
+                self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedUseSeparator)?;
+            }
+            return Ok(());
+        }
+
+        let absolute = scope == UseScope::Root && self.take_text("::")?.is_some();
+        let target = self.take()?;
+        if scope == UseScope::Root
+            && (absolute || !self.peek()?.is_some_and(|token| token.text == "as"))
+        {
+            let root_name = target.map(|token| token.identifier().unwrap_or(token).text);
+            let scope = match (absolute, root_name) {
+                (_, Some("core")) => UseScope::CoreMemory,
+                (false, Some("self" | "crate")) => UseScope::Local,
+                _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, target)),
+            };
+            self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+            if scope == UseScope::CoreMemory {
+                let module_name = self.take()?.and_then(Token::identifier);
+                if !module_name.is_some_and(|name| name.text == "mem") {
+                    return Err(self.error(ParseErrorKind::UnsupportedUsePath, target));
+                }
+                self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+                if !absolute && let Some(root) = target {
+                    module.relative_core_layout_import.get_or_insert(root.span);
+                }
+            }
+            return self.use_tree(module, scope, group_depth);
+        }
+
+        if module.item_count == MAX_ITEMS {
+            return Err(self.error(ParseErrorKind::TooManyItems, target));
+        }
+        let kind = if scope == UseScope::Root {
+            ParseErrorKind::UnsupportedUsePath
+        } else {
+            ParseErrorKind::ExpectedIdentifier
+        };
+        let target = target
+            .and_then(Token::value_identifier)
+            .filter(|target| target.text != "_")
+            .ok_or_else(|| self.error(kind, target))?;
+        let alias = self.use_alias(target, scope == UseScope::CoreMemory)?;
+        module.items[module.item_count] = Some(Item::UseAlias(alias));
+        module.item_count += 1;
+        Ok(())
+    }
+
     fn use_declaration<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         &mut self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     ) -> Result<(), ParseError> {
-        let absolute = self.take_text("::")?.is_some();
-        let root = self.take()?;
-        let root_name = root.map(|token| token.identifier().unwrap_or(token).text);
-        let core_memory = match (absolute, root_name) {
-            (_, Some("core")) => true,
-            (false, Some("self" | "crate")) => false,
-            _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, root)),
-        };
-        self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-        if core_memory {
-            let module_name = self.take()?.and_then(Token::identifier);
-            if !module_name.is_some_and(|name| name.text == "mem") {
-                return Err(self.error(ParseErrorKind::UnsupportedUsePath, root));
-            }
-            self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-            if !absolute && let Some(root) = root {
-                module.relative_core_layout_import.get_or_insert(root.span);
-            }
-        }
-        let grouped = self.take_text("{")?.is_some();
-        loop {
-            if grouped && self.take_text("}")?.is_some() {
-                break;
-            }
-            if module.item_count == MAX_ITEMS {
-                let token = self.peek()?;
-                return Err(self.error(ParseErrorKind::TooManyItems, token));
-            }
-            let alias = self.use_alias(core_memory)?;
-            module.items[module.item_count] = Some(Item::UseAlias(alias));
-            module.item_count += 1;
-            if !grouped || self.take_text("}")?.is_some() {
-                break;
-            }
-            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedUseSeparator)?;
-        }
+        self.use_tree(module, UseScope::Root, 0)?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
         Ok(())
     }
