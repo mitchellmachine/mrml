@@ -29,6 +29,13 @@ environment = "windows"
 arch = "x86_64"
 environment = "linux"
 
+[[provides]]
+binding = "dynamic"
+fingerprint = "32fc043ed892e54ed341b0081a9d8a15bd88999272df92c9ffe2bbcf91bff8e8"
+form = "isolated-service"
+generation = 1
+interface = "org.mrml.interface.graphics.render"
+
 [[artifact]]
 kind = "lib"
 name = "mrml_graphics"
@@ -103,6 +110,13 @@ alias = "mrml_interface_graphics_render_v1"
 compile_name = "mrml-interface-graphics-render-v1"
 package = "org.mrml.interface.graphics.render"
 scope = "compile"
+
+[[dependency]]
+alias = "mrml_task_ipc"
+compile_name = "mrml-task-ipc"
+package = "org.mrml.library.task-ipc"
+scope = "compile"
+targets = ["MRML_NATIVE"]
 
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]

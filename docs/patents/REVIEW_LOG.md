@@ -12666,3 +12666,12 @@ two diagnostic VMs. This work reuses bounded copies, the exact write grant,
 one-use signing, VM routes and existing mapping retirement. The broader native
 graphics and hardware mechanisms retain their prior **TRIGGERED** review gates.
 [Guest handoff evidence](../gpu/graphics-api/GUEST_HANDOFF.md)
+
+## 2026-11-29 - Graphics task construction and CPL3 client
+
+Patent review: **NOT_TRIGGERED** for the client, shared slice-based syscall
+shim, and local task construction adapter. They use existing buffered IPC,
+exact-rights checks, atomic construction projection, ancestry-based revocation,
+and reserved launch registers. They do not introduce a cross-VM transport.
+The remote endpoint delivery and general graphics mechanisms retain their
+**TRIGGERED** gates. [Task projection evidence](../gpu/graphics-api/GUEST_HANDOFF.md)
