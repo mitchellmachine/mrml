@@ -223,6 +223,35 @@ mod tests {
     }
 
     #[test]
+    fn function_bounds_prove_associated_type_bindings() {
+        let source = concat!(
+            "trait Map<T> { type Output; } ",
+            "impl Map<u16> for u8 { type Output = u32; } ",
+            "fn check() where u8: Map<u16, Output = u32> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let Some(Item::Function(function)) = &module.items()[2] else {
+            panic!("expected function");
+        };
+        assert_eq!(function.where_predicate_count(), 2);
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let incorrect = source.replace("Output = u32>", "Output = u16>");
+        let module = Parser::new(&incorrect).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitObligationErrorKind::ProjectionMismatch
+        );
+    }
+
+    #[test]
     fn source_trait_identity_admission_rejects_duplicates_and_overflow() {
         let duplicate = Parser::new("trait Same {} trait Same {}")
             .parse_module::<65, 1>()
