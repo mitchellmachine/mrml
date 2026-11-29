@@ -346,6 +346,32 @@ mod tests {
     }
 
     #[test]
+    fn named_associated_type_paths_use_the_receivers_bounds() {
+        let source = concat!(
+            "trait Parent { type Item; } trait Ready: Parent {} ",
+            "trait Child<T> { type Value; } ",
+            "impl Parent for u16 { type Item = u32; } impl Ready for u16 {} ",
+            "impl<T: Ready, U> Child<T> for U { type Value = T::Item; } ",
+            "fn check() where u8: Child<u16, Value = u32> {}",
+        );
+        let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let unrelated = source.replace("T::Item", "U::Item");
+        let module = Parser::new(&unrelated).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnknownAssociatedType
+        );
+        assert_eq!(&unrelated[error.span.start..error.span.end], "Item");
+    }
+
+    #[test]
     fn self_associated_type_shorthand_preserves_inherited_arguments() {
         let source = concat!(
             "trait Parent<Input> { type Item; } trait Child<T>: Parent<T> { type Value; } ",

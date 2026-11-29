@@ -749,7 +749,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     }
                     for associated in implementation.associated_types().iter().flatten() {
                         let value = implementation_context_type(associated.value, implementation);
-                        if value.self_associated_type().is_some() {
+                        if source_associated_type_path(value, implementation).is_some() {
                             continue;
                         }
                         let projection = value.parse_trait_projection().map_err(|_| {
@@ -1410,7 +1410,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 }
                 seen[seen_count] = Some(associated.id);
                 seen_count += 1;
-                let shorthand = source_value.value.self_associated_type();
+                let shorthand = source_associated_type_path(source_value.value, implementation);
                 let projection = source_value.value.parse_trait_projection().map_err(|_| {
                     SourceTraitImplementationError {
                         kind:
@@ -1418,7 +1418,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         span: source_value.value.span,
                     }
                 })?;
-                let value = if let Some(member) = shorthand {
+                let value = if let Some(path) = shorthand {
                     let id = GenericTraitImplementationId::new(generic_implementation_index);
                     let owner = table
                         .generic_implementations
@@ -1428,7 +1428,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     GenericTraitAssociatedTypeValue::new_projection(
                         id,
                         associated.id,
-                        table.resolve_self_associated_type(owner, member, traits)?,
+                        table.resolve_associated_type_path(
+                            owner,
+                            path,
+                            explicit_implementation_predicates[id.get() as usize],
+                            traits,
+                        )?,
                     )
                 } else if let Some(projection) = projection {
                     let projected_trait = traits.get(projection.trait_name).ok_or(
@@ -1793,29 +1798,50 @@ impl<'source> SourceTraitImplementationTable<'source> {
         Ok(true)
     }
 
-    fn resolve_self_associated_type(
+    fn resolve_associated_type_path(
         &self,
         owner: TraitWhereClause,
-        member: TypeRef<'source>,
+        path: (SourceAssociatedTypeReceiver, TypeRef<'source>),
+        explicit_predicates: (usize, usize),
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<BoundTraitProjection, SourceTraitImplementationError> {
+        let (receiver, member) = path;
         let goal_error = |kind| SourceTraitImplementationError {
             kind: SourceTraitImplementationErrorKind::Goal(kind),
             span: member.span,
         };
         let universe = TraitUniverseIndex::ROOT.next().map_err(goal_error)?;
-        let own_goal = owner
-            .instantiate_rigid(universe)
-            .map_err(goal_error)?
-            .consequence;
-        let scope = self
-            .source_trait_assumptions(&[Some(own_goal)], &[], traits)
-            .map_err(goal_error)?;
-        let mut matches = scope.implemented.iter().flatten().filter_map(|goal| {
-            traits
-                .get_associated_type(goal.trait_id, member.text)
-                .map(|associated| (*goal, associated.id))
-        });
+        let instantiated = owner.instantiate_rigid(universe).map_err(goal_error)?;
+        let (bound_receiver, rigid_receiver, scope) = match receiver {
+            SourceAssociatedTypeReceiver::SelfType => (
+                owner.consequence.self_type,
+                instantiated.consequence.self_type,
+                self.source_trait_assumptions(&[Some(instantiated.consequence)], &[], traits),
+            ),
+            SourceAssociatedTypeReceiver::Parameter(parameter) => (
+                BoundTraitGoalType::Parameter(parameter),
+                TraitGoalType::Placeholder(TraitPlaceholder::new(
+                    universe,
+                    TraitPlaceholderId::new(u32::from(parameter.get())),
+                )),
+                self.source_trait_assumptions(
+                    &instantiated.premises.predicates()[..explicit_predicates.0],
+                    &instantiated.projection_premises.predicates()[..explicit_predicates.1],
+                    traits,
+                ),
+            ),
+        };
+        let scope = scope.map_err(goal_error)?;
+        let mut matches = scope
+            .implemented
+            .iter()
+            .flatten()
+            .filter(|goal| goal.self_type == rigid_receiver)
+            .filter_map(|goal| {
+                traits
+                    .get_associated_type(goal.trait_id, member.text)
+                    .map(|associated| (*goal, associated.id))
+            });
         let (goal, associated) = matches.next().ok_or(SourceTraitImplementationError {
             kind: SourceTraitImplementationErrorKind::UnknownAssociatedType,
             span: member.span,
@@ -1826,7 +1852,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 span: member.span,
             });
         }
-        let mut bound = BoundImplementedTraitGoal::new(goal.trait_id, owner.consequence.self_type);
+        let mut bound = BoundImplementedTraitGoal::new(goal.trait_id, bound_receiver);
         for argument in goal.arguments().iter().flatten() {
             let argument = match argument {
                 TraitGoalType::Concrete(ty) => BoundTraitGoalType::Concrete(*ty),
@@ -2477,6 +2503,29 @@ impl<'source> SourceTraitImplementationTable<'source> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SourceAssociatedTypeReceiver {
+    SelfType,
+    Parameter(TraitGenericParameterId),
+}
+
+fn source_associated_type_path<'source>(
+    value: TypeRef<'source>,
+    implementation: &crate::TraitImplementation<'source>,
+) -> Option<(SourceAssociatedTypeReceiver, TypeRef<'source>)> {
+    let (receiver, member) = value.associated_type_path()?;
+    let receiver = if is_source_self_type(receiver.text) {
+        SourceAssociatedTypeReceiver::SelfType
+    } else {
+        let index = implementation
+            .generic_parameters()
+            .iter()
+            .position(|name| *name == Some(source_parameter_name(receiver.text)))?;
+        SourceAssociatedTypeReceiver::Parameter(TraitGenericParameterId::new(index as u8))
+    };
+    Some((receiver, member))
+}
+
 fn source_implementation_is_exact_fact(
     implementation: &crate::TraitImplementation<'_>,
     traits: &SourceTraitDeclarationTable<'_>,
@@ -2504,7 +2553,7 @@ fn source_implementation_is_exact_fact(
             .iter()
             .flatten()
             .any(|value| {
-                value.value.self_associated_type().is_some()
+                source_associated_type_path(value.value, implementation).is_some()
                     || matches!(value.value.parse_trait_projection(), Ok(Some(_)))
             })
 }

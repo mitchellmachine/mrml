@@ -57,21 +57,25 @@ impl<'source> TraitProjectionTypeRef<'source> {
 }
 
 impl<'source> TypeRef<'source> {
-    pub(crate) fn self_associated_type(self) -> Option<TypeRef<'source>> {
+    pub(crate) fn associated_type_path(self) -> Option<(TypeRef<'source>, TypeRef<'source>)> {
         let mut parser = Parser::new(self.text);
-        parser.take_text("Self").ok().flatten()?;
+        let receiver = match parser.take_text("Self").ok()? {
+            Some(token) => token,
+            None => parser.named_identifier().ok()?,
+        };
         parser.take_text("::").ok().flatten()?;
         let associated = parser.named_identifier().ok()?;
         if parser.take().ok()?.is_some() {
             return None;
         }
-        Some(TypeRef {
-            text: associated.text,
+        let located = |token: Token<'source>| TypeRef {
+            text: token.text,
             span: Span {
-                start: self.span.start + associated.span.start,
-                end: self.span.start + associated.span.end,
+                start: self.span.start + token.span.start,
+                end: self.span.start + token.span.end,
             },
-        })
+        };
+        Some((located(receiver), located(associated)))
     }
 
     pub fn parse_trait_projection(
