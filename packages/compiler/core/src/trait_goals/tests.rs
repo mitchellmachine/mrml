@@ -196,6 +196,33 @@ mod tests {
     }
 
     #[test]
+    fn qualified_local_trait_types_require_type_namespace_bindings() {
+        let source = concat!(
+            "struct Value; use Value as Alias; trait Label {} ",
+            "impl Label for self::Alias {} fn check() where crate::Value: Label {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations = SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let id = implementations.get_type("Value").unwrap().id;
+        assert_eq!(implementations.get_type("self::Alias").unwrap().id, id);
+        assert_eq!(implementations.get_type("crate::Value").unwrap().id, id);
+
+        for source in [
+            "trait Label {} impl Label for crate::Missing {}",
+            "trait Label<T = self::Missing> {}",
+            "trait Label {} impl Label for crate::missing::Value {}",
+            "trait Label {} impl<Mark> Label for self::Mark {}",
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, SourceTraitImplementationErrorKind::UnsupportedSelfType);
+        }
+    }
+
+    #[test]
     fn source_trait_identity_admission_rejects_duplicates_and_overflow() {
         let duplicate = Parser::new("trait Same {} trait Same {}")
             .parse_module::<65, 1>()
