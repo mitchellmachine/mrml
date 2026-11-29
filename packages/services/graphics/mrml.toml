@@ -1,0 +1,75 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.service.graphics"
+kind = "service"
+name = "mrml-graphics"
+profile = "system-service"
+
+[isolation]
+default = "microvm"
+minimum = "microvm"
+must_run = false
+reason = "CPU execution and render queue are staged; ordinary client IPC and graphics-service admission are pending"
+runtime_class = "unsupported-blocker"
+supported = ["microvm"]
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_graphics"
+
+[rust]
+crate_name = "mrml_graphics"
+crate_type = "lib"
+source = "packages/services/graphics/src/lib.rs"
+
+[[artifact]]
+kind = "bin"
+name = "mrml-graphics-cpu-probe"
+
+[[binary]]
+crate_name = "mrml_graphics_cpu_probe"
+output = "mrml-graphics-cpu-probe"
+self_extern = true
+source = "packages/services/graphics/src/guest_probe.rs"
+targets = ["MRML_NATIVE"]
+
+[[target_triple]]
+target = "MRML_NATIVE"
+triple = "x86_64-unknown-uefi"
+
+[[dependency]]
+alias = "mrml_interface_gui_surface_v1"
+compile_name = "mrml-interface-gui-surface-v1"
+package = "org.mrml.interface.gui.surface"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_kernel"
+compile_name = "mrml-kernel"
+package = "org.mrml.system.kernel"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_interface_graphics_render_v1"
+compile_name = "mrml-interface-graphics-render-v1"
+package = "org.mrml.interface.graphics.render"
+scope = "compile"
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]

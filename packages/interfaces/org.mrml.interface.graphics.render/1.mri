@@ -1,0 +1,6 @@
+mrml-interface-schema|1
+interface|org.mrml.interface.graphics.render|1|mrml-call-v1|parallel|fail-closed|none|none|no-capability-transfer
+operation|1|replace_opaque|x:u32:0,y:u32:0,width:u32:0,height:u32:0,rgb:u32:0|pixels:u64:0
+error|1|1|invalid_request
+error|1|2|permission_denied
+end

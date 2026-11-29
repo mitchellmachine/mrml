@@ -2,4 +2,6 @@ mrml.toml text eol=lf
 **/mrml.toml text eol=lf
 mrml.lock text eol=lf
 
+packages/interfaces/org.mrml.interface.graphics.render/1.mri text eol=lf
+
 *.sh text eol=lf

@@ -5,6 +5,8 @@ and do not implement this complete API. VirtualGPU is GPU priority 1; native
 NVIDIA Blackwell is priority 2; AMD and Intel follow; broader Vulkan/WebGPU/CUDA
 compatibility follows the native object/security foundation.
 
+The [native graphics API design](graphics-api/README.md) specifies the dedicated graphics-service microVM, CPU and device backends, transfer, desktop, compute and ray-tracing contracts.
+
 MRML has a native capability-oriented GPU API. Vulkan, CUDA, Direct3D, OpenCL,
 ROCm, WebGPU, and vendor driver APIs do not define MRML authority.
 
