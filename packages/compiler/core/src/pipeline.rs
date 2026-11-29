@@ -330,7 +330,7 @@ impl CompileError {
                 "name already defined in this namespace"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
-                "expected a local function, constant, static, type alias, or struct as import target"
+                "expected a local function, constant, static, type alias, struct, enum, or trait as import target"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::PrimitiveTypeImportShadow) => {
                 "importing a type under a primitive type name is unsupported"
@@ -421,6 +421,10 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(_) => "semantic analysis failed",
             CompileErrorKind::TraitDeclaration(_) => "trait declaration admission failed",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitUsedAsConcreteType,
+                ..
+            }) => "a trait name cannot stand alone as a concrete type",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
             CompileErrorKind::TraitObligation(_) => "trait obligation proof failed",
             CompileErrorKind::FunctionNotFound => "requested function was not found",
