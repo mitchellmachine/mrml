@@ -158,9 +158,13 @@ the flat module can name `bool` or a primitive integer type, including
 through forward aliases and `self` or `crate` paths. Those declarations
 use the underlying type.
 The trait type table uses the same identity for the alias and its target.
-In trait checking, primitive types also share an identity with their qualified
-`core::primitive` and `::core::primitive` spellings. Relative paths require
-the external `core` name to be in scope.
+Supported primitive types share an identity with their qualified
+`core::primitive` and `::core::primitive` spellings in trait checking and
+module declaration types. Scalar declarations, type alias targets, and
+scalar function signatures can use those paths. Layout queries accept them
+directly or as fixed-array elements. Checked module constant expressions can
+use them as integer cast targets. Relative paths require the external `core`
+name to be in scope.
 Scalar const helpers use the underlying type for parameter, return, and
 local binding annotations, including calls folded from an exported function.
 Explicit integer annotations on const locals require matching result types.
