@@ -4,13 +4,45 @@
 #![no_main]
 
 use core::{arch::asm, hint::black_box};
-use mrml_graphics::{Color, ImageMut, Rect, SurfaceFormat, copy, fill, increment_u32};
+use mrml_graphics::{Color, ImageMut, Rect, SurfaceFormat, increment_u32};
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main() -> ! {
+    use mrml_graphics::transfer::{Usage, with_transfer_pool};
+    let mut arena = [[0xcc; 8]; 2];
     let mut bytes = [0; 8];
-    fill(&mut bytes, black_box(238)).unwrap();
-    copy(black_box(&[12, 13, 14, 15]), &mut bytes[1..5]).unwrap();
+    with_transfer_pool(&mut arena, 16, |pool| {
+        let a = pool
+            .allocate(
+                8,
+                Usage {
+                    upload: true,
+                    transfer_source: true,
+                    ..Usage::default()
+                },
+            )
+            .unwrap();
+        let b = pool
+            .allocate(
+                8,
+                Usage {
+                    readback: true,
+                    transfer_destination: true,
+                    ..Usage::default()
+                },
+            )
+            .unwrap();
+        pool.upload(a, 0, black_box(&[10, 11, 12, 13, 14, 15, 16, 17]))
+            .unwrap();
+        pool.fill(b, 0, 8, black_box(238)).unwrap();
+        pool.copy(a, 2, b, 1, 4).unwrap();
+        pool.readback(b, 0, &mut bytes).unwrap();
+        pool.retire(a).unwrap();
+        pool.retire(b).unwrap();
+        assert_eq!(pool.allocated_bytes(), 0);
+    })
+    .unwrap();
+    assert_eq!(arena, [[0; 8]; 2]);
     report_bytes(&bytes);
 
     let mut pixels = [0; 32];
