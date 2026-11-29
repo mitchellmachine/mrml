@@ -1692,7 +1692,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
     }
 
     pub fn get_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
-        let name = self.canonical_type_name(name)?;
+        self.interned_type(self.canonical_type_name(name)?)
+    }
+
+    fn interned_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
         self.types()
             .iter()
             .flatten()
@@ -1964,7 +1967,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
                 span: source_type.span,
             })?;
-        if let Some(known) = self.get_type(name) {
+        if let Some(known) = self.interned_type(name) {
             return Ok(known.id);
         }
         let slot = self
@@ -2305,7 +2308,7 @@ fn supported_source_trait_type(name: &str) -> bool {
     if let Some(path) = core_primitive_path(name) {
         return path.member.is_some();
     }
-    if crate::parser::is_unit_type(name) {
+    if crate::parser::is_unit_type(name) || crate::parser::flat_type_name(name).is_some() {
         return true;
     }
     !name.is_empty()
