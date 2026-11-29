@@ -346,6 +346,178 @@ mod tests {
     }
 
     #[test]
+    fn named_associated_type_paths_use_the_receivers_bounds() {
+        let source = concat!(
+            "trait Parent { type Item; } trait Ready: Parent {} ",
+            "trait Child<T> { type Value; } ",
+            "impl Parent for u16 { type Item = u32; } impl Ready for u16 {} ",
+            "impl<T: Ready, U> Child<T> for U { type Value = T::Item; } ",
+            "fn check() where u8: Child<u16, Value = u32> {}",
+        );
+        let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let unrelated = source.replace("T::Item", "U::Item");
+        let module = Parser::new(&unrelated).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnknownAssociatedType
+        );
+        assert_eq!(&unrelated[error.span.start..error.span.end], "Item");
+    }
+
+    #[test]
+    fn self_associated_type_shorthand_preserves_inherited_arguments() {
+        let source = concat!(
+            "trait Parent<Input> { type Item; } trait Child<T>: Parent<T> { type Value; } ",
+            "impl<T> Parent<T> for T { type Item = T; } ",
+            "impl<T> Child<T> for T { type Value = Self::Item; } ",
+            "fn check() where u8: Child<u8, Value = u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let missing = source.replace("Self::Item", "Self::Missing");
+        let module = Parser::new(&missing).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnknownAssociatedType
+        );
+        assert_eq!(&missing[error.span.start..error.span.end], "Missing");
+
+        let ambiguous = source
+            .replace("type Value; }", "type Item; type Value; }")
+            .replace(
+                "type Value = Self::Item; }",
+                "type Item = u8; type Value = Self::Item; }",
+            );
+        let module = Parser::new(&ambiguous).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::AmbiguousAssociatedTypeProjection
+        );
+    }
+
+    #[test]
+    fn parameter_dependent_associated_type_projections_use_local_bounds() {
+        let source = concat!(
+            "trait Map<Input> { type Value; } trait Ready<T>: Map<T> {} ",
+            "trait Forward<T> { type Output; } ",
+            "impl Map<u16> for u8 { type Value = u32; } impl Ready<u16> for u8 {} ",
+            "impl<T: Ready<u16>> Forward<T> for T { type Output = <Self as Map<u16>>::Value; } ",
+            "fn check() where u8: Forward<u8, Output = u32> {}",
+        );
+        let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let wrong = source.replace("<Self as Map<u16>>", "<T as Map<u32>>");
+        let module = Parser::new(&wrong).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+        );
+        assert_eq!(
+            &wrong[error.span.start..error.span.end],
+            "<T as Map<u32>>::Value"
+        );
+
+        let cycle = concat!(
+            "trait Knot { type Value; } ",
+            "impl<T> Knot for T { type Value = <Self as Knot>::Value; }",
+        );
+        let module = Parser::new(cycle).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+        );
+    }
+
+    #[test]
+    fn generic_implementations_prove_concrete_associated_type_projections() {
+        let source = concat!(
+            "trait Map<Input> { type Value; } trait Forward<T> { type Output; } ",
+            "impl<T> Forward<T> for T { type Output = <u8 as Map<u16>>::Value; } ",
+            "impl Map<u16> for u8 { type Value = u32; }",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for provider in ["", "impl Map<u32> for u8 { type Value = u32; }"] {
+            let source = source.replace("impl Map<u16> for u8 { type Value = u32; }", provider);
+            let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+            );
+            assert_eq!(
+                &source[error.span.start..error.span.end],
+                "<u8 as Map<u16>>::Value"
+            );
+        }
+
+        let conditional = concat!(
+            "trait Map<Input> { type Value; } trait Forward<T> { type Output; } ",
+            "impl<T: Map<T>> Forward<T> for T { type Output = <T as Map<T>>::Value; }",
+        );
+        let module = Parser::new(conditional).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn abstract_self_projections_share_the_blanket_implementation_proof() {
+        let source = concat!(
+            "trait Map<Input> { type Value; } trait Forward<T> { type Output; } ",
+            "impl<T> Map<T> for T { type Value = T; } ",
+            "impl<T> Forward<T> for T { type Output = <Self as Map<Self>>::Value; } ",
+            "fn check() where u8: Forward<u8, Output = u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let distinct = source.replace(
+            "impl<T> Forward<T> for T { type Output = <Self as Map<Self>>::Value; }",
+            "impl<S,T> Forward<T> for S { type Output = <Self as Map<T>>::Value; }",
+        );
+        let module = Parser::new(&distinct).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+        );
+        assert_eq!(
+            &distinct[error.span.start..error.span.end],
+            "<Self as Map<T>>::Value"
+        );
+    }
+
+    #[test]
     fn self_in_associated_projection_operands_uses_contextual_proof() {
         let source = concat!(
             "trait Map<Input> { type Value; } trait Forward { type Value; } ",
@@ -398,6 +570,66 @@ mod tests {
             )
         );
         assert_eq!(&wrong[error.span.start..error.span.end], "u32");
+    }
+
+    #[test]
+    fn conditional_generic_implementations_use_local_trait_requirements() {
+        let source = concat!(
+            "trait Gate { type Output; } ",
+            "trait Ready where Self: Gate<Output = u8> {} ",
+            "trait Mark<T>: Gate<Output = u8> {} ",
+            "impl<T: Ready> Mark<T> for T {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let wrong = source.replace(
+            "trait Mark<T>: Gate<Output = u8>",
+            "trait Mark<T>: Gate<Output = u16>",
+        );
+        let module = Parser::new(&wrong).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
+        );
+        assert_eq!(&wrong[error.span.start..error.span.end], "Mark");
+    }
+
+    #[test]
+    fn unconditional_generic_implementations_prove_abstract_inherited_bounds() {
+        let source = concat!(
+            "trait Gate<Input> {} trait Mark<T>: Gate<T> {} ",
+            "impl<T> Mark<T> for T {} ",
+            "impl<T> Gate<T> for T {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for wrong in [
+            source.replace("impl<T> Gate<T> for T {}", "impl Gate<u8> for u8 {}"),
+            source.replace("impl<T> Mark<T> for T {}", "impl<S,T> Mark<T> for S {}"),
+        ] {
+            let module = Parser::new(&wrong).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
+            );
+            assert_eq!(&wrong[error.span.start..error.span.end], "Mark");
+        }
+
+        let conditional = concat!(
+            "trait Gate<Input> {} trait Mark<T>: Gate<T> {} ",
+            "impl<T: Gate<T>> Mark<T> for T {}",
+        );
+        let module = Parser::new(conditional).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
     }
 
     #[test]
@@ -1136,14 +1368,10 @@ mod tests {
         let missing = generic.replace("impl<T> Parent<T> for T {} ", "");
         let module = Parser::new(&missing).parse_module::<10, 1>().unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
-        let implementations =
-            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
         assert_eq!(
-            implementations
-                .prove_module(&module, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::Unsatisfied
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
         );
 
         let projection = concat!(
@@ -1161,14 +1389,10 @@ mod tests {
         let mismatch = projection.replace("type Output = T", "type Output = u8");
         let module = Parser::new(&mismatch).parse_module::<10, 1>().unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
-        let implementations =
-            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
         assert_eq!(
-            implementations
-                .prove_module(&module, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::Unsatisfied
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
         );
 
         let exact = concat!(
@@ -1255,14 +1479,10 @@ mod tests {
         let missing = source.replace("impl<T> Visible for T {} ", "");
         let module = Parser::new(&missing).parse_module::<10, 1>().unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
-        let implementations =
-            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
         assert_eq!(
-            implementations
-                .prove_module(&module, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::Unsatisfied
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements
         );
 
         let duplicate = Parser::new(concat!(
@@ -1362,7 +1582,7 @@ mod tests {
     fn proves_inherited_source_supertrait_premises() {
         let satisfied = concat!(
             "trait Parent {} trait Child<Input>: Parent {} ",
-            "impl Parent for u32 {} impl<T> Child<T> for T {} ",
+            "impl Parent for u32 {} impl<T: Parent> Child<T> for T {} ",
             "fn check() where u32: Child<u32> {}"
         );
         let module = Parser::new(satisfied).parse_module::<10, 1>().unwrap();
@@ -1397,7 +1617,7 @@ mod tests {
         implementations.prove_module(&module, &traits).unwrap();
 
         let duplicate_explicit = satisfied.replace(
-            "impl<T> Child<T> for T {}",
+            "impl<T: Parent> Child<T> for T {}",
             "impl<T> Child<T> for T where T: Parent {}",
         );
         let module = Parser::new(&duplicate_explicit)
@@ -1497,14 +1717,10 @@ mod tests {
         let missing = satisfied.replace("impl<T> Parent<T> for T { type Output = T; } ", "");
         let module = Parser::new(&missing).parse_module::<10, 1>().unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
-        let implementations =
-            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
         assert_eq!(
-            implementations
-                .prove_module(&module, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::Unsatisfied
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
         );
 
         let exact_source = concat!(
