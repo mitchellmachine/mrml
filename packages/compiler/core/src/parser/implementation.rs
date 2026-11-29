@@ -1193,6 +1193,13 @@ enum UseScope {
     Root,
     Local,
     CoreMemory,
+    CorePrimitive,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExternalUse {
+    Layout(crate::expression::LayoutNames),
+    Primitive,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1201,7 +1208,7 @@ pub struct UseAlias<'source> {
     pub target_span: Span,
     pub name: &'source str,
     pub name_span: Span,
-    layout: crate::expression::LayoutNames,
+    external: Option<ExternalUse>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1256,6 +1263,11 @@ pub(crate) fn is_primitive_type_name(name: &str) -> bool {
         || crate::IntegerType::from_name(name).is_some()
 }
 
+fn supported_core_primitive(name: &str) -> bool {
+    matches!(name, "bool" | "char" | "str" | "f32" | "f64")
+        || crate::IntegerType::from_name(name).is_some()
+}
+
 pub(crate) struct CorePrimitivePath<'source> {
     pub(crate) member: Option<&'source str>,
     absolute: bool,
@@ -1287,9 +1299,7 @@ pub(crate) fn core_primitive_path(name: &str) -> Option<CorePrimitivePath<'_>> {
         if tokens.next_token().ok()?.is_some() {
             return None;
         }
-        (matches!(member, "bool" | "char" | "str" | "f32" | "f64")
-            || crate::IntegerType::from_name(member).is_some())
-            .then_some(member)
+        supported_core_primitive(member).then_some(member)
     };
     Some(CorePrimitivePath { member: parse_member(), absolute })
 }
@@ -1729,10 +1739,16 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
     TraitImplementation(TraitImplementation<'source>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TypeBinding<'source> {
+    Declaration(usize),
+    Primitive(&'source str),
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ImportTargets<'source> {
     pub(crate) value: Option<&'source str>,
-    pub(crate) type_index: Option<usize>,
+    pub(crate) type_binding: Option<TypeBinding<'source>>,
     pub(crate) layout: crate::expression::LayoutNames,
 }
 
@@ -1741,6 +1757,7 @@ pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> 
     items: [Option<Item<'source, MAX_PARAMETERS>>; MAX_ITEMS],
     import_targets: [ImportTargets<'source>; MAX_ITEMS],
     pub(crate) relative_core_layout_import: Option<Span>,
+    pub(crate) relative_core_primitive_import: Option<Span>,
     item_count: usize,
 }
 
@@ -1752,6 +1769,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             items: [None; MAX_ITEMS],
             import_targets: [ImportTargets::default(); MAX_ITEMS],
             relative_core_layout_import: None,
+            relative_core_primitive_import: None,
             item_count: 0,
         }
     }
@@ -1805,10 +1823,20 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     pub(crate) fn type_item(&self, name: &str) -> Option<(usize, &Item<'source, MAX_PARAMETERS>)> {
-        let index = self
-            .declared_type_index(name)
-            .or_else(|| self.imported_target(name, |targets| targets.type_index))?;
+        let index = self.declared_type_index(name).or_else(|| {
+            self.imported_target(name, |targets| match targets.type_binding {
+                Some(TypeBinding::Declaration(index)) => Some(index),
+                _ => None,
+            })
+        })?;
         Some((index, self.items[index].as_ref()?))
+    }
+
+    pub(crate) fn imported_primitive(&self, name: &str) -> Option<&'source str> {
+        self.imported_target(name, |targets| match targets.type_binding {
+            Some(TypeBinding::Primitive(primitive)) => Some(primitive),
+            _ => None,
+        })
     }
 
     fn imported_layout_names(&self, name: &str) -> crate::expression::LayoutNames {
@@ -1840,7 +1868,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     pub(crate) fn resolves_external_core(&self) -> bool {
-        self.type_item("core").is_none()
+        self.type_item("core").is_none() && self.imported_primitive("core").is_none()
     }
 
     fn resolve_import_targets(&mut self) {
@@ -1852,8 +1880,17 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     continue;
                 };
                 let previous = self.import_targets[index];
-                if !alias.layout.is_empty() {
-                    let current = ImportTargets { layout: alias.layout, ..ImportTargets::default() };
+                if let Some(external) = alias.external {
+                    let current = match external {
+                        ExternalUse::Layout(layout) => ImportTargets {
+                            layout,
+                            ..ImportTargets::default()
+                        },
+                        ExternalUse::Primitive => ImportTargets {
+                            type_binding: Some(TypeBinding::Primitive(alias.target)),
+                            ..ImportTargets::default()
+                        },
+                    };
                     changed |= current != previous;
                     self.import_targets[index] = current;
                     continue;
@@ -1875,10 +1912,12 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                             .or(constructor)
                             .or_else(|| self.imported_target(alias.target, |targets| targets.value))
                     }),
-                    type_index: previous
-                        .type_index
-                        .or(direct_type)
-                        .or_else(|| self.imported_target(alias.target, |targets| targets.type_index)),
+                    type_binding: previous
+                        .type_binding
+                        .or(direct_type.map(TypeBinding::Declaration))
+                        .or_else(|| {
+                            self.imported_target(alias.target, |targets| targets.type_binding)
+                        }),
                     layout: crate::expression::LayoutNames {
                         function: previous.layout.function.or(imported_layout.function),
                         offset_of: previous.layout.offset_of || imported_layout.offset_of,
@@ -5920,17 +5959,24 @@ impl<'source> Parser<'source> {
     fn use_alias(
         &mut self,
         target: Token<'source>,
-        core_memory: bool,
+        scope: UseScope,
     ) -> Result<UseAlias<'source>, ParseError> {
-        let layout = if core_memory {
-            crate::expression::LayoutNames::from_import(target.text)
-                .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, Some(target)))?
-        } else {
-            crate::expression::LayoutNames::default()
+        let external = match scope {
+            UseScope::CoreMemory => Some(ExternalUse::Layout(
+                crate::expression::LayoutNames::from_import(target.text)
+                    .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, Some(target)))?,
+            )),
+            UseScope::CorePrimitive if supported_core_primitive(target.text) => {
+                Some(ExternalUse::Primitive)
+            }
+            UseScope::CorePrimitive => {
+                return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(target)));
+            }
+            _ => None,
         };
         let name = if self.take_text("as")?.is_some() {
             self.named_identifier()?
-        } else if core_memory {
+        } else if external.is_some() {
             target
         } else {
             let expected_alias = self.peek()?;
@@ -5941,7 +5987,7 @@ impl<'source> Parser<'source> {
             target_span: target.span,
             name: name.text,
             name_span: name.span,
-            layout,
+            external,
         })
     }
 
@@ -5971,7 +6017,7 @@ impl<'source> Parser<'source> {
             && (absolute || !self.peek()?.is_some_and(|token| token.text == "as"))
         {
             let root_name = target.map(|token| token.identifier().unwrap_or(token).text);
-            let scope = match (absolute, root_name) {
+            let mut scope = match (absolute, root_name) {
                 (_, Some("core")) => UseScope::CoreMemory,
                 (false, Some("self" | "crate")) => UseScope::Local,
                 _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, target)),
@@ -5979,12 +6025,20 @@ impl<'source> Parser<'source> {
             self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
             if scope == UseScope::CoreMemory {
                 let module_name = self.take()?.and_then(Token::identifier);
-                if !module_name.is_some_and(|name| name.text == "mem") {
-                    return Err(self.error(ParseErrorKind::UnsupportedUsePath, target));
-                }
+                scope = match module_name.map(|name| name.text) {
+                    Some("mem") => UseScope::CoreMemory,
+                    Some("primitive") => UseScope::CorePrimitive,
+                    _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, target)),
+                };
                 self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
                 if !absolute && let Some(root) = target {
-                    module.relative_core_layout_import.get_or_insert(root.span);
+                    if scope == UseScope::CorePrimitive {
+                        module
+                            .relative_core_primitive_import
+                            .get_or_insert(root.span);
+                    } else {
+                        module.relative_core_layout_import.get_or_insert(root.span);
+                    }
                 }
             }
             return self.use_tree(module, scope, group_depth);
@@ -6002,7 +6056,7 @@ impl<'source> Parser<'source> {
             .and_then(Token::value_identifier)
             .filter(|target| target.text != "_")
             .ok_or_else(|| self.error(kind, target))?;
-        let alias = self.use_alias(target, scope == UseScope::CoreMemory)?;
+        let alias = self.use_alias(target, scope)?;
         module.items[module.item_count] = Some(Item::UseAlias(alias));
         module.item_count += 1;
         Ok(())
