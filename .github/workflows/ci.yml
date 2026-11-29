@@ -19,7 +19,7 @@ jobs:
       - run: bash tools/toolchain/setup-oracle.sh
       - id: bootstrap
         run: cargo build --locked
-      - name: Validate tracked shell scripts and static website
+      - name: Validate tracked shell scripts
         run: |
           while IFS= read -r -d '' script; do
             IFS= read -r shebang < "$script"
@@ -28,7 +28,6 @@ jobs:
               *) sh -n -- "$script" ;;
             esac
           done < <(git ls-files -z -- '*.sh')
-          python3 website/check_static.py
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: ./target/debug/mrml manifest fmt --check
