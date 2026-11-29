@@ -64,6 +64,51 @@ mod tests {
     }
 
     #[test]
+    fn type_parameters_shadow_bare_trait_references_in_headers_and_bounds() {
+        for source in [
+            "trait Mark {} impl<Mark> Mark for Mark {}",
+            "trait Mark {} trait Describe<Mark>: Mark {}",
+            "trait Mark {} trait Describe<Mark> where Mark: Mark {}",
+            "trait Mark {} trait Describe<T: Mark, Mark> {}",
+            "trait Mark {} trait Describe {} impl<Mark: Mark> Describe for Mark {}",
+            "trait Mark {} trait Describe {} impl<Mark> Describe for Mark where Mark: Mark {}",
+        ] {
+            let error = Parser::new(source).parse_module::<3, 1>().unwrap_err();
+            assert_eq!(error.kind, crate::ParseErrorKind::TypeParameterUsedAsTrait, "{source}");
+            assert_eq!(&source[error.span.start..error.span.end], "Mark", "{source}");
+        }
+
+        let source = concat!(
+            "trait Mark {} impl<Mark> self::Mark for Mark {} ",
+            "trait Describe<Mark>: crate::Mark where Mark: self::Mark {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn type_parameters_shadow_trait_names_in_associated_type_projections() {
+        let source = concat!(
+            "trait Shape { type Value; } trait Render { type Output; } ",
+            "impl Shape for u8 { type Value = u16; } ",
+            "impl<Shape> Render for Shape where Shape: crate::Shape { ",
+            "type Output = <Shape as Shape>::Value; } ",
+            "fn check() where u8: Render {}",
+        );
+        let error = Parser::new(source).parse_module::<5, 1>().unwrap_err();
+        let start = source.find("as Shape").unwrap() + "as ".len();
+        assert_eq!(error.kind, crate::ParseErrorKind::TypeParameterUsedAsTrait);
+        assert_eq!(error.span, crate::Span { start, end: start + "Shape".len() });
+
+        let qualified = source.replace("as Shape", "as self::Shape");
+        let module = Parser::new(&qualified).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations = SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
     fn source_trait_identity_admission_rejects_duplicates_and_overflow() {
         let duplicate = Parser::new("trait Same {} trait Same {}")
             .parse_module::<65, 1>()

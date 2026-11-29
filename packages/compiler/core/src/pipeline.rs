@@ -277,6 +277,9 @@ impl CompileError {
                 "conflicting export name attributes"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedIdentifier) => "expected an identifier",
+            CompileErrorKind::Parse(ParseErrorKind::TypeParameterUsedAsTrait) => {
+                "type parameter cannot be used as a trait"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedSemicolon) => "expected `;`",
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructFieldColon) => {
                 "expected `:` after the struct field name"

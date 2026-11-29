@@ -58,8 +58,9 @@ Each oracle generation records the rustc version, full commit, date, edition and
 default behavior, Polonius state, trait-solver state, relevant unstable feature
 state, MRML-relevant semantic deltas, and conformance outcome under
 `docs/compiler/oracles/`. Preserve the initial
-[ORACLE-0001](compiler/oracles/ORACLE-0001.md); the current default build and
-behavioral reference is [ORACLE-0004](compiler/oracles/ORACLE-0004.md).
+[ORACLE-0001](compiler/oracles/ORACLE-0001.md). Windows and Linux development
+use standalone [ORACLE-0005](compiler/oracles/ORACLE-0005.md). Hosted CI can use
+[ORACLE-0004](compiler/oracles/ORACLE-0004.md) as its recorded fallback.
 
 An oracle is a reproducible observation point, not a permanent compatibility
 ceiling. To advance it:
@@ -99,11 +100,12 @@ research.
 
 ## Single-module imports
 
-The experimental source pipeline supports private `use self::name as alias;`
-and `use crate::name as alias;` declarations for functions, constants,
-statics, type aliases, structs, enums, and traits in its flat module. Each import
-binds in the namespaces of its target. A type binding can share a name with a value
-binding, and duplicate definitions are checked within each namespace.
+The experimental source pipeline supports private `use name as alias;`,
+`use self::name as alias;`, and `use crate::name as alias;` declarations for
+functions, constants, statics, type aliases, structs, enums, and traits in its
+flat module. Each import binds in the namespaces of its target. A type binding
+can share a name with a value binding, and duplicate definitions are checked
+within each namespace.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
 Imported traits retain their declaration identity in implementations, bounds,
@@ -111,15 +113,20 @@ and associated type projections. Those positions accept bare local trait names
 and `self::` or `crate::` paths. The driver reports a file, line, and column for
 trait errors that have a source span. A direct or imported trait name is
 rejected where those checks require a concrete type.
+Type parameters shadow bare trait references in implementation headers,
+supertraits, bounds, and projections in associated type definitions within
+implementations. Use `self::` or `crate::` to refer to a module trait with the
+same name.
 Tuple and unit struct imports also bind their constructor names. Imports produce
 no object symbols. Local aliases can target another import declared before
 or after them. Resolution is bounded by the item count and diagnoses cycles.
 Type imports that shadow primitive type names are outside the supported subset.
-A single-level group such as `use self::{BASE as seed, step as advance};`
-uses the same local alias rules. Each member counts toward the module item
-limit, and the group supports a trailing comma.
+Groups can mix and nest supported paths, as in
+`use {self::{BASE as seed, step as advance}, core::mem::size_of as bytes};`.
+Each imported alias counts toward the module item limit. Groups support trailing
+commas and use the source delimiter depth limit.
 Private imports of `size_of`, `align_of`, and `offset_of` from `core::mem`
-can use an absolute or relative path, an optional alias, and a single-level group.
+can use an absolute or relative path, an optional alias, and groups.
 The functions bind in the value namespace and take explicit type arguments.
 The `offset_of` macro binds in a separate macro namespace. Scalar module
 initializers can call all three imports by their local names or through
