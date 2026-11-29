@@ -609,6 +609,7 @@ pub enum SourceTraitImplementationErrorKind {
     DuplicatePremise,
     UnsupportedAssociatedTypeProjection,
     UnresolvedAssociatedTypeProjection,
+    ConcreteWherePredicate(SourceTraitObligationErrorKind),
     Goal(TraitGoalError),
 }
 
@@ -1590,6 +1591,21 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 })?;
         }
         table.check_source_associated_type_projections(&projection_checks)?;
+        for item in module.items().iter().flatten() {
+            let Item::TraitImplementation(implementation) = item else {
+                continue;
+            };
+            if implementation.generic_parameters().is_empty() {
+                table
+                    .prove_predicates(implementation.where_predicates(), traits)
+                    .map_err(|error| SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::ConcreteWherePredicate(
+                            error.kind,
+                        ),
+                        span: error.span,
+                    })?;
+            }
+        }
         Ok(table)
     }
 
@@ -1697,7 +1713,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
         function: &Function<'source, MAX_PARAMETERS>,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<(), SourceTraitObligationError> {
-        for predicate in function.where_predicates().iter().flatten() {
+        self.prove_predicates(function.where_predicates(), traits)
+    }
+
+    fn prove_predicates(
+        &self,
+        predicates: &[Option<FunctionWherePredicate<'source>>],
+        traits: &SourceTraitDeclarationTable<'source>,
+    ) -> Result<(), SourceTraitObligationError> {
+        for predicate in predicates.iter().flatten() {
             let (
                 self_type_ref,
                 trait_name,
