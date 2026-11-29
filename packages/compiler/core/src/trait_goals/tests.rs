@@ -260,6 +260,33 @@ mod tests {
     }
 
     #[test]
+    fn associated_type_values_resolve_self_to_the_implementing_type() {
+        let source = concat!(
+            "trait Record { type Value; } trait Gate {} trait Identity { type Value; } ",
+            "impl Record for u8 { type Value = Self; } impl Gate for u16 {} ",
+            "impl<T: Gate> Identity for T { type Value = Self; } ",
+            "fn check() where u8: Record<Value = u8>, u16: Identity<Value = u16> {}",
+        );
+        let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let incorrect = source.replace("Value = u16>", "Value = u32>");
+        let module = Parser::new(&incorrect).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitObligationErrorKind::ProjectionMismatch
+        );
+        assert_eq!(&incorrect[error.span.start..error.span.end], "u32");
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",
