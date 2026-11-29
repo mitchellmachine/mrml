@@ -230,7 +230,9 @@ types also accept checked integer arithmetic and casts on literals,
 primitive associated constants, and named integer constants or immutable
 statics. Named operands retain their declared integer types, including
 checked signed negation before a cast. The result must be `usize` at the
-selected target width. Forward references
+selected target width. Conditional lengths check both arms and the Boolean
+condition before evaluating the selected arm. Named values in either arm
+participate in dependency checks. Forward references
 can defer a layout query. Named lengths in struct fields are evaluated
 when module constants have values, and named lengths in type aliases are
 evaluated when their layout is needed.

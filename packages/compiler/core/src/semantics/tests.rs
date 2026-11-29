@@ -3099,6 +3099,25 @@ mod tests {
     }
 
     #[test]
+    fn conditional_array_lengths_check_both_arms_and_wait_for_named_values() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u16; if WIDE { 4 } else { 2 }]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "const WIDE: bool = true;",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(8));
+
+        let module = Parser::new("type Invalid = [u8; if true { 4 } else { false }];")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
     fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
         let module = Parser::new(concat!(
             "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",
