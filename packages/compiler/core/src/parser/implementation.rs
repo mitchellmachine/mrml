@@ -82,7 +82,7 @@ impl<'source> TypeRef<'source> {
         if !separator.is_some_and(|token| token.text == "::") {
             return Err(parser.error(ParseErrorKind::ExpectedIdentifier, separator));
         }
-        let associated_type = parser.identifier()?;
+        let associated_type = parser.named_identifier()?;
         if let Some(extra) = parser.take()? {
             return Err(parser.error(ParseErrorKind::ExpectedSemicolon, Some(extra)));
         }
@@ -4055,12 +4055,13 @@ impl<'source> Parser<'source> {
     }
 
     fn local_trait_reference(&mut self) -> Result<Token<'source>, ParseError> {
-        let first = self.identifier()?;
-        if !matches!(first.text, "self" | "crate") {
-            return Ok(first);
-        }
+        let first = self.peek()?;
+        let Some(first) = first.filter(|token| matches!(token.text, "self" | "crate")) else {
+            return self.named_identifier();
+        };
+        self.take()?;
         self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::ExpectedIdentifier)?;
-        let member = self.identifier()?;
+        let member = self.named_identifier()?;
         Ok(Token {
             span: Span { start: first.span.start, end: member.span.end },
             ..member
@@ -4073,9 +4074,11 @@ impl<'source> Parser<'source> {
         span: Span,
         parameters: &[Option<&str>],
     ) -> Result<(), ParseError> {
-        // The span of a qualified reference includes its prefix and separator.
+        // A qualified reference includes its path prefix, unlike a bare raw identifier.
         if parameters.contains(&Some(name))
-            && self.source.get(span.start..span.end) == Some(name)
+            && self.source.get(span.start..span.end).is_some_and(|spelling| {
+                spelling.strip_prefix("r#").unwrap_or(spelling) == name
+            })
         {
             return Err(ParseError { kind: ParseErrorKind::TypeParameterUsedAsTrait, span });
         }
@@ -4572,7 +4575,7 @@ impl<'source> Parser<'source> {
                     if !separator.is_some_and(|token| token.text == "::") {
                         return Err(self.error(ParseErrorKind::ExpectedIdentifier, separator));
                     }
-                    let associated_type = self.identifier()?;
+                    let associated_type = self.named_identifier()?;
                     let equals = self.take()?;
                     if !equals.is_some_and(|token| token.text == "=") {
                         return Err(self.error(ParseErrorKind::ExpectedType, equals));
@@ -4980,7 +4983,7 @@ impl<'source> Parser<'source> {
                 if !separator.is_some_and(|token| token.text == "::") {
                     return Err(self.error(ParseErrorKind::ExpectedIdentifier, separator));
                 }
-                let associated_type = self.identifier()?;
+                let associated_type = self.named_identifier()?;
                 let equals = self.take()?;
                 if !equals.is_some_and(|token| token.text == "=") {
                     return Err(self.error(ParseErrorKind::ExpectedEquals, equals));
@@ -5097,16 +5100,11 @@ impl<'source> Parser<'source> {
             }
             let name_text = argument.text[..equals].trim();
             let expected_text = argument.text[equals + 1..].trim();
-            if name_text.is_empty()
-                || expected_text.is_empty()
-                || !name_text.bytes().enumerate().all(|(index, byte)| {
-                    byte == b'_'
-                        || byte.is_ascii_alphabetic()
-                        || (index != 0 && byte.is_ascii_digit())
-                })
-            {
+            let Some((associated_type, false)) = flat_type_name(name_text)
+                .filter(|_| !expected_text.is_empty())
+            else {
                 return Err(self.error(ParseErrorKind::ExpectedType, None));
-            }
+            };
             let name_offset = argument.text[..equals].find(name_text).unwrap();
             let expected_offset =
                 equals + 1 + argument.text[equals + 1..].find(expected_text).unwrap();
@@ -5117,7 +5115,7 @@ impl<'source> Parser<'source> {
                     trait_name_span: bound.span,
                     trait_arguments: positional_arguments,
                     trait_argument_count: positional_argument_count,
-                    associated_type: name_text,
+                    associated_type,
                     associated_type_span: Span {
                         start: argument.span.start + name_offset,
                         end: argument.span.start + name_offset + name_text.len(),
@@ -5136,7 +5134,7 @@ impl<'source> Parser<'source> {
     }
 
     fn trait_declaration(&mut self, public: bool) -> Result<TraitDeclaration<'source>, ParseError> {
-        let name = self.identifier()?;
+        let name = self.named_identifier()?;
         let mut generic_parameters = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
         let mut generic_parameter_defaults = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
         let mut generic_parameter_count = 0usize;
@@ -5294,7 +5292,7 @@ impl<'source> Parser<'source> {
             if !keyword.is_some_and(|token| token.text == "type") {
                 return Err(self.error(ParseErrorKind::UnsupportedTraitBody, keyword));
             }
-            let associated = self.identifier()?;
+            let associated = self.named_identifier()?;
             let default = if self.take_text("=")?.is_some() {
                 Some(self.type_until(&[TokenKind::Semicolon])?)
             } else {
@@ -5428,7 +5426,7 @@ impl<'source> Parser<'source> {
             if !keyword.is_some_and(|token| token.text == "type") {
                 return Err(self.error(ParseErrorKind::UnsupportedTraitImplementationBody, keyword));
             }
-            let associated = self.identifier()?;
+            let associated = self.named_identifier()?;
             let equals = self.take()?;
             if !equals.is_some_and(|token| token.text == "=") {
                 return Err(self.error(ParseErrorKind::ExpectedEquals, equals));
@@ -5990,7 +5988,7 @@ impl<'source> Parser<'source> {
             .ok_or_else(|| self.error(ParseErrorKind::ExpectedIdentifier, token))
     }
 
-    fn use_identifier(&mut self) -> Result<Token<'source>, ParseError> {
+    fn named_identifier(&mut self) -> Result<Token<'source>, ParseError> {
         let identifier = self.value_identifier()?;
         if identifier.text == "_" {
             return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(identifier)));
@@ -6010,7 +6008,7 @@ impl<'source> Parser<'source> {
             crate::expression::LayoutNames::default()
         };
         let name = if self.take_text("as")?.is_some() {
-            self.use_identifier()?
+            self.named_identifier()?
         } else if core_memory {
             target
         } else {
