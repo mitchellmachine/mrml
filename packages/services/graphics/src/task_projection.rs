@@ -48,13 +48,16 @@ pub fn stage_render_task<const TASKS: usize, const CAPS: usize>(
     outgoing: EndpointGrant,
     role: RenderTaskRole,
 ) -> Result<(), ProjectionError> {
-    if task == supervisor || task == peer || outgoing.object.0 == 0 {
+    if task == supervisor || task == peer || peer == supervisor || outgoing.object.0 == 0 {
         return Err(ProjectionError::InvalidEndpoint);
     }
     if !runtime.construction_pending(task)? || runtime.construction_quarantined(task)? {
         return Err(ProjectionError::TaskState);
     }
-    runtime.context(peer)?;
+    if runtime.construction_quarantined(peer)? {
+        return Err(ProjectionError::TaskState);
+    }
+    runtime.validate_unique_page_table_root(peer)?;
     runtime.validate_unique_page_table_root(task)?;
     let entry = runtime.context_mut(task)?;
     if entry.r12 | entry.r13 | entry.r14 | entry.r15 != 0 {
