@@ -122,7 +122,10 @@ or implementation can combine bounds with `+`. Each bound and associated type
 equality counts toward the existing predicate limit. The bounded checker still
 rejects repeated identical predicates.
 The driver reports a file, line, and column for trait errors that have a source span. A direct or imported trait name is
-rejected where those checks require a concrete type.
+rejected where those checks require a concrete type. Concrete type names must
+resolve to primitives or declared local types and aliases. Unknown names do
+not introduce nominal types. Raw spellings of primitive names, such as
+`r#u8`, resolve to the same primitive.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
 implementations. Use `self::` or `crate::` to refer to a module trait with the
