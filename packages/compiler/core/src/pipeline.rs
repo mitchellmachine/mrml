@@ -441,6 +441,10 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::ConcreteWherePredicate(_),
                 ..
             }) => "could not prove the concrete implementation where predicate",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
+                ..
+            }) => "could not prove the trait declaration bounds for this implementation",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
             CompileErrorKind::TraitObligation(_) => "trait obligation proof failed",
             CompileErrorKind::FunctionNotFound => "requested function was not found",
@@ -2479,8 +2483,8 @@ mod tests {
         let error = compile(&mismatch, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
             })
         ));
