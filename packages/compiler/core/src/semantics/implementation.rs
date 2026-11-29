@@ -198,6 +198,7 @@ pub enum SemanticErrorKind {
     UnknownEnumVariant,
     EnumVariantCastRequiresFieldlessEnum,
     ShadowedCoreLayoutPath,
+    ShadowedCorePrimitivePath,
     RecursiveStructFieldType,
     PackedStructContainsAlignedStruct,
     EnumDiscriminantTargetWidth,
@@ -247,6 +248,14 @@ pub fn analyze_constants<
         && !module.resolves_external_core()
     {
         return Err(SemanticError { kind: SemanticErrorKind::ShadowedCoreLayoutPath, span });
+    }
+    if let Some(span) = module.relative_core_primitive_import
+        && !module.resolves_external_core()
+    {
+        return Err(SemanticError {
+            kind: SemanticErrorKind::ShadowedCorePrimitivePath,
+            span,
+        });
     }
     let mut symbols = [None; MAX_ITEMS];
     let mut struct_states = [StructFieldState::Unchecked; MAX_ITEMS];
@@ -302,7 +311,7 @@ pub fn analyze_constants<
                 let targets = module.import_targets(item_index);
                 let has_value = targets.value.is_some() || targets.layout.function.is_some();
                 let has_macro = targets.layout.offset_of;
-                if !has_value && !has_macro && targets.type_index.is_none() {
+                if !has_value && !has_macro && targets.type_binding.is_none() {
                     let kind = if module.value_name(alias.target).is_none() {
                         SemanticErrorKind::CyclicImport
                     } else {
@@ -313,7 +322,13 @@ pub fn analyze_constants<
                         span: alias.target_span,
                     });
                 }
-                if targets.type_index.is_some() && crate::parser::is_primitive_type_name(alias.name)
+                let same_primitive = matches!(
+                    targets.type_binding,
+                    Some(crate::parser::TypeBinding::Primitive(primitive)) if primitive == alias.name
+                );
+                if targets.type_binding.is_some()
+                    && crate::parser::is_primitive_type_name(alias.name)
+                    && !same_primitive
                 {
                     return Err(SemanticError {
                         kind: SemanticErrorKind::PrimitiveTypeImportShadow,
@@ -321,7 +336,7 @@ pub fn analyze_constants<
                     });
                 }
                 let namespaces = (u8::from(has_value) * VALUE_NAMESPACE)
-                    | (u8::from(targets.type_index.is_some()) * TYPE_NAMESPACE)
+                    | (u8::from(targets.type_binding.is_some()) * TYPE_NAMESPACE)
                     | (u8::from(has_macro) * MACRO_NAMESPACE);
                 (alias.name, alias.name_span, namespaces)
             }
@@ -605,6 +620,10 @@ pub(crate) fn resolve_module_type_name<
             if matches!(identifier, "f32" | "f64") {
                 return Ok(ResolvedSourceType::Float(identifier));
             }
+        }
+        if let Some(primitive) = module.imported_primitive(identifier) {
+            name = primitive;
+            continue;
         }
         match module.type_item(identifier) {
             Some((index, Item::Struct(declaration))) => {
