@@ -113,8 +113,9 @@ and `self::` or `crate::` paths. The driver reports a file, line, and column for
 trait errors that have a source span. A direct or imported trait name is
 rejected where those checks require a concrete type.
 Type parameters shadow bare trait references in implementation headers,
-supertraits and bounds. Use `self::` or `crate::` to refer to a module trait
-with the same name.
+supertraits, bounds, and projections in associated type definitions within
+implementations. Use `self::` or `crate::` to refer to a module trait with the
+same name.
 Tuple and unit struct imports also bind their constructor names. Imports produce
 no object symbols. Local aliases can target another import declared before
 or after them. Resolution is bounded by the item count and diagnoses cycles.

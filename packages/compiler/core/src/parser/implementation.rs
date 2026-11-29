@@ -5378,6 +5378,15 @@ impl<'source> Parser<'source> {
                 return Err(self.error(ParseErrorKind::ExpectedEquals, equals));
             }
             let value = self.type_until(&[TokenKind::Semicolon])?;
+            if generic_parameter_count != 0
+                && let Ok(Some(projection)) = value.parse_trait_projection()
+            {
+                self.validate_trait_reference_scope(
+                    projection.trait_name,
+                    projection.trait_name_span,
+                    &generic_parameters[..generic_parameter_count],
+                )?;
+            }
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
             associated_types[associated_type_count] = Some(TraitAssociatedTypeImplementation {
                 name: associated.text,
