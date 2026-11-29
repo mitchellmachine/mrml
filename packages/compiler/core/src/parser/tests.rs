@@ -816,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn bounds_and_rejects_unsupported_function_where_predicates() {
+    fn bounds_function_where_predicates_and_rejects_invalid_bound_lists() {
         let overflow = Parser::new(concat!(
             "fn check() where T0: Trait, T1: Trait, T2: Trait, T3: Trait, ",
             "T4: Trait, T5: Trait, T6: Trait, T7: Trait, T8: Trait {}"
@@ -825,10 +825,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(overflow.kind, ParseErrorKind::TooManyWherePredicates);
 
-        let compound = Parser::new("fn check() where u32: First + Second {}")
+        let invalid = Parser::new("fn check() where u32: First + + Second {}")
             .parse_module::<2, 1>()
             .unwrap_err();
-        assert_eq!(compound.kind, ParseErrorKind::ExpectedBody);
+        assert_eq!(invalid.kind, ParseErrorKind::ExpectedIdentifier);
     }
 
     #[test]

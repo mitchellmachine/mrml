@@ -117,8 +117,10 @@ Type parameters in trait declarations and implementations also normalize
 raw identifiers in binder lookup. Function bounds accept associated type
 bindings such as `where u8: Source<Output = u16>`. The checker proves both
 the trait bound and its associated type equality, including when the bound
-also has positional type arguments. The bounded checker still rejects repeated
-identical predicates.
+also has positional type arguments. A `where` predicate on a function, trait,
+or implementation can combine bounds with `+`. Each bound and associated type
+equality counts toward the existing predicate limit. The bounded checker still
+rejects repeated identical predicates.
 The driver reports a file, line, and column for trait errors that have a source span. A direct or imported trait name is
 rejected where those checks require a concrete type.
 Type parameters shadow bare trait references in implementation headers,
