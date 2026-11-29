@@ -125,7 +125,9 @@ The driver reports a file, line, and column for trait errors that have a source 
 rejected where those checks require a concrete type. Concrete type names must
 resolve to primitives or declared local types and aliases. Unknown names do
 not introduce nominal types. Raw spellings of primitive names, such as
-`r#u8`, resolve to the same primitive.
+`r#u8`, resolve to the same primitive. An associated type definition written
+as `type Output = Self;` resolves to the implementing type in concrete and
+generic implementations.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
 implementations. Use `self::` or `crate::` to refer to a module trait with the
