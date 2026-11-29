@@ -724,15 +724,15 @@ fn declared_module_constant<'module, 'source, const MAX_ITEMS: usize, const MAX_
 fn module_array_length_binding<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
-) -> Option<(&'source str, crate::IntegerType)> {
+) -> Option<(&'source str, ScalarConstantType)> {
     let constant = declared_module_constant(module, module.value_name(name)?)?;
     let ty = resolve_module_scalar_type_name(module, constant.ty.text).ok()?;
-    Some((constant.name, crate::IntegerType::from_name(ty)?))
+    Some((constant.name, ScalarConstantType::from_name(ty)?))
 }
 
 struct ArrayLengthValues<'a> {
     value: &'a dyn Fn(&str) -> Option<u128>,
-    integer_type: &'a dyn Fn(&str) -> Option<crate::IntegerType>,
+    scalar_type: &'a dyn Fn(&str) -> Option<ScalarConstantType>,
 }
 
 impl ConstantResolver for ArrayLengthValues<'_> {
@@ -741,7 +741,14 @@ impl ConstantResolver for ArrayLengthValues<'_> {
     }
 
     fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
-        (self.integer_type)(name)
+        match (self.scalar_type)(name)? {
+            ScalarConstantType::Integer(ty) => ty,
+            _ => None,
+        }
+    }
+
+    fn resolves_bool(&self, name: &str) -> bool {
+        (self.scalar_type)(name) == Some(ScalarConstantType::Bool)
     }
 }
 
@@ -749,6 +756,7 @@ fn closed_array_length_node(kind: ExprKind<'_>) -> bool {
     matches!(
         kind,
         ExprKind::Integer(_)
+            | ExprKind::Bool(_)
             | ExprKind::IntegerAssociatedConstant { .. }
             | ExprKind::Unary {
                 operator: UnaryOperator::Negate | UnaryOperator::Not,
@@ -756,6 +764,7 @@ fn closed_array_length_node(kind: ExprKind<'_>) -> bool {
             }
             | ExprKind::Binary { .. }
             | ExprKind::Cast { target: crate::CastType::Integer(_), .. }
+            | ExprKind::If { .. }
     )
 }
 
@@ -766,7 +775,17 @@ pub(crate) fn resolve_closed_array_length(text: &str, pointer_bits: u8) -> Optio
     if !expression.nodes().iter().flatten().all(|node| closed_array_length_node(node.kind)) {
         return None;
     }
+    validate_array_length_type::<0, 0>(&expression, None)?;
     execute_array_length(&expression, pointer_bits, &crate::NoConstants)
+}
+
+fn validate_array_length_type<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    expression: &ExpressionTree<'_, MAX_CONST_FUNCTION_EXPRESSION_NODES>,
+    module: Option<&Module<'_, MAX_ITEMS, MAX_PARAMETERS>>,
+) -> Option<()> {
+    let expected = ScalarConstantType::Integer(Some(crate::IntegerType::Usize));
+    let inferred = check_scalar_constant_types(expression, module, expected, &|_| None).ok()?;
+    (!inferred.is_some_and(|ty| ty.common_type(expected).is_none())).then_some(())
 }
 
 fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
@@ -777,7 +796,7 @@ fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
 ) -> Option<u128> {
     if let Some((name, _)) = crate::parser::flat_type_name(text) {
         let (name, ty) = module_array_length_binding(module, name)?;
-        if ty != crate::IntegerType::Usize {
+        if ty != ScalarConstantType::Integer(Some(crate::IntegerType::Usize)) {
             return None;
         }
         return constants.map_or(Some(0), |lookup| lookup(name));
@@ -785,35 +804,32 @@ fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     let expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
         .parse()
         .ok()?;
-    let mut uses_named_values = false;
-    for node in expression.nodes().iter().flatten() {
-        match node.kind {
-            ExprKind::Identifier(name) => {
-                module_array_length_binding(module, name)?;
-                uses_named_values = true;
-            }
-            kind if closed_array_length_node(kind) => {}
-            _ => return None,
-        }
+    if !expression.nodes().iter().flatten().all(|node| {
+        matches!(node.kind, ExprKind::Identifier(_)) || closed_array_length_node(node.kind)
+    }) {
+        return None;
     }
-    let length_type = crate::IntegerType::Usize;
-    if uses_named_values {
-        let expected = ScalarConstantType::Integer(Some(length_type));
-        let inferred = check_scalar_constant_types(&expression, module, expected, &|_| None).ok()?;
-        if inferred.is_some_and(|inferred| inferred.common_type(expected).is_none()) {
-            return None;
-        }
-        if constants.is_none() {
-            return Some(0);
-        }
-    }
+    validate_array_length_type(&expression, Some(module))?;
     let binding = |name: &str| module_array_length_binding(module, name);
+    let mut has_dependencies = false;
+    for node in expression.nodes().iter().flatten() {
+        if let ExprKind::Identifier(name) = node.kind {
+            let (name, _) = binding(name)?;
+            if let Some(lookup) = constants {
+                lookup(name)?;
+            }
+            has_dependencies = true;
+        }
+    }
+    if has_dependencies && constants.is_none() {
+        return Some(0);
+    }
     let resolver = ArrayLengthValues {
         value: &|name| {
             let lookup = constants?;
             lookup(binding(name)?.0)
         },
-        integer_type: &|name| Some(binding(name)?.1),
+        scalar_type: &|name| Some(binding(name)?.1),
     };
     execute_array_length(&expression, pointer_bits, &resolver)
 }
@@ -1271,7 +1287,7 @@ fn check_scalar_const_dependencies<
             span,
         });
     }
-    let _ = check_scalar_constant_types(tree, module, result_type, &|_| None)?;
+    let _ = check_scalar_constant_types(tree, Some(module), result_type, &|_| None)?;
     Ok(pending.or_else(|| unavailable_scalar_const_helper_dependency(tree, values)))
 }
 
@@ -1691,20 +1707,19 @@ fn check_scalar_constant_types<
     const MAX_PARAMETERS: usize,
 >(
     tree: &ExpressionTree<'_, MAX_NODES>,
-    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    module: Option<&Module<'_, MAX_ITEMS, MAX_PARAMETERS>>,
     result_type: ScalarConstantType,
     local_type: &dyn Fn(&str) -> Option<ScalarConstantType>,
 ) -> Result<Option<ScalarConstantType>, SemanticError> {
     use crate::IntegerType;
 
     let declaration = |name| {
-        module
-            .value_name(name)
-            .and_then(|name| module.value_item(name))
+        let module = module?;
+        module.value_name(name).and_then(|name| module.value_item(name))
     };
     let declared_type = |text| {
-        resolve_module_scalar_type_name(module, text)
-            .ok()
+        module
+            .and_then(|module| resolve_module_scalar_type_name(module, text).ok())
             .and_then(ScalarConstantType::from_name)
             .or_else(|| ScalarConstantType::from_name(text))
     };
@@ -1743,7 +1758,7 @@ fn check_scalar_constant_types<
                 let function = if local_type(callee).is_some() {
                     None
                 } else {
-                    find_declared_const_function(module, callee)
+                    module.and_then(|module| find_declared_const_function(module, callee))
                 }
                 .ok_or(SemanticError {
                         kind: SemanticErrorKind::InvalidScalarConstCallTarget,
@@ -2931,7 +2946,7 @@ fn validate_const_scalar_expression<
             ConstCallType::Bool => ScalarConstantType::Bool,
         };
         let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
-        let actual = check_scalar_constant_types(tree, context.module, expected, &|name| {
+        let actual = check_scalar_constant_types(tree, Some(context.module), expected, &|name| {
             bindings.iter().rev().flatten().find(|binding| binding.name == name)
                 .map(|binding| match binding.ty {
                     ConstCallType::Integer(ty) => ScalarConstantType::Integer(Some(ty)),
