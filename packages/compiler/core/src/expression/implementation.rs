@@ -2633,8 +2633,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         };
         if element.kind == TokenKind::OpenParen {
             self.expect_layout_token(")")?;
-        } else if element.text == "*" {
-            self.layout_pointer_type(element, nesting + 1)?;
+        } else if matches!(element.text, "*" | "&" | "&&") {
+            self.layout_indirection_type(element, nesting + 1)?;
         } else if matches!(element.text, "fn" | "unsafe" | "extern") {
             self.layout_function_pointer_type(element)?;
         } else {
@@ -2691,37 +2691,44 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         Ok(crate::TypeRef { text, span })
     }
 
-    fn layout_pointer_type(
+    fn layout_indirection_type(
         &mut self,
-        star: Token<'source>,
+        outer: Token<'source>,
         nesting: usize,
     ) -> Result<crate::TypeRef<'source>, ExpressionError> {
         if nesting == crate::parser::MAX_DELIMITER_DEPTH {
-            return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(star)));
+            return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(outer)));
         }
-        let mut pointers = 1;
-        let first = loop {
-            let qualifier = self.take()?;
-            if !qualifier.is_some_and(|token| matches!(token.text, "const" | "mut")) {
-                return Err(self.error(ExpressionErrorKind::ExpectedExpression, qualifier));
+        let mut indirections = 0;
+        let mut first = outer;
+        while matches!(first.text, "*" | "&" | "&&") {
+            indirections += if first.text == "&&" { 2 } else { 1 };
+            if indirections > crate::parser::MAX_DELIMITER_DEPTH {
+                return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(first)));
             }
-            let token = self
+            if first.text == "*" {
+                let qualifier = self.take()?;
+                if !qualifier.is_some_and(|token| matches!(token.text, "const" | "mut")) {
+                    return Err(self.error(ExpressionErrorKind::ExpectedExpression, qualifier));
+                }
+            } else {
+                if self.peek()?.is_some_and(|token| token.kind == TokenKind::Lifetime) {
+                    self.take()?;
+                }
+                if self.peek()?.is_some_and(|token| token.text == "mut") {
+                    self.take()?;
+                }
+            }
+            first = self
                 .take()?
                 .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, None))?;
-            if token.text != "*" {
-                break token;
-            }
-            if pointers == crate::parser::MAX_DELIMITER_DEPTH {
-                return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(token)));
-            }
-            pointers += 1;
-        };
+        }
         let end = match first.kind {
             TokenKind::OpenParen => self.expect_layout_token(")")?.span.end,
             TokenKind::OpenBracket => self.array_layout_operand(first, nesting + 1)?.1.end,
             _ => self.flat_type_ref(first)?.span.end,
         };
-        let span = Span { start: star.span.start, end };
+        let span = Span { start: outer.span.start, end };
         let text = self.lexer.source_text(span).ok_or(ExpressionError {
             kind: ExpressionErrorKind::InvalidExpressionTree,
             span,
@@ -2863,7 +2870,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let token = ty.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
         let operand = match token.kind {
             TokenKind::OpenBracket => self.array_layout_operand(token, 0)?.0,
-            _ if token.text == "*" => TypeLayoutOperand::Named(self.layout_pointer_type(token, 0)?),
+            _ if matches!(token.text, "*" | "&" | "&&") => {
+                TypeLayoutOperand::Named(self.layout_indirection_type(token, 0)?)
+            }
             _ if matches!(token.text, "fn" | "unsafe" | "extern") => {
                 TypeLayoutOperand::Named(self.layout_function_pointer_type(token)?)
             }
