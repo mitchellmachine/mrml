@@ -438,6 +438,14 @@ impl CompileError {
                 ..
             }) => "could not resolve the associated type projection",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::AmbiguousAssociatedTypeProjection,
+                ..
+            }) => "qualify the ambiguous associated type as <Type as Trait>::Associated",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnknownAssociatedType,
+                ..
+            }) => "unknown associated type in implementation",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::ConcreteWherePredicate(_),
                 ..
             }) => "could not prove a concrete where predicate on this implementation",
@@ -2100,8 +2108,8 @@ mod tests {
         let error = compile(&missing, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection,
                 ..
             })
         ));
@@ -2265,8 +2273,8 @@ mod tests {
         let error = compile(&missing, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
             })
         ));
@@ -2287,8 +2295,8 @@ mod tests {
         let error = compile(&mismatch, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
             })
         ));
@@ -2362,8 +2370,8 @@ mod tests {
         let error = compile(&missing, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
             })
         ));
@@ -2373,7 +2381,7 @@ mod tests {
     fn proves_inherited_source_supertraits_before_codegen() {
         let source = concat!(
             "trait Parent {} trait Child<Input>: Parent {} ",
-            "impl Parent for u32 {} impl<T> Child<T> for T {} ",
+            "impl Parent for u32 {} impl<T: Parent> Child<T> for T {} ",
             "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> u64 ",
             "where u32: Child<u32> { 42 }"
         );
@@ -2404,8 +2412,8 @@ mod tests {
         let error = compile(&missing, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
             })
         ));
