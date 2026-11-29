@@ -141,7 +141,9 @@ for the impl parameters, the impl's bounds, and the available implementations.
 The receiver or a trait argument can use `Self` or a named impl parameter.
 The compiler detects projection cycles during admission. An impl's explicit
 associated type definition may use `Self::Type` for an associated type of the
-implemented trait or its supertraits. Ambiguous names require a qualified path.
+implemented trait or its supertraits. A generic parameter path such as
+`T::Type` uses the declared bounds on that parameter, including their
+supertraits. Ambiguous names require a qualified path.
 Trait declarations and implementations check explicit `where` predicates
 at admission when all their types are concrete. This also applies to generic
 declarations and implementations. Predicates that depend on a generic

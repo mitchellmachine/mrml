@@ -440,7 +440,7 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::AmbiguousAssociatedTypeProjection,
                 ..
-            }) => "qualify the ambiguous associated type as <Self as Trait>::Type",
+            }) => "qualify the ambiguous associated type as <Type as Trait>::Associated",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnknownAssociatedType,
                 ..
