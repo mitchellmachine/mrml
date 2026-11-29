@@ -2688,11 +2688,32 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         Ok((TypeLayoutOperand::Named(crate::TypeRef { text, span }), span))
     }
 
+    fn expect_type_path_name(&mut self, expected: &str) -> Result<(), ExpressionError> {
+        let token = self.take()?;
+        if token.and_then(Token::identifier).is_some_and(|name| name.text == expected) {
+            Ok(())
+        } else {
+            Err(self.error(ExpressionErrorKind::ExpectedExpression, token))
+        }
+    }
+
     fn flat_type_ref(
         &mut self,
         first: Token<'source>,
     ) -> Result<crate::TypeRef<'source>, ExpressionError> {
-        let member = if matches!(first.text, "self" | "crate") {
+        let absolute = first.kind == TokenKind::PathSeparator;
+        let core_path = absolute
+            || (first.identifier().is_some_and(|name| name.text == "core")
+                && self.peek()?.is_some_and(|token| token.kind == TokenKind::PathSeparator));
+        let member = if core_path {
+            if absolute {
+                self.expect_type_path_name("core")?;
+            }
+            self.expect_layout_token("::")?;
+            self.expect_type_path_name("primitive")?;
+            self.expect_layout_token("::")?;
+            self.take()?
+        } else if matches!(first.text, "self" | "crate") {
             self.expect_layout_token("::")?;
             self.take()?
         } else {
@@ -2902,21 +2923,16 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 self.expect_layout_token(")")?;
                 TypeLayoutOperand::Fixed { name: "()", size: 0 }
             }
-            _ => {
-                let name = token
-                    .identifier()
-                    .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, ty))?;
-                match name.text {
-                    "bool" => TypeLayoutOperand::Fixed { name: "bool", size: 1 },
-                    "char" => TypeLayoutOperand::Fixed { name: "char", size: 4 },
-                    name => match IntegerType::from_name(name) {
-                        Some(integer_type) => {
-                            TypeLayoutOperand::Integer(integer_type, IntegerAssociatedConstant::SizeOf)
-                        }
-                        None => TypeLayoutOperand::Named(self.flat_type_ref(token)?),
-                    },
-                }
-            }
+            _ => match token.identifier().map(|name| name.text) {
+                Some("bool") => TypeLayoutOperand::Fixed { name: "bool", size: 1 },
+                Some("char") => TypeLayoutOperand::Fixed { name: "char", size: 4 },
+                name => match name.and_then(IntegerType::from_name) {
+                    Some(integer_type) => {
+                        TypeLayoutOperand::Integer(integer_type, IntegerAssociatedConstant::SizeOf)
+                    }
+                    None => TypeLayoutOperand::Named(self.flat_type_ref(token)?),
+                },
+            },
         };
         let fold_size = kind == LayoutQueryKind::Size && relative_core.is_none();
         let expression = match operand {
@@ -7147,7 +7163,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             } else if let Some(integer_type) = IntegerType::from_name(first.text) {
                 (CastType::Integer(integer_type), first.span.end)
             } else if first.kind == TokenKind::Identifier
-                || (first.kind == TokenKind::RawIdentifier && self.integer_cast_types.is_some())
+                || (matches!(first.kind, TokenKind::RawIdentifier | TokenKind::PathSeparator)
+                    && self.integer_cast_types.is_some())
             {
                 let Some(resolve_type) = self.integer_cast_types else {
                     return Err(self.error(ExpressionErrorKind::UnsupportedCastType, Some(first)));
