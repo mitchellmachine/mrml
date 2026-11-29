@@ -6,6 +6,17 @@ evidence ledger in `packages/compiler/core/README.md`. If chat history or a loca
 worktree is lost, recover this checkpoint first and verify every claim against
 the named commit and current source.
 
+## Oracle 5: associated projection checkpoint
+
+The integrated compiler preserves source checkpoints `35e060c1`, `ad9ac34b`
+and `3b48d081`. Together they check repeated function bounds, diagnose
+unresolvable concrete associated projections when admitting an implementation,
+and resolve contextual `Self` in projection receivers and trait arguments.
+The source checkpoints record paired Rust 2024 conformance fixtures for PE and
+ELF using standalone ORACLE-0005 (`df75c16c97e310baa8accd9e056daa44cc2450c2`).
+The combined integration is gated on the compiler core and driver suites and
+repository assurance on Windows gnullvm and Arch WSL.
+
 ## Integrated literal conformance checkpoint
 
 Signed commits `b107887c` and `0314dd24` on `main` align character
