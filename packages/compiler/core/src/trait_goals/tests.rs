@@ -223,6 +223,43 @@ mod tests {
     }
 
     #[test]
+    fn source_trait_types_resolve_names_before_assigning_identity() {
+        for (source, missing) in [
+            ("trait Shape {} impl Shape for Missing {}", "Missing"),
+            ("trait Shape<T> {} impl Shape<Missing> for u8 {}", "Missing"),
+            ("trait Shape<T = Missing> {}", "Missing"),
+            (
+                "trait Shape { type Output; } impl Shape for u8 { type Output = Missing; }",
+                "Missing",
+            ),
+            (
+                "trait Shape {} impl Shape for outside::Missing {}",
+                "outside::Missing",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsupportedSelfType
+            );
+            assert_eq!(&source[error.span.start..error.span.end], missing);
+        }
+
+        let source = "trait Shape {} impl Shape for r#u8 {} fn check() where u8: Shape {}";
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("r#u8"),
+            implementations.get_type("u8")
+        );
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",
@@ -1229,6 +1266,22 @@ mod tests {
 
         let type_overflow = concat!(
             "trait Value {} ",
+            "struct T00; struct T01; struct T02; struct T03; ",
+            "struct T04; struct T05; struct T06; struct T07; ",
+            "struct T08; struct T09; struct T10; struct T11; ",
+            "struct T12; struct T13; struct T14; struct T15; ",
+            "struct T16; struct T17; struct T18; struct T19; ",
+            "struct T20; struct T21; struct T22; struct T23; ",
+            "struct T24; struct T25; struct T26; struct T27; ",
+            "struct T28; struct T29; struct T30; struct T31; ",
+            "struct T32; struct T33; struct T34; struct T35; ",
+            "struct T36; struct T37; struct T38; struct T39; ",
+            "struct T40; struct T41; struct T42; struct T43; ",
+            "struct T44; struct T45; struct T46; struct T47; ",
+            "struct T48; struct T49; struct T50; struct T51; ",
+            "struct T52; struct T53; struct T54; struct T55; ",
+            "struct T56; struct T57; struct T58; struct T59; ",
+            "struct T60; struct T61; struct T62; struct T63; ",
             "impl Value for T00 {} impl Value for T01 {} impl Value for T02 {} impl Value for T03 {} ",
             "impl Value for T04 {} impl Value for T05 {} impl Value for T06 {} impl Value for T07 {} ",
             "impl Value for T08 {} impl Value for T09 {} impl Value for T10 {} impl Value for T11 {} ",
@@ -1245,12 +1298,13 @@ mod tests {
             "impl Value for T52 {} impl Value for T53 {} impl Value for T54 {} impl Value for T55 {} ",
             "impl Value for T56 {} impl Value for T57 {} impl Value for T58 {} impl Value for T59 {} ",
             "impl Value for T60 {} impl Value for T61 {} impl Value for T62 {} impl Value for T63 {} ",
-            "impl Value for T64 {}",
+            "impl Value for u8 {}",
         );
-        let overflow = Parser::new(type_overflow).parse_module::<66, 1>().unwrap();
+        let overflow = Parser::new(type_overflow).parse_module::<130, 1>().unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&overflow).unwrap();
         let error = SourceTraitImplementationTable::from_module(&overflow, &traits).unwrap_err();
         assert_eq!(error.kind, SourceTraitImplementationErrorKind::TooManyTypes);
+        assert_eq!(&type_overflow[error.span.start..error.span.end], "u8");
     }
 
     #[test]
