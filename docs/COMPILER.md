@@ -135,11 +135,11 @@ as `type Output = Self;` resolves to the implementing type in concrete and
 generic implementations. The unit type `()` has one identity across direct
 uses and aliases in trait positions. An explicit concrete associated type
 projection must resolve during implementation admission, including in generic
-or conditional implementations with no function uses. A projection can use
-`Self` as the receiver or trait argument. For a parameter-dependent
-projection using `Self`, admission accepts a matching implementation bound
-or proves the projection through the available implementations with distinct
-rigid types for the generic parameters.
+or conditional implementations with no function uses. For a parameter-dependent
+projection, admission proves the projected trait using distinct rigid types
+for the impl parameters, the impl's bounds, and the available implementations.
+The receiver or a trait argument can use `Self` or a named impl parameter.
+The compiler detects projection cycles during admission.
 Trait declarations and implementations check explicit `where` predicates
 at admission when all their types are concrete. This also applies to generic
 declarations and implementations. Predicates that depend on a generic
