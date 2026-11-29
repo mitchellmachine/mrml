@@ -57,8 +57,32 @@ impl<'source> TraitProjectionTypeRef<'source> {
 }
 
 impl<'source> TypeRef<'source> {
+    fn ungrouped(mut self) -> Self {
+        for _ in 0..MAX_DELIMITER_DEPTH {
+            let mut parser = Parser::new(self.text);
+            if !matches!(parser.take_text("("), Ok(Some(_))) {
+                break;
+            }
+            let Ok(inner) = parser.type_until(&[TokenKind::Comma, TokenKind::CloseParen]) else {
+                break;
+            };
+            if !matches!(parser.take_text(")"), Ok(Some(_))) || !matches!(parser.peek(), Ok(None)) {
+                break;
+            }
+            self = Self {
+                text: inner.text,
+                span: Span {
+                    start: self.span.start + inner.span.start,
+                    end: self.span.start + inner.span.end,
+                },
+            };
+        }
+        self
+    }
+
     pub(crate) fn associated_type_path(self) -> Option<(TypeRef<'source>, TypeRef<'source>)> {
-        let mut parser = Parser::new(self.text);
+        let value = self.ungrouped();
+        let mut parser = Parser::new(value.text);
         let receiver = match parser.take_text("Self").ok()? {
             Some(token) => token,
             None => parser.named_identifier().ok()?,
@@ -71,8 +95,8 @@ impl<'source> TypeRef<'source> {
         let located = |token: Token<'source>| TypeRef {
             text: token.text,
             span: Span {
-                start: self.span.start + token.span.start,
-                end: self.span.start + token.span.end,
+                start: value.span.start + token.span.start,
+                end: value.span.start + token.span.end,
             },
         };
         Some((located(receiver), located(associated)))
@@ -81,7 +105,8 @@ impl<'source> TypeRef<'source> {
     pub fn parse_trait_projection(
         self,
     ) -> Result<Option<TraitProjectionTypeRef<'source>>, ParseError> {
-        let mut parser = Parser::new(self.text);
+        let value = self.ungrouped();
+        let mut parser = Parser::new(value.text);
         if parser.take_text("<")?.is_none() {
             return Ok(None);
         }
@@ -107,7 +132,7 @@ impl<'source> TypeRef<'source> {
         if let Some(extra) = parser.take()? {
             return Err(parser.error(ParseErrorKind::ExpectedSemicolon, Some(extra)));
         }
-        let offset = self.span.start;
+        let offset = value.span.start;
         let offset_type = |ty: TypeRef<'source>| TypeRef {
             text: ty.text,
             span: Span {
@@ -1325,21 +1350,16 @@ pub(crate) fn core_primitive_path(name: &str) -> Option<CorePrimitivePath<'_>> {
     Some(CorePrimitivePath { member: parse_member(), absolute })
 }
 
-pub(crate) fn ungrouped_type(mut text: &str) -> &str {
-    for _ in 0..MAX_DELIMITER_DEPTH {
-        let mut parser = Parser::new(text);
-        if !matches!(parser.take_text("("), Ok(Some(_))) {
-            break;
-        }
-        let Ok(inner) = parser.type_until(&[TokenKind::Comma, TokenKind::CloseParen]) else {
-            break;
-        };
-        if !matches!(parser.take_text(")"), Ok(Some(_))) || !matches!(parser.peek(), Ok(None)) {
-            break;
-        }
-        text = inner.text;
+pub(crate) fn ungrouped_type(text: &str) -> &str {
+    TypeRef {
+        text,
+        span: Span {
+            start: 0,
+            end: text.len(),
+        },
     }
-    text
+    .ungrouped()
+    .text
 }
 
 pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {

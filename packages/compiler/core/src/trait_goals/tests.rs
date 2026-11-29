@@ -346,6 +346,41 @@ mod tests {
     }
 
     #[test]
+    fn grouped_associated_type_paths_keep_the_inner_source_span() {
+        let source = concat!(
+            "trait Pair { type Left; type Right; } ",
+            "impl Pair for u8 { type Left = u16; type Right = ((/* item */ Self::Left)); } ",
+            "fn check() where u8: Pair<Right = u16> {}",
+        );
+        for value in ["Self::Left", "<u8 as Pair>::Left"] {
+            let source = source.replace("Self::Left", value);
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+
+        for (value, kind) in [
+            (
+                "Self::Missing",
+                SourceTraitImplementationErrorKind::UnknownAssociatedType,
+            ),
+            (
+                "<u8 as Missing>::Left",
+                SourceTraitImplementationErrorKind::UnknownTrait,
+            ),
+        ] {
+            let source = source.replace("Self::Left", value);
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], "Missing");
+        }
+    }
+
+    #[test]
     fn named_associated_type_paths_use_the_receivers_bounds() {
         let source = concat!(
             "trait Parent { type Item; } trait Ready: Parent {} ",
