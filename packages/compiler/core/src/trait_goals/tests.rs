@@ -346,6 +346,45 @@ mod tests {
     }
 
     #[test]
+    fn self_associated_type_shorthand_preserves_inherited_arguments() {
+        let source = concat!(
+            "trait Parent<Input> { type Item; } trait Child<T>: Parent<T> { type Value; } ",
+            "impl<T> Parent<T> for T { type Item = T; } ",
+            "impl<T> Child<T> for T { type Value = Self::Item; } ",
+            "fn check() where u8: Child<u8, Value = u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let missing = source.replace("Self::Item", "Self::Missing");
+        let module = Parser::new(&missing).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnknownAssociatedType
+        );
+        assert_eq!(&missing[error.span.start..error.span.end], "Missing");
+
+        let ambiguous = source
+            .replace("type Value; }", "type Item; type Value; }")
+            .replace(
+                "type Value = Self::Item; }",
+                "type Item = u8; type Value = Self::Item; }",
+            );
+        let module = Parser::new(&ambiguous).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::AmbiguousAssociatedTypeProjection
+        );
+    }
+
+    #[test]
     fn parameter_dependent_associated_type_projections_use_local_bounds() {
         let source = concat!(
             "trait Map<Input> { type Value; } trait Ready<T>: Map<T> {} ",
