@@ -5146,7 +5146,7 @@ impl<'source> Parser<'source> {
                     let token = self.peek()?;
                     return Err(self.error(ParseErrorKind::TooManyGenericArguments, token));
                 }
-                let parameter = self.identifier()?;
+                let parameter = self.named_identifier()?;
                 generic_parameters[generic_parameter_count] = Some(parameter.text);
                 generic_parameter_count += 1;
                 let mut consumed_declaration_close = false;
@@ -5337,7 +5337,7 @@ impl<'source> Parser<'source> {
                     let token = self.peek()?;
                     return Err(self.error(ParseErrorKind::TooManyGenericArguments, token));
                 }
-                let parameter = self.identifier()?;
+                let parameter = self.named_identifier()?;
                 generic_parameters[generic_parameter_count] = Some(parameter.text);
                 generic_parameter_count += 1;
                 let mut consumed_implementation_close = false;
