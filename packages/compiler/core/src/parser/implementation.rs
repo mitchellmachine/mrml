@@ -69,7 +69,7 @@ impl<'source> TypeRef<'source> {
         if !as_token.is_some_and(|token| token.text == "as") {
             return Err(parser.error(ParseErrorKind::ExpectedIdentifier, as_token));
         }
-        let trait_name = parser.identifier()?;
+        let trait_name = parser.local_trait_reference()?;
         let (trait_arguments, trait_argument_count, consumed_projection_close) =
             parser.source_trait_arguments()?;
         if !consumed_projection_close {
@@ -3998,6 +3998,19 @@ impl<'source> Parser<'source> {
         }
     }
 
+    fn local_trait_reference(&mut self) -> Result<Token<'source>, ParseError> {
+        let first = self.identifier()?;
+        if !matches!(first.text, "self" | "crate") {
+            return Ok(first);
+        }
+        self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::ExpectedIdentifier)?;
+        let member = self.identifier()?;
+        Ok(Token {
+            span: Span { start: first.span.start, end: member.span.end },
+            ..member
+        })
+    }
+
     fn expect_kind(
         &mut self,
         kind: TokenKind,
@@ -4464,7 +4477,7 @@ impl<'source> Parser<'source> {
                     if !as_token.is_some_and(|token| token.text == "as") {
                         return Err(self.error(ParseErrorKind::ExpectedIdentifier, as_token));
                     }
-                    let trait_name = self.identifier()?;
+                    let trait_name = self.local_trait_reference()?;
                     let (trait_arguments, trait_argument_count, consumed_projection_close) =
                         self.source_trait_arguments()?;
                     if !consumed_projection_close {
@@ -4496,7 +4509,7 @@ impl<'source> Parser<'source> {
                 } else {
                     let self_type = self.type_until(&[TokenKind::Colon])?;
                     self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedColon)?;
-                    let trait_name = self.identifier()?;
+                    let trait_name = self.local_trait_reference()?;
                     let (trait_arguments, trait_argument_count, consumed_outer_close) =
                         self.source_trait_arguments()?;
                     if consumed_outer_close {
@@ -4871,7 +4884,7 @@ impl<'source> Parser<'source> {
                 if !as_token.is_some_and(|token| token.text == "as") {
                     return Err(self.error(ParseErrorKind::ExpectedIdentifier, as_token));
                 }
-                let predicate_trait = self.identifier()?;
+                let predicate_trait = self.local_trait_reference()?;
                 let (trait_arguments, trait_argument_count, consumed_projection_close) =
                     self.source_trait_arguments()?;
                 if !consumed_projection_close {
@@ -4903,7 +4916,7 @@ impl<'source> Parser<'source> {
             } else {
                 let predicate_self = self.type_until(&[TokenKind::Colon])?;
                 self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedColon)?;
-                let predicate_trait = self.identifier()?;
+                let predicate_trait = self.local_trait_reference()?;
                 let (trait_arguments, trait_argument_count, consumed_outer_close) =
                     self.source_trait_arguments()?;
                 if consumed_outer_close {
@@ -5058,7 +5071,7 @@ impl<'source> Parser<'source> {
                 let mut consumed_declaration_close = false;
                 if self.take_text(":")?.is_some() {
                     loop {
-                        let bound = self.identifier()?;
+                        let bound = self.local_trait_reference()?;
                         let (trait_arguments, trait_argument_count, consumed_outer_close) =
                             self.source_trait_arguments()?;
                         self.push_implemented_trait_bound(
@@ -5106,7 +5119,7 @@ impl<'source> Parser<'source> {
                     let token = self.peek()?;
                     return Err(self.error(ParseErrorKind::TooManySupertraits, token));
                 }
-                let supertrait = self.identifier()?;
+                let supertrait = self.local_trait_reference()?;
                 let (mut arguments, mut argument_count, consumed_outer_close) =
                     self.source_trait_arguments()?;
                 if consumed_outer_close {
@@ -5240,7 +5253,7 @@ impl<'source> Parser<'source> {
                 let mut consumed_implementation_close = false;
                 if self.take_text(":")?.is_some() {
                     loop {
-                        let bound = self.identifier()?;
+                        let bound = self.local_trait_reference()?;
                         let (trait_arguments, trait_argument_count, consumed_outer_close) =
                             self.source_trait_arguments()?;
                         self.push_implemented_trait_bound(
@@ -5276,7 +5289,7 @@ impl<'source> Parser<'source> {
                 break;
             }
         }
-        let trait_name = self.identifier()?;
+        let trait_name = self.local_trait_reference()?;
         let (trait_arguments, trait_argument_count, consumed_outer_close) =
             self.source_trait_arguments()?;
         if consumed_outer_close {
