@@ -476,6 +476,37 @@ mod tests {
     }
 
     #[test]
+    fn grouped_trait_type_parameters_preserve_contextual_proofs() {
+        let source = concat!(
+            "trait Gate { type Value; } trait Mark<T = (Self)> { type Value; } ",
+            "impl Gate for u8 { type Value = u16; } ",
+            "impl<T: Gate> Mark<(T)> for ((T)) { type Value = <(Self) as Gate>::Value; } ",
+        );
+        let valid = source.replace(
+            "::Value; } ",
+            "::Value; } fn check() where u8: Mark<Value = u16> {}",
+        );
+        let module = Parser::new(&valid).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let unbounded = source.replace("T: Gate", "T");
+        let module = Parser::new(&unbounded).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+        );
+        assert_eq!(
+            &unbounded[error.span.start..error.span.end],
+            "<(Self) as Gate>::Value"
+        );
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",
