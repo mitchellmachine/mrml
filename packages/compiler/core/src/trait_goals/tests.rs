@@ -425,6 +425,32 @@ mod tests {
     }
 
     #[test]
+    fn implementation_header_trait_arguments_resolve_self_before_coherence() {
+        let source = concat!(
+            "trait Mark<Input = Self> { type Value; } ",
+            "impl Mark<Self> for u8 { type Value = Self; } ",
+            "fn check() where u8: Mark<Value = u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let overlap = source.replace(
+            "fn check()",
+            "impl Mark<u8> for u8 { type Value = u8; } fn check()",
+        );
+        let module = Parser::new(&overlap).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::Goal(TraitGoalError::OverlappingImplementation)
+        );
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",
