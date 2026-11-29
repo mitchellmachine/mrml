@@ -52,6 +52,7 @@ extern "efiapi" fn efi_main() -> ! {
     for value in result {
         report(value);
     }
+    report(u32::from_le_bytes(*b"DONE"));
     stop()
 }
 

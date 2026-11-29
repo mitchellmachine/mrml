@@ -5206,4 +5206,6 @@ mod tests {
         );
         assert_eq!(vms.state(vm), Ok(mrml_kernel::VmState::Running));
     }
+
+    mod graphics_cpu;
 }
