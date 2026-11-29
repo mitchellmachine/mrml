@@ -2682,6 +2682,182 @@ mod tests {
     }
 
     #[test]
+    fn const_helper_tail_layout_calls_resolve_names_and_dependencies() {
+        let module = Parser::new(concat!(
+            "use core::mem::offset_of as offset; ",
+            "#[repr(C)] struct Pair { first:u8, last:u32 } ",
+            "type Data = [u16; LENGTH]; ",
+            "const fn measure(offset:usize) -> usize { ",
+            "offset!(Pair,last) + size_of::<Data>() + offset } ",
+            "const OUT: usize = measure(2); ",
+            "const LENGTH: usize = 3;",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(12));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> usize { if false { size_of::<Missing>() } else { 42 } } ",
+            "const OUT: usize = fail();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> u8 { if false { size_of::<u16>() } else { 2u8 } } ",
+            "const OUT: u8 = fail();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::ConditionalConstantTypeMismatch);
+    }
+
+    #[test]
+    fn const_local_layout_calls_use_the_scope_before_the_binding() {
+        let module = Parser::new(concat!(
+            "type Words = [u16; LENGTH]; ",
+            "const fn measure() -> usize { let size_of = size_of::<Words>(); size_of } ",
+            "const OUT: usize = measure(); ",
+            "const LENGTH: usize = 4;",
+        ))
+        .parse_module::<4, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 4, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(8));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> usize { ",
+            "let out = if false { size_of::<Missing>() } else { 42 }; out } ",
+            "const OUT: usize = fail();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+    }
+
+    #[test]
+    fn explicit_const_returns_resolve_layout_names_and_forward_lengths() {
+        let module = Parser::new(concat!(
+            "type Words = [u16; LENGTH]; ",
+            "const fn measure() -> usize { ",
+            "let base:usize = EXTRA; return size_of::<Words>() + base; } ",
+            "const OUT: usize = measure(); ",
+            "const EXTRA: usize = 2; ",
+            "const LENGTH: usize = 3;",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 12, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(8));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> u8 { return if false { size_of::<u16>() } else { 42u8 }; } ",
+            "const OUT: u8 = fail();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::ConditionalConstantTypeMismatch);
+
+        let module = Parser::new(concat!(
+            "const OUT: usize = measure(); ",
+            "const fn measure() -> usize { return size_of::<u16>(); return OUT; }",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(2));
+    }
+
+    #[test]
+    fn const_conditional_returns_check_layouts_before_selecting_a_value() {
+        let module = Parser::new(concat!(
+            "type Data = [u8; LENGTH]; ",
+            "const fn measure() -> usize { ",
+            "if size_of::<u16>() == 2 { return size_of::<Data>(); } return 0; } ",
+            "const OUT: usize = measure(); ",
+            "const LENGTH: usize = 4;",
+        ))
+        .parse_module::<4, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 4, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(4));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> usize { ",
+            "if false { return size_of::<Missing>(); } return 42; } ",
+            "const OUT: usize = fail();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+    }
+
+    #[test]
+    fn const_return_chains_check_all_branches_and_stop_after_an_exhaustive_return() {
+        let module = Parser::new(concat!(
+            "type Data = [u8; LENGTH]; ",
+            "const fn measure(flag: bool) -> usize { ",
+            "if flag { return size_of::<u16>(); } ",
+            "else if align_of::<u8>() == 1 { return size_of::<Data>(); } ",
+            "else { return 0; } return OUT; } ",
+            "const OUT: usize = measure(false); ",
+            "const LENGTH: usize = 5;",
+        ))
+        .parse_module::<4, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 4, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(5));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> u8 { ",
+            "if true { return 42u8; } else { return align_of::<u16>(); } } ",
+            "const OUT: u8 = fail();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch)
+        );
+    }
+
+    #[test]
+    fn const_assignments_resolve_layouts_and_check_the_destination_type() {
+        let module = Parser::new(concat!(
+            "type Data = [u8; LENGTH]; ",
+            "const fn measure() -> usize { ",
+            "let mut n = 1; n += size_of::<Data>(); n } ",
+            "const OUT: usize = measure(); ",
+            "const LENGTH: usize = 5;",
+        ))
+        .parse_module::<4, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 4, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(6));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> u8 { ",
+            "let mut n = 0u8; n = size_of::<u8>(); n } ",
+            "const OUT: u8 = fail();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch)
+        );
+    }
+
+    #[test]
     fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
         let module = Parser::new(concat!(
             "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",

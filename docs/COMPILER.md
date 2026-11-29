@@ -279,6 +279,19 @@ Module initializers validate these type arguments in all branches.
 Scalar module initializers can use the Rust prelude functions
 `size_of::<T>()` and `align_of::<T>()`. Module declarations and imports in
 the value namespace take precedence.
+Scalar const helpers use the same layout names in local initializers, scalar
+assignment operands, tail expressions, and straight-line explicit returns.
+Parameters and earlier local values can shadow functions. A new binding enters
+scope after its initializer. Assignment operands use the destination scalar
+type, with an independently typed integer count for a compound shift.
+Layout queries can wait for later module constants that determine array
+lengths. Scalar branch types are
+checked before evaluation. Conditional returns and `else if`/`else` return
+chains resolve layout names in every condition and return operand.
+Dependency scanning considers every branch, then stops at an unconditional
+return or an exhaustive return chain. Evaluation follows the first matching
+branch or the final `else`. A chain without a matching condition or final
+`else` falls through.
 A local type or trait name `core` shadows the relative path. The absolute
 path still selects the external crate. On the native x86-64 targets,
 `#[repr(C)]` struct sizes include field alignment and trailing padding.
