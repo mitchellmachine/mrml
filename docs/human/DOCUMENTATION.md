@@ -45,6 +45,7 @@ reading every technical document in order.
 | CPU, microcode, scheduling, power, or telemetry | [CPU platform](../platform/CPU_PLATFORM.md) |
 | UEFI boot entries, Secure Boot, or recovery boot | [UEFI boot management](../platform/UEFI_BOOT_MANAGEMENT.md) |
 | Memory allocation, mapping, sharing, or DMA | [Memory resource model](../memory/MEMORY_RESOURCE_MODEL.md) |
+| Native graphics API, backend profiles and acceptance | [Graphics API design](../gpu/graphics-api/README.md) |
 | GPU architecture or bring-up | [GPU architecture](../gpu/GPU_ARCHITECTURE.md), [Virtual GPU](../gpu/VIRTUAL_GPU.md), and [Driver bring-up](../gpu/DRIVER_BRINGUP.md) |
 | Ethernet, Wi-Fi, or Bluetooth administration | [Network administration](../network/NETWORK_ADMINISTRATION.md) |
 | Storage, optical media, or filesystems | [Storage and optical](../storage/STORAGE_AND_OPTICAL.md) |

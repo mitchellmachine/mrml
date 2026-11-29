@@ -1,0 +1,135 @@
+//! Synchronous CPU executor for the graphics service. Each call operates only on
+//! the slices borrowed by its caller. Guest handles and wire records belong at
+//! the future service admission boundary, outside this execution core.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod render_queue;
+
+pub use mrml_interface_gui_surface_v1::SurfaceFormat;
+pub use mrml_kernel::Color;
+use mrml_kernel::{FramebufferError, FramebufferLayout, FramebufferSurface, PixelFormat};
+
+/// Reference implementation ceilings per operation, independent of caller quotas.
+pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_INVOCATIONS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Empty,
+    Limit,
+    LengthMismatch,
+    InvalidImage,
+    Raster(FramebufferError),
+}
+
+fn check_count(count: usize, limit: usize) -> Result<(), Error> {
+    match count {
+        0 => Err(Error::Empty),
+        n if n > limit => Err(Error::Limit),
+        _ => Ok(()),
+    }
+}
+
+/// Fill exactly the destination view.
+pub fn fill(target: &mut [u8], value: u8) -> Result<(), Error> {
+    check_count(target.len(), MAX_BYTES)?;
+    target.fill(value);
+    Ok(())
+}
+
+/// Copy two already-resolved, disjoint byte views.
+pub fn copy(source: &[u8], target: &mut [u8]) -> Result<(), Error> {
+    check_count(source.len(), MAX_BYTES)?;
+    if source.len() != target.len() {
+        return Err(Error::LengthMismatch);
+    }
+    target.copy_from_slice(source);
+    Ok(())
+}
+
+/// One opaque replace rectangle in physical texel coordinates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct ImageMut<'a> {
+    bytes: &'a mut [u8],
+    layout: FramebufferLayout,
+}
+
+impl<'a> ImageMut<'a> {
+    /// Accept exact private backing, including row padding. The initial CPU
+    /// subset requires a whole number of four-byte texels per row.
+    pub fn new(
+        bytes: &'a mut [u8],
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+        format: SurfaceFormat,
+    ) -> Result<Self, Error> {
+        check_count(bytes.len(), MAX_BYTES)?;
+        if !stride_bytes.is_multiple_of(4)
+            || u64::from(stride_bytes) * u64::from(height) != bytes.len() as u64
+        {
+            return Err(Error::InvalidImage);
+        }
+        let pixel_format = match format {
+            SurfaceFormat::Rgba8Srgb => PixelFormat::RedGreenBlueReserved,
+            SurfaceFormat::Bgra8Srgb => PixelFormat::BlueGreenRedReserved,
+        };
+        let layout = FramebufferLayout::new(
+            bytes.len() as u64,
+            width,
+            height,
+            stride_bytes / 4,
+            pixel_format,
+        )
+        .map_err(Error::Raster)?;
+        Ok(Self { bytes, layout })
+    }
+
+    /// The shared renderer preflights the full rectangle before writing.
+    /// Its private RGBX result becomes opaque sRGB only inside that rectangle.
+    pub fn replace_opaque(&mut self, rect: Rect, color: Color) -> Result<(), Error> {
+        FramebufferSurface::from_layout(self.layout, self.bytes)
+            .and_then(|mut surface| {
+                surface.fill_rectangle(rect.x, rect.y, rect.width, rect.height, color)
+            })
+            .map_err(Error::Raster)?;
+        let stride = self.layout.stride() as usize * 4;
+        let start = rect.x as usize * 4;
+        let end = start + rect.width as usize * 4;
+        for row in self
+            .bytes
+            .chunks_exact_mut(stride)
+            .skip(rect.y as usize)
+            .take(rect.height as usize)
+        {
+            for pixel in row[start..end].chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fixed reference workload for the compute conformance vector. This is an
+/// internal backend operation, not a general shader loader or a graph opcode.
+pub fn increment_u32(source: &[u32], target: &mut [u32]) -> Result<(), Error> {
+    check_count(source.len(), MAX_INVOCATIONS)?;
+    if source.len() != target.len() {
+        return Err(Error::LengthMismatch);
+    }
+    for (input, output) in source.iter().zip(target) {
+        *output = input.wrapping_add(1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

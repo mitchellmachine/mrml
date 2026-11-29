@@ -1,0 +1,46 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.interface.graphics.render"
+kind = "interface"
+name = "mrml-interface-graphics-render-v1"
+profile = "interface"
+
+[interface]
+abi = "mrml-call-v1"
+fingerprint = "32fc043ed892e54ed341b0081a9d8a15bd88999272df92c9ffe2bbcf91bff8e8"
+generation = 1
+schema = "1.mri"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_interface_graphics_render_v1"
+
+[rust]
+crate_name = "mrml_interface_graphics_render_v1"
+crate_type = "lib"
+source = "packages/interfaces/org.mrml.interface.graphics.render/src/lib.rs"
+
+[[host_build]]
+targets = ["WINDOWS", "LINUX"]
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]
+
+[[projected_build]]
+targets = ["UEFI"]
