@@ -319,6 +319,64 @@ mod tests {
     }
 
     #[test]
+    fn unconditional_concrete_associated_type_projections_must_resolve() {
+        let source = concat!(
+            "trait Map { type Value; } trait Forward { type Value; } ",
+            "impl Forward for u8 { type Value = <u8 as Map>::Value; } ",
+        );
+        let valid = source.replace(
+            "trait Forward { type Value; } ",
+            "trait Forward { type Value; } impl Map for u8 { type Value = u16; } ",
+        );
+        let module = Parser::new(&valid).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+        );
+        assert_eq!(
+            &source[error.span.start..error.span.end],
+            "<u8 as Map>::Value"
+        );
+    }
+
+    #[test]
+    fn self_in_associated_projection_operands_uses_contextual_proof() {
+        let source = concat!(
+            "trait Map<Input> { type Value; } trait Forward { type Value; } ",
+            "impl Map<u8> for u8 { type Value = u16; } ",
+            "impl<T: Map<T>> Forward for T { type Value = <Self as Map<Self>>::Value; } ",
+        );
+        let valid = source.replace(
+            "::Value; } ",
+            "::Value; } fn check() where u8: Forward<Value = u16> {}",
+        );
+        let module = Parser::new(&valid).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let unbounded = source.replace("T: Map<T>", "T");
+        let module = Parser::new(&unbounded).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+        );
+        assert_eq!(
+            &unbounded[error.span.start..error.span.end],
+            "<Self as Map<Self>>::Value"
+        );
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",
@@ -1690,7 +1748,7 @@ mod tests {
     }
 
     #[test]
-    fn source_function_obligations_reject_missing_unknown_and_duplicate_predicates() {
+    fn source_function_obligations_check_missing_unknown_and_repeated_bounds() {
         let missing = Parser::new("trait Visible {} fn check() where u32: Visible {}")
             .parse_module::<4, 1>()
             .unwrap();
@@ -1725,25 +1783,42 @@ mod tests {
             SourceTraitObligationErrorKind::UnknownTrait
         );
 
-        let duplicate = Parser::new(concat!(
+        let repeated = Parser::new(concat!(
             "trait Visible {} impl Visible for u32 {} ",
             "fn check() where u32: Visible, u32: Visible {}"
         ))
         .parse_module::<5, 1>()
         .unwrap();
-        let traits = SourceTraitDeclarationTable::from_module(&duplicate).unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&repeated).unwrap();
         let implementations =
-            SourceTraitImplementationTable::from_module(&duplicate, &traits).unwrap();
-        let Some(Item::Function(function)) = duplicate.items()[2] else {
-            panic!("expected function")
-        };
-        assert_eq!(
-            implementations
-                .prove_function(&function, &traits)
-                .unwrap_err()
-                .kind,
-            SourceTraitObligationErrorKind::DuplicatePredicate
+            SourceTraitImplementationTable::from_module(&repeated, &traits).unwrap();
+        implementations.prove_module(&repeated, &traits).unwrap();
+    }
+
+    #[test]
+    fn repeated_associated_type_bindings_must_each_hold() {
+        let source = concat!(
+            "trait Record { type Value; } ",
+            "impl Record for u8 { type Value = u16; } ",
+            "fn check() where u8: Record<Value = u16, Value = u16> {}",
         );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let conflict = source.replace("Value = u16>", "Value = u32>");
+        let module = Parser::new(&conflict).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitObligationErrorKind::ProjectionMismatch
+        );
+        assert_eq!(&conflict[error.span.start..error.span.end], "u32");
     }
 
     fn concrete_clause(

@@ -608,6 +608,7 @@ pub enum SourceTraitImplementationErrorKind {
     UnknownPremiseTrait,
     DuplicatePremise,
     UnsupportedAssociatedTypeProjection,
+    UnresolvedAssociatedTypeProjection,
     Goal(TraitGoalError),
 }
 
@@ -731,8 +732,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         }
                     }
                     for associated in implementation.associated_types().iter().flatten() {
-                        let value =
-                            implementation_associated_value_type(associated.value, implementation);
+                        let value = implementation_context_type(associated.value, implementation);
                         let projection = value.parse_trait_projection().map_err(|_| {
                             SourceTraitImplementationError {
                                 kind: SourceTraitImplementationErrorKind::UnsupportedAssociatedTypeProjection,
@@ -740,18 +740,22 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             }
                         })?;
                         if let Some(projection) = projection {
+                            let receiver =
+                                implementation_context_type(projection.self_type, implementation);
                             if !implementation
                                 .generic_parameters()
-                                .contains(&Some(source_parameter_name(projection.self_type.text)))
+                                .contains(&Some(source_parameter_name(receiver.text)))
                             {
-                                intern_type(projection.self_type)?;
+                                intern_type(receiver)?;
                             }
                             for argument in projection.trait_arguments().iter().flatten() {
+                                let argument =
+                                    implementation_context_type(*argument, implementation);
                                 if !implementation
                                     .generic_parameters()
                                     .contains(&Some(source_parameter_name(argument.text)))
                                 {
-                                    intern_type(*argument)?;
+                                    intern_type(argument)?;
                                 }
                             }
                         } else if !implementation
@@ -1284,8 +1288,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 }
                 seen[seen_count] = Some(associated.id);
                 seen_count += 1;
-                let value_type =
-                    implementation_associated_value_type(source_value.value, implementation);
+                let value_type = implementation_context_type(source_value.value, implementation);
                 let value = table.get_type(value_type.text).unwrap().id;
                 table
                     .associated_types
@@ -1353,6 +1356,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
             }
             implementation_index += 1;
         }
+        // Retain source spans at the matching lowered value indices until all implementations are available.
+        let mut projection_checks = [None; MAX_TRAIT_ASSOCIATED_TYPE_VALUES];
         let mut generic_implementation_index = 0u32;
         for item in module.items().iter().flatten() {
             let Item::TraitImplementation(implementation) = item else {
@@ -1406,12 +1411,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             kind: SourceTraitImplementationErrorKind::UnknownAssociatedType,
                             span: projection.associated_type_span,
                         })?;
+                    let receiver =
+                        implementation_context_type(projection.self_type, implementation);
                     let mut goal = BoundImplementedTraitGoal::new(
                         projected_trait.id,
-                        source_bound_type(projection.self_type, implementation, &table)?,
+                        source_bound_type(receiver, implementation, &table)?,
                     );
                     for argument in projection.trait_arguments().iter().flatten() {
-                        goal.push_argument(source_bound_type(*argument, implementation, &table)?)
+                        let argument = implementation_context_type(*argument, implementation);
+                        goal.push_argument(source_bound_type(argument, implementation, &table)?)
                             .map_err(|kind| SourceTraitImplementationError {
                                 kind: SourceTraitImplementationErrorKind::Goal(kind),
                                 span: argument.span,
@@ -1430,13 +1438,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     )
                 } else {
                     let value_type =
-                        implementation_associated_value_type(source_value.value, implementation);
+                        implementation_context_type(source_value.value, implementation);
                     GenericTraitAssociatedTypeValue::new(
                         GenericTraitImplementationId::new(generic_implementation_index),
                         associated.id,
                         source_bound_type(value_type, implementation, &table)?,
                     )
                 };
+                let value_index = table.generic_associated_types.value_count;
                 table
                     .generic_associated_types
                     .insert(&table.generic_implementations, value)
@@ -1444,6 +1453,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: source_value.name_span,
                     })?;
+                if let Some(projection) = projection {
+                    let uses_self = projection.self_type.text == "Self"
+                        || projection
+                            .trait_arguments()
+                            .iter()
+                            .flatten()
+                            .any(|argument| argument.text == "Self");
+                    projection_checks[value_index] = Some((source_value.value.span, uses_self));
+                }
             }
             for associated_id in declaration.associated_types().iter().flatten() {
                 if seen[..seen_count].contains(&Some(*associated_id)) {
@@ -1571,7 +1589,59 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     span: implementation.trait_name_span,
                 })?;
         }
+        table.check_source_associated_type_projections(&projection_checks)?;
         Ok(table)
+    }
+
+    fn check_source_associated_type_projections(
+        &self,
+        projection_checks: &[Option<(Span, bool)>; MAX_TRAIT_ASSOCIATED_TYPE_VALUES],
+    ) -> Result<(), SourceTraitImplementationError> {
+        for (check, value) in projection_checks
+            .iter()
+            .zip(&self.generic_associated_types.values)
+        {
+            let (Some((span, uses_self)), Some(value)) = (*check, *value) else {
+                continue;
+            };
+            let GenericTraitAssociatedTypeTerm::Projection(projection) = value.value else {
+                unreachable!();
+            };
+            let owner = self
+                .generic_implementations
+                .find(value.implementation_id)
+                .unwrap()
+                .implementation;
+            let has_context = owner.parameter_count() != 0
+                || !owner.premises().is_empty()
+                || !owner.projection_premises().is_empty();
+            if has_context && (!uses_self || owner.premises().contains(&Some(projection.goal))) {
+                continue;
+            }
+            let unresolved = SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection,
+                span,
+            };
+            let goal_error = |kind| SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::Goal(kind),
+                span,
+            };
+            let goal = instantiate_bound_goal(projection.goal, &[]).map_err(|_| unresolved)?;
+            let solution = normalize_concrete_trait_projection(
+                &self.implementations,
+                &self.generic_implementations,
+                &TraitWhereClauseDatabase::EMPTY,
+                &self.associated_types,
+                &self.generic_associated_types,
+                goal,
+                projection.associated_type_id,
+            )
+            .map_err(goal_error)?;
+            if !matches!(solution, TraitProjectionSolution::Unique(_)) {
+                return Err(unresolved);
+            }
+        }
+        Ok(())
     }
 
     pub fn types(&self) -> &[Option<SourceTraitType<'source>>] {
@@ -1627,80 +1697,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         function: &Function<'source, MAX_PARAMETERS>,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<(), SourceTraitObligationError> {
-        for (index, predicate) in function.where_predicates().iter().flatten().enumerate() {
-            if function.where_predicates()[..index]
-                .iter()
-                .flatten()
-                .any(|known| match (known, predicate) {
-                    (
-                        FunctionWherePredicate::Implemented {
-                            self_type: left_self,
-                            trait_name: left_trait,
-                            trait_arguments: left_arguments,
-                            trait_argument_count: left_count,
-                            ..
-                        },
-                        FunctionWherePredicate::Implemented {
-                            self_type: right_self,
-                            trait_name: right_trait,
-                            trait_arguments: right_arguments,
-                            trait_argument_count: right_count,
-                            ..
-                        },
-                    ) => {
-                        left_self.text == right_self.text
-                            && left_trait == right_trait
-                            && left_count == right_count
-                            && left_arguments[..*left_count]
-                                .iter()
-                                .zip(&right_arguments[..*right_count])
-                                .all(|(left, right)| left.unwrap().text == right.unwrap().text)
-                    }
-                    (
-                        FunctionWherePredicate::ProjectionEquality {
-                            self_type: left_self,
-                            trait_name: left_trait,
-                            trait_arguments: left_arguments,
-                            trait_argument_count: left_count,
-                            associated_type: left_associated,
-                            expected_type: left_expected,
-                            ..
-                        },
-                        FunctionWherePredicate::ProjectionEquality {
-                            self_type: right_self,
-                            trait_name: right_trait,
-                            trait_arguments: right_arguments,
-                            trait_argument_count: right_count,
-                            associated_type: right_associated,
-                            expected_type: right_expected,
-                            ..
-                        },
-                    ) => {
-                        left_self.text == right_self.text
-                            && left_trait == right_trait
-                            && left_count == right_count
-                            && left_arguments[..*left_count]
-                                .iter()
-                                .zip(&right_arguments[..*right_count])
-                                .all(|(left, right)| left.unwrap().text == right.unwrap().text)
-                            && left_associated == right_associated
-                            && left_expected.text == right_expected.text
-                    }
-                    _ => false,
-                })
-            {
-                return Err(SourceTraitObligationError {
-                    kind: SourceTraitObligationErrorKind::DuplicatePredicate,
-                    span: match predicate {
-                        FunctionWherePredicate::Implemented {
-                            trait_name_span, ..
-                        }
-                        | FunctionWherePredicate::ProjectionEquality {
-                            trait_name_span, ..
-                        } => *trait_name_span,
-                    },
-                });
-            }
+        for predicate in function.where_predicates().iter().flatten() {
             let (
                 self_type_ref,
                 trait_name,
@@ -2094,7 +2091,7 @@ fn source_implementation_predicates_same(
     }
 }
 
-fn implementation_associated_value_type<'source>(
+fn implementation_context_type<'source>(
     value: TypeRef<'source>,
     implementation: &crate::TraitImplementation<'source>,
 ) -> TypeRef<'source> {
