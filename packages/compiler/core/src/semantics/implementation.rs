@@ -806,7 +806,11 @@ fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         }
         return constants.map_or(Some(0), |lookup| lookup(name));
     }
+    let cast_types = |name: &str| {
+        resolve_module_scalar_type_name(module, name).ok().and_then(crate::IntegerType::from_name)
+    };
     let expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
+        .with_integer_cast_types(&cast_types)
         .without_block_bindings()
         .parse()
         .ok()?;

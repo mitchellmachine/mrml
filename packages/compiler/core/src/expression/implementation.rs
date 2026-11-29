@@ -2344,6 +2344,14 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         self
     }
 
+    pub(crate) fn with_integer_cast_types(
+        mut self,
+        resolve_type: &'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync),
+    ) -> Self {
+        self.integer_cast_types = Some(resolve_type);
+        self
+    }
+
     pub(crate) fn without_block_bindings(mut self) -> Self {
         self.allow_block_bindings = false;
         self

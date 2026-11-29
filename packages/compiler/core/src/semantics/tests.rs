@@ -3161,6 +3161,25 @@ mod tests {
     }
 
     #[test]
+    fn array_length_cast_targets_resolve_integer_aliases() {
+        let module = Parser::new(concat!(
+            "type Buffer = [u16; (259u16 as Narrow) as self::Len]; ",
+            "const SIZE: usize = size_of::<Buffer>(); ",
+            "type Narrow = u8; type Count = usize; use self::Count as Len;",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<1, 12, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(6));
+
+        let module = Parser::new("type Narrow = u8; type Invalid = [u8; 3usize as Narrow];")
+            .parse_module::<2, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
     fn declared_array_lengths_resolve_forward_values_and_report_cycles() {
         let module = Parser::new(concat!(
             "const OFFSET: usize = core::mem::offset_of!(Record, tail); ",

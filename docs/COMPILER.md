@@ -228,9 +228,10 @@ Array fields and aliases can use local `usize` constants or immutable
 statics as lengths, including qualified and renamed imports. Declared array
 types also accept checked integer arithmetic and casts on literals,
 primitive associated constants, and named integer constants or immutable
-statics. Character and byte literals can be cast to integers. Named operands
-retain their declared integer types, including checked signed negation
-before a cast. The result must be `usize` at the
+statics. Character and byte literals can be cast to integers. Cast targets in
+declared array types can use local integer aliases, including forward and
+imported names. Named operands retain their declared integer types,
+including checked signed negation before a cast. The result must be `usize` at the
 selected target width. Conditional lengths check both arms and the Boolean
 condition before evaluating the selected arm. Named values in either arm
 participate in dependency checks. Expression-only braced and inline const
