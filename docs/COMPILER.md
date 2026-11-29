@@ -107,8 +107,10 @@ binding, and duplicate definitions are checked within each namespace.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
 Imported traits retain their declaration identity in implementations, bounds,
-and associated type projections. A direct or imported trait name is rejected
-where those checks require a concrete type.
+and associated type projections. Those positions accept bare local trait names
+and `self::` or `crate::` paths. The driver reports a file, line, and column for
+trait errors that have a source span. A direct or imported trait name is
+rejected where those checks require a concrete type.
 Tuple and unit struct imports also bind their constructor names. Imports produce
 no object symbols. Local aliases can target another import declared before
 or after them. Resolution is bounded by the item count and diagnoses cycles.

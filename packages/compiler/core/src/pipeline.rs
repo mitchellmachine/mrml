@@ -425,6 +425,10 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitUsedAsConcreteType,
                 ..
             }) => "a trait name cannot stand alone as a concrete type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnknownTrait,
+                ..
+            }) => "unknown trait in implementation",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
             CompileErrorKind::TraitObligation(_) => "trait obligation proof failed",
             CompileErrorKind::FunctionNotFound => "requested function was not found",
