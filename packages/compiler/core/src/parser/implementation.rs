@@ -1556,10 +1556,19 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
                 separator = tokens.next_token().ok()??;
                 end
             }
-            (_, TokenKind::PathSeparator) => {
-                let member = tokens.next_token().ok()??;
-                separator = tokens.next_token().ok()??;
-                member.span.end
+            (TokenKind::PathSeparator, _) | (_, TokenKind::PathSeparator) => {
+                let mut member = if first.kind == TokenKind::PathSeparator {
+                    separator
+                } else {
+                    tokens.next_token().ok()??
+                };
+                loop {
+                    separator = tokens.next_token().ok()??;
+                    if separator.kind != TokenKind::PathSeparator {
+                        break member.span.end;
+                    }
+                    member = tokens.next_token().ok()??;
+                }
             }
             _ => first.span.end,
         }
@@ -1569,6 +1578,7 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
     }
     let element = text.get(first.span.start..end)?;
     if flat_type_name(element).is_none()
+        && core_primitive_path(element).is_none()
         && !is_unit_type(element)
         && raw_pointer_pointee(element).is_none()
         && reference_pointee(element).is_none()
