@@ -12657,3 +12657,12 @@ introduces no new transport, authentication scheme, image-sharing mechanism,
 presentation path or rendering algorithm. The broader graphics mechanisms
 retain their **TRIGGERED** review before implementation.
 [Operation and evidence](../gpu/graphics-api/RENDER_QUEUE.md)
+
+## 2026-11-29 - CPU graphics guest packaging and two-peer diagnostic
+
+Patent review: **NOT_TRIGGERED** for packaging the existing rectangle executor,
+using MRML's existing buffered task calls, and testing its peer queue between
+two diagnostic VMs. This work reuses bounded copies, the exact write grant,
+one-use signing, VM routes and existing mapping retirement. The broader native
+graphics and hardware mechanisms retain their prior **TRIGGERED** review gates.
+[Guest handoff evidence](../gpu/graphics-api/GUEST_HANDOFF.md)

@@ -4,6 +4,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod guest_service;
 pub mod render_queue;
 
 pub use mrml_interface_gui_surface_v1::SurfaceFormat;
@@ -91,6 +92,25 @@ impl<'a> ImageMut<'a> {
         )
         .map_err(Error::Raster)?;
         Ok(Self { bytes, layout })
+    }
+
+    pub(crate) fn apply_opaque(
+        &mut self,
+        request: mrml_interface_graphics_render_v1::ReplaceOpaqueRequest,
+    ) -> Result<u64, mrml_interface_graphics_render_v1::ReplaceOpaqueError> {
+        let count = request.pixel_count()?;
+        let [blue, green, red, _] = request.rgb.to_le_bytes();
+        self.replace_opaque(
+            Rect {
+                x: request.x,
+                y: request.y,
+                width: request.width,
+                height: request.height,
+            },
+            Color { red, green, blue },
+        )
+        .map_err(|_| mrml_interface_graphics_render_v1::ReplaceOpaqueError::InvalidRequest)?;
+        Ok(count)
     }
 
     /// The shared renderer preflights the full rectangle before writing.
