@@ -80,6 +80,37 @@ impl<'source> TypeRef<'source> {
         self
     }
 
+    pub(crate) fn tuple_type_fields(
+        self,
+    ) -> Option<[Option<TypeRef<'source>>; crate::expression::MAX_TUPLE_ELEMENTS]> {
+        let value = self.ungrouped();
+        let mut parser = Parser::new(value.text);
+        parser.take_text("(").ok().flatten()?;
+        let mut fields = [None; crate::expression::MAX_TUPLE_ELEMENTS];
+        for index in 0..fields.len() {
+            let field = parser
+                .type_until(&[TokenKind::Comma, TokenKind::CloseParen])
+                .ok()?;
+            let separator = parser.take().ok().flatten()?;
+            let complete = match separator.kind {
+                TokenKind::CloseParen if index != 0 => true,
+                TokenKind::Comma => parser.take_text(")").ok()?.is_some(),
+                _ => return None,
+            };
+            fields[index] = Some(TypeRef {
+                text: field.text,
+                span: Span {
+                    start: value.span.start + field.span.start,
+                    end: value.span.start + field.span.end,
+                },
+            });
+            if complete {
+                return parser.peek().ok()?.is_none().then_some(fields);
+            }
+        }
+        None
+    }
+
     pub(crate) fn associated_type_path(self) -> Option<(TypeRef<'source>, TypeRef<'source>)> {
         let value = self.ungrouped();
         let mut parser = Parser::new(value.text);
@@ -4350,7 +4381,9 @@ impl<'source> Parser<'source> {
         })
     }
 
-    fn type_until_comma_or_generic_close(&mut self) -> Result<TypeRef<'source>, ParseError> {
+    fn type_until_comma_or_generic_close(
+        &mut self,
+    ) -> Result<(TypeRef<'source>, bool), ParseError> {
         let Some(first) = self.peek()? else {
             return Err(self.error(ParseErrorKind::ExpectedType, None));
         };
@@ -4360,12 +4393,23 @@ impl<'source> Parser<'source> {
         let start = first.span.start;
         let mut end = start;
         let mut angle_depth = 0usize;
+        let mut delimiters = [TokenKind::OpenParen; MAX_DELIMITER_DEPTH];
+        let mut delimiter_depth = 0usize;
+        let mut consumed_generic_close = false;
         loop {
-            let Some(token) = self.peek()? else {
-                return Err(self.error(ParseErrorKind::UnterminatedDelimiter, None));
-            };
-            if angle_depth == 0 && (token.text == "," || token.text == ">" || token.text == ">>") {
-                break;
+            let token = self
+                .peek()?
+                .ok_or_else(|| self.error(ParseErrorKind::UnterminatedDelimiter, None))?;
+            if delimiter_depth == 0 {
+                if angle_depth == 0 && matches!(token.text, "," | ">" | ">>") {
+                    break;
+                }
+                if angle_depth == 1 && token.text == ">>" {
+                    end = token.span.start + 1;
+                    self.take()?;
+                    consumed_generic_close = true;
+                    break;
+                }
             }
             match token.text {
                 "<" => angle_depth += 1,
@@ -4373,17 +4417,43 @@ impl<'source> Parser<'source> {
                 ">>" if angle_depth > 1 => angle_depth -= 2,
                 _ => {}
             }
+            match token.kind {
+                open @ (TokenKind::OpenParen | TokenKind::OpenBracket) => {
+                    let slot = delimiters.get_mut(delimiter_depth).ok_or_else(|| {
+                        self.error(ParseErrorKind::NestingLimitExceeded, Some(token))
+                    })?;
+                    *slot = open;
+                    delimiter_depth += 1;
+                }
+                close @ (TokenKind::CloseParen | TokenKind::CloseBracket) => {
+                    let open = if close == TokenKind::CloseParen {
+                        TokenKind::OpenParen
+                    } else {
+                        TokenKind::OpenBracket
+                    };
+                    if delimiter_depth == 0 || delimiters[delimiter_depth - 1] != open {
+                        return Err(
+                            self.error(ParseErrorKind::UnexpectedClosingDelimiter, Some(token))
+                        );
+                    }
+                    delimiter_depth -= 1;
+                }
+                _ => {}
+            }
             end = token.span.end;
             self.take()?;
         }
         let text = self.source[start..end].trim_end();
-        Ok(TypeRef {
-            text,
-            span: Span {
-                start,
-                end: start + text.len(),
+        Ok((
+            TypeRef {
+                text,
+                span: Span {
+                    start,
+                    end: start + text.len(),
+                },
             },
-        })
+            consumed_generic_close,
+        ))
     }
 
     fn source_trait_arguments(
@@ -4406,49 +4476,13 @@ impl<'source> Parser<'source> {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyGenericArguments, token));
             }
-            let Some(first) = self.peek()? else {
+            if self.peek()?.is_none() {
                 return Err(self.error(ParseErrorKind::UnterminatedDelimiter, None));
-            };
-            let start = first.span.start;
-            let mut end = start;
-            let mut nested = 0usize;
-            let mut consumed_nested_and_outer_close = false;
-            loop {
-                let token = self
-                    .peek()?
-                    .ok_or_else(|| self.error(ParseErrorKind::UnterminatedDelimiter, None))?;
-                if nested == 0 && (token.text == "," || token.text == ">" || token.text == ">>") {
-                    break;
-                }
-                if token.text == ">>" && nested == 1 {
-                    end = token.span.start + 1;
-                    self.take()?;
-                    consumed_nested_and_outer_close = true;
-                    break;
-                }
-                match token.text {
-                    "<" => nested += 1,
-                    ">" if nested != 0 => nested -= 1,
-                    ">>" if nested > 1 => nested -= 2,
-                    _ => {}
-                }
-                end = token.span.end;
-                self.take()?;
             }
-            if end == start {
-                let token = self.peek()?;
-                return Err(self.error(ParseErrorKind::ExpectedType, token));
-            }
-            let text = self.source[start..end].trim_end();
-            arguments[count] = Some(TypeRef {
-                text,
-                span: Span {
-                    start,
-                    end: start + text.len(),
-                },
-            });
+            let (argument, consumed_generic_close) = self.type_until_comma_or_generic_close()?;
+            arguments[count] = Some(argument);
             count += 1;
-            if consumed_nested_and_outer_close {
+            if consumed_generic_close {
                 return Ok((arguments, count, false));
             }
             if self.take_text(",")?.is_some() {
@@ -5196,8 +5230,12 @@ impl<'source> Parser<'source> {
                     break;
                 }
                 if self.take_text("=")?.is_some() {
-                    generic_parameter_defaults[generic_parameter_count - 1] =
-                        Some(self.type_until_comma_or_generic_close()?);
+                    let (default, consumed_generic_close) =
+                        self.type_until_comma_or_generic_close()?;
+                    generic_parameter_defaults[generic_parameter_count - 1] = Some(default);
+                    if consumed_generic_close {
+                        break;
+                    }
                 }
                 if self.take_text(",")?.is_some() {
                     continue;

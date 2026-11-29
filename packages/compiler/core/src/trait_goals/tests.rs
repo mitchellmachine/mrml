@@ -346,6 +346,38 @@ mod tests {
     }
 
     #[test]
+    fn concrete_tuple_trait_types_use_ordered_field_identities() {
+        let source = concat!(
+            "type Byte = u8; trait Gate<Arg> { type Item; } ",
+            "impl Gate<(u8,)> for (Byte, u16) { type Item = (u16, u8); } ",
+            "fn check() where (u8,u16): Gate<(u8,), Item = (u16,u8)> {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let receiver = implementations.get_type("(u8,u16)").unwrap().id;
+        assert_eq!(
+            receiver,
+            implementations.get_type("(Byte, u16)").unwrap().id
+        );
+        assert_ne!(receiver, implementations.get_type("(u16,u8)").unwrap().id);
+        assert_ne!(
+            implementations.get_type("(u8,)").unwrap().id,
+            implementations.get_type("u8").unwrap().id
+        );
+
+        let reversed = source.replace("where (u8,u16):", "where (u16,u8):");
+        let module = Parser::new(&reversed).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+    }
+
+    #[test]
     fn grouped_associated_type_paths_keep_the_inner_source_span() {
         let source = concat!(
             "trait Pair { type Left; type Right; } ",

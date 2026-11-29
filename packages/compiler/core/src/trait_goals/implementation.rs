@@ -588,6 +588,21 @@ impl<'source> SourceTraitDeclarationTable<'source> {
     }
 }
 
+type TupleTraitFields = [Option<TraitTypeId>; crate::expression::MAX_TUPLE_ELEMENTS];
+
+fn source_tuple_type_fields(
+    name: &str,
+) -> Option<[Option<TypeRef<'_>>; crate::expression::MAX_TUPLE_ELEMENTS]> {
+    TypeRef {
+        text: name,
+        span: Span {
+            start: 0,
+            end: name.len(),
+        },
+    }
+    .tuple_type_fields()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceTraitType<'source> {
     pub id: TraitTypeId,
@@ -656,6 +671,7 @@ pub struct SourceTraitImplementationTable<'source> {
     type_names: [Option<(&'source str, &'source str)>; MAX_SOURCE_TRAIT_TYPES],
     external_core_visible: bool,
     types: [Option<SourceTraitType<'source>>; MAX_SOURCE_TRAIT_TYPES],
+    tuple_fields: [Option<TupleTraitFields>; MAX_SOURCE_TRAIT_TYPES],
     type_count: usize,
     implementations: TraitImplementationDatabase,
     associated_types: TraitAssociatedTypeDatabase,
@@ -672,6 +688,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
             type_names: [None; MAX_SOURCE_TRAIT_TYPES],
             external_core_visible: module.resolves_external_core(),
             types: [None; MAX_SOURCE_TRAIT_TYPES],
+            tuple_fields: [None; MAX_SOURCE_TRAIT_TYPES],
             type_count: 0,
             implementations: TraitImplementationDatabase::EMPTY,
             associated_types: TraitAssociatedTypeDatabase::EMPTY,
@@ -2108,7 +2125,22 @@ impl<'source> SourceTraitImplementationTable<'source> {
     }
 
     pub fn get_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
+        if let Some(fields) = source_tuple_type_fields(name) {
+            let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
+            for (index, field) in fields.into_iter().flatten().enumerate() {
+                let name = self.canonical_type_name(field.text)?;
+                identity[index] = Some(self.interned_type(name)?.id);
+            }
+            return self.type_with_tuple_fields(identity);
+        }
         self.interned_type(self.canonical_type_name(name)?)
+    }
+
+    fn type_with_tuple_fields(&self, fields: TupleTraitFields) -> Option<SourceTraitType<'source>> {
+        let index = self.tuple_fields[..self.type_count]
+            .iter()
+            .position(|candidate| *candidate == Some(fields))?;
+        self.types[index]
     }
 
     fn interned_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
@@ -2395,6 +2427,24 @@ impl<'source> SourceTraitImplementationTable<'source> {
         source_type: TypeRef<'source>,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<TraitTypeId, SourceTraitImplementationError> {
+        if let Some(fields) = source_type.tuple_type_fields() {
+            let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
+            for (index, field) in fields.into_iter().flatten().enumerate() {
+                identity[index] = Some(self.intern_named_type(field, traits)?);
+            }
+            if let Some(known) = self.type_with_tuple_fields(identity) {
+                return Ok(known.id);
+            }
+            return self.insert_type(source_type.text, source_type.span, Some(identity));
+        }
+        self.intern_named_type(source_type, traits)
+    }
+
+    fn intern_named_type(
+        &mut self,
+        source_type: TypeRef<'source>,
+        traits: &SourceTraitDeclarationTable<'source>,
+    ) -> Result<TraitTypeId, SourceTraitImplementationError> {
         if crate::parser::flat_type_name(source_type.text)
             .is_some_and(|(name, _)| traits.get(name).is_some())
         {
@@ -2413,19 +2463,25 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if let Some(known) = self.interned_type(name) {
             return Ok(known.id);
         }
+        self.insert_type(name, source_type.span, None)
+    }
+
+    fn insert_type(
+        &mut self,
+        name: &'source str,
+        span: Span,
+        tuple_fields: Option<TupleTraitFields>,
+    ) -> Result<TraitTypeId, SourceTraitImplementationError> {
         let slot = self
             .types
             .get_mut(self.type_count)
             .ok_or(SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::TooManyTypes,
-                span: source_type.span,
+                span,
             })?;
         let id = TraitTypeId::new(self.type_count as u32);
-        *slot = Some(SourceTraitType {
-            id,
-            name,
-            span: source_type.span,
-        });
+        *slot = Some(SourceTraitType { id, name, span });
+        self.tuple_fields[self.type_count] = tuple_fields;
         self.type_count += 1;
         Ok(id)
     }
@@ -2783,7 +2839,10 @@ fn supported_source_trait_type(name: &str) -> bool {
     if let Some(path) = core_primitive_path(name) {
         return path.member.is_some();
     }
-    if crate::parser::is_unit_type(name) || crate::parser::flat_type_name(name).is_some() {
+    if crate::parser::is_unit_type(name)
+        || crate::parser::flat_type_name(name).is_some()
+        || source_tuple_type_fields(name).is_some()
+    {
         return true;
     }
     !name.is_empty()

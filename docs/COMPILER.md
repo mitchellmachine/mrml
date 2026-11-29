@@ -133,7 +133,10 @@ not introduce nominal types. Raw spellings of primitive names, such as
 `r#u8`, resolve to the same primitive. An associated type definition written
 as `type Output = Self;` resolves to the implementing type in concrete and
 generic implementations. The unit type `()` has one identity across direct
-uses and aliases in trait positions. An explicit concrete associated type
+uses and aliases in trait positions. Flat concrete tuples in trait positions
+share identity by their ordered field types. Field aliases and whitespace
+preserve identity, and a one-element tuple requires its trailing comma.
+An explicit concrete associated type
 projection must resolve during implementation admission, including in generic
 or conditional implementations with no function uses. For a parameter-dependent
 projection, admission proves the projected trait using distinct rigid types
