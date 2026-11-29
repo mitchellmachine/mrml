@@ -52,13 +52,15 @@ amendment instead of bypassing the rule.
   libraries, and passes a full-standard-library KCFI test. Use it only in an
   isolated toolchain for targeted checks. Record its exact source and hashes;
   report linked metadata, process activation, and guest boot separately.
-- **Windows QEMU (WHPX):** Use the patched local fork when reproducing
+- **Windows QEMU (WHPX):** Use the [patched fork](https://github.com/mitchellmachine/qemu-cet)
+  ([development prerelease](https://github.com/mitchellmachine/qemu-cet/releases/tag/v11.1.0-cet-dev.1)) when reproducing
   the affected stock OVMF boot on Windows. It avoids a redundant write
   request only when every vCPU already reports the exact locked
   IA32_FEATURE_CONTROL value. It does not ignore faults or turn off CET.
   Separate WHP probes tested IBT and shadow stacks; those are not tests of
   the Gigakernel's own CET enforcement.
-- **OVMF:** Use the separate patched local firmware only as an opt-in,
+- **OVMF:** Use the [patched firmware fork](https://github.com/mitchellmachine/ovmf-secure)
+  ([development prerelease](https://github.com/mitchellmachine/ovmf-secure/releases/tag/edk2-stable202608-q35-ecam-dev.1)) only as an opt-in,
   disposable Q35 fixture for the PCIe configuration-space (ECAM) check.
   Preserve stock OVMF as the negative control. Neither fork supplies
   DMA authorization or replaces MRML's normal Secure Boot, release, and

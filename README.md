@@ -93,8 +93,11 @@ The follow-up is a release candidate, not MRML's default: normal builds still
 use the upstream nightly pinned in [rust-toolchain.toml](rust-toolchain.toml).
 
 For secure-boot bring-up in disposable VMs, we had to patch two different
-layers. The Windows QEMU/WHPX fork fixes an early firmware boot fault without
-disabling CET or ignoring faults. A separate opt-in OVMF fork describes the
+layers. The [Windows QEMU/WHPX fork](https://github.com/mitchellmachine/qemu-cet)
+([development prerelease](https://github.com/mitchellmachine/qemu-cet/releases/tag/v11.1.0-cet-dev.1)) fixes an
+early firmware boot fault without disabling CET or ignoring faults. The
+[opt-in OVMF fork](https://github.com/mitchellmachine/ovmf-secure)
+([development prerelease](https://github.com/mitchellmachine/ovmf-secure/releases/tag/edk2-stable202608-q35-ecam-dev.1)) describes the
 Q35 PCIe configuration window as uncached device memory so MRML can validate
 it. These changes do not bypass Secure Boot or grant DMA access. The stock
 firmware refusal remains a test control, and normal MRML boot still rejects
