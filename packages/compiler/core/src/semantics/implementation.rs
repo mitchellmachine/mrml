@@ -659,7 +659,7 @@ fn resolve_layout_leaf<
             ResolvedSourceType::Array { shape, .. } => {
                 shape
                     .byte_size(0, target.pointer_bits(), |text| {
-                        resolve_array_length(module, text, target.pointer_bits(), constants)
+                        resolve_array_length(module, text, target, constants)
                     })
                     .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
                 name = shape.element;
@@ -730,25 +730,52 @@ fn module_array_length_binding<'source, const MAX_ITEMS: usize, const MAX_PARAME
     Some((constant.name, ScalarConstantType::from_name(ty)?))
 }
 
-struct ArrayLengthValues<'a> {
-    value: &'a dyn Fn(&str) -> Option<u128>,
-    scalar_type: &'a dyn Fn(&str) -> Option<ScalarConstantType>,
+struct ArrayLengthValues<'module, 'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> {
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    constants: Option<&'module dyn Fn(&str) -> Option<u128>>,
+    target: TargetLayout,
 }
 
-impl ConstantResolver for ArrayLengthValues<'_> {
+impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ConstantResolver
+    for ArrayLengthValues<'_, '_, MAX_ITEMS, MAX_PARAMETERS>
+{
     fn resolve(&self, name: &str) -> Option<u128> {
-        (self.value)(name)
+        let (name, _) = module_array_length_binding(self.module, name)?;
+        self.constants?(name)
     }
 
     fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
-        match (self.scalar_type)(name)? {
+        match module_array_length_binding(self.module, name)?.1 {
             ScalarConstantType::Integer(ty) => ty,
             _ => None,
         }
     }
 
     fn resolves_bool(&self, name: &str) -> bool {
-        (self.scalar_type)(name) == Some(ScalarConstantType::Bool)
+        module_array_length_binding(self.module, name)
+            .is_some_and(|(_, ty)| ty == ScalarConstantType::Bool)
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        self.module.resolves_external_core()
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        // Scalar and unit operands have no array length or layout dependencies.
+        match resolve_module_type_name(self.module, name).ok()? {
+            ResolvedSourceType::Scalar(name) | ResolvedSourceType::Float(name) => {
+                scalar_byte_size(name, pointer_bits)
+            }
+            ResolvedSourceType::Character => Some(4),
+            ResolvedSourceType::Unit => Some(0),
+            _ => None,
+        }
+    }
+
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        let size = self.resolve_type_size(name, pointer_bits)?;
+        let target = self.target.for_pointer_bits(pointer_bits)?;
+        (target.c_data_layout == CDataLayout::X86_64 || size <= 1).then_some(size.max(1))
     }
 }
 
@@ -796,7 +823,7 @@ fn validate_array_length_type<const MAX_ITEMS: usize, const MAX_PARAMETERS: usiz
 fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     text: &str,
-    pointer_bits: u8,
+    target: TargetLayout,
     constants: Option<&dyn Fn(&str) -> Option<u128>>,
 ) -> Option<u128> {
     if let Some((name, _)) = crate::parser::flat_type_name(text) {
@@ -809,39 +836,36 @@ fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     let cast_types = |name: &str| {
         resolve_module_scalar_type_name(module, name).ok().and_then(crate::IntegerType::from_name)
     };
+    let layout_names = |name: &str| module.layout_names(name);
     let expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
         .with_integer_cast_types(&cast_types)
+        .with_layout_names(&layout_names)
         .without_block_bindings()
         .parse()
         .ok()?;
-    if !expression.nodes().iter().flatten().all(|node| {
-        matches!(node.kind, ExprKind::Identifier(_)) || closed_array_length_node(node.kind)
-    }) {
-        return None;
-    }
-    validate_array_length_type(&expression, Some(module))?;
-    let binding = |name: &str| module_array_length_binding(module, name);
+    let resolver = ArrayLengthValues { module, constants, target };
     let mut has_dependencies = false;
     for node in expression.nodes().iter().flatten() {
-        if let ExprKind::Identifier(name) = node.kind {
-            let (name, _) = binding(name)?;
-            if let Some(lookup) = constants {
-                lookup(name)?;
+        match node.kind {
+            ExprKind::Identifier(name) => {
+                let (name, _) = module_array_length_binding(module, name)?;
+                if let Some(lookup) = constants {
+                    lookup(name)?;
+                }
+                has_dependencies = true;
             }
-            has_dependencies = true;
+            ExprKind::TypeLayout { query } => {
+                query.value(&resolver, target.pointer_bits())?;
+            }
+            kind if closed_array_length_node(kind) => {}
+            _ => return None,
         }
     }
+    validate_array_length_type(&expression, Some(module))?;
     if has_dependencies && constants.is_none() {
         return Some(0);
     }
-    let resolver = ArrayLengthValues {
-        value: &|name| {
-            let lookup = constants?;
-            lookup(binding(name)?.0)
-        },
-        scalar_type: &|name| Some(binding(name)?.1),
-    };
-    execute_array_length(&expression, pointer_bits, &resolver)
+    execute_array_length(&expression, target.pointer_bits(), &resolver)
 }
 
 fn execute_array_length<R: ConstantResolver>(
@@ -863,11 +887,11 @@ fn array_layout_byte_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     shape: crate::parser::FixedArrayType<'_>,
     element_size: u128,
-    pointer_bits: u8,
+    target: TargetLayout,
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<u128> {
-    shape.byte_size(element_size, pointer_bits, |text| {
-        resolve_array_length(module, text, pointer_bits, Some(constants))
+    shape.byte_size(element_size, target.pointer_bits(), |text| {
+        resolve_array_length(module, text, target, Some(constants))
     })
 }
 
@@ -921,7 +945,7 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         ResolvedSourceType::Array { shape, .. } => {
             let remaining = remaining_arrays.checked_sub(1)?;
             let size = portable_type_size(module, shape.element, target, remaining, constants)?;
-            array_layout_byte_size(module, shape, size, target.pointer_bits(), constants)
+            array_layout_byte_size(module, shape, size, target, constants)
         }
         ResolvedSourceType::Struct { .. } => None,
     }
@@ -1134,7 +1158,7 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
                     module,
                     shape,
                     element.size,
-                    TargetLayout::X86_64.pointer_bits(),
+                    TargetLayout::X86_64,
                     constants,
                 )?,
                 alignment: element.alignment,
