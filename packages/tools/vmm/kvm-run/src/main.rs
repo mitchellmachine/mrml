@@ -773,7 +773,8 @@ enum KvmGuestOwner {
     Direct(PreparedKvmGuest<16>),
     Application {
         launcher: KvmApplicationLauncher,
-        endpoint: ApplicationMicrovmEndpoint,
+        route: mrml_kernel::RoutedIsolationApplication<ApplicationMicrovmEndpoint>,
+        admission: IsolationAdmissionTable<1>,
         projection: KvmApplicationProjection,
     },
     Configuration {
@@ -787,10 +788,8 @@ impl KvmGuestOwner {
     fn guest(&self) -> &PreparedKvmGuest<16> {
         match self {
             Self::Direct(guest) => guest,
-            Self::Application {
-                launcher, endpoint, ..
-            } => launcher
-                .active_guest(*endpoint)
+            Self::Application { launcher, route, .. } => launcher
+                .active_guest(*route.endpoint())
                 .expect("stored application endpoint must select its retained guest"),
             Self::Configuration { launcher, endpoint } => launcher
                 .active_guest(*endpoint)
@@ -801,10 +800,8 @@ impl KvmGuestOwner {
     fn guest_mut(&mut self) -> &mut PreparedKvmGuest<16> {
         match self {
             Self::Direct(guest) => guest,
-            Self::Application {
-                launcher, endpoint, ..
-            } => launcher
-                .active_guest_mut(*endpoint)
+            Self::Application { launcher, route, .. } => launcher
+                .active_guest_mut(*route.endpoint())
                 .expect("stored application endpoint must select its retained guest"),
             Self::Configuration { launcher, endpoint } => launcher
                 .active_guest_mut(*endpoint)
@@ -825,11 +822,14 @@ impl KvmGuestOwner {
         match &mut self {
             Self::Application {
                 launcher,
-                endpoint,
+                route,
+                admission,
                 projection,
             } => {
+                route.retire_in(admission)
+                    .map_err(|error| anyhow!("application admission retirement failed: {:?}", error))?;
                 launcher
-                    .revoke(endpoint)
+                    .revoke(route.endpoint())
                     .map_err(|error| anyhow!("KVM application teardown failed: {:?}", error))?;
                 projection.finish()?;
             }
@@ -3801,8 +3801,10 @@ fn application_main() -> Result<()> {
         );
         let routed = route_isolation_application(&mut admission, &mut launcher, spec)
             .map_err(|error| anyhow!("application Total route failed: {:?}", error))?;
-        let endpoint = routed.into_endpoint();
-        if endpoint.spec() != spec || !admission.total_microvm_report().satisfied() {
+        if !routed.is_live_in(&admission)
+            || routed.endpoint().spec() != spec
+            || !admission.total_microvm_report().satisfied()
+        {
             return Err(anyhow!(
                 "application Total MicroVM admission was not satisfied"
             ));
@@ -3818,7 +3820,8 @@ fn application_main() -> Result<()> {
         );
         KvmGuestOwner::Application {
             launcher,
-            endpoint,
+            route: routed,
+            admission,
             projection: application_projection
                 .take()
                 .ok_or_else(|| anyhow!("missing active KVM application projection"))?,
