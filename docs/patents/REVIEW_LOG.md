@@ -12675,3 +12675,10 @@ exact-rights checks, atomic construction projection, ancestry-based revocation,
 and reserved launch registers. They do not introduce a cross-VM transport.
 The remote endpoint delivery and general graphics mechanisms retain their
 **TRIGGERED** gates. [Task projection evidence](../gpu/graphics-api/GUEST_HANDOFF.md)
+
+## 2026-11-29 - Same signed CPU reference under WHP and KVM
+
+Patent review: **NOT_TRIGGERED** for comparing reference words and observing a
+final intercepted test-port marker on the two existing VMMs. This diagnostic
+adds no transport, shader, rendering or scheduling mechanism.
+[Evidence](../gpu/graphics-api/CPU_REFERENCE.md)
