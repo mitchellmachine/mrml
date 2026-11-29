@@ -1,12 +1,12 @@
 # CPU reference backend
 
-**PARTIALLY IMPLEMENTED.** The [graphics service package](../../../packages/services/graphics/mrml.toml) contains a synchronous, safe Rust executor for private views of memory. It can fill or copy bytes, replace an opaque rectangle, and run one fixed integer compute workload. It accepts Rust borrows after resolution. A future broker must authorize those views before passing them to this executor. The service manifest permits only microVM placement and records ordinary service launch as blocked pending admission and client transport.
+**PARTIALLY IMPLEMENTED.** The [graphics service package](../../../packages/services/graphics/mrml.toml) contains a synchronous, safe Rust executor for private views of memory. It can fill or copy bytes, replace an opaque rectangle, and evaluate bounded, lane-local integer programs. It accepts Rust borrows after resolution. A future broker must authorize those views before passing them to this executor. The service manifest permits only microVM placement and records ordinary service launch as blocked pending admission and client transport.
 
 | Entry point | Implemented behavior |
 | --- | --- |
 | `fill` / `copy` | Nonempty views, at most 4 MiB per operation. Copy requires equal lengths. Rust borrows require disjoint read and write views. |
 | `ImageMut::new` / `replace_opaque` | Accept exact backing, whole-pixel byte stride and the existing RGBA8-sRGB or BGRA8-sRGB surface format. Validate the entire physical rectangle before mutation. Reuse MRML's safe private-buffer renderer, set covered alpha to 255 and preserve unused texels and row padding. An out-of-bounds rectangle is rejected. |
-| `increment_u32` | Read one to 1,024 words and write the same count of incremented words, wrapping at 2^32. This fixed workload tests dispatch arithmetic in private memory. General compute modules require the GPU-2 admission gate. |
+| `WordProgram::new` / `dispatch` | Validate up to 32 straight-line instructions. Each of 1 to 1,024 independent lanes reads one immutable word and writes one disjoint output word. Validate six nonzero dimensions, the two full footprints and the operation budget before execution. Arithmetic wraps at 2^32. `increment_u32` uses the same evaluator. |
 
 A [staged render endpoint](RENDER_QUEUE.md) now consumes one bounded rectangle command through the common peer queue in hosted tests. It selects the writable target at binding time. A [signed two-guest diagnostic](GUEST_HANDOFF.md) exercised the same render operation with a separate client and provider under nested KVM.
 
@@ -67,3 +67,23 @@ The following commands passed from the checkout root.
 WHP passed 29 default tests and the selected live reference check. KVM passed
 25 default tests and the selected live reference check. The independent
 [two-peer queue](GUEST_HANDOFF.md) result remains specific to nested KVM.
+
+## Bounded compute reference
+
+The service supplies a typed expression over the input word, flat lane index,
+constants, wrapping add and multiply, XOR and a nonzero select. Every operand
+must name an earlier instruction. Each lane has 32 local words and can access
+only its own input and output. The product of dispatch dimensions times the
+program length bounds the operation count. The private evaluator takes Rust
+borrows. Accepting client modules through the API still requires the separate
+GPU-2 compiler, effect, identity and authority checks. [Interpreter and negative tests](../../../packages/services/graphics/src/compute.rs)
+
+On 2026-11-29 the Windows and Linux Graphics commands above each passed 21 tests.
+The same WHP and KVM commands above ran a fresh signed diagnostic with PE SHA-256
+`4322ec8a664f8f2aba340a42e81b22d63689a102fb53a83f594ae4e99314010c` and bundle SHA-256
+`07eeae79a930ea7027e733ed3fb9def996de85f10fc779af24c0f8b54a0c77b2`.
+Both reported the original fourteen words, then [14, 1, 4294967292, 49] and
+`DONE`. The additional dispatch used two groups along Y and two lanes along
+X, five instructions, and a budget of twenty. The expected words are
+`(input * 2) XOR lane` for [7, 0, 4294967295, 25]. Each
+selected live test passed. The default suites passed 29 WHP and 25 KVM tests.
