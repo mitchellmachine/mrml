@@ -417,7 +417,11 @@ fn application_main() -> Result<()> {
 fn format_compile_error(input: &str, source: &str, error: CompileError) -> mrml_error::Error {
     if matches!(
         error.kind,
-        CompileErrorKind::Parse(_) | CompileErrorKind::Semantic(_)
+        CompileErrorKind::Parse(_)
+            | CompileErrorKind::Semantic(_)
+            | CompileErrorKind::TraitDeclaration(_)
+            | CompileErrorKind::TraitImplementation(_)
+            | CompileErrorKind::TraitObligation(_)
     ) && let Some(prefix) = error.span.and_then(|span| source.get(..span.start))
     {
         let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
@@ -3328,6 +3332,28 @@ mod tests {
             "constants.rs:3:28: constant result must match the declared integer type."
         ));
         assert!(diagnostic.as_str().ends_with("at bytes 40..44"));
+    }
+
+    #[test]
+    fn locates_an_unknown_qualified_trait_in_an_implementation() {
+        let source = concat!(
+            "trait Known {}\r\n",
+            "/* \u{3bb} */ impl crate::Missing for u8 {}\r\n",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { 42 }",
+        );
+        let error = compile_source_function_with_options::<512, 128, 4, 1, 1, 8>(
+            source,
+            "probe",
+            ObjectFormat::Coff,
+            TargetLayout::X86_64,
+            CodegenOptions::CHECKED,
+        )
+        .unwrap_err();
+        let diagnostic = format_compile_error("traits.rs", source, error);
+        assert_eq!(
+            diagnostic.as_str(),
+            "traits.rs:2:14: unknown trait in implementation at bytes 30..44",
+        );
     }
 
     #[test]

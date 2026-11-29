@@ -49,6 +49,21 @@ mod tests {
     }
 
     #[test]
+    fn qualified_trait_references_use_the_local_trait_namespace() {
+        let source = concat!(
+            "trait Label { type Value; } use self::Label as Alias; ",
+            "impl crate /* local */ :: Alias for u16 { type Value = u8; } ",
+            "trait Wrapper: self::Label { type Result; } ",
+            "impl self::Wrapper for u16 { type Result = <u16 as crate::Alias>::Value; } ",
+            "fn check() where u16: crate::Wrapper {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations = SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
     fn source_trait_identity_admission_rejects_duplicates_and_overflow() {
         let duplicate = Parser::new("trait Same {} trait Same {}")
             .parse_module::<65, 1>()
