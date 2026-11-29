@@ -765,11 +765,14 @@ fn closed_array_length_node(kind: ExprKind<'_>) -> bool {
             | ExprKind::Binary { .. }
             | ExprKind::Cast { target: crate::CastType::Integer(_), .. }
             | ExprKind::If { .. }
+            | ExprKind::InlineConst { .. }
+            | ExprKind::Sequence { .. }
     )
 }
 
 pub(crate) fn resolve_closed_array_length(text: &str, pointer_bits: u8) -> Option<u128> {
     let expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
+        .without_block_bindings()
         .parse()
         .ok()?;
     if !expression.nodes().iter().flatten().all(|node| closed_array_length_node(node.kind)) {
@@ -802,6 +805,7 @@ fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         return constants.map_or(Some(0), |lookup| lookup(name));
     }
     let expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
+        .without_block_bindings()
         .parse()
         .ok()?;
     if !expression.nodes().iter().flatten().all(|node| {
@@ -1822,6 +1826,8 @@ fn check_scalar_constant_types<
                 target: crate::CastType::Integer(ty),
                 ..
             } => Some(ScalarConstantType::Integer(Some(ty))),
+            ExprKind::InlineConst { operand }
+            | ExprKind::Sequence { then: operand, .. } => type_of(operand),
             ExprKind::Binary {
                 operator,
                 left,
