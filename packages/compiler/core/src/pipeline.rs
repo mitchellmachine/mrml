@@ -2100,6 +2100,26 @@ mod tests {
     }
 
     #[test]
+    fn parenthesized_concrete_types_preserve_identity() {
+        let source = concat!(
+            "type Number = (u8); const VALUE: ((Number)) = 42; ",
+            "trait Mark {} impl Mark for (u8) {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> ((i32)) ",
+            "where (Number): Mark { VALUE as i32 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let tuple = source.replace("type Number = (u8)", "type Number = (u8,)");
+        let error = compile(&tuple, "answer", ObjectFormat::Coff).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedScalarTypeAlias)
+        );
+    }
+
+    #[test]
     fn core_primitive_imports_bind_through_local_aliases() {
         let source = concat!(
             "use self::Byte as Number; use core::primitive::{u8 as Byte, u16}; ",
