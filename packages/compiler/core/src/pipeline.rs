@@ -440,7 +440,7 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::ConcreteWherePredicate(_),
                 ..
-            }) => "could not prove the concrete implementation where predicate",
+            }) => "could not prove a concrete where predicate on this implementation",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
@@ -2536,7 +2536,7 @@ mod tests {
         ));
         assert_eq!(
             error.message(),
-            "could not prove the concrete implementation where predicate"
+            "could not prove a concrete where predicate on this implementation"
         );
     }
 
