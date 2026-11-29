@@ -110,8 +110,12 @@ Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
 Imported traits retain their declaration identity in implementations, bounds,
 and associated type projections. Those positions accept bare local trait names
-and `self::` or `crate::` paths. The driver reports a file, line, and column for
-trait errors that have a source span. A direct or imported trait name is
+and `self::` or `crate::` paths. Trait and associated type names accept
+Rust 2024 raw identifiers such as `r#gen`. Bindings and projections use
+their normalized names and keep the original spelling in source spans.
+Type parameters in trait declarations and implementations also normalize
+raw identifiers in binder lookup.
+The driver reports a file, line, and column for trait errors that have a source span. A direct or imported trait name is
 rejected where those checks require a concrete type.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
@@ -158,6 +162,8 @@ the flat module can name `bool` or a primitive integer type, including
 through forward aliases and `self` or `crate` paths. Those declarations
 use the underlying type.
 The trait type table uses the same identity for the alias and its target.
+Explicit `self::` and `crate::` type references in trait positions must
+resolve to a type binding in the flat module.
 Supported primitive types share an identity with their qualified
 `core::primitive` and `::core::primitive` spellings in trait checking and
 module declaration types. Scalar declarations, type alias targets, and
