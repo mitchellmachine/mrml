@@ -47,9 +47,13 @@ or any unknown right. Reset/hotplug advances generation and invalidates objects,
 mappings, submissions, timelines, and descendants. Uncertain mutation or
 completion fails closed and is never blindly replayed.
 
-KVM and WHP use identical common policy. Hosted/reference backends may initially
-implement GPU-0 transfer, compute, rendering, timelines, accounting, and reset;
-later physical backends use the same protocol. VirtIO-GPU display compatibility
+KVM and WHP use identical common policy. The reference backend starts with
+GPU-0 transfer, accounting, timelines and
+reset. Desktop rendering belongs to GPU-1, compute to GPU-2 and ray tracing
+to GPU-4. The first end-to-end VirtualGPU gate below combines selected
+operations from several profiles. Advertise individual verified features until
+a whole profile passes. Later physical backends use the same protocol.
+VirtIO-GPU display compatibility
 may coexist but does not replace the MRML API or signed-kernel CUDA channel.
 
 Under strict Total MicroVM policy, VirtualGPU or narrowly brokered projection is
