@@ -319,6 +319,33 @@ mod tests {
     }
 
     #[test]
+    fn unconditional_concrete_associated_type_projections_must_resolve() {
+        let source = concat!(
+            "trait Map { type Value; } trait Forward { type Value; } ",
+            "impl Forward for u8 { type Value = <u8 as Map>::Value; } ",
+        );
+        let valid = source.replace(
+            "trait Forward { type Value; } ",
+            "trait Forward { type Value; } impl Map for u8 { type Value = u16; } ",
+        );
+        let module = Parser::new(&valid).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+        );
+        assert_eq!(
+            &source[error.span.start..error.span.end],
+            "<u8 as Map>::Value"
+        );
+    }
+
+    #[test]
     fn function_bounds_prove_associated_type_bindings() {
         let source = concat!(
             "trait Map<T> { type Output; } ",

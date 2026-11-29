@@ -432,6 +432,10 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::UnknownTrait,
                 ..
             }) => "unknown trait in implementation",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection,
+                ..
+            }) => "could not resolve the concrete associated type projection",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
             CompileErrorKind::TraitObligation(_) => "trait obligation proof failed",
             CompileErrorKind::FunctionNotFound => "requested function was not found",
@@ -2105,11 +2109,15 @@ mod tests {
         let error = compile(&missing, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection,
                 ..
             })
         ));
+        assert_eq!(
+            error.message(),
+            "could not resolve the concrete associated type projection"
+        );
     }
 
     #[test]
