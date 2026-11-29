@@ -1961,6 +1961,7 @@ pub enum ParseErrorKind {
     ExpectedBody,
     UnsupportedTraitBody,
     ExpectedFor,
+    TypeParameterUsedAsTrait,
     UnsupportedTraitImplementationBody,
     UnknownLoopLabel,
     UnexpectedClosingDelimiter,
@@ -4011,6 +4012,32 @@ impl<'source> Parser<'source> {
         })
     }
 
+    fn validate_trait_reference_scope(
+        &self,
+        name: &str,
+        span: Span,
+        parameters: &[Option<&str>],
+    ) -> Result<(), ParseError> {
+        // The span of a qualified reference includes its prefix and separator.
+        if parameters.contains(&Some(name))
+            && self.source.get(span.start..span.end) == Some(name)
+        {
+            return Err(ParseError { kind: ParseErrorKind::TypeParameterUsedAsTrait, span });
+        }
+        Ok(())
+    }
+
+    fn validate_trait_bound_scopes(
+        &self,
+        bounds: &[Option<TraitImplementationWherePredicate<'source>>],
+        parameters: &[Option<&str>],
+    ) -> Result<(), ParseError> {
+        for bound in bounds.iter().flatten() {
+            self.validate_trait_reference_scope(bound.trait_name(), bound.trait_name_span(), parameters)?;
+        }
+        Ok(())
+    }
+
     fn expect_kind(
         &mut self,
         kind: TokenKind,
@@ -5120,6 +5147,11 @@ impl<'source> Parser<'source> {
                     return Err(self.error(ParseErrorKind::TooManySupertraits, token));
                 }
                 let supertrait = self.local_trait_reference()?;
+                self.validate_trait_reference_scope(
+                    supertrait.text,
+                    supertrait.span,
+                    &generic_parameters[..generic_parameter_count],
+                )?;
                 let (mut arguments, mut argument_count, consumed_outer_close) =
                     self.source_trait_arguments()?;
                 if consumed_outer_close {
@@ -5184,6 +5216,10 @@ impl<'source> Parser<'source> {
         where_predicates[where_predicate_count..where_predicate_count + explicit_predicate_count]
             .copy_from_slice(&explicit_predicates[..explicit_predicate_count]);
         where_predicate_count += explicit_predicate_count;
+        self.validate_trait_bound_scopes(
+            &where_predicates[..where_predicate_count],
+            &generic_parameters[..generic_parameter_count],
+        )?;
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
         let mut associated_types = [None; MAX_TRAIT_ASSOCIATED_TYPES];
         let mut associated_type_count = 0usize;
@@ -5290,6 +5326,11 @@ impl<'source> Parser<'source> {
             }
         }
         let trait_name = self.local_trait_reference()?;
+        self.validate_trait_reference_scope(
+            trait_name.text,
+            trait_name.span,
+            &generic_parameters[..generic_parameter_count],
+        )?;
         let (trait_arguments, trait_argument_count, consumed_outer_close) =
             self.source_trait_arguments()?;
         if consumed_outer_close {
@@ -5309,6 +5350,10 @@ impl<'source> Parser<'source> {
         where_predicates[where_predicate_count..where_predicate_count + explicit_predicate_count]
             .copy_from_slice(&explicit_predicates[..explicit_predicate_count]);
         where_predicate_count += explicit_predicate_count;
+        self.validate_trait_bound_scopes(
+            &where_predicates[..where_predicate_count],
+            &generic_parameters[..generic_parameter_count],
+        )?;
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
         let mut associated_types = [None; MAX_TRAIT_ASSOCIATED_TYPES];
         let mut associated_type_count = 0usize;
