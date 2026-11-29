@@ -1298,11 +1298,39 @@ pub(crate) fn thin_pointer_pointee(text: &str) -> Option<&str> {
     }
     let first = tokens.next_token().ok()??;
     let pointee = text.get(first.span.start..)?;
-    (first.text == "*"
+    (matches!(first.text, "*" | "&" | "&&")
         || first.kind == TokenKind::OpenBracket
         || flat_type_name(pointee).is_some()
         || is_unit_type(pointee))
     .then_some(pointee)
+}
+
+pub(crate) fn thin_reference_pointee(text: &str) -> Option<(&str, bool)> {
+    let mut tokens = Lexer::new(text);
+    let reference = tokens.next_token().ok()??;
+    if reference.text == "&&" {
+        return Some((text.get(reference.span.start + 1..)?, false));
+    }
+    if reference.text != "&" {
+        return None;
+    }
+    let mut first = tokens.next_token().ok()??;
+    let has_static_lifetime = match first.kind {
+        TokenKind::Lifetime => {
+            let has_static_lifetime = match first.text {
+                "'static" => true,
+                "'_" => false,
+                _ => return None,
+            };
+            first = tokens.next_token().ok()??;
+            has_static_lifetime
+        }
+        _ => false,
+    };
+    if first.text == "mut" {
+        first = tokens.next_token().ok()??;
+    }
+    Some((text.get(first.span.start..)?, has_static_lifetime))
 }
 
 fn parse_function_pointer_scalar(tokens: &mut Lexer<'_>, token: Token<'_>) -> Option<()> {
@@ -1430,7 +1458,7 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
         return None;
     }
     let mut separator = tokens.next_token().ok()??;
-    let end = if first.text == "*" || matches!(first.text, "fn" | "unsafe" | "extern") {
+    let end = if matches!(first.text, "*" | "&" | "&&" | "fn" | "unsafe" | "extern") {
         let mut depth = 0usize;
         loop {
             if separator.kind == TokenKind::Semicolon && depth == 0 {
@@ -1470,6 +1498,7 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
     if flat_type_name(element).is_none()
         && !is_unit_type(element)
         && thin_pointer_pointee(element).is_none()
+        && thin_reference_pointee(element).is_none()
         && scalar_function_pointer_type(element).is_none()
     {
         return None;
@@ -4727,6 +4756,7 @@ impl<'source> Parser<'source> {
             && !is_unit_type(target.text)
             && fixed_array_type(target.text).is_none()
             && thin_pointer_pointee(target.text).is_none()
+            && thin_reference_pointee(target.text).is_none()
             && scalar_function_pointer_type(target.text).is_none()
         {
             return Err(ParseError {

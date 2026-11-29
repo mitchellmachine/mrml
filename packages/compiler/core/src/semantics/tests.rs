@@ -938,12 +938,7 @@ mod tests {
             let module = Parser::new(source).parse_module::<4, 2>().unwrap();
             let error =
                 analyze_constants::<4, 32, 4, 2>(&module, TargetLayout::X86_64).unwrap_err();
-            assert_eq!(
-                error.kind,
-                SemanticErrorKind::Execution(ExecutionError::Arithmetic(
-                    ConstEvalError::InvalidCast
-                ))
-            );
+            assert_eq!(error.kind, SemanticErrorKind::UnresolvedConstantName);
         }
     }
 
@@ -2855,6 +2850,123 @@ mod tests {
             error.kind,
             SemanticErrorKind::Execution(ExecutionError::IntegerResultTypeMismatch)
         );
+    }
+
+    #[test]
+    fn const_expression_statements_resolve_layouts_and_evaluate_discarded_values() {
+        let module = Parser::new(concat!(
+            "type Data = [u8; LENGTH]; ",
+            "const fn measure() -> usize { size_of::<Data>(); 42 } ",
+            "const OUT: usize = measure(); ",
+            "const LENGTH: usize = 5;",
+        ))
+        .parse_module::<4, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 4, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(42));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> usize { false && size_of::<u8>(); 42 } ",
+            "const OUT: usize = fail();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::ExpectedBooleanOperand);
+    }
+
+    #[test]
+    fn const_helper_type_checks_resolve_flat_names_in_skipped_returns() {
+        let module = Parser::new(concat!(
+            "const TARGET: usize = 42; use self::TARGET as ALIAS; ",
+            "const fn measure(flag: bool, n: usize) -> usize { ",
+            "let local = n; if flag { return local; } else { return self::ALIAS; } } ",
+            "const OUT: usize = measure(false, 0);",
+        ))
+        .parse_module::<4, 2>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 4, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(42));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> usize { if false { return MISSING; } return 42; } ",
+            "const OUT: usize = fail();",
+        ))
+        .parse_module::<2, 1>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnresolvedConstantName);
+    }
+
+    #[test]
+    fn const_action_branches_resolve_layouts_and_scope_dependencies() {
+        let module = Parser::new(concat!(
+            "type Data = [u8; LENGTH]; ",
+            "const fn measure() -> usize { let mut n = 37usize; ",
+            "if align_of::<u8>() == 1 { let length = size_of::<Data>(); n += length; } n } ",
+            "const OUT: usize = measure(); ",
+            "const LENGTH: usize = 5;",
+        ))
+        .parse_module::<4, 2>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 4, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(42));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> usize { let mut n = 0usize; ",
+            "if true { n = 42; } else if size_of::<Missing>() == 1 { n = 1; } n } ",
+            "const OUT: usize = fail();",
+        ))
+        .parse_module::<2, 2>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+    }
+
+    #[test]
+    fn const_while_guards_resolve_layouts_against_the_outer_scope() {
+        let module = Parser::new(concat!(
+            "type Data = [u8; LENGTH]; ",
+            "const fn measure() -> usize { let mut n = 0usize; ",
+            "while n < size_of::<Data>() { n += 1; } n } ",
+            "const OUT: usize = measure(); const LENGTH: usize = 5;",
+        ))
+        .parse_module::<4, 2>()
+        .unwrap();
+        let values = analyze_constants::<2, 12, 4, 2>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("OUT"), Some(5));
+
+        let module = Parser::new(concat!(
+            "const fn fail() -> usize { while size_of::<Missing>() == 0 { return 1; } 42 } ",
+            "const OUT: usize = fail();",
+        ))
+        .parse_module::<2, 2>()
+        .unwrap();
+        let error = analyze_constants::<1, 12, 2, 2>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedSizeOfType);
+    }
+
+    #[test]
+    fn sized_reference_layout_checks_declaration_lifetimes_and_pointee_types() {
+        let module = Parser::new(concat!(
+            "#[repr(C)] struct Node { first: u8, next: &'static Node } ",
+            "type Loans = [&'static Node; 3]; ",
+            "const ALIGN: usize = align_of::<&mut Node>(); ",
+            "const SIZE: usize = size_of::<Node>(); ",
+            "const ARRAY: usize = size_of::<Loans>();",
+        ))
+        .parse_module::<5, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 12, 5, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("ALIGN"), Some(8));
+        assert_eq!(values.resolve("SIZE"), Some(16));
+        assert_eq!(values.resolve("ARRAY"), Some(24));
+
+        let module = Parser::new("#[repr(C)] struct Invalid { field: &u8 }")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let error = analyze_constants::<1, 12, 1, 1>(&module, TargetLayout::X86_64).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::UnsupportedStructFieldType);
     }
 
     #[test]

@@ -343,7 +343,7 @@ pub fn analyze_constants<
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
             Item::TypeAlias(alias) => {
-                resolve_layout_leaf(module, alias.target.text, target, None).map_err(|kind| {
+                resolve_layout_leaf(module, alias.target.text, target, false, None).map_err(|kind| {
                     SemanticError {
                         kind,
                         span: alias.target.span,
@@ -415,7 +415,7 @@ pub fn analyze_constants<
     for item in module.items().iter().flatten() {
         let Item::Struct(declaration) = item else { continue };
         for field in declaration.fields().iter().flatten() {
-            resolve_layout_leaf(module, field.ty.text, target, Some(&lookup)).map_err(|_| {
+            resolve_layout_leaf(module, field.ty.text, target, false, Some(&lookup)).map_err(|_| {
                 SemanticError {
                     kind: SemanticErrorKind::UnsupportedStructFieldType,
                     span: field.ty.span,
@@ -460,7 +460,7 @@ fn validate_struct_fields<
     let mut contains_aligned_struct = declaration.repr_align.is_some();
     for field in declaration.fields().iter().flatten() {
         let (leaf, through_array) =
-            resolve_layout_leaf(module, field.ty.text, target, None).map_err(|kind| SemanticError {
+            resolve_layout_leaf(module, field.ty.text, target, false, None).map_err(|kind| SemanticError {
                 kind: if kind == SemanticErrorKind::CyclicTypeAlias {
                     kind
                 } else {
@@ -504,6 +504,12 @@ pub(crate) enum ResolvedSourceType<'module, 'source> {
         pointee: &'source str,
         alias_index: Option<usize>,
     },
+    ThinReference {
+        source: &'source str,
+        pointee: &'source str,
+        has_static_lifetime: bool,
+        alias_index: Option<usize>,
+    },
     Enum(&'module crate::EnumDeclaration<'source>),
     Array {
         source: &'source str,
@@ -522,7 +528,9 @@ impl<'source> ResolvedSourceType<'_, 'source> {
             Self::Scalar(name) | Self::Float(name) => name,
             Self::Character => "char",
             Self::Unit => "()",
-            Self::FunctionPointer(source) | Self::ThinPointer { source, .. } => source,
+            Self::FunctionPointer(source)
+            | Self::ThinPointer { source, .. }
+            | Self::ThinReference { source, .. } => source,
             Self::Enum(declaration) => declaration.name,
             Self::Array { source, .. } => source,
             Self::Struct { declaration, .. } => declaration.name,
@@ -551,6 +559,14 @@ pub(crate) fn resolve_module_type_name<
         }
         if let Some(pointee) = crate::parser::thin_pointer_pointee(name) {
             return Ok(ResolvedSourceType::ThinPointer { source: name, pointee, alias_index });
+        }
+        if let Some((pointee, has_static_lifetime)) = crate::parser::thin_reference_pointee(name) {
+            return Ok(ResolvedSourceType::ThinReference {
+                source: name,
+                pointee,
+                has_static_lifetime,
+                alias_index,
+            });
         }
         if crate::parser::is_unit_type(name) {
             return Ok(ResolvedSourceType::Unit);
@@ -595,6 +611,7 @@ fn resolve_layout_leaf<
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     mut name: &'source str,
     target: TargetLayout,
+    allow_elided_reference: bool,
     constants: Option<&dyn Fn(&str) -> Option<u128>>,
 ) -> Result<(ResolvedSourceType<'module, 'source>, bool), SemanticErrorKind> {
     let mut through_array = false;
@@ -604,7 +621,8 @@ fn resolve_layout_leaf<
         let resolved = resolve_module_type_name(module, name)?;
         let alias_index = match &resolved {
             ResolvedSourceType::Array { alias_index, .. }
-            | ResolvedSourceType::ThinPointer { alias_index, .. } => *alias_index,
+            | ResolvedSourceType::ThinPointer { alias_index, .. }
+            | ResolvedSourceType::ThinReference { alias_index, .. } => *alias_index,
             _ => None,
         };
         // Peeling an inline type takes a shorter source slice. An alias can revisit a type.
@@ -623,7 +641,16 @@ fn resolve_layout_leaf<
                 name = shape.element;
                 through_array |= pointer.is_none();
             }
-            pointer_type @ ResolvedSourceType::ThinPointer { pointee, .. } => {
+            pointer_type @ (ResolvedSourceType::ThinPointer { pointee, .. }
+                | ResolvedSourceType::ThinReference { pointee, .. }) => {
+                if !allow_elided_reference
+                    && matches!(
+                        &pointer_type,
+                        ResolvedSourceType::ThinReference { has_static_lifetime: false, .. }
+                    )
+                {
+                    return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget);
+                }
                 if pointer.is_none() {
                     pointer = Some(pointer_type);
                 }
@@ -777,7 +804,9 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         ResolvedSourceType::Character => Some(4),
         ResolvedSourceType::Unit => Some(0),
         ResolvedSourceType::FunctionPointer(_) => Some(u128::from(target.pointer_bits() / 8)),
-        ResolvedSourceType::ThinPointer { .. } => thin_pointer_size(module, name, target, constants),
+        ResolvedSourceType::ThinPointer { .. } | ResolvedSourceType::ThinReference { .. } => {
+            sized_indirection_size(module, name, target, constants)
+        }
         ResolvedSourceType::Enum(declaration) if declaration.hosted_data_layout.is_none() => {
             let size = match declaration.representation {
                 crate::EnumRepresentation::Integer(integer) => {
@@ -813,7 +842,7 @@ pub(crate) fn resolve_module_type_alignment<
         let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
         return Some(x86_64_c_field_layout(module, name, &mut states, constants)?.alignment);
     }
-    let (leaf, through_array) = resolve_layout_leaf(module, name, target, None).ok()?;
+    let (leaf, through_array) = resolve_layout_leaf(module, name, target, true, None).ok()?;
     if through_array {
         resolve_module_type_size(module, name, target, constants)?;
     }
@@ -904,13 +933,13 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
     }
 }
 
-fn thin_pointer_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+fn sized_indirection_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
     target: TargetLayout,
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<u128> {
-    resolve_layout_leaf(module, name, target, Some(constants)).ok()?;
+    resolve_layout_leaf(module, name, target, true, Some(constants)).ok()?;
     Some(u128::from(target.pointer_bits() / 8))
 }
 
@@ -958,8 +987,8 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             let size = u128::from(TargetLayout::X86_64.pointer_bits() / 8);
             Some(CStructLayout { size, alignment: size })
         }
-        ResolvedSourceType::ThinPointer { .. } => {
-            let size = thin_pointer_size(module, name, TargetLayout::X86_64, constants)?;
+        ResolvedSourceType::ThinPointer { .. } | ResolvedSourceType::ThinReference { .. } => {
+            let size = sized_indirection_size(module, name, TargetLayout::X86_64, constants)?;
             Some(CStructLayout { size, alignment: size })
         }
         ResolvedSourceType::Enum(declaration) => {
@@ -1263,15 +1292,23 @@ fn unavailable_scalar_const_helper_dependency<
             .statements()
             .iter()
             .flatten()
-            .all(|statement| {
-                matches!(
-                    statement,
-                    crate::BodyStatement::Local(_)
-                        | crate::BodyStatement::Assignment(_)
-                        | crate::BodyStatement::Return(_)
-                        | crate::BodyStatement::ConditionalReturn(_)
-                        | crate::BodyStatement::ConditionalReturnElse(_)
-                )
+            .all(|statement| match *statement {
+                crate::BodyStatement::Loop(index) => body.while_loops()[index]
+                    .as_ref()
+                    .is_some_and(|loop_statement| {
+                        loop_statement.operations().iter().flatten().all(|operation| {
+                            matches!(
+                                operation,
+                                crate::LoopOperation::Local(_)
+                                    | crate::LoopOperation::Assignment(_)
+                                    | crate::LoopOperation::Expression(_)
+                                    | crate::LoopOperation::Break
+                                    | crate::LoopOperation::Continue
+                                    | crate::LoopOperation::Return(_)
+                            )
+                        })
+                    }),
+                _ => true,
             })
         {
             continue;
@@ -1288,30 +1325,25 @@ fn unavailable_scalar_const_helper_dependency<
                     .flatten()
                     .any(|local| local.name == name)
         };
+        let no_inner_binding = |_: &str| false;
         let mut visible = 0;
         for statement in body.statements().iter().flatten() {
-            let layout_names = |path: &str| {
-                scoped_layout_names(module, path, |name| is_local(visible, name))
-            };
-            let mut scan = |source: &str, condition: bool| {
+            let mut scan = |source: &str, condition: bool, inner: &ConstLexicalBinding<'_>| {
+                let is_visible = |name: &str| is_local(visible, name) || inner(name);
+                let layout_names = |path: &str| scoped_layout_names(module, path, is_visible);
                 let parser =
                     crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(source)
                         .with_layout_names(&layout_names);
                 let expression = if condition { parser.parse_condition() } else { parser.parse() }
                     .ok()?;
-                scan_scalar_const_references(
-                    &expression,
-                    values,
-                    |name| is_local(visible, name),
-                    &mut functions,
-                )
+                scan_scalar_const_references(&expression, values, is_visible, &mut functions)
             };
             let (dependency, ends_path) = match *statement {
                 crate::BodyStatement::Local(index) => {
                     let Some(local) = locals[index] else {
                         continue;
                     };
-                    let dependency = scan(local.initializer, false);
+                    let dependency = scan(local.initializer, false, &no_inner_binding);
                     visible = index + 1;
                     (dependency, false)
                 }
@@ -1319,33 +1351,74 @@ fn unavailable_scalar_const_helper_dependency<
                     let Some(assignment) = body.assignments()[index] else {
                         continue;
                     };
-                    (scan(assignment.value, false), false)
+                    (scan(assignment.value, false, &no_inner_binding), false)
+                }
+                crate::BodyStatement::Expression(index) => {
+                    let Some(statement) = body.expression_statements()[index] else {
+                        continue;
+                    };
+                    (scan(statement.expression, false, &no_inner_binding), false)
                 }
                 crate::BodyStatement::Return(index) => {
                     let Some(return_statement) = body.returns()[index] else {
                         continue;
                     };
-                    (scan(return_statement.value, false), true)
+                    (scan(return_statement.value, false, &no_inner_binding), true)
                 }
                 crate::BodyStatement::ConditionalReturn(index) => {
                     let Some(branch) = body.conditional_returns()[index] else {
                         continue;
                     };
-                    (scan(branch.condition, true).or_else(|| scan(branch.value, false)), false)
+                    (
+                        scan(branch.condition, true, &no_inner_binding)
+                            .or_else(|| scan(branch.value, false, &no_inner_binding)),
+                        false,
+                    )
                 }
                 crate::BodyStatement::ConditionalReturnElse(index) => {
                     let Some(conditional) = body.conditional_return_elses()[index] else {
                         continue;
                     };
                     let dependency = conditional.branches().iter().flatten().find_map(|branch| {
-                        scan(branch.condition, true).or_else(|| scan(branch.value, false))
+                        scan(branch.condition, true, &no_inner_binding)
+                            .or_else(|| scan(branch.value, false, &no_inner_binding))
                     });
                     (
-                        dependency.or_else(|| scan(conditional.else_value?.value, false)),
+                        dependency.or_else(|| scan(conditional.else_value?.value, false, &no_inner_binding)),
                         conditional.else_value.is_some(),
                     )
                 }
-                _ => continue,
+                crate::BodyStatement::ConditionalAssignment(index) => {
+                    let Some(conditional) = body.conditional_assignments()[index].as_ref() else {
+                        continue;
+                    };
+                    let mut all_return = true;
+                    for branch in conditional.branches().iter().flatten() {
+                        if let Some(dependency) = scan(branch.condition, true, &no_inner_binding) {
+                            return Some(dependency);
+                        }
+                        let (dependency, returns) =
+                            scan_const_branch_actions(branch.actions(), &mut scan);
+                        if dependency.is_some() {
+                            return dependency;
+                        }
+                        all_return &= returns;
+                    }
+                    let (dependency, fallback_returns) =
+                        scan_const_branch_actions(conditional.else_actions(), &mut scan);
+                    (dependency, all_return && fallback_returns)
+                }
+                crate::BodyStatement::Loop(index) => {
+                    let Some(loop_statement) = body.while_loops()[index].as_ref() else {
+                        continue;
+                    };
+                    if let Some(guard) = loop_statement.condition
+                        && let Some(dependency) = scan(guard, true, &no_inner_binding)
+                    {
+                        return Some(dependency);
+                    }
+                    scan_const_loop_operations(loop_statement, &mut scan)
+                }
             };
             if dependency.is_some() {
                 return dependency;
@@ -1372,6 +1445,62 @@ fn unavailable_scalar_const_helper_dependency<
         }
     }
     None
+}
+
+type ConstLexicalBinding<'scope> = dyn Fn(&str) -> bool + Sync + 'scope;
+
+fn scan_const_branch_actions<'source>(
+    actions: &[Option<crate::ConditionalAssignmentAction<'_>>],
+    mut scan: impl FnMut(&str, bool, &ConstLexicalBinding<'_>) -> Option<&'source str>,
+) -> (Option<&'source str>, bool) {
+    for (index, action) in actions.iter().enumerate() {
+        let Some(action) = action else {
+            continue;
+        };
+        let (source, returns) = match action {
+            crate::ConditionalAssignmentAction::Local(local) => (local.initializer, false),
+            crate::ConditionalAssignmentAction::Assignment(assignment) => (assignment.value, false),
+            crate::ConditionalAssignmentAction::Expression(statement) => (statement.expression, false),
+            crate::ConditionalAssignmentAction::Return(statement) => (statement.value, true),
+        };
+        let dependency = scan(source, false, &|name| {
+            actions[..index].iter().flatten().any(|action| {
+                matches!(action, crate::ConditionalAssignmentAction::Local(local) if local.name == name)
+            })
+        });
+        if dependency.is_some() || returns {
+            return (dependency, returns);
+        }
+    }
+    (None, false)
+}
+
+fn scan_const_loop_operations<'source>(
+    loop_statement: &crate::WhileLoop<'_>,
+    mut scan: impl FnMut(&str, bool, &ConstLexicalBinding<'_>) -> Option<&'source str>,
+) -> (Option<&'source str>, bool) {
+    let operations = loop_statement.operations();
+    for (index, operation) in operations.iter().enumerate() {
+        let Some(operation) = operation else {
+            continue;
+        };
+        let (source, returns) = match operation {
+            crate::LoopOperation::Local(local) => (local.initializer, false),
+            crate::LoopOperation::Assignment(assignment) => (assignment.value, false),
+            crate::LoopOperation::Expression(statement) => (statement.expression, false),
+            crate::LoopOperation::Return(statement) => (statement.value, true),
+            _ => break,
+        };
+        let dependency = scan(source, false, &|name| {
+            operations[..index].iter().flatten().any(|operation| {
+                matches!(operation, crate::LoopOperation::Local(local) if local.name == name)
+            })
+        });
+        if dependency.is_some() || returns {
+            return (dependency, returns && loop_statement.condition.is_none());
+        }
+    }
+    (None, false)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1507,12 +1636,21 @@ fn check_scalar_constant_types<
                 .map_or(expression.span, |operand| operand.span)
         };
         let inferred = match expression.kind {
-            ExprKind::Identifier(name) => local_type(name).or_else(|| match declaration(name) {
-                Some(Item::Const(constant) | Item::Static(constant)) => {
-                    declared_type(constant.ty.text)
-                }
-                _ => None,
-            }),
+            ExprKind::Identifier(name) => match local_type(name) {
+                Some(ty) => Some(ty),
+                None => match declaration(name) {
+                    Some(Item::Const(constant) | Item::Static(constant)) => {
+                        declared_type(constant.ty.text)
+                    }
+                    None if crate::parser::flat_type_name(name).is_some() => {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::UnresolvedConstantName,
+                            span: expression.span,
+                        });
+                    }
+                    _ => None,
+                },
+            },
             ExprKind::Call {
                 callee,
                 arguments,
@@ -2834,78 +2972,48 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                 let conditional = body.conditional_assignments()[*index]
                     .as_ref()
                     .ok_or(SemanticErrorKind::UnsupportedConstCall)?;
-                let mut selected = false;
+                let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
+                let layout_names = |path: &str| const_layout_names(context.module, bindings, path);
+                let mut selected = None;
                 for branch in conditional.branches().iter().flatten() {
-                    let condition = branch
-                        .parse_condition::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
+                    let condition =
+                        crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(
+                            branch.condition,
+                        )
+                        .with_layout_names(&layout_names)
+                        .parse_condition()
                         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
-                    if evaluate_boolean_const_expression(
-                        context,
-                        &condition,
-                        condition.root(),
-                        resolver,
-                        depth,
-                    )? {
-                        let binding_checkpoint = resolver.count;
-                        for action in branch.actions().iter().flatten() {
-                            match action {
-                                crate::ConditionalAssignmentAction::Local(local) => {
-                                    evaluate_const_local(context, local, None, resolver, depth)?;
-                                }
-                                crate::ConditionalAssignmentAction::Assignment(assignment) => {
-                                    evaluate_const_assignment(
-                                        context, assignment, resolver, depth,
-                                    )?;
-                                }
-                                crate::ConditionalAssignmentAction::Expression(statement) => {
-                                    evaluate_const_expression_statement(
-                                        context, statement, resolver, depth,
-                                    )?;
-                                }
-                                crate::ConditionalAssignmentAction::Return(return_statement) => {
-                                    return Ok(Some(evaluate_const_return_statement(
-                                        context,
-                                        return_statement,
-                                        return_type,
-                                        resolver,
-                                        depth,
-                                    )?));
-                                }
-                            }
-                        }
-                        resolver.truncate(binding_checkpoint)?;
-                        selected = true;
-                        break;
+                    validate_const_scalar_expression(context, &condition, ConstCallType::Bool, resolver)?;
+                    if selected.is_none()
+                        && evaluate_boolean_const_expression(
+                            context, &condition, condition.root(), resolver, depth,
+                        )?
+                    {
+                        selected = Some(branch.actions());
                     }
                 }
-                if !selected {
-                    let binding_checkpoint = resolver.count;
-                    for action in conditional.else_actions().iter().flatten() {
-                        match action {
-                            crate::ConditionalAssignmentAction::Local(local) => {
-                                evaluate_const_local(context, local, None, resolver, depth)?;
-                            }
-                            crate::ConditionalAssignmentAction::Assignment(assignment) => {
-                                evaluate_const_assignment(context, assignment, resolver, depth)?;
-                            }
-                            crate::ConditionalAssignmentAction::Expression(statement) => {
-                                evaluate_const_expression_statement(
-                                    context, statement, resolver, depth,
-                                )?;
-                            }
-                            crate::ConditionalAssignmentAction::Return(return_statement) => {
-                                return Ok(Some(evaluate_const_return_statement(
-                                    context,
-                                    return_statement,
-                                    return_type,
-                                    resolver,
-                                    depth,
-                                )?));
-                            }
+                let actions = selected.unwrap_or_else(|| conditional.else_actions());
+                let binding_checkpoint = resolver.count;
+                for action in actions.iter().flatten() {
+                    match action {
+                        crate::ConditionalAssignmentAction::Local(local) => {
+                            evaluate_const_local(context, local, None, resolver, depth)?;
+                        }
+                        crate::ConditionalAssignmentAction::Assignment(assignment) => {
+                            evaluate_const_assignment(context, assignment, resolver, depth)?;
+                        }
+                        crate::ConditionalAssignmentAction::Expression(statement) => {
+                            evaluate_const_expression_statement(context, statement, resolver, depth)?;
+                        }
+                        crate::ConditionalAssignmentAction::Return(return_statement) => {
+                            return evaluate_const_function_result(
+                                context, return_statement.value, return_type, resolver, depth,
+                            )
+                            .map(Some);
                         }
                     }
-                    resolver.truncate(binding_checkpoint)?;
                 }
+                resolver.truncate(binding_checkpoint)?;
             }
             crate::BodyStatement::Loop(index) => {
                 let loop_statement = body.while_loops()[*index]
@@ -2944,30 +3052,47 @@ fn evaluate_const_expression_statement<
 >(
     context: &ConstCallContext<'_, 'source, MAX_ITEMS, MAX_PARAMETERS>,
     statement: &crate::ExpressionStatement<'source>,
-    resolver: &mut ConstCallResolver<'source, '_>,
+    resolver: &ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<(), SemanticErrorKind> {
     if statement.expression.is_empty() {
         return Ok(());
     }
-    let tree = statement
-        .parse::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
-        .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
-    if tree.is_boolean_expression(tree.root(), 0) {
-        evaluate_boolean_const_expression(context, &tree, tree.root(), resolver, depth)?;
-    } else if matches!(
-        tree.expression(tree.root())
-            .map(|expression| expression.kind),
+    let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
+    let layout_names = |path: &str| const_layout_names(context.module, bindings, path);
+    let tree =
+        crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(statement.expression)
+            .with_layout_names(&layout_names)
+            .parse()
+            .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
+    evaluate_discarded_const_expression(context, &tree, resolver, depth)
+}
+
+fn evaluate_discarded_const_expression<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
+    tree: &ExpressionTree<'_, MAX_CONST_FUNCTION_EXPRESSION_NODES>,
+    resolver: &ConstCallResolver<'_, '_>,
+    depth: ConstEvalDepth,
+) -> Result<(), SemanticErrorKind> {
+    if matches!(
+        tree.expression(tree.root()).map(|expression| expression.kind),
         Some(ExprKind::Unit)
     ) {
-        tree.evaluate(resolver)
-            .map_err(|error| SemanticErrorKind::Execution(ExecutionError::Arithmetic(error)))?;
-    } else {
-        let ty = integer_expression_type(context, &tree, tree.root(), resolver)
-            .unwrap_or(crate::IntegerType::I32);
-        evaluate_integer_const_expression(context, &tree, tree.root(), ty, resolver, depth)?;
+        return tree
+            .evaluate(resolver)
+            .map(|_| ())
+            .map_err(|error| SemanticErrorKind::Execution(ExecutionError::Arithmetic(error)));
     }
-    Ok(())
+    let ty = if tree.is_boolean_expression_with_resolver(tree.root(), 0, resolver) {
+        ConstCallType::Bool
+    } else {
+        ConstCallType::Integer(
+            integer_expression_type(context, tree, tree.root(), resolver)
+                .unwrap_or(crate::IntegerType::I32),
+        )
+    };
+    validate_const_scalar_expression(context, tree, ty, resolver)?;
+    evaluate_const_result_value(context, tree, ty, resolver, depth).map(|_| ())
 }
 
 fn evaluate_const_return_statement<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
@@ -3087,17 +3212,7 @@ fn evaluate_const_assignment<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
         if assignment.operator != crate::AssignmentOperator::Assign {
             return Err(SemanticErrorKind::UnsupportedConstCall);
         }
-        let ty = if tree.is_boolean_expression_with_resolver(tree.root(), 0, resolver) {
-            ConstCallType::Bool
-        } else {
-            ConstCallType::Integer(
-                integer_expression_type(context, &tree, tree.root(), resolver)
-                    .unwrap_or(crate::IntegerType::I32),
-            )
-        };
-        validate_const_scalar_expression(context, &tree, ty, resolver)?;
-        evaluate_const_result_value(context, &tree, ty, resolver, depth)?;
-        return Ok(());
+        return evaluate_discarded_const_expression(context, &tree, resolver, depth);
     }
     let binding = resolver
         .binding(assignment.binding_name())
@@ -3177,9 +3292,29 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
     resolver: &mut ConstCallResolver<'source, '_>,
     depth: ConstEvalDepth,
 ) -> Result<Option<u128>, SemanticErrorKind> {
+    let mut lexical_names = [None; MAX_CONST_CALL_BINDINGS];
+    if loop_statement.condition.is_some() {
+        let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
+        for (name, binding) in lexical_names.iter_mut().zip(bindings.iter().flatten()) {
+            *name = Some(binding.name);
+        }
+    }
+    let layout_names = |path: &str| {
+        scoped_layout_names(context.module, path, |name| {
+            lexical_names.iter().flatten().any(|local| *local == name)
+        })
+    };
     let condition = loop_statement
-        .parse_condition::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
-        .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
+        .condition
+        .map(|source| -> Result<_, SemanticErrorKind> {
+            let tree = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(source)
+                .with_layout_names(&layout_names)
+                .parse_condition()
+                .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
+            validate_const_scalar_expression(context, &tree, ConstCallType::Bool, resolver)?;
+            Ok(tree)
+        })
+        .transpose()?;
     let mut iterations = 0usize;
     loop {
         if let Some(condition) = condition.as_ref()
@@ -3683,26 +3818,10 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
                     }
                 }
                 crate::LoopOperation::Return(loop_return) => {
-                    let value = loop_return
-                        .parse_value::<MAX_CONST_FUNCTION_EXPRESSION_NODES>()
-                        .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
-                    return Ok(Some(match return_type {
-                        ConstCallType::Bool => u128::from(evaluate_boolean_const_expression(
-                            context,
-                            &value,
-                            value.root(),
-                            resolver,
-                            depth,
-                        )?),
-                        ConstCallType::Integer(ty) => evaluate_integer_const_expression(
-                            context,
-                            &value,
-                            value.root(),
-                            ty,
-                            resolver,
-                            depth,
-                        )?,
-                    }));
+                    return evaluate_const_function_result(
+                        context, loop_return.value, return_type, resolver, depth,
+                    )
+                    .map(Some);
                 }
             }
         }

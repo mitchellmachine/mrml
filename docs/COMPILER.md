@@ -132,9 +132,11 @@ and conditionals can wait for values declared later. The worklist tracks
 references across conditional and short-circuit branches, while evaluation
 executes the selected operands and branches. All module value names in these
 scalar initializers resolve before evaluation. An unresolved value or callee
-is diagnosed at its source span even in an unselected branch. Scalar binary
-operators check known operand types, including the skipped operand of a
-short-circuit operator. A shift count has its own integer type.
+is diagnosed at its source span even in an unselected branch. The scalar
+const-helper type checker also resolves local and flat-module value names in
+skipped expressions before evaluating their enclosing expression or branch.
+Scalar binary operators check known operand types, including the skipped
+operand of a short-circuit operator. A shift count has its own integer type.
 Scalar conditionals check known condition types, known types of both arms,
 and the declared result type of a top-level conditional. These checks also
 apply to skipped conditions and arms. Unsuffixed integer arms can infer
@@ -280,18 +282,26 @@ Scalar module initializers can use the Rust prelude functions
 `size_of::<T>()` and `align_of::<T>()`. Module declarations and imports in
 the value namespace take precedence.
 Scalar const helpers use the same layout names in local initializers, scalar
-assignment operands, tail expressions, and straight-line explicit returns.
-Parameters and earlier local values can shadow functions. A new binding enters
-scope after its initializer. Assignment operands use the destination scalar
-type, with an independently typed integer count for a compound shift.
-Layout queries can wait for later module constants that determine array
-lengths. Scalar branch types are
-checked before evaluation. Conditional returns and `else if`/`else` return
-chains resolve layout names in every condition and return operand.
+assignment operands, expression statements, tails, and straight-line explicit
+returns. Parameters and earlier local values can shadow functions. A new
+binding enters scope after its initializer. Assignment operands use the
+destination scalar type, with an independently typed integer count for a
+compound shift. Expression statements evaluate each expression before
+discarding its result. Layout queries can wait for later module constants
+that determine array lengths. Scalar branch types are checked before
+evaluation. Conditional returns and `else if`/`else` return chains resolve
+layout names in every condition and return operand.
 Dependency scanning considers every branch, then stops at an unconditional
 return or an exhaustive return chain. Evaluation follows the first matching
 branch or the final `else`. A chain without a matching condition or final
-`else` falls through.
+`else` falls through. Const `if` chains with scalar statements also resolve
+layout names and check the Boolean type in every guard. The selected body can
+use layouts in explicit returns. Dependency scanning includes the guards and
+the branch bodies with their lexical local bindings. Const `while` guards
+resolve layout names in the scope outside the loop body. Direct loop returns
+use the layout names visible at the return. Dependency scanning follows
+supported straight-line loop bodies through their first unconditional
+control transfer.
 A local type or trait name `core` shadows the relative path. The absolute
 path still selects the external crate. On the native x86-64 targets,
 `#[repr(C)]` struct sizes include field alignment and trailing padding.
@@ -306,6 +316,12 @@ field. Pointees can also be pointers or fixed arrays. Array lengths
 in pointee types participate in constant dependency checks, including
 cycles through type aliases. A fixed array can contain pointer types
 directly, including pointers to other fixed arrays.
+Hosted x86-64 layout queries also accept shared and mutable references to
+supported sized types. These references use one pointer word for size and
+alignment. Type aliases and struct fields in this subset require an explicit
+`'static` lifetime. References can name recursive struct types and fixed
+arrays whose lengths depend on module constants. Fixed arrays can also
+contain sized references as elements.
 Function pointer types also use the target pointer width for size.
 Rust and C signatures can use scalar primitive or unit parameters,
 with optional names, and scalar primitive, unit, or never return types.
