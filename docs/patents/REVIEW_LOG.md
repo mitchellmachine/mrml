@@ -12682,3 +12682,24 @@ Patent review: **NOT_TRIGGERED** for comparing reference words and observing a
 final intercepted test-port marker on the two existing VMMs. This diagnostic
 adds no transport, shader, rendering or scheduling mechanism.
 [Evidence](../gpu/graphics-api/CPU_REFERENCE.md)
+
+## 2026-11-29 - Bounded CPU integer reference and ray review
+
+Patent review: **NOT_TRIGGERED** for the internal CPU evaluator. The service
+selects typed, straight-line integer arithmetic on disjoint borrowed slices.
+Forward operands, excessive dimensions and excess work reject before output.
+The broader compiler and shader admission work remains **TRIGGERED**.
+[Compute evidence](../gpu/graphics-api/CPU_REFERENCE.md)
+
+Patent review: **TRIGGERED** for ray acceleration. The published Canadian
+application CA2609283A1 describes recursively refining axis-aligned boxes in
+the intersection calculation in claims 1 and 15. The proposed CPU oracle
+would visit each triangle directly, retain the nearest valid hit and stop
+after a fixed number of tests. It would build no box hierarchy or recursive
+refinement. This is a candidate design-around for that limitation only.
+The CIPO application record returned HTTP 429 on 2026-11-29. Canadian
+status, issued claims, any other material rights and grant terms remain
+unverified. The ray implementation remains pending that review.
+[Published application and claims](https://patents.google.com/patent/CA2609283A1/en)
+· [CIPO record](https://brevets-patents.ic.gc.ca/opic-cipo/cpd/eng/patent/2609283/summary.html)
+· [Ray contract](../gpu/graphics-api/PROFILES.md)

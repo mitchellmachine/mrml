@@ -79,6 +79,10 @@ fn live_signed_cpu_reference() {
         2,
         42,
         0,
+        14,
+        1,
+        0xffff_fffc,
+        49,
         u32::from_le_bytes(*b"DONE"),
     ] {
         assert!(route.is_live_in(&admission));
