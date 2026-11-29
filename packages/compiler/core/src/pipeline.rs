@@ -436,6 +436,10 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection,
                 ..
             }) => "could not resolve the associated type projection",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::ConcreteWherePredicate(_),
+                ..
+            }) => "could not prove the concrete implementation where predicate",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
             CompileErrorKind::TraitObligation(_) => "trait obligation proof failed",
             CompileErrorKind::FunctionNotFound => "requested function was not found",
@@ -2477,11 +2481,17 @@ mod tests {
         let error = compile(&missing, "answer", ObjectFormat::Coff).unwrap_err();
         assert!(matches!(
             error.kind,
-            CompileErrorKind::TraitObligation(SourceTraitObligationError {
-                kind: crate::SourceTraitObligationErrorKind::Unsatisfied,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::ConcreteWherePredicate(
+                    crate::SourceTraitObligationErrorKind::Unsatisfied
+                ),
                 ..
             })
         ));
+        assert_eq!(
+            error.message(),
+            "could not prove the concrete implementation where predicate"
+        );
     }
 
     #[test]
