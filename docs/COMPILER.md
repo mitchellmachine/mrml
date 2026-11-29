@@ -139,15 +139,17 @@ including when no function refers to it. An explicit associated type
 projection can use `Self` as the receiver or trait argument. The projection
 must resolve concretely or have a matching bound in its implementation.
 A concrete implementation's explicit `where` predicates are checked even
-when no function uses that implementation. Within implementation predicates,
-`Self` resolves to the implementing type, including in trait arguments and
-associated type bindings. The same substitution applies to trait arguments
+when no function uses that implementation. Concrete implementations also
+check requirements inherited from their trait declarations. Within
+implementation predicates, `Self` resolves to the implementing type,
+including in trait arguments and associated type bindings. The same substitution applies to trait arguments
 in the implementation header before checking for overlapping implementations.
 Declared raw type names such as `r#gen` also work in trait defaults and bounds.
 Direct references and local aliases share one type identity.
 Grouping parentheses around a supported concrete type preserve its identity
 in aliases, constants, signatures, and trait positions. An inner comma
-preserves tuple syntax.
+preserves tuple syntax. Grouping also preserves the identity of a generic
+type parameter or contextual `Self` in trait positions.
 Type parameters shadow bare trait references in implementation headers,
 supertraits, bounds, and projections in associated type definitions within
 implementations. Use `self::` or `crate::` to refer to a module trait with the

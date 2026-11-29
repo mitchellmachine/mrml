@@ -279,7 +279,7 @@ impl<'source> SourceTraitDeclarationTable<'source> {
                             .position(|parameter| *parameter == Some(source_parameter_name(default.text)));
                         if parameter_index.is_some_and(|index| index >= default_index)
                             || (parameter_index.is_none()
-                                && default.text != "Self"
+                                && !is_source_self_type(default.text)
                                 && !supported_source_trait_type(default.text))
                         {
                             return Err(
@@ -310,7 +310,7 @@ impl<'source> SourceTraitDeclarationTable<'source> {
                         SourceTraitDeclarationError::UnsupportedAssociatedTypeDefault
                     })?;
                     if projection.is_none()
-                        && default.text != "Self"
+                        && !is_source_self_type(default.text)
                         && !declaration
                             .generic_parameters()
                             .contains(&Some(source_parameter_name(default.text)))
@@ -363,7 +363,7 @@ impl<'source> SourceTraitDeclarationTable<'source> {
                     );
                 }
                 let supported = |source: TypeRef<'source>| {
-                    source.text == "Self"
+                    is_source_self_type(source.text)
                         || declaration
                             .generic_parameters()
                             .contains(&Some(source_parameter_name(source.text)))
@@ -405,7 +405,7 @@ impl<'source> SourceTraitDeclarationTable<'source> {
                         .generic_parameters()
                         .iter()
                         .position(|parameter| *parameter == Some(source_parameter_name(argument.text)));
-                    arguments[argument_index] = Some(if argument.text == "Self" {
+                    arguments[argument_index] = Some(if is_source_self_type(argument.text) {
                         SourceTraitSupertraitArgument::SelfType
                     } else if let Some(parameter_index) = parameter_index {
                         SourceTraitSupertraitArgument::Parameter(parameter_index as u8)
@@ -419,7 +419,7 @@ impl<'source> SourceTraitDeclarationTable<'source> {
                     source_supertrait.argument_count()..target.generic_parameter_count
                 {
                     let default = target.generic_parameter_defaults()[argument_index].unwrap();
-                    arguments[argument_index] = Some(if default.text == "Self" {
+                    arguments[argument_index] = Some(if is_source_self_type(default.text) {
                         SourceTraitSupertraitArgument::SelfType
                     } else if let Some(parameter_index) = target
                         .generic_parameters()
@@ -463,7 +463,7 @@ impl<'source> SourceTraitDeclarationTable<'source> {
                     return Err(SourceTraitDeclarationError::WrongRequirementArgumentCount);
                 }
                 let supported = |source: TypeRef<'source>| {
-                    source.text == "Self"
+                    is_source_self_type(source.text)
                         || declaration
                             .generic_parameters()
                             .contains(&Some(source_parameter_name(source.text)))
@@ -614,6 +614,7 @@ pub enum SourceTraitImplementationErrorKind {
     UnsupportedAssociatedTypeProjection,
     UnresolvedAssociatedTypeProjection,
     ConcreteWherePredicate(SourceTraitObligationErrorKind),
+    UnsatisfiedDeclarationRequirements,
     Goal(TraitGoalError),
 }
 
@@ -826,7 +827,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 }
                 Item::Trait(declaration) => {
                     for default in declaration.generic_parameter_defaults().iter().flatten() {
-                        if default.text != "Self"
+                        if !is_source_self_type(default.text)
                             && !declaration
                                 .generic_parameters()
                                 .contains(&Some(source_parameter_name(default.text)))
@@ -836,7 +837,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     }
                     for supertrait in declaration.supertraits().iter().flatten() {
                         for argument in supertrait.arguments().iter().flatten() {
-                            if argument.text != "Self"
+                            if !is_source_self_type(argument.text)
                                 && !declaration
                                     .generic_parameters()
                                     .contains(&Some(source_parameter_name(argument.text)))
@@ -846,7 +847,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         }
                     }
                     for predicate in declaration.where_predicates().iter().flatten() {
-                        if predicate.self_type().text != "Self"
+                        if !is_source_self_type(predicate.self_type().text)
                             && !declaration
                                 .generic_parameters()
                                 .contains(&Some(source_parameter_name(predicate.self_type().text)))
@@ -854,7 +855,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             intern_type(predicate.self_type())?;
                         }
                         for argument in predicate.trait_arguments().iter().flatten() {
-                            if argument.text != "Self"
+                            if !is_source_self_type(argument.text)
                                 && !declaration
                                     .generic_parameters()
                                     .contains(&Some(source_parameter_name(argument.text)))
@@ -867,7 +868,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             ..
                         } = predicate
                         {
-                            if expected_type.text != "Self"
+                            if !is_source_self_type(expected_type.text)
                                 && !declaration
                                     .generic_parameters()
                                     .contains(&Some(source_parameter_name(expected_type.text)))
@@ -885,7 +886,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                 }
                             })?;
                             if let Some(projection) = projection {
-                                if projection.self_type.text != "Self"
+                                if !is_source_self_type(projection.self_type.text)
                                     && !declaration
                                         .generic_parameters()
                                         .contains(&Some(source_parameter_name(projection.self_type.text)))
@@ -893,7 +894,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                     intern_type(projection.self_type)?;
                                 }
                                 for argument in projection.trait_arguments().iter().flatten() {
-                                    if argument.text != "Self"
+                                    if !is_source_self_type(argument.text)
                                         && !declaration
                                             .generic_parameters()
                                             .contains(&Some(source_parameter_name(argument.text)))
@@ -901,7 +902,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                         intern_type(*argument)?;
                                     }
                                 }
-                            } else if default.text != "Self"
+                            } else if !is_source_self_type(default.text)
                                 && !declaration
                                     .generic_parameters()
                                     .contains(&Some(source_parameter_name(default.text)))
@@ -960,7 +961,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 implementation.trait_argument_count()..declaration.generic_parameter_count
             {
                 let default = declaration.generic_parameter_defaults()[argument_index].unwrap();
-                let value = if default.text == "Self" {
+                let value = if is_source_self_type(default.text) {
                     header.self_type
                 } else {
                     declaration
@@ -1036,7 +1037,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 implementation.trait_argument_count()..declaration.generic_parameter_count
             {
                 let default = declaration.generic_parameter_defaults()[argument_index].unwrap();
-                let value = if default.text == "Self" {
+                let value = if is_source_self_type(default.text) {
                     consequence.self_type
                 } else {
                     declaration
@@ -1322,7 +1323,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     kind: SourceTraitImplementationErrorKind::MissingAssociatedTypeValue,
                     span: implementation.trait_name_span,
                 })?;
-                let source_value = if default.text == "Self" {
+                let source_value = if is_source_self_type(default.text) {
                     implementation.self_type
                 } else if let Some(index) = declaration
                     .generic_parameters()
@@ -1333,7 +1334,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 } else {
                     default
                 };
-                let source_value = if source_value.text == "Self" {
+                let source_value = if is_source_self_type(source_value.text) {
                     implementation.self_type
                 } else {
                     source_value
@@ -1462,12 +1463,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         span: source_value.name_span,
                     })?;
                 if let Some(projection) = projection {
-                    let uses_self = projection.self_type.text == "Self"
+                    let uses_self = is_source_self_type(projection.self_type.text)
                         || projection
                             .trait_arguments()
                             .iter()
                             .flatten()
-                            .any(|argument| argument.text == "Self");
+                            .any(|argument| is_source_self_type(argument.text));
                     projection_checks[value_index] = Some((source_value.value.span, uses_self));
                 }
             }
@@ -1574,7 +1575,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 implementation.trait_argument_count()..declaration.generic_parameter_count
             {
                 let default = declaration.generic_parameter_defaults()[argument_index].unwrap();
-                trait_arguments[argument_index] = if default.text == "Self" {
+                trait_arguments[argument_index] = if is_source_self_type(default.text) {
                     self_type
                 } else {
                     declaration
@@ -1599,26 +1600,69 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 })?;
         }
         table.check_source_associated_type_projections(&projection_checks)?;
+        let mut generic_implementation_index = 0u32;
         for item in module.items().iter().flatten() {
             let Item::TraitImplementation(implementation) = item else {
                 continue;
             };
-            if implementation.generic_parameters().is_empty() {
+            if source_implementation_is_exact_fact(implementation, traits) {
+                continue;
+            }
+            let id = GenericTraitImplementationId::new(generic_implementation_index);
+            generic_implementation_index += 1;
+            if !implementation.generic_parameters().is_empty() {
+                continue;
+            }
+            table
+                .prove_predicates(
+                    implementation.where_predicates(),
+                    traits,
+                    Some(implementation),
+                )
+                .map_err(|error| SourceTraitImplementationError {
+                    kind: SourceTraitImplementationErrorKind::ConcreteWherePredicate(error.kind),
+                    span: error.span,
+                })?;
+            let declaration = traits.get(implementation.trait_name).unwrap();
+            if declaration.where_predicate_count() != 0 {
                 table
-                    .prove_predicates(
-                        implementation.where_predicates(),
-                        traits,
-                        Some(implementation),
-                    )
-                    .map_err(|error| SourceTraitImplementationError {
-                        kind: SourceTraitImplementationErrorKind::ConcreteWherePredicate(
-                            error.kind,
-                        ),
-                        span: error.span,
-                    })?;
+                    .check_concrete_declaration_requirements(id, implementation.trait_name_span)?;
             }
         }
         Ok(table)
+    }
+
+    fn check_concrete_declaration_requirements(
+        &self,
+        implementation: GenericTraitImplementationId,
+        span: Span,
+    ) -> Result<(), SourceTraitImplementationError> {
+        let clause = self
+            .generic_implementations
+            .find(implementation)
+            .unwrap()
+            .implementation;
+        let goal_error = |kind| SourceTraitImplementationError {
+            kind: SourceTraitImplementationErrorKind::Goal(kind),
+            span,
+        };
+        let goal = instantiate_bound_goal(clause.consequence, &[]).map_err(goal_error)?;
+        let solution = solve_concrete_trait_goal_with_projection_environment(
+            &self.implementations,
+            &self.generic_implementations,
+            &TraitWhereClauseDatabase::EMPTY,
+            &self.associated_types,
+            &self.generic_associated_types,
+            goal,
+        )
+        .map_err(goal_error)?;
+        if solution != TraitProofSolution::Proven {
+            return Err(SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
+                span,
+            });
+        }
+        Ok(())
     }
 
     fn check_source_associated_type_projections(
@@ -1820,7 +1864,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
             }
             for argument_index in trait_argument_count..declaration.generic_parameter_count {
                 let default = declaration.generic_parameter_defaults()[argument_index].unwrap();
-                let argument = if default.text == "Self" {
+                let argument = if is_source_self_type(default.text) {
                     TraitGoalType::Concrete(self_type)
                 } else {
                     declaration
@@ -2138,7 +2182,7 @@ fn implementation_context_type<'source>(
     value: TypeRef<'source>,
     implementation: &crate::TraitImplementation<'source>,
 ) -> TypeRef<'source> {
-    if value.text == "Self" {
+    if is_source_self_type(value.text) {
         TypeRef {
             text: implementation.self_type.text,
             span: value.span,
@@ -2177,7 +2221,7 @@ fn source_declaration_bound_type(
     consequence: BoundImplementedTraitGoal,
     table: &SourceTraitImplementationTable<'_>,
 ) -> Result<BoundTraitGoalType, SourceTraitImplementationError> {
-    if source.text == "Self" {
+    if is_source_self_type(source.text) {
         return Ok(consequence.self_type);
     }
     if let Some(index) = declaration
@@ -2202,7 +2246,7 @@ fn source_declaration_implementation_bound_type(
     implementation: &crate::TraitImplementation<'_>,
     table: &SourceTraitImplementationTable<'_>,
 ) -> Result<BoundTraitGoalType, SourceTraitImplementationError> {
-    if source.text == "Self" {
+    if is_source_self_type(source.text) {
         return source_bound_type(implementation.self_type, implementation, table);
     }
     if let Some(index) = declaration
@@ -2212,7 +2256,7 @@ fn source_declaration_implementation_bound_type(
     {
         let source_argument =
             source_declaration_implementation_argument(index, declaration, implementation);
-        if source_argument.text == "Self" {
+        if is_source_self_type(source_argument.text) {
             return source_bound_type(implementation.self_type, implementation, table);
         }
         return source_bound_type(source_argument, implementation, table);
@@ -2263,7 +2307,7 @@ fn source_predicate_effective_argument<'source>(
         .get(index)
         .copied()
         .flatten()?;
-    if default.text == "Self" {
+    if is_source_self_type(default.text) {
         return Some(predicate.self_type());
     }
     declaration
@@ -2284,7 +2328,7 @@ fn push_source_bound_trait_defaults(
 ) -> Result<(), SourceTraitImplementationError> {
     for argument_index in provided_count..declaration.generic_parameter_count {
         let default = declaration.generic_parameter_defaults()[argument_index].unwrap();
-        let value = if default.text == "Self" {
+        let value = if is_source_self_type(default.text) {
             goal.self_type
         } else {
             declaration
@@ -2305,7 +2349,12 @@ fn push_source_bound_trait_defaults(
     Ok(())
 }
 
+fn is_source_self_type(spelling: &str) -> bool {
+    crate::parser::ungrouped_type(spelling) == "Self"
+}
+
 fn source_parameter_name(spelling: &str) -> &str {
+    let spelling = crate::parser::ungrouped_type(spelling);
     spelling.strip_prefix("r#").unwrap_or(spelling)
 }
 
