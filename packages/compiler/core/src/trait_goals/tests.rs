@@ -346,6 +346,41 @@ mod tests {
     }
 
     #[test]
+    fn generic_implementations_prove_concrete_associated_type_projections() {
+        let source = concat!(
+            "trait Map<Input> { type Value; } trait Forward<T> { type Output; } ",
+            "impl<T> Forward<T> for T { type Output = <u8 as Map<u16>>::Value; } ",
+            "impl Map<u16> for u8 { type Value = u32; }",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for provider in ["", "impl Map<u32> for u8 { type Value = u32; }"] {
+            let source = source.replace("impl Map<u16> for u8 { type Value = u32; }", provider);
+            let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection
+            );
+            assert_eq!(
+                &source[error.span.start..error.span.end],
+                "<u8 as Map<u16>>::Value"
+            );
+        }
+
+        let conditional = concat!(
+            "trait Map<Input> { type Value; } trait Forward<T> { type Output; } ",
+            "impl<T: Map<T>> Forward<T> for T { type Output = <T as Map<T>>::Value; }",
+        );
+        let module = Parser::new(conditional).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+    }
+
+    #[test]
     fn self_in_associated_projection_operands_uses_contextual_proof() {
         let source = concat!(
             "trait Map<Input> { type Value; } trait Forward { type Value; } ",

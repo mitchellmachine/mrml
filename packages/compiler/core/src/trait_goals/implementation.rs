@@ -1731,17 +1731,6 @@ impl<'source> SourceTraitImplementationTable<'source> {
             let GenericTraitAssociatedTypeTerm::Projection(projection) = value.value else {
                 unreachable!();
             };
-            let owner = self
-                .generic_implementations
-                .find(value.implementation_id)
-                .unwrap()
-                .implementation;
-            let has_context = owner.parameter_count() != 0
-                || !owner.premises().is_empty()
-                || !owner.projection_premises().is_empty();
-            if has_context && (!uses_self || owner.premises().contains(&Some(projection.goal))) {
-                continue;
-            }
             let unresolved = SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::UnresolvedAssociatedTypeProjection,
                 span,
@@ -1750,7 +1739,21 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 kind: SourceTraitImplementationErrorKind::Goal(kind),
                 span,
             };
-            let goal = instantiate_bound_goal(projection.goal, &[]).map_err(|_| unresolved)?;
+            let Some(goal) =
+                instantiate_concrete_bound_goal(projection.goal).map_err(goal_error)?
+            else {
+                if uses_self {
+                    let owner = self
+                        .generic_implementations
+                        .find(value.implementation_id)
+                        .unwrap()
+                        .implementation;
+                    if !owner.premises().contains(&Some(projection.goal)) {
+                        return Err(unresolved);
+                    }
+                }
+                continue;
+            };
             let solution = normalize_concrete_trait_projection(
                 &self.implementations,
                 &self.generic_implementations,

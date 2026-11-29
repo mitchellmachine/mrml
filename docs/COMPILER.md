@@ -133,11 +133,11 @@ not introduce nominal types. Raw spellings of primitive names, such as
 `r#u8`, resolve to the same primitive. An associated type definition written
 as `type Output = Self;` resolves to the implementing type in concrete and
 generic implementations. The unit type `()` has one identity across direct
-uses and aliases in trait positions. An explicit associated type projection
-in an unconditional concrete implementation must resolve during admission,
-including when no function refers to it. An explicit associated type
-projection can use `Self` as the receiver or trait argument. The projection
-must resolve concretely or have a matching bound in its implementation.
+uses and aliases in trait positions. An explicit concrete associated type
+projection must resolve during implementation admission, including in generic
+or conditional implementations with no function uses. A projection can use
+`Self` as the receiver or trait argument. A parameter-dependent projection
+using `Self` requires a matching implementation bound.
 Trait declarations and implementations check explicit `where` predicates
 at admission when all their types are concrete. This also applies to generic
 declarations and implementations. Predicates that depend on a generic
