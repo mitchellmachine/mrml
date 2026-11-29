@@ -207,6 +207,7 @@ pub enum SemanticErrorKind {
     ExpectedBooleanOperand,
     ExpectedBooleanCondition,
     ExpectedIntegerBinaryOperand,
+    NegationRequiresSignedInteger,
     IncompatibleScalarBinaryOperands,
     ConditionalConstantTypeMismatch,
     ConditionalConstantResultTypeMismatch,
@@ -785,14 +786,12 @@ fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         .parse()
         .ok()?;
     let mut uses_named_values = false;
-    let mut negates = false;
     for node in expression.nodes().iter().flatten() {
         match node.kind {
             ExprKind::Identifier(name) => {
                 module_array_length_binding(module, name)?;
                 uses_named_values = true;
             }
-            ExprKind::Unary { operator: UnaryOperator::Negate, .. } => negates = true,
             kind if closed_array_length_node(kind) => {}
             _ => return None,
         }
@@ -801,7 +800,7 @@ fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     if uses_named_values {
         let expected = ScalarConstantType::Integer(Some(length_type));
         let inferred = check_scalar_constant_types(&expression, module, expected, &|_| None).ok()?;
-        if negates || inferred.is_some_and(|inferred| inferred.common_type(expected).is_none()) {
+        if inferred.is_some_and(|inferred| inferred.common_type(expected).is_none()) {
             return None;
         }
         if constants.is_none() {
@@ -1789,10 +1788,21 @@ fn check_scalar_constant_types<
                 constant.result_type(integer_type),
             ))),
             ExprKind::TypeLayout { .. } => Some(ScalarConstantType::Integer(Some(IntegerType::Usize))),
-            ExprKind::Unary { operator, operand } => type_of(operand).filter(|ty| {
-                matches!(ty, ScalarConstantType::Integer(_))
-                    || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
-            }),
+            ExprKind::Unary { operator, operand } => {
+                let ty = type_of(operand);
+                if operator == UnaryOperator::Negate
+                    && matches!(ty, Some(ScalarConstantType::Integer(Some(ty))) if !ty.is_signed())
+                {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::NegationRequiresSignedInteger,
+                        span: operand_span(operand),
+                    });
+                }
+                ty.filter(|ty| {
+                    matches!(ty, ScalarConstantType::Integer(_))
+                        || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
+                })
+            }
             ExprKind::Cast {
                 target: crate::CastType::Integer(ty),
                 ..
