@@ -2337,6 +2337,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         self.parse()
     }
 
+    pub(crate) fn with_layout_names(mut self, layout_names: LayoutResolver<'source>) -> Self {
+        self.layout_names = Some(layout_names);
+        self
+    }
+
     fn lexical(error: LexError) -> ExpressionError {
         ExpressionError {
             kind: ExpressionErrorKind::Lexical(error),
