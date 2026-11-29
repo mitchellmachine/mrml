@@ -207,6 +207,7 @@ pub enum SemanticErrorKind {
     ExpectedBooleanOperand,
     ExpectedBooleanCondition,
     ExpectedIntegerBinaryOperand,
+    NegationRequiresSignedInteger,
     IncompatibleScalarBinaryOperands,
     ConditionalConstantTypeMismatch,
     ConditionalConstantResultTypeMismatch,
@@ -343,7 +344,7 @@ pub fn analyze_constants<
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
             Item::TypeAlias(alias) => {
-                resolve_layout_leaf(module, alias.target.text, target, false, None).map_err(|kind| {
+                resolve_layout_leaf(module, alias.target.text, target, LayoutTypeContext::Alias, None).map_err(|kind| {
                     SemanticError {
                         kind,
                         span: alias.target.span,
@@ -415,7 +416,7 @@ pub fn analyze_constants<
     for item in module.items().iter().flatten() {
         let Item::Struct(declaration) = item else { continue };
         for field in declaration.fields().iter().flatten() {
-            resolve_layout_leaf(module, field.ty.text, target, false, Some(&lookup)).map_err(|_| {
+            resolve_layout_leaf(module, field.ty.text, target, LayoutTypeContext::Field, Some(&lookup)).map_err(|_| {
                 SemanticError {
                     kind: SemanticErrorKind::UnsupportedStructFieldType,
                     span: field.ty.span,
@@ -460,7 +461,7 @@ fn validate_struct_fields<
     let mut contains_aligned_struct = declaration.repr_align.is_some();
     for field in declaration.fields().iter().flatten() {
         let (leaf, through_array) =
-            resolve_layout_leaf(module, field.ty.text, target, false, None).map_err(|kind| SemanticError {
+            resolve_layout_leaf(module, field.ty.text, target, LayoutTypeContext::Field, None).map_err(|kind| SemanticError {
                 kind: if kind == SemanticErrorKind::CyclicTypeAlias {
                     kind
                 } else {
@@ -498,13 +499,19 @@ pub(crate) enum ResolvedSourceType<'module, 'source> {
     Float(&'source str),
     Character,
     Unit,
+    Str,
+    Slice {
+        source: &'source str,
+        element: &'source str,
+        alias_index: Option<usize>,
+    },
     FunctionPointer(&'source str),
-    ThinPointer {
+    RawPointer {
         source: &'source str,
         pointee: &'source str,
         alias_index: Option<usize>,
     },
-    ThinReference {
+    Reference {
         source: &'source str,
         pointee: &'source str,
         has_static_lifetime: bool,
@@ -528,9 +535,11 @@ impl<'source> ResolvedSourceType<'_, 'source> {
             Self::Scalar(name) | Self::Float(name) => name,
             Self::Character => "char",
             Self::Unit => "()",
-            Self::FunctionPointer(source)
-            | Self::ThinPointer { source, .. }
-            | Self::ThinReference { source, .. } => source,
+            Self::Str => "str",
+            Self::Slice { source, .. }
+            | Self::FunctionPointer(source)
+            | Self::RawPointer { source, .. }
+            | Self::Reference { source, .. } => source,
             Self::Enum(declaration) => declaration.name,
             Self::Array { source, .. } => source,
             Self::Struct { declaration, .. } => declaration.name,
@@ -554,14 +563,17 @@ pub(crate) fn resolve_module_type_name<
         if is_primitive(name) {
             return Ok(ResolvedSourceType::Scalar(name));
         }
+        if let Some(element) = crate::parser::slice_type(name) {
+            return Ok(ResolvedSourceType::Slice { source: name, element, alias_index });
+        }
         if let Some(shape) = crate::parser::fixed_array_type(name) {
             return Ok(ResolvedSourceType::Array { source: name, shape, alias_index });
         }
-        if let Some(pointee) = crate::parser::thin_pointer_pointee(name) {
-            return Ok(ResolvedSourceType::ThinPointer { source: name, pointee, alias_index });
+        if let Some(pointee) = crate::parser::raw_pointer_pointee(name) {
+            return Ok(ResolvedSourceType::RawPointer { source: name, pointee, alias_index });
         }
-        if let Some((pointee, has_static_lifetime)) = crate::parser::thin_reference_pointee(name) {
-            return Ok(ResolvedSourceType::ThinReference {
+        if let Some((pointee, has_static_lifetime)) = crate::parser::reference_pointee(name) {
+            return Ok(ResolvedSourceType::Reference {
                 source: name,
                 pointee,
                 has_static_lifetime,
@@ -583,6 +595,9 @@ pub(crate) fn resolve_module_type_name<
             if identifier == "char" {
                 return Ok(ResolvedSourceType::Character);
             }
+            if identifier == "str" {
+                return Ok(ResolvedSourceType::Str);
+            }
             if matches!(identifier, "f32" | "f64") {
                 return Ok(ResolvedSourceType::Float(identifier));
             }
@@ -602,6 +617,13 @@ pub(crate) fn resolve_module_type_name<
     Err(SemanticErrorKind::CyclicTypeAlias)
 }
 
+#[derive(Clone, Copy)]
+enum LayoutTypeContext {
+    Alias,
+    Field,
+    Query,
+}
+
 fn resolve_layout_leaf<
     'module,
     'source,
@@ -611,18 +633,20 @@ fn resolve_layout_leaf<
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     mut name: &'source str,
     target: TargetLayout,
-    allow_elided_reference: bool,
+    context: LayoutTypeContext,
     constants: Option<&dyn Fn(&str) -> Option<u128>>,
 ) -> Result<(ResolvedSourceType<'module, 'source>, bool), SemanticErrorKind> {
     let mut through_array = false;
+    let mut requires_sized = !matches!(context, LayoutTypeContext::Alias);
     let mut pointer = None;
     let mut remaining_aliases = module.item_count();
     loop {
         let resolved = resolve_module_type_name(module, name)?;
         let alias_index = match &resolved {
             ResolvedSourceType::Array { alias_index, .. }
-            | ResolvedSourceType::ThinPointer { alias_index, .. }
-            | ResolvedSourceType::ThinReference { alias_index, .. } => *alias_index,
+            | ResolvedSourceType::Slice { alias_index, .. }
+            | ResolvedSourceType::RawPointer { alias_index, .. }
+            | ResolvedSourceType::Reference { alias_index, .. } => *alias_index,
             _ => None,
         };
         // Peeling an inline type takes a shorter source slice. An alias can revisit a type.
@@ -635,18 +659,29 @@ fn resolve_layout_leaf<
             ResolvedSourceType::Array { shape, .. } => {
                 shape
                     .byte_size(0, target.pointer_bits(), |text| {
-                        resolve_array_length(module, text, target.pointer_bits(), constants)
+                        resolve_array_length(module, text, target, constants)
                     })
                     .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
                 name = shape.element;
+                requires_sized = true;
                 through_array |= pointer.is_none();
             }
-            pointer_type @ (ResolvedSourceType::ThinPointer { pointee, .. }
-                | ResolvedSourceType::ThinReference { pointee, .. }) => {
-                if !allow_elided_reference
+            ResolvedSourceType::Slice { element, .. } => {
+                if requires_sized {
+                    return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget);
+                }
+                name = element;
+                requires_sized = true;
+            }
+            ResolvedSourceType::Str if requires_sized => {
+                return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget);
+            }
+            pointer_type @ (ResolvedSourceType::RawPointer { pointee, .. }
+                | ResolvedSourceType::Reference { pointee, .. }) => {
+                if !matches!(context, LayoutTypeContext::Query)
                     && matches!(
                         &pointer_type,
-                        ResolvedSourceType::ThinReference { has_static_lifetime: false, .. }
+                        ResolvedSourceType::Reference { has_static_lifetime: false, .. }
                     )
                 {
                     return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget);
@@ -655,6 +690,7 @@ fn resolve_layout_leaf<
                     pointer = Some(pointer_type);
                 }
                 name = pointee;
+                requires_sized = false;
             }
             leaf => return Ok((pointer.unwrap_or(leaf), through_array)),
         }
@@ -685,80 +721,165 @@ fn declared_module_constant<'module, 'source, const MAX_ITEMS: usize, const MAX_
     })
 }
 
-fn module_array_length_name<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+fn module_array_length_binding<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
-) -> Option<&'source str> {
+) -> Option<(&'source str, ScalarConstantType)> {
     let constant = declared_module_constant(module, module.value_name(name)?)?;
-    (resolve_module_scalar_type_name(module, constant.ty.text).ok()? == "usize")
-        .then_some(constant.name)
+    let ty = resolve_module_scalar_type_name(module, constant.ty.text).ok()?;
+    Some((constant.name, ScalarConstantType::from_name(ty)?))
 }
 
-struct ArrayLengthValues<'a>(&'a dyn Fn(&str) -> Option<u128>);
+struct ArrayLengthValues<'module, 'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> {
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    constants: Option<&'module dyn Fn(&str) -> Option<u128>>,
+    target: TargetLayout,
+}
 
-impl ConstantResolver for ArrayLengthValues<'_> {
+impl<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> ConstantResolver
+    for ArrayLengthValues<'_, '_, MAX_ITEMS, MAX_PARAMETERS>
+{
     fn resolve(&self, name: &str) -> Option<u128> {
-        (self.0)(name)
+        let (name, _) = module_array_length_binding(self.module, name)?;
+        self.constants?(name)
     }
 
-    fn resolve_type(&self, _name: &str) -> Option<crate::IntegerType> {
-        Some(crate::IntegerType::Usize)
+    fn resolve_type(&self, name: &str) -> Option<crate::IntegerType> {
+        match module_array_length_binding(self.module, name)?.1 {
+            ScalarConstantType::Integer(ty) => ty,
+            _ => None,
+        }
     }
+
+    fn resolves_bool(&self, name: &str) -> bool {
+        module_array_length_binding(self.module, name)
+            .is_some_and(|(_, ty)| ty == ScalarConstantType::Bool)
+    }
+
+    fn resolves_external_core(&self) -> bool {
+        self.module.resolves_external_core()
+    }
+
+    fn resolve_type_size(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        // Scalar and unit operands have no array length or layout dependencies.
+        match resolve_module_type_name(self.module, name).ok()? {
+            ResolvedSourceType::Scalar(name) | ResolvedSourceType::Float(name) => {
+                scalar_byte_size(name, pointer_bits)
+            }
+            ResolvedSourceType::Character => Some(4),
+            ResolvedSourceType::Unit => Some(0),
+            _ => None,
+        }
+    }
+
+    fn resolve_type_alignment(&self, name: &str, pointer_bits: u8) -> Option<u128> {
+        let size = self.resolve_type_size(name, pointer_bits)?;
+        let target = self.target.for_pointer_bits(pointer_bits)?;
+        (target.c_data_layout == CDataLayout::X86_64 || size <= 1).then_some(size.max(1))
+    }
+}
+
+fn closed_array_length_node(kind: ExprKind<'_>) -> bool {
+    matches!(
+        kind,
+        ExprKind::Integer(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Char(_)
+            | ExprKind::ByteChar(_)
+            | ExprKind::IntegerAssociatedConstant { .. }
+            | ExprKind::Unary {
+                operator: UnaryOperator::Negate | UnaryOperator::Not,
+                ..
+            }
+            | ExprKind::Binary { .. }
+            | ExprKind::Cast { target: crate::CastType::Integer(_), .. }
+            | ExprKind::If { .. }
+            | ExprKind::InlineConst { .. }
+            | ExprKind::Sequence { .. }
+    )
+}
+
+pub(crate) fn resolve_closed_array_length(text: &str, pointer_bits: u8) -> Option<u128> {
+    let expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
+        .without_block_bindings()
+        .parse()
+        .ok()?;
+    if !expression.nodes().iter().flatten().all(|node| closed_array_length_node(node.kind)) {
+        return None;
+    }
+    validate_array_length_type::<0, 0>(&expression, None)?;
+    execute_array_length(&expression, pointer_bits, &crate::NoConstants)
+}
+
+fn validate_array_length_type<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    expression: &ExpressionTree<'_, MAX_CONST_FUNCTION_EXPRESSION_NODES>,
+    module: Option<&Module<'_, MAX_ITEMS, MAX_PARAMETERS>>,
+) -> Option<()> {
+    let expected = ScalarConstantType::Integer(Some(crate::IntegerType::Usize));
+    let inferred = check_scalar_constant_types(expression, module, expected, &|_| None).ok()?;
+    (!inferred.is_some_and(|ty| ty.common_type(expected).is_none())).then_some(())
 }
 
 fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     text: &str,
-    pointer_bits: u8,
+    target: TargetLayout,
     constants: Option<&dyn Fn(&str) -> Option<u128>>,
 ) -> Option<u128> {
     if let Some((name, _)) = crate::parser::flat_type_name(text) {
-        let name = module_array_length_name(module, name)?;
+        let (name, ty) = module_array_length_binding(module, name)?;
+        if ty != ScalarConstantType::Integer(Some(crate::IntegerType::Usize)) {
+            return None;
+        }
         return constants.map_or(Some(0), |lookup| lookup(name));
     }
+    let cast_types = |name: &str| {
+        resolve_module_scalar_type_name(module, name).ok().and_then(crate::IntegerType::from_name)
+    };
+    let layout_names = |name: &str| module.layout_names(name);
     let expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
+        .with_integer_cast_types(&cast_types)
+        .with_layout_names(&layout_names)
+        .without_block_bindings()
         .parse()
         .ok()?;
-    let mut uses_named_values = false;
-    let mut negates = false;
+    let resolver = ArrayLengthValues { module, constants, target };
+    let mut has_dependencies = false;
     for node in expression.nodes().iter().flatten() {
         match node.kind {
             ExprKind::Identifier(name) => {
-                module_array_length_name(module, name)?;
-                uses_named_values = true;
+                let (name, _) = module_array_length_binding(module, name)?;
+                if let Some(lookup) = constants {
+                    lookup(name)?;
+                }
+                has_dependencies = true;
             }
-            ExprKind::Unary { operator: UnaryOperator::Negate, .. } => negates = true,
-            ExprKind::Integer(_)
-            | ExprKind::IntegerAssociatedConstant { .. }
-            | ExprKind::Unary { operator: UnaryOperator::Not, .. }
-            | ExprKind::Binary { .. } => {}
+            ExprKind::TypeLayout { query } => {
+                query.value(&resolver, target.pointer_bits())?;
+            }
+            kind if closed_array_length_node(kind) => {}
             _ => return None,
         }
     }
-    let length_type = crate::IntegerType::Usize;
-    if uses_named_values {
-        let expected = ScalarConstantType::Integer(Some(length_type));
-        let inferred = check_scalar_constant_types(&expression, module, expected, &|_| None).ok()?;
-        if negates || inferred.is_some_and(|inferred| inferred.common_type(expected).is_none()) {
-            return None;
-        }
-        if constants.is_none() {
-            return Some(0);
-        }
+    validate_array_length_type(&expression, Some(module))?;
+    if has_dependencies && constants.is_none() {
+        return Some(0);
     }
-    let lookup = |name: &str| {
-        let lookup = constants?;
-        lookup(module_array_length_name(module, name)?)
-    };
+    execute_array_length(&expression, target.pointer_bits(), &resolver)
+}
+
+fn execute_array_length<R: ConstantResolver>(
+    expression: &ExpressionTree<'_, MAX_CONST_FUNCTION_EXPRESSION_NODES>,
+    pointer_bits: u8,
+    resolver: &R,
+) -> Option<u128> {
+    let length_type = crate::IntegerType::Usize;
     lower_expression_with_expected_integer::<
         MAX_CONSTANT_IR_INSTRUCTIONS,
         MAX_CONST_FUNCTION_EXPRESSION_NODES,
-    >(&expression, pointer_bits, Some(length_type))
+    >(expression, pointer_bits, Some(length_type))
     .ok()?
-    .execute_with_declared_integer::<_, MAX_CONSTANT_STACK_VALUES>(
-        &ArrayLengthValues(&lookup),
-        length_type,
-    )
+    .execute_with_declared_integer::<_, MAX_CONSTANT_STACK_VALUES>(resolver, length_type)
     .ok()
 }
 
@@ -766,11 +887,11 @@ fn array_layout_byte_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     shape: crate::parser::FixedArrayType<'_>,
     element_size: u128,
-    pointer_bits: u8,
+    target: TargetLayout,
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<u128> {
-    shape.byte_size(element_size, pointer_bits, |text| {
-        resolve_array_length(module, text, pointer_bits, Some(constants))
+    shape.byte_size(element_size, target.pointer_bits(), |text| {
+        resolve_array_length(module, text, target, Some(constants))
     })
 }
 
@@ -803,9 +924,10 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         }
         ResolvedSourceType::Character => Some(4),
         ResolvedSourceType::Unit => Some(0),
+        ResolvedSourceType::Str | ResolvedSourceType::Slice { .. } => None,
         ResolvedSourceType::FunctionPointer(_) => Some(u128::from(target.pointer_bits() / 8)),
-        ResolvedSourceType::ThinPointer { .. } | ResolvedSourceType::ThinReference { .. } => {
-            sized_indirection_size(module, name, target, constants)
+        ResolvedSourceType::RawPointer { .. } | ResolvedSourceType::Reference { .. } => {
+            indirection_byte_size(module, name, target, constants)
         }
         ResolvedSourceType::Enum(declaration) if declaration.hosted_data_layout.is_none() => {
             let size = match declaration.representation {
@@ -823,7 +945,7 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         ResolvedSourceType::Array { shape, .. } => {
             let remaining = remaining_arrays.checked_sub(1)?;
             let size = portable_type_size(module, shape.element, target, remaining, constants)?;
-            array_layout_byte_size(module, shape, size, target.pointer_bits(), constants)
+            array_layout_byte_size(module, shape, size, target, constants)
         }
         ResolvedSourceType::Struct { .. } => None,
     }
@@ -842,7 +964,7 @@ pub(crate) fn resolve_module_type_alignment<
         let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
         return Some(x86_64_c_field_layout(module, name, &mut states, constants)?.alignment);
     }
-    let (leaf, through_array) = resolve_layout_leaf(module, name, target, true, None).ok()?;
+    let (leaf, through_array) = resolve_layout_leaf(module, name, target, LayoutTypeContext::Query, None).ok()?;
     if through_array {
         resolve_module_type_size(module, name, target, constants)?;
     }
@@ -933,14 +1055,26 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
     }
 }
 
-fn sized_indirection_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+fn indirection_byte_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
     target: TargetLayout,
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<u128> {
-    resolve_layout_leaf(module, name, target, true, Some(constants)).ok()?;
-    Some(u128::from(target.pointer_bits() / 8))
+    let (outer, _) =
+        resolve_layout_leaf(module, name, target, LayoutTypeContext::Query, Some(constants)).ok()?;
+    let pointee = match outer {
+        ResolvedSourceType::RawPointer { pointee, .. }
+        | ResolvedSourceType::Reference { pointee, .. } => pointee,
+        _ => return None,
+    };
+    let pointee = resolve_module_type_name(module, pointee).ok()?;
+    let words = if matches!(pointee, ResolvedSourceType::Str | ResolvedSourceType::Slice { .. }) {
+        2
+    } else {
+        1
+    };
+    Some(u128::from(target.pointer_bits() / 8) * words)
 }
 
 fn scalar_byte_size(name: &str, pointer_bits: u8) -> Option<u128> {
@@ -983,30 +1117,30 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         }
         ResolvedSourceType::Character => Some(CStructLayout { size: 4, alignment: 4 }),
         ResolvedSourceType::Unit => Some(CStructLayout { size: 0, alignment: 1 }),
+        ResolvedSourceType::Str | ResolvedSourceType::Slice { .. } => None,
         ResolvedSourceType::FunctionPointer(_) => {
             let size = u128::from(TargetLayout::X86_64.pointer_bits() / 8);
             Some(CStructLayout { size, alignment: size })
         }
-        ResolvedSourceType::ThinPointer { .. } | ResolvedSourceType::ThinReference { .. } => {
-            let size = sized_indirection_size(module, name, TargetLayout::X86_64, constants)?;
-            Some(CStructLayout { size, alignment: size })
+        ResolvedSourceType::RawPointer { .. } | ResolvedSourceType::Reference { .. } => {
+            let size = indirection_byte_size(module, name, TargetLayout::X86_64, constants)?;
+            let alignment = u128::from(TargetLayout::X86_64.pointer_bits() / 8);
+            Some(CStructLayout { size, alignment })
         }
         ResolvedSourceType::Enum(declaration) => {
-            let (size, alignment) = if let Some(layout) = declaration.hosted_data_layout {
-                (u128::from(layout.size), u128::from(layout.alignment))
-            } else {
-                let size = match declaration.representation {
-                    crate::EnumRepresentation::Integer(integer)
-                    | crate::EnumRepresentation::CWithInteger(integer) => {
-                        scalar_byte_size(integer.name(), TargetLayout::X86_64.pointer_bits())?
-                    }
-                    crate::EnumRepresentation::C => 4,
-                    crate::EnumRepresentation::Transparent => 0,
-                    crate::EnumRepresentation::Native { bytes } => u128::from(bytes),
-                };
-                (size, size.max(1))
+            if let Some(layout) = declaration.hosted_data_layout {
+                return Some(CStructLayout { size: layout.size, alignment: layout.alignment });
+            }
+            let size = match declaration.representation {
+                crate::EnumRepresentation::Integer(integer)
+                | crate::EnumRepresentation::CWithInteger(integer) => {
+                    scalar_byte_size(integer.name(), TargetLayout::X86_64.pointer_bits())?
+                }
+                crate::EnumRepresentation::C => 4,
+                crate::EnumRepresentation::Transparent => 0,
+                crate::EnumRepresentation::Native { bytes } => u128::from(bytes),
             };
-            let alignment = alignment.max(declaration.minimum_alignment());
+            let alignment = size.max(1).max(declaration.minimum_alignment());
             let size = align_c_struct_size(size, alignment)?;
             Some(CStructLayout { size, alignment })
         }
@@ -1024,7 +1158,7 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
                     module,
                     shape,
                     element.size,
-                    TargetLayout::X86_64.pointer_bits(),
+                    TargetLayout::X86_64,
                     constants,
                 )?,
                 alignment: element.alignment,
@@ -1187,7 +1321,7 @@ fn check_scalar_const_dependencies<
             span,
         });
     }
-    let _ = check_scalar_constant_types(tree, module, result_type, &|_| None)?;
+    let _ = check_scalar_constant_types(tree, Some(module), result_type, &|_| None)?;
     Ok(pending.or_else(|| unavailable_scalar_const_helper_dependency(tree, values)))
 }
 
@@ -1607,20 +1741,19 @@ fn check_scalar_constant_types<
     const MAX_PARAMETERS: usize,
 >(
     tree: &ExpressionTree<'_, MAX_NODES>,
-    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    module: Option<&Module<'_, MAX_ITEMS, MAX_PARAMETERS>>,
     result_type: ScalarConstantType,
     local_type: &dyn Fn(&str) -> Option<ScalarConstantType>,
 ) -> Result<Option<ScalarConstantType>, SemanticError> {
     use crate::IntegerType;
 
     let declaration = |name| {
-        module
-            .value_name(name)
-            .and_then(|name| module.value_item(name))
+        let module = module?;
+        module.value_name(name).and_then(|name| module.value_item(name))
     };
     let declared_type = |text| {
-        resolve_module_scalar_type_name(module, text)
-            .ok()
+        module
+            .and_then(|module| resolve_module_scalar_type_name(module, text).ok())
             .and_then(ScalarConstantType::from_name)
             .or_else(|| ScalarConstantType::from_name(text))
     };
@@ -1659,7 +1792,7 @@ fn check_scalar_constant_types<
                 let function = if local_type(callee).is_some() {
                     None
                 } else {
-                    find_declared_const_function(module, callee)
+                    module.and_then(|module| find_declared_const_function(module, callee))
                 }
                 .ok_or(SemanticError {
                         kind: SemanticErrorKind::InvalidScalarConstCallTarget,
@@ -1704,14 +1837,27 @@ fn check_scalar_constant_types<
                 constant.result_type(integer_type),
             ))),
             ExprKind::TypeLayout { .. } => Some(ScalarConstantType::Integer(Some(IntegerType::Usize))),
-            ExprKind::Unary { operator, operand } => type_of(operand).filter(|ty| {
-                matches!(ty, ScalarConstantType::Integer(_))
-                    || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
-            }),
+            ExprKind::Unary { operator, operand } => {
+                let ty = type_of(operand);
+                if operator == UnaryOperator::Negate
+                    && matches!(ty, Some(ScalarConstantType::Integer(Some(ty))) if !ty.is_signed())
+                {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::NegationRequiresSignedInteger,
+                        span: operand_span(operand),
+                    });
+                }
+                ty.filter(|ty| {
+                    matches!(ty, ScalarConstantType::Integer(_))
+                        || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
+                })
+            }
             ExprKind::Cast {
                 target: crate::CastType::Integer(ty),
                 ..
             } => Some(ScalarConstantType::Integer(Some(ty))),
+            ExprKind::InlineConst { operand }
+            | ExprKind::Sequence { then: operand, .. } => type_of(operand),
             ExprKind::Binary {
                 operator,
                 left,
@@ -2836,7 +2982,7 @@ fn validate_const_scalar_expression<
             ConstCallType::Bool => ScalarConstantType::Bool,
         };
         let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
-        let actual = check_scalar_constant_types(tree, context.module, expected, &|name| {
+        let actual = check_scalar_constant_types(tree, Some(context.module), expected, &|name| {
             bindings.iter().rev().flatten().find(|binding| binding.name == name)
                 .map(|binding| match binding.ty {
                     ConstCallType::Integer(ty) => ScalarConstantType::Integer(Some(ty)),
