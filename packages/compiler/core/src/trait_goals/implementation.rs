@@ -725,11 +725,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         intern_type(implementation.self_type)?;
                     }
                     for argument in implementation.trait_arguments().iter().flatten() {
+                        let argument = implementation_context_type(*argument, implementation);
                         if !implementation
                             .generic_parameters()
                             .contains(&Some(source_parameter_name(argument.text)))
                         {
-                            intern_type(*argument)?;
+                            intern_type(argument)?;
                         }
                     }
                     for associated in implementation.associated_types().iter().flatten() {
@@ -943,6 +944,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 self_type,
             );
             for argument in implementation.trait_arguments().iter().flatten() {
+                let argument = implementation_context_type(*argument, implementation);
                 header
                     .push_argument(table.get_type(argument.text).unwrap().id)
                     .map_err(|kind| SourceTraitImplementationError {
@@ -1018,8 +1020,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 source_bound_type(implementation.self_type, implementation, &table)?,
             );
             for argument in implementation.trait_arguments().iter().flatten() {
+                let argument = implementation_context_type(*argument, implementation);
                 consequence
-                    .push_argument(source_bound_type(*argument, implementation, &table)?)
+                    .push_argument(source_bound_type(argument, implementation, &table)?)
                     .map_err(|kind| SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: argument.span,
@@ -1560,6 +1563,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 .flatten()
                 .enumerate()
             {
+                let argument = implementation_context_type(*argument, implementation);
                 trait_arguments[index] = table.get_type(argument.text).unwrap().id;
             }
             for argument_index in
