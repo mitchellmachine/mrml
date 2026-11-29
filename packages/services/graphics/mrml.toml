@@ -13,7 +13,7 @@ profile = "system-service"
 default = "microvm"
 minimum = "microvm"
 must_run = false
-reason = "CPU execution core and diagnostic only; ordinary service admission and client transport are pending"
+reason = "CPU execution and render queue are staged; ordinary client IPC and graphics-service admission are pending"
 runtime_class = "unsupported-blocker"
 supported = ["microvm"]
 
@@ -63,6 +63,12 @@ scope = "compile"
 alias = "mrml_kernel"
 compile_name = "mrml-kernel"
 package = "org.mrml.system.kernel"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_interface_graphics_render_v1"
+compile_name = "mrml-interface-graphics-render-v1"
+package = "org.mrml.interface.graphics.render"
 scope = "compile"
 
 [[host_test]]

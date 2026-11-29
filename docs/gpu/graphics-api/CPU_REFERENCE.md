@@ -8,6 +8,8 @@
 | `ImageMut::new` / `replace_opaque` | Accept exact backing, whole-pixel byte stride and the existing RGBA8-sRGB or BGRA8-sRGB surface format. Validate the entire physical rectangle before mutation. Reuse MRML's safe private-buffer renderer, set covered alpha to 255 and preserve unused texels and row padding. An out-of-bounds rectangle is rejected. |
 | `increment_u32` | Read one to 1,024 words and write the same count of incremented words, wrapping at 2^32. This fixed workload tests dispatch arithmetic in private memory. General compute modules require the GPU-2 admission gate. |
 
+A [staged render endpoint](RENDER_QUEUE.md) now consumes one bounded rectangle command through the common peer queue in hosted tests. It selects the writable target at binding time.
+
 The 4 MiB and 1,024-element limits belong to this implementation. Broker grants can be smaller. Graph sealing, timelines, general shader admission, clipping/sampling/blending, ray traversal, ordinary client transport and compositor handoff remain **PLANNED**. [Implementation](../../../packages/services/graphics/src/lib.rs) · [Focused tests](../../../packages/services/graphics/src/tests.rs) · [Profile designs](PROFILES.md)
 
 ## Reproduce the checks
