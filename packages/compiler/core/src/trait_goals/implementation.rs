@@ -1,6 +1,6 @@
 use crate::parser::{
     SizedMarkerPath, SizedMarkerScopes, TraitMethodReceiver, core_primitive_path,
-    trait_object_pointee_has_ambiguous_bounds, trait_object_type,
+    reference_type_parts, trait_object_pointee_has_ambiguous_bounds, trait_object_type,
 };
 use crate::{
     Function, FunctionWherePredicate, Item, MAX_FUNCTION_WHERE_PREDICATES,
@@ -1125,6 +1125,7 @@ pub enum SourceTraitImplementationErrorKind {
     UnsupportedTraitMethodImplementationSignature,
     UnsupportedMethodImplementationBound,
     UnsizedTraitMethodReceiver,
+    UnsizedByValueMethodReceiver,
     UnsupportedTraitMethodParameter,
     TraitMethodTypeParameterCountMismatch,
     TraitMethodSignatureMismatch,
@@ -1444,6 +1445,30 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             .contains(&Some(source_parameter_name(argument.text)))
                         {
                             intern_type(&mut table, argument)?;
+                        }
+                    }
+                    if implementation.generic_parameter_count() == 0 {
+                        for method in implementation.methods().iter().flatten() {
+                            for ty in method.parameter_types().iter().flatten().copied() {
+                                if reference_type_parts(ty.text).is_none() {
+                                    continue;
+                                }
+                                let referent = ty.referent_or_self();
+                                if object_argument_uses_parameter(
+                                    referent.text,
+                                    method.generic_parameters(),
+                                ) {
+                                    continue;
+                                }
+                                let name = table
+                                    .canonical_type_name(referent.text)
+                                    .unwrap_or(referent.text);
+                                if source_array_type_parts(name).is_some()
+                                    || crate::parser::slice_type(name).is_some()
+                                {
+                                    intern_type(&mut table, referent)?;
+                                }
+                            }
                         }
                     }
                     for associated in implementation.associated_types().iter().flatten() {
@@ -2701,10 +2726,11 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     kind,
                     span: implementation.trait_name_span,
                 })?;
-            let mut owner = ImplementedTraitGoal::new(trait_id, TraitGoalType::Concrete(self_type));
+            let mut owner =
+                BoundImplementedTraitGoal::new(trait_id, BoundTraitGoalType::Concrete(self_type));
             for argument in &trait_arguments[..declaration.generic_parameter_count] {
                 owner
-                    .push_argument(TraitGoalType::Concrete(*argument))
+                    .push_argument(BoundTraitGoalType::Concrete(*argument))
                     .map_err(|kind| SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: implementation.trait_name_span,
@@ -2714,7 +2740,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 module,
                 implementation,
                 &declaration,
-                Some(owner),
+                owner,
+                0,
                 traits,
             )?;
         }
@@ -2774,17 +2801,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 .find(id)
                 .unwrap()
                 .implementation;
-            let owner = instantiate_concrete_bound_goal(owner.consequence).map_err(|kind| {
-                SourceTraitImplementationError {
-                    kind: SourceTraitImplementationErrorKind::Goal(kind),
-                    span: implementation.trait_name_span,
-                }
-            })?;
             table.check_implementation_methods(
                 module,
                 implementation,
                 &declaration,
-                owner,
+                owner.consequence,
+                owner.relaxed_sized,
                 traits,
             )?;
         }
@@ -2918,7 +2940,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
         module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         implementation: &crate::TraitImplementation<'source>,
         declaration: &SourceTraitDeclaration<'source>,
-        owner: Option<ImplementedTraitGoal>,
+        owner: BoundImplementedTraitGoal,
+        relaxed_sized: u8,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<(), SourceTraitImplementationError> {
         let source = module
@@ -2930,6 +2953,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 _ => None,
             })
             .unwrap();
+        let concrete_owner = instantiate_concrete_bound_goal(owner).map_err(|kind| {
+            SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::Goal(kind),
+                span: implementation.trait_name_span,
+            }
+        })?;
         for method in implementation.methods().iter().flatten() {
             let error = |kind| SourceTraitImplementationError {
                 kind,
@@ -2941,10 +2970,6 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 .flatten()
                 .find(|declared| declared.name == method.name)
                 .ok_or_else(|| error(SourceTraitImplementationErrorKind::UnknownTraitMethod))?;
-            let Some(owner) = owner.filter(|_| implementation.generic_parameter_count() == 0)
-            else {
-                return Err(error(SourceTraitImplementationErrorKind::UnsupportedTraitMethodImplementationSignature));
-            };
             if let Some((bound, unqualified)) = method.receiver_bound {
                 if !traits.resolves_method_sized_bound(
                     traits.sized_marker_scope(implementation.generic_parameters()),
@@ -2958,14 +2983,20 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         span: bound.span,
                     });
                 }
-                let receiver = concrete_goal_type(owner.self_type)
-                    .map_err(|kind| error(SourceTraitImplementationErrorKind::Goal(kind)))?;
-                if !self.type_is_sized(receiver) {
-                    return Err(SourceTraitImplementationError {
-                        kind: SourceTraitImplementationErrorKind::UnsizedTraitMethodReceiver,
-                        span: bound.span,
-                    });
-                }
+                self.check_sized_type(
+                    owner.self_type,
+                    bound.span,
+                    SourceTraitImplementationErrorKind::UnsizedTraitMethodReceiver,
+                    relaxed_sized,
+                )?;
+            }
+            if method.receiver == Some(TraitMethodReceiver::Value) {
+                self.check_sized_type(
+                    owner.self_type,
+                    method.name_span,
+                    SourceTraitImplementationErrorKind::UnsizedByValueMethodReceiver,
+                    relaxed_sized,
+                )?;
             }
             if declared.generic_parameters().len() != method.generic_parameters().len() {
                 return Err(error(
@@ -2974,7 +3005,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
             }
             let type_of = |ty: TypeRef<'source>,
                            method_parameters: &[Option<&'source str>],
-                           trait_parameters: &[Option<&'source str>]| {
+                           trait_parameters: &[Option<&'source str>],
+                           impl_parameters: &[Option<&'source str>]| {
                 let name = Some(source_parameter_name(ty.text));
                 if let Some(index) = method_parameters
                     .iter()
@@ -2985,8 +3017,23 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         sized: true,
                     }));
                 }
-                if !method_parameters.is_empty()
-                    && source_type_mentions(ty.text, |name| method_parameters.contains(&Some(name)))
+                if is_source_self_type(ty.text) {
+                    return Ok(Some(self.bound_method_type(owner.self_type, relaxed_sized)));
+                }
+                if let Some(index) = impl_parameters
+                    .iter()
+                    .position(|parameter| *parameter == name)
+                {
+                    return Ok(Some(self.bound_method_type(
+                        BoundTraitGoalType::Parameter(TraitGenericParameterId::new(index as u8)),
+                        relaxed_sized,
+                    )));
+                }
+                if (!method_parameters.is_empty() || !impl_parameters.is_empty())
+                    && source_type_mentions(ty.text, |name| {
+                        method_parameters.contains(&Some(name))
+                            || impl_parameters.contains(&Some(name))
+                    })
                 {
                     return Ok(None);
                 }
@@ -2994,28 +3041,37 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     .iter()
                     .position(|parameter| *parameter == name)
                 {
-                    let id = concrete_goal_type(owner.arguments()[index].unwrap())
-                        .map_err(|kind| error(SourceTraitImplementationErrorKind::Goal(kind)))?;
-                    return Ok(Some(SourceMethodBodyType::Concrete(
-                        self.types[id.get() as usize].unwrap().name,
+                    return Ok(Some(self.bound_method_type(
+                        owner.arguments()[index].unwrap(),
+                        relaxed_sized,
                     )));
                 }
-                self.concrete_method_type(
-                    implementation_context_type(ty, implementation),
-                    owner,
-                    trait_parameters,
-                    traits,
-                )
-                .map(|ty| ty.map(SourceMethodBodyType::Concrete))
+                let resolved =
+                    self.concrete_method_type(ty, concrete_owner, trait_parameters, traits)?;
+                let candidate = resolved.or_else(|| {
+                    (!object_argument_uses_parameter(ty.text, trait_parameters)).then_some(ty.text)
+                });
+                let sequence = candidate
+                    .and_then(|name| self.get_type(name))
+                    .and_then(|ty| self.method_sequence_type(ty.id));
+                Ok(sequence.or_else(|| resolved.map(SourceMethodBodyType::Concrete)))
             };
             let declared_type = |ty| {
                 type_of(
                     ty,
                     declared.generic_parameters(),
                     declaration.generic_parameters(),
+                    &[],
                 )
             };
-            let actual_type = |ty| type_of(ty, method.generic_parameters(), &[]);
+            let actual_type = |ty| {
+                type_of(
+                    ty,
+                    method.generic_parameters(),
+                    &[],
+                    implementation.generic_parameters(),
+                )
+            };
             let unit = Some(SourceMethodBodyType::Concrete("()"));
             let expected = declared.return_type.map_or(Ok(unit), declared_type)?;
             let actual = method.return_type.map_or(Ok(unit), actual_type)?;
@@ -3048,11 +3104,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 ));
             }
             for (expected, actual) in expected_parameters.zip(actual_parameters) {
-                let expected_value =
-                    Self::check_method_parameter_type(declared_type(*expected)?, expected.span)?;
-                let actual_value =
-                    Self::check_method_parameter_type(actual_type(*actual)?, actual.span)?;
-                if expected_value != actual_value {
+                let expected_value = Self::check_method_input_type(*expected, declared_type)?;
+                let actual_value = Self::check_method_input_type(*actual, actual_type)?;
+                if !actual_value.accepts(expected_value) {
                     return Err(SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch,
                         span: actual.span,
@@ -3080,15 +3134,39 @@ impl<'source> SourceTraitImplementationTable<'source> {
         Ok(())
     }
 
+    fn bound_method_type(
+        &self,
+        ty: BoundTraitGoalType,
+        relaxed_sized: u8,
+    ) -> SourceMethodBodyType<'source> {
+        match ty {
+            BoundTraitGoalType::Concrete(id) => {
+                self.method_sequence_type(id).unwrap_or_else(|| {
+                    SourceMethodBodyType::Concrete(self.types[id.get() as usize].unwrap().name)
+                })
+            }
+            BoundTraitGoalType::Parameter(parameter) => SourceMethodBodyType::ImplParameter {
+                parameter,
+                sized: relaxed_sized & (1u8 << parameter.get()) == 0,
+            },
+        }
+    }
+
     fn concrete_method_type(
         &self,
         ty: TypeRef<'source>,
-        owner: ImplementedTraitGoal,
+        owner: Option<ImplementedTraitGoal>,
         parameters: &[Option<&str>],
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<Option<&'source str>, SourceTraitImplementationError> {
         let Some(projection) = source_method_projection(ty) else {
             return Ok(self.canonical_type_name(ty.text));
+        };
+        let Some(owner) = owner else {
+            return Err(SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::UnsupportedTraitMethodImplementationSignature,
+                span: ty.span,
+            });
         };
         let member = projection.member();
         let goal_error = |kind| SourceTraitImplementationError {
@@ -3119,6 +3197,59 @@ impl<'source> SourceTraitImplementationTable<'source> {
         Ok(Some(self.types[value.get() as usize].unwrap().name))
     }
 
+    fn method_sequence_type(&self, id: TraitTypeId) -> Option<SourceMethodBodyType<'source>> {
+        let element = match self.type_shapes[id.get() as usize] {
+            Some(
+                SourceTraitTypeShape::Array { element, .. }
+                | SourceTraitTypeShape::Slice { element },
+            ) => element,
+            _ => return None,
+        };
+        let name = self.types[element.get() as usize].unwrap().name;
+        is_simple_method_value_type(name).then_some(SourceMethodBodyType::Sequence(id))
+    }
+
+    fn check_method_input_type(
+        ty: TypeRef<'source>,
+        type_of: impl FnOnce(
+            TypeRef<'source>,
+        ) -> Result<
+            Option<SourceMethodBodyType<'source>>,
+            SourceTraitImplementationError,
+        >,
+    ) -> Result<SourceMethodInputType<'source>, SourceTraitImplementationError> {
+        // Checked method results do not depend on lifetimes introduced by the method.
+        let Some((reference, _)) = reference_type_parts(ty.text) else {
+            return Self::check_method_parameter_type(type_of(ty)?, ty.span)
+                .map(SourceMethodInputType::Value);
+        };
+        let referent = ty.referent_or_self();
+        let pointee = match type_of(referent)? {
+            Some(
+                ty @ (SourceMethodBodyType::Concrete("str")
+                | SourceMethodBodyType::Sequence(_)
+                | SourceMethodBodyType::Parameter { .. }
+                | SourceMethodBodyType::ImplParameter { .. }),
+            ) => ty,
+            Some(ty @ SourceMethodBodyType::Concrete(name))
+                if is_simple_method_value_type(name) =>
+            {
+                ty
+            }
+            _ => {
+                return Err(SourceTraitImplementationError {
+                    kind: SourceTraitImplementationErrorKind::UnsupportedTraitMethodParameter,
+                    span: referent.span,
+                });
+            }
+        };
+        Ok(SourceMethodInputType::Borrowed {
+            pointee,
+            mutable: reference.mutable,
+            static_lifetime: reference.has_static_lifetime,
+        })
+    }
+
     fn check_method_parameter_type(
         ty: Option<SourceMethodBodyType<'source>>,
         span: Span,
@@ -3130,14 +3261,13 @@ impl<'source> SourceTraitImplementationTable<'source> {
         let ty = ty.ok_or(unsupported)?;
         match ty {
             SourceMethodBodyType::Concrete(name) => {
-                if !(crate::IntegerType::from_name(name).is_some()
-                    || crate::parser::is_unit_type(name)
-                    || matches!(name, "bool" | "char" | "f32" | "f64"))
-                {
+                if !is_simple_method_value_type(name) {
                     return Err(unsupported);
                 }
             }
+            SourceMethodBodyType::Sequence(_) => return Err(unsupported),
             SourceMethodBodyType::Parameter { sized, .. }
+            | SourceMethodBodyType::ImplParameter { sized, .. }
             | SourceMethodBodyType::Projection { sized, .. } => {
                 if !sized {
                     return Err(SourceTraitImplementationError {
@@ -3235,6 +3365,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
             let declaration = traits.get(source.name).unwrap();
             for method in source.methods().iter().flatten() {
                 let Some(body) = method.body else { continue };
+                if method.receiver == Some(TraitMethodReceiver::Value)
+                    && !declaration.self_requires_sized
+                    && method.receiver_bound.is_none()
+                {
+                    return Err(SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::UnsizedByValueMethodReceiver,
+                        span: method.name_span,
+                    });
+                }
                 let type_of = |ty| self.default_method_body_type(ty, method, &declaration, traits);
                 let result = method
                     .return_type
@@ -5484,8 +5623,47 @@ enum SourceAssociatedTypeReceiver {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceMethodInputType<'source> {
+    Value(SourceMethodBodyType<'source>),
+    Borrowed {
+        pointee: SourceMethodBodyType<'source>,
+        mutable: bool,
+        static_lifetime: bool,
+    },
+}
+
+impl SourceMethodInputType<'_> {
+    fn accepts(self, declared: Self) -> bool {
+        match (declared, self) {
+            (
+                Self::Borrowed {
+                    pointee: expected_pointee,
+                    mutable: expected_mutable,
+                    static_lifetime: expected_static,
+                },
+                Self::Borrowed {
+                    pointee: actual_pointee,
+                    mutable: actual_mutable,
+                    static_lifetime: actual_static,
+                },
+            ) => {
+                expected_pointee == actual_pointee
+                    && expected_mutable == actual_mutable
+                    && (expected_static || !actual_static)
+            }
+            (expected, actual) => expected == actual,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SourceMethodBodyType<'source> {
     Concrete(&'source str),
+    Sequence(TraitTypeId),
+    ImplParameter {
+        parameter: TraitGenericParameterId,
+        sized: bool,
+    },
     Parameter {
         name: &'source str,
         sized: bool,
@@ -5501,9 +5679,18 @@ impl<'source> SourceMethodBodyType<'source> {
     fn concrete_name(self) -> Option<&'source str> {
         match self {
             Self::Concrete(name) => Some(name),
-            Self::Parameter { .. } | Self::Projection { .. } => None,
+            Self::Sequence(_)
+            | Self::ImplParameter { .. }
+            | Self::Parameter { .. }
+            | Self::Projection { .. } => None,
         }
     }
+}
+
+fn is_simple_method_value_type(name: &str) -> bool {
+    crate::IntegerType::from_name(name).is_some()
+        || crate::parser::is_unit_type(name)
+        || matches!(name, "bool" | "char" | "f32" | "f64")
 }
 
 enum SourceMethodProjection<'source> {
