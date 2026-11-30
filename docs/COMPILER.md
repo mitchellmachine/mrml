@@ -214,8 +214,10 @@ kind and mutability, value parameter types, and result type must match
 after resolving the trait arguments, their defaults, and `Self`.
 Method inputs can also borrow unit, primitive scalars, `str`, or slices
 and fixed arrays of unit or primitive scalars. A borrowed input can
-name a bare method or implementation type parameter, including a
-`?Sized` pointee. Pointee type aliases and checked array lengths
+name a bare method or implementation type parameter or a resolved
+associated type, including a `?Sized` pointee. Shorthand and qualified
+projections compare by trait instance and associated type. Pointee type
+aliases and checked array lengths
 retain their type identity. For checked bodies with results independent
 of method lifetimes, borrowed inputs can use named or elided lifetimes.
 The implementation may group those input lifetimes differently, and may
@@ -242,11 +244,24 @@ Implementations can omit default methods and must supply required
 methods. Supported method values can appear as tail expressions or in
 a terminal `return`, with parentheses up to the parser's nesting limit.
 A bare `return` requires a unit result. A terminal `if` may have a Boolean
-literal or input as its condition and two arms with supported tail
-values or empty bodies. The compiler checks both arms against the method
-result type and lifetime. Method definitions can use `mut self` or
+literal or input as its condition and arms with supported tail values
+or empty bodies. The compiler checks each arm against the method result
+type and lifetime. A unit-valued conditional may omit its `else` arm.
+An omitted `else` or two literal unit or empty arms also permit terminal
+semicolons. Method definitions can use `mut self` or
 `mut` before a named parameter, including a typed `self` binding.
 The parameter and receiver types still determine signature matching.
+A method body can initialize one local with a supported value and
+return it directly. The local can infer its type or use a supported sized
+value type or reference annotation. A value annotation can use the same
+unit, scalar, type parameter, `Self`, or projection types as a by-value
+input. Reference annotations
+may use explicit `'static`, an elided lifetime, `'_`, or a named lifetime
+shared with a borrowed parameter or receiver. An inferred reference
+lifetime follows the borrowed initializer. A named annotation checks
+the initializer's lifetime and retains the annotation at return. The compiler checks the initializer against the
+annotation and the returned local against the method result, including
+supported reference coercions at both sites.
 A local trait and each implementation may declare up to eight
 associated constants of unit, Boolean, character, or primitive integer
 type. Declarations can provide a bounded closed initializer. An

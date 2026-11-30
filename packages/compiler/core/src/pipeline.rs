@@ -270,14 +270,14 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::MethodResultLifetimeRequired) => {
                 "give the result reference a lifetime because it cannot be inferred from these inputs"
             }
+            CompileErrorKind::Parse(ParseErrorKind::MethodLocalMustBeReturned) => {
+                "return the initialized local directly in this checked method body"
+            }
             CompileErrorKind::Parse(ParseErrorKind::MutableMethodBindingRequiresBody) => {
                 "a mutable method binding requires a method body"
             }
             CompileErrorKind::Parse(ParseErrorKind::MutableWildcardMethodParameter) => {
                 "use a named method parameter with mut"
-            }
-            CompileErrorKind::Parse(ParseErrorKind::ExpectedMethodConditionalElse) => {
-                "add an else arm to this checked method conditional"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitDefaultBody) => {
                 "supported method bodies can end in unit, a scalar literal, a named parameter, or the receiver, including an explicit return"
@@ -611,6 +611,22 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitMethodScalarLiteralResultMismatch,
                 ..
             }) => "this Boolean or character literal's type differs from the method's result type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedMethodLocalType,
+                ..
+            }) => "use a supported Sized value type or reference for this local annotation",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::MethodLocalInitializerTypeMismatch,
+                ..
+            }) => "this initializer cannot supply the local's annotated type or lifetime",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::MethodLocalResultTypeMismatch,
+                ..
+            }) => "this local's annotated type cannot supply the method result type or lifetime",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::MissingMethodConditionalElse,
+                ..
+            }) => "add an else arm for this non-unit method result",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::NonBooleanMethodCondition,
                 ..
