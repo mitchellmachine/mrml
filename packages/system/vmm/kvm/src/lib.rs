@@ -10,7 +10,7 @@ pub use abi::{
 };
 #[cfg(target_os = "linux")]
 pub use native::{
-    FirmwareProbeLayout, KvmGuestMemory, KvmLaunchLayout, KvmLoadedHandoff, KvmLoadedImage,
+    FirmwareFirstStop, FirmwareProbeLayout, KvmGuestMemory, KvmLaunchLayout, KvmLoadedHandoff, KvmLoadedImage,
     KvmPageTableStore, KvmPageWalk, KvmPeerPageError, KvmPeerPagePrepareFailure,
     KvmServiceEraser, KvmSystem, KvmVcpuSnapshot, PreparedKvmFirmware, PreparedKvmGuest,
     PreparedKvmPeerPage, map_loaded_handoff, map_loaded_pe,
