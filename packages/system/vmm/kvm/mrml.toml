@@ -78,6 +78,13 @@ scope = "compile"
 test_only = true
 
 [[dependency]]
+alias = "mrml_input_usb_keyboard"
+compile_name = "mrml-input-usb-keyboard"
+package = "org.mrml.service.input-usb-keyboard"
+scope = "compile"
+test_only = true
+
+[[dependency]]
 alias = "mrml_desktop"
 compile_name = "mrml-desktop"
 package = "org.mrml.service.desktop"
