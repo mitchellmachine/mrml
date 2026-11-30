@@ -209,5 +209,6 @@ test, and exact scope of the result.
 
 - Homepage: [mrml.ca](https://mrml.ca)
 - Source: [github.com/mitchellmachine/mrml](https://github.com/mitchellmachine/mrml)
+- Backup source mirror: [git.mrml.ca/mrml/mrml](https://git.mrml.ca/mrml/mrml) if GitHub is unavailable.
 - Releases: [MRML releases](https://github.com/mitchellmachine/mrml/releases)
 - Contact: [mitchellrenouf@mrml.ca](mailto:mitchellrenouf@mrml.ca)
