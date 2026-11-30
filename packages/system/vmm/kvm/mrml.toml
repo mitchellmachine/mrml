@@ -92,6 +92,13 @@ scope = "compile"
 test_only = true
 
 [[dependency]]
+alias = "mrml_input_ps2_broker"
+compile_name = "mrml-input-ps2-broker"
+package = "org.mrml.service.input-ps2-broker"
+scope = "compile"
+test_only = true
+
+[[dependency]]
 alias = "mrml_compositor"
 compile_name = "mrml-compositor"
 package = "org.mrml.service.compositor"
