@@ -510,6 +510,36 @@ impl KvmSystem {
         cpuid.cet_capabilities()
     }
 
+    fn extension(fd: &OwnedFd, capability: u32) -> c_int {
+        // SAFETY: the descriptor is live and KVM_CHECK_EXTENSION takes an integer.
+        unsafe { ioctl(fd.0, KVM_CHECK_EXTENSION, capability as c_ulong) }
+    }
+
+    /// Terminal registration observation. No vCPU, device, or other memory
+    /// slot exists in this VM. Its fd is dropped before the backing goes away,
+    /// including on failure of the second registration.
+    pub fn observe_readonly_views(&self, release: &[u8; 64], payload: &[u8; 64]) -> Result<(), KvmError> {
+        #[repr(align(4096))]
+        struct ObservationPage([u8; 4096]);
+        let mut page = ObservationPage([0; 4096]);
+        page.0[..64].copy_from_slice(release);
+        page.0[64..128].copy_from_slice(payload);
+        let vm = self.create_vm()?;
+        const READONLY_MEM: u32 = 81;
+        const X86_SMM: u32 = 117;
+        const MULTI_ADDRESS_SPACE: u32 = 118;
+        for (fd, cap, minimum) in [(&self.file, READONLY_MEM, 1),
+            (&vm.file, X86_SMM, 1), (&self.file, MULTI_ADDRESS_SPACE, 2)] {
+            if Self::extension(fd, cap) < minimum { return Err(KvmError::UnsupportedCapability(cap)); }
+        }
+        let normal = KvmMemoryRegion::new(0, 0x100000, PAGE_SIZE, page.0.as_ptr() as u64, true)?;
+        vm.register_memory(normal)?;
+        vm.register_memory(normal.readonly_smm_view()?)?;
+        drop(vm);
+        core::hint::black_box(&page);
+        Ok(())
+    }
+
     pub fn open() -> Result<Self, KvmError> {
         let file = unsafe { open(c"/dev/kvm".as_ptr(), O_RDWR | O_CLOEXEC) };
         if file < 0 {
@@ -520,9 +550,9 @@ impl KvmSystem {
             return Err(KvmError::ApiVersion);
         }
         let user_memory =
-            unsafe { ioctl(file.0, KVM_CHECK_EXTENSION, KVM_CAP_USER_MEMORY as c_ulong) };
+            Self::extension(&file, KVM_CAP_USER_MEMORY);
         let memory_slots =
-            unsafe { ioctl(file.0, KVM_CHECK_EXTENSION, KVM_CAP_NR_MEMSLOTS as c_ulong) };
+            Self::extension(&file, KVM_CAP_NR_MEMSLOTS);
         validate_capabilities(user_memory, memory_slots)?;
         let run_bytes = unsafe { ioctl(file.0, KVM_GET_VCPU_MMAP_SIZE, 0 as c_ulong) };
         if run_bytes < 0 {
