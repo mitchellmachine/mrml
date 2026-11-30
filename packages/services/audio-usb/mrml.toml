@@ -1,0 +1,42 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.service.audio-usb"
+kind = "service"
+name = "mrml-audio-usb"
+profile = "system-service"
+
+[isolation]
+default = "microvm"
+minimum = "microvm"
+must_run = false
+reason = "UAC1 class core; ordinary controller transport is pending"
+runtime_class = "unsupported-blocker"
+supported = ["microvm"]
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_audio_usb"
+
+[rust]
+crate_name = "mrml_audio_usb"
+crate_type = "lib"
+source = "packages/services/audio-usb/src/lib.rs"
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]
