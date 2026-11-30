@@ -25,6 +25,8 @@ pub const MAX_BODY_CONDITIONAL_ASSIGNMENTS: usize = 8;
 pub const MAX_FUNCTION_WHERE_PREDICATES: usize = 8;
 pub const MAX_TRAIT_SUPERTRAITS: usize = 8;
 pub const MAX_TRAIT_ASSOCIATED_TYPES: usize = 8;
+const MAX_TRAIT_METHODS: usize = 8;
+const MAX_TRAIT_METHOD_PARAMETERS: usize = 8;
 pub const MAX_SOURCE_TRAIT_ARGUMENTS: usize = 8;
 pub const MAX_CONDITIONAL_ASSIGNMENT_BRANCHES: usize = 4;
 pub const MAX_CONDITIONAL_BRANCH_ACTIONS: usize = 4;
@@ -57,6 +59,18 @@ impl<'source> TraitProjectionTypeRef<'source> {
 }
 
 impl<'source> TypeRef<'source> {
+    pub(crate) fn referent_or_self(self) -> Self {
+        let text =
+            reference_type_parts(self.text).map_or(self.text, |(reference, _)| reference.pointee);
+        Self {
+            text,
+            span: Span {
+                start: self.span.end - text.len(),
+                end: self.span.end,
+            },
+        }
+    }
+
     fn ungrouped(mut self) -> Self {
         for _ in 0..MAX_DELIMITER_DEPTH {
             let mut parser = Parser::new(self.text);
@@ -1064,6 +1078,7 @@ pub struct TraitDeclaration<'source> {
     generic_parameters: [Option<&'source str>; MAX_SOURCE_TRAIT_ARGUMENTS],
     generic_parameter_defaults: [Option<TypeRef<'source>>; MAX_SOURCE_TRAIT_ARGUMENTS],
     generic_parameter_count: usize,
+    pub(crate) relaxed_sized: RelaxedSizedBounds,
     supertraits: [Option<TraitSupertrait<'source>>; MAX_TRAIT_SUPERTRAITS],
     supertrait_count: usize,
     where_predicates:
@@ -1071,6 +1086,8 @@ pub struct TraitDeclaration<'source> {
     where_predicate_count: usize,
     associated_types: [Option<TraitAssociatedTypeDeclaration<'source>>; MAX_TRAIT_ASSOCIATED_TYPES],
     associated_type_count: usize,
+    methods: [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS],
+    method_count: usize,
     pub body: Span,
 }
 
@@ -1109,6 +1126,89 @@ impl<'source> TraitDeclaration<'source> {
     pub const fn associated_type_count(&self) -> usize {
         self.associated_type_count
     }
+
+    pub(crate) fn methods(&self) -> &[Option<TraitMethodSignature<'source>>] {
+        &self.methods[..self.method_count]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TraitMethodSignature<'source> {
+    pub(crate) name: &'source str,
+    pub(crate) name_span: Span,
+    pub(crate) receiver: bool,
+    generic_parameters: [Option<&'source str>; MAX_SOURCE_TRAIT_ARGUMENTS],
+    generic_parameter_count: usize,
+    parameters: [Option<TypeRef<'source>>; MAX_TRAIT_METHOD_PARAMETERS],
+    pub(crate) return_type: Option<TypeRef<'source>>,
+    pub(crate) default_body: Option<TraitMethodDefault<'source>>,
+    pub(crate) receiver_bound: Option<(TypeRef<'source>, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TraitMethodDefault<'source> {
+    Unit(Span),
+    Integer { literal: &'source str, span: Span },
+}
+
+impl<'source> TraitMethodSignature<'source> {
+    pub(crate) fn generic_parameters(&self) -> &[Option<&'source str>] {
+        &self.generic_parameters[..self.generic_parameter_count]
+    }
+
+    pub(crate) fn non_receiver_types(&self) -> impl Iterator<Item = TypeRef<'source>> + '_ {
+        self.parameters
+            .iter()
+            .flatten()
+            .copied()
+            .chain(self.return_type)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SizedMarkerPath {
+    Prelude,
+    RelativeCore,
+    AbsoluteCore,
+}
+
+impl SizedMarkerPath {
+    fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Prelude => "Sized",
+            Self::RelativeCore => "core::marker::Sized",
+            Self::AbsoluteCore => "::core::marker::Sized",
+        }
+    }
+
+    pub(crate) fn from_reference(name: &str, unqualified: bool) -> Option<Self> {
+        match name {
+            "Sized" if unqualified => Some(Self::Prelude),
+            "core::marker::Sized" => Some(Self::RelativeCore),
+            "::core::marker::Sized" => Some(Self::AbsoluteCore),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SizedMarkerScopes {
+    pub(crate) prelude: Option<Span>,
+    pub(crate) relative_core: Option<Span>,
+}
+
+impl SizedMarkerScopes {
+    fn require(&mut self, path: SizedMarkerPath, span: Span) {
+        match path {
+            SizedMarkerPath::Prelude => {
+                self.prelude.get_or_insert(span);
+            }
+            SizedMarkerPath::RelativeCore => {
+                self.relative_core.get_or_insert(span);
+            }
+            SizedMarkerPath::AbsoluteCore => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1116,12 +1216,18 @@ pub struct TraitAssociatedTypeDeclaration<'source> {
     pub name: &'source str,
     pub span: Span,
     pub default: Option<TypeRef<'source>>,
+    pub(crate) receiver_bound: Option<(TypeRef<'source>, bool)>,
+    pub(crate) requires_sized: bool,
+    pub(crate) sized_marker_scopes: SizedMarkerScopes,
+    named_sized_relaxation: Option<Span>,
+    named_sized_requirements: Option<Span>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TraitSupertrait<'source> {
     pub name: &'source str,
     pub span: Span,
+    pub(crate) unqualified: bool,
     arguments: [Option<TypeRef<'source>>; MAX_SOURCE_TRAIT_ARGUMENTS],
     argument_count: usize,
 }
@@ -1136,10 +1242,18 @@ impl<'source> TraitSupertrait<'source> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RelaxedSizedBounds {
+    pub(crate) parameters: u8,
+    pub(crate) marker_scopes: SizedMarkerScopes,
+    named_marker_spans: [Option<Span>; MAX_SOURCE_TRAIT_ARGUMENTS],
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TraitImplementation<'source> {
     generic_parameters: [Option<&'source str>; MAX_SOURCE_TRAIT_ARGUMENTS],
     generic_parameter_count: usize,
+    pub(crate) relaxed_sized: RelaxedSizedBounds,
     pub trait_name: &'source str,
     pub trait_name_span: Span,
     trait_arguments: [Option<TypeRef<'source>>; MAX_SOURCE_TRAIT_ARGUMENTS],
@@ -1192,6 +1306,7 @@ pub enum TraitImplementationWherePredicate<'source> {
         self_type: TypeRef<'source>,
         trait_name: &'source str,
         trait_name_span: Span,
+        unqualified: bool,
         trait_arguments: [Option<TypeRef<'source>>; MAX_SOURCE_TRAIT_ARGUMENTS],
         trait_argument_count: usize,
     },
@@ -1269,6 +1384,7 @@ pub struct TraitAssociatedTypeImplementation<'source> {
     pub name: &'source str,
     pub name_span: Span,
     pub value: TypeRef<'source>,
+    pub(crate) receiver_bound: Option<(TypeRef<'source>, bool)>,
 }
 
 impl<'source> ConstItem<'source> {
@@ -1286,12 +1402,14 @@ enum UseScope {
     Local,
     CoreMemory,
     CorePrimitive,
+    CoreMarker(Option<Span>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExternalUse {
     Layout(crate::expression::LayoutNames),
     Primitive,
+    SizedMarker { relative_root: Option<Span> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1301,6 +1419,15 @@ pub struct UseAlias<'source> {
     pub name: &'source str,
     pub name_span: Span,
     external: Option<ExternalUse>,
+}
+
+impl UseAlias<'_> {
+    pub(crate) fn relative_sized_core_root(&self) -> Option<Span> {
+        match self.external {
+            Some(ExternalUse::SizedMarker { relative_root }) => relative_root,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1427,12 +1554,163 @@ pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
     (name.text != "_").then_some((name.text, qualified))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TraitObjectAssociatedBinding<'source> {
+    pub(crate) name: &'source str,
+    pub(crate) ty: TypeRef<'source>,
+}
+
+pub(crate) struct TraitObjectType<'source> {
+    pub(crate) principal: &'source str,
+    pub(crate) qualified: bool,
+    has_bound_separator: bool,
+    arguments: [Option<TypeRef<'source>>; MAX_SOURCE_TRAIT_ARGUMENTS],
+    argument_count: usize,
+    bindings: [Option<TraitObjectAssociatedBinding<'source>>; MAX_TRAIT_ASSOCIATED_TYPES],
+    binding_count: usize,
+}
+
+impl<'source> TraitObjectType<'source> {
+    pub(crate) fn arguments(&self) -> &[Option<TypeRef<'source>>] {
+        &self.arguments[..self.argument_count]
+    }
+
+    pub(crate) fn bindings(&self) -> &[Option<TraitObjectAssociatedBinding<'source>>] {
+        &self.bindings[..self.binding_count]
+    }
+}
+
+fn trait_object_associated_binding(
+    argument: TypeRef<'_>,
+) -> Option<TraitObjectAssociatedBinding<'_>> {
+    let mut tokens = Lexer::new(argument.text);
+    tokens.next_token().ok()??;
+    let equals = tokens.next_token().ok()??;
+    if equals.text != "=" {
+        return None;
+    }
+    let (name, false) = flat_type_name(&argument.text[..equals.span.start])? else {
+        return None;
+    };
+    let ty = argument.text[equals.span.end..].trim_start();
+    if ty.is_empty() {
+        return None;
+    }
+    Some(TraitObjectAssociatedBinding {
+        name,
+        ty: TypeRef {
+            text: ty,
+            span: Span {
+                start: argument.span.end - ty.len(),
+                end: argument.span.end,
+            },
+        },
+    })
+}
+
+pub(crate) fn trait_object_type(text: &str) -> Option<TraitObjectType<'_>> {
+    let text = ungrouped_type(text);
+    let mut parser = Parser::new(text);
+    parser.take_text("dyn").ok()??;
+    let lifetime_first = parser.take_text("'static").ok()?.is_some();
+    if lifetime_first {
+        parser.take_text("+").ok()??;
+    }
+    let grouped = parser
+        .peek()
+        .ok()?
+        .is_some_and(|token| token.kind == TokenKind::OpenParen);
+    if grouped {
+        parser.take().ok()??;
+    }
+    let name = parser.local_trait_reference().ok()?;
+    let (principal, qualified) = flat_type_name(&text[name.span.start..name.span.end])?;
+    let (source_arguments, source_count, extra_close) = parser.source_trait_arguments().ok()?;
+    if extra_close {
+        return None;
+    }
+    if grouped {
+        parser
+            .expect_kind(TokenKind::CloseParen, ParseErrorKind::UnterminatedDelimiter)
+            .ok()?;
+    }
+    let mut arguments = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
+    let mut argument_count = 0;
+    let mut bindings = [None; MAX_TRAIT_ASSOCIATED_TYPES];
+    let mut binding_count = 0;
+    for argument in source_arguments[..source_count].iter().flatten().copied() {
+        if let Some(binding) = trait_object_associated_binding(argument) {
+            *bindings.get_mut(binding_count)? = Some(binding);
+            binding_count += 1;
+        } else {
+            if binding_count != 0 {
+                return None;
+            }
+            arguments[argument_count] = Some(argument);
+            argument_count += 1;
+        }
+    }
+    let separator_after_principal = parser.take_text("+").ok()?.is_some();
+    if separator_after_principal && parser.peek().ok()?.is_some() {
+        if lifetime_first {
+            return None;
+        }
+        parser.take_text("'static").ok()??;
+        parser.take_text("+").ok()?;
+    }
+    if parser.take().ok()?.is_some() {
+        return None;
+    }
+    Some(TraitObjectType {
+        principal,
+        qualified,
+        has_bound_separator: lifetime_first || separator_after_principal,
+        arguments,
+        argument_count,
+        bindings,
+        binding_count,
+    })
+}
+
+pub(crate) fn trait_object_pointee_has_ambiguous_bounds(text: &str) -> bool {
+    trait_object_type(text).is_some_and(|object| object.has_bound_separator)
+        && !Lexer::new(text)
+            .next_token()
+            .ok()
+            .flatten()
+            .is_some_and(|token| token.kind == TokenKind::OpenParen)
+}
+
+fn trait_object_pointer_child(text: &str) -> Option<&str> {
+    raw_pointer_parts(text)
+        .map(|(pointer, _)| pointer.pointee)
+        .or_else(|| {
+            reference_type(text)
+                .filter(|reference| reference.has_static_lifetime)
+                .map(|reference| reference.pointee)
+        })
+        .filter(|child| !trait_object_pointee_has_ambiguous_bounds(child))
+}
+
+fn has_trait_object_type_syntax(mut text: &str) -> bool {
+    loop {
+        text = ungrouped_type(text);
+        if trait_object_type(text).is_some() {
+            return true;
+        }
+        let Some(child) = trait_object_pointer_child(text) else {
+            return false;
+        };
+        text = child;
+    }
+}
+
 pub(crate) struct RawPointerType<'source> {
     pub(crate) pointee: &'source str,
     pub(crate) mutable: bool,
 }
 
-pub(crate) fn raw_pointer_type(text: &str) -> Option<RawPointerType<'_>> {
+pub(crate) fn raw_pointer_parts(text: &str) -> Option<(RawPointerType<'_>, Token<'_>)> {
     let mut tokens = Lexer::new(text);
     if tokens.next_token().ok()??.text != "*" {
         return None;
@@ -1442,15 +1720,22 @@ pub(crate) fn raw_pointer_type(text: &str) -> Option<RawPointerType<'_>> {
         return None;
     }
     let first = tokens.next_token().ok()??;
-    let pointee = text.get(first.span.start..)?;
+    Some((
+        RawPointerType {
+            pointee: text.get(first.span.start..)?,
+            mutable: qualifier.text == "mut",
+        },
+        first,
+    ))
+}
+
+pub(crate) fn raw_pointer_type(text: &str) -> Option<RawPointerType<'_>> {
+    let (pointer, first) = raw_pointer_parts(text)?;
     (matches!(first.text, "*" | "&" | "&&")
         || first.kind == TokenKind::OpenBracket
-        || flat_type_name(pointee).is_some()
-        || is_unit_type(pointee))
-    .then_some(RawPointerType {
-        pointee,
-        mutable: qualifier.text == "mut",
-    })
+        || flat_type_name(pointer.pointee).is_some()
+        || is_unit_type(pointer.pointee))
+    .then_some(pointer)
 }
 
 pub(crate) struct ReferenceType<'source> {
@@ -1460,40 +1745,49 @@ pub(crate) struct ReferenceType<'source> {
 }
 
 pub(crate) fn reference_type(text: &str) -> Option<ReferenceType<'_>> {
+    let (reference, lifetime) = reference_type_parts(text)?;
+    if lifetime.is_some_and(|token| !matches!(token.text, "'static" | "'_")) {
+        return None;
+    }
+    Some(reference)
+}
+
+fn reference_type_parts(text: &str) -> Option<(ReferenceType<'_>, Option<Token<'_>>)> {
     let mut tokens = Lexer::new(text);
     let reference = tokens.next_token().ok()??;
     if reference.text == "&&" {
-        return Some(ReferenceType {
-            pointee: text.get(reference.span.start + 1..)?,
-            has_static_lifetime: false,
-            mutable: false,
-        });
+        return Some((
+            ReferenceType {
+                pointee: text.get(reference.span.start + 1..)?,
+                has_static_lifetime: false,
+                mutable: false,
+            },
+            None,
+        ));
     }
     if reference.text != "&" {
         return None;
     }
     let mut first = tokens.next_token().ok()??;
-    let has_static_lifetime = match first.kind {
-        TokenKind::Lifetime => {
-            let has_static_lifetime = match first.text {
-                "'static" => true,
-                "'_" => false,
-                _ => return None,
-            };
-            first = tokens.next_token().ok()??;
-            has_static_lifetime
-        }
-        _ => false,
+    let lifetime = if first.kind == TokenKind::Lifetime {
+        let lifetime = first;
+        first = tokens.next_token().ok()??;
+        Some(lifetime)
+    } else {
+        None
     };
     let mutable = first.text == "mut";
     if mutable {
         first = tokens.next_token().ok()??;
     }
-    Some(ReferenceType {
-        pointee: text.get(first.span.start..)?,
-        has_static_lifetime,
-        mutable,
-    })
+    Some((
+        ReferenceType {
+            pointee: text.get(first.span.start..)?,
+            has_static_lifetime: lifetime.is_some_and(|token| token.text == "'static"),
+            mutable,
+        },
+        lifetime,
+    ))
 }
 
 fn parse_function_pointer_scalar(tokens: &mut Lexer<'_>, token: Token<'_>) -> Option<()> {
@@ -1889,6 +2183,7 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
 pub(crate) enum TypeBinding<'source> {
     Declaration(usize),
     Primitive(&'source str),
+    SizedMarker,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1978,11 +2273,40 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         Some((index, self.items[index].as_ref()?))
     }
 
+    pub(crate) fn trait_object_alias_target(&self, mut name: &'source str) -> Option<&'source str> {
+        let mut remaining_aliases = self.item_count;
+        let mut outer_pointer = None;
+        loop {
+            name = ungrouped_type(name);
+            if trait_object_type(name).is_some() {
+                return Some(outer_pointer.unwrap_or(name));
+            }
+            if let Some(child) = trait_object_pointer_child(name) {
+                outer_pointer.get_or_insert(name);
+                name = child;
+                continue;
+            }
+            remaining_aliases = remaining_aliases.checked_sub(1)?;
+            let (identifier, _) = flat_type_name(name)?;
+            let (_, Item::TypeAlias(alias)) = self.type_item(identifier)? else {
+                return None;
+            };
+            name = alias.target.text;
+        }
+    }
+
     pub(crate) fn imported_primitive(&self, name: &str) -> Option<&'source str> {
         self.imported_target(name, |targets| match targets.type_binding {
             Some(TypeBinding::Primitive(primitive)) => Some(primitive),
             _ => None,
         })
+    }
+
+    fn imported_sized_marker(&self, name: &str) -> bool {
+        self.imported_target(name, |targets| {
+            (targets.type_binding == Some(TypeBinding::SizedMarker)).then_some(())
+        })
+        .is_some()
     }
 
     fn imported_layout_names(&self, name: &str) -> crate::expression::LayoutNames {
@@ -2014,7 +2338,9 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     pub(crate) fn resolves_external_core(&self) -> bool {
-        self.type_item("core").is_none() && self.imported_primitive("core").is_none()
+        self.type_item("core").is_none()
+            && self.imported_primitive("core").is_none()
+            && !self.imported_sized_marker("core")
     }
 
     fn resolve_import_targets(&mut self) {
@@ -2034,6 +2360,10 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                         },
                         ExternalUse::Primitive => ImportTargets {
                             type_binding: Some(TypeBinding::Primitive(alias.target)),
+                            ..ImportTargets::default()
+                        },
+                        ExternalUse::SizedMarker { .. } => ImportTargets {
+                            type_binding: Some(TypeBinding::SizedMarker),
                             ..ImportTargets::default()
                         },
                     };
@@ -2184,6 +2514,9 @@ pub enum ParseErrorKind {
     ExpectedFor,
     TypeParameterUsedAsTrait,
     UnsupportedTraitImplementationBody,
+    UnsupportedRelaxedTraitBound,
+    UnsupportedTraitPath,
+    UnsupportedAssociatedTypeBound,
     UnknownLoopLabel,
     UnexpectedClosingDelimiter,
     UnterminatedDelimiter,
@@ -2193,6 +2526,15 @@ pub enum ParseErrorKind {
     TooManyWherePredicates,
     TooManySupertraits,
     TooManyAssociatedTypes,
+    TooManyTraitMethods,
+    DuplicateTraitMethod,
+    DuplicateMethodGenericParameter,
+    InvalidMethodLifetimeParameter,
+    MethodLifetimeParameterAfterType,
+    UnknownMethodLifetime,
+    MethodResultLifetimeRequired,
+    UnsupportedTraitDefaultBody,
+    DuplicateDefaultMethodParameter,
     TooManyGenericArguments,
     TooManyLocals,
     TooManyLoopAssignments,
@@ -4221,17 +4563,65 @@ impl<'source> Parser<'source> {
     }
 
     fn local_trait_reference(&mut self) -> Result<Token<'source>, ParseError> {
+        if let Some(absolute) = self.take_text("::")? {
+            let root = self.named_identifier()?;
+            if root.text != "core" {
+                return Err(self.error(ParseErrorKind::UnsupportedTraitPath, Some(root)));
+            }
+            self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::ExpectedIdentifier)?;
+            return self
+                .core_sized_trait_reference(absolute.span.start, SizedMarkerPath::AbsoluteCore);
+        }
         let first = self.peek()?;
-        let Some(first) = first.filter(|token| matches!(token.text, "self" | "crate")) else {
-            return self.named_identifier();
-        };
-        self.take()?;
+        if let Some(first) = first.filter(|token| matches!(token.text, "self" | "crate")) {
+            self.take()?;
+            self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::ExpectedIdentifier)?;
+            let member = self.named_identifier()?;
+            return Ok(Token {
+                span: Span {
+                    start: first.span.start,
+                    end: member.span.end,
+                },
+                ..member
+            });
+        }
+        let name = self.named_identifier()?;
+        if name.text == "core" && self.take_text("::")?.is_some() {
+            return self.core_sized_trait_reference(name.span.start, SizedMarkerPath::RelativeCore);
+        }
+        Ok(name)
+    }
+
+    fn core_sized_trait_reference(
+        &mut self,
+        start: usize,
+        path: SizedMarkerPath,
+    ) -> Result<Token<'source>, ParseError> {
+        let namespace = self.named_identifier()?;
+        if namespace.text != "marker" {
+            return Err(self.error(ParseErrorKind::UnsupportedTraitPath, Some(namespace)));
+        }
         self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::ExpectedIdentifier)?;
         let member = self.named_identifier()?;
+        if member.text != "Sized" {
+            return Err(self.error(ParseErrorKind::UnsupportedTraitPath, Some(member)));
+        }
         Ok(Token {
-            span: Span { start: first.span.start, end: member.span.end },
+            text: path.canonical_name(),
+            span: Span {
+                start,
+                end: member.span.end,
+            },
             ..member
         })
+    }
+
+    fn trait_reference_is_unqualified(&self, name: &str, span: Span) -> bool {
+        !name.contains("::")
+            && self
+                .source
+                .get(span.start..span.end)
+                .is_some_and(|spelling| spelling.strip_prefix("r#").unwrap_or(spelling) == name)
     }
 
     fn validate_trait_reference_scope(
@@ -4240,12 +4630,7 @@ impl<'source> Parser<'source> {
         span: Span,
         parameters: &[Option<&str>],
     ) -> Result<(), ParseError> {
-        // A qualified reference includes its path prefix, unlike a bare raw identifier.
-        if parameters.contains(&Some(name))
-            && self.source.get(span.start..span.end).is_some_and(|spelling| {
-                spelling.strip_prefix("r#").unwrap_or(spelling) == name
-            })
-        {
+        if parameters.contains(&Some(name)) && self.trait_reference_is_unqualified(name, span) {
             return Err(ParseError { kind: ParseErrorKind::TypeParameterUsedAsTrait, span });
         }
         Ok(())
@@ -4325,10 +4710,18 @@ impl<'source> Parser<'source> {
         terminator_kind: TokenKind,
         terminator_text: &str,
     ) -> Result<TypeRef<'source>, ParseError> {
+        self.type_until_kinds_or_text(&[terminator_kind], terminator_text)
+    }
+
+    fn type_until_kinds_or_text(
+        &mut self,
+        terminator_kinds: &[TokenKind],
+        terminator_text: &str,
+    ) -> Result<TypeRef<'source>, ParseError> {
         let Some(first) = self.peek()? else {
             return Err(self.error(ParseErrorKind::ExpectedType, None));
         };
-        if first.kind == terminator_kind || first.text == terminator_text {
+        if terminator_kinds.contains(&first.kind) || first.text == terminator_text {
             return Err(self.error(ParseErrorKind::ExpectedType, Some(first)));
         }
         let start = first.span.start;
@@ -4341,7 +4734,7 @@ impl<'source> Parser<'source> {
             };
             if angle_depth == 0
                 && delimiter_depth == 0
-                && (token.kind == terminator_kind || token.text == terminator_text)
+                && (terminator_kinds.contains(&token.kind) || token.text == terminator_text)
             {
                 break;
             }
@@ -4659,6 +5052,20 @@ impl<'source> Parser<'source> {
         Err(self.error(ParseErrorKind::UnterminatedDelimiter, None))
     }
 
+    fn function_parameter(&mut self) -> Result<Parameter<'source>, ParseError> {
+        let name = self.value_identifier()?;
+        self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedParameterSeparator)?;
+        let ty = self.type_until(&[TokenKind::Comma, TokenKind::CloseParen])?;
+        Ok(Parameter {
+            name: name.text,
+            span: Span {
+                start: name.span.start,
+                end: ty.span.end,
+            },
+            ty,
+        })
+    }
+
     fn function<const MAX_PARAMETERS: usize>(
         &mut self,
         public: bool,
@@ -4684,17 +5091,7 @@ impl<'source> Parser<'source> {
                     let token = self.peek()?;
                     return Err(self.error(ParseErrorKind::TooManyParameters, token));
                 }
-                let parameter_name = self.value_identifier()?;
-                self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedParameterSeparator)?;
-                let ty = self.type_until(&[TokenKind::Comma, TokenKind::CloseParen])?;
-                parameters[parameter_count] = Some(Parameter {
-                    name: parameter_name.text,
-                    span: Span {
-                        start: parameter_name.span.start,
-                        end: ty.span.end,
-                    },
-                    ty,
-                });
+                parameters[parameter_count] = Some(self.function_parameter()?);
                 parameter_count += 1;
                 if self.take_text(",")?.is_some() {
                     if self
@@ -4718,7 +5115,7 @@ impl<'source> Parser<'source> {
             None
         };
         let (where_predicates, where_predicate_count) =
-            self.where_predicates(ParseErrorKind::ExpectedType)?;
+            self.where_predicates(ParseErrorKind::ExpectedType, None)?;
         let body = self.body()?;
         let untrimmed = &self.source[body.start + 1..body.end - 1];
         let body_expression = untrimmed.trim();
@@ -5012,6 +5409,7 @@ impl<'source> Parser<'source> {
             && raw_pointer_type(target_type).is_none()
             && reference_type(target_type).is_none()
             && scalar_function_pointer_type(target_type).is_none()
+            && !has_trait_object_type_syntax(target_type)
         {
             return Err(ParseError {
                 kind: ParseErrorKind::UnsupportedScalarTypeAlias,
@@ -5044,9 +5442,40 @@ impl<'source> Parser<'source> {
         })
     }
 
+    fn parse_relaxed_sized_bound(
+        &mut self,
+        question: Token<'source>,
+        parameter: usize,
+        relaxed_sized: &mut RelaxedSizedBounds,
+    ) -> Result<(), ParseError> {
+        let bound = self.local_trait_reference()?;
+        let bit = 1u8 << parameter;
+        let path = SizedMarkerPath::from_reference(
+            bound.text,
+            self.trait_reference_is_unqualified(bound.text, bound.span),
+        );
+        if relaxed_sized.parameters & bit != 0 {
+            return Err(self.error(ParseErrorKind::UnsupportedRelaxedTraitBound, Some(bound)));
+        }
+        relaxed_sized.parameters |= bit;
+        if let Some(path) = path {
+            relaxed_sized.marker_scopes.require(
+                path,
+                Span {
+                    start: question.span.start,
+                    end: bound.span.end,
+                },
+            );
+        } else {
+            relaxed_sized.named_marker_spans[parameter] = Some(bound.span);
+        }
+        Ok(())
+    }
+
     fn where_predicates(
         &mut self,
         projection_equals_error: ParseErrorKind,
+        mut relaxed_sized: Option<(&[Option<&'source str>], &mut RelaxedSizedBounds)>,
     ) -> Result<
         (
             [Option<TraitImplementationWherePredicate<'source>>; MAX_FUNCTION_WHERE_PREDICATES],
@@ -5060,11 +5489,10 @@ impl<'source> Parser<'source> {
             return Ok((where_predicates, where_predicate_count));
         }
         loop {
-            if where_predicate_count == MAX_FUNCTION_WHERE_PREDICATES {
-                let token = self.peek()?;
-                return Err(self.error(ParseErrorKind::TooManyWherePredicates, token));
-            }
-            let predicate = if self.take_text("<")?.is_some() {
+            let predicate = if let Some(open) = self.take_text("<")? {
+                if where_predicate_count == MAX_FUNCTION_WHERE_PREDICATES {
+                    return Err(self.error(ParseErrorKind::TooManyWherePredicates, Some(open)));
+                }
                 let predicate_self = self.type_until_text("as")?;
                 let as_token = self.take()?;
                 if !as_token.is_some_and(|token| token.text == "as") {
@@ -5103,21 +5531,46 @@ impl<'source> Parser<'source> {
                 let predicate_self = self.type_until(&[TokenKind::Colon])?;
                 self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedColon)?;
                 loop {
-                    let predicate_trait = self.local_trait_reference()?;
-                    let (trait_arguments, trait_argument_count, consumed_outer_close) =
-                        self.source_trait_arguments()?;
-                    if consumed_outer_close {
-                        let token = self.peek()?;
-                        return Err(self.error(ParseErrorKind::ExpectedBody, token));
+                    if let Some(question) = self.take_text("?")? {
+                        let Some((parameters, bounds)) = relaxed_sized.as_mut() else {
+                            return Err(self.error(
+                                ParseErrorKind::UnsupportedRelaxedTraitBound,
+                                Some(question),
+                            ));
+                        };
+                        let subject = predicate_self
+                            .text
+                            .strip_prefix("r#")
+                            .unwrap_or(predicate_self.text);
+                        let parameter = parameters.iter().position(|name| {
+                            name.is_some_and(|name| {
+                                name.strip_prefix("r#").unwrap_or(name) == subject
+                            })
+                        });
+                        let Some(parameter) = parameter else {
+                            return Err(self.error(
+                                ParseErrorKind::UnsupportedRelaxedTraitBound,
+                                Some(question),
+                            ));
+                        };
+                        self.parse_relaxed_sized_bound(question, parameter, bounds)?;
+                    } else {
+                        let predicate_trait = self.local_trait_reference()?;
+                        let (trait_arguments, trait_argument_count, consumed_outer_close) =
+                            self.source_trait_arguments()?;
+                        if consumed_outer_close {
+                            let token = self.peek()?;
+                            return Err(self.error(ParseErrorKind::ExpectedBody, token));
+                        }
+                        self.push_implemented_trait_bound(
+                            predicate_self,
+                            predicate_trait,
+                            trait_arguments,
+                            trait_argument_count,
+                            &mut where_predicates,
+                            &mut where_predicate_count,
+                        )?;
                     }
-                    self.push_implemented_trait_bound(
-                        predicate_self,
-                        predicate_trait,
-                        trait_arguments,
-                        trait_argument_count,
-                        &mut where_predicates,
-                        &mut where_predicate_count,
-                    )?;
                     if self.take_text("+")?.is_none()
                         || self.peek()?.is_some_and(|token| {
                             token.text == "," || token.kind == TokenKind::OpenBrace
@@ -5167,6 +5620,7 @@ impl<'source> Parser<'source> {
                 self_type,
                 trait_name: bound.text,
                 trait_name_span: bound.span,
+                unqualified: self.trait_reference_is_unqualified(bound.text, bound.span),
                 trait_arguments,
                 trait_argument_count,
             });
@@ -5193,6 +5647,7 @@ impl<'source> Parser<'source> {
             self_type,
             trait_name: bound.text,
             trait_name_span: bound.span,
+            unqualified: self.trait_reference_is_unqualified(bound.text, bound.span),
             trait_arguments: positional_arguments,
             trait_argument_count: positional_argument_count,
         });
@@ -5242,11 +5697,386 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    fn parse_type_parameter_bounds(
+        &mut self,
+        parameter: Token<'source>,
+        parameter_index: usize,
+        relaxed_sized: &mut RelaxedSizedBounds,
+        predicates: &mut [Option<TraitImplementationWherePredicate<'source>>;
+                 MAX_FUNCTION_WHERE_PREDICATES],
+        predicate_count: &mut usize,
+    ) -> Result<bool, ParseError> {
+        if self.take_text(":")?.is_none() {
+            return Ok(false);
+        }
+        loop {
+            if let Some(question) = self.take_text("?")? {
+                self.parse_relaxed_sized_bound(question, parameter_index, relaxed_sized)?;
+            } else {
+                let bound = self.local_trait_reference()?;
+                let (trait_arguments, trait_argument_count, consumed_outer_close) =
+                    self.source_trait_arguments()?;
+                self.push_implemented_trait_bound(
+                    TypeRef {
+                        text: parameter.text,
+                        span: parameter.span,
+                    },
+                    bound,
+                    trait_arguments,
+                    trait_argument_count,
+                    predicates,
+                    predicate_count,
+                )?;
+                if consumed_outer_close {
+                    return Ok(true);
+                }
+            }
+            if self.take_text("+")?.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn associated_type_receiver_bound(
+        &mut self,
+    ) -> Result<Option<(TypeRef<'source>, bool)>, ParseError> {
+        if self.take_text("where")?.is_none() {
+            return Ok(None);
+        }
+        let receiver = self.take()?;
+        if !receiver.is_some_and(|token| token.text == "Self") {
+            return Err(self.error(ParseErrorKind::UnsupportedTraitBody, receiver));
+        }
+        let colon = self.take()?;
+        if !colon.is_some_and(|token| token.text == ":") {
+            return Err(self.error(ParseErrorKind::UnsupportedTraitBody, colon));
+        }
+        let bound = self.local_trait_reference()?;
+        let unqualified = self.trait_reference_is_unqualified(bound.text, bound.span);
+        self.take_text(",")?;
+        Ok(Some((
+            TypeRef {
+                text: bound.text,
+                span: bound.span,
+            },
+            unqualified,
+        )))
+    }
+
+    fn check_method_lifetime(
+        &self,
+        lifetime: Token<'source>,
+        names: &[Option<&'source str>],
+    ) -> Result<(), ParseError> {
+        if matches!(lifetime.text, "'static" | "'_") || names.contains(&Some(lifetime.text)) {
+            return Ok(());
+        }
+        Err(self.error(ParseErrorKind::UnknownMethodLifetime, Some(lifetime)))
+    }
+
+    fn method_reference_lifetimes(
+        &self,
+        mut ty: TypeRef<'source>,
+        names: &[Option<&'source str>],
+    ) -> Result<(usize, bool, Option<Span>), ParseError> {
+        let mut references = 0;
+        let mut elided = None;
+        while let Some((reference, lifetime)) = reference_type_parts(ty.text) {
+            references += 1;
+            if trait_object_pointee_has_ambiguous_bounds(reference.pointee) {
+                return Err(ParseError {
+                    kind: ParseErrorKind::UnsupportedTraitBody,
+                    span: ty.span,
+                });
+            }
+            if let Some(mut token) = lifetime {
+                token.span.start += ty.span.start;
+                token.span.end += ty.span.start;
+                self.check_method_lifetime(token, names)?;
+                if token.text == "'_" {
+                    elided.get_or_insert(token.span);
+                }
+            } else {
+                elided.get_or_insert(Span {
+                    start: ty.span.start,
+                    end: ty.span.start + 1,
+                });
+            }
+            ty = ty.referent_or_self();
+        }
+        let mut lexer = Lexer::new(ty.text);
+        let mut nested = false;
+        while let Ok(Some(token)) = lexer.next_token() {
+            if token.kind == TokenKind::Lifetime || matches!(token.text, "&" | "&&") {
+                nested = true;
+                break;
+            }
+        }
+        Ok((references, nested, elided))
+    }
+
+    fn method_default_body(&mut self) -> Result<TraitMethodDefault<'source>, ParseError> {
+        let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
+        while let Some(token) = self.peek()? {
+            if token.kind == TokenKind::CloseBrace {
+                break;
+            }
+            if self.take_text(";")?.is_some() {
+                continue;
+            }
+            if token.kind == TokenKind::Integer || token.text == "-" {
+                self.take_text("-")?;
+                let literal = self.expect_kind(
+                    TokenKind::Integer,
+                    ParseErrorKind::UnsupportedTraitDefaultBody,
+                )?;
+                self.expect_kind(
+                    TokenKind::CloseBrace,
+                    ParseErrorKind::UnsupportedTraitDefaultBody,
+                )?;
+                let span = Span {
+                    start: token.span.start,
+                    end: literal.span.end,
+                };
+                return Ok(TraitMethodDefault::Integer {
+                    literal: &self.source[span.start..span.end],
+                    span,
+                });
+            }
+            self.expect_kind(
+                TokenKind::OpenParen,
+                ParseErrorKind::UnsupportedTraitDefaultBody,
+            )?;
+            self.expect_kind(
+                TokenKind::CloseParen,
+                ParseErrorKind::UnsupportedTraitDefaultBody,
+            )?;
+            if self.take_text(";")?.is_none() {
+                break;
+            }
+        }
+        let close = self.expect_kind(
+            TokenKind::CloseBrace,
+            ParseErrorKind::UnsupportedTraitDefaultBody,
+        )?;
+        Ok(TraitMethodDefault::Unit(Span {
+            start: open.span.start,
+            end: close.span.end,
+        }))
+    }
+
+    fn trait_method_signature(
+        &mut self,
+        trait_parameters: &[Option<&'source str>],
+    ) -> Result<TraitMethodSignature<'source>, ParseError> {
+        let name = self.value_identifier()?;
+        let mut generic_parameters = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
+        let mut generic_parameter_count = 0;
+        let mut lifetime_parameters = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
+        let mut lifetime_parameter_count = 0;
+        if self.take_text("<")?.is_some() {
+            loop {
+                if generic_parameter_count + lifetime_parameter_count == generic_parameters.len() {
+                    let token = self.peek()?;
+                    return Err(self.error(ParseErrorKind::TooManyGenericArguments, token));
+                }
+                if self
+                    .peek()?
+                    .is_some_and(|token| token.kind == TokenKind::Lifetime)
+                {
+                    let lifetime = self.take()?.unwrap();
+                    if generic_parameter_count != 0 {
+                        return Err(self.error(
+                            ParseErrorKind::MethodLifetimeParameterAfterType,
+                            Some(lifetime),
+                        ));
+                    }
+                    if matches!(lifetime.text, "'static" | "'_") {
+                        return Err(self.error(
+                            ParseErrorKind::InvalidMethodLifetimeParameter,
+                            Some(lifetime),
+                        ));
+                    }
+                    if lifetime_parameters[..lifetime_parameter_count]
+                        .contains(&Some(lifetime.text))
+                    {
+                        return Err(self.error(
+                            ParseErrorKind::DuplicateMethodGenericParameter,
+                            Some(lifetime),
+                        ));
+                    }
+                    lifetime_parameters[lifetime_parameter_count] = Some(lifetime.text);
+                    lifetime_parameter_count += 1;
+                } else {
+                    let parameter = self.named_identifier()?;
+                    let spelling = Some(parameter.text);
+                    if trait_parameters.contains(&spelling)
+                        || generic_parameters[..generic_parameter_count].contains(&spelling)
+                    {
+                        return Err(self.error(
+                            ParseErrorKind::DuplicateMethodGenericParameter,
+                            Some(parameter),
+                        ));
+                    }
+                    generic_parameters[generic_parameter_count] = spelling;
+                    generic_parameter_count += 1;
+                }
+                if self.take_text(">")?.is_some() {
+                    break;
+                }
+                self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedParameterSeparator)?;
+                if self.take_text(">")?.is_some() {
+                    break;
+                }
+            }
+        }
+        self.expect_kind(
+            TokenKind::OpenParen,
+            ParseErrorKind::ExpectedParameterSeparator,
+        )?;
+        let mut borrowed = self.take_text("&")?.is_some();
+        let lifetime_names = &lifetime_parameters[..lifetime_parameter_count];
+        if borrowed {
+            if self
+                .peek()?
+                .is_some_and(|token| token.kind == TokenKind::Lifetime)
+            {
+                let lifetime = self.take()?.unwrap();
+                self.check_method_lifetime(lifetime, lifetime_names)?;
+            }
+            self.take_text("mut")?;
+        }
+        let receiver = self.take_text("self")?.is_some();
+        if borrowed && !receiver {
+            let token = self.peek()?;
+            return Err(self.error(ParseErrorKind::UnsupportedTraitBody, token));
+        }
+        if receiver && !borrowed && self.take_text(":")?.is_some() {
+            let ty = self.type_until(&[TokenKind::Comma, TokenKind::CloseParen])?;
+            let (references, _, _) = self.method_reference_lifetimes(ty, lifetime_names)?;
+            borrowed = references != 0;
+            if ungrouped_type(ty.referent_or_self().text) != "Self" {
+                return Err(ParseError {
+                    kind: ParseErrorKind::UnsupportedTraitBody,
+                    span: ty.span,
+                });
+            }
+        }
+        if receiver
+            && !self
+                .peek()?
+                .is_some_and(|token| token.kind == TokenKind::CloseParen)
+        {
+            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedParameterSeparator)?;
+        }
+        let mut parameters: [Option<TypeRef<'source>>; MAX_TRAIT_METHOD_PARAMETERS] =
+            [None; MAX_TRAIT_METHOD_PARAMETERS];
+        let mut parameter_names = [None; MAX_TRAIT_METHOD_PARAMETERS];
+        let mut duplicate_parameter = None;
+        let mut parameter_count = 0;
+        while self
+            .peek()?
+            .is_some_and(|token| token.kind != TokenKind::CloseParen)
+        {
+            if parameter_count == parameters.len() {
+                let token = self.peek()?;
+                return Err(self.error(ParseErrorKind::TooManyParameters, token));
+            }
+            let parameter = self.function_parameter()?;
+            if parameter.name != "_"
+                && parameter_names[..parameter_count].contains(&Some(parameter.name))
+            {
+                duplicate_parameter.get_or_insert(parameter.span);
+            }
+            parameter_names[parameter_count] = Some(parameter.name);
+            parameters[parameter_count] = Some(parameter.ty);
+            parameter_count += 1;
+            if self.take_text(",")?.is_none() {
+                break;
+            }
+        }
+        self.expect_kind(
+            TokenKind::CloseParen,
+            ParseErrorKind::ExpectedParameterSeparator,
+        )?;
+        let return_type =
+            if self.take_text("->")?.is_some() {
+                Some(self.type_until_kinds_or_text(
+                    &[TokenKind::Semicolon, TokenKind::OpenBrace],
+                    "where",
+                )?)
+            } else {
+                None
+            };
+        let receiver_bound = self.associated_type_receiver_bound()?;
+        let default_body = if self
+            .peek()?
+            .is_some_and(|token| token.kind == TokenKind::OpenBrace)
+        {
+            if let Some(span) = duplicate_parameter {
+                return Err(ParseError {
+                    kind: ParseErrorKind::DuplicateDefaultMethodParameter,
+                    span,
+                });
+            }
+            Some(self.method_default_body()?)
+        } else {
+            self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+            None
+        };
+        let mut input_references = 0;
+        let mut nested_input_lifetime = false;
+        for ty in parameters.iter().flatten().copied() {
+            let (references, nested, _) = self.method_reference_lifetimes(ty, lifetime_names)?;
+            input_references += references;
+            nested_input_lifetime |= nested;
+        }
+        if let Some(ty) = return_type {
+            let (_, _, elided) = self.method_reference_lifetimes(ty, lifetime_names)?;
+            if let Some(span) = elided
+                && !borrowed
+                && (input_references != 1 || nested_input_lifetime)
+            {
+                return Err(ParseError {
+                    kind: ParseErrorKind::MethodResultLifetimeRequired,
+                    span,
+                });
+            }
+        }
+        let method = TraitMethodSignature {
+            name: name.text,
+            name_span: name.span,
+            receiver,
+            generic_parameters,
+            generic_parameter_count,
+            parameters,
+            return_type,
+            default_body,
+            receiver_bound,
+        };
+        for ty in method.non_receiver_types() {
+            if let Ok(Some(projection)) = ty.referent_or_self().parse_trait_projection() {
+                self.validate_trait_reference_scope(
+                    projection.trait_name,
+                    projection.trait_name_span,
+                    trait_parameters,
+                )?;
+                self.validate_trait_reference_scope(
+                    projection.trait_name,
+                    projection.trait_name_span,
+                    method.generic_parameters(),
+                )?;
+            }
+        }
+        Ok(method)
+    }
+
     fn trait_declaration(&mut self, public: bool) -> Result<TraitDeclaration<'source>, ParseError> {
         let name = self.named_identifier()?;
         let mut generic_parameters = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
         let mut generic_parameter_defaults = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
         let mut generic_parameter_count = 0usize;
+        let mut relaxed_sized = RelaxedSizedBounds::default();
         let mut where_predicates = [None; MAX_FUNCTION_WHERE_PREDICATES];
         let mut where_predicate_count = 0usize;
         if self.take_text("<")?.is_some() {
@@ -5258,33 +6088,13 @@ impl<'source> Parser<'source> {
                 let parameter = self.named_identifier()?;
                 generic_parameters[generic_parameter_count] = Some(parameter.text);
                 generic_parameter_count += 1;
-                let mut consumed_declaration_close = false;
-                if self.take_text(":")?.is_some() {
-                    loop {
-                        let bound = self.local_trait_reference()?;
-                        let (trait_arguments, trait_argument_count, consumed_outer_close) =
-                            self.source_trait_arguments()?;
-                        self.push_implemented_trait_bound(
-                            TypeRef {
-                                text: parameter.text,
-                                span: parameter.span,
-                            },
-                            bound,
-                            trait_arguments,
-                            trait_argument_count,
-                            &mut where_predicates,
-                            &mut where_predicate_count,
-                        )?;
-                        if consumed_outer_close {
-                            consumed_declaration_close = true;
-                            break;
-                        }
-                        if self.take_text("+")?.is_none() {
-                            break;
-                        }
-                    }
-                }
-                if consumed_declaration_close {
+                if self.parse_type_parameter_bounds(
+                    parameter,
+                    generic_parameter_count - 1,
+                    &mut relaxed_sized,
+                    &mut where_predicates,
+                    &mut where_predicate_count,
+                )? {
                     break;
                 }
                 if self.take_text("=")?.is_some() {
@@ -5366,6 +6176,8 @@ impl<'source> Parser<'source> {
                 supertraits[supertrait_count] = Some(TraitSupertrait {
                     name: supertrait.text,
                     span: supertrait.span,
+                    unqualified: self
+                        .trait_reference_is_unqualified(supertrait.text, supertrait.span),
                     arguments,
                     argument_count,
                 });
@@ -5375,8 +6187,13 @@ impl<'source> Parser<'source> {
                 }
             }
         }
-        let (explicit_predicates, explicit_predicate_count) =
-            self.where_predicates(ParseErrorKind::ExpectedEquals)?;
+        let (explicit_predicates, explicit_predicate_count) = self.where_predicates(
+            ParseErrorKind::ExpectedEquals,
+            Some((
+                &generic_parameters[..generic_parameter_count],
+                &mut relaxed_sized,
+            )),
+        )?;
         if where_predicate_count + explicit_predicate_count > MAX_FUNCTION_WHERE_PREDICATES {
             let token = self.peek()?;
             return Err(self.error(ParseErrorKind::TooManyWherePredicates, token));
@@ -5391,12 +6208,35 @@ impl<'source> Parser<'source> {
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
         let mut associated_types = [None; MAX_TRAIT_ASSOCIATED_TYPES];
         let mut associated_type_count = 0usize;
+        let mut methods: [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS] =
+            [None; MAX_TRAIT_METHODS];
+        let mut method_count = 0;
         let close = loop {
             if self
                 .peek()?
                 .is_some_and(|token| token.kind == TokenKind::CloseBrace)
             {
                 break self.take()?.unwrap();
+            }
+            if let Some(keyword) = self.take_text("fn")? {
+                if method_count == methods.len() {
+                    return Err(self.error(ParseErrorKind::TooManyTraitMethods, Some(keyword)));
+                }
+                let method =
+                    self.trait_method_signature(&generic_parameters[..generic_parameter_count])?;
+                if methods[..method_count]
+                    .iter()
+                    .flatten()
+                    .any(|known| known.name == method.name)
+                {
+                    return Err(ParseError {
+                        kind: ParseErrorKind::DuplicateTraitMethod,
+                        span: method.name_span,
+                    });
+                }
+                methods[method_count] = Some(method);
+                method_count += 1;
+                continue;
             }
             if associated_type_count == MAX_TRAIT_ASSOCIATED_TYPES {
                 let token = self.peek()?;
@@ -5407,16 +6247,52 @@ impl<'source> Parser<'source> {
                 return Err(self.error(ParseErrorKind::UnsupportedTraitBody, keyword));
             }
             let associated = self.named_identifier()?;
+            let mut relaxed_sized = RelaxedSizedBounds::default();
+            let mut explicit_sized = false;
+            let mut named_sized_requirements: Option<Span> = None;
+            if self.take_text(":")?.is_some() {
+                loop {
+                    if let Some(question) = self.take_text("?")? {
+                        self.parse_relaxed_sized_bound(question, 0, &mut relaxed_sized)?;
+                    } else {
+                        let bound = self.local_trait_reference()?;
+                        let path = SizedMarkerPath::from_reference(
+                            bound.text,
+                            self.trait_reference_is_unqualified(bound.text, bound.span),
+                        );
+                        explicit_sized = true;
+                        if let Some(path) = path {
+                            relaxed_sized.marker_scopes.require(path, bound.span);
+                        } else {
+                            // Resolve these names once the module import bindings are known.
+                            named_sized_requirements.get_or_insert(bound.span).end = bound.span.end;
+                        }
+                    }
+                    if self.take_text("+")?.is_none() {
+                        break;
+                    }
+                }
+            }
+            let leading_bound = self.associated_type_receiver_bound()?;
             let default = if self.take_text("=")?.is_some() {
-                Some(self.type_until(&[TokenKind::Semicolon])?)
+                Some(self.type_until_kind_or_text(TokenKind::Semicolon, "where")?)
             } else {
                 None
+            };
+            let receiver_bound = match leading_bound {
+                Some(bound) => Some(bound),
+                None => self.associated_type_receiver_bound()?,
             };
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
             associated_types[associated_type_count] = Some(TraitAssociatedTypeDeclaration {
                 name: associated.text,
                 span: associated.span,
                 default,
+                receiver_bound,
+                requires_sized: explicit_sized || relaxed_sized.parameters == 0,
+                sized_marker_scopes: relaxed_sized.marker_scopes,
+                named_sized_relaxation: relaxed_sized.named_marker_spans[0],
+                named_sized_requirements,
             });
             associated_type_count += 1;
         };
@@ -5427,12 +6303,15 @@ impl<'source> Parser<'source> {
             generic_parameters,
             generic_parameter_defaults,
             generic_parameter_count,
+            relaxed_sized,
             supertraits,
             supertrait_count,
             where_predicates,
             where_predicate_count,
             associated_types,
             associated_type_count,
+            methods,
+            method_count,
             body: Span {
                 start: open.span.start,
                 end: close.span.end,
@@ -5443,6 +6322,7 @@ impl<'source> Parser<'source> {
     fn trait_implementation(&mut self) -> Result<TraitImplementation<'source>, ParseError> {
         let mut generic_parameters = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
         let mut generic_parameter_count = 0usize;
+        let mut relaxed_sized = RelaxedSizedBounds::default();
         let mut where_predicates = [None; MAX_FUNCTION_WHERE_PREDICATES];
         let mut where_predicate_count = 0usize;
         if self.take_text("<")?.is_some() {
@@ -5454,33 +6334,13 @@ impl<'source> Parser<'source> {
                 let parameter = self.named_identifier()?;
                 generic_parameters[generic_parameter_count] = Some(parameter.text);
                 generic_parameter_count += 1;
-                let mut consumed_implementation_close = false;
-                if self.take_text(":")?.is_some() {
-                    loop {
-                        let bound = self.local_trait_reference()?;
-                        let (trait_arguments, trait_argument_count, consumed_outer_close) =
-                            self.source_trait_arguments()?;
-                        self.push_implemented_trait_bound(
-                            TypeRef {
-                                text: parameter.text,
-                                span: parameter.span,
-                            },
-                            bound,
-                            trait_arguments,
-                            trait_argument_count,
-                            &mut where_predicates,
-                            &mut where_predicate_count,
-                        )?;
-                        if consumed_outer_close {
-                            consumed_implementation_close = true;
-                            break;
-                        }
-                        if self.take_text("+")?.is_none() {
-                            break;
-                        }
-                    }
-                }
-                if consumed_implementation_close {
+                if self.parse_type_parameter_bounds(
+                    parameter,
+                    generic_parameter_count - 1,
+                    &mut relaxed_sized,
+                    &mut where_predicates,
+                    &mut where_predicate_count,
+                )? {
                     break;
                 }
                 if self.take_text(",")?.is_some() {
@@ -5510,8 +6370,13 @@ impl<'source> Parser<'source> {
             return Err(self.error(ParseErrorKind::ExpectedFor, for_keyword));
         }
         let self_type = self.type_until_kind_or_text(TokenKind::OpenBrace, "where")?;
-        let (explicit_predicates, explicit_predicate_count) =
-            self.where_predicates(ParseErrorKind::ExpectedEquals)?;
+        let (explicit_predicates, explicit_predicate_count) = self.where_predicates(
+            ParseErrorKind::ExpectedEquals,
+            Some((
+                &generic_parameters[..generic_parameter_count],
+                &mut relaxed_sized,
+            )),
+        )?;
         if where_predicate_count + explicit_predicate_count > MAX_FUNCTION_WHERE_PREDICATES {
             let token = self.peek()?;
             return Err(self.error(ParseErrorKind::TooManyWherePredicates, token));
@@ -5542,11 +6407,16 @@ impl<'source> Parser<'source> {
                 return Err(self.error(ParseErrorKind::UnsupportedTraitImplementationBody, keyword));
             }
             let associated = self.named_identifier()?;
+            let leading_bound = self.associated_type_receiver_bound()?;
             let equals = self.take()?;
             if !equals.is_some_and(|token| token.text == "=") {
                 return Err(self.error(ParseErrorKind::ExpectedEquals, equals));
             }
-            let value = self.type_until(&[TokenKind::Semicolon])?;
+            let value = self.type_until_kind_or_text(TokenKind::Semicolon, "where")?;
+            let receiver_bound = match leading_bound {
+                Some(bound) => Some(bound),
+                None => self.associated_type_receiver_bound()?,
+            };
             if generic_parameter_count != 0
                 && let Ok(Some(projection)) = value.parse_trait_projection()
             {
@@ -5561,12 +6431,14 @@ impl<'source> Parser<'source> {
                 name: associated.text,
                 name_span: associated.span,
                 value,
+                receiver_bound,
             });
             associated_type_count += 1;
         };
         Ok(TraitImplementation {
             generic_parameters,
             generic_parameter_count,
+            relaxed_sized,
             trait_name: trait_name.text,
             trait_name_span: trait_name.span,
             trait_arguments,
@@ -6124,7 +6996,10 @@ impl<'source> Parser<'source> {
             UseScope::CorePrimitive if supported_core_primitive(target.text) => {
                 Some(ExternalUse::Primitive)
             }
-            UseScope::CorePrimitive => {
+            UseScope::CoreMarker(relative_root) if target.text == "Sized" => {
+                Some(ExternalUse::SizedMarker { relative_root })
+            }
+            UseScope::CorePrimitive | UseScope::CoreMarker(_) => {
                 return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(target)));
             }
             _ => None,
@@ -6183,16 +7058,23 @@ impl<'source> Parser<'source> {
                 scope = match module_name.map(|name| name.text) {
                     Some("mem") => UseScope::CoreMemory,
                     Some("primitive") => UseScope::CorePrimitive,
+                    Some("marker") => {
+                        UseScope::CoreMarker(target.filter(|_| !absolute).map(|root| root.span))
+                    }
                     _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, target)),
                 };
                 self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
                 if !absolute && let Some(root) = target {
-                    if scope == UseScope::CorePrimitive {
-                        module
-                            .relative_core_primitive_import
-                            .get_or_insert(root.span);
-                    } else {
-                        module.relative_core_layout_import.get_or_insert(root.span);
+                    match scope {
+                        UseScope::CorePrimitive => {
+                            module
+                                .relative_core_primitive_import
+                                .get_or_insert(root.span);
+                        }
+                        UseScope::CoreMemory => {
+                            module.relative_core_layout_import.get_or_insert(root.span);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -6516,6 +7398,102 @@ impl<'source> Parser<'source> {
             module.item_count += 1;
         }
         module.resolve_import_targets();
+        self.validate_named_sized_bounds(&module)?;
         Ok(module)
+    }
+
+    fn validate_named_sized_bounds<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        &self,
+        module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    ) -> Result<(), ParseError> {
+        let check = |span: Span, parameters: &[Option<&str>], kind| {
+            let unsupported = ParseError { kind, span };
+            let (name, qualified) = self
+                .source
+                .get(span.start..span.end)
+                .and_then(flat_type_name)
+                .ok_or(unsupported)?;
+            if !qualified && parameters.contains(&Some(name)) {
+                return Err(ParseError {
+                    kind: ParseErrorKind::TypeParameterUsedAsTrait,
+                    span,
+                });
+            }
+            if !module.imported_sized_marker(name) {
+                return Err(unsupported);
+            }
+            Ok(())
+        };
+        let check_requirements = |span: Span, parameters: &[Option<&str>]| {
+            let kind = ParseErrorKind::UnsupportedAssociatedTypeBound;
+            let text = self
+                .source
+                .get(span.start..span.end)
+                .ok_or(ParseError { kind, span })?;
+            let rebase = |error: ParseError| ParseError {
+                kind: error.kind,
+                span: Span {
+                    start: span.start + error.span.start,
+                    end: span.start + error.span.end,
+                },
+            };
+            let mut bounds = Parser::new(text);
+            loop {
+                let relaxed = bounds.take_text("?").map_err(&rebase)?.is_some();
+                let bound = bounds.local_trait_reference().map_err(&rebase)?;
+                if !relaxed
+                    && SizedMarkerPath::from_reference(
+                        bound.text,
+                        bounds.trait_reference_is_unqualified(bound.text, bound.span),
+                    )
+                    .is_none()
+                {
+                    check(
+                        Span {
+                            start: span.start + bound.span.start,
+                            end: span.start + bound.span.end,
+                        },
+                        parameters,
+                        kind,
+                    )?;
+                }
+                if bounds.take_text("+").map_err(&rebase)?.is_none() {
+                    return Ok(());
+                }
+            }
+        };
+        for item in module.items().iter().flatten() {
+            let (relaxed, parameters) = match item {
+                Item::Trait(declaration) => {
+                    let parameters = declaration.generic_parameters();
+                    for associated in declaration.associated_types().iter().flatten() {
+                        if let Some(span) = associated.named_sized_relaxation {
+                            check(
+                                span,
+                                parameters,
+                                ParseErrorKind::UnsupportedRelaxedTraitBound,
+                            )?;
+                        }
+                        if let Some(span) = associated.named_sized_requirements {
+                            check_requirements(span, parameters)?;
+                        }
+                    }
+                    (&declaration.relaxed_sized, parameters)
+                }
+                Item::TraitImplementation(implementation) => (
+                    &implementation.relaxed_sized,
+                    implementation.generic_parameters(),
+                ),
+                _ => continue,
+            };
+            for span in relaxed.named_marker_spans.iter().flatten() {
+                check(
+                    *span,
+                    parameters,
+                    ParseErrorKind::UnsupportedRelaxedTraitBound,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
