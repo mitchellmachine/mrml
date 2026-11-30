@@ -379,6 +379,33 @@ mod tests {
     }
 
     #[test]
+    fn concrete_slices_match_element_identity_and_are_unsized() {
+        let source = concat!(
+            "type Byte = u8; type Bytes = [Byte]; trait Gate {} ",
+            "impl<T> Gate for T {} impl Gate for Bytes {} ",
+            "fn check() where [u8]: Gate, [u8; 4]: Gate {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let slice = implementations.get_type("Bytes").unwrap().id;
+        assert_eq!(slice, implementations.get_type("[u8]").unwrap().id);
+        assert_ne!(slice, implementations.get_type("[u8; 4]").unwrap().id);
+
+        let source = "trait Gate {} impl Gate for [str] {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsizedSliceElement
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "[str]");
+    }
+
+    #[test]
     fn implicit_sized_filters_generic_trait_matching_and_overlap() {
         for source in [
             concat!(

@@ -434,6 +434,10 @@ impl CompileError {
                 ..
             }) => "only the last tuple field can have an unsized type",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedSliceElement,
+                ..
+            }) => "slice element type must be sized",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsizedAssociatedType,
                 ..
             }) => "associated type must be sized",
