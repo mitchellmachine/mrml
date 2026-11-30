@@ -578,12 +578,12 @@ pub fn compile_source_function_with_symbol<
             span: None,
         })?;
     let implementations =
-        SourceTraitImplementationTable::from_module(&module, &traits).map_err(|error| {
-            CompileError {
+        SourceTraitImplementationTable::from_module_for_target(&module, &traits, target).map_err(
+            |error| CompileError {
                 kind: CompileErrorKind::TraitImplementation(error),
                 span: Some(error.span),
-            }
-        })?;
+            },
+        )?;
     implementations
         .prove_module(&module, &traits)
         .map_err(|error| CompileError {

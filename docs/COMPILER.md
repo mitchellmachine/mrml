@@ -133,7 +133,14 @@ not introduce nominal types. Raw spellings of primitive names, such as
 `r#u8`, resolve to the same primitive. An associated type definition written
 as `type Output = Self;` resolves to the implementing type in concrete and
 generic implementations. The unit type `()` has one identity across direct
-uses and aliases in trait positions. An explicit concrete associated type
+uses and aliases in trait positions. Concrete tuples in trait positions
+share identity by their ordered fields, including nested tuples. Field aliases
+and whitespace preserve identity, and a one-element tuple requires its trailing comma.
+An array with a `usize` literal length in a trait position uses its resolved
+element type and numeric length for identity. This includes nested arrays
+and arrays with tuple elements. Array and element type aliases preserve that
+identity.
+An explicit concrete associated type
 projection must resolve during implementation admission, including in generic
 or conditional implementations with no function uses. For a parameter-dependent
 projection, admission proves the projected trait using distinct rigid types
@@ -143,7 +150,8 @@ The compiler detects projection cycles during admission. An impl's explicit
 associated type definition may use `Self::Type` for an associated type of the
 implemented trait or its supertraits. A generic parameter path such as
 `T::Type` uses the declared bounds on that parameter, including their
-supertraits. Ambiguous names require a qualified path.
+supertraits. Ambiguous names require a qualified path. Grouping parentheses
+preserve an associated type projection and its inner source locations.
 Trait declarations and implementations check explicit `where` predicates
 at admission when all their types are concrete. This also applies to generic
 declarations and implementations. Predicates that depend on a generic
