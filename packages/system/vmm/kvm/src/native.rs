@@ -472,7 +472,7 @@ impl KvmSystem {
             .memory
             .write_service(layout.firmware_base, firmware)?;
         backend.vcpu.configure_reset_vector()?;
-        Ok(PreparedKvmFirmware { backend, layout })
+        Ok(PreparedKvmFirmware { backend, layout, stop: FirmwareProbeStop::BeforeRun })
     }
 
     fn virtual_cpuid(&self, apic_id: u32, cpus: u8) -> Result<KvmCpuidSet, KvmError> {
@@ -1286,9 +1286,44 @@ impl FirmwareProbeLayout {
     }
 }
 
+enum FirmwareProbeStop {
+    BeforeRun,
+    First(VmExit),
+    Unavailable,
+}
+
 pub struct PreparedKvmFirmware {
     backend: KvmBackend<2>,
     layout: FirmwareProbeLayout,
+    stop: FirmwareProbeStop,
+}
+
+/// A read-only borrow of the probe whose sole BSP produced this first exit.
+/// It carries no loader measurement or authority to act on another VM.
+pub struct FirmwareFirstStop<'vm> {
+    owner: &'vm PreparedKvmFirmware,
+    exit: VmExit,
+    registers: KvmVcpuSnapshot,
+}
+
+impl FirmwareFirstStop<'_> {
+    pub fn exit(&self) -> VmExit { self.exit }
+    pub fn registers(&self) -> KvmVcpuSnapshot { self.registers }
+
+    /// Read only the fixed reset-vector page of the monitor-owned firmware.
+    /// The saved RIP can describe post-instruction state; it does not select
+    /// this address or establish which instruction caused the exit.
+    pub fn read_reset_page(&self, page: &mut [u8; 4096]) -> Result<(), KvmError> {
+        let address = self.owner.layout.reset_vector() & !(PAGE_SIZE - 1);
+        let memory = &self.owner.backend.memory;
+        let (region, _) = memory.locate(address, page.len())?;
+        if !region.owned || !region.readonly
+            || region.guest_address != self.owner.layout.firmware_base()
+            || region.bytes as u64 != self.owner.layout.firmware_bytes() {
+            return Err(KvmError::InvalidMapping);
+        }
+        memory.read(address, page)
+    }
 }
 
 impl PreparedKvmFirmware {
@@ -1296,10 +1331,26 @@ impl PreparedKvmFirmware {
         self.layout
     }
     pub fn run(&mut self) -> Result<VmExit, KvmError> {
-        self.backend.vcpu.run()
+        let first = matches!(self.stop, FirmwareProbeStop::BeforeRun);
+        self.stop = FirmwareProbeStop::Unavailable;
+        let exit = self.backend.vcpu.run()?;
+        if first {
+            self.stop = FirmwareProbeStop::First(exit);
+        }
+        Ok(exit)
     }
     pub fn snapshot(&self) -> Result<KvmVcpuSnapshot, KvmError> {
         self.backend.snapshot()
+    }
+
+    pub fn first_output_stop(&self) -> Result<FirmwareFirstStop<'_>, KvmError> {
+        let FirmwareProbeStop::First(exit @ VmExit::Io { write: true, .. }) = self.stop else {
+            return Err(KvmError::InvalidRegisterState);
+        };
+        if self.backend.vcpu_id != 0 || self.backend.secondary.is_some() || self.backend.mapping_poisoned {
+            return Err(KvmError::InvalidRegisterState);
+        }
+        Ok(FirmwareFirstStop { owner: self, exit, registers: self.snapshot()? })
     }
 }
 
@@ -2793,21 +2844,39 @@ mod tests {
 
     #[test]
     fn live_firmware_reset_vector_executes_when_kvm_is_available() {
-        let Ok(system) = KvmSystem::open() else {
-            return;
+        let system = match KvmSystem::open() {
+            Ok(system) => system,
+            Err(error) => {
+                assert!(mrml_runtime::environment_variable("MRML_REQUIRE_KVM_RESET_CONTROL").is_none(),
+                    "required disposable KVM control unavailable: {error:?}");
+                return;
+            }
         };
         let mut firmware = [0u8; 4096];
         firmware[4080..4085].copy_from_slice(&[0xb0, 0x5a, 0xe6, 0xe9, 0xf4]);
-        let mut guest = system.prepare_firmware_probe(&firmware).unwrap();
-        assert_eq!(
-            guest.run().unwrap(),
-            VmExit::Io {
-                port: 0xe9,
-                size: 1,
-                write: true,
-                value: 0x5a
-            }
-        );
+        let mut first = system.prepare_firmware_probe(&firmware).unwrap();
+        let mut other_image = firmware;
+        other_image[0] = 0xa5;
+        let mut other = system.prepare_firmware_probe(&other_image).unwrap();
+        let expected = VmExit::Io { port: 0xe9, size: 1, write: true, value: 0x5a };
+        assert!(first.first_output_stop().is_err());
+        assert_eq!(first.run().unwrap(), expected);
+        let stop = first.first_output_stop().unwrap();
+        assert!(other.first_output_stop().is_err());
+        assert_eq!(other.run().unwrap(), expected);
+        assert_eq!(stop.exit(), expected);
+        assert_eq!(stop.registers().code_selector(), 0xf000);
+        assert_eq!(stop.registers().page_table_root(), 0);
+        let mut page = [0; 4096];
+        stop.read_reset_page(&mut page).unwrap();
+        assert_eq!(page, firmware);
+        let other_stop = other.first_output_stop().unwrap();
+        other_stop.read_reset_page(&mut page).unwrap();
+        assert_eq!(page, other_image);
+        assert_eq!(first.run().unwrap(), VmExit::Halted);
+        assert!(first.first_output_stop().is_err());
+        other_stop.read_reset_page(&mut page).unwrap();
+        assert_eq!(page, other_image);
     }
 
     #[test]

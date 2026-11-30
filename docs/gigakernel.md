@@ -1142,3 +1142,28 @@ d80fdd44d5091eaa4eadc1c8ac43b98435f9cc75 and
 bad5d7e876011f91ce0fbb69f5d5f259fb6dcc7b. They depend on the firmware
 dispatcher and protected backing for a live VM. The comparison alone can
 be tested on public main without importing that dispatcher.
+
+#### Read-only KVM firmware first-stop collection
+
+PreparedKvmFirmware::first_output_stop borrows the specific monitor-owned
+firmware probe after its first successful KVM_RUN returns a PIO output.
+The borrow retains that VM and its sole BSP while the consumer reads the exit,
+register snapshot and fixed reset-vector page. Any further run attempt retires
+the observation before KVM is called, including an attempt that fails. The
+readback checks the owned, guest-read-only firmware mapping and its exact
+range. Neither PIO contents nor the saved RIP select the backing. An exit
+RIP can describe post-instruction state.
+
+The existing disposable reset-vector control uses OUT followed by HLT. Two
+VMs can produce the same exit while holding different page contents. The
+test checks the full page from each owner and rejects access before the first
+run and after a subsequent run. Set MRML_REQUIRE_KVM_RESET_CONTROL=1 with
+the Arch KVM package test to require the backend to be available.
+
+This observation is scoped to the firmware probe's first output exit and
+normal address space. It does not supply KernelEntryObservation to the
+release verifier. The measured transfer still needs an enrolled-loader
+dispatcher that owns the VM and BSP on the actual kernel-transfer exit,
+validates firmware/TPM and installed release evidence, and obtains the
+translated entry GPA and immutable two-bank backing during that same stop.
+The reference PE reconstruction and guest output cannot supply that readback.
