@@ -5,6 +5,9 @@
 //! and grants the driver only a SIGNAL capability for this route's endpoint.
 //! This adapter never grants hardware access or starts either VM.
 
+mod seat;
+pub use seat::KeyboardInputRoute;
+
 use crate::XhciRouteBinding;
 use mrml_kernel::{
     Capability, CapabilitySpace, ControlEvent, Endpoint, IsolationAdmissionTable, IsolationMode,
@@ -18,6 +21,7 @@ pub enum RouteError {
     Withdrawn,
     StreamGap,
     InvalidRecord,
+    InvalidReport(mrml_input_usb_keyboard::KeyboardError),
     Runtime(TaskRuntimeError),
 }
 
