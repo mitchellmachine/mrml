@@ -147,13 +147,113 @@ be sized. An unsized tuple field may appear only at the end. Implementations
 can use an unsized receiver while providing a sized associated type value.
 Explicitly `'static` references and raw pointers use their resolved target
 type and mutability for identity. Both are sized even when the target
-type is unsized.
-Trait type parameters have an implicit `Sized` requirement. Concrete defaults,
-supertrait arguments, and explicit or defaulted implementation arguments must
-satisfy it, including when a default resolves to the receiver. Matching a
-generic implementation also requires sized parameter bindings. This keeps a
-sized blanket implementation disjoint from implementations for unsized
-receivers when the two heads would otherwise overlap.
+type is unsized. Trait checking supports objects of local traits. An
+explicit `'static` bound can precede or follow the principal, and the
+principal can be parenthesized. A trailing `+` is accepted. Pointer and
+reference pointees with a top-level `+` require parentheses around the
+whole object type. A trait object can bind associated
+types declared by its principal or an unambiguous inherited trait with
+`Item = Type` arguments. Bindings participate in object identity by associated
+type regardless of source order. A successful object trait proof exposes the
+bound associated values for projection. Proofs of object traits with
+bindings also verify the inherited obligations, including projection
+equalities. Omitted bindings can come from inherited equalities to concrete
+types, including a parameter of the principal or an intermediate
+supertrait that resolves to a concrete type. An object can inherit
+separate values for the same associated type declaration from different
+instantiations of its owner trait. Every instantiation needs an inherited
+value when the binding name is ambiguous. Conflicting inferred values for
+the same instantiation are rejected. An associated declaration with
+`where Self: Sized` can be omitted from the object. An explicit binding
+still participates in type identity. Projecting that associated type
+requires a sized receiver. A matching implementation can repeat the
+receiver bound on its associated definition. This proves `Sized` for
+that definition without removing unsized receivers from the whole
+implementation. The definition cannot add a new receiver restriction.
+Local traits can declare abstract methods with simple parameter and
+result types. A method may declare its own type parameters with their
+implicit `Sized` bounds. Method-local lifetime parameters may precede
+type parameters and can appear on simple reference receivers,
+parameters, and results. A result reference with an elided lifetime
+uses the borrowed receiver or the sole input reference. Signature
+types can include `Self::Item` for an unambiguous
+associated type of the trait or a supertrait. A qualified spelling
+`<Self as Trait<...>>::Item` selects an exact declared trait or
+supertrait instantiation, with defaulted arguments resolved in the
+declaring scope. An associated type with a
+sized receiver requires that bound on the trait or method. A method
+with type parameters, with no receiver, or with a bare `Self` type
+outside its receiver prevents object use unless it requires
+`Self: Sized`. A declaration-only object alias can still name the type.
+Unit-returning methods can provide a default body containing empty
+statements or unit expressions. Integer-returning methods can provide
+a final integer literal, including unary negation, checked against the
+declared result type. Implementations can omit those methods and must
+supply required methods. Other method bodies, calls, and runtime
+dispatch remain pending.
+Direct object types may use concrete arguments to a generic principal and
+omit arguments with concrete or earlier-parameter defaults. Defaults resolve
+in the declaring scope. An argument defaulting to `Self` must be explicit.
+Objects are unsized and use the resolved principal and complete argument
+list for identity. Their principal and inherited traits supply implicit
+proofs without a source implementation. A required argument's `Sized` bound
+participates in its trait proof. Open object arguments remain pending.
+A non-generic principal may inherit parameterized traits with concrete
+arguments. These proofs preserve argument identity through defaults and
+transitive supertraits or `where Self` bounds. A trait that inherits a trait
+using its own `Self` as an argument cannot be used as an object.
+Inherited type arguments can include other closed trait objects and the
+supported structural types that contain them. A cycle through an inherited
+object argument is rejected. Proving an object trait also proves its bounds
+on other types with the actual object substituted for `Self`. An inherited
+bound on another type that names `Self` as a trait argument prevents object use.
+An associated type equality can require the object type itself. A failed
+equality prevents the corresponding proof and still permits naming the type
+or proving an independent trait.
+Local type aliases can name these object types or references and raw pointers
+to them in trait checking, including objects with explicit or defaulted
+arguments. An alias declaration resolves the principal, argument types, and
+required associated bindings. The trait's dyn compatibility is checked when
+the alias is used as a type. Explicit lifetime bounds on object pointees
+require parentheses.
+Trait declarations check the substituted type bounds required by their
+supertraits and inherited `where Self` predicates. An inherited bound on a
+type argument can be proved by a declared requirement, a matching
+implementation, or a normalized associated type equality.
+A trait type parameter has an implicit `Sized` bound that the declaration
+can relax with `?Sized` in its parameter list or `where` clause. An explicit
+bound on that parameter that resolves to Rust's `Sized` requires a sized
+argument even if the declaration also spells `?Sized`. A default that refers
+to `Self` or an earlier parameter is checked after substitution. This applies
+within supertrait, `where`, and associated projection bounds. When a trait
+passes its own `Self` to a sized type parameter, the declaration must establish
+a sized receiver. Concrete defaults resolve in the trait that declares them.
+An implementation can also relax a parameter with `T: ?Sized`. An explicit
+bound that resolves to Rust's `Sized` requires a sized type, including when
+the same implementation parameter has a `?Sized` bound. Trait and implementation
+bounds can spell the marker `Sized`, `core::marker::Sized`, or
+`::core::marker::Sized`. Relative paths are resolved in the declaration scope,
+including shadowing of `core` by a local type or generic parameter. A
+positive parameter, receiver, associated type, or function predicate bound
+can refer to a bare, aliased, or grouped `core::marker::Sized` import, including
+through local import chains. The binding is a trait in the type namespace.
+Relaxed bounds on trait parameters, implementation parameters, and associated
+types can also refer to the marker through an imported alias. A local trait
+named `Sized` resolves as an ordinary trait. Functions and traits check
+concrete `where Type: Sized` predicates against the resolved type, including
+aliases and reference or pointer types. Sized parameters
+keep a blanket implementation disjoint from implementations for unsized
+receivers when their heads would otherwise overlap. Associated types are sized
+by default and can relax that bound with `type Item: ?Sized;`. An explicit
+`Sized` bound on the associated type requires a sized value in the declaration
+scope, including when it appears alongside `?Sized`. A trait can require a
+sized receiver through `trait Marker: Sized` or `where Self: Sized`. This
+requirement follows local supertraits and bounds on `Self`. A parameter bound
+by a trait with that requirement is sized when checking trait arguments and
+associated values.
+A projection equality with a sized associated type can rule out an unsized
+concrete binding when selecting an implementation. Concrete associated type normalization checks
+the selected implementation's trait and projection predicates.
 An explicit concrete associated type
 projection must resolve during implementation admission, including in generic
 or conditional implementations with no function uses. For a parameter-dependent

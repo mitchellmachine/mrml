@@ -243,11 +243,47 @@ pub struct CompileError {
 impl CompileError {
     pub const fn message(&self) -> &'static str {
         match self.kind {
+            CompileErrorKind::Parse(ParseErrorKind::TooManyTraitMethods) => {
+                "too many methods in this trait declaration"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateTraitMethod) => {
+                "a method with this name is already declared in this trait"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateMethodGenericParameter) => {
+                "this generic parameter is already declared in the method or its trait"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidMethodLifetimeParameter) => {
+                "this lifetime name cannot be declared as a parameter"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::MethodLifetimeParameterAfterType) => {
+                "declare method lifetime parameters before type parameters"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnknownMethodLifetime) => {
+                "this lifetime is not declared in the method signature"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::MethodResultLifetimeRequired) => {
+                "give the result reference a lifetime because it cannot be inferred from these inputs"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitDefaultBody) => {
+                "the supported default method body contains unit expressions or a final integer literal"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateDefaultMethodParameter) => {
+                "this parameter name is already bound in the default method"
+            }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedScalarTypeAlias) => {
                 "expected a simple type alias with a non-primitive name"
             }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedAssociatedTypeBound) => {
+                "expected Sized or ?Sized for this associated type bound"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitPath) => {
+                "expected a local trait or a supported core::marker::Sized path"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedRelaxedTraitBound) => {
+                "only Rust's implicit Sized bound can be relaxed, once"
+            }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
-                "expected a local alias, a supported `core::primitive` import, or a `core::mem` layout import"
+                "expected a local alias or a supported `core::primitive`, `core::mem`, or `core::marker::Sized` import"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedUseSeparator) => {
                 "expected `,` or `}` after an import alias"
@@ -424,11 +460,123 @@ impl CompileError {
                 "scalar const call argument type does not match the parameter"
             }
             CompileErrorKind::Semantic(_) => "semantic analysis failed",
+            CompileErrorKind::TraitDeclaration(
+                crate::SourceTraitDeclarationError::ShadowedAssociatedSizedBound(_),
+            ) => "this Sized name does not resolve to Rust's implicit trait bound",
+            CompileErrorKind::TraitDeclaration(
+                crate::SourceTraitDeclarationError::UnsupportedMethodReceiverBound(_),
+            ) => "the supported method receiver bound is Self: Sized",
+            CompileErrorKind::TraitDeclaration(
+                crate::SourceTraitDeclarationError::UnsupportedAssociatedReceiverBound(_),
+            )
+            | CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedAssociatedReceiverBound,
+                ..
+            }) => "the supported associated type receiver bound is Self: Sized",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::StricterAssociatedReceiverBound,
+                ..
+            }) => "this associated type implementation adds a Sized bound absent from its trait declaration",
+            CompileErrorKind::TraitDeclaration(
+                crate::SourceTraitDeclarationError::UnsizedAssociatedReceiver(_),
+            )
+            | CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedAssociatedReceiver,
+                ..
+            }) => "this associated type requires a sized receiver",
+            CompileErrorKind::TraitDeclaration(
+                crate::SourceTraitDeclarationError::ShadowedCoreMarkerImport(_),
+            ) => "this relative core::marker import requires the external core crate",
             CompileErrorKind::TraitDeclaration(_) => "trait declaration admission failed",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitUsedAsConcreteType,
                 ..
             }) => "a trait name cannot stand alone as a concrete type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnknownTraitObjectPrincipal,
+                ..
+            }) => "unknown local trait in this trait object type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TypeParameterTraitObjectPrincipal,
+                ..
+            }) => "a type parameter cannot be the principal trait of a trait object",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitObjectRequiresSized,
+                ..
+            }) => "a trait that requires Sized cannot be used as a trait object",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitObjectIncompatibleMethod,
+                ..
+            }) => "a method on this trait or a supertrait prevents use as a trait object",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedMethodProjectionTraitBound,
+                ..
+            }) => "this qualified associated type requires a matching declared trait or supertrait bound",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::MissingRequiredTraitMethod,
+                ..
+            }) => "this trait implementation is missing a required method",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::NoopDefaultMethodRequiresUnitResult,
+                ..
+            }) => "this default body produces unit and requires a unit result type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::IntegerDefaultMethodRequiresIntegerResult,
+                ..
+            }) => "this integer default requires an integer result type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral,
+                ..
+            }) => "this integer literal does not match the default method's result type or range",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::WrongTraitObjectArgumentCount,
+                ..
+            }) => "this trait object has the wrong number of type arguments",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::MissingSelfDependentTraitObjectArgument,
+                ..
+            }) => "specify the type argument whose default is Self for this trait object",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::OpenTraitObjectArgument,
+                ..
+            }) => "trait object arguments currently require concrete types",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitObjectSelfArgument,
+                ..
+            }) => "a trait object cannot inherit a trait that uses its Self as a type argument",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::CyclicTraitObjectArgument,
+                ..
+            }) => "a cycle in inherited trait object type arguments prevents this type from being resolved",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitObjectSelfInOtherBound,
+                ..
+            }) => "the trait mentions its Self as a type argument in a bound on another type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind:
+                    crate::SourceTraitImplementationErrorKind::MissingTraitObjectAssociatedBindings,
+                ..
+            }) => "this trait object requires associated type bindings",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnknownTraitObjectAssociatedBinding,
+                ..
+            }) => "the trait object has no associated type with this name",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::AmbiguousTraitObjectAssociatedBinding,
+                ..
+            }) => "more than one associated type matches this trait object binding",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::ConflictingImplicitTraitObjectAssociatedBinding,
+                ..
+            }) => "inherited bounds specify different types for the same object binding",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::DuplicateTraitObjectAssociatedBinding,
+                ..
+            }) => "this trait object binds the same associated type more than once",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::RedundantTraitObjectImplementation,
+                ..
+            }) => "the trait object already implements this trait",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsizedTupleField,
                 ..
@@ -446,6 +594,22 @@ impl CompileError {
                 ..
             }) => "trait type argument must be sized",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedTraitReceiver,
+                ..
+            }) => "this trait requires a sized receiver type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedSizedBound,
+                ..
+            })
+            | CompileErrorKind::TraitObligation(SourceTraitObligationError {
+                kind: crate::SourceTraitObligationErrorKind::UnsatisfiedSizedBound,
+                ..
+            }) => "type in this bound must be sized",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::ShadowedSizedRelaxation,
+                ..
+            }) => "this Sized name does not resolve to Rust's implicit trait bound",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnknownTrait,
                 ..
             }) => "unknown trait in implementation",
@@ -460,7 +624,7 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnknownAssociatedType,
                 ..
-            }) => "unknown associated type in implementation",
+            }) => "unknown associated type",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::ConcreteWherePredicate(_),
                 ..
@@ -473,6 +637,10 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
                 ..
             }) => "could not prove the trait declaration bounds for this implementation",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsatisfiedInheritedDeclarationRequirement,
+                ..
+            }) => "this declaration needs a bound that satisfies its inherited trait requirements",
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
             CompileErrorKind::TraitObligation(_) => "trait obligation proof failed",
             CompileErrorKind::FunctionNotFound => "requested function was not found",
@@ -591,7 +759,14 @@ pub fn compile_source_function_with_symbol<
     let traits =
         SourceTraitDeclarationTable::from_module(&module).map_err(|error| CompileError {
             kind: CompileErrorKind::TraitDeclaration(error),
-            span: None,
+            span: match error {
+                crate::SourceTraitDeclarationError::ShadowedAssociatedSizedBound(span)
+                | crate::SourceTraitDeclarationError::UnsupportedAssociatedReceiverBound(span)
+                | crate::SourceTraitDeclarationError::UnsupportedMethodReceiverBound(span)
+                | crate::SourceTraitDeclarationError::UnsizedAssociatedReceiver(span)
+                | crate::SourceTraitDeclarationError::ShadowedCoreMarkerImport(span) => Some(span),
+                _ => None,
+            },
         })?;
     let resolve_length = |text: &str| {
         crate::semantics::resolve_array_length(
@@ -2520,7 +2695,7 @@ mod tests {
     #[test]
     fn proves_self_source_supertrait_arguments_before_codegen() {
         let source = concat!(
-            "trait Parent<T> {} trait Child: Parent<Self> {} ",
+            "trait Parent<T: ?Sized> {} trait Child: Parent<Self> {} ",
             "impl<T> Parent<T> for T {} impl Child for u32 {} ",
             "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> u64 { 42 }"
         );

@@ -33,6 +33,64 @@ mod tests {
     }
 
     #[test]
+    fn trait_object_bound_spelling_preserves_arguments_and_bindings() {
+        for source in [
+            "dyn 'static + Named<u8, Item = u16>",
+            "dyn (Named<u8, Item = u16>) + 'static",
+            "dyn Named<u8, Item = u16> + 'static +",
+        ] {
+            let object = trait_object_type(source).unwrap();
+            assert_eq!(object.principal, "Named");
+            assert_eq!(object.arguments()[0].unwrap().text, "u8");
+            let binding = object.bindings()[0].unwrap();
+            assert_eq!(binding.name, "Item");
+            assert_eq!(binding.ty.text, "u16");
+        }
+        assert!(trait_object_type("dyn 'static + Named + 'static").is_none());
+        assert!(trait_object_type("dyn 'static").is_none());
+        assert!(trait_object_type("dyn Named + Other").is_none());
+    }
+
+    #[test]
+    fn trait_object_bound_separators_require_grouped_pointer_pointees() {
+        for source in ["dyn 'static + Named", "dyn Named + 'static", "dyn Named +"] {
+            assert!(trait_object_pointee_has_ambiguous_bounds(source));
+        }
+        assert!(trait_object_pointer_child("*const (dyn 'static + Named)").is_some());
+        assert!(trait_object_pointer_child("*const dyn 'static + Named").is_none());
+        assert!(trait_object_pointer_child("*const dyn Named +").is_none());
+        assert!(trait_object_pointer_child("*const dyn (Named)").is_some());
+    }
+
+    #[test]
+    fn method_signature_lifetimes_resolve_named_receivers_and_results() {
+        let source = "trait Gauge { fn read<'a>(self: &'a Self) -> &'a u8; }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let Some(Item::Trait(declaration)) = module.items()[0] else {
+            panic!("expected a trait");
+        };
+        let method = declaration.methods()[0].unwrap();
+        assert!(method.receiver);
+        assert!(method.generic_parameters().is_empty());
+        assert!(reference_type("&'a u8").is_none());
+
+        let source = "trait Gauge { fn read<'a>(&'a self) -> &'b u8; }";
+        let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::UnknownMethodLifetime);
+        assert_eq!(&source[error.span.start..error.span.end], "'b");
+    }
+
+    #[test]
+    fn method_result_lifetime_elision_requires_a_receiver_or_one_input_reference() {
+        let source = "trait Gauge { fn read(input: &u8) -> &u8 where Self: Sized; }";
+        Parser::new(source).parse_module::<1, 1>().unwrap();
+        let source = "trait Gauge { fn read(left: &u8, right: &u8) -> &u8 where Self: Sized; }";
+        let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::MethodResultLifetimeRequired);
+        assert_eq!(&source[error.span.start..error.span.end], "&");
+    }
+
+    #[test]
     fn leading_no_std_attributes_do_not_consume_item_capacity() {
         let source = "// crate header\n#![no_std]\n#![no_std]\nfn total() -> i32 { 42 }";
         let module = Parser::new(source).parse_module::<1, 0>().unwrap();
@@ -525,12 +583,12 @@ mod tests {
         let bound = Parser::new("trait Values { type Item: Copy; }")
             .parse_module::<2, 1>()
             .unwrap_err();
-        assert_eq!(bound.kind, ParseErrorKind::ExpectedSemicolon);
+        assert_eq!(bound.kind, ParseErrorKind::UnsupportedAssociatedTypeBound);
     }
 
     #[test]
     fn rejects_unsupported_trait_contents_and_attributes() {
-        let body = Parser::new("trait Value { fn value(); }")
+        let body = Parser::new("trait Value { const VALUE: u32; }")
             .parse_module::<2, 2>()
             .unwrap_err();
         assert_eq!(body.kind, ParseErrorKind::UnsupportedTraitBody);

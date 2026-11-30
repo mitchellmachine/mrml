@@ -447,6 +447,1676 @@ mod tests {
     }
 
     #[test]
+    fn trait_parameter_relaxation_preserves_other_parameter_requirements() {
+        for source in [
+            concat!(
+                "trait Gate<Arg: ?Sized = Self> {} impl Gate for str {} ",
+                "fn check() where str: Gate<str> {}",
+            ),
+            concat!(
+                "trait Gate<Arg> where Arg: ?Sized {} ",
+                "impl<T: ?Sized> Gate<T> for T {} fn check() where [u8]: Gate<[u8]> {}",
+            ),
+            concat!(
+                "trait Gate<First: ?Sized, Second = First> {} ",
+                "impl Gate<str, u16> for u8 {} fn check() where u8: Gate<str, u16> {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+
+        for (source, spelling) in [
+            (
+                "trait Gate<First: ?Sized, Second = First> {} impl Gate<str> for u8 {}",
+                "First",
+            ),
+            (
+                "trait Base<Arg> {} trait Gate<Arg: ?Sized>: Base<Arg> {}",
+                "Arg",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsizedTraitArgument
+            );
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
+    fn associated_type_relaxation_controls_values_and_projection_bounds() {
+        for source in [
+            concat!(
+                "trait View { type Item: ?Sized; } ",
+                "impl<T: ?Sized> View for T { type Item = T; } ",
+                "fn check() where str: View<Item = str>, [u8]: View<Item = [u8]> {}",
+            ),
+            concat!(
+                "trait View { type Item: ?Sized; } trait Forward { type Out: ?Sized; } ",
+                "impl<T: ?Sized + View> Forward for T { type Out = <T as View>::Item; }",
+            ),
+            concat!(
+                "trait View { type Item: ?Sized; } impl View for u8 { type Item = u16; } ",
+                "trait Forward { type Out; } ",
+                "impl<T: View<Item = u16>> Forward for T { type Out = <T as View>::Item; } ",
+                "fn check() where u8: Forward<Out = u16> {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+
+        let source = concat!(
+            "trait View { type Item: ?Sized; } trait Forward { type Out; } ",
+            "impl<T: View> Forward for T { type Out = <T as View>::Item; }",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsizedAssociatedType
+        );
+        assert_eq!(
+            &source[error.span.start..error.span.end],
+            "<T as View>::Item"
+        );
+    }
+
+    #[test]
+    fn where_relaxed_sized_targets_only_bare_impl_parameters() {
+        let source = concat!(
+            "trait Gate<Arg> {} impl<A, B> Gate<A> for B where B: ?Sized {} ",
+            "fn check() where str: Gate<u8>, [u8]: Gate<u16> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        for source in [
+            "trait Gate {} impl<T> Gate for T where (T): ?Sized {}",
+            "trait Gate {} impl<T> Gate for T where Self: ?Sized {}",
+            "trait Gate {} impl Gate for str where str: ?Sized {}",
+            "trait Gate {} impl<T: ?Sized> Gate for T where T: ?Sized {}",
+        ] {
+            let error = Parser::new(source).parse_module::<2, 1>().unwrap_err();
+            assert_eq!(
+                error.kind,
+                crate::ParseErrorKind::UnsupportedRelaxedTraitBound
+            );
+        }
+    }
+
+    #[test]
+    fn trait_object_aliases_keep_identity_and_defining_scope() {
+        let source = concat!(
+            "trait Marker {} type Erased = dyn Marker; type Pointer = *const Erased; ",
+            "trait Check<T> {} impl<Marker> Check<Marker> for Pointer {} ",
+            "fn check() where *const dyn Marker: Check<u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("Pointer").unwrap().id,
+            implementations.get_type("*const dyn Marker").unwrap().id
+        );
+        assert_eq!(
+            implementations.get_type("Erased").unwrap().id,
+            implementations.get_type("dyn Marker").unwrap().id
+        );
+    }
+
+    #[test]
+    fn trait_object_aliases_check_bindings_at_declaration_and_sized_at_use() {
+        let source = concat!(
+            "trait Marker: Sized { type Item; } ",
+            "type Erased = dyn Marker; type Reference = &'static Erased;",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = concat!(
+            "trait Marker: Sized {} type Erased = dyn Marker; ",
+            "trait Check {} impl Check for Erased {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitObjectRequiresSized
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Erased");
+
+        let source = concat!(
+            "trait Base { type Item; } trait Marker: Sized + Base {} ",
+            "type Erased = dyn Marker;",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::MissingTraitObjectAssociatedBindings
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "dyn Marker");
+    }
+
+    #[test]
+    fn local_trait_objects_share_principal_identity_and_implicit_proofs() {
+        let source = concat!(
+            "trait Base {} trait Marker: Base {} use self::Marker as Local; ",
+            "trait Check {} impl<T: ?Sized + Marker> Check for T {} ",
+            "fn check() where dyn Local: Marker + Base + Check, dyn Marker + 'static: Check {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let local = implementations.get_type("dyn Local").unwrap();
+        assert_eq!(implementations.get_type("dyn Marker").unwrap().id, local.id);
+        assert_eq!(
+            implementations.get_type("dyn Marker + 'static").unwrap().id,
+            local.id
+        );
+        assert!(!implementations.type_is_sized(local.id));
+    }
+
+    #[test]
+    fn local_trait_object_errors_preserve_ordinary_rust_requirements() {
+        let source = "trait Left: Right {} trait Right where Self: Left {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        assert_eq!(
+            SourceTraitDeclarationTable::from_module(&module).unwrap_err(),
+            SourceTraitDeclarationError::CyclicSupertrait
+        );
+
+        for (source, kind, spelling) in [
+            (
+                "trait Marker: Sized {} trait Check {} impl Check for dyn Marker {}",
+                SourceTraitImplementationErrorKind::TraitObjectRequiresSized,
+                "dyn Marker",
+            ),
+            (
+                "trait Marker { type Item; } trait Check {} impl Check for dyn Marker {}",
+                SourceTraitImplementationErrorKind::MissingTraitObjectAssociatedBindings,
+                "dyn Marker",
+            ),
+            (
+                "trait Base {} trait Marker: Base {} impl Base for dyn Marker {}",
+                SourceTraitImplementationErrorKind::RedundantTraitObjectImplementation,
+                "Base",
+            ),
+            (
+                "trait Marker {} trait Check<T> {} impl<Marker> Check<Marker> for &'static dyn Marker {}",
+                SourceTraitImplementationErrorKind::TypeParameterTraitObjectPrincipal,
+                "&'static dyn Marker",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
+    fn trait_object_proofs_preserve_concrete_inherited_arguments() {
+        let source = concat!(
+            "trait Root<T> {} trait Base<T, U = T> where Self: Root<U> {} ",
+            "trait Marker: Base<u8> + Base<u16> {} type Erased = dyn Marker; ",
+            "trait Check {} impl<T: ?Sized + Root<u16>> Check for T {} ",
+            "fn check() where Erased: Root<u8> + Root<u16> + Base<u16, u16> + Check {}",
+        );
+        let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("Erased: Root<u8>", "Erased: Root<u32>");
+        let module = Parser::new(&source).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+        assert_eq!(&source[error.span.start..error.span.end], "Root");
+    }
+
+    #[test]
+    fn object_bindings_use_concrete_inherited_equalities_and_principal_arguments() {
+        let source = concat!(
+            "trait Left { type First; } trait Right { type Second; } ",
+            "trait Marker<T>: Left<First = T> + Right<Second = u16> {} ",
+            "type Erased = dyn Marker<u8>; ",
+            "fn check() where Erased: Left<First = u8> + Right<Second = u16>, ",
+            "dyn Marker<u8, First = u8, Second = u16>: Marker<u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("Erased").unwrap().id,
+            implementations
+                .get_type("dyn Marker<u8, First = u8, Second = u16>")
+                .unwrap()
+                .id
+        );
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn object_bindings_reject_conflicting_implicit_equalities() {
+        let source = concat!(
+            "trait Supply { type Item; } trait Left: Supply<Item = u8> {} ",
+            "trait Right: Supply<Item = u16> {} trait Marker: Left + Right {} ",
+            "type Erased = dyn Marker;",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::ConflictingImplicitTraitObjectAssociatedBinding
+        );
+    }
+
+    #[test]
+    fn object_bindings_substitute_intermediate_supertrait_parameters() {
+        let source = concat!(
+            "fn check() where Erased: Supply<u16, Item = u16>, ",
+            "dyn Marker<Item = u16>: Marker {} ",
+            "type Erased = dyn Marker; type Word = u16; ",
+            "trait Supply<A> { type Item; } ",
+            "trait Middle<T> where Self: Supply<T, Item = T> {} ",
+            "trait Top<T = Word, U = T>: Middle<U> {} ",
+            "trait Marker where Self: Top {}",
+        );
+        let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("Erased").unwrap().id,
+            implementations
+                .get_type("dyn Marker<Item = u16>")
+                .unwrap()
+                .id
+        );
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn object_bindings_reject_disagreeing_supertrait_instantiations() {
+        let source = concat!(
+            "trait Supply { type Item; } trait Mid<T>: Supply<Item = T> {} ",
+            "trait Marker: Mid<u8> + Mid<u16> {} type Erased = dyn Marker;",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::ConflictingImplicitTraitObjectAssociatedBinding
+        );
+    }
+
+    #[test]
+    fn object_bindings_distinguish_instantiated_associated_type_owners() {
+        let source = concat!(
+            "trait Supply<T> { type Item; } ",
+            "trait Mid<T> where Self: Supply<T, Item = T> {} ",
+            "trait Marker: Mid<u8> + Mid<u16> {} type Erased = dyn Marker; ",
+            "fn check() where Erased: Supply<u8, Item = u8> + Supply<u16, Item = u16> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("Erased").unwrap().id,
+            implementations.get_type("dyn Marker").unwrap().id
+        );
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("Supply<u16, Item = u16>", "Supply<u16, Item = u8>");
+        let module = Parser::new(&source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitObligationErrorKind::ProjectionMismatch
+        );
+    }
+
+    #[test]
+    fn omitted_object_associated_bindings_cover_every_instantiated_owner() {
+        let source = concat!(
+            "trait Supply<T> { type Item; } ",
+            "trait Marker: Supply<u8, Item = u16> + Supply<u16> {} ",
+            "type Erased = dyn Marker;",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::MissingTraitObjectAssociatedBindings
+        );
+    }
+
+    #[test]
+    fn sized_associated_receivers_are_omittable_but_remain_distinct_type_bindings() {
+        let source = concat!(
+            "use core::marker::Sized as Finite; ",
+            "trait Named { type Hidden where Self: Finite; type Visible; } ",
+            "type A = dyn Named<Visible = u8>; ",
+            "type B = dyn Named<Visible = u8, Hidden = str>; ",
+            "impl Named for u32 { type Hidden = u16; type Visible = u8; } ",
+            "fn check() where A: Named<Visible = u8>, B: Named<Visible = u8>, ",
+            "u32: Named<Visible = u8, Hidden = u16> {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert_ne!(
+            implementations.get_type("A").unwrap().id,
+            implementations.get_type("B").unwrap().id
+        );
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn sized_associated_receiver_cannot_be_projected_on_an_object() {
+        let source = concat!(
+            "trait Named { type Hidden where Self: Sized; } ",
+            "type Erased = dyn Named<Hidden = u8>; ",
+            "fn check() where Erased: Named<Hidden = u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitObligationErrorKind::UnsatisfiedSizedBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Erased");
+    }
+
+    #[test]
+    fn associated_implementation_receiver_bound_refines_only_its_definition() {
+        let source = concat!(
+            "trait Named { type Entry where Self: Sized; } ",
+            "impl<T: ?Sized> Named for T { type Entry = Self where Self: Sized; } ",
+            "fn check() where str: Named, u16: Named<Entry = u16> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("str: Named,", "str: Named<Entry = str>,");
+        let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitObligationErrorKind::UnsatisfiedSizedBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "str");
+    }
+
+    #[test]
+    fn associated_implementation_cannot_strengthen_its_receiver_bound() {
+        let source = concat!(
+            "trait Named { type Entry; } ",
+            "impl<T: ?Sized> Named for T { type Entry = u8 where Self: Sized; }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::StricterAssociatedReceiverBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Sized");
+    }
+
+    #[test]
+    fn abstract_trait_methods_check_the_object_and_supertrait_signatures() {
+        let source = concat!(
+            "trait Gauge { fn read(&self, channel: u8) -> u32; ",
+            "fn make() -> u32 where Self: Sized; } ",
+            "trait Readable: Gauge {} type Erased = dyn Readable; ",
+            "fn check() where Erased: Gauge {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("read(&self, channel", "read(channel");
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitObjectIncompatibleMethod
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Erased");
+    }
+
+    #[test]
+    fn abstract_trait_method_keeps_empty_implementations_incomplete() {
+        let source = "trait Gauge { fn sample(&mut self); } impl Gauge for u8 {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::MissingRequiredTraitMethod
+        );
+    }
+
+    #[test]
+    fn abstract_trait_method_types_resolve_own_and_inherited_associated_members() {
+        let source = concat!(
+            "trait Base<T> { type Entry; } ",
+            "trait Gauge: Base<u8, Entry = u16> { type Flag; ",
+            "fn read(&self) -> &Self::Entry; fn set(&mut self, flag: Self::Flag); } ",
+            "fn check() where dyn Gauge<Flag = bool>: Gauge<Flag = bool> + Base<u8, Entry = u16> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("Self::Entry", "Self::Missing");
+        let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnknownAssociatedType
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Missing");
+    }
+
+    #[test]
+    fn abstract_trait_method_associated_types_preserve_instantiation_ambiguity() {
+        let source = concat!(
+            "trait Base<T> { type Entry; } ",
+            "trait Gauge: Base<u8> + Base<u16> { fn read(&self) -> Self::Entry; }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::AmbiguousAssociatedTypeProjection
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Entry");
+    }
+
+    #[test]
+    fn qualified_method_associated_types_select_the_exact_trait_instantiation() {
+        let source = concat!(
+            "trait Base<T> { type Entry; } ",
+            "trait Gauge: Base<u8, Entry = u16> + Base<u16, Entry = u32> { ",
+            "fn read(&self) -> <Self as Base<u16>>::Entry; } ",
+            "fn check() where dyn Gauge: Gauge + Base<u16, Entry = u32> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("<Self as Base<u16>>", "<Self as Base<u32>>");
+        let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedMethodProjectionTraitBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Base");
+    }
+
+    #[test]
+    fn qualified_method_associated_types_use_the_declaring_trait_arguments() {
+        let source = concat!(
+            "trait Base<T = u16> { type Entry; } ",
+            "trait Gauge<T>: Base<T> { type Other; ",
+            "fn read(&self) -> <Self as Base<T>>::Entry; ",
+            "fn state(&self) -> <Self as Gauge<T>>::Other; } ",
+            "fn check() where dyn Gauge<u16, Entry = u8, Other = bool>: ",
+            "Base<u16, Entry = u8> + Gauge<u16, Other = bool> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn abstract_method_type_parameters_resolve_only_in_their_signature() {
+        let source = concat!(
+            "trait Gauge<T> { type Entry; ",
+            "fn read<U>(&self, left: T, right: &U) -> Self::Entry where Self: Sized; } ",
+            "fn check() where dyn Gauge<u16, Entry = u8>: Gauge<u16, Entry = u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace(" where Self: Sized;", ";");
+        let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitObjectIncompatibleMethod
+        );
+    }
+
+    #[test]
+    fn abstract_method_type_parameter_shadows_the_sized_marker() {
+        let source = "trait Gauge { fn read<Sized>(&self) where Self: Sized; }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let error = SourceTraitDeclarationTable::from_module(&module).unwrap_err();
+        let SourceTraitDeclarationError::UnsupportedMethodReceiverBound(span) = error else {
+            panic!("expected an unresolved receiver marker");
+        };
+        assert_eq!(&source[span.start..span.end], "Sized");
+    }
+
+    #[test]
+    fn default_unit_methods_can_be_omitted_from_an_implementation() {
+        let source = concat!(
+            "type Unit = (); ",
+            "trait Gauge { fn reset(&mut self) -> Unit { ; (); } } ",
+            "impl Gauge for u16 {} fn check() where u16: Gauge, dyn Gauge: Gauge {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("-> Unit", "-> u8");
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::NoopDefaultMethodRequiresUnitResult
+        );
+    }
+
+    #[test]
+    fn unit_defaults_do_not_satisfy_other_required_methods() {
+        let source = concat!(
+            "trait Gauge { fn reset(&self) {} fn read(&self) -> u8; } ",
+            "impl Gauge for u16 {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::MissingRequiredTraitMethod
+        );
+    }
+
+    #[test]
+    fn integer_method_defaults_respect_context_and_signed_minima() {
+        let source = concat!(
+            "type Count = i8; ",
+            "trait Gauge { fn read(&self) -> Count { -128 } } ",
+            "impl Gauge for u16 {} fn check() where u16: Gauge, dyn Gauge: Gauge {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("-128", "-129");
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "-129");
+    }
+
+    #[test]
+    fn integer_method_defaults_reject_suffix_and_result_type_mismatches() {
+        for (source, expected) in [
+            (
+                "trait Gauge { fn read(&self) -> u8 { 42u16 } }",
+                SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral,
+            ),
+            (
+                "trait Gauge { fn read(&self) -> bool { 42 } }",
+                SourceTraitImplementationErrorKind::IntegerDefaultMethodRequiresIntegerResult,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, expected);
+        }
+    }
+
+    #[test]
+    fn trait_object_bindings_resolve_parameterized_inherited_associated_types() {
+        let source = concat!(
+            "trait Supply<T> { type Item; } trait Middle<T> where Self: Supply<T> {} ",
+            "trait Marker: Middle<u16> {} type Erased = dyn Marker<Item = u8>; ",
+            "fn check() where Erased: Supply<u16, Item = u8> + Marker {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_object_bindings_reject_ambiguous_ancestors_and_unfulfilled_inherited_proofs() {
+        let source = concat!(
+            "trait Supply<T> { type Item; } trait Marker: Supply<u8> + Supply<u16> {} ",
+            "type Erased = dyn Marker<Item = u8>;",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::AmbiguousTraitObjectAssociatedBinding
+        );
+
+        let source = concat!(
+            "trait Supply { type Item; } trait Marker: Supply<Item = u8> {} ",
+            "fn check() where dyn Marker<Item = u16>: Marker {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+    }
+
+    #[test]
+    fn local_trait_object_associated_bindings_have_canonical_identity_and_projections() {
+        let source = concat!(
+            "trait Supply<T> { type First; type Second: ?Sized; } ",
+            "type Erased = dyn Supply<u8, First = u16, Second = str>; ",
+            "fn check() where Erased: Supply<u8, First = u16, Second = str>, ",
+            "dyn Supply<u8, Second = str, First = u16>: Supply<u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("Erased").unwrap().id,
+            implementations
+                .get_type("dyn Supply<u8, Second = str, First = u16>")
+                .unwrap()
+                .id,
+        );
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace(
+            "Erased: Supply<u8, First = u16",
+            "Erased: Supply<u8, First = u32",
+        );
+        let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitObligationErrorKind::ProjectionMismatch
+        );
+    }
+
+    #[test]
+    fn local_trait_object_associated_bindings_require_unique_known_complete_names() {
+        for (source, kind) in [
+            (
+                "trait Supply { type Item; } type Erased = dyn Supply;",
+                SourceTraitImplementationErrorKind::MissingTraitObjectAssociatedBindings,
+            ),
+            (
+                "trait Supply { type Item; } type Erased = dyn Supply<Other = u8>;",
+                SourceTraitImplementationErrorKind::UnknownTraitObjectAssociatedBinding,
+            ),
+            (
+                "trait Supply { type Item; } type Erased = dyn Supply<Item = u8, Item = u8>;",
+                SourceTraitImplementationErrorKind::DuplicateTraitObjectAssociatedBinding,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+        }
+    }
+
+    #[test]
+    fn generic_trait_object_aliases_preserve_arguments_and_pointer_identity() {
+        let source = concat!(
+            "trait Marker<T = u8> {} type Defaulted = dyn Marker; ",
+            "type Pointer = *const (dyn Marker<u8> + 'static); ",
+            "trait Check {} impl Check for Pointer {} ",
+            "fn check() where Defaulted: Marker<u8>, *const dyn Marker<u8>: Check {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("Defaulted").unwrap().id,
+            implementations.get_type("dyn Marker<u8>").unwrap().id
+        );
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn generic_trait_object_aliases_defer_dyn_compatibility_until_use() {
+        let source = concat!(
+            "trait Leaf: Sized {} trait Marker<T: ?Sized> {} ",
+            "type Erased = dyn Marker<dyn Leaf>;",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let source = concat!(
+            "trait Leaf: Sized {} trait Marker<T: ?Sized> {} ",
+            "type Erased = dyn Marker<dyn Leaf>; ",
+            "trait Check {} impl Check for Erased {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitObjectRequiresSized
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Erased");
+    }
+
+    #[test]
+    fn trait_object_arguments_use_defaults_and_preserve_defining_scope() {
+        let source = concat!(
+            "type Value = u16; trait Leaf<T = Value> {} ",
+            "trait Marker<T: ?Sized = dyn Leaf, U: ?Sized = T> {} ",
+            "trait Check<T> {} impl<Value> Check<Value> for dyn Marker {} ",
+            "fn check() where dyn Marker<dyn Leaf<u16>, dyn Leaf<u16>>: Check<u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("dyn Marker").unwrap().id,
+            implementations
+                .get_type("dyn Marker<dyn Leaf<u16>, dyn Leaf<u16>>")
+                .unwrap()
+                .id,
+        );
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_object_arguments_reject_omitted_self_defaults() {
+        let source = concat!(
+            "trait Marker<T = u8, U: ?Sized = Self> {} ",
+            "fn check() where dyn Marker<u16>: Marker<u16, u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::MissingSelfDependentTraitObjectArgument
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "dyn Marker<u16>");
+    }
+
+    #[test]
+    fn generic_trait_object_types_preserve_explicit_concrete_arguments() {
+        let source = concat!(
+            "trait Root<T> {} trait Marker<T>: Root<T> {} trait Check {} ",
+            "impl Check for dyn Marker<u8> {} impl Check for dyn Marker<u16> {} ",
+            "fn check() where dyn Marker<u8>: Root<u8> + Check, ",
+            "dyn Marker<u16> + 'static: Root<u16> + Check {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        assert_ne!(
+            implementations.get_type("dyn Marker<u8>").unwrap().id,
+            implementations.get_type("dyn Marker<u16>").unwrap().id
+        );
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("Root<u16> + Check", "Root<u8> + Check");
+        let module = Parser::new(&source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+    }
+
+    #[test]
+    fn an_unsized_object_argument_can_be_named_but_cannot_prove_a_sized_requirement() {
+        let source = concat!(
+            "trait Marker<T> {} trait Check {} impl Check for dyn Marker<str> {} ",
+            "fn check() where dyn Marker<str>: Check {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace(": Check {}", ": Marker<str> {}");
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+    }
+
+    #[test]
+    fn trait_objects_prove_inherited_bounds_on_other_types() {
+        for source in [
+            concat!(
+                "trait Tag { type Out; } impl Tag for u8 { type Out = u16; } ",
+                "trait Parent<T, U = T> where U: Tag<Out = u16> {} ",
+                "trait Marker: Parent<u8> {} fn check() where dyn Marker: Parent<u8> {}",
+            ),
+            concat!(
+                "trait Tag { type Out: ?Sized; } impl Tag for u8 { type Out = dyn Marker; } ",
+                "trait Parent<T> where T: Tag<Out = Self> {} ",
+                "trait Marker: Parent<u8> where u8: Tag<Out = Self> {} ",
+                "fn check() where dyn Marker: Marker {}",
+            ),
+            concat!(
+                "trait Tag<R: ?Sized> {} impl<R: ?Sized> Tag<R> for u8 {} ",
+                "trait Parent<T> where T: Tag<Self> {} ",
+                "trait Marker: Parent<u8> {} type Erased = dyn Marker;",
+            ),
+            concat!(
+                "trait Tag { type Out: ?Sized; } impl Tag for u8 { type Out = u8; } ",
+                "trait Parent {} trait Marker: Parent where u8: Tag<Out = Self> {} ",
+                "trait Check {} impl Check for dyn Marker {} ",
+                "fn check() where dyn Marker: Parent + Check {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+    }
+
+    #[test]
+    fn trait_objects_reject_unprovable_bounds_on_other_types() {
+        let source = concat!(
+            "trait Tag<R: ?Sized> {} impl<R: ?Sized> Tag<R> for u8 {} ",
+            "trait Marker where u8: Tag<Self> {} fn check() where dyn Marker: Marker {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitObjectSelfInOtherBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "dyn Marker");
+
+        let source = concat!(
+            "trait Tag { type Out: ?Sized; } impl Tag for u8 { type Out = u8; } ",
+            "trait Parent<T> where T: Tag<Out = Self> {} ",
+            "trait Marker: Parent<u8> where u8: Tag<Out = Self> {} ",
+            "fn check() where dyn Marker: Parent<u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+        assert_eq!(&source[error.span.start..error.span.end], "Parent");
+    }
+
+    #[test]
+    fn trait_declarations_prove_substituted_inherited_requirements() {
+        for source in [
+            "trait Tag {} impl Tag for u8 {} trait Parent<T> where T: Tag {} trait Child: Parent<u8> {}",
+            "trait Tag {} trait Visible: Tag {} trait Parent<T, U = T> where U: Tag {} trait Child<T> where Self: Parent<T>, T: Visible {}",
+            "trait Out { type Value; } trait Parent<T> where T: Out<Value = u8> {} trait Child<T>: Parent<T> where T: Out<Value = u8> {}",
+            "trait Rel<R: ?Sized> {} trait Parent<T> where T: Rel<Self> {} trait Child<T>: Parent<T> where T: Rel<Self> {}",
+        ] {
+            let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+    }
+
+    #[test]
+    fn trait_declarations_reject_missing_or_mismatched_inherited_requirements() {
+        for source in [
+            "trait Tag {} trait Parent<T> where T: Tag {} trait Child: Parent<u8> {}",
+            "trait Tag {} trait Parent<T> where T: Tag {} trait Child<T>: Parent<T> {}",
+            "trait Tag {} trait Parent<T> where T: Tag {} trait Child<T> where Self: Parent<T> {}",
+            "trait Out { type Value; } trait Parent<T> where T: Out<Value = u8> {} trait Child<T>: Parent<T> where T: Out<Value = u16> {}",
+            "trait Rel<R: ?Sized> {} trait Parent<T> where T: Rel<Self> {} trait Child<T>: Parent<T> {}",
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsatisfiedInheritedDeclarationRequirement
+            );
+            assert_eq!(&source[error.span.start..error.span.end], "Child");
+        }
+    }
+
+    #[test]
+    fn inherited_trait_arguments_accept_acyclic_closed_object_types() {
+        let source = concat!(
+            "trait Item {} type Element = dyn Item; trait Base<T: ?Sized> {} ",
+            "trait Mid: Base<*const Element> {} trait View: Base<dyn Mid> {} ",
+            "fn check() where dyn Mid: Base<*const dyn Item>, dyn View: Base<dyn Mid> {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn inherited_trait_arguments_reject_object_type_cycles() {
+        for source in [
+            "trait Base<T: ?Sized> {} trait View: Base<dyn View> {}",
+            "trait Base<T> {} trait View: Base<*const dyn View> {}",
+            "trait Base<T: ?Sized> {} trait View where Self: Base<dyn View> {}",
+            "trait Base<T: ?Sized> {} trait Other: Base<dyn View> {} trait View: Base<dyn Other> {}",
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::CyclicTraitObjectArgument
+            );
+            assert!(source[error.span.start..error.span.end].contains("dyn "));
+        }
+    }
+
+    #[test]
+    fn trait_objects_reject_self_arguments_and_explicit_inherited_implementations() {
+        for (source, kind, label) in [
+            (
+                "trait Base<T: ?Sized> {} trait Marker: Base<Self> {} type Erased = dyn Marker;",
+                SourceTraitImplementationErrorKind::TraitObjectSelfArgument,
+                "dyn Marker",
+            ),
+            (
+                "trait Base<T: ?Sized = Self> {} trait Marker where Self: Base {} type Erased = dyn Marker;",
+                SourceTraitImplementationErrorKind::TraitObjectSelfArgument,
+                "dyn Marker",
+            ),
+            (
+                "trait Base<T> {} trait Marker: Base<u8> {} impl Base<u16> for dyn Marker {}",
+                SourceTraitImplementationErrorKind::RedundantTraitObjectImplementation,
+                "Base",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], label);
+        }
+    }
+
+    #[test]
+    fn associated_sized_requirements_resolve_imported_aliases() {
+        let source = concat!(
+            "trait Mark { type Item: Width + core::marker::Sized + ?Bound + crate::Bound; } ",
+            "use self::Width as Bound; use core::marker::Sized as Width; ",
+            "impl Mark for u8 { type Item = u32; } fn check() where u8: Mark<Item=u32> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("type Item = u32", "type Item = str");
+        let module = Parser::new(&source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsizedAssociatedType
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "str");
+    }
+
+    #[test]
+    fn associated_required_marker_aliases_check_every_name() {
+        let source = concat!(
+            "use core::marker::Sized as Width; ",
+            "trait Mark { type Item: Width + /* marker */ Sized + Missing; }",
+        );
+        let error = Parser::new(source).parse_module::<2, 1>().unwrap_err();
+        assert_eq!(
+            error.kind,
+            crate::ParseErrorKind::UnsupportedAssociatedTypeBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Missing");
+
+        let source = "use core::marker::Sized as Width; trait Mark<Width> { type Item: Width; }";
+        let error = Parser::new(source).parse_module::<2, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::TypeParameterUsedAsTrait);
+        assert_eq!(&source[error.span.start..error.span.end], "Width");
+    }
+
+    #[test]
+    fn imported_sized_aliases_relax_parameters_and_associated_values() {
+        for source in [
+            concat!(
+                "trait Mark<T: ?Width> {} use core::marker::Sized as Width; ",
+                "impl Mark<str> for u8 {} fn check() where u8: Mark<str> {}",
+            ),
+            concat!(
+                "use core::marker::Sized as Width; use self::Width as Bound; ",
+                "trait Mark {} impl<T> Mark for T where T: ?crate::Bound {} ",
+                "fn check() where str: Mark {}",
+            ),
+            concat!(
+                "trait Sized {} use core::marker::Sized as Width; ",
+                "trait Mark { type Item: ?Width; } ",
+                "impl Mark for u8 { type Item = str; } fn check() where u8: Mark<Item=str> {}",
+            ),
+            concat!(
+                "use core::marker::Sized as Width; trait Mark<Width: ?self::Width> {} ",
+                "impl Mark<str> for u8 {} fn check() where u8: Mark<str> {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+    }
+
+    #[test]
+    fn named_sized_relaxations_validate_marker_identity_and_scope() {
+        let unsupported = crate::ParseErrorKind::UnsupportedRelaxedTraitBound;
+        for (source, kind, bound) in [
+            ("trait Mark<T: ?Width> {}", unsupported, "Width"),
+            (
+                "trait Width {} trait Mark { type Item: ?Width; }",
+                unsupported,
+                "Width",
+            ),
+            (
+                "use core::marker::Sized as Width; trait Mark<Width: ?Width> {}",
+                crate::ParseErrorKind::TypeParameterUsedAsTrait,
+                "Width",
+            ),
+            (
+                "use core::marker::Sized as Width; trait Mark<T: ?Width + ?Sized> {}",
+                unsupported,
+                "Sized",
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<3, 1>().unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], bound);
+        }
+    }
+
+    #[test]
+    fn imported_sized_markers_resolve_through_local_aliases() {
+        for source in [
+            concat!(
+                "use core::marker::{Sized as Width}; use self::Width as Wide; ",
+                "use crate::Wide as Bound; trait Mark where Self: Bound {} ",
+                "impl Mark for u8 {} fn check() where u8: Mark {}",
+            ),
+            concat!(
+                "use core::marker::Sized as Width; ",
+                "trait Mark<Width: self::Width> {} impl Mark<u8> for u16 {} ",
+                "fn check() where u16: Mark<u8> {}",
+            ),
+            concat!(
+                "use core::marker::Sized as core; trait Mark: core {} ",
+                "impl Mark for u8 {} fn check() where u8: Mark {}",
+            ),
+            concat!(
+                "trait Sized {} struct core; use ::core::marker::Sized as Width; ",
+                "fn check() where u8: Width {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+    }
+
+    #[test]
+    fn relative_sized_imports_report_shadows_at_the_core_root() {
+        for source in [
+            "struct core; use core::marker::Sized as Width; trait Mark: Width {}",
+            concat!(
+                "use core::marker::Sized as core; ",
+                "use core::marker::Sized as Width; trait Mark: Width {}",
+            ),
+            "use core::marker::{Sized as core, Sized as Width}; trait Mark: Width {}",
+        ] {
+            let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+            let error = SourceTraitDeclarationTable::from_module(&module).unwrap_err();
+            let SourceTraitDeclarationError::ShadowedCoreMarkerImport(span) = error else {
+                panic!("expected a shadowed core import, got {error:?}");
+            };
+            assert_eq!(&source[span.start..span.end], "core");
+        }
+
+        let source = "use core::marker::Sized as Width; trait Mark: Width {} impl Mark for str {}";
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsizedTraitReceiver
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "str");
+    }
+
+    #[test]
+    fn concrete_sized_predicates_use_the_subject_type() {
+        for source in [
+            "fn check() where (): Sized, (u8, &'static str): Sized {}",
+            "fn check() where &'static str: ::core::marker::Sized {}",
+            "type Pointer = *const [u8]; fn check() where Pointer: Sized {}",
+            concat!(
+                "trait Base {} impl Base for u32 {} ",
+                "trait Mark where [u8; 3]: ::core::marker::Sized, Self: Base {} ",
+                "impl Mark for u32 {} fn check() where u32: Mark {}",
+            ),
+            "trait Sized {} impl Sized for str {} fn check() where str: Sized {}",
+        ] {
+            let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+    }
+
+    #[test]
+    fn unsized_concrete_predicates_report_the_subject_span() {
+        let source = "type Slice = [u8]; fn check() where Slice: core::marker::Sized {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitObligationErrorKind::UnsatisfiedSizedBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Slice");
+
+        let source = "trait Mark where (u8, str): ::core::marker::Sized {}";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedSizedBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "(u8, str)");
+    }
+
+    #[test]
+    fn qualified_sized_paths_resolve_positive_and_relaxed_bounds() {
+        for source in [
+            concat!(
+                "struct core; trait Sized {} trait Mark<T: ?::core::marker::Sized> {} ",
+                "impl Mark<str> for u8 {} fn check() where u8: Mark<str> {}",
+            ),
+            concat!(
+                "trait Mark { type Item: ?::core::marker::Sized; } ",
+                "impl Mark for u8 { type Item = str; } fn check() where u8: Mark<Item=str> {}",
+            ),
+            concat!(
+                "trait Mark { type Item; } ",
+                "impl<T: ?Sized> Mark for T where T: core::marker::Sized { type Item=T; } ",
+                "fn check() where u32: Mark<Item=u32> {}",
+            ),
+            concat!(
+                "trait Mark: core /* root */ :: r#marker :: r#Sized {} ",
+                "impl Mark for u8 {} fn check() where u8: Mark {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+    }
+
+    #[test]
+    fn qualified_sized_paths_preserve_shadowed_requirements() {
+        for (source, bound) in [
+            (
+                "trait Sized {} trait Mark { type Item: ?Sized + ::core::marker::Sized; }",
+                "?Sized",
+            ),
+            (
+                "struct core; trait Mark { type Item: Sized + core::marker::Sized; }",
+                "core::marker::Sized",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let error = SourceTraitDeclarationTable::from_module(&module).unwrap_err();
+            let SourceTraitDeclarationError::ShadowedAssociatedSizedBound(span) = error else {
+                panic!("expected shadowed marker path, got {error:?}");
+            };
+            assert_eq!(&source[span.start..span.end], bound);
+        }
+
+        let source = "struct core; trait Mark<T: ?core::marker::Sized> {}";
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::ShadowedSizedRelaxation
+        );
+        assert_eq!(
+            &source[error.span.start..error.span.end],
+            "?core::marker::Sized"
+        );
+
+        let source = "trait Mark<core: core::marker::Sized> {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        assert_eq!(
+            SourceTraitDeclarationTable::from_module(&module).unwrap_err(),
+            SourceTraitDeclarationError::UnknownRequirementTrait
+        );
+    }
+
+    #[test]
+    fn trait_declaration_arguments_check_sized_self_and_substituted_defaults() {
+        for (source, argument) in [
+            ("trait Target<T> {} trait Child: Target<Self> {}", "Self"),
+            (
+                "trait Target<T> {} trait Child where Self: Target<Self> {}",
+                "Self",
+            ),
+            ("trait Target<T = Self> {} trait Child: Target {}", "Target"),
+            (
+                "trait Target<T = Self> {} trait Child where Self: Target {}",
+                "Self",
+            ),
+            (
+                "trait Target<A: ?Sized, B = A> {} trait Child: Target<Self> {}",
+                "Self",
+            ),
+            (
+                "trait Target<A: ?Sized, B = A> {} trait Child<T: ?Sized> where Self: Target<T> {}",
+                "T",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsizedTraitArgument
+            );
+            assert_eq!(&source[error.span.start..error.span.end], argument);
+        }
+
+        for source in [
+            "trait Target<T = Self> {} trait Child: Target + Sized {}",
+            "trait Target<T> {} trait Base: Sized {} trait Child: Base + Target<Self> {}",
+            "trait Target<A: ?Sized, B = A> {} trait Child: Target<Self, u8> {}",
+            "trait Target<Arg = Self> {}",
+            "type Entry = u8; trait Target<A=Entry, B=A> {} trait Child<Entry: ?Sized>: Target {}",
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+    }
+
+    #[test]
+    fn sized_trait_receiver_requirements_follow_supertraits_and_self_predicates() {
+        let source = concat!(
+            "trait Top: Middle {} trait Middle where Self: Base {} trait Base: Sized {} ",
+            "impl Base for u8 {} impl Middle for u8 {} impl Top for u8 {} ",
+            "fn check() where u8: Top {}",
+        );
+        let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        for (source, receiver) in [
+            ("trait Base: Sized {} impl Base for str {}", "str"),
+            (
+                "trait Base where Self: Sized {} impl Base for [u8] {}",
+                "[u8]",
+            ),
+            ("trait Base: Sized {} impl<T: ?Sized> Base for T {}", "T"),
+            (
+                "trait Top: Middle {} trait Middle where Self: Base {} trait Base: Sized {} impl Top for str {}",
+                "str",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsizedTraitReceiver
+            );
+            assert_eq!(&source[error.span.start..error.span.end], receiver);
+        }
+    }
+
+    #[test]
+    fn sized_trait_bounds_refine_relaxed_parameters_and_respect_scope() {
+        for source in [
+            concat!(
+                "trait Base: Sized {} impl Base for u32 {} trait Gate<T> { type Item; } ",
+                "impl<T: ?Sized + Base> Gate<T> for T { type Item = T; } ",
+                "fn check() where u32: Gate<u32, Item=u32> {}",
+            ),
+            concat!(
+                "trait Base where Self: Sized {} impl Base for u32 {} trait Super<T> {} ",
+                "trait Gate<T: ?Sized + Base>: Super<T> {} ",
+                "impl Super<u32> for u8 {} impl Gate<u32> for u8 {} ",
+                "fn check() where u8: Gate<u32> {}",
+            ),
+            concat!(
+                "trait Sized {} impl Sized for str {} trait Gate: Sized {} ",
+                "impl Gate for str {} fn check() where str: Gate {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<7, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+    }
+
+    #[test]
+    fn explicit_sized_trait_parameter_bounds_refine_only_bound_parameters() {
+        for source in [
+            concat!(
+                "trait Mark<A: ?Sized + Sized, B: ?Sized> {} ",
+                "impl Mark<u32, str> for u8 {} fn check() where u8: Mark<u32, str> {}",
+            ),
+            concat!(
+                "trait Wants<T> {} trait Mark<T: ?Sized>: Wants<T> where (T): Sized {} ",
+                "impl Wants<u32> for u8 {} impl Mark<u32> for u8 {} ",
+                "fn check() where u8: Mark<u32> {}",
+            ),
+            concat!(
+                "trait Mark<A: ?Sized, B: ?Sized + Sized = A> {} ",
+                "impl Mark<u32> for u8 {} fn check() where u8: Mark<u32> {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+
+        for source in [
+            "trait Mark<A: ?Sized + Sized, B: ?Sized> {} impl Mark<str, u32> for u8 {}",
+            "trait Mark<A: ?Sized, B: ?Sized + Sized = A> {} impl Mark<str> for u8 {}",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsizedTraitArgument
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_sized_associated_bounds_resolve_in_the_declaration_scope() {
+        for source in [
+            "trait Mark { type Item: Sized; } impl Mark for u8 { type Item = u32; }",
+            "trait Mark { type Item: ?Sized + Sized; } impl Mark for u8 { type Item = u32; }",
+            "trait Mark { type Item: Sized + ?Sized; } impl Mark for u8 { type Item = u32; }",
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+
+            let source = source.replace("type Item = u32", "type Item = str");
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsizedAssociatedType
+            );
+            assert_eq!(&source[error.span.start..error.span.end], "str");
+        }
+
+        let source = "trait Sized {} trait Mark { type Item: Sized; }";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let error = SourceTraitDeclarationTable::from_module(&module).unwrap_err();
+        let SourceTraitDeclarationError::ShadowedAssociatedSizedBound(span) = error else {
+            panic!("expected shadowed Sized bound, got {error:?}");
+        };
+        assert_eq!(&source[span.start..span.end], "Sized");
+    }
+
+    #[test]
+    fn explicit_sized_impl_bounds_refine_relaxed_parameters() {
+        for source in [
+            concat!(
+                "trait Mark { type Item; } ",
+                "impl<T: ?Sized + Sized> Mark for T { type Item = T; } ",
+                "fn check() where u32: Mark<Item = u32> {}",
+            ),
+            concat!(
+                "trait Mark {} impl<T: Sized + ?Sized> Mark for T {} ",
+                "impl Mark for str {} fn check() where str: Mark {}",
+            ),
+            concat!(
+                "trait Mark {} impl<T: ?Sized> Mark for T where (T): r#Sized {} ",
+                "impl Mark for [u8] {} fn check() where [u8]: Mark {}",
+            ),
+            concat!(
+                "trait Mark {} impl Mark for u8 where u32: Sized {} ",
+                "fn check() where u8: Mark {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+
+        let source = "trait Mark {} impl Mark for u8 where str: Sized {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedSizedBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "str");
+
+        let source = concat!(
+            "trait Mark {} impl<T: ?Sized> Mark for T where T: Sized {} ",
+            "fn check() where str: Mark {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+    }
+
+    #[test]
+    fn explicit_sized_impl_bounds_respect_trait_scope() {
+        let source = concat!(
+            "trait Sized {} impl Sized for u32 {} ",
+            "trait Mark {} impl<T: self::Sized> Mark for T {} ",
+            "fn check() where u32: Mark {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("u32: Mark", "u16: Mark");
+        let module = Parser::new(&source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+
+        let source = "trait Mark {} impl<T: crate::Sized> Mark for T {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnknownPremiseTrait
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "crate::Sized");
+    }
+
+    #[test]
+    fn relaxed_sized_impl_keeps_constraints_in_selection_and_rigid_proofs() {
+        for source in [
+            concat!(
+                "trait Base {} impl<T: ?Sized> Base for T {} ",
+                "trait Gate: Base {} impl<T: ?Sized> Gate for T {} ",
+                "fn check() where [u8]: Gate, str: Gate, u8: Gate {}",
+            ),
+            concat!(
+                "trait Needs { type Item; } trait Gate {} ",
+                "impl<T: ?Sized> Gate for T where T: Needs<Item = T> {} ",
+                "impl Gate for str {} fn check() where str: Gate {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+
+        for (source, kind) in [
+            (
+                "trait Base {} impl<T> Base for T {} trait Gate: Base {} impl<T: ?Sized> Gate for T {}",
+                SourceTraitImplementationErrorKind::UnsatisfiedDeclarationRequirements,
+            ),
+            (
+                "trait Gate<Arg> {} impl<T: ?Sized> Gate<T> for T {}",
+                SourceTraitImplementationErrorKind::UnsizedTraitArgument,
+            ),
+            (
+                "trait Gate { type Item; } impl<T: ?Sized> Gate for T { type Item = T; }",
+                SourceTraitImplementationErrorKind::UnsizedAssociatedType,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+        }
+    }
+
+    #[test]
     fn implicit_sized_filters_generic_trait_matching_and_overlap() {
         for source in [
             concat!(
@@ -1435,7 +3105,7 @@ mod tests {
             }))
         ));
 
-        let self_argument = Parser::new("trait Child: Parent<Self> {} trait Parent<T> {}")
+        let self_argument = Parser::new("trait Child: Parent<Self> {} trait Parent<T: ?Sized> {}")
             .parse_module::<3, 1>()
             .unwrap();
         let traits = SourceTraitDeclarationTable::from_module(&self_argument).unwrap();
@@ -1558,7 +3228,7 @@ mod tests {
 
         let self_default = concat!(
             "trait Identity<T = Self> { type Output = T; } ",
-            "trait Child: Identity {} impl<T> Identity for T {} impl<T> Child for T {} ",
+            "trait Child: Identity + Sized {} impl<T> Identity for T {} impl<T> Child for T {} ",
             "fn check() where u32: Child, u32: Identity, ",
             "<u32 as Identity>::Output = u32 {}"
         );
@@ -2404,7 +4074,8 @@ mod tests {
             .unwrap();
 
         let self_argument = Parser::new(concat!(
-            "trait Root<T> {} trait Parent<T>: Root<Self> {} trait Child: Parent<Self> {} ",
+            "trait Root<T: ?Sized> {} trait Parent<T: ?Sized>: Root<Self> {} ",
+            "trait Child: Parent<Self> {} ",
             "impl<T> Root<T> for T {} impl<T> Parent<T> for T {} impl Child for u32 {}"
         ))
         .parse_module::<10, 1>()

@@ -359,12 +359,23 @@ pub fn analyze_constants<
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
             Item::TypeAlias(alias) => {
-                resolve_layout_leaf(module, alias.target.text, target, LayoutTypeContext::Alias, None).map_err(|kind| {
-                    SemanticError {
+                // Trait checking validates aliases that resolve to trait object types.
+                if module
+                    .trait_object_alias_target(alias.target.text)
+                    .is_none()
+                {
+                    resolve_layout_leaf(
+                        module,
+                        alias.target.text,
+                        target,
+                        LayoutTypeContext::Alias,
+                        None,
+                    )
+                    .map_err(|kind| SemanticError {
                         kind,
                         span: alias.target.span,
-                    }
-                })?;
+                    })?;
+                }
                 continue;
             }
             Item::Struct(declaration) => {
