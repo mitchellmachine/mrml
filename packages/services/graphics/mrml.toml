@@ -89,6 +89,17 @@ self_extern = true
 source = "packages/services/graphics/src/queue_probe/provider.rs"
 targets = ["MRML_NATIVE"]
 
+[[artifact]]
+kind = "bin"
+name = "mrml-nvidia-firmware-probe"
+
+[[binary]]
+crate_name = "mrml_nvidia_firmware_probe"
+output = "mrml-nvidia-firmware-probe"
+self_extern = false
+source = "packages/services/graphics/src/firmware_probe.rs"
+targets = ["MRML_NATIVE"]
+
 [[target_triple]]
 target = "MRML_NATIVE"
 triple = "x86_64-unknown-uefi"

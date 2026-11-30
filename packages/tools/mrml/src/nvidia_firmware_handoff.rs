@@ -1,11 +1,14 @@
 //! Hosted driver-service boundary: one bounded channel and one receiver per handoff.
 //! Messages own their storage. The receiver sees no paths, device handles or loader.
-use super::super::{GA10X_MICROCODE, GA10X_RUNTIME, Member, digest, invalid, provenance};
+use super::super::{GA10X_MICROCODE, GA10X_RUNTIME, Member, invalid, provenance};
 use super::FirmwareInput;
 use std::io;
 use std::sync::mpsc::{self, Receiver};
 
-const DESKTOP_5070_TI: (u16, u16, u32) = (0x10de, 0x2c05, 0x030000);
+use super::super::sha256::Sha256;
+#[path = "../../../services/graphics/src/firmware_validation.rs"]
+mod validation;
+use validation::{DESKTOP_5070_TI, valid_image, valid_manifest};
 
 enum Message {
     Manifest {
@@ -76,10 +79,11 @@ fn receive(
     microcode: &Member,
 ) -> io::Result<Receipt> {
     match rx.recv() {
-        Ok(Message::Manifest {
-            target: DESKTOP_5070_TI,
-            record,
-        }) if record == expected_record => (),
+        Ok(Message::Manifest { target, record })
+            if valid_manifest(target, &record, expected_record) =>
+        {
+            ()
+        }
         _ => return Err(invalid("handoff: missing or mismatched target manifest")),
     }
     let Ok(Message::Runtime(image)) = rx.recv() else {
@@ -100,7 +104,7 @@ fn receive(
 }
 
 fn verify_image(bytes: &[u8], member: &Member) -> io::Result<()> {
-    if bytes.len() != member.size || digest(bytes) != member.sha256 {
+    if !valid_image(bytes, member.size, member.sha256) {
         return Err(invalid(&format!(
             "handoff: {} differs from receiver pin",
             member.output
