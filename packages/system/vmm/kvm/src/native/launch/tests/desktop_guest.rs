@@ -17,7 +17,7 @@ fn live_desktop_guest_handles_seat_events_and_withdraws_mailbox() {
 }
 
 #[test]
-#[ignore = "requires KVM, QEMU and a release desktop guest diagnostic image"]
+#[ignore = "requires KVM, QEMU and all three release USB and desktop guest diagnostics"]
 fn live_usb_keyboard_reaches_desktop_microvm_and_scanout() {
     run_live_desktop_guest(true);
 }
@@ -365,7 +365,8 @@ fn decode_usb_guest(system: &KvmSystem, peer: &VerifiedExecutable<'_>) -> [(u8, 
         0x80_0000,
     )
     .unwrap_or_else(|failure| panic!("USB decoder mailbox: {:?}", failure.error()));
-    let reports = mrml_usb_fat32_qtest::capture_emulated_keyboard_reports();
+    let reports = super::usb_write_probe::capture_guest_keyboard_reports();
+    let routed = route_guest_keyboard_reports(reports);
     let mut step = |operation: u8, report: [u8; 8]| {
         let mut packet = [0; 16];
         packet[0] = operation;
@@ -400,6 +401,137 @@ fn decode_usb_guest(system: &KvmSystem, peer: &VerifiedExecutable<'_>) -> [(u8, 
             .unwrap()
             .physical_address(VIRTUAL),
         None
+    );
+    assert_eq!(presses, routed);
+    routed
+}
+
+/// Feed the exact device-generated records through both native IPC inboxes
+/// before using their authenticated outputs for the signed desktop fixture.
+/// The test host invokes the dispatchers; it is not a native supervisor boot.
+fn route_guest_keyboard_reports(reports: [[u8; 8]; 7]) -> [(u8, u8); 3] {
+    use mrml_hardware_supervisor::{
+        PciObservation, XhciRouteBinding,
+        usb_keyboard::{KeyboardInputRoute, KeyboardReportRoute},
+    };
+    use mrml_input_usb_keyboard::BootKeyboard;
+    use mrml_kernel::{DeviceAddress, Priority, TaskRuntime, arch::x86_64::UserContext};
+
+    let mut runtime = TaskRuntime::<3, 4>::new(1_000, 1).unwrap();
+    let mut admission =
+        IsolationAdmissionTable::<3>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+    let mut launch = |id| {
+        let task = runtime
+            .create(
+                Priority::NORMAL,
+                UserContext::new(
+                    PhysAddr::new(0x10_0000 + id * PAGE_SIZE).unwrap(),
+                    0x40_0000,
+                    0x70_0000,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(id),
+            ObjectId(id + 10),
+            1,
+            1,
+            1,
+            1,
+            TotalMicrovmClass::MicrovmEligible,
+            IsolationPlacement::Microvm,
+        )
+        .unwrap();
+        prepare_isolation_service_route(&mut admission, spec)
+            .unwrap()
+            .commit(&mut admission, task)
+            .ok()
+            .unwrap()
+    };
+    let xhci = launch(1);
+    let decoder = launch(2);
+    let desktop = launch(3);
+    let mut caps = CapabilitySpace::<1>::new();
+    let device = ObjectId(0xd71);
+    let report_object = ObjectId(0xd72);
+    let seat_object = ObjectId(0xd73);
+    let binding = XhciRouteBinding {
+        controller: PciObservation {
+            address: DeviceAddress::new(0, 0, 3, 0).unwrap(),
+            vendor: 0x1b36,
+            device: 0x000d,
+            class_revision: 0x0c03_3001,
+            incarnation: 1,
+        },
+        device_object: device,
+        device_control: caps.insert(device, Rights::CONTROL).unwrap(),
+        spec: xhci.spec(),
+    };
+    let report_cap = runtime
+        .capabilities_mut(*xhci.endpoint())
+        .unwrap()
+        .insert(report_object, Rights::SIGNAL)
+        .unwrap();
+    let seat_cap = runtime
+        .capabilities_mut(*decoder.endpoint())
+        .unwrap()
+        .insert(seat_object, Rights::SIGNAL)
+        .unwrap();
+    let report_route = KeyboardReportRoute::bind(
+        &xhci,
+        &decoder,
+        &admission,
+        &caps,
+        binding,
+        report_object,
+        report_cap,
+        1,
+        &runtime,
+    )
+    .unwrap();
+    let mut route = KeyboardInputRoute::bind(
+        report_route,
+        &desktop,
+        seat_object,
+        seat_cap,
+        BootKeyboard::bind(3, 1, 1, true).unwrap(),
+        &admission,
+        &caps,
+        &runtime,
+    )
+    .unwrap();
+
+    let mut presses = [(0, 0); 3];
+    for (index, report) in reports.into_iter().enumerate() {
+        route
+            .forward_report(&admission, &caps, &mut runtime, report)
+            .unwrap();
+        route
+            .dispatch_decoder(&admission, &caps, &mut runtime)
+            .unwrap();
+        match (
+            index % 2,
+            route.poll_seat(&admission, &caps, &mut runtime).unwrap(),
+        ) {
+            (0, None) => {}
+            (1, Some(press)) => presses[index / 2] = (press.usage, press.modifiers),
+            _ => panic!("raw report did not preserve its authorized key edge"),
+        }
+    }
+    route
+        .forward_report(&admission, &caps, &mut runtime, reports[1])
+        .unwrap();
+    route
+        .dispatch_decoder(&admission, &caps, &mut runtime)
+        .unwrap();
+    runtime
+        .revoke_capability(*xhci.endpoint(), report_cap)
+        .unwrap();
+    assert!(route.poll_seat(&admission, &caps, &mut runtime).is_err());
+    assert_eq!(
+        route.poll_seat(&admission, &caps, &mut runtime),
+        Err(mrml_hardware_supervisor::usb_keyboard::RouteError::Withdrawn),
     );
     presses
 }

@@ -370,6 +370,14 @@ pub(super) fn exercise_bulk_write() {
     );
 }
 
+pub(super) fn capture_guest_keyboard_reports() -> [[u8; 8]; 7] {
+    let mut reports = None;
+    mrml_usb_fat32_qtest::with_emulated_keyboard_driver(&mut |io| {
+        run_signed_probe(ProbeMode::Keyboard(io, &mut reports));
+    });
+    reports.expect("the signed xHCI guest must publish seven verified reports")
+}
+
 fn relay_command(
     io: &mut dyn mrml_usb_fat32_qtest::CommandIo,
     opcode: u8,
@@ -421,6 +429,10 @@ enum ProbeMode<'a> {
     Bulk(&'a mut dyn BulkTransport<Error = ()>),
     Preflight(&'a mut (dyn mrml_usb_fat32_qtest::PreflightIo + 'a)),
     Command(&'a mut (dyn mrml_usb_fat32_qtest::CommandIo + 'a), u8),
+    Keyboard(
+        &'a mut (dyn mrml_usb_fat32_qtest::CommandIo + 'a),
+        &'a mut Option<[[u8; 8]; 7]>,
+    ),
 }
 
 fn run_signed_probe(mut mode: ProbeMode<'_>) {
@@ -523,6 +535,7 @@ fn run_signed_probe(mut mode: ProbeMode<'_>) {
         ProbeMode::Command(_, 2) => (true, 4096, 0x64),
         ProbeMode::Command(_, 3) => (true, 4096, 0x65),
         ProbeMode::Command(_, _) => (true, 4096, 0x66),
+        ProbeMode::Keyboard(_, _) => (true, 4096, 0x67),
     };
     observed[0] = kind;
     peer.write_first(&observed).unwrap();
@@ -539,7 +552,7 @@ fn run_signed_probe(mut mode: ProbeMode<'_>) {
         }
         assert!(observed[3..8].iter().all(|&byte| byte == 0));
         let address = u64::from_le_bytes(observed[8..PAYLOAD].try_into().unwrap());
-        let max_payload = if matches!(kind, 0x63..=0x66) {
+        let max_payload = if matches!(kind, 0x63..=0x67) {
             2112
         } else {
             512
@@ -571,6 +584,16 @@ fn run_signed_probe(mut mode: ProbeMode<'_>) {
             (ProbeMode::Preflight(io), 7, 4) => io
                 .read_marker(address, &mut reply[PAYLOAD..PAYLOAD + 4])
                 .map(|()| 4),
+            (ProbeMode::Keyboard(io, _), 15, 1) if address == 0 => {
+                io.keyboard_event(observed[PAYLOAD]).map(|()| 1)
+            }
+            (ProbeMode::Keyboard(io, _), _, 0..=2112) => relay_command(
+                *io,
+                opcode,
+                address,
+                &observed[PAYLOAD..PAYLOAD + size],
+                &mut reply[PAYLOAD..PAYLOAD + size],
+            ),
             (ProbeMode::Command(io, _), _, 0..=2112) => relay_command(
                 *io,
                 opcode,
@@ -593,6 +616,22 @@ fn run_signed_probe(mut mode: ProbeMode<'_>) {
         observed[0], 0x51,
         "0x52 means a verified write failed; zero means no report"
     );
+    if let ProbeMode::Keyboard(_, published) = mode {
+        let reports: [[u8; 8]; 7] = core::array::from_fn(|i| {
+            observed[PAYLOAD + 8 * i..PAYLOAD + 8 * (i + 1)]
+                .try_into()
+                .unwrap()
+        });
+        assert_eq!(
+            [reports[1][2], reports[3][2], reports[5][2]],
+            [0x28, 0x0b, 0x0c]
+        );
+        for index in [0, 2, 4, 6] {
+            assert_eq!(reports[index], [0; 8]);
+        }
+        assert!(observed[PAYLOAD + 56..].iter().all(|&byte| byte == 0));
+        *published = Some(reports);
+    }
     if !bridged {
         assert!(observed[1..].iter().all(|&byte| byte == 0));
     }

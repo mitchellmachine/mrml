@@ -38,6 +38,12 @@ compile_name = "mrml-storage-usb"
 package = "org.mrml.library.storage.usb"
 scope = "compile"
 
+[[dependency]]
+alias = "mrml_input_usb_keyboard"
+compile_name = "mrml-input-usb-keyboard"
+package = "org.mrml.service.input-usb-keyboard"
+scope = "compile"
+
 [[binary]]
 crate_name = "mrml_usb_guest_probe_image"
 output = "mrml-usb-guest-probe"

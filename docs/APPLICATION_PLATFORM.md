@@ -394,16 +394,21 @@ descriptor, checks the control request, routes typed events into the focused
 `clishell`, and checks the submitted `echo hi` output. A separate opt-in
 QEMU test sends Enter, H and I through an emulated full-speed boot
 keyboard and the scoped xHCI transport. The Linux KVM test
-`live_usb_keyboard_reaches_desktop_microvm_and_scanout` sends the raw
-reports through a diagnostic mailbox to a signed decoder guest. A host
-fixture forwards its validated presses to a separate signed desktop guest
-and verifies terminal state, the two rendered glyphs, and mailbox withdrawal.
-Its compositor output is disposable memory, not a screen. Build
-`mrml build org.mrml.service.input-usb-keyboard --target native --release`
-and `mrml build org.mrml.service.desktop --target native --release`.
-Set `MRML_USB_KEYBOARD_GUEST_PROBE` and `MRML_DESKTOP_GUEST_PROBE` to
-the resulting `mrml-input-usb-keyboard-guest-probe.efi` and
-`mrml-desktop-guest-probe.efi` respectively for the opt-in test.
+``live_usb_keyboard_reaches_desktop_microvm_and_scanout`` runs the xHCI driver
+logic in a signed guest against a separate disposable QEMU controller. The
+guest selects HID boot protocol and reads the interrupt-IN reports; the
+monitor only brokers its scoped register/DMA transactions and injects the
+predeclared QMP key transitions. The same reports exercise the native
+kernel inboxes and are cross-checked against a separate signed decoder
+guest. Only the routed presses reach the signed desktop mailbox. The test
+checks memory scanout and withdrawal, not a physical screen or a native
+supervisor boot.
+Build the three release images with ``mrml build <package> --target native
+--release``: ``org.mrml.test.usb-guest-probe`` for
+``MRML_USB_GUEST_PROBE``, ``org.mrml.service.input-usb-keyboard`` for
+``MRML_USB_KEYBOARD_GUEST_PROBE``, and ``org.mrml.service.desktop`` for
+``MRML_DESKTOP_GUEST_PROBE``. Set each variable to its corresponding
+guest EFI artifact before running the opt-in test.
 Production ownership, service-to-service input delivery and external
 keyboards on physical hardware remain unverified.
 

@@ -60,13 +60,16 @@ scoped xHCI controller, an eight-byte EP0 and an eight-byte interrupt-IN
 report. The driver checks configuration and SET_PROTOCOL completions,
 accepts reports only while that connection remains current, and retires the
 emulated controller afterward. QMP key presses and releases reach the
-hosted desktop through that USB path. A separate opt-in KVM test supplies
-the USB HID reports from xHCI to a signed
-USB keyboard decoder microVM. It forwards only the resulting presses to a
-second signed desktop microVM, where the seat maps them to terminal events,
-and checks the rendered H and I glyphs in the compositor's memory output.
-The host still brokers both diagnostic mailboxes; this is not production
-driver-service IPC or hardware scanout. Production device ownership and
+hosted desktop through that USB path. The opt-in KVM test runs the controller driver in a signed guest
+against disposable QEMU xHCI. That guest performs HID configuration,
+selects boot protocol, and reads interrupt-IN DMA through an emulated
+resource broker. The monitor does not run a second USB driver. It checks
+the reports against a separate signed decoder and also runs them through
+both native-runtime inboxes before the validated presses enter a signed
+desktop guest. That guest maps them to terminal events and the fixture
+checks the H and I glyphs in memory. The test host still coordinates these
+components; it is not a native supervisor boot or hardware scanout.
+Production device ownership and
 the boot-time route into the desktop are not wired. Device reports cannot
 directly interact with a trusted prompt;
 the existing [accessibility and authority rules](ACCESSIBILITY.md) apply.

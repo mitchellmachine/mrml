@@ -202,3 +202,94 @@ pub(super) fn exercise(level: u8) -> bool {
         .is_some_and(|halted| halted.revoke().is_ok());
     passed && retired
 }
+
+/// A device-backed diagnostic: the guest owns the entire USB control and
+/// interrupt-IN conversation. QMP only injects the fixture key transitions.
+pub(super) fn exercise_keyboard() -> bool {
+    use mrml_input_usb_keyboard::{UsbKeyboardSpeed, find_keyboard_function};
+    use mrml_storage_usb::xhci::{BootKeyboardEndpoint, InterruptInDma};
+
+    let mut channel = Channel;
+    let Ok((_, assignment)) = channel.activation_state() else {
+        return false;
+    };
+    let Ok(mut controller) = Controller::start_pci(channel, assignment, DMA, 100) else {
+        return false;
+    };
+    let reports = (|| {
+        let port = (1..=u8::MAX).find(|&port| {
+            controller
+                .port_status(port)
+                .is_ok_and(|status| status.connected && status.speed_id == 1)
+        })?;
+        controller
+            .address_full_speed_ep0_8(
+                port,
+                DeviceDma {
+                    input_context: 0x10_1000,
+                    output_context: 0x10_2000,
+                    control_ring: 0x10_3000,
+                    control_buffer: 0x10_4000,
+                },
+                100,
+            )
+            .ok()?;
+        let mut configuration = [0; 256];
+        controller
+            .read_descriptor(2, 0, &mut configuration[..9], 100)
+            .ok()?;
+        let len = usize::from(u16::from_le_bytes([configuration[2], configuration[3]]));
+        if !(9..=256).contains(&len) {
+            return None;
+        }
+        controller
+            .read_descriptor(2, 0, &mut configuration[..len], 100)
+            .ok()?;
+        let keyboard =
+            find_keyboard_function(&configuration[..len], UsbKeyboardSpeed::Full).ok()?;
+        if keyboard.packet_bytes() != 8 || keyboard.interrupt_in() != 0x81 {
+            return None;
+        }
+        let mut pipe = controller
+            .configure_boot_keyboard(
+                BootKeyboardEndpoint {
+                    configuration: keyboard.configuration(),
+                    interface: keyboard.interface(),
+                    address: keyboard.interrupt_in(),
+                    interval_frames: keyboard.interval_frames(),
+                },
+                InterruptInDma {
+                    ring: 0x10_5000,
+                    report: 0x10_6000,
+                },
+                500,
+            )
+            .ok()?;
+        keyboard.select_boot(|setup| pipe.select_boot_protocol(setup).is_ok())?;
+        send(15, 0, &[0]).ok()?;
+        let mut warmup = pipe.report().ok()?;
+        if warmup == [0; 8] {
+            warmup = pipe.report().ok()?;
+        }
+        if warmup[2] != 0x0b {
+            return None;
+        }
+        let mut reports = [[0u8; 8]; 7];
+        for (index, report) in reports.iter_mut().enumerate() {
+            send(15, 0, &[(index + 1) as u8]).ok()?;
+            *report = pipe.report().ok()?;
+        }
+        Some(reports)
+    })();
+    let retired = controller
+        .stop(100)
+        .ok()
+        .is_some_and(|halted| halted.revoke().is_ok());
+    let Some(reports) = reports.filter(|_| retired) else {
+        return false;
+    };
+    for (offset, byte) in reports.into_iter().flatten().enumerate() {
+        write_byte(PAYLOAD + offset, byte);
+    }
+    true
+}

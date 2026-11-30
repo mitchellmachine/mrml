@@ -5,6 +5,10 @@ pub trait CommandIo: Platform<Error = ()> {
     fn snapshot(&mut self) -> Result<PciSnapshot, ()>;
     fn activate(&mut self, before: u16) -> Result<(), ()>;
     fn revoke(&mut self) -> Result<(), ()>;
+    /// Inject only the next predeclared key transition in the disposable HID fixture.
+    fn keyboard_event(&mut self, _step: u8) -> Result<(), ()> {
+        Err(())
+    }
 }
 
 const INPUT: u64 = 0x10_1000;

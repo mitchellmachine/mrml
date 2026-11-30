@@ -338,6 +338,7 @@ enum Mode<'a> {
     Preflight(&'a mut dyn FnMut(&mut dyn PreflightIo)),
     Command(u8, &'a mut dyn FnMut(&mut dyn CommandIo)),
     Keyboard(&'a mut Option<[[u8; 8]; 7]>),
+    KeyboardGuest(&'a mut dyn FnMut(&mut dyn CommandIo)),
 }
 
 #[test]
@@ -457,6 +458,12 @@ fn capture_emulated_keyboard() -> [mrml_input_usb_keyboard::KeyPress; 3] {
     assert_eq!(keys.next(), None);
     out
 }
+/// Give a test VM the only driver turn for the disposable emulated keyboard.
+/// No parallel host-side USB protocol driver is started.
+pub fn with_emulated_keyboard_driver(probe: &mut dyn FnMut(&mut dyn CommandIo)) {
+    exercise_qemu(false, Mode::KeyboardGuest(probe));
+}
+
 pub fn with_emulated_probe_preflight(
     super_speed: bool,
     probe: &mut dyn FnMut(&mut dyn PreflightIo),
@@ -494,7 +501,7 @@ pub fn with_emulated_bulk_write_probe(
 }
 
 fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
-    let keyboard = matches!(external, Mode::Keyboard(_));
+    let keyboard = matches!(external, Mode::Keyboard(_) | Mode::KeyboardGuest(_));
     #[cfg(test)]
     let vtd_read = matches!(external, Mode::VtdRead);
     #[cfg(not(test))]
@@ -734,6 +741,19 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
         }
         Mode::Hosted(exercise) => (Some(exercise), None),
         Mode::Bulk(exercise) => (None, Some(exercise)),
+        Mode::KeyboardGuest(probe) => {
+            let mut broker = KeyboardGuestBroker {
+                projected,
+                qmp: &mut qmp,
+                next_transition: 0,
+                activated: false,
+                retired: false,
+            };
+            probe(&mut broker);
+            assert_eq!(broker.next_transition, 8);
+            assert!(broker.retired, "guest must halt and revoke xHCI");
+            return;
+        }
         Mode::Keyboard(output) => {
             let mut controller = Controller::start_pci(projected, assignment, DMA, 100).unwrap();
             let port = (1..=u8::MAX)
@@ -1048,6 +1068,110 @@ impl mrml_desktop::TerminalRoute for KeyboardTerminal {
 
     fn retire_terminal(&mut self, _: core::num::NonZeroU64) -> Result<(), mrml_desktop::RouteError> {
         self.0 = None;
+        Ok(())
+    }
+}
+
+struct KeyboardGuestBroker<'a> {
+    projected: ScopedXhci<Qtest>,
+    qmp: &'a mut Qmp,
+    next_transition: u8,
+    activated: bool,
+    retired: bool,
+}
+
+impl Platform for KeyboardGuestBroker<'_> {
+    type Error = ();
+    fn read32(&mut self, offset: u32) -> Result<u32, ()> {
+        if self.retired {
+            return Err(());
+        }
+        self.projected.read32(offset).map_err(|_| ())
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), ()> {
+        if self.retired {
+            return Err(());
+        }
+        self.projected.write32(offset, value).map_err(|_| ())
+    }
+    fn dma_read(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), ()> {
+        if self.retired {
+            return Err(());
+        }
+        self.projected.dma_read(address, bytes).map_err(|_| ())
+    }
+    fn dma_write(&mut self, address: u64, bytes: &[u8]) -> Result<(), ()> {
+        if self.retired {
+            return Err(());
+        }
+        self.projected.dma_write(address, bytes).map_err(|_| ())
+    }
+    fn publish_dma(&mut self) -> Result<(), ()> {
+        if self.retired {
+            return Err(());
+        }
+        self.projected.publish_dma().map_err(|_| ())
+    }
+    fn acquire_dma(&mut self) -> Result<(), ()> {
+        if self.retired {
+            return Err(());
+        }
+        self.projected.acquire_dma().map_err(|_| ())
+    }
+    fn wait_tick(&mut self) -> Result<(), ()> {
+        if self.retired {
+            return Err(());
+        }
+        self.projected.wait_tick().map_err(|_| ())
+    }
+}
+
+impl CommandIo for KeyboardGuestBroker<'_> {
+    fn snapshot(&mut self) -> Result<PciSnapshot, ()> {
+        if self.retired {
+            return Err(());
+        }
+        self.projected.activation_state().map(|(snapshot, _)| snapshot).map_err(|_| ())
+    }
+    fn activate(&mut self, before: u16) -> Result<(), ()> {
+        if self.activated || self.retired {
+            return Err(());
+        }
+        let (_, exact) = self.projected.activation_state().map_err(|_| ())?;
+        self.projected.enable_bus_master(exact, before).map_err(|_| ())?;
+        self.activated = true;
+        Ok(())
+    }
+    fn revoke(&mut self) -> Result<(), ()> {
+        if !self.activated || self.retired {
+            return Err(());
+        }
+        let operational = self.read32(0)? & 0xff;
+        if self.read32(operational)? & 1 != 0 || self.read32(operational + 4)? & 1 == 0 {
+            return Err(());
+        }
+        self.projected.revoke_after_halt().map_err(|_| ())?;
+        self.retired = true;
+        Ok(())
+    }
+    fn keyboard_event(&mut self, step: u8) -> Result<(), ()> {
+        if !self.activated || self.retired || step != self.next_transition {
+            return Err(());
+        }
+        let &(code, down) = [
+            ("h", true),
+            ("h", false),
+            ("ret", true),
+            ("ret", false),
+            ("h", true),
+            ("h", false),
+            ("i", true),
+            ("i", false),
+        ]
+        .get(usize::from(step))
+        .ok_or(())?;
+        self.qmp.keyboard_event(code, down);
+        self.next_transition += 1;
         Ok(())
     }
 }
