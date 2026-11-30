@@ -346,6 +346,45 @@ mod tests {
     }
 
     #[test]
+    fn literal_array_trait_types_preserve_length_and_element_identity() {
+        let source = concat!(
+            "type Byte = u8; type Buffer = [Byte; 0x4usize]; trait Gate {} ",
+            "impl Gate for Buffer {} fn check() where [u8; 4]: Gate {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("Buffer").unwrap().id,
+            implementations.get_type("[u8; 4]").unwrap().id
+        );
+
+        let source = "trait Gate {} impl Gate for [u8; 65536] {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let narrow = crate::TargetLayout::new(16).unwrap();
+        let error =
+            SourceTraitImplementationTable::from_module_for_target(&module, &traits, narrow)
+                .unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsupportedSelfType
+        );
+    }
+
+    #[test]
+    fn recursive_array_aliases_fail_trait_type_admission() {
+        let source = "type Recursive = [Recursive; 1]; trait Gate {} impl Gate for Recursive {}";
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitImplementationErrorKind::TooManyTypes);
+    }
+
+    #[test]
     fn nested_tuple_trait_types_preserve_substructure() {
         let source = concat!(
             "type Word = u16; trait Gate {} ",
