@@ -346,6 +346,32 @@ mod tests {
     }
 
     #[test]
+    fn nested_tuple_trait_types_preserve_substructure() {
+        let source = concat!(
+            "type Word = u16; trait Gate {} ",
+            "impl Gate for ((u8, Word), (u32,)) {} ",
+            "fn check() where ((u8,u16), (u32,)): Gate {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("((u8, Word), (u32,))").unwrap().id,
+            implementations.get_type("((u8,u16),(u32,))").unwrap().id
+        );
+
+        let flattened = source.replace("where ((u8,u16), (u32,))", "where ((u8,u16), u32)");
+        let module = Parser::new(&flattened).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+    }
+
+    #[test]
     fn concrete_tuple_trait_types_use_ordered_field_identities() {
         let source = concat!(
             "type Byte = u8; trait Gate<Arg> { type Item; } ",
