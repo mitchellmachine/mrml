@@ -7041,6 +7041,10 @@ unsafe fn install_descriptor_state(
     {
         halt();
     }
+    #[cfg(all(feature = "production-policy", not(feature = "fault-probe")))]
+    if state.verify_boot_fail_stop_idt(fallback).is_err() {
+        halt();
+    }
 }
 
 fn halt() -> ! {

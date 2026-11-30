@@ -10,6 +10,7 @@ pub enum DescriptorError {
     MissingTable,
     InvalidTableSize,
     InvalidHandler,
+    UnexpectedGate,
     InvalidSelector,
     InvalidSelectorDescriptor,
     InvalidIst,
@@ -56,6 +57,18 @@ pub struct CpuDescriptorState {
     cpu: u16,
     initialized: bool,
 }
+
+// Normal boot derives the IDT address from the state base. Keep that
+// relationship and the writable neighbors' separation as build invariants.
+const _: () = {
+    const PAGE: usize = crate::PAGE_SIZE as usize;
+    assert!(core::mem::align_of::<CpuDescriptorState>() == PAGE);
+    assert!(core::mem::size_of::<CpuDescriptorState>() == 2 * PAGE);
+    assert!(core::mem::offset_of!(CpuDescriptorState, idt) == 0);
+    assert!(core::mem::size_of::<[InterruptGate; 256]>() == PAGE);
+    assert!(core::mem::offset_of!(CpuDescriptorState, gdt) == PAGE);
+    assert!(core::mem::offset_of!(CpuDescriptorState, task_state) >= PAGE);
+};
 
 impl CpuDescriptorState {
     pub const fn empty(cpu: u16) -> Self {
@@ -152,6 +165,27 @@ impl CpuDescriptorState {
         }
         self.entry_stack_top = entry_stack_top;
         self.initialized = true;
+        Ok(())
+    }
+
+    /// Check the complete boot-only IDT after its final software writer.
+    /// The owning CPU must still serialize any later changes to its tables.
+    pub fn verify_boot_fail_stop_idt(&self, handler: u64) -> Result<(), DescriptorError> {
+        if !self.initialized {
+            return Err(DescriptorError::InvalidTaskState);
+        }
+        let fallback = InterruptGate::fail_stop(handler, 0x38)?;
+        let (user, double_fault) = fail_stop_exception_overrides(fallback);
+        for (vector, gate) in self.idt.iter().enumerate() {
+            let expected = match vector {
+                3 | 4 => user,
+                8 => double_fault,
+                _ => fallback,
+            };
+            if *gate != expected {
+                return Err(DescriptorError::UnexpectedGate);
+            }
+        }
         Ok(())
     }
 
@@ -779,6 +813,27 @@ mod tests {
                 if matches!(vector, 3 | 4) { 0xee } else { 0x8e }
             );
         }
+    }
+
+    #[test]
+    fn boot_idt_readback_requires_all_gates_and_final_overrides() {
+        let handler = 0xffff_8000_0000_1000;
+        let mut state = CpuDescriptorState::empty(0);
+        assert_eq!(state.verify_boot_fail_stop_idt(handler), Err(DescriptorError::InvalidTaskState));
+        let fallback = InterruptGate::fail_stop(handler, 0x38).unwrap();
+        let (user, double_fault) = fail_stop_exception_overrides(fallback);
+        state.idt.fill(fallback);
+        state.idt[3] = user;
+        state.idt[4] = user;
+        state.idt[8] = double_fault;
+        state.initialized = true;
+        assert_eq!(state.verify_boot_fail_stop_idt(handler), Ok(()));
+        for (vector, replacement) in [(3, fallback), (8, fallback), (255, InterruptGate::MISSING)] {
+            let original = core::mem::replace(&mut state.idt[vector], replacement);
+            assert_eq!(state.verify_boot_fail_stop_idt(handler), Err(DescriptorError::UnexpectedGate));
+            state.idt[vector] = original;
+        }
+        assert_eq!(state.verify_boot_fail_stop_idt(handler + 4096), Err(DescriptorError::UnexpectedGate));
     }
 
     #[test]

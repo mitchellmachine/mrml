@@ -1635,7 +1635,7 @@ impl ActivePageTables {
         )
     }
 
-    /// Verify the installed BSP IDT's exact supervisor RW/NX mapping.
+    /// Verify supervisor write protection and the installed BSP IDT mapping.
     ///
     /// # Safety
     /// The BSP must hold this root and IDTR current at CPL0, with interrupts
@@ -1647,12 +1647,20 @@ impl ActivePageTables {
         expected_frame: PhysAddr,
     ) -> Result<(), PageTableBuildError> {
         let mut idtr = [0u8; 10];
-        // SAFETY: SIDT writes the ten-byte long-mode descriptor into this buffer.
+        let cr0: u64;
+        // SAFETY: CPL0 permits reading CR0. SIDT writes the ten-byte
+        // long-mode descriptor into this buffer. Neither changes CPU policy.
         unsafe {
-            asm!("sidt [{}]", in(reg) idtr.as_mut_ptr(), options(nostack, preserves_flags));
+            asm!(
+                "sidt [{idtr}]",
+                "mov {cr0}, cr0",
+                idtr = in(reg) idtr.as_mut_ptr(),
+                cr0 = lateout(reg) cr0,
+                options(nostack, preserves_flags)
+            );
         }
         verify_boot_idt_from_store(
-            &IdentityMappedPageTables, self.root, expected_root, expected_idt, expected_frame, idtr,
+            &IdentityMappedPageTables, self.root, expected_root, expected_idt, expected_frame, idtr, cr0,
         )
     }
 
@@ -2234,10 +2242,13 @@ fn verify_boot_idt_from_store(
     expected_idt: VirtAddr,
     expected_frame: PhysAddr,
     idtr: [u8; 10],
+    cr0: u64,
 ) -> Result<(), PageTableBuildError> {
     let limit = u16::from_le_bytes([idtr[0], idtr[1]]);
     let base = u64::from_le_bytes(idtr[2..].try_into().unwrap());
-    if root != expected_root
+    const CR0_WRITE_PROTECT: u64 = 1 << 16;
+    if cr0 & CR0_WRITE_PROTECT == 0
+        || root != expected_root
         || base != expected_idt.get()
         || !base.is_multiple_of(PAGE_SIZE)
         || u64::from(limit) + 1 != PAGE_SIZE
@@ -3588,7 +3599,7 @@ mod tests {
         idtr[..2].copy_from_slice(&4095u16.to_le_bytes());
         idtr[2..].copy_from_slice(&idt.get().to_le_bytes());
         let check = |builder: &PageTableBuilder<Tables>, expected_root, idtr| {
-            verify_boot_idt_from_store(builder.store(), root, expected_root, idt, frame, idtr)
+            verify_boot_idt_from_store(builder.store(), root, expected_root, idt, frame, idtr, 1 << 16)
         };
         let mismatch = Err(PageTableBuildError::MappingMismatch);
         assert_eq!(check(&builder, root, idtr), mismatch);
@@ -3597,9 +3608,13 @@ mod tests {
         assert_eq!(check(&builder, root, idtr), mismatch);
         builder.protect(initial, PagePermissions::KERNEL_READ_WRITE).unwrap();
         assert_eq!(check(&builder, root, idtr), Ok(()));
+        assert_eq!(
+            verify_boot_idt_from_store(builder.store(), root, root, idt, frame, idtr, 0),
+            mismatch
+        );
         assert_eq!(check(&builder, frame, idtr), mismatch);
         let wrong_frame = PhysAddr::new(frame.get() + PAGE_SIZE).unwrap();
-        assert_eq!(verify_boot_idt_from_store(builder.store(), root, root, idt, wrong_frame, idtr), mismatch);
+        assert_eq!(verify_boot_idt_from_store(builder.store(), root, root, idt, wrong_frame, idtr, 1 << 16), mismatch);
         for index in [0, 2] {
             let mut changed = idtr;
             changed[index] ^= 1;
@@ -3608,6 +3623,25 @@ mod tests {
         builder.map_page(VirtAddr::new(frame.get()).unwrap(), frame, PagePermissions::KERNEL_LOW_READ)
             .unwrap();
         assert_eq!(check(&builder, root, idtr), Err(PageTableBuildError::PhysicalAlias));
+    }
+
+    #[test]
+    fn boot_idt_rejects_image_frame_used_as_hierarchy_storage() {
+        let mut builder =
+            PageTableBuilder::new(Tables { pages: [[0; 512]; 8], used: 0 }).unwrap();
+        let root = builder.root();
+        let idt = VirtAddr::new(0xffff_e000_0000_0000).unwrap();
+        builder.map_page(idt, root, PagePermissions::KERNEL_READ_WRITE).unwrap();
+
+        let mut idtr = [0; 10];
+        idtr[..2].copy_from_slice(&4095u16.to_le_bytes());
+        idtr[2..].copy_from_slice(&idt.get().to_le_bytes());
+        let mapping = Mapping::new(idt, root, 1, PagePermissions::KERNEL_READ_WRITE).unwrap();
+        assert_eq!(verify_active_mapping_from_store(builder.store(), root, root, mapping), Ok(()));
+        assert_eq!(
+            verify_boot_idt_from_store(builder.store(), root, root, idt, root, idtr, 1 << 16),
+            Err(PageTableBuildError::PhysicalAlias)
+        );
     }
 
     #[test]
