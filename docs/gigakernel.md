@@ -1167,3 +1167,40 @@ dispatcher that owns the VM and BSP on the actual kernel-transfer exit,
 validates firmware/TPM and installed release evidence, and obtains the
 translated entry GPA and immutable two-bank backing during that same stop.
 The reference PE reconstruction and guest output cannot supply that readback.
+
+#### Protected OVMF variable flash prerequisite on native KVM
+
+At 918ff3e8, PreparedKvmFirmware maps ordinary RAM from zero through
+64 MiB and places guest-read-only firmware CODE below 4 GiB. The old
+56f6031e implementation instead reserves the top 8 MiB of low RAM for
+TSEG before registering ordinary RAM. It also reserves a separate legacy
+SMRAM aperture. Adding a flash byte array to the public firmware probe
+cannot give the SMM handler privately owned code, stack, or data.
+
+The first board dependency is a disjoint low-RAM map with an SMM-bank
+TSEG slot and enforced normal-bank open, close and irreversible lock
+transitions on the same VM. The stock OVMF path needs the guest-visible
+Q35 SMRAM configuration backed by those transitions and SMI delivery to
+that BSP. See native checkpoints 4e995796 (protected mapping),
+dc332f06 (chipset configuration) and 3e4ffa3c (guest APM SMI delivery).
+Only then can a firmware runner connect a private variable-flash aperture
+to that VM: the prior fixed VARS range is [0xffc00000, 0xffc84000), with
+CODE starting at 0xffc84000. Each command phase needs an outstanding MMIO
+exit of the correct address, direction and width, and the KVM-reported
+SMM flag from that same stopped vCPU. Ordinary writes must terminate
+without programming, erasing, or completing a successful command.
+
+The earlier native --verify-flash-aperture control ran against disposable
+copies of stock secure CODE and the empty authenticated-store template.
+It verified SMM program/readback and erase/readback, then refused a normal
+program attempt after RSM. The files matched their pinned hashes before
+and after. This control uses a diagnostic SMM handler. Stock OVMF's
+authenticated variable service and the kernel's Secure Boot policy are
+separate observations; neither can be inferred from the SMM flag alone.
+
+The native control binary had SHA-256
+9d3945e3a57fc991e3665fcc6d7048b977256896abaeeab0237a7d176879e1c6.
+Separately, public main's usb test-normal-boot-policy command used a
+disposable signed kernel and empty OVMF VARS on QEMU TCG. Its trace reached
+MRML:BOOT:IDT:CHECKED and then MRML:BOOT:POLICY:SECURE-BOOT. The same-VM
+native stock-OVMF variable-service and unenrolled refusal remain unverified.
