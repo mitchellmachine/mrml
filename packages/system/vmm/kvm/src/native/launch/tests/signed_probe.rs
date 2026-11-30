@@ -2,6 +2,9 @@
 use super::*;
 use mrml_kernel::{IoReadCompleter, VmDeadlineOutcome};
 
+pub(super) const IMAGE_PHYSICAL: u64 = 0x20_0000;
+pub(super) const IMAGE_VIRTUAL: u64 = 0xffff_8001_4000_0000;
+
 pub(super) fn prepare(
     system: &KvmSystem,
     variable: &str,
@@ -34,8 +37,8 @@ pub(super) fn prepare(
     let layout = KvmLaunchLayout::new(
         0x10_0000,
         16,
-        0x20_0000,
-        0xffff_8001_4000_0000,
+        IMAGE_PHYSICAL,
+        IMAGE_VIRTUAL,
         0x30_0000,
         0xffff_8001_5000_0000,
         0x40_0000,
