@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_trait_contents_and_attributes() {
-        let body = Parser::new("trait Value { const VALUE: u32; }")
+        let body = Parser::new("trait Value { member_items!(); }")
             .parse_module::<2, 2>()
             .unwrap_err();
         assert_eq!(body.kind, ParseErrorKind::UnsupportedTraitBody);
@@ -803,7 +803,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing_for.kind, ParseErrorKind::ExpectedFor);
 
-        let body = Parser::new("impl Visible for u32 { const VALUE: u32 = 42; }")
+        let body = Parser::new("impl Visible for u32 { member_items!(); }")
             .parse_module::<3, 1>()
             .unwrap_err();
         assert_eq!(
