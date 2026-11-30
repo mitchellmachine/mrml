@@ -243,16 +243,24 @@ A qualifier selects the exact trait instance, including its arguments.
 Implementations can omit default methods and must supply required
 methods. Supported method values can appear as tail expressions or in
 a terminal `return`, with parentheses up to the parser's nesting limit.
-A single prefix `!` on a by-value Boolean or primitive integer input
-preserves the input type. It is also supported as a method condition
-when the input type is Boolean or as a supported local initializer.
-A single prefix `-` on a by-value signed primitive integer input also
-preserves the input type. Signed integer literal bounds remain checked.
-A single `==` or `!=` between two by-value inputs of the same unit,
-Boolean, character, primitive integer, or floating-point type produces a
-Boolean value.
-A bare `return` requires a unit result. A terminal `if` may have a Boolean
-literal or input as its condition and arms with supported tail values
+A single prefix `!` accepts a Boolean or primitive integer input by
+value or shared reference and produces a value of the primitive type.
+It is supported in a method condition, initializer, or return when that
+type matches the context. A single prefix `-` similarly supports signed
+primitive integer and floating-point inputs by value or shared reference.
+Signed integer literal bounds remain checked.
+A single `==`, `!=`, `<`, `<=`, `>`, or `>=` between two by-value inputs of
+the same unit, Boolean, character, primitive integer, or floating-point type
+produces a Boolean value. A primitive integer input can also be compared with
+an integer literal on either side. The input type governs the literal's suffix
+and range, including signed minima. Boolean, character, and byte-character
+literals can also appear on either side with a matching input type.
+A single `&&` or `||` accepts Boolean input values, Boolean literals, or
+one supported comparison on each side. Comparisons bind before the logical
+operator. Both operands are type-checked and the expression has type `bool`.
+Operands may be parenthesized within the existing parser nesting limit.
+A bare `return` requires a unit result. A terminal `if` uses a supported
+Boolean value as its condition and arms with supported tail values
 or empty bodies. The compiler checks each arm against the method result
 type and lifetime. A unit-valued conditional may omit its `else` arm.
 An omitted `else` or two literal unit or empty arms also permit terminal

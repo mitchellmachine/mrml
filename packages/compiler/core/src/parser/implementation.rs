@@ -1206,10 +1206,11 @@ pub(crate) enum TraitMethodValue<'source> {
         source: TraitMethodBodyInput,
         span: Span,
     },
-    InputEquality {
-        left: TraitMethodBodyInput,
-        right: TraitMethodBodyInput,
-        negated: bool,
+    Comparison(TraitMethodComparison<'source>),
+    Logical {
+        left: TraitMethodLogicalOperand<'source>,
+        right: TraitMethodLogicalOperand<'source>,
+        operator: crate::BinaryOperator,
         span: Span,
     },
 }
@@ -1220,7 +1221,48 @@ pub(crate) enum TraitMethodUnaryOp {
     Negate,
 }
 
-impl TraitMethodValue<'_> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TraitMethodComparison<'source> {
+    pub(crate) left: TraitMethodBinaryOperand<'source>,
+    pub(crate) right: TraitMethodBinaryOperand<'source>,
+    pub(crate) operator: crate::BinaryOperator,
+    pub(crate) span: Span,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TraitMethodLogicalOperand<'source> {
+    Value(TraitMethodBinaryOperand<'source>),
+    Comparison(TraitMethodComparison<'source>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TraitMethodBinaryOperand<'source> {
+    Input(TraitMethodBodyInput),
+    Integer { literal: &'source str, span: Span },
+    ScalarLiteral { literal: &'source str, span: Span },
+}
+
+impl<'source> TraitMethodValue<'source> {
+    fn binary_operand(self) -> Option<TraitMethodBinaryOperand<'source>> {
+        match self {
+            Self::Input { source, .. } => Some(TraitMethodBinaryOperand::Input(source)),
+            Self::Integer { literal, span } => {
+                Some(TraitMethodBinaryOperand::Integer { literal, span })
+            }
+            Self::ScalarLiteral { literal, span } => {
+                Some(TraitMethodBinaryOperand::ScalarLiteral { literal, span })
+            }
+            _ => None,
+        }
+    }
+
+    fn logical_operand(self) -> Option<TraitMethodLogicalOperand<'source>> {
+        match self {
+            Self::Comparison(comparison) => Some(TraitMethodLogicalOperand::Comparison(comparison)),
+            value => value.binary_operand().map(TraitMethodLogicalOperand::Value),
+        }
+    }
+
     pub(crate) const fn span(self) -> Span {
         match self {
             Self::Unit(span)
@@ -1228,7 +1270,8 @@ impl TraitMethodValue<'_> {
             | Self::ScalarLiteral { span, .. }
             | Self::Input { span, .. }
             | Self::UnaryInput { span, .. }
-            | Self::InputEquality { span, .. } => span,
+            | Self::Logical { span, .. } => span,
+            Self::Comparison(comparison) => comparison.span,
         }
     }
 }
@@ -6097,19 +6140,11 @@ impl<'source> Parser<'source> {
             .map(TraitMethodBodyInput::Parameter)
     }
 
-    fn method_body_value(
+    fn method_body_atom(
         &mut self,
-        first: Token<'source>,
         has_receiver: bool,
         parameter_names: &[Option<&str>],
     ) -> Result<TraitMethodValue<'source>, ParseError> {
-        let mut groups = 0;
-        while let Some(open) = self.take_text("(")? {
-            if groups == MAX_DELIMITER_DEPTH {
-                return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(open)));
-            }
-            groups += 1;
-        }
         let prefix = if let Some(not) = self.take_text("!")? {
             Some((TraitMethodUnaryOp::Not, not))
         } else {
@@ -6119,9 +6154,7 @@ impl<'source> Parser<'source> {
         let token = self
             .peek()?
             .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
-        let mut value = if groups != 0 && token.kind == TokenKind::CloseParen {
-            TraitMethodValue::Unit(first.span)
-        } else if token.kind == TokenKind::Integer {
+        let mut value = if token.kind == TokenKind::Integer {
             self.take()?;
             let span = Span {
                 start: prefix.map_or(token.span.start, |(_, sign)| sign.span.start),
@@ -6170,34 +6203,40 @@ impl<'source> Parser<'source> {
                 }
             }
         }
-        if let Some(operator) = self.peek()?
-            && matches!(operator.text, "==" | "!=")
-        {
-            let TraitMethodValue::Input { source: left, span } = value else {
-                return Err(self.error(ParseErrorKind::UnsupportedTraitDefaultBody, Some(operator)));
-            };
-            self.take()?;
-            let right_token = self
-                .take()?
-                .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
-            let right = Self::method_body_input(right_token, has_receiver, parameter_names)
-                .ok_or_else(|| {
-                    self.error(
-                        ParseErrorKind::UnsupportedTraitDefaultBody,
-                        Some(right_token),
-                    )
-                })?;
-            value = TraitMethodValue::InputEquality {
-                left,
-                right,
-                negated: operator.text == "!=",
-                span: Span {
-                    start: span.start,
-                    end: right_token.span.end,
-                },
-            };
+        Ok(value)
+    }
+
+    fn open_method_body_groups(&mut self, existing: usize) -> Result<usize, ParseError> {
+        let mut depth = existing;
+        while let Some(open) = self.take_text("(")? {
+            if depth == MAX_DELIMITER_DEPTH {
+                return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(open)));
+            }
+            depth += 1;
         }
-        let mut end = token.span.end;
+        Ok(depth - existing)
+    }
+
+    fn take_method_body_group_closings(
+        &mut self,
+        groups: &mut usize,
+        end: &mut usize,
+    ) -> Result<(), ParseError> {
+        while *groups != 0 {
+            let Some(close) = self.take_text(")")? else {
+                break;
+            };
+            *end = close.span.end;
+            *groups -= 1;
+        }
+        Ok(())
+    }
+
+    fn close_method_body_groups(
+        &mut self,
+        groups: usize,
+        mut end: usize,
+    ) -> Result<usize, ParseError> {
         for _ in 0..groups {
             end = self
                 .expect_kind(
@@ -6207,6 +6246,125 @@ impl<'source> Parser<'source> {
                 .span
                 .end;
         }
+        Ok(end)
+    }
+
+    fn method_body_operator(
+        &mut self,
+    ) -> Result<Option<(Token<'source>, crate::BinaryOperator)>, ParseError> {
+        Ok(self.peek()?.and_then(|token| {
+            let (operator, _) = crate::expression::binary_operator(token.text)?;
+            Some((token, operator))
+        }))
+    }
+
+    fn method_body_predicate(
+        &mut self,
+        first: Token<'source>,
+        existing_groups: usize,
+        has_receiver: bool,
+        parameter_names: &[Option<&str>],
+    ) -> Result<(TraitMethodValue<'source>, usize, usize), ParseError> {
+        let mut groups = self.open_method_body_groups(existing_groups)?;
+        let mut value = if groups != 0
+            && self
+                .peek()?
+                .is_some_and(|token| token.kind == TokenKind::CloseParen)
+        {
+            TraitMethodValue::Unit(first.span)
+        } else {
+            self.method_body_atom(has_receiver, parameter_names)?
+        };
+        let mut end = value.span().end;
+        self.take_method_body_group_closings(&mut groups, &mut end)?;
+        if let Some((operator_token, operator)) = self.method_body_operator()?
+            && matches!(
+                operator,
+                crate::BinaryOperator::Equal
+                    | crate::BinaryOperator::NotEqual
+                    | crate::BinaryOperator::Less
+                    | crate::BinaryOperator::LessEqual
+                    | crate::BinaryOperator::Greater
+                    | crate::BinaryOperator::GreaterEqual
+            )
+        {
+            let left = value.binary_operand().ok_or_else(|| {
+                self.error(
+                    ParseErrorKind::UnsupportedTraitDefaultBody,
+                    Some(operator_token),
+                )
+            })?;
+            self.take()?;
+            let right_groups = self.open_method_body_groups(existing_groups + groups)?;
+            let right_token = self.peek()?;
+            let right_value = self.method_body_atom(has_receiver, parameter_names)?;
+            let right = right_value.binary_operand().ok_or_else(|| {
+                self.error(ParseErrorKind::UnsupportedTraitDefaultBody, right_token)
+            })?;
+            if !matches!(left, TraitMethodBinaryOperand::Input(_))
+                && !matches!(right, TraitMethodBinaryOperand::Input(_))
+            {
+                return Err(self.error(
+                    ParseErrorKind::UnsupportedTraitDefaultBody,
+                    Some(operator_token),
+                ));
+            }
+            end = self.close_method_body_groups(right_groups, right_value.span().end)?;
+            value = TraitMethodValue::Comparison(TraitMethodComparison {
+                left,
+                right,
+                operator,
+                span: Span {
+                    start: value.span().start,
+                    end,
+                },
+            });
+            self.take_method_body_group_closings(&mut groups, &mut end)?;
+        }
+        Ok((value, groups, end))
+    }
+
+    fn method_body_value(
+        &mut self,
+        first: Token<'source>,
+        has_receiver: bool,
+        parameter_names: &[Option<&str>],
+    ) -> Result<TraitMethodValue<'source>, ParseError> {
+        let (mut value, groups, mut end) =
+            self.method_body_predicate(first, 0, has_receiver, parameter_names)?;
+        if let Some((operator_token, operator)) = self.method_body_operator()?
+            && matches!(
+                operator,
+                crate::BinaryOperator::LogicalAnd | crate::BinaryOperator::LogicalOr
+            )
+        {
+            let left = value.logical_operand().ok_or_else(|| {
+                self.error(
+                    ParseErrorKind::UnsupportedTraitDefaultBody,
+                    Some(operator_token),
+                )
+            })?;
+            self.take()?;
+            let first = self
+                .peek()?
+                .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
+            let (right_value, right_groups, right_end) =
+                self.method_body_predicate(first, groups, has_receiver, parameter_names)?;
+            let right = right_value.logical_operand().ok_or_else(|| {
+                self.error(ParseErrorKind::UnsupportedTraitDefaultBody, Some(first))
+            })?;
+            end = self.close_method_body_groups(right_groups, right_end)?;
+            value = TraitMethodValue::Logical {
+                left,
+                right,
+                operator,
+                span: Span {
+                    start: value.span().start,
+                    end,
+                },
+            };
+        }
+        end = self.close_method_body_groups(groups, end)?;
         if let TraitMethodValue::Unit(span) = &mut value {
             span.end = end;
         }
