@@ -124,7 +124,11 @@ service route remain to be connected. To verify the installed firmware
 without changing it, boot Linux and collect the `i8042` and `serio` messages
 with `dmesg | grep -Ei 'i8042|serio|atkbd|cros.ec'` and any keyboard PnP
 ID and resource records under `/sys/bus/pnp/devices/`. Record the firmware
-version alongside them.
+version alongside them. The PS/2 keyboard service accepts either raw set 2
+or controller-translated set 1 and emits the same normalized key events.
+Its controller owner must select the mode from the actual stream
+configuration, not guess from keystrokes. This does not establish which
+mode the installed Dragonair firmware uses.
 
 ### Future Chromebook USB write check
 
