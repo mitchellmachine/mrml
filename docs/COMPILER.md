@@ -136,11 +136,12 @@ generic implementations. The unit type `()` has one identity across direct
 uses and aliases in trait positions. Concrete tuples in trait positions
 share identity by their ordered fields, including nested tuples. Field aliases
 and whitespace preserve identity, and a one-element tuple requires its trailing comma.
-An array with a `usize` literal length in a trait position uses its resolved
-element type and numeric length for identity. This includes nested arrays
-and arrays with tuple elements. Array and element type aliases preserve that
-identity. An unsized tuple field may appear only at the end. Implementations
-can use an unsized receiver while providing a sized associated type value.
+An array with a `usize` length in a trait position uses its resolved element type
+and evaluated length for identity. This includes supported closed constant
+expressions, nested arrays, and arrays with tuple elements. Array and element
+type aliases preserve that identity. An unsized tuple field may appear only at
+the end. Implementations can use an unsized receiver while providing a sized
+associated type value.
 Trait type parameters have an implicit `Sized` requirement. Concrete defaults,
 supertrait arguments, and explicit or defaulted implementation arguments must
 satisfy it, including when a default resolves to the receiver.
