@@ -1427,7 +1427,12 @@ pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
     (name.text != "_").then_some((name.text, qualified))
 }
 
-pub(crate) fn raw_pointer_pointee(text: &str) -> Option<&str> {
+pub(crate) struct RawPointerType<'source> {
+    pub(crate) pointee: &'source str,
+    pub(crate) mutable: bool,
+}
+
+pub(crate) fn raw_pointer_type(text: &str) -> Option<RawPointerType<'_>> {
     let mut tokens = Lexer::new(text);
     if tokens.next_token().ok()??.text != "*" {
         return None;
@@ -1442,7 +1447,10 @@ pub(crate) fn raw_pointer_pointee(text: &str) -> Option<&str> {
         || first.kind == TokenKind::OpenBracket
         || flat_type_name(pointee).is_some()
         || is_unit_type(pointee))
-    .then_some(pointee)
+    .then_some(RawPointerType {
+        pointee,
+        mutable: qualifier.text == "mut",
+    })
 }
 
 pub(crate) struct ReferenceType<'source> {
@@ -1709,7 +1717,7 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
     if flat_type_name(element).is_none()
         && core_primitive_path(element).is_none()
         && !is_unit_type(element)
-        && raw_pointer_pointee(element).is_none()
+        && raw_pointer_type(element).is_none()
         && reference_type(element).is_none()
         && scalar_function_pointer_type(element).is_none()
     {
@@ -5001,7 +5009,7 @@ impl<'source> Parser<'source> {
             && target.tuple_type_fields().is_none()
             && fixed_array_type(target_type).is_none()
             && slice_type(target_type).is_none()
-            && raw_pointer_pointee(target_type).is_none()
+            && raw_pointer_type(target_type).is_none()
             && reference_type(target_type).is_none()
             && scalar_function_pointer_type(target_type).is_none()
         {

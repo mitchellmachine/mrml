@@ -597,6 +597,11 @@ enum SourceTraitTypeShape {
     Array { element: TraitTypeId, length: u64 },
     Slice { element: TraitTypeId },
     StaticReference { pointee: TraitTypeId, mutable: bool },
+    RawPointer { pointee: TraitTypeId, mutable: bool },
+}
+
+fn source_raw_pointer_type(name: &str) -> Option<crate::parser::RawPointerType<'_>> {
+    crate::parser::raw_pointer_type(crate::parser::ungrouped_type(name))
 }
 
 fn source_static_reference_type(name: &str) -> Option<crate::parser::ReferenceType<'_>> {
@@ -2235,6 +2240,13 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 mutable: reference.mutable,
             });
         }
+        if let Some(pointer) = source_raw_pointer_type(canonical.unwrap_or(name)) {
+            let pointee = self.get_type_at_depth(pointer.pointee, depth + 1)?.id;
+            return self.type_with_shape(SourceTraitTypeShape::RawPointer {
+                pointee,
+                mutable: pointer.mutable,
+            });
+        }
         self.interned_type(canonical?)
     }
 
@@ -2615,6 +2627,24 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 },
             );
         }
+        if let Some(pointer) = source_raw_pointer_type(canonical.unwrap_or(source_type.text)) {
+            let pointee = self.intern_type_at_depth(
+                TypeRef {
+                    text: pointer.pointee,
+                    span: source_type.span,
+                },
+                traits,
+                resolve_module_length,
+                depth + 1,
+            )?;
+            return self.intern_shape(
+                source_type,
+                SourceTraitTypeShape::RawPointer {
+                    pointee,
+                    mutable: pointer.mutable,
+                },
+            );
+        }
         if crate::parser::flat_type_name(source_type.text)
             .is_some_and(|(name, _)| traits.get(name).is_some())
         {
@@ -2744,7 +2774,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 .flatten()
                 .all(|field| self.type_is_sized(*field)),
             Some(
-                SourceTraitTypeShape::Array { .. } | SourceTraitTypeShape::StaticReference { .. },
+                SourceTraitTypeShape::Array { .. }
+                | SourceTraitTypeShape::StaticReference { .. }
+                | SourceTraitTypeShape::RawPointer { .. },
             ) => true,
             Some(SourceTraitTypeShape::Slice { .. }) => false,
             None => self.types[index].is_some_and(|ty| ty.name != "str"),
@@ -3141,6 +3173,7 @@ fn supported_source_trait_type(name: &str) -> bool {
         || source_array_type_parts(name).is_some()
         || crate::parser::slice_type(name).is_some()
         || source_static_reference_type(name).is_some()
+        || source_raw_pointer_type(name).is_some()
     {
         return true;
     }
