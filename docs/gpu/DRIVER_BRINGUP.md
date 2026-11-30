@@ -104,4 +104,23 @@ The self-built Windows CLI acknowledged the existing local 620.73.04 manifest, 1
 
 This transport fixture runs in the Windows host process and ends before device registration. Delivering an authenticated firmware buffer to an admitted driver microVM, proving the complete platform lease and containment, initializing the GPU, and presenting a verified first frame remain separate requirements for physical display ownership.
 
+### Signed device-free receiver in hosted KVM
+
+The opt-in `mrml-nvidia-firmware-probe` diagnostic runs the same target, manifest, size and SHA-256 checks as the Windows receiver inside a disposable guest. Its read-only profile pins a synthetic manifest for the desktop candidate and two three-byte test images. The signed guest accepts at most 128 bytes through fixed intercepted port reads into private memory. It requires the target, exact record, both ordered images, a final commit and end of frame before returning `PAIR`. Each delivery gets one guest. The monitor checks that the admitted route is live before each entry, consumes only the expected port exits and retires the route at teardown. The diagnostic has no projected PCI resources, DMA, interrupts, shared mailbox or firmware loader.
+
+The Linux KVM release test ran in Arch WSL on the pinned Oracle 5. Ten separate guest deliveries covered a wrong candidate, changed record, swapped images, modified companion, absent companion, missing commit, trailing data, oversized frame, sender disconnect while waiting for data and a complete fresh pair. Only the last produced `PAIR`. A control using the same signed image with an unrelated disposable public root stopped at `Signature(UntrustedPublicKey)` before guest preparation. The ordinary Linux KVM suite passed 25 tests and listed 17 opt-in tests as ignored. The signed receiver and existing signed graphics queue tests each passed when run explicitly. The Windows build-tool suite passed 180 tests.
+
+To repeat from the checkout, use an empty private directory for `MRML_NVIDIA_RECEIVER_PROFILE` and the installed pinned compiler. Set `MRML_NVIDIA_RECEIVER_PE` to `target/mrml-native/mrml_native-x86_64-unknown-uefi/release/mrml-nvidia-firmware-probe.efi`. Run the following with Linux KVM available.
+
+```sh
+mrml build org.mrml.service.graphics --target native --release
+mrml build org.mrml.tool.sign --target linux --release
+mrml test org.mrml.system.vmm-kvm --target linux --release
+target/mrml-native/linux/release/mrml-sign keygen "$MRML_NVIDIA_RECEIVER_PROFILE/receiver.private" "$MRML_NVIDIA_RECEIVER_PROFILE/receiver.public"
+target/mrml-native/linux/release/mrml-sign sign-bundle vm 1 "$MRML_NVIDIA_RECEIVER_PE" "$MRML_NVIDIA_RECEIVER_PROFILE/receiver.private" "$MRML_NVIDIA_RECEIVER_PROFILE/receiver.signed"
+target/mrml-native/linux/release/mrml_kvm_tests --ignored --exact native::launch::tests::firmware_receiver::signed_guest_checks_manifest_and_both_roles
+```
+
+The Windows command still uses its local receiver thread. The production driver needs a release-admitted native microVM endpoint and bounded delivery of the full user-supplied images under its release pins. Hardware activation also requires the verified exclusive requester/reset group, DMA and interrupt containment, successful device initialization and a verified replacement frame before GOP handoff. This diagnostic leaves those gates closed.
+
 Patent review: NOT_TRIGGERED. The host utility combines the existing SHA-256 implementation, the OS archive reader and ordinary filesystem publication. [Review log](../patents/REVIEW_LOG.md)
