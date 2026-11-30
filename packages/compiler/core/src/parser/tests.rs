@@ -70,7 +70,7 @@ mod tests {
             panic!("expected a trait");
         };
         let method = declaration.methods()[0].unwrap();
-        assert!(method.receiver);
+        assert!(method.receiver.is_some());
         assert!(method.generic_parameters().is_empty());
         assert!(reference_type("&'a u8").is_none());
 
@@ -803,7 +803,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing_for.kind, ParseErrorKind::ExpectedFor);
 
-        let body = Parser::new("impl Visible for u32 { fn value() {} }")
+        let body = Parser::new("impl Visible for u32 { const VALUE: u32 = 42; }")
             .parse_module::<3, 1>()
             .unwrap_err();
         assert_eq!(
