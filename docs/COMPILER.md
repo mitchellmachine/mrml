@@ -146,7 +146,10 @@ the end. Implementations can use an unsized receiver while providing a sized
 associated type value.
 Trait type parameters have an implicit `Sized` requirement. Concrete defaults,
 supertrait arguments, and explicit or defaulted implementation arguments must
-satisfy it, including when a default resolves to the receiver.
+satisfy it, including when a default resolves to the receiver. Matching a
+generic implementation also requires sized parameter bindings. This keeps a
+sized blanket implementation disjoint from implementations for unsized
+receivers when the two heads would otherwise overlap.
 An explicit concrete associated type
 projection must resolve during implementation admission, including in generic
 or conditional implementations with no function uses. For a parameter-dependent
