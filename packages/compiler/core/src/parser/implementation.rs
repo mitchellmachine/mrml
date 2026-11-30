@@ -1139,7 +1139,6 @@ pub(crate) struct TraitMethodSignature<'source> {
     pub(crate) receiver: Option<TraitMethodReceiver>,
     generic_parameters: [Option<&'source str>; MAX_SOURCE_TRAIT_ARGUMENTS],
     generic_parameter_count: usize,
-    lifetime_parameter_count: usize,
     parameters: [Option<TypeRef<'source>>; MAX_TRAIT_METHOD_PARAMETERS],
     pub(crate) return_type: Option<TypeRef<'source>>,
     pub(crate) body: Option<TraitMethodBody<'source>>,
@@ -1159,17 +1158,13 @@ pub(crate) enum TraitMethodReceiver {
 pub(crate) enum TraitMethodBody<'source> {
     Unit(Span),
     Integer { literal: &'source str, span: Span },
+    ScalarLiteral { literal: &'source str, span: Span },
+    Parameter { index: usize, span: Span },
 }
 
 impl<'source> TraitMethodSignature<'source> {
     pub(crate) fn generic_parameters(&self) -> &[Option<&'source str>] {
         &self.generic_parameters[..self.generic_parameter_count]
-    }
-
-    pub(crate) fn supports_concrete_implementation(&self) -> bool {
-        self.generic_parameter_count == 0
-            && self.lifetime_parameter_count == 0
-            && self.receiver_bound.is_none()
     }
 
     pub(crate) fn parameter_types(&self) -> &[Option<TypeRef<'source>>] {
@@ -5841,7 +5836,10 @@ impl<'source> Parser<'source> {
         Ok((references, nested, elided))
     }
 
-    fn method_body(&mut self) -> Result<TraitMethodBody<'source>, ParseError> {
+    fn method_body(
+        &mut self,
+        parameter_names: &[Option<&str>],
+    ) -> Result<TraitMethodBody<'source>, ParseError> {
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
         while let Some(token) = self.peek()? {
             if token.kind == TokenKind::CloseBrace {
@@ -5867,6 +5865,34 @@ impl<'source> Parser<'source> {
                 return Ok(TraitMethodBody::Integer {
                     literal: &self.source[span.start..span.end],
                     span,
+                });
+            }
+            if matches!(token.kind, TokenKind::Character | TokenKind::ByteCharacter)
+                || matches!(token.text, "true" | "false")
+            {
+                self.take()?;
+                self.expect_kind(
+                    TokenKind::CloseBrace,
+                    ParseErrorKind::UnsupportedTraitDefaultBody,
+                )?;
+                return Ok(TraitMethodBody::ScalarLiteral {
+                    literal: token.text,
+                    span: token.span,
+                });
+            }
+            if let Some(name) = token.value_identifier().filter(|name| name.text != "_")
+                && let Some(index) = parameter_names
+                    .iter()
+                    .position(|bound| *bound == Some(name.text))
+            {
+                self.take()?;
+                self.expect_kind(
+                    TokenKind::CloseBrace,
+                    ParseErrorKind::UnsupportedTraitDefaultBody,
+                )?;
+                return Ok(TraitMethodBody::Parameter {
+                    index,
+                    span: name.span,
                 });
             }
             self.expect_kind(
@@ -6052,7 +6078,7 @@ impl<'source> Parser<'source> {
                     span,
                 });
             }
-            Some(self.method_body()?)
+            Some(self.method_body(&parameter_names[..parameter_count])?)
         } else {
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
             None
@@ -6090,7 +6116,6 @@ impl<'source> Parser<'source> {
             receiver,
             generic_parameters,
             generic_parameter_count,
-            lifetime_parameter_count,
             parameters,
             return_type,
             body,

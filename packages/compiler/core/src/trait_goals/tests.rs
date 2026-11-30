@@ -1278,6 +1278,409 @@ mod tests {
     }
 
     #[test]
+    fn concrete_trait_methods_normalize_own_associated_parameter_and_result_types() {
+        let source = concat!(
+            "trait Read { type Value; fn read(&self, input: Self::Value) -> Self::Value; } ",
+            "impl Read for u8 { type Value = i8; fn read(&self, _: i8) -> Self::Value { -42 } } ",
+            "fn check() where u8: Read<Value = i8> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("{ -42 }", "{ 128 }");
+        let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "128");
+    }
+
+    #[test]
+    fn concrete_trait_methods_normalize_inherited_associated_types() {
+        let source = concat!(
+            "trait Base { type Value; } trait Read: Base { fn read(&self) -> Self::Value; } ",
+            "impl Base for u8 { type Value = i16; } ",
+            "impl Read for u8 { fn read(&self) -> i16 { -42 } } ",
+            "fn check() where u8: Read {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("fn read(&self) -> i16", "fn read(&self) -> u16");
+        let module = Parser::new(&source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+        );
+    }
+
+    #[test]
+    fn concrete_trait_methods_match_qualified_associated_types_by_trait_instance() {
+        let source = concat!(
+            "trait Base<T> { type Value; } ",
+            "trait Read: Base<u8> + Base<u16> { fn read(&self) -> <Self as Base<u16>>::Value; } ",
+            "impl Base<u8> for u8 { type Value = u16; } ",
+            "impl Base<u16> for u8 { type Value = i16; } ",
+            "impl Read for u8 { fn read(&self) -> <Self as Base<u16>>::Value { -42 } } ",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let source = source.replace("Base<u16>>::Value { -42 }", "Base<u8>>::Value { 42 }");
+        let module = Parser::new(&source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+        );
+    }
+
+    #[test]
+    fn concrete_qualified_method_arguments_respect_declaration_and_impl_scope() {
+        let source = concat!(
+            "type T = u8; ",
+            "trait Read<T> { type Value; fn read(&self) -> <Self as Read<T>>::Value; } ",
+            "impl Read<u8> for u16 { type Value = i16; ",
+            "fn read(&self) -> <Self as Read<T>>::Value { -42 } }",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let source = source.replace("type T = u8", "type T = u16");
+        let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsatisfiedMethodProjectionTraitBound
+        );
+    }
+
+    #[test]
+    fn trait_default_methods_can_return_a_named_scalar_parameter() {
+        let source = concat!(
+            "type Sample = i16; ",
+            "trait Echo { fn read(&self, _: bool, value: Sample) -> i16 { value } } ",
+            "impl Echo for u8 {} fn check() where u8: Echo {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("-> i16", "-> u16");
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "value");
+    }
+
+    #[test]
+    fn implemented_trait_methods_bind_their_own_parameter_names() {
+        let source = concat!(
+            "trait Echo { type Output; fn read(&self, value: Self::Output) -> Self::Output; } ",
+            "impl Echo for u8 { type Output = i16; ",
+            "fn read(&self, r#match: Self::Output) -> Self::Output { r#match } }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let source = source.replace("{ r#match }", "{ value }");
+        let error = Parser::new(&source).parse_module::<2, 1>().unwrap_err();
+        assert_eq!(
+            error.kind,
+            crate::ParseErrorKind::UnsupportedTraitDefaultBody
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "value");
+    }
+
+    #[test]
+    fn trait_method_bodies_accept_boolean_char_and_byte_literals() {
+        let source = concat!(
+            "type Ready = bool; ",
+            "trait Answer { fn ready(&self) -> Ready { true } ",
+            "fn glyph(&self) -> char; fn code(&self) -> u8; } ",
+            "impl Answer for u16 { fn ready(&self) -> bool { false } ",
+            "fn glyph(&self) -> char { '\u{3bb}' } ",
+            "fn code(&self) -> u8 { b'\\xFF' } } ",
+            "fn check() where u16: Answer {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_method_scalar_literals_reject_wrong_types_and_invalid_characters() {
+        let cases = [
+            (
+                "trait Answer { fn ready(&self) -> u8 { true } }",
+                SourceTraitImplementationErrorKind::TraitMethodScalarLiteralResultMismatch,
+                "true",
+            ),
+            (
+                "trait Answer { fn code(&self) -> u16 { b'X' } }",
+                SourceTraitImplementationErrorKind::TraitMethodScalarLiteralResultMismatch,
+                "b'X'",
+            ),
+            (
+                "trait Answer { fn glyph(&self) -> char { '\\xFF' } }",
+                SourceTraitImplementationErrorKind::InvalidTraitMethodScalarLiteral,
+                "'\\xFF'",
+            ),
+        ];
+        for (source, kind, literal) in cases {
+            let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], literal);
+        }
+    }
+
+    #[test]
+    fn trait_default_methods_return_the_same_sized_generic_type() {
+        let source = concat!(
+            "trait Echo<T: ?Sized> where T: Sized { ",
+            "fn outer(&self, value: T) -> T { value } ",
+            "fn local<U>(&self, value: U) -> U { value } ",
+            "fn same(&self, value: Self) -> Self where Self: Sized { value } } ",
+            "impl Echo<i16> for u8 {} ",
+            "fn check() where u8: Echo<i16> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn symbolic_method_values_preserve_type_identity_and_sized_bounds() {
+        let cases = [
+            (
+                "trait Echo<T, U> { fn read(&self, value: T) -> U { value } }",
+                SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch,
+            ),
+            (
+                "trait Echo<T: ?Sized> { fn read(&self, value: T) -> T { value } }",
+                SourceTraitImplementationErrorKind::UnsizedTraitMethodParameter,
+            ),
+            (
+                "trait Echo { fn read(&self, value: Self) -> Self { value } }",
+                SourceTraitImplementationErrorKind::UnsizedTraitMethodParameter,
+            ),
+            (
+                "trait Echo<u8> { fn read(&self) -> u8 { 42 } }",
+                SourceTraitImplementationErrorKind::IntegerDefaultMethodRequiresIntegerResult,
+            ),
+        ];
+        for (source, expected) in cases {
+            let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, expected);
+        }
+    }
+
+    #[test]
+    fn trait_default_methods_return_sized_associated_values() {
+        let source = concat!(
+            "trait Base<T> { type Value; } ",
+            "trait Echo<T>: Base<T> { ",
+            "fn read(&self, value: Self::Value) -> <Self as Base<T>>::Value { value } } ",
+            "impl Base<u8> for u16 { type Value = i16; } ",
+            "impl Echo<u8> for u16 {} fn check() where u16: Echo<u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_default_body_projections_require_the_same_sized_type() {
+        let mismatched = concat!(
+            "trait Base<T> { type Value; } ",
+            "trait Echo: Base<u8> + Base<u16> { fn read(&self, value: ",
+            "<Self as Base<u8>>::Value) -> <Self as Base<u16>>::Value { value } }",
+        );
+        for (source, expected) in [
+            (
+                mismatched,
+                SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch,
+            ),
+            (
+                "trait Echo { type Value: ?Sized; fn read(&self, value: Self::Value) -> Self::Value { value } }",
+                SourceTraitImplementationErrorKind::UnsizedTraitMethodParameter,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, expected);
+            assert_eq!(&source[error.span.start..error.span.end], "value");
+        }
+    }
+
+    #[test]
+    fn implemented_generic_methods_match_parameters_by_position() {
+        let source = concat!(
+            "type B = u8; ",
+            "trait Echo { fn read<T, U>(&self, first: T, value: U) -> U; } ",
+            "impl Echo for u16 { fn read<A, B>(&self, _: A, value: B) -> B { value } } ",
+            "fn check() where u16: Echo {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("_: A", "_: B");
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "B");
+    }
+
+    #[test]
+    fn implemented_generic_methods_check_arity_and_returned_parameter_type() {
+        for (source, expected) in [
+            (
+                "trait Echo { fn read<T>(&self, value: T) -> T; } impl Echo for u8 { fn read<T, U>(&self, value: T) -> T { value } }",
+                SourceTraitImplementationErrorKind::TraitMethodTypeParameterCountMismatch,
+            ),
+            (
+                concat!(
+                    "trait Echo { fn read<T, U>(&self, first: T, second: U) -> U; } ",
+                    "impl Echo for u8 { fn read<A, B>(&self, first: A, _: B) -> B { first } }",
+                ),
+                SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch,
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, expected);
+        }
+    }
+
+    #[test]
+    fn concrete_method_implementations_respect_receiver_sized_bounds() {
+        let source = concat!(
+            "use core::marker::Sized as WellSized; ",
+            "trait Make { fn make(&self) -> u8 where Self: WellSized; } ",
+            "impl Make for u16 { fn make(&self) -> u8 where Self: WellSized { 42 } } ",
+            "impl Make for str { fn make(&self) -> u8 { 42 } } ",
+            "fn check() where str: Make, dyn Make: Make {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace(
+            "for str { fn make(&self) -> u8 {",
+            "for str { fn make(&self) -> u8 where Self: WellSized {",
+        );
+        let module = Parser::new(&source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsizedTraitMethodReceiver
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "WellSized");
+    }
+
+    #[test]
+    fn method_type_parameters_can_shadow_the_sized_marker() {
+        let source = concat!(
+            "trait Make { fn make<T>(&self) -> u8; } ",
+            "impl Make for u16 { fn make<Sized>(&self) -> u8 where Self: Sized { 42 } }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsupportedMethodImplementationBound
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Sized");
+    }
+
+    #[test]
+    fn concrete_trait_method_receivers_allow_equivalent_or_broader_lifetimes() {
+        for (declaration, implementation) in [
+            ("<'a>(&'a self)", "(&self)"),
+            ("(&self)", "<'b>(self: &'b Self)"),
+            ("(&'static self)", "(&self)"),
+            ("<'a>(&'a mut self)", "<'b>(&'b mut self)"),
+        ] {
+            let source = concat!(
+                "trait Echo { fn readDECLARATION -> u8; } ",
+                "impl Echo for u16 { fn readIMPLEMENTATION -> u8 { 42 } } ",
+                "fn check() where dyn Echo: Echo {}",
+            )
+            .replace("DECLARATION", declaration)
+            .replace("IMPLEMENTATION", implementation);
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+    }
+
+    #[test]
+    fn concrete_trait_method_receivers_reject_restricted_lifetimes_or_changed_mutability() {
+        for receiver in ["&'static self", "&mut self", "self"] {
+            let source = concat!(
+                "trait Echo { fn read<'a>(&'a self) -> u8; } ",
+                "impl Echo for u16 { fn read(RECEIVER) -> u8 { 42 } }",
+            )
+            .replace("RECEIVER", receiver);
+            let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+            );
+            assert_eq!(&source[error.span.start..error.span.end], "read");
+        }
+    }
+
+    #[test]
     fn trait_object_bindings_resolve_parameterized_inherited_associated_types() {
         let source = concat!(
             "trait Supply<T> { type Item; } trait Middle<T> where Self: Supply<T> {} ",

@@ -265,7 +265,7 @@ impl CompileError {
                 "give the result reference a lifetime because it cannot be inferred from these inputs"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitDefaultBody) => {
-                "supported method bodies contain unit expressions or a final integer literal"
+                "supported method bodies contain unit expressions, a final scalar literal, or a final named parameter"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateDefaultMethodParameter) => {
                 "this parameter name is already bound in the method"
@@ -523,11 +523,23 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodImplementationSignature,
                 ..
-            }) => "method implementations currently support non-generic signatures without method-specific where clauses",
+            }) => "method implementations currently require a concrete impl and a signature in the supported type subset",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedMethodImplementationBound,
+                ..
+            }) => "method implementations currently support the Self: Sized bound",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedTraitMethodReceiver,
+                ..
+            }) => "this concrete receiver type cannot satisfy the method's Sized bound",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodParameter,
                 ..
-            }) => "method implementation parameters currently require unit or a primitive scalar type",
+            }) => "this parameter needs unit, a primitive scalar, or a supported Sized type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitMethodTypeParameterCountMismatch,
+                ..
+            }) => "the number of method type parameters differs from the trait declaration",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch,
                 ..
@@ -544,6 +556,22 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral,
                 ..
             }) => "this integer literal does not match the method's result type or range",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::InvalidTraitMethodScalarLiteral,
+                ..
+            }) => "this method contains an invalid Boolean or character literal",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitMethodScalarLiteralResultMismatch,
+                ..
+            }) => "this Boolean or character literal's type differs from the method's result type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch,
+                ..
+            }) => "the returned parameter's type differs from the method's result type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedTraitMethodParameter,
+                ..
+            }) => "the returned parameter needs a Sized bound to be passed and returned by value",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::WrongTraitObjectArgumentCount,
                 ..
