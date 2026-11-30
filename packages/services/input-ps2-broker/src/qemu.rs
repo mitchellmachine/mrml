@@ -456,12 +456,19 @@ fn run(dir: &Path) -> io::Result<()> {
     // the controller command byte rather than guessing from a scan prefix.
     qtest.qtest("outb 0x64 0x60")?;
     qtest.qtest("outb 0x60 0x40")?;
+    // Emulation owns these ports exclusively with the fixture CPU halted.
+    // The tested service adapter still requires corroborated discovery.
+    let mut captured = crate::controller::StreamingController::bind(
+        crate::discovery::KeyboardDiscovery::AcpiPnpKeyboard,
+        &mut qtest,
+    )
+    .unwrap();
     let mut translated = Ps2Keyboard::new(mrml_input_ps2_keyboard::WireFormat::TranslatedSet1);
     for (down, raw) in [(true, 0x30), (false, 0xb0)] {
         qmp.qmp(&std::format!(
             r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"b"}}}}}}]}}}}"#
         ))?;
-        assert_eq!(broker.poll(&mut qtest)?, 1);
+        assert_eq!(broker.poll(&mut captured).unwrap(), 1);
         assert_eq!(broker.next_keyboard(), Some(InputByte::Data(raw)));
         let key = translated.push(raw).unwrap();
         assert_eq!(
@@ -481,4 +488,16 @@ fn run(dir: &Path) -> io::Result<()> {
         Some(&['a', 'b'][..])
     );
     verify_pci_supervisor(&mut qtest)
+}
+
+impl crate::controller::ClaimedController for Channel {
+    type Error = io::Error;
+
+    fn next_stream_byte(&mut self) -> io::Result<Option<(u8, u8)>> {
+        let status = self.read_port(0x64)?;
+        if status & OBF == 0 {
+            return Ok(None);
+        }
+        Ok(Some((status, self.read_port(0x60)?)))
+    }
 }
