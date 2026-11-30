@@ -71,16 +71,18 @@ the boot-time route into the desktop are not wired. Device reports cannot
 directly interact with a trusted prompt;
 the existing [accessibility and authority rules](ACCESSIBILITY.md) apply.
 
-The hardware supervisor also has a native-runtime report route. Its test
-uses the real Gigakernel task inbox and a signal-only endpoint to transfer
-one exact eight-byte report to a separately admitted decoder task. The
-receiver checks the kernel-stamped endpoint and sender, connection
-generation, and sequence; retirement, capability withdrawal and inbox
-overflow invalidate queued reports. This is a hosted test of native
-runtime code, not execution of the native supervisor or decoder guest.
-The route does not transfer device authority. The platform must still
-prove xHCI and DMA custody before starting the driver, and connect the
-decoder's output to the live desktop seat.
+The hardware supervisor also has a native-runtime keyboard input route.
+Its test uses two real Gigakernel task inboxes. A signal-only endpoint
+carries each eight-byte report to a separately admitted decoder task;
+a second signal-only endpoint carries only decoded presses to a separately
+admitted desktop task. Both legs check the kernel-stamped endpoint and
+sender, connection generation, and sequence. Withdrawing the upstream
+grant also invalidates any queued downstream press. The desktop's normal
+focus policy rejects typing before the terminal has focus, and CLISHELL
+responds to the subsequent ``echo hi``. This is a hosted test of native
+runtime code, not execution of the native supervisor or the three guests.
+The route does not grant hardware access. The platform still needs to
+prove xHCI and DMA custody and invoke these routes at live startup.
 
 ## Boot display and compositor service
 
