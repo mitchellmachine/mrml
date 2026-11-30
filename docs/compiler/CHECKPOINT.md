@@ -1,5 +1,15 @@
 # mrml-rustc durable checkpoint
 
+## 2026-11-30: Compound trait-method predicates
+
+Source checking covers primitive ordering and comparison literals,
+supported shared-reference unary operands, and grouped Boolean predicates
+with comparison precedence. This does not add general method invocation
+or runtime dispatch.
+Worker checkpoint: `a2f523a845346d3a439762720be96e6e753fff5b`.
+Oracle: `df75c16c97e310baa8accd9e056daa44cc2450c2`.
+
+
 ## 2026-11-30: Primitive operators in checked trait methods
 
 Source checking accepts Boolean and integer inversion, signed integer
