@@ -1,5 +1,16 @@
 # mrml-rustc durable checkpoint
 
+## 2026-11-30: Qualified constant types and bounded trait method bodies
+
+The compiler checks qualified and shorthand associated type projections
+in required and supplied scalar trait constants, and resolves bare `Self`
+to the implementation type. Checked trait method definitions accept
+bounded grouping, terminal explicit returns and two-arm Boolean
+conditionals, plus mutable receiver and named parameter bindings. This
+does not add general method calls, runtime dispatch, or associated
+constant value lookup. Worker checkpoint: `0a9a2a2570ecec96a1ea24275696e93a3869f711`.
+Oracle: `df75c16c97e310baa8accd9e056daa44cc2450c2`.
+
 This file is the short recovery record for the independent compiler lane. It
 does not replace `docs/COMPILER.md`, the oracle records, or the detailed
 evidence ledger in `packages/compiler/core/README.md`. If chat history or a local
