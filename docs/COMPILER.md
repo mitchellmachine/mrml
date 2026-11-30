@@ -188,14 +188,32 @@ outside its receiver prevents object use unless it requires
 Unit-returning methods can provide a default body containing empty
 statements or unit expressions. Integer-returning methods can provide
 a final integer literal, including unary negation, checked against the
-declared result type. A concrete implementation can supply or override
-a method with one of those body forms when the impl and method introduce
-no generic parameters and the method has no where clause. Parameter
-types can be unit or primitive scalar values, including type aliases.
-Receiver kind, parameter types, and result type must match the declaration
-after resolving the trait arguments, their defaults, and `Self`. Implementations can omit default methods and
-must supply required methods. Other method bodies, calls, and runtime
-dispatch remain pending.
+declared result type. Boolean, character, and byte character literals
+require `bool`, `char`, and `u8` results respectively. A method can
+return its own named unit or primitive scalar parameter when its type
+matches the result. A default method can also return a named parameter
+of a type parameter, `Self`, or a declared associated type when it is
+`Sized` and the result names the same type. Associated types match on
+the resolved trait instance and member. A concrete implementation can
+supply or override a method with a checked body. Such methods can
+introduce simple type parameters, matched by declaration order.
+Supported signatures use unit, primitive scalar values and type aliases,
+or bare method type parameters. A concrete method may state
+`where Self: Sized` when its receiver type satisfies the resolved
+`Sized` marker. The trait declaration governs whether a method
+requires a sized receiver at a call site. Other method-specific where
+clauses remain pending. Borrowed receivers can use explicit or elided
+lifetimes. A method implementation may accept a receiver with an
+arbitrary lifetime when the declaration requires `'static`. Receiver
+kind and mutability, value parameter types, and result type must match
+after resolving the trait arguments, their defaults, and `Self`.
+Lifetime-dependent value parameter and result types remain pending.
+Shorthand `Self::Item` and qualified `<Self as Trait>::Item` types
+in the declaration or implementation resolve through the concrete trait
+instance and its declared ancestors before comparison and body checking.
+A qualifier selects the exact trait instance, including its arguments.
+Implementations can omit default methods and must supply required
+methods. Other method bodies, calls, and runtime dispatch remain pending.
 Direct object types may use concrete arguments to a generic principal and
 omit arguments with concrete or earlier-parameter defaults. Defaults resolve
 in the declaring scope. An argument defaulting to `Self` must be explicit.
