@@ -379,6 +379,28 @@ mod tests {
     }
 
     #[test]
+    fn static_reference_trait_identity_preserves_mutability_and_referent() {
+        let source = concat!(
+            "type Text = str; type Shared = &'static Text; trait Gate { type Item; } ",
+            "impl Gate for Shared { type Item = &'static [u8]; } ",
+            "impl Gate for &'static mut str { type Item = (); } ",
+            "fn check() where &'static str: Gate<Item = &'static [u8]>, ",
+            "&'static mut Text: Gate<Item = ()> {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let shared = implementations.get_type("Shared").unwrap().id;
+        assert_eq!(shared, implementations.get_type("&'static str").unwrap().id);
+        assert_ne!(
+            shared,
+            implementations.get_type("&'static mut str").unwrap().id
+        );
+    }
+
+    #[test]
     fn concrete_slices_match_element_identity_and_are_unsized() {
         let source = concat!(
             "type Byte = u8; type Bytes = [Byte]; trait Gate {} ",
