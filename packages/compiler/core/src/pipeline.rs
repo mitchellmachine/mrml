@@ -270,8 +270,17 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::MethodResultLifetimeRequired) => {
                 "give the result reference a lifetime because it cannot be inferred from these inputs"
             }
+            CompileErrorKind::Parse(ParseErrorKind::MutableMethodBindingRequiresBody) => {
+                "a mutable method binding requires a method body"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::MutableWildcardMethodParameter) => {
+                "use a named method parameter with mut"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedMethodConditionalElse) => {
+                "add an else arm to this checked method conditional"
+            }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitDefaultBody) => {
-                "supported method bodies contain unit expressions or end in a scalar literal, a named parameter, or the receiver"
+                "supported method bodies can end in unit, a scalar literal, a named parameter, or the receiver, including an explicit return"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateDefaultMethodParameter) => {
                 "this parameter name is already bound in the method"
@@ -602,6 +611,10 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitMethodScalarLiteralResultMismatch,
                 ..
             }) => "this Boolean or character literal's type differs from the method's result type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::NonBooleanMethodCondition,
+                ..
+            }) => "this method condition must have type bool",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch,
                 ..
