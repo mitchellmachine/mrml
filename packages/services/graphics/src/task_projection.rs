@@ -123,3 +123,8 @@ pub fn stage_render_task<const TASKS: usize, const CAPS: usize>(
 
 #[cfg(test)]
 mod tests;
+
+mod provider_target;
+pub use provider_target::{
+    PrivateRenderTarget, ProviderTargetBinding, RenderTargetSupervisor, TargetError,
+};
