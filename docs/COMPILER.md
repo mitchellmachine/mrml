@@ -220,13 +220,40 @@ retain their type identity. For checked bodies with results independent
 of method lifetimes, borrowed inputs can use named or elided lifetimes.
 The implementation may group those input lifetimes differently, and may
 accept a shorter-lived borrow when the declaration requires `'static`.
-Nested borrows and reference results remain pending.
+A method can return an input reference with the same pointee,
+mutability, and explicit `'static` lifetime as its result. An elided
+result shares the borrowed receiver's lifetime, or the lifetime of a
+sole borrowed parameter when there is no borrowed receiver. An explicit
+result can name a lifetime shared with the receiver and one or more
+borrowed parameters. A body can return a receiver or parameter
+in that lifetime group, or return a `'static` input with a shorter
+result lifetime. A mutable input can supply a shared result.
+Borrowed fixed arrays can supply slice results with the same element
+type. An implementation can depend on a subset of the
+declaration's group. A method can return `self` by value when
+`Self` is sized and matching, or return a compatible receiver
+reference. Other lifetime relationships and nested borrows remain
+pending.
 Shorthand `Self::Item` and qualified `<Self as Trait>::Item` types
 in the declaration or implementation resolve through the concrete trait
 instance and its declared ancestors before comparison and body checking.
 A qualifier selects the exact trait instance, including its arguments.
 Implementations can omit default methods and must supply required
-methods. Other method bodies, calls, and runtime dispatch remain pending.
+methods. A local trait and each implementation may declare up to eight
+associated constants of unit, Boolean, character, or primitive integer
+type. Declarations can provide a bounded closed initializer. An
+implementation can use the default initializer or supply its own with
+the same resolved type, and must supply any required constant. A
+required constant can name a bare trait type parameter. Its
+implementation substitutes the resolved trait argument or default
+and checks the supplied constant's concrete scalar type. A required
+constant can also name a local or inherited associated type as
+`Self::Item`. A concrete implementation resolves that projection and
+supplies a constant of the same scalar type.
+Methods and associated constants share the value namespace. A trait
+with an associated constant cannot be used as a trait object principal
+or supertrait. Looking up associated constant values in expressions,
+other method bodies, calls, and runtime dispatch remain pending.
 Direct object types may use concrete arguments to a generic principal and
 omit arguments with concrete or earlier-parameter defaults. Defaults resolve
 in the declaring scope. An argument defaulting to `Self` must be explicit.

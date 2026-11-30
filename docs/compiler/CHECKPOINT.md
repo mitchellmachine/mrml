@@ -6,6 +6,16 @@ evidence ledger in `packages/compiler/core/README.md`. If chat history or a loca
 worktree is lost, recover this checkpoint first and verify every claim against
 the named commit and current source.
 
+## Oracle 5: reference results and associated constants (2026-11-30)
+
+Recover from the signed integration on `main` that records the worker range
+after `25342220` through `e65319c68ff2ec266a5ee245930bc2a14e781fef`. This
+checkpoint extends source checking to bounded borrowed results and required
+scalar trait constants, including shorthand associated type projections.
+General method calls, runtime dispatch, and use of associated constant values
+in expressions remain outside this checkpoint. Use the standalone Oracle 5
+and re-run compiler core, driver, and assurance on both supported build hosts.
+
 ## Oracle 5: trait method checkpoint (2026-11-30)
 
 Recover from the integrated trait-method batch on `main`. The signed

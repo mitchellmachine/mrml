@@ -1895,6 +1895,368 @@ mod tests {
     }
 
     #[test]
+    fn trait_method_bodies_can_return_an_exact_static_input_reference() {
+        let source = concat!(
+            "type Text = str; ",
+            "trait Echo { fn read(&self, value: &'static Text) -> &'static str { value } } ",
+            "impl Echo for u16 { fn read(&self, value: &'static str) -> &'static Text { value } } ",
+            "fn check() where dyn Echo: Echo {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_method_result_can_share_the_lifetime_of_a_single_borrowed_parameter() {
+        let source = concat!(
+            "type Text = str; ",
+            "trait Echo { fn read<'a>(count: u8, value: &'a Text) -> &'a str { value } } ",
+            "impl Echo for u16 { fn read(_: u8, value: &str) -> &'_ Text { value } } ",
+            "fn check() where u16: Echo {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_method_default_body_can_return_a_borrowed_sequence() {
+        let source = concat!(
+            "type Buffer = [u8; 4]; ",
+            "trait Echo { fn read(value: &mut Buffer) -> &mut [u8; 4] { value } } ",
+            "impl Echo for u16 {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_method_result_can_depend_on_fewer_inputs_in_an_implementation() {
+        let source = concat!(
+            "trait Pick { fn get<'a>(first: &'a str, second: &'a str) -> &'a str; } ",
+            "impl Pick for u8 { fn get<'b, 'c>(first: &'b str, _: &'c str) -> &'b str { first } } ",
+            "fn check() where u8: Pick {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_method_result_cannot_return_a_parameter_from_another_lifetime_group() {
+        let source =
+            "trait Pick { fn get<'a, 'b>(_: &'a str, second: &'b str) -> &'a str { second } }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "second");
+    }
+
+    #[test]
+    fn trait_method_elided_result_follows_the_named_receiver_lifetime() {
+        let source = concat!(
+            "trait Echo { fn read<'a>(self: &'a Self, value: &'a str) -> &str { value } } ",
+            "impl Echo for u8 { fn read<'b>(&'b self, value: &'b str) -> &'b str { value } } ",
+            "fn check() where dyn Echo: Echo {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_method_elided_receiver_result_cannot_follow_an_unrelated_parameter() {
+        let source = "trait Echo { fn read(&self, value: &str) -> &str { value } }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "value");
+    }
+
+    #[test]
+    fn trait_method_bodies_can_return_their_typed_receivers() {
+        let source = concat!(
+            "trait Keep: Sized { fn keep(self) -> Self { self } } impl Keep for u8 {} ",
+            "trait View { fn view(&self) -> &Self; } ",
+            "impl<T: ?Sized> View for T { fn view(&self) -> &Self { self } } ",
+            "fn check() where u8: Keep, str: View {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_method_body_cannot_extend_the_receiver_borrow() {
+        let source = "trait View { fn view(&self) -> &'static Self { self } }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "self");
+    }
+
+    #[test]
+    fn trait_method_body_can_shorten_and_share_a_static_mutable_input() {
+        let source = concat!(
+            "trait View { fn view<'a>(&'a self, value: &'static mut u8) -> &'a u8 { value } } ",
+            "impl View for u16 { fn view<'b>(&'b self, value: &'static mut u8) -> &'b u8 { value } } ",
+            "fn check() where dyn View: View {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn sharing_a_returned_borrow_preserves_the_pointee_type() {
+        let source =
+            "trait View { fn view(&self, value: &'static mut [u8; 3]) -> &[u8; 2] { value } }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "value");
+    }
+
+    #[test]
+    fn trait_method_body_can_unsize_a_returned_array_borrow() {
+        let source = concat!(
+            "const COUNT: usize = 3; type Buffer = [u8; COUNT]; type Bytes = [u8]; ",
+            "trait View { fn view<'a>(&'a self, value: &'static mut Buffer) -> &'a Bytes { value } } ",
+            "impl View for u16 {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module_for_target(
+            &module,
+            &traits,
+            crate::TargetLayout::X86_64,
+            &|name| (name == "COUNT").then_some(3),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unsizing_a_returned_array_borrow_preserves_its_element_type() {
+        let source = "trait View { fn view(value: &[u16; 2]) -> &[u8] { value } }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "value");
+    }
+
+    #[test]
+    fn trait_associated_constants_check_defaults_and_concrete_overrides() {
+        let source = concat!(
+            "type Count = i16; ",
+            "trait Config { const LIMIT: Count; const LABEL: char = 'x'; const ENABLED: bool = false; } ",
+            "impl Config for u8 { const LIMIT: i16 = -42; } ",
+            "impl Config for u16 { const LIMIT: Count = 42; const LABEL: char = 'y'; } ",
+            "fn check() where u8: Config, u16: Config {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn trait_associated_constants_reject_missing_unknown_or_wrong_values() {
+        for (source, kind, spelling) in [
+            (
+                "trait Config { const LIMIT: u8; } impl Config for u8 {}",
+                SourceTraitImplementationErrorKind::MissingAssociatedConstant,
+                "Config",
+            ),
+            (
+                "trait Config {} impl Config for u8 { const LIMIT: u8 = 42; }",
+                SourceTraitImplementationErrorKind::UnknownAssociatedConstant,
+                "LIMIT",
+            ),
+            (
+                "trait Config { const LIMIT: u8; } impl Config for u8 { const LIMIT: u16 = 42; }",
+                SourceTraitImplementationErrorKind::AssociatedConstantTypeMismatch,
+                "u16",
+            ),
+            (
+                "trait Config { const LIMIT: u8 = 256; }",
+                SourceTraitImplementationErrorKind::InvalidAssociatedConstantInitializer,
+                "256",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
+    fn associated_constants_and_methods_share_the_trait_value_namespace() {
+        for source in [
+            "trait Config { const ENABLED: bool = true; fn ENABLED(&self); }",
+            "trait Config { fn ENABLED(&self); const ENABLED: bool = true; }",
+            "trait Config { const ENABLED: bool; const ENABLED: bool; }",
+        ] {
+            let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(error.kind, crate::ParseErrorKind::DuplicateTraitValue);
+            assert_eq!(&source[error.span.start..error.span.end], "ENABLED");
+        }
+    }
+
+    #[test]
+    fn required_generic_associated_constants_resolve_the_exact_trait_argument() {
+        let source = concat!(
+            "type Tone = bool; ",
+            "trait Palette<Tone = i16> { const TONE: Tone; } ",
+            "impl Palette for u8 { const TONE: i16 = -42; } ",
+            "fn check() where u8: Palette<i16> {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("const TONE: i16 = -42", "const TONE: bool = false");
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::AssociatedConstantTypeMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "bool");
+    }
+
+    #[test]
+    fn required_associated_constant_types_normalize_inherited_projections() {
+        let source = concat!(
+            "trait Base { type Tone; } ",
+            "trait Palette: Base { const VALUE: Self::Tone; } ",
+            "impl Base for u8 { type Tone = i16; } ",
+            "impl Palette for u8 { const VALUE: i16 = -42; } ",
+            "fn check() where u8: Palette {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("const VALUE: i16 = -42", "const VALUE: u8 = 42");
+        let module = Parser::new(&source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::AssociatedConstantTypeMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "u8");
+    }
+
+    #[test]
+    fn required_associated_constant_type_must_name_a_declared_member() {
+        let source = "trait Palette { const VALUE: Self::Tone; }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnknownAssociatedType
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Tone");
+    }
+
+    #[test]
+    fn inherited_associated_constants_reject_trait_object_use() {
+        let source = concat!(
+            "trait Config { const LIMIT: u8 = 42; } ",
+            "trait Inherited: Config {} type Erased = dyn Inherited;",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let source = source.replace(
+            "type Erased = dyn Inherited;",
+            "type Erased = dyn Inherited; fn check() where Erased: Config {}",
+        );
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitObjectIncompatibleAssociatedConstant
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "Erased");
+    }
+
+    #[test]
+    fn trait_method_result_cannot_choose_an_unrelated_lifetime() {
+        let source = "trait Echo { fn read<'a, 'b>(value: &'a str) -> &'b str { value } }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsupportedMethodReferenceResultLifetime
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "&'b str");
+    }
+
+    #[test]
+    fn trait_method_result_does_not_extend_a_borrowed_input_lifetime() {
+        let source = concat!(
+            "trait Echo { fn read(&self, value: &'static str) -> &'static str; } ",
+            "impl Echo for u16 { fn read(&self, value: &str) -> &'static str { value } }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "value");
+    }
+
+    #[test]
     fn trait_object_bindings_resolve_parameterized_inherited_associated_types() {
         let source = concat!(
             "trait Supply<T> { type Item; } trait Middle<T> where Self: Supply<T> {} ",

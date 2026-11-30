@@ -25,8 +25,9 @@ pub const MAX_BODY_CONDITIONAL_ASSIGNMENTS: usize = 8;
 pub const MAX_FUNCTION_WHERE_PREDICATES: usize = 8;
 pub const MAX_TRAIT_SUPERTRAITS: usize = 8;
 pub const MAX_TRAIT_ASSOCIATED_TYPES: usize = 8;
+const MAX_TRAIT_ASSOCIATED_CONSTANTS: usize = 8;
 const MAX_TRAIT_METHODS: usize = 8;
-const MAX_TRAIT_METHOD_PARAMETERS: usize = 8;
+pub(crate) const MAX_TRAIT_METHOD_PARAMETERS: usize = 8;
 pub const MAX_SOURCE_TRAIT_ARGUMENTS: usize = 8;
 pub const MAX_CONDITIONAL_ASSIGNMENT_BRANCHES: usize = 4;
 pub const MAX_CONDITIONAL_BRANCH_ACTIONS: usize = 4;
@@ -1071,6 +1072,14 @@ pub struct ConstItem<'source> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TraitAssociatedConstant<'source> {
+    pub(crate) name: &'source str,
+    pub(crate) name_span: Span,
+    pub(crate) ty: TypeRef<'source>,
+    pub(crate) initializer: Option<(&'source str, Span)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TraitDeclaration<'source> {
     pub public: bool,
     pub name: &'source str,
@@ -1086,6 +1095,9 @@ pub struct TraitDeclaration<'source> {
     where_predicate_count: usize,
     associated_types: [Option<TraitAssociatedTypeDeclaration<'source>>; MAX_TRAIT_ASSOCIATED_TYPES],
     associated_type_count: usize,
+    associated_constants:
+        [Option<TraitAssociatedConstant<'source>>; MAX_TRAIT_ASSOCIATED_CONSTANTS],
+    associated_constant_count: usize,
     methods: [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS],
     method_count: usize,
     pub body: Span,
@@ -1127,6 +1139,10 @@ impl<'source> TraitDeclaration<'source> {
         self.associated_type_count
     }
 
+    pub(crate) fn associated_constants(&self) -> &[Option<TraitAssociatedConstant<'source>>] {
+        &self.associated_constants[..self.associated_constant_count]
+    }
+
     pub(crate) fn methods(&self) -> &[Option<TraitMethodSignature<'source>>] {
         &self.methods[..self.method_count]
     }
@@ -1136,7 +1152,7 @@ impl<'source> TraitDeclaration<'source> {
 pub(crate) struct TraitMethodSignature<'source> {
     pub(crate) name: &'source str,
     pub(crate) name_span: Span,
-    pub(crate) receiver: Option<TraitMethodReceiver>,
+    pub(crate) receiver: Option<TraitMethodReceiver<'source>>,
     generic_parameters: [Option<&'source str>; MAX_SOURCE_TRAIT_ARGUMENTS],
     generic_parameter_count: usize,
     parameters: [Option<TypeRef<'source>>; MAX_TRAIT_METHOD_PARAMETERS],
@@ -1146,20 +1162,35 @@ pub(crate) struct TraitMethodSignature<'source> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TraitMethodReceiver {
+pub(crate) enum TraitMethodReceiver<'source> {
     Value,
     Borrowed {
         mutable: bool,
-        static_lifetime: bool,
+        lifetime: Option<&'source str>,
     },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TraitMethodBody<'source> {
     Unit(Span),
-    Integer { literal: &'source str, span: Span },
-    ScalarLiteral { literal: &'source str, span: Span },
-    Parameter { index: usize, span: Span },
+    Integer {
+        literal: &'source str,
+        span: Span,
+    },
+    ScalarLiteral {
+        literal: &'source str,
+        span: Span,
+    },
+    Input {
+        source: TraitMethodBodyInput,
+        span: Span,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TraitMethodBodyInput {
+    Receiver,
+    Parameter(usize),
 }
 
 impl<'source> TraitMethodSignature<'source> {
@@ -1280,6 +1311,9 @@ pub struct TraitImplementation<'source> {
     associated_types:
         [Option<TraitAssociatedTypeImplementation<'source>>; MAX_TRAIT_ASSOCIATED_TYPES],
     associated_type_count: usize,
+    associated_constants:
+        [Option<TraitAssociatedConstant<'source>>; MAX_TRAIT_ASSOCIATED_CONSTANTS],
+    associated_constant_count: usize,
     methods: [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS],
     method_count: usize,
     pub body: Span,
@@ -1314,6 +1348,10 @@ impl<'source> TraitImplementation<'source> {
 
     pub const fn associated_type_count(&self) -> usize {
         self.associated_type_count
+    }
+
+    pub(crate) fn associated_constants(&self) -> &[Option<TraitAssociatedConstant<'source>>] {
+        &self.associated_constants[..self.associated_constant_count]
     }
 
     pub(crate) fn methods(&self) -> &[Option<TraitMethodSignature<'source>>] {
@@ -2549,6 +2587,8 @@ pub enum ParseErrorKind {
     TooManyAssociatedTypes,
     TooManyTraitMethods,
     DuplicateTraitMethod,
+    TooManyAssociatedConstants,
+    DuplicateTraitValue,
     DuplicateMethodGenericParameter,
     InvalidMethodLifetimeParameter,
     MethodLifetimeParameterAfterType,
@@ -5838,6 +5878,7 @@ impl<'source> Parser<'source> {
 
     fn method_body(
         &mut self,
+        has_receiver: bool,
         parameter_names: &[Option<&str>],
     ) -> Result<TraitMethodBody<'source>, ParseError> {
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
@@ -5880,19 +5921,28 @@ impl<'source> Parser<'source> {
                     span: token.span,
                 });
             }
-            if let Some(name) = token.value_identifier().filter(|name| name.text != "_")
-                && let Some(index) = parameter_names
-                    .iter()
-                    .position(|bound| *bound == Some(name.text))
-            {
+            let input = if token.text == "self" && has_receiver {
+                Some(TraitMethodBodyInput::Receiver)
+            } else {
+                token
+                    .value_identifier()
+                    .filter(|name| name.text != "_")
+                    .and_then(|name| {
+                        parameter_names
+                            .iter()
+                            .position(|bound| *bound == Some(name.text))
+                    })
+                    .map(TraitMethodBodyInput::Parameter)
+            };
+            if let Some(source) = input {
                 self.take()?;
                 self.expect_kind(
                     TokenKind::CloseBrace,
                     ParseErrorKind::UnsupportedTraitDefaultBody,
                 )?;
-                return Ok(TraitMethodBody::Parameter {
-                    index,
-                    span: name.span,
+                return Ok(TraitMethodBody::Input {
+                    source,
+                    span: token.span,
                 });
             }
             self.expect_kind(
@@ -5988,7 +6038,7 @@ impl<'source> Parser<'source> {
         )?;
         let mut borrowed = self.take_text("&")?.is_some();
         let mut mutable = false;
-        let mut static_lifetime = false;
+        let mut receiver_lifetime = None;
         let lifetime_names = &lifetime_parameters[..lifetime_parameter_count];
         if borrowed {
             if self
@@ -5997,7 +6047,7 @@ impl<'source> Parser<'source> {
             {
                 let lifetime = self.take()?.unwrap();
                 self.check_method_lifetime(lifetime, lifetime_names)?;
-                static_lifetime = lifetime.text == "'static";
+                receiver_lifetime = Some(lifetime.text);
             }
             mutable = self.take_text("mut")?.is_some();
         }
@@ -6009,10 +6059,10 @@ impl<'source> Parser<'source> {
         if receiver && !borrowed && self.take_text(":")?.is_some() {
             let ty = self.type_until(&[TokenKind::Comma, TokenKind::CloseParen])?;
             self.method_reference_lifetimes(ty, lifetime_names)?;
-            if let Some((reference, _)) = reference_type_parts(ty.text) {
+            if let Some((reference, lifetime)) = reference_type_parts(ty.text) {
                 borrowed = true;
                 mutable = reference.mutable;
-                static_lifetime = reference.has_static_lifetime;
+                receiver_lifetime = lifetime.map(|token| token.text);
             }
             if ungrouped_type(ty.referent_or_self().text) != "Self" {
                 return Err(ParseError {
@@ -6078,7 +6128,7 @@ impl<'source> Parser<'source> {
                     span,
                 });
             }
-            Some(self.method_body(&parameter_names[..parameter_count])?)
+            Some(self.method_body(receiver, &parameter_names[..parameter_count])?)
         } else {
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
             None
@@ -6105,7 +6155,7 @@ impl<'source> Parser<'source> {
         let receiver = receiver.then_some(if borrowed {
             TraitMethodReceiver::Borrowed {
                 mutable,
-                static_lifetime,
+                lifetime: receiver_lifetime.filter(|name| *name != "'_"),
             }
         } else {
             TraitMethodReceiver::Value
@@ -6138,10 +6188,56 @@ impl<'source> Parser<'source> {
         Ok(method)
     }
 
+    fn trait_constant_item(
+        &mut self,
+        constants: &mut [Option<TraitAssociatedConstant<'source>>; MAX_TRAIT_ASSOCIATED_CONSTANTS],
+        count: &mut usize,
+        methods: &[Option<TraitMethodSignature<'source>>],
+        requires_initializer: bool,
+    ) -> Result<(), ParseError> {
+        let name = self.value_identifier()?;
+        let error = |kind| ParseError {
+            kind,
+            span: name.span,
+        };
+        if *count == constants.len() {
+            return Err(error(ParseErrorKind::TooManyAssociatedConstants));
+        }
+        if constants[..*count]
+            .iter()
+            .flatten()
+            .any(|item| item.name == name.text)
+            || methods.iter().flatten().any(|item| item.name == name.text)
+        {
+            return Err(error(ParseErrorKind::DuplicateTraitValue));
+        }
+        self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedType)?;
+        let ty = self.type_until_kinds_or_text(&[TokenKind::Semicolon], "=")?;
+        let initializer = if self.take_text("=")?.is_some() {
+            Some(self.initializer()?)
+        } else {
+            if requires_initializer {
+                let token = self.peek()?;
+                return Err(self.error(ParseErrorKind::ExpectedEquals, token));
+            }
+            self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+            None
+        };
+        constants[*count] = Some(TraitAssociatedConstant {
+            name: name.text,
+            name_span: name.span,
+            ty,
+            initializer,
+        });
+        *count += 1;
+        Ok(())
+    }
+
     fn trait_method_item(
         &mut self,
         methods: &mut [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS],
         method_count: &mut usize,
+        constants: &[Option<TraitAssociatedConstant<'source>>],
         parameters: &[Option<&'source str>],
         requires_body: bool,
     ) -> Result<(), ParseError> {
@@ -6159,6 +6255,13 @@ impl<'source> Parser<'source> {
             .any(|known| known.name == method.name)
         {
             return Err(error(ParseErrorKind::DuplicateTraitMethod));
+        }
+        if constants
+            .iter()
+            .flatten()
+            .any(|item| item.name == method.name)
+        {
+            return Err(error(ParseErrorKind::DuplicateTraitValue));
         }
         if requires_body && method.body.is_none() {
             return Err(error(ParseErrorKind::ExpectedBody));
@@ -6308,6 +6411,8 @@ impl<'source> Parser<'source> {
         let mut methods: [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS] =
             [None; MAX_TRAIT_METHODS];
         let mut method_count = 0;
+        let mut associated_constants = [None; MAX_TRAIT_ASSOCIATED_CONSTANTS];
+        let mut associated_constant_count = 0;
         let close = loop {
             if self
                 .peek()?
@@ -6319,7 +6424,17 @@ impl<'source> Parser<'source> {
                 self.trait_method_item(
                     &mut methods,
                     &mut method_count,
+                    &associated_constants[..associated_constant_count],
                     &generic_parameters[..generic_parameter_count],
+                    false,
+                )?;
+                continue;
+            }
+            if self.take_text("const")?.is_some() {
+                self.trait_constant_item(
+                    &mut associated_constants,
+                    &mut associated_constant_count,
+                    &methods[..method_count],
                     false,
                 )?;
                 continue;
@@ -6396,6 +6511,8 @@ impl<'source> Parser<'source> {
             where_predicate_count,
             associated_types,
             associated_type_count,
+            associated_constants,
+            associated_constant_count,
             methods,
             method_count,
             body: Span {
@@ -6479,6 +6596,8 @@ impl<'source> Parser<'source> {
         let mut associated_type_count = 0usize;
         let mut methods = [None; MAX_TRAIT_METHODS];
         let mut method_count = 0;
+        let mut associated_constants = [None; MAX_TRAIT_ASSOCIATED_CONSTANTS];
+        let mut associated_constant_count = 0;
         let close = loop {
             if self
                 .peek()?
@@ -6490,7 +6609,17 @@ impl<'source> Parser<'source> {
                 self.trait_method_item(
                     &mut methods,
                     &mut method_count,
+                    &associated_constants[..associated_constant_count],
                     &generic_parameters[..generic_parameter_count],
+                    true,
+                )?;
+                continue;
+            }
+            if self.take_text("const")?.is_some() {
+                self.trait_constant_item(
+                    &mut associated_constants,
+                    &mut associated_constant_count,
+                    &methods[..method_count],
                     true,
                 )?;
                 continue;
@@ -6545,6 +6674,8 @@ impl<'source> Parser<'source> {
             where_predicate_count,
             associated_types,
             associated_type_count,
+            associated_constants,
+            associated_constant_count,
             methods,
             method_count,
             body: Span {
