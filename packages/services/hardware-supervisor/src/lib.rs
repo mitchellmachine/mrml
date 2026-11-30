@@ -5,6 +5,7 @@
 //! capabilities; neither a PCI address nor a probe record grants access.
 
 mod admission;
+pub mod usb_keyboard;
 
 pub use admission::{PreparedXhciRoute, XhciAdmissionError, XhciRouteBinding, XhciRouteCatalog};
 
