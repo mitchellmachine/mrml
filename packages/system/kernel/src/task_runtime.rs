@@ -122,6 +122,7 @@ impl PeerDeath {
 }
 
 pub struct ReceivedMessage {
+    endpoint: ObjectId,
     sender: TaskId,
     sequence: u64,
     message: Message,
@@ -144,6 +145,11 @@ impl QueuedMessageShape {
 }
 
 impl ReceivedMessage {
+    /// Kernel-recorded endpoint identity; never derived from message bytes.
+    pub const fn endpoint(&self) -> ObjectId {
+        self.endpoint
+    }
+
     pub const fn sender(&self) -> TaskId {
         self.sender
     }
@@ -2211,6 +2217,7 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
             .as_mut()
             .ok_or(TaskRuntimeError::IntegrityFailure)?;
         domain.inbox[inbox_plan.slot] = Some(ReceivedMessage {
+            endpoint: endpoint.object(),
             sender,
             sequence,
             message,
@@ -5862,6 +5869,7 @@ mod tests {
                         for index in 0..TASK_INBOX_MESSAGES {
                             domain.inbox[index] =
                                 ((occupied >> index) & 1 == 1).then(|| ReceivedMessage {
+                                    endpoint: ObjectId(1),
                                     sender: task,
                                     sequence: 1,
                                     message: Message::new(b"x", &[]).unwrap(),

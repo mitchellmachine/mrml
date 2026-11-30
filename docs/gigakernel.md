@@ -71,6 +71,17 @@ the boot-time route into the desktop are not wired. Device reports cannot
 directly interact with a trusted prompt;
 the existing [accessibility and authority rules](ACCESSIBILITY.md) apply.
 
+The hardware supervisor also has a native-runtime report route. Its test
+uses the real Gigakernel task inbox and a signal-only endpoint to transfer
+one exact eight-byte report to a separately admitted decoder task. The
+receiver checks the kernel-stamped endpoint and sender, connection
+generation, and sequence; retirement, capability withdrawal and inbox
+overflow invalidate queued reports. This is a hosted test of native
+runtime code, not execution of the native supervisor or decoder guest.
+The route does not transfer device authority. The platform must still
+prove xHCI and DMA custody before starting the driver, and connect the
+decoder's output to the live desktop seat.
+
 ## Boot display and compositor service
 
 UEFI GOP mode selection stays in the loader: GOP is a firmware boot
