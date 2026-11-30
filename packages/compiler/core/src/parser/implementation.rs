@@ -80,19 +80,19 @@ impl<'source> TypeRef<'source> {
         self
     }
 
-    pub(crate) fn literal_array_parts(self) -> Option<(&'source str, u128)> {
+    pub(crate) fn array_type_parts(self) -> Option<(&'source str, &'source str)> {
         let value = self.ungrouped();
         let mut parser = Parser::new(value.text);
         parser.take_text("[").ok().flatten()?;
         let element = parser.type_until(&[TokenKind::Semicolon]).ok()?;
         parser.take_text(";").ok().flatten()?;
-        let length = array_length_literal(parser.take().ok().flatten()?)?;
+        let length = parser.type_until(&[TokenKind::CloseBracket]).ok()?;
         parser.take_text("]").ok().flatten()?;
         parser
             .peek()
             .ok()?
             .is_none()
-            .then_some((element.text, length))
+            .then_some((element.text, length.text))
     }
 
     pub(crate) fn tuple_type_fields(
