@@ -1,6 +1,7 @@
 #![no_std]
 //! Trusted controller events populate this bounded directory. Client identity
 //! comes from authenticated IPC; neither endpoint nor stream IDs are grants.
+pub mod import;
 pub mod inventory;
 pub mod pcm;
 pub mod protocol;
