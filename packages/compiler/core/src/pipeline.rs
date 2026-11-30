@@ -246,6 +246,12 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::TooManyTraitMethods) => {
                 "too many methods in this trait declaration"
             }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyAssociatedConstants) => {
+                "too many associated constants in this trait or implementation"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateTraitValue) => {
+                "a method or associated constant with this name is already present"
+            }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateTraitMethod) => {
                 "a method with this name is already present"
             }
@@ -265,7 +271,7 @@ impl CompileError {
                 "give the result reference a lifetime because it cannot be inferred from these inputs"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitDefaultBody) => {
-                "supported method bodies contain unit expressions, a final scalar literal, or a final named parameter"
+                "supported method bodies contain unit expressions or end in a scalar literal, a named parameter, or the receiver"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateDefaultMethodParameter) => {
                 "this parameter name is already bound in the method"
@@ -505,6 +511,30 @@ impl CompileError {
                 ..
             }) => "a trait that requires Sized cannot be used as a trait object",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitObjectIncompatibleAssociatedConstant,
+                ..
+            }) => "this trait object depends on a trait with an associated constant",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedAssociatedConstantType,
+                ..
+            }) => "associated constants currently require unit, a Boolean, a character, or a primitive integer type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::InvalidAssociatedConstantInitializer,
+                ..
+            }) => "use a supported constant initializer within the range of the declared type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::AssociatedConstantTypeMismatch,
+                ..
+            }) => "this associated constant's type differs from the trait declaration",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnknownAssociatedConstant,
+                ..
+            }) => "the implemented trait does not declare this associated constant",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::MissingAssociatedConstant,
+                ..
+            }) => "supply the trait's required associated constants in this implementation",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitObjectIncompatibleMethod,
                 ..
             }) => "a method on this trait or a supertrait prevents use as a trait object",
@@ -524,6 +554,10 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodImplementationSignature,
                 ..
             }) => "this method signature uses a type outside the supported implementation subset",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedMethodReferenceResultLifetime,
+                ..
+            }) => "this reference result lifetime must be 'static or match a borrowed receiver or parameter",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedMethodImplementationBound,
                 ..
@@ -571,7 +605,7 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch,
                 ..
-            }) => "the returned parameter's type differs from the method's result type",
+            }) => "the returned receiver or parameter must match the method's result type and lifetime",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsizedTraitMethodParameter,
                 ..
