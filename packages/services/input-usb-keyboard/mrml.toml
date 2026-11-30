@@ -13,7 +13,7 @@ profile = "system-service"
 default = "microvm"
 minimum = "microvm"
 must_run = false
-reason = "Input decoder core only; guest transport and trusted input routing are not wired"
+reason = "Opt-in decoder guest probe; production driver service transport and trusted input routing are not wired"
 runtime_class = "unsupported-blocker"
 supported = ["microvm"]
 
@@ -37,6 +37,21 @@ name = "mrml_input_usb_keyboard"
 crate_name = "mrml_input_usb_keyboard"
 crate_type = "lib"
 source = "packages/services/input-usb-keyboard/src/lib.rs"
+
+[[artifact]]
+kind = "bin"
+name = "mrml-input-usb-keyboard-guest-probe"
+
+[[binary]]
+crate_name = "mrml_input_usb_keyboard_guest_probe"
+output = "mrml-input-usb-keyboard-guest-probe"
+self_extern = true
+source = "packages/services/input-usb-keyboard/src/guest_probe.rs"
+targets = ["MRML_NATIVE"]
+
+[[target_triple]]
+target = "MRML_NATIVE"
+triple = "x86_64-unknown-uefi"
 
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]

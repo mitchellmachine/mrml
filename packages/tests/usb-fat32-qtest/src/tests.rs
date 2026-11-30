@@ -337,13 +337,27 @@ enum Mode<'a> {
     VtdRead,
     Preflight(&'a mut dyn FnMut(&mut dyn PreflightIo)),
     Command(u8, &'a mut dyn FnMut(&mut dyn CommandIo)),
-    Keyboard(&'a mut Option<[mrml_input_usb_keyboard::KeyPress; 3]>),
+    Keyboard(&'a mut Option<[[u8; 8]; 7]>),
 }
 
 #[test]
 #[ignore = "requires a disposable QEMU xHCI and USB keyboard"]
 fn live_qemu_usb_keyboard_reaches_desktop() {
-    assert_eq!(capture_emulated_keyboard().map(|key| key.usage), [0x28, 0x0b, 0x0c]);
+    let keys = capture_emulated_keyboard();
+    assert_eq!(keys.map(|key| key.usage), [0x28, 0x0b, 0x0c]);
+    let mut desktop = mrml_desktop::Desktop::new(480, 280).unwrap();
+    let mut terminal = KeyboardTerminal(None);
+    for key in keys {
+        desktop.event(mrml_desktop::seat::usb_keyboard(key).unwrap(), &mut terminal).unwrap();
+    }
+    let input = terminal.0.as_ref().unwrap().input();
+    assert_eq!(input, ['h', 'i']);
+    assert_eq!(desktop.diagnostics().keys_delivered, 2);
+    let mut frame = [0; mrml_desktop::boot_frame::MAX_BYTES];
+    let mut blank = frame;
+    let rendered = mrml_desktop::boot_frame::encode(&desktop, input, &mut frame).unwrap();
+    let empty = mrml_desktop::boot_frame::encode(&desktop, &[], &mut blank).unwrap();
+    assert_ne!(&frame[..rendered], &blank[..empty]);
 }
 
 #[test]
@@ -425,14 +439,24 @@ fn observe_vtd_reset(qtest: &mut Qtest) {
     std::eprintln!("QEMU VT-d: 8 fixed reads, extent checked, translation and root pointer inactive");
 }
 
-/// Return the three decoded presses from the retired disposable USB fixture.
-/// No raw device or controller privileges are transferred to the caller.
-pub fn capture_emulated_keyboard() -> [mrml_input_usb_keyboard::KeyPress; 3] {
+/// Return complete reports read through the retired, boot-selected xHCI fixture.
+/// The first report is all-released; three presses alternate with releases.
+pub fn capture_emulated_keyboard_reports() -> [[u8; 8]; 7] {
     let mut result = None;
     exercise_qemu(false, Mode::Keyboard(&mut result));
     result.expect("exact keyboard fixture output")
 }
 
+#[cfg(test)]
+fn capture_emulated_keyboard() -> [mrml_input_usb_keyboard::KeyPress; 3] {
+    use mrml_input_usb_keyboard::{BootKeyStream, BootKeyboard};
+    let mut stream = BootKeyStream::new(BootKeyboard::bind(3, 1, 1, true).unwrap());
+    let mut keys = capture_emulated_keyboard_reports().into_iter()
+        .filter_map(|report| stream.ingest(&report).unwrap());
+    let out = core::array::from_fn(|_| keys.next().unwrap());
+    assert_eq!(keys.next(), None);
+    out
+}
 pub fn with_emulated_probe_preflight(
     super_speed: bool,
     probe: &mut dyn FnMut(&mut dyn PreflightIo),
@@ -746,50 +770,36 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
                 controller.configure_boot_keyboard(endpoint, InterruptInDma { report: ring.ring, ..ring }, 100),
                 Err(Error::InvalidDma)
             ));
-            let keys = {
+            let reports = {
                 let mut pipe = controller.configure_boot_keyboard(endpoint, ring, 500).unwrap();
                 assert!(matches!(pipe.report(), Err(Error::Unsupported)));
                 assert!(matches!(pipe.select_boot_protocol([0; 8]), Err(Error::Unsupported)));
-                let mut stream = keyboard.select_boot(|setup| pipe.select_boot_protocol(setup).is_ok()).unwrap();
-                // No unsolicited report is assumed. Exercise an explicit
-                // press/release to establish the all-released boundary.
+                assert!(keyboard.select_boot(|setup| pipe.select_boot_protocol(setup).is_ok()).is_some());
                 qmp.keyboard_event("h", true);
                 let mut warmup = pipe.report().unwrap();
                 if warmup == [0; 8] {
-                    assert_eq!(stream.ingest(&warmup).unwrap(), None);
                     warmup = pipe.report().unwrap();
                 }
                 assert_eq!(warmup[2], 0x0b);
-                let _ = stream.ingest(&warmup).unwrap();
                 qmp.keyboard_event("h", false);
-                assert_eq!(stream.ingest(&pipe.report().unwrap()).unwrap(), None);
-                let mut desktop = mrml_desktop::Desktop::new(480, 280).unwrap();
-                let mut terminal = KeyboardTerminal(None);
-                let mut keys = [None; 3];
-                for (slot, (code, usage)) in keys.iter_mut().zip([("ret", 0x28), ("h", 0x0b), ("i", 0x0c)]) {
+                let mut reports = [[0; 8]; 7];
+                reports[0] = pipe.report().unwrap();
+                assert_eq!(reports[0], [0; 8]);
+                for (index, (code, usage)) in [("ret", 0x28), ("h", 0x0b), ("i", 0x0c)].into_iter().enumerate() {
                     qmp.keyboard_event(code, true);
                     let report = pipe.report().unwrap();
                     assert_eq!(report[2], usage);
-                    let key = stream.ingest(&report).unwrap().unwrap();
-                    *slot = Some(key);
-                    desktop.event(mrml_desktop::seat::usb_keyboard(key).unwrap(), &mut terminal).unwrap();
+                    reports[2 * index + 1] = report;
                     qmp.keyboard_event(code, false);
-                    assert_eq!(stream.ingest(&pipe.report().unwrap()).unwrap(), None);
+                    reports[2 * index + 2] = pipe.report().unwrap();
+                    assert_eq!(reports[2 * index + 2], [0; 8]);
                 }
-                let input = terminal.0.as_ref().unwrap().input();
-                assert_eq!(input, ['h', 'i']);
-                assert_eq!(desktop.diagnostics().keys_delivered, 2);
-                let mut frame = [0; mrml_desktop::boot_frame::MAX_BYTES];
-                let mut blank = frame;
-                let rendered = mrml_desktop::boot_frame::encode(&desktop, input, &mut frame).unwrap();
-                let empty = mrml_desktop::boot_frame::encode(&desktop, &[], &mut blank).unwrap();
-                assert_ne!(&frame[..rendered], &blank[..empty]);
-                keys.map(Option::unwrap)
+                reports
             };
             let mut retirement = ControllerRetirement::new(controller);
             retirement.withdraw(100).unwrap();
             retirement.withdraw(100).unwrap();
-            *output = Some(keys);
+            *output = Some(reports);
             return;
         }
     };
@@ -1018,8 +1028,10 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
     );
 }
 
+#[cfg(test)]
 struct KeyboardTerminal(Option<mrml_terminal_probe::CliShell>);
 
+#[cfg(test)]
 impl mrml_desktop::TerminalRoute for KeyboardTerminal {
     fn launch_terminal(&mut self) -> Result<core::num::NonZeroU64, mrml_desktop::RouteError> {
         self.0 = Some(mrml_terminal_probe::CliShell::new());

@@ -221,16 +221,11 @@ fn run_live_desktop_guest(usb_keyboard: bool) {
     assert_eq!(pixel(0, 70), &[0xa7; 4]);
 
     if usb_keyboard {
-        use mrml_desktop::{Event, Key, seat};
-        let keys = mrml_usb_fat32_qtest::capture_emulated_keyboard();
-        for (press, expected) in keys.into_iter().zip(['\0', 'h', 'i']) {
-            let reply = match seat::usb_keyboard(press) {
-                Some(Event::Enter) if expected == '\0' => step(1, [0; 4]),
-                Some(Event::TerminalKey(Key::Text(text))) if text == expected => {
-                    step(7, (text as u32).to_le_bytes())
-                }
-                _ => panic!("unexpected USB fixture event"),
-            };
+        for ((usage, modifiers), expected) in decode_usb_guest(&system, &b)
+            .into_iter()
+            .zip(['\0', 'h', 'i'])
+        {
+            let reply = step(10, [usage, modifiers, 0, 0]);
             assert_eq!(reply[0], 0x51);
             assert_eq!(reply[8..12], (expected as u32).to_le_bytes());
         }
@@ -240,10 +235,20 @@ fn run_live_desktop_guest(usb_keyboard: bool) {
         let bytes = usize::from(u16::from_le_bytes(packed[24..26].try_into().unwrap()));
         boot_frame::decode(&packed[32..32 + bytes], &mut frame_from_packet).unwrap();
         publish_total_guest_scanout(
-            &admission, &route, spec, &caps, display_control, display, display, source, output,
+            &admission,
+            &route,
+            spec,
+            &caps,
+            display_control,
+            display,
+            display,
+            source,
+            output,
             mrml_compositor::BootProjection::ExactTopLeft,
-            |_| Some(&frame_from_packet), &mut screen,
-        ).unwrap();
+            |_| Some(&frame_from_packet),
+            &mut screen,
+        )
+        .unwrap();
         // Both glyphs came from the guest's terminal row. The prior lambda
         // has been replaced and pixels outside the destination are untouched.
         let pixel = |x: usize, y: usize| &screen[(y * 124 + x) * 4..][..4];
@@ -279,4 +284,122 @@ fn run_live_desktop_guest(usb_keyboard: bool) {
             None
         );
     }
+}
+
+/// An independent signed input guest receives only bounded HID reports on
+/// a separate mailbox. Hosted test code still brokers the work, not MRML IPC.
+fn decode_usb_guest(system: &KvmSystem, peer: &VerifiedExecutable<'_>) -> [(u8, u8); 3] {
+    let path = mrml_runtime::environment_variable("MRML_USB_KEYBOARD_GUEST_PROBE")
+        .expect("set MRML_USB_KEYBOARD_GUEST_PROBE to the built EFI diagnostic");
+    let image = mrml_runtime::read_file_bounded(path.as_str(), 1024 * 1024).unwrap();
+    let mut signed =
+        mrml_runtime::Vector::with_capacity(SIGNED_ARTIFACT_OVERHEAD_BYTES + image.len()).unwrap();
+    signed.resize(SIGNED_ARTIFACT_OVERHEAD_BYTES + image.len(), 0);
+    write_signed_fixture_bytes(&image, ArtifactKind::VmImage, &mut signed, 42);
+    let at = SIGNED_ARTIFACT_HEADER_BYTES;
+    let root = TrustRoot::new(
+        ArtifactKind::VmImage,
+        Sha3_512::digest(&signed[at..at + LAMPORT_PUBLIC_KEY_BYTES]),
+        1,
+    );
+    let source = SignedArtifact::decode(&signed)
+        .unwrap()
+        .verify_executable(&root, ArtifactKind::VmImage)
+        .unwrap();
+    let layout = |base| {
+        KvmLaunchLayout::new(
+            0x10_0000,
+            16,
+            0x20_0000,
+            base,
+            0x30_0000,
+            0xffff_8001_5000_0000,
+            0x40_0000,
+            0xffff_8001_6000_0000,
+            PRIVILEGE_STACK_ARENA_PAGES,
+            false,
+        )
+        .unwrap()
+    };
+    let mut decoder = system
+        .prepare_guest::<8>(0, &source, &valid_handoff(), layout(0xffff_8001_4000_0000))
+        .unwrap();
+    let mut buffer_peer = system
+        .prepare_guest::<8>(0, peer, &valid_handoff(), layout(peer.image().image_base()))
+        .unwrap();
+    let mut caps = CapabilitySpace::<8>::new();
+    let mut memory = MemoryPoolTable::<1, 1, 2>::new(0xd40).unwrap();
+    let (pool, quota) = memory
+        .create_root(
+            1,
+            2,
+            0,
+            Rights::ALLOCATE
+                .union(Rights::CONTROL)
+                .union(Rights::INSPECT),
+            &mut caps,
+        )
+        .unwrap();
+    let rights = Rights::MAP.union(Rights::CONTROL).union(Rights::INSPECT);
+    let left = caps.insert(ObjectId(0xd41), rights).unwrap();
+    let right = caps.insert(ObjectId(0xd42), rights).unwrap();
+    let (projection, _) = reserve_microvm_peer_page_projection(
+        &mut memory,
+        pool,
+        quota,
+        left,
+        right,
+        VIRTUAL / PAGE_SIZE,
+        VIRTUAL / PAGE_SIZE,
+        &mut caps,
+    )
+    .unwrap();
+    let mut page = PreparedKvmPeerPage::prepare(
+        &mut decoder,
+        &mut buffer_peer,
+        &projection,
+        left,
+        right,
+        &caps,
+        0x70_0000,
+        0x80_0000,
+    )
+    .unwrap_or_else(|failure| panic!("USB decoder mailbox: {:?}", failure.error()));
+    let reports = mrml_usb_fat32_qtest::capture_emulated_keyboard_reports();
+    let mut step = |operation: u8, report: [u8; 8]| {
+        let mut packet = [0; 16];
+        packet[0] = operation;
+        packet[8..].copy_from_slice(&report);
+        page.write_second(&packet).unwrap();
+        assert_eq!(
+            DeadlineVmBackend::run_with_deadline(page.first, 0, 1_000_000).unwrap(),
+            VmDeadlineOutcome::Exit(VmExit::Halted)
+        );
+        page.read_second(&mut packet).unwrap();
+        assert_eq!(&packet[4..], &[0; 12]);
+        packet
+    };
+    let mut presses = [(0, 0); 3];
+    for (index, report) in reports.into_iter().enumerate() {
+        let reply = step(1, report);
+        assert_eq!(reply[0], 0x51);
+        if index % 2 == 0 {
+            assert_eq!(&reply[1..4], &[0; 3]);
+        } else {
+            assert_eq!(&reply[1..4], &[1, report[2], report[0]]);
+            presses[index / 2] = (reply[2], reply[3]);
+        }
+    }
+    assert_eq!(&step(2, [0; 8])[..4], &[0x51, 0, 0, 0]);
+    assert_eq!(&step(1, reports[1])[..4], &[0x51, 0, 0, 0]);
+    page.retire()
+        .unwrap_or_else(|(error, _)| panic!("USB decoder retirement: {error:?}"));
+    assert_eq!(
+        decoder
+            .page_walk(VIRTUAL)
+            .unwrap()
+            .physical_address(VIRTUAL),
+        None
+    );
+    presses
 }
