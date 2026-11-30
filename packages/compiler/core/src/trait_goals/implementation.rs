@@ -1154,6 +1154,10 @@ pub enum SourceTraitImplementationErrorKind {
     TraitMethodScalarLiteralResultMismatch,
     TraitMethodParameterResultMismatch,
     NonBooleanMethodCondition,
+    MissingMethodConditionalElse,
+    UnsupportedMethodLocalType,
+    MethodLocalInitializerTypeMismatch,
+    MethodLocalResultTypeMismatch,
     UnsizedTraitMethodParameter,
     WrongTraitObjectArgumentCount,
     MissingSelfDependentTraitObjectArgument,
@@ -3250,6 +3254,25 @@ impl<'source> SourceTraitImplementationTable<'source> {
         is_simple_method_value_type(name).then_some(SourceMethodBodyType::Sequence(id))
     }
 
+    fn named_method_lifetime_inputs(method: &TraitMethodSignature<'source>, name: &str) -> u16 {
+        let mut inputs = 0;
+        if matches!(
+            method.receiver,
+            Some(TraitMethodReceiver::Borrowed { lifetime: Some(lifetime), .. }) if lifetime == name
+        ) {
+            inputs |= METHOD_RECEIVER_LIFETIME_BIT;
+        }
+        for (index, input) in method.parameter_types().iter().enumerate() {
+            if let Some((_, Some(lifetime))) =
+                input.as_ref().and_then(|ty| reference_type_parts(ty.text))
+                && lifetime.text == name
+            {
+                inputs |= 1 << index;
+            }
+        }
+        inputs
+    }
+
     fn check_method_result_type(
         method: &TraitMethodSignature<'source>,
         type_of: impl FnOnce(
@@ -3281,26 +3304,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 .map(|token| token.text)
                 .filter(|name| *name != "'_")
                 .or(receiver_lifetime);
-            let mut inputs =
-                method
-                    .parameter_types()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, input)| {
-                        let (reference, lifetime) = reference_type_parts(input.as_ref()?.text)?;
-                        Some((index, reference, lifetime))
-                    });
             if let Some(lifetime) = named_result_lifetime {
                 reference.has_static_lifetime = lifetime == "'static";
                 if !reference.has_static_lifetime {
-                    if receiver_lifetime == Some(lifetime) {
-                        lifetime_inputs = METHOD_RECEIVER_LIFETIME_BIT;
-                    }
-                    for (index, _, input_lifetime) in inputs {
-                        if input_lifetime.is_some_and(|token| token.text == lifetime) {
-                            lifetime_inputs |= 1 << index;
-                        }
-                    }
+                    lifetime_inputs = Self::named_method_lifetime_inputs(method, lifetime);
                     if lifetime_inputs == 0 {
                         return Err(error);
                     }
@@ -3308,7 +3315,16 @@ impl<'source> SourceTraitImplementationTable<'source> {
             } else if has_borrowed_receiver {
                 lifetime_inputs = METHOD_RECEIVER_LIFETIME_BIT;
             } else {
-                let (index, input, _) = inputs.next().ok_or(error)?;
+                let mut inputs =
+                    method
+                        .parameter_types()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, input)| {
+                            let (reference, _) = reference_type_parts(input.as_ref()?.text)?;
+                            Some((index, reference))
+                        });
+                let (index, input) = inputs.next().ok_or(error)?;
                 if inputs.next().is_some() {
                     return Err(error);
                 }
@@ -3367,7 +3383,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 ty @ (SourceMethodBodyType::Concrete("str")
                 | SourceMethodBodyType::Sequence(_)
                 | SourceMethodBodyType::Parameter { .. }
-                | SourceMethodBodyType::ImplParameter { .. }),
+                | SourceMethodBodyType::ImplParameter { .. }
+                | SourceMethodBodyType::Projection { .. }),
             ) => ty,
             Some(ty @ SourceMethodBodyType::Concrete(name))
                 if is_simple_method_value_type(name) =>
@@ -3418,6 +3435,82 @@ impl<'source> SourceTraitImplementationTable<'source> {
         Ok(ty)
     }
 
+    fn check_method_local_binding(
+        &self,
+        method: &TraitMethodSignature<'source>,
+        ty: TypeRef<'source>,
+        initializer: TraitMethodValue<'source>,
+        type_of: impl Fn(
+            TypeRef<'source>,
+        ) -> Result<
+            Option<SourceMethodBodyType<'source>>,
+            SourceTraitImplementationError,
+        >,
+    ) -> Result<SourceMethodResult<'source>, SourceTraitImplementationError> {
+        let unsupported = SourceTraitImplementationError {
+            kind: SourceTraitImplementationErrorKind::UnsupportedMethodLocalType,
+            span: ty.span,
+        };
+        if let Some((reference, lifetime)) = reference_type_parts(ty.text) {
+            let mismatch = SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::MethodLocalInitializerTypeMismatch,
+                span: initializer.span(),
+            };
+            let TraitMethodValue::Input { source, span } = initializer else {
+                return Err(mismatch);
+            };
+            let (input, origin) = Self::check_method_body_input(method, source, span, &type_of)?;
+            let SourceMethodType::Borrowed {
+                static_lifetime, ..
+            } = input
+            else {
+                return Err(mismatch);
+            };
+            let (static_lifetime, lifetime_inputs) = match lifetime.map(|token| token.text) {
+                None | Some("'_") => (static_lifetime, origin),
+                Some("'static") => (true, 0),
+                Some(name) => {
+                    let inputs = Self::named_method_lifetime_inputs(method, name);
+                    if inputs == 0 {
+                        return Err(unsupported);
+                    }
+                    (false, inputs)
+                }
+            };
+            let binding = SourceMethodResult {
+                ty: Self::check_method_borrowed_type(
+                    ty.referent_or_self(),
+                    reference.mutable,
+                    static_lifetime,
+                    type_of,
+                )?,
+                lifetime_inputs,
+            };
+            if !binding.accepts_returned_input(input, origin, &self.type_shapes) {
+                return Err(mismatch);
+            }
+            return Ok(binding);
+        }
+        let value_type =
+            Self::check_method_parameter_type(type_of(ty)?, ty.span).map_err(|_| unsupported)?;
+        let binding = SourceMethodResult::value(value_type);
+        self.check_method_value(method, initializer, Some(binding), type_of)
+            .map_err(|error| {
+                if error.kind
+                    == SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch
+                {
+                    SourceTraitImplementationError {
+                        kind:
+                            SourceTraitImplementationErrorKind::MethodLocalInitializerTypeMismatch,
+                        ..error
+                    }
+                } else {
+                    error
+                }
+            })?;
+        Ok(binding)
+    }
+
     fn check_method_body(
         &self,
         method: &TraitMethodSignature<'source>,
@@ -3433,7 +3526,28 @@ impl<'source> SourceTraitImplementationTable<'source> {
             TraitMethodBody::Value(value) => {
                 self.check_method_value(method, value, result, type_of)
             }
+            TraitMethodBody::TypedLocal {
+                ty,
+                initializer,
+                return_span,
+            } => {
+                let binding = self.check_method_local_binding(method, ty, initializer, type_of)?;
+                if !result.is_some_and(|result| {
+                    result.accepts_returned_input(
+                        binding.ty,
+                        binding.lifetime_inputs,
+                        &self.type_shapes,
+                    )
+                }) {
+                    return Err(SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::MethodLocalResultTypeMismatch,
+                        span: return_span,
+                    });
+                }
+                Ok(())
+            }
             TraitMethodBody::Conditional {
+                if_span,
                 condition,
                 then_value,
                 else_value,
@@ -3444,10 +3558,60 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         kind: SourceTraitImplementationErrorKind::NonBooleanMethodCondition,
                         span: condition.span(),
                     })?;
-                self.check_method_value(method, then_value, result, &type_of)?;
-                self.check_method_value(method, else_value, result, type_of)
+                if let Some(else_value) = else_value {
+                    self.check_method_value(method, then_value, result, &type_of)?;
+                    return self.check_method_value(method, else_value, result, type_of);
+                }
+                let unit = SourceMethodResult::value(SourceMethodBodyType::Concrete("()"));
+                if !result.is_some_and(|result| result.satisfies(unit)) {
+                    return Err(SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::MissingMethodConditionalElse,
+                        span: if_span,
+                    });
+                }
+                self.check_method_value(method, then_value, Some(unit), type_of)
             }
         }
+    }
+
+    fn check_method_body_input(
+        method: &TraitMethodSignature<'source>,
+        source: TraitMethodBodyInput,
+        span: Span,
+        type_of: impl FnOnce(
+            TypeRef<'source>,
+        ) -> Result<
+            Option<SourceMethodBodyType<'source>>,
+            SourceTraitImplementationError,
+        >,
+    ) -> Result<(SourceMethodType<'source>, u16), SourceTraitImplementationError> {
+        let (source_type, lifetime_bit) = match source {
+            TraitMethodBodyInput::Receiver => {
+                let ty = TypeRef { text: "Self", span };
+                let receiver_type = match method.receiver.unwrap() {
+                    TraitMethodReceiver::Value => {
+                        Self::check_method_parameter_type(type_of(ty)?, span)
+                            .map(SourceMethodType::Value)
+                    }
+                    TraitMethodReceiver::Borrowed { mutable, lifetime } => {
+                        Self::check_method_borrowed_type(
+                            ty,
+                            mutable,
+                            lifetime == Some("'static"),
+                            type_of,
+                        )
+                    }
+                };
+                (receiver_type, METHOD_RECEIVER_LIFETIME_BIT)
+            }
+            TraitMethodBodyInput::Parameter(index) => (
+                Self::check_method_input_type(method.parameter_types()[index].unwrap(), type_of),
+                1 << index,
+            ),
+        };
+        let source_type =
+            source_type.map_err(|error| SourceTraitImplementationError { span, ..error })?;
+        Ok((source_type, lifetime_bit))
     }
 
     fn check_method_value(
@@ -3517,35 +3681,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 }
             }
             TraitMethodValue::Input { source, span } => {
-                let (source_type, lifetime_bit) = match source {
-                    TraitMethodBodyInput::Receiver => {
-                        let ty = TypeRef { text: "Self", span };
-                        let receiver_type = match method.receiver.unwrap() {
-                            TraitMethodReceiver::Value => {
-                                Self::check_method_parameter_type(type_of(ty)?, span)
-                                    .map(SourceMethodType::Value)
-                            }
-                            TraitMethodReceiver::Borrowed { mutable, lifetime } => {
-                                Self::check_method_borrowed_type(
-                                    ty,
-                                    mutable,
-                                    lifetime == Some("'static"),
-                                    type_of,
-                                )
-                            }
-                        };
-                        (receiver_type, METHOD_RECEIVER_LIFETIME_BIT)
-                    }
-                    TraitMethodBodyInput::Parameter(index) => (
-                        Self::check_method_input_type(
-                            method.parameter_types()[index].unwrap(),
-                            type_of,
-                        ),
-                        1 << index,
-                    ),
-                };
-                let source_type = source_type
-                    .map_err(|error| SourceTraitImplementationError { span, ..error })?;
+                let (source_type, lifetime_bit) =
+                    Self::check_method_body_input(method, source, span, type_of)?;
                 if !result.is_some_and(|result| {
                     result.accepts_returned_input(source_type, lifetime_bit, &self.type_shapes)
                 }) {

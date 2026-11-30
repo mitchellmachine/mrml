@@ -2436,6 +2436,261 @@ mod tests {
     }
 
     #[test]
+    fn unit_method_conditionals_can_omit_else() {
+        let source = concat!(
+            "trait Echo { fn reset(&self, ready: bool) { if ready { () }; } ",
+            "fn stop(&self, ready: bool) { return if ready {}; } } ",
+            "impl Echo for u8 {} fn check() where dyn Echo: Echo {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+    }
+
+    #[test]
+    fn a_non_unit_method_conditional_requires_an_else_arm() {
+        let source = "trait Echo { fn read(&self, ready: bool) -> u8 { if ready { 42 } } }";
+        let module = Parser::new(source).parse_module::<1, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::MissingMethodConditionalElse
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "if");
+    }
+
+    #[test]
+    fn a_method_can_forward_one_inferred_local_value() {
+        let source = concat!(
+            "trait Echo { fn count(&self) -> u8 { let result = 42; result } ",
+            "fn read<'a>(&self, value: &'a str) -> &'a str { let value = value; return (value); } } ",
+            "impl Echo for u8 {} fn check() where dyn Echo: Echo {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("result = 42", "result = 256");
+        let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "256");
+    }
+
+    #[test]
+    fn a_typed_method_local_checks_its_initializer_and_result_types_separately() {
+        let source = concat!(
+            "type Channel = u16; ",
+            "trait Echo { fn read(&self) -> u16 { let result: Channel = 42; result } } ",
+            "impl Echo for u8 {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for (source, kind, spelling) in [
+            (
+                source.replace("-> u16", "-> u8"),
+                SourceTraitImplementationErrorKind::MethodLocalResultTypeMismatch,
+                "result",
+            ),
+            (
+                source.replace("= 42", "= 42u8"),
+                SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral,
+                "42u8",
+            ),
+        ] {
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
+    fn a_static_method_local_checks_reference_coercion_at_both_sites() {
+        let source = concat!(
+            "trait Echo { fn read<'a>(&'a self, value: &'static mut [u8; 2]) -> &'a [u8] { ",
+            "let result: &'static [u8] = value; result } } ",
+            "impl Echo for u8 {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let source = source.replace("value: &'static mut", "value: &'a mut");
+        let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::MethodLocalInitializerTypeMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "value");
+    }
+
+    #[test]
+    fn an_inferred_method_reference_local_preserves_its_input_origin() {
+        let source = concat!(
+            "trait Echo { fn read<'a, 'b>(value: &'a mut [u8; 2], other: &'b [u8]) -> &'a [u8] { ",
+            "let view: &'_ [u8] = value; view } } ",
+            "impl Echo for u8 {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for source in [
+            source.replace("-> &'a [", "-> &'b ["),
+            source.replace("-> &'a [", "-> &'static ["),
+            source.replace("-> &'a [", "-> &'a mut ["),
+        ] {
+            let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::MethodLocalResultTypeMismatch
+            );
+            assert_eq!(&source[error.span.start..error.span.end], "view");
+        }
+    }
+
+    #[test]
+    fn a_named_method_reference_local_checks_both_lifetime_sites() {
+        let source = concat!(
+            "trait Echo { fn read<'a, 'b>(&'a self, other: &'b str, ",
+            "value: &'static str) -> &'a str { let view: &'a str = value; view } } ",
+            "impl Echo for u8 {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for (source, kind, spelling) in [
+            (
+                source.replace("= value", "= other"),
+                SourceTraitImplementationErrorKind::MethodLocalInitializerTypeMismatch,
+                "other",
+            ),
+            (
+                source.replace("-> &'a str", "-> &'static str"),
+                SourceTraitImplementationErrorKind::MethodLocalResultTypeMismatch,
+                "view",
+            ),
+        ] {
+            let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+        let source = source.replace("let view: &'a", "let view: &'unknown");
+        let error = Parser::new(&source).parse_module::<2, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::UnknownMethodLifetime);
+        assert_eq!(&source[error.span.start..error.span.end], "'unknown");
+    }
+
+    #[test]
+    fn a_typed_method_local_retains_a_symbolic_value_type() {
+        let source = concat!(
+            "trait Keep { fn read<T, U>(value: T) -> T { ",
+            "let saved: T = value; saved } } ",
+            "impl Keep for u8 {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for (source, kind, spelling) in [
+            (
+                source.replace("let saved: T", "let saved: U"),
+                SourceTraitImplementationErrorKind::MethodLocalInitializerTypeMismatch,
+                "value",
+            ),
+            (
+                source.replace("-> T", "-> U"),
+                SourceTraitImplementationErrorKind::MethodLocalResultTypeMismatch,
+                "saved",
+            ),
+        ] {
+            let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
+    fn a_typed_method_local_reuses_its_associated_type_identity() {
+        let source = concat!(
+            "trait Keep { type Item; type Other; fn read(value: Self::Item) -> Self::Item { ",
+            "let saved: <Self as Keep>::Item = value; saved } } ",
+            "impl Keep for u8 { type Item = u16; type Other = u16; }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let source = source.replace("<Self as Keep>::Item", "<Self as Keep>::Other");
+        let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::MethodLocalInitializerTypeMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "value");
+    }
+
+    #[test]
+    fn method_references_keep_the_associated_type_identity_and_input_origin() {
+        let source = concat!(
+            "trait View { type Item: ?Sized; type Other: ?Sized; ",
+            "fn read<'a>(value: &'a mut Self::Item) -> &'a Self::Item { ",
+            "let view: &'a <Self as View>::Item = value; view } } ",
+            "impl View for u8 { type Item = u16; type Other = u16; }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for source in [
+            source.replace("-> &'a Self::Item", "-> &'a Self::Other"),
+            source.replace("-> &'a Self::Item", "-> &'static Self::Item"),
+            source.replace("-> &'a Self::Item", "-> &'a mut Self::Item"),
+        ] {
+            let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::MethodLocalResultTypeMismatch
+            );
+            assert_eq!(&source[error.span.start..error.span.end], "view");
+        }
+    }
+
+    #[test]
+    fn a_checked_method_local_requires_a_direct_return() {
+        let source = "trait Echo { fn read() -> u8 { let result = 42; return 0; } }";
+        let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::MethodLocalMustBeReturned);
+        assert_eq!(&source[error.span.start..error.span.end], "0");
+    }
+
+    #[test]
     fn a_bare_method_return_requires_a_unit_result() {
         let source = "trait Echo { fn read(&self) -> u8 { return; } }";
         let module = Parser::new(source).parse_module::<1, 1>().unwrap();
