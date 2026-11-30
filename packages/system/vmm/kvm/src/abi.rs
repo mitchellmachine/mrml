@@ -111,6 +111,16 @@ impl KvmMemoryRegion {
         Ok(Self { slot: self.slot | (1 << 16), ..self })
     }
 
+    /// The constructor already checked each nonempty range for overflow.
+    pub(crate) fn conflicts_with_reservation(self, reserved: Self) -> bool {
+        let overlaps = |start, reserved_start| {
+            start < reserved_start + reserved.size && reserved_start < start + self.size
+        };
+        self.slot == reserved.slot || (self.size != 0
+            && (overlaps(self.guest_address, reserved.guest_address)
+                || overlaps(self.userspace_address, reserved.userspace_address)))
+    }
+
     pub fn encode(self) -> [u8; KVM_MEMORY_REGION_BYTES] {
         let mut output = [0u8; KVM_MEMORY_REGION_BYTES];
         output[0..4].copy_from_slice(&self.slot.to_ne_bytes());
@@ -301,6 +311,23 @@ fn u64_at(input: &[u8], at: usize) -> Result<u64, KvmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_slot_excludes_crossings_and_aliases_in_both_views() {
+        let region = |slot,gpa,bytes,host| KvmMemoryRegion::new(slot,gpa,bytes,host,true).unwrap();
+        let reserved = region(4,0x8000,0x4000,0x18000).readonly_smm_view().unwrap();
+        for (gpa, bytes, host, conflict) in [
+            (0x7000,0x1000,0x17000,false), (0xc000,0x1000,0x1c000,false),
+            (0x7000,0x2000,0x20000,true), (0xb000,0x2000,0x20000,true),
+            (0x20000,0x2000,0x17000,true), (0x20000,0x2000,0x1b000,true),
+        ] {
+            let ordinary = region(3,gpa,bytes,host);
+            assert_eq!(ordinary.conflicts_with_reservation(reserved), conflict);
+            assert_eq!(ordinary.readonly_smm_view().unwrap().conflicts_with_reservation(reserved), conflict);
+        }
+        assert!(region(4,0x20000,0x1000,0x30000).readonly_smm_view().unwrap()
+            .conflicts_with_reservation(reserved));
+    }
 
     #[test]
     fn readonly_views_differ_only_in_address_space() {
