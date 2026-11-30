@@ -1,5 +1,16 @@
 # mrml-rustc durable checkpoint
 
+## 2026-11-30: Returned trait-method locals
+
+Source checking now accepts terminal unit-valued method conditionals and
+a typed or inferred local returned directly. Supported annotations include
+scalar and sized symbolic types and references with explicit, inferred, or
+named lifetimes, including references to potentially unsized associated
+types. This does not add general method invocation or runtime dispatch.
+Worker checkpoint: `320a08eb1603cb3f62423dee81385cdbf7816660`.
+Oracle: `df75c16c97e310baa8accd9e056daa44cc2450c2`.
+
+
 ## 2026-11-30: Qualified constant types and bounded trait method bodies
 
 The compiler checks qualified and shorthand associated type projections
