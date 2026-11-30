@@ -1652,7 +1652,7 @@ fn validate_isolated_pci_branch(pci: &str, separate_boot: bool) -> Result<(), St
             bridge_fields |= bit;
         }
     }
-    let required_fields = if separate_boot { u8::MAX } else { u8::MAX & !(32 | 128) };
+    let required_fields = if separate_boot { u8::MAX } else { !(32u8 | 128) };
     if (roots, endpoints, expander, boot, bridge_fields)
         != (1, 1, 1, u8::from(separate_boot), required_fields)
     {

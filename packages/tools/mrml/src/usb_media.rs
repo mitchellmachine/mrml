@@ -193,8 +193,8 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
             } else if mode == "test-display" {
                 // QEMU switches to a fresh fixture directory for the fixed
                 // screen dump filename; resolve firmware paths first.
-                for index in 1..=2 {
-                    options[index] = string(&fs::canonicalize(&options[index]).map_err(|err| err.to_string())?);
+                for firmware in &mut options[1..=2] {
+                    *firmware = string(&fs::canonicalize(firmware.as_str()).map_err(|err| err.to_string())?);
                 }
                 if Path::new(qemu).is_file() {
                     options[3] = string(&fs::canonicalize(qemu).map_err(|err| err.to_string())?);
