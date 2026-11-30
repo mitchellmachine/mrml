@@ -1,5 +1,14 @@
 # mrml-rustc durable checkpoint
 
+## 2026-11-30: Primitive operators in checked trait methods
+
+Source checking accepts Boolean and integer inversion, signed integer
+negation, and equality or inequality on supported by-value input types.
+This is type-checking coverage, not runtime method dispatch.
+Worker checkpoint: `73665e38b2cb54f7b45395f1720ec45f06c6ed10`.
+Oracle: `df75c16c97e310baa8accd9e056daa44cc2450c2`.
+
+
 ## 2026-11-30: Returned trait-method locals
 
 Source checking now accepts terminal unit-valued method conditionals and
