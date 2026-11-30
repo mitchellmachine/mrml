@@ -596,7 +596,7 @@ enum SourceTraitTypeShape {
     Array { element: TraitTypeId, length: u64 },
 }
 
-fn source_literal_array_type(name: &str) -> Option<(&str, u128)> {
+fn source_array_type_parts(name: &str) -> Option<(&str, &str)> {
     TypeRef {
         text: name,
         span: Span {
@@ -604,7 +604,7 @@ fn source_literal_array_type(name: &str) -> Option<(&str, u128)> {
             end: name.len(),
         },
     }
-    .literal_array_parts()
+    .array_type_parts()
 }
 
 fn source_tuple_type_fields(
@@ -632,6 +632,9 @@ pub enum SourceTraitImplementationErrorKind {
     UnknownTrait,
     UnsupportedSelfType,
     TraitUsedAsConcreteType,
+    UnsizedTupleField,
+    UnsizedAssociatedType,
+    UnsizedTraitArgument,
     TooManyTypes,
     MissingSupertraitImplementation,
     AmbiguousSupertraitImplementation,
@@ -689,6 +692,7 @@ pub struct SourceTraitImplementationTable<'source> {
     external_core_visible: bool,
     types: [Option<SourceTraitType<'source>>; MAX_SOURCE_TRAIT_TYPES],
     type_shapes: [Option<SourceTraitTypeShape>; MAX_SOURCE_TRAIT_TYPES],
+    module_array_lengths: [Option<(&'source str, u64)>; MAX_SOURCE_TRAIT_TYPES],
     type_count: usize,
     pointer_bits: u8,
     implementations: TraitImplementationDatabase,
@@ -702,19 +706,21 @@ impl<'source> SourceTraitImplementationTable<'source> {
         module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<Self, SourceTraitImplementationError> {
-        Self::from_module_for_target(module, traits, crate::TargetLayout::X86_64)
+        Self::from_module_for_target(module, traits, crate::TargetLayout::X86_64, &|_| None)
     }
 
     pub(crate) fn from_module_for_target<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         traits: &SourceTraitDeclarationTable<'source>,
         target: crate::TargetLayout,
+        resolve_module_length: &dyn Fn(&str) -> Option<u128>,
     ) -> Result<Self, SourceTraitImplementationError> {
         let mut table = Self {
             type_names: [None; MAX_SOURCE_TRAIT_TYPES],
             external_core_visible: module.resolves_external_core(),
             types: [None; MAX_SOURCE_TRAIT_TYPES],
             type_shapes: [None; MAX_SOURCE_TRAIT_TYPES],
+            module_array_lengths: [None; MAX_SOURCE_TRAIT_TYPES],
             type_count: 0,
             pointer_bits: target.pointer_bits(),
             implementations: TraitImplementationDatabase::EMPTY,
@@ -772,7 +778,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
             })?;
             *slot = Some((name, target));
         }
-        let mut intern_type = |ty| table.intern_type(ty, traits);
+        let intern_type =
+            |table: &mut Self, ty| table.intern_type_at_depth(ty, traits, resolve_module_length, 0);
         for item in module.items().iter().flatten() {
             match item {
                 Item::TraitImplementation(implementation) => {
@@ -780,7 +787,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         .generic_parameters()
                         .contains(&Some(source_parameter_name(implementation.self_type.text)))
                     {
-                        intern_type(implementation.self_type)?;
+                        intern_type(&mut table, implementation.self_type)?;
                     }
                     for argument in implementation.trait_arguments().iter().flatten() {
                         let argument = implementation_context_type(*argument, implementation);
@@ -788,7 +795,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             .generic_parameters()
                             .contains(&Some(source_parameter_name(argument.text)))
                         {
-                            intern_type(argument)?;
+                            intern_type(&mut table, argument)?;
                         }
                     }
                     for associated in implementation.associated_types().iter().flatten() {
@@ -809,7 +816,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                 .generic_parameters()
                                 .contains(&Some(source_parameter_name(receiver.text)))
                             {
-                                intern_type(receiver)?;
+                                intern_type(&mut table, receiver)?;
                             }
                             for argument in projection.trait_arguments().iter().flatten() {
                                 let argument =
@@ -818,14 +825,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                     .generic_parameters()
                                     .contains(&Some(source_parameter_name(argument.text)))
                                 {
-                                    intern_type(argument)?;
+                                    intern_type(&mut table, argument)?;
                                 }
                             }
                         } else if !implementation
                             .generic_parameters()
                             .contains(&Some(source_parameter_name(value.text)))
                         {
-                            intern_type(value)?;
+                            intern_type(&mut table, value)?;
                         }
                     }
                     let mut intern_predicate_type =
@@ -835,7 +842,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                 .generic_parameters()
                                 .contains(&Some(source_parameter_name(source.text)))
                             {
-                                intern_type(source)?;
+                                intern_type(&mut table, source)?;
                             }
                             Ok(())
                         };
@@ -857,15 +864,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     for predicate in function.where_predicates().iter().flatten() {
                         match predicate {
                             FunctionWherePredicate::Implemented { self_type, .. } => {
-                                intern_type(*self_type)?;
+                                intern_type(&mut table, *self_type)?;
                             }
                             FunctionWherePredicate::ProjectionEquality {
                                 self_type,
                                 expected_type,
                                 ..
                             } => {
-                                intern_type(*self_type)?;
-                                intern_type(*expected_type)?;
+                                intern_type(&mut table, *self_type)?;
+                                intern_type(&mut table, *expected_type)?;
                             }
                         }
                         let arguments = match predicate {
@@ -877,29 +884,33 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             } => trait_arguments,
                         };
                         for argument in arguments.iter().flatten() {
-                            intern_type(*argument)?;
+                            intern_type(&mut table, *argument)?;
                         }
                     }
                 }
                 Item::Trait(declaration) => {
-                    for default in declaration.generic_parameter_defaults().iter().flatten() {
-                        if !is_source_self_type(default.text)
+                    let arguments = declaration
+                        .generic_parameter_defaults()
+                        .iter()
+                        .flatten()
+                        .chain(
+                            declaration
+                                .supertraits()
+                                .iter()
+                                .flatten()
+                                .flat_map(|supertrait| supertrait.arguments().iter().flatten()),
+                        );
+                    for argument in arguments {
+                        if !is_source_self_type(argument.text)
                             && !declaration
                                 .generic_parameters()
-                                .contains(&Some(source_parameter_name(default.text)))
+                                .contains(&Some(source_parameter_name(argument.text)))
                         {
-                            intern_type(*default)?;
-                        }
-                    }
-                    for supertrait in declaration.supertraits().iter().flatten() {
-                        for argument in supertrait.arguments().iter().flatten() {
-                            if !is_source_self_type(argument.text)
-                                && !declaration
-                                    .generic_parameters()
-                                    .contains(&Some(source_parameter_name(argument.text)))
-                            {
-                                intern_type(*argument)?;
-                            }
+                            let id = intern_type(&mut table, *argument)?;
+                            table.check_sized_trait_argument(
+                                BoundTraitGoalType::Concrete(id),
+                                argument.span,
+                            )?;
                         }
                     }
                     for predicate in declaration.where_predicates().iter().flatten() {
@@ -908,7 +919,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                 .generic_parameters()
                                 .contains(&Some(source_parameter_name(predicate.self_type().text)))
                         {
-                            intern_type(predicate.self_type())?;
+                            intern_type(&mut table, predicate.self_type())?;
                         }
                         for argument in predicate.trait_arguments().iter().flatten() {
                             if !is_source_self_type(argument.text)
@@ -916,7 +927,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                     .generic_parameters()
                                     .contains(&Some(source_parameter_name(argument.text)))
                             {
-                                intern_type(*argument)?;
+                                intern_type(&mut table, *argument)?;
                             }
                         }
                         if let crate::TraitImplementationWherePredicate::ProjectionEquality {
@@ -929,7 +940,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                     .generic_parameters()
                                     .contains(&Some(source_parameter_name(expected_type.text)))
                             {
-                                intern_type(*expected_type)?;
+                                intern_type(&mut table, *expected_type)?;
                             }
                         }
                     }
@@ -947,7 +958,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                         .generic_parameters()
                                         .contains(&Some(source_parameter_name(projection.self_type.text)))
                                 {
-                                    intern_type(projection.self_type)?;
+                                    intern_type(&mut table, projection.self_type)?;
                                 }
                                 for argument in projection.trait_arguments().iter().flatten() {
                                     if !is_source_self_type(argument.text)
@@ -955,7 +966,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                             .generic_parameters()
                                             .contains(&Some(source_parameter_name(argument.text)))
                                     {
-                                        intern_type(*argument)?;
+                                        intern_type(&mut table, *argument)?;
                                     }
                                 }
                             } else if !is_source_self_type(default.text)
@@ -963,7 +974,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                     .generic_parameters()
                                     .contains(&Some(source_parameter_name(default.text)))
                             {
-                                intern_type(default)?;
+                                intern_type(&mut table, default)?;
                             }
                         }
                     }
@@ -1006,8 +1017,13 @@ impl<'source> SourceTraitImplementationTable<'source> {
             );
             for argument in implementation.trait_arguments().iter().flatten() {
                 let argument = implementation_context_type(*argument, implementation);
+                let value = table.get_type(argument.text).unwrap().id;
+                table.check_sized_trait_argument(
+                    BoundTraitGoalType::Concrete(value),
+                    argument.span,
+                )?;
                 header
-                    .push_argument(table.get_type(argument.text).unwrap().id)
+                    .push_argument(value)
                     .map_err(|kind| SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: argument.span,
@@ -1027,11 +1043,17 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         .map(|parameter_index| header.arguments()[parameter_index].unwrap())
                         .unwrap_or_else(|| table.get_type(default.text).unwrap().id)
                 };
+                let span = if is_source_self_type(default.text) {
+                    implementation.self_type.span
+                } else {
+                    default.span
+                };
+                table.check_sized_trait_argument(BoundTraitGoalType::Concrete(value), span)?;
                 header
                     .push_argument(value)
                     .map_err(|kind| SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
-                        span: default.span,
+                        span,
                     })?;
             }
             table.implementations.insert(header).map_err(|kind| {
@@ -1083,12 +1105,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
             );
             for argument in implementation.trait_arguments().iter().flatten() {
                 let argument = implementation_context_type(*argument, implementation);
-                consequence
-                    .push_argument(source_bound_type(argument, implementation, &table)?)
-                    .map_err(|kind| SourceTraitImplementationError {
+                let value = source_bound_type(argument, implementation, &table)?;
+                table.check_sized_trait_argument(value, argument.span)?;
+                consequence.push_argument(value).map_err(|kind| {
+                    SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: argument.span,
-                    })?;
+                    }
+                })?;
             }
             for argument_index in
                 implementation.trait_argument_count()..declaration.generic_parameter_count
@@ -1106,10 +1130,16 @@ impl<'source> SourceTraitImplementationTable<'source> {
                             BoundTraitGoalType::Concrete(table.get_type(default.text).unwrap().id)
                         })
                 };
+                let span = if is_source_self_type(default.text) {
+                    implementation.self_type.span
+                } else {
+                    default.span
+                };
+                table.check_sized_trait_argument(value, span)?;
                 consequence.push_argument(value).map_err(|kind| {
                     SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
-                        span: default.span,
+                        span,
                     }
                 })?;
             }
@@ -1359,6 +1389,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 seen_count += 1;
                 let value_type = implementation_context_type(source_value.value, implementation);
                 let value = table.get_type(value_type.text).unwrap().id;
+                table.check_sized_associated_type(
+                    BoundTraitGoalType::Concrete(value),
+                    value_type.span,
+                )?;
                 table
                     .associated_types
                     .insert(
@@ -1400,6 +1434,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     source_value
                 };
                 let value = table.get_type(source_value.text).unwrap().id;
+                table.check_sized_associated_type(
+                    BoundTraitGoalType::Concrete(value),
+                    default.span,
+                )?;
                 table
                     .associated_types
                     .insert(
@@ -1526,10 +1564,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 } else {
                     let value_type =
                         implementation_context_type(source_value.value, implementation);
+                    let value = source_bound_type(value_type, implementation, &table)?;
+                    table.check_sized_associated_type(value, value_type.span)?;
                     GenericTraitAssociatedTypeValue::new(
                         GenericTraitImplementationId::new(generic_implementation_index),
                         associated.id,
-                        source_bound_type(value_type, implementation, &table)?,
+                        value,
                     )
                 };
                 let value_index = table.generic_associated_types.value_count;
@@ -1594,15 +1634,17 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         BoundTraitProjection::new(goal, projected_associated.id),
                     )
                 } else {
+                    let value = source_declaration_implementation_bound_type(
+                        default,
+                        &declaration,
+                        implementation,
+                        &table,
+                    )?;
+                    table.check_sized_associated_type(value, default.span)?;
                     GenericTraitAssociatedTypeValue::new(
                         GenericTraitImplementationId::new(generic_implementation_index),
                         associated.id,
-                        source_declaration_implementation_bound_type(
-                            default,
-                            &declaration,
-                            implementation,
-                            &table,
-                        )?,
+                        value,
                     )
                 };
                 table
@@ -2069,9 +2111,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 projection.associated_type_id,
             )
             .map_err(goal_error)?;
-            if !matches!(solution, TraitProjectionSolution::Unique(_)) {
+            let TraitProjectionSolution::Unique(value) = solution else {
                 return Err(unresolved);
-            }
+            };
+            self.check_sized_associated_type(BoundTraitGoalType::Concrete(value), span)?;
         }
         Ok(())
     }
@@ -2107,10 +2150,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
             0,
         )?;
         // An assumed trait can leave its associated value opaque.
-        Ok(matches!(
-            solution,
-            InferredProjectionValueSolution::Unique(_) | InferredProjectionValueSolution::NoSolution
-        ))
+        Ok(match solution {
+            InferredProjectionValueSolution::Unique(TraitGoalType::Concrete(value)) => {
+                self.type_is_sized(value)
+            }
+            InferredProjectionValueSolution::Unique(_)
+            | InferredProjectionValueSolution::NoSolution => true,
+            _ => false,
+        })
     }
 
     fn rigid_projection_environment<'a>(
@@ -2167,10 +2214,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
             return self.type_with_shape(SourceTraitTypeShape::Tuple(identity));
         }
         let canonical = self.canonical_type_name(name);
-        if let Some((element, length)) = source_literal_array_type(canonical.unwrap_or(name)) {
+        if let Some((element, length)) = source_array_type_parts(canonical.unwrap_or(name)) {
             let shape = SourceTraitTypeShape::Array {
                 element: self.get_type_at_depth(element, depth + 1)?.id,
-                length: u64::try_from(length).ok()?,
+                length: self.source_array_length(length)?,
             };
             return self.type_with_shape(shape);
         }
@@ -2463,18 +2510,11 @@ impl<'source> SourceTraitImplementationTable<'source> {
         Ok(())
     }
 
-    fn intern_type(
-        &mut self,
-        source_type: TypeRef<'source>,
-        traits: &SourceTraitDeclarationTable<'source>,
-    ) -> Result<TraitTypeId, SourceTraitImplementationError> {
-        self.intern_type_at_depth(source_type, traits, 0)
-    }
-
     fn intern_type_at_depth(
         &mut self,
         source_type: TypeRef<'source>,
         traits: &SourceTraitDeclarationTable<'source>,
+        resolve_module_length: &dyn Fn(&str) -> Option<u128>,
         depth: usize,
     ) -> Result<TraitTypeId, SourceTraitImplementationError> {
         if depth == MAX_SOURCE_TRAIT_TYPES {
@@ -2485,16 +2525,32 @@ impl<'source> SourceTraitImplementationTable<'source> {
         }
         if let Some(fields) = source_type.tuple_type_fields() {
             let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
+            let field_count = fields.iter().flatten().count();
             for (index, field) in fields.into_iter().flatten().enumerate() {
-                identity[index] = Some(self.intern_type_at_depth(field, traits, depth + 1)?);
+                let ty =
+                    self.intern_type_at_depth(field, traits, resolve_module_length, depth + 1)?;
+                if index + 1 < field_count && !self.type_is_sized(ty) {
+                    return Err(SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::UnsizedTupleField,
+                        span: field.span,
+                    });
+                }
+                identity[index] = Some(ty);
             }
             return self.intern_shape(source_type, SourceTraitTypeShape::Tuple(identity));
         }
         let canonical = self.canonical_type_name(source_type.text);
         if let Some((element, length)) =
-            source_literal_array_type(canonical.unwrap_or(source_type.text))
+            source_array_type_parts(canonical.unwrap_or(source_type.text))
         {
-            return self.intern_array_type(source_type, element, length, traits, depth);
+            return self.intern_array_type(
+                source_type,
+                element,
+                length,
+                traits,
+                resolve_module_length,
+                depth,
+            );
         }
         if crate::parser::flat_type_name(source_type.text)
             .is_some_and(|(name, _)| traits.get(name).is_some())
@@ -2516,39 +2572,105 @@ impl<'source> SourceTraitImplementationTable<'source> {
         self.insert_type(name, source_type.span, None)
     }
 
+    fn source_array_length(&self, expression: &str) -> Option<u64> {
+        if let Some((_, length)) = self
+            .module_array_lengths
+            .iter()
+            .flatten()
+            .find(|(source, _)| *source == expression)
+        {
+            return Some(*length);
+        }
+        let length = crate::semantics::resolve_closed_array_length(expression, self.pointer_bits)?;
+        self.checked_array_length(length)
+    }
+
+    fn checked_array_length(&self, length: u128) -> Option<u64> {
+        (length < (1u128 << self.pointer_bits)).then_some(length as u64)
+    }
+
     fn intern_array_type(
         &mut self,
         source_type: TypeRef<'source>,
         element: &'source str,
-        length: u128,
+        length_expression: &'source str,
         traits: &SourceTraitDeclarationTable<'source>,
+        resolve_module_length: &dyn Fn(&str) -> Option<u128>,
         depth: usize,
     ) -> Result<TraitTypeId, SourceTraitImplementationError> {
         let error = SourceTraitImplementationError {
             kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
             span: source_type.span,
         };
-        if length >= (1u128 << self.pointer_bits) {
-            return Err(error);
-        }
+        let length = if let Some(length) = self.source_array_length(length_expression) {
+            length
+        } else {
+            let length = resolve_module_length(length_expression)
+                .and_then(|length| self.checked_array_length(length))
+                .ok_or(error)?;
+            // Later trait lookups use the same checked value without a module resolver.
+            let slot = self
+                .module_array_lengths
+                .iter_mut()
+                .find(|slot| slot.is_none())
+                .ok_or(SourceTraitImplementationError {
+                    kind: SourceTraitImplementationErrorKind::TooManyTypes,
+                    span: source_type.span,
+                })?;
+            *slot = Some((length_expression, length));
+            length
+        };
         let element = self.intern_type_at_depth(
             TypeRef {
                 text: element,
                 span: source_type.span,
             },
             traits,
+            resolve_module_length,
             depth + 1,
         )?;
         if !self.type_is_sized(element) {
             return Err(error);
         }
-        self.intern_shape(
-            source_type,
-            SourceTraitTypeShape::Array {
-                element,
-                length: length as u64,
-            },
+        self.intern_shape(source_type, SourceTraitTypeShape::Array { element, length })
+    }
+
+    fn check_sized_trait_argument(
+        &self,
+        value: BoundTraitGoalType,
+        span: Span,
+    ) -> Result<(), SourceTraitImplementationError> {
+        self.check_sized_type(
+            value,
+            span,
+            SourceTraitImplementationErrorKind::UnsizedTraitArgument,
         )
+    }
+
+    fn check_sized_associated_type(
+        &self,
+        value: BoundTraitGoalType,
+        span: Span,
+    ) -> Result<(), SourceTraitImplementationError> {
+        self.check_sized_type(
+            value,
+            span,
+            SourceTraitImplementationErrorKind::UnsizedAssociatedType,
+        )
+    }
+
+    fn check_sized_type(
+        &self,
+        value: BoundTraitGoalType,
+        span: Span,
+        kind: SourceTraitImplementationErrorKind,
+    ) -> Result<(), SourceTraitImplementationError> {
+        if let BoundTraitGoalType::Concrete(id) = value
+            && !self.type_is_sized(id)
+        {
+            return Err(SourceTraitImplementationError { kind, span });
+        }
+        Ok(())
     }
 
     fn type_is_sized(&self, id: TraitTypeId) -> bool {
@@ -2950,7 +3072,7 @@ fn supported_source_trait_type(name: &str) -> bool {
     if crate::parser::is_unit_type(name)
         || crate::parser::flat_type_name(name).is_some()
         || source_tuple_type_fields(name).is_some()
-        || source_literal_array_type(name).is_some()
+        || source_array_type_parts(name).is_some()
     {
         return true;
     }
