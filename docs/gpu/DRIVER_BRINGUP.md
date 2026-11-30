@@ -141,4 +141,21 @@ The fixture covers a wrong manifest, oversized or short chunk, wrong role, inter
 
 The native provider must supply a release-admitted receiver image and versioned firmware-input endpoint, bind the authorized sender and live receiver generation to one delivery, and enforce the receiver's byte quota and copy bounds. A restart, withdrawal or failed copy must retire that delivery before any further reads or receipt. The driver must independently check the canonical release manifest, exact role lengths and vendor release hashes, and bind the verified bytes to immutable, quota-backed staging before an eventual upload. The synthetic manifest and pins in this probe are diagnostic-only. Production acceptance still requires the above checks on the ordinary native service path. Hardware leases and GOP ownership are separate.
 
+### Release-bound firmware receiver contract
+
+The standalone ConfigService host test exercises the graphics receiver with a disposable signed SystemRelease and two separately signed synthetic service images. ConfigService owns the release inventory and prepares both routes. The test resolves a fixture-only firmware input interface from the selected catalog, checks both image identities against the complete package-to-domain assignment, and binds the display route to the component handoff. The kernel supplies the task identities, capabilities, IPC inbox and route liveness checks. The fixture selects the activated generation and associates tasks with the routes locally. Neither service image executes.
+
+Each delivery uses one dedicated receiver inbox, a fresh signal object and at most one pending message. The receiver checks the kernel-reported sender and sequence, the selected target and manifest, both image pins and an explicit commit. Withdrawing the sender, the receiver or the signal after queuing the commit suppresses the receipt. The test cancels queued work before reusing the inbox. Retired routes and the old signal stay invalid across re-admission. The firmware bodies are the three-byte strings `abc` and `123`; no firmware file is opened.
+
+The source baseline was signed public main `cf797bfa72195bb514994a6bcde22d3ee732c776`, including the full-size diagnostic at `1da3b808067447fe8c128e4dd4da4a2b2afb15ab`. Both Windows and Arch WSL used Oracle 5 `df75c16c97e310baa8accd9e056daa44cc2450c2`. The ordinary test commands from the checkout are:
+
+```text
+mrml test org.mrml.service.config --target windows --release
+mrml test org.mrml.service.config --target linux --release
+```
+
+Each suite passed 61 tests. This checkpoint verifies hosted authorization and delivery lifecycle. The separate signed KVM diagnostic above provides the full-size stream evidence.
+
+**Handoff to the native supervisor owner.** ConfigService’s `BootTotalAdmission` and the kernel’s component launch transaction remain the source of authority. The graphics manifest on the baseline still lists only the render interface. The inspected native snapshot `19a3ac2c9a4a3ee0bcd392eba9f8703423493424` has no graphics firmware endpoint. The native owner must supply the canonical interface and sender assignment, bind the verified images to actual admitted microVMs and provision the per-launch transport. That transport must enforce byte quotas, recheck the current grant at commit, cancel outstanding input before reuse, and retain verified bytes in immutable, quota-backed staging before any upload. The fixture interface name, signal objects, signing keys and task associations are test-local. Display registration, device containment and GOP replacement remain separately gated.
+
 Patent review: NOT_TRIGGERED. The host utility combines the existing SHA-256 implementation, the OS archive reader and ordinary filesystem publication. [Review log](../patents/REVIEW_LOG.md)
