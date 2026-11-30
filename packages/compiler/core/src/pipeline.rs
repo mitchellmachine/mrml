@@ -566,7 +566,7 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedMethodReferenceResultLifetime,
                 ..
-            }) => "this reference result lifetime must be 'static or match a borrowed receiver or parameter",
+            }) => "this reference result lifetime could not be inferred from the inputs",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedMethodImplementationBound,
                 ..

@@ -3002,9 +3002,34 @@ mod tests {
         let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
         assert_eq!(
             error.kind,
-            SourceTraitImplementationErrorKind::UnsupportedMethodReferenceResultLifetime
+            SourceTraitImplementationErrorKind::TraitMethodParameterResultMismatch
         );
-        assert_eq!(&source[error.span.start..error.span.end], "&'b str");
+        assert_eq!(&source[error.span.start..error.span.end], "value");
+    }
+
+    #[test]
+    fn trait_method_output_only_lifetime_requires_a_static_origin() {
+        let source = concat!(
+            "trait Echo { fn read<'a>(value: &'static str) -> &'a str; ",
+            "fn view<'a>(&self, value: &'static str) -> &'a str { value } } ",
+            "impl Echo for u8 { fn read<'b, 'unused>(value: &'static str) -> &'b str { value } }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        let source = concat!(
+            "trait Echo { fn read<'a>(&'a self, value: &'static str) -> &'a str; } ",
+            "impl Echo for u8 { fn read<'a, 'b>(&'a self, value: &'static str) -> &'b str { value } }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "read");
     }
 
     #[test]
