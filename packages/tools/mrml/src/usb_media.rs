@@ -20,7 +20,10 @@ mod host;
 #[path = "usb_windows.rs"]
 mod host;
 
-const USAGE: &str = "usage: mrml usb test-normal-boot-policy OVMF_CODE OVMF_VARS QEMU | mrml usb image OUTPUT.img | mrml usb image-i8042-inventory OUTPUT.img | mrml usb test-i8042-inventory IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb image-vmx OUTPUT.img | mrml usb image-vmx-kernel OUTPUT.img | mrml usb image-vmx-desktop OUTPUT.img | mrml usb image-vmx-desktop-keyboard OUTPUT.img | mrml usb test-vmx-desktop-keyboard IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb image-vmx-desktop-persistent OUTPUT.img | mrml usb test-vmx-desktop-persistent IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb image-vmx-desktop-input OUTPUT.img | mrml usb test-vmx-desktop-input IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb test-vmx-desktop IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb test-vmx IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb test-vmx-kernel IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb list [--erase|-e] | mrml usb burn IMAGE.img | mrml usb autoburn [--image IMAGE.img] [--erase|-e] | mrml usb test OVMF_CODE OVMF_VARS QEMU | mrml usb test-display OVMF_CODE OVMF_VARS QEMU | mrml usb test-dma OVMF_CODE OVMF_VARS QEMU | mrml usb test-dma-acpi OVMF_CODE OVMF_VARS QEMU | mrml usb test-dma-map OVMF_CODE OVMF_VARS QEMU | mrml usb test-xhci-inventory OVMF_CODE OVMF_VARS QEMU | mrml usb test-shared-preload OVMF_CODE OVMF_VARS QEMU";
+const USAGE: &str = "usage: mrml usb test-dasharo-q35-smoke IMAGE.img DASHARO_ROM QEMU | mrml usb test-normal-boot-policy OVMF_CODE OVMF_VARS QEMU | mrml usb image OUTPUT.img | mrml usb image-i8042-inventory OUTPUT.img | mrml usb test-i8042-inventory IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb image-vmx OUTPUT.img | mrml usb image-vmx-kernel OUTPUT.img | mrml usb image-vmx-desktop OUTPUT.img | mrml usb image-vmx-desktop-keyboard OUTPUT.img | mrml usb test-vmx-desktop-keyboard IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb image-vmx-desktop-persistent OUTPUT.img | mrml usb test-vmx-desktop-persistent IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb image-vmx-desktop-input OUTPUT.img | mrml usb test-vmx-desktop-input IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb test-vmx-desktop IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb test-vmx IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb test-vmx-kernel IMAGE.img OVMF_CODE OVMF_VARS QEMU | mrml usb list [--erase|-e] | mrml usb burn IMAGE.img | mrml usb autoburn [--image IMAGE.img] [--erase|-e] | mrml usb test OVMF_CODE OVMF_VARS QEMU | mrml usb test-display OVMF_CODE OVMF_VARS QEMU | mrml usb test-dma OVMF_CODE OVMF_VARS QEMU | mrml usb test-dma-acpi OVMF_CODE OVMF_VARS QEMU | mrml usb test-dma-map OVMF_CODE OVMF_VARS QEMU | mrml usb test-xhci-inventory OVMF_CODE OVMF_VARS QEMU | mrml usb test-shared-preload OVMF_CODE OVMF_VARS QEMU";
+
+#[path = "usb_dasharo.rs"]
+mod dasharo;
 
 #[path = "usb_xhci_inventory.rs"]
 mod xhci_inventory;
@@ -43,6 +46,9 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
         [mode] if matches!(mode.as_str(), "help" | "--help" | "-h") => {
             println!("{USAGE}");
             Ok(())
+        }
+        [mode, image, rom, qemu] if mode == "test-dasharo-q35-smoke" => {
+            dasharo::run(Path::new(image), Path::new(rom), qemu)
         }
         [mode, code, vars, qemu] if mode == "test-normal-boot-policy" => {
             let scratch = Scratch::new().map_err(|e| e.to_string())?;
