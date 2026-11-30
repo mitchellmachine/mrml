@@ -134,18 +134,26 @@ not introduce nominal types. Raw spellings of primitive names, such as
 as `type Output = Self;` resolves to the implementing type in concrete and
 generic implementations. The unit type `()` has one identity across direct
 uses and aliases in trait positions. Concrete tuples in trait positions
-share identity by their ordered fields, including nested tuples. Field aliases
-and whitespace preserve identity, and a one-element tuple requires its trailing comma.
+share identity by their ordered fields, including nested tuples and tuple type
+aliases. A one-element tuple requires its trailing comma. Tuple aliases resolve
+their field types at declaration and check tuple field sizing on trait use.
 An array with a `usize` length in a trait position uses its resolved element type
 and evaluated length for identity. The compiler uses evaluated module constants
 for supported lengths, including local aliases and qualified names. Nested
 arrays and arrays with tuple elements retain their structural identity through
-type aliases. An unsized tuple field may appear only at
-the end. Implementations can use an unsized receiver while providing a sized
-associated type value.
+type aliases. A concrete slice in a trait position has its own identity
+based on the element type. The slice is unsized and its element type must
+be sized. An unsized tuple field may appear only at the end. Implementations
+can use an unsized receiver while providing a sized associated type value.
+Explicitly `'static` references and raw pointers use their resolved target
+type and mutability for identity. Both are sized even when the target
+type is unsized.
 Trait type parameters have an implicit `Sized` requirement. Concrete defaults,
 supertrait arguments, and explicit or defaulted implementation arguments must
-satisfy it, including when a default resolves to the receiver.
+satisfy it, including when a default resolves to the receiver. Matching a
+generic implementation also requires sized parameter bindings. This keeps a
+sized blanket implementation disjoint from implementations for unsized
+receivers when the two heads would otherwise overlap.
 An explicit concrete associated type
 projection must resolve during implementation admission, including in generic
 or conditional implementations with no function uses. For a parameter-dependent
