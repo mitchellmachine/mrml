@@ -100,9 +100,31 @@ same image; parser tests cover invalid tables independently. Follow the same
 one-time boot and Secure Boot precautions as for the display check.
 
 The Dragonair boot of the inventory image from `4bb41f25` showed
-`I8042 NOT ADVERTISED`. Do not infer that the laptop physically lacks a
-legacy controller. Leave its raw ports untouched and use external USB HID
-as the next functional input candidate.
+`I8042 NOT ADVERTISED`. That diagnostic checks the FADT only. A clear
+legacy bit does not prove that the ACPI namespace lacks a keyboard node.
+
+[Linux's x86 FADT handling](https://code.googlesource.com/linux/torvalds/linux/+/0d19d9e14687ff6f43d6c4806ace9ff682d7703f/arch/x86/kernel/acpi/boot.c)
+distinguishes firmware not advertising i8042 from the platform explicitly
+lacking it. Its [i8042 PnP driver](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/e739acbe05b06de78ef7089470f122432f651faa/drivers/input/serio/i8042-acpipnpio.h)
+matches ACPI/PnP IDs and reads port and interrupt resources. The
+[MrChromebox board database](https://github.com/MrChromebox/scripts/blob/main/device-db.sh)
+associates Dragonair with Dratini, whose coreboot board configuration
+includes the Chrome EC. The [Chrome EC PS/2 declaration](https://github.com/mitchellmachine/dasharo-coreboot/blob/19f49e352c36beccd3dbd41e3e02d07aac319ffe/src/ec/google/chromeec/acpi/superio.asl)
+uses `GOOG000A` with `PNP0303` and `PNP030B` compatibility IDs when the
+PS/2 keyboard declaration is enabled. This source is a lead, not evidence
+that the installed firmware exposes that node.
+
+The PS/2 broker can now classify an evaluated ACPI PnP inventory. It
+requires one present, enabled and functioning keyboard and the two exact
+one-byte ranges at `0x60` and `0x64` with keyboard IRQ 1. A hardware-reduced
+platform, ambiguous inventory, or invalid resources cannot select this
+route. It does not infer a mouse, execute AML, claim resources, or touch
+ports. The evaluated inventory producer, sole controller claim, and live
+service route remain to be connected. To verify the installed firmware
+without changing it, boot Linux and collect the `i8042` and `serio` messages
+with `dmesg | grep -Ei 'i8042|serio|atkbd|cros.ec'` and any keyboard PnP
+ID and resource records under `/sys/bus/pnp/devices/`. Record the firmware
+version alongside them.
 
 ### Future Chromebook USB write check
 
