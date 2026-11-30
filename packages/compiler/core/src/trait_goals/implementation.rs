@@ -2128,8 +2128,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if let Some(fields) = source_tuple_type_fields(name) {
             let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
             for (index, field) in fields.into_iter().flatten().enumerate() {
-                let name = self.canonical_type_name(field.text)?;
-                identity[index] = Some(self.interned_type(name)?.id);
+                identity[index] = Some(self.get_type(field.text)?.id);
             }
             return self.type_with_tuple_fields(identity);
         }
@@ -2430,21 +2429,13 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if let Some(fields) = source_type.tuple_type_fields() {
             let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
             for (index, field) in fields.into_iter().flatten().enumerate() {
-                identity[index] = Some(self.intern_named_type(field, traits)?);
+                identity[index] = Some(self.intern_type(field, traits)?);
             }
             if let Some(known) = self.type_with_tuple_fields(identity) {
                 return Ok(known.id);
             }
             return self.insert_type(source_type.text, source_type.span, Some(identity));
         }
-        self.intern_named_type(source_type, traits)
-    }
-
-    fn intern_named_type(
-        &mut self,
-        source_type: TypeRef<'source>,
-        traits: &SourceTraitDeclarationTable<'source>,
-    ) -> Result<TraitTypeId, SourceTraitImplementationError> {
         if crate::parser::flat_type_name(source_type.text)
             .is_some_and(|(name, _)| traits.get(name).is_some())
         {
