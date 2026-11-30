@@ -1201,6 +1201,23 @@ pub(crate) enum TraitMethodValue<'source> {
         source: TraitMethodBodyInput,
         span: Span,
     },
+    UnaryInput {
+        operator: TraitMethodUnaryOp,
+        source: TraitMethodBodyInput,
+        span: Span,
+    },
+    InputEquality {
+        left: TraitMethodBodyInput,
+        right: TraitMethodBodyInput,
+        negated: bool,
+        span: Span,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TraitMethodUnaryOp {
+    Not,
+    Negate,
 }
 
 impl TraitMethodValue<'_> {
@@ -1209,7 +1226,9 @@ impl TraitMethodValue<'_> {
             Self::Unit(span)
             | Self::Integer { span, .. }
             | Self::ScalarLiteral { span, .. }
-            | Self::Input { span, .. } => span,
+            | Self::Input { span, .. }
+            | Self::UnaryInput { span, .. }
+            | Self::InputEquality { span, .. } => span,
         }
     }
 }
@@ -6059,6 +6078,25 @@ impl<'source> Parser<'source> {
         Ok(value)
     }
 
+    fn method_body_input(
+        token: Token<'source>,
+        has_receiver: bool,
+        parameter_names: &[Option<&str>],
+    ) -> Option<TraitMethodBodyInput> {
+        if token.text == "self" && has_receiver {
+            return Some(TraitMethodBodyInput::Receiver);
+        }
+        token
+            .value_identifier()
+            .filter(|name| name.text != "_")
+            .and_then(|name| {
+                parameter_names
+                    .iter()
+                    .position(|bound| *bound == Some(name.text))
+            })
+            .map(TraitMethodBodyInput::Parameter)
+    }
+
     fn method_body_value(
         &mut self,
         first: Token<'source>,
@@ -6072,20 +6110,22 @@ impl<'source> Parser<'source> {
             }
             groups += 1;
         }
+        let prefix = if let Some(not) = self.take_text("!")? {
+            Some((TraitMethodUnaryOp::Not, not))
+        } else {
+            self.take_text("-")?
+                .map(|minus| (TraitMethodUnaryOp::Negate, minus))
+        };
         let token = self
             .peek()?
             .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
         let mut value = if groups != 0 && token.kind == TokenKind::CloseParen {
             TraitMethodValue::Unit(first.span)
-        } else if token.kind == TokenKind::Integer || token.text == "-" {
-            self.take_text("-")?;
-            let literal = self.expect_kind(
-                TokenKind::Integer,
-                ParseErrorKind::UnsupportedTraitDefaultBody,
-            )?;
+        } else if token.kind == TokenKind::Integer {
+            self.take()?;
             let span = Span {
-                start: token.span.start,
-                end: literal.span.end,
+                start: prefix.map_or(token.span.start, |(_, sign)| sign.span.start),
+                end: token.span.end,
             };
             TraitMethodValue::Integer {
                 literal: &self.source[span.start..span.end],
@@ -6100,28 +6140,63 @@ impl<'source> Parser<'source> {
                 span: token.span,
             }
         } else {
-            let source = if token.text == "self" && has_receiver {
-                Some(TraitMethodBodyInput::Receiver)
-            } else {
-                token
-                    .value_identifier()
-                    .filter(|name| name.text != "_")
-                    .and_then(|name| {
-                        parameter_names
-                            .iter()
-                            .position(|bound| *bound == Some(name.text))
-                    })
-                    .map(TraitMethodBodyInput::Parameter)
-            };
-            let source = source.ok_or_else(|| {
-                self.error(ParseErrorKind::UnsupportedTraitDefaultBody, Some(token))
-            })?;
+            let source =
+                Self::method_body_input(token, has_receiver, parameter_names).ok_or_else(|| {
+                    self.error(ParseErrorKind::UnsupportedTraitDefaultBody, Some(token))
+                })?;
             self.take()?;
             TraitMethodValue::Input {
                 source,
                 span: token.span,
             }
         };
+        if let Some((operator, prefix)) = prefix {
+            match value {
+                TraitMethodValue::Input { source, span } => {
+                    value = TraitMethodValue::UnaryInput {
+                        operator,
+                        source,
+                        span: Span {
+                            start: prefix.span.start,
+                            end: span.end,
+                        },
+                    };
+                }
+                TraitMethodValue::Integer { .. } if operator == TraitMethodUnaryOp::Negate => {}
+                _ => {
+                    return Err(
+                        self.error(ParseErrorKind::UnsupportedTraitDefaultBody, Some(token))
+                    );
+                }
+            }
+        }
+        if let Some(operator) = self.peek()?
+            && matches!(operator.text, "==" | "!=")
+        {
+            let TraitMethodValue::Input { source: left, span } = value else {
+                return Err(self.error(ParseErrorKind::UnsupportedTraitDefaultBody, Some(operator)));
+            };
+            self.take()?;
+            let right_token = self
+                .take()?
+                .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
+            let right = Self::method_body_input(right_token, has_receiver, parameter_names)
+                .ok_or_else(|| {
+                    self.error(
+                        ParseErrorKind::UnsupportedTraitDefaultBody,
+                        Some(right_token),
+                    )
+                })?;
+            value = TraitMethodValue::InputEquality {
+                left,
+                right,
+                negated: operator.text == "!=",
+                span: Span {
+                    start: span.start,
+                    end: right_token.span.end,
+                },
+            };
+        }
         let mut end = token.span.end;
         for _ in 0..groups {
             end = self
