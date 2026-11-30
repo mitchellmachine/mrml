@@ -6,6 +6,18 @@ evidence ledger in `packages/compiler/core/README.md`. If chat history or a loca
 worktree is lost, recover this checkpoint first and verify every claim against
 the named commit and current source.
 
+## Oracle 5: trait method checkpoint (2026-11-30)
+
+Recover from the integrated trait-method batch on `main`. The signed
+integration records the worker range after `343057b9` through
+`253422206cf0dc652331f3308a70fdbbf9b23dbf`. It extends source checking
+to generic trait implementations and borrowed parameters, including arrays,
+slices, type parameters, and compatible named input lifetimes. General method
+calls and runtime dispatch remain outside this checkpoint.
+Use standalone ORACLE-0005 (`df75c16c97e310baa8accd9e056daa44cc2450c2`)
+and rerun compiler core, driver, and assurance on Windows gnullvm and Arch WSL
+before promoting another worker batch.
+
 ## Oracle 5: associated projection checkpoint
 
 The integrated compiler preserves source checkpoints `35e060c1`, `ad9ac34b`
