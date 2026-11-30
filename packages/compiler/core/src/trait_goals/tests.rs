@@ -510,9 +510,13 @@ mod tests {
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
         SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
         let narrow = crate::TargetLayout::new(16).unwrap();
-        let error =
-            SourceTraitImplementationTable::from_module_for_target(&module, &traits, narrow)
-                .unwrap_err();
+        let error = SourceTraitImplementationTable::from_module_for_target(
+            &module,
+            &traits,
+            narrow,
+            &|_| None,
+        )
+        .unwrap_err();
         assert_eq!(
             error.kind,
             SourceTraitImplementationErrorKind::UnsupportedSelfType
