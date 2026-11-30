@@ -247,7 +247,7 @@ impl CompileError {
                 "too many methods in this trait declaration"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateTraitMethod) => {
-                "a method with this name is already declared in this trait"
+                "a method with this name is already present"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateMethodGenericParameter) => {
                 "this generic parameter is already declared in the method or its trait"
@@ -265,10 +265,10 @@ impl CompileError {
                 "give the result reference a lifetime because it cannot be inferred from these inputs"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitDefaultBody) => {
-                "the supported default method body contains unit expressions or a final integer literal"
+                "supported method bodies contain unit expressions or a final integer literal"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateDefaultMethodParameter) => {
-                "this parameter name is already bound in the default method"
+                "this parameter name is already bound in the method"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedScalarTypeAlias) => {
                 "expected a simple type alias with a non-primitive name"
@@ -517,17 +517,33 @@ impl CompileError {
                 ..
             }) => "this trait implementation is missing a required method",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnknownTraitMethod,
+                ..
+            }) => "this method is not declared by the implemented trait",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodImplementationSignature,
+                ..
+            }) => "method implementations currently support non-generic signatures without method-specific where clauses",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodParameter,
+                ..
+            }) => "method implementation parameters currently require unit or a primitive scalar type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch,
+                ..
+            }) => "this method's receiver, parameters, or result type differ from the trait declaration",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::NoopDefaultMethodRequiresUnitResult,
                 ..
-            }) => "this default body produces unit and requires a unit result type",
+            }) => "this body produces unit and requires a unit result type",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::IntegerDefaultMethodRequiresIntegerResult,
                 ..
-            }) => "this integer default requires an integer result type",
+            }) => "this integer body requires an integer result type",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral,
                 ..
-            }) => "this integer literal does not match the default method's result type or range",
+            }) => "this integer literal does not match the method's result type or range",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::WrongTraitObjectArgumentCount,
                 ..

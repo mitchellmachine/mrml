@@ -188,8 +188,13 @@ outside its receiver prevents object use unless it requires
 Unit-returning methods can provide a default body containing empty
 statements or unit expressions. Integer-returning methods can provide
 a final integer literal, including unary negation, checked against the
-declared result type. Implementations can omit those methods and must
-supply required methods. Other method bodies, calls, and runtime
+declared result type. A concrete implementation can supply or override
+a method with one of those body forms when the impl and method introduce
+no generic parameters and the method has no where clause. Parameter
+types can be unit or primitive scalar values, including type aliases.
+Receiver kind, parameter types, and result type must match the declaration
+after resolving the trait arguments, their defaults, and `Self`. Implementations can omit default methods and
+must supply required methods. Other method bodies, calls, and runtime
 dispatch remain pending.
 Direct object types may use concrete arguments to a generic principal and
 omit arguments with concrete or earlier-parameter defaults. Defaults resolve
