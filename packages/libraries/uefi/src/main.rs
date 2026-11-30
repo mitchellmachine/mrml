@@ -1269,6 +1269,17 @@ unsafe fn boot(
     trace.line(format_args!(
         "If MRML MAP fails, reboot to EFI Shell. On USB FS0: run memmap >a FS0:\\MRML-MAP.TXT"
     ));
+    #[cfg(feature = "processor-census")]
+    {
+        use mrml_uefi::microcode_census::Census;
+        // SAFETY: the diagnostic runs on the BSP before ExitBootServices.
+        let census = unsafe { mrml_uefi::microcode_census::observe(services) };
+        trace.at(match census {
+            Census::Unavailable => "firmware processor census unavailable",
+            Census::Incomplete => "firmware processor census incomplete",
+            Census::Observed => "firmware processor inventory observed",
+        });
+    }
     trace.at("final memory map; console ends at ExitBootServices");
     #[cfg(feature = "fat32-restart-probe")]
     trace.save_report(image, None);

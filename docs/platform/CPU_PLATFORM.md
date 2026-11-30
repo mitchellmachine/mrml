@@ -59,6 +59,36 @@ authentically measure it, the selected microcode policy/update outcome. A raw
 CPUID or revision report is not attestation. Recovery must retain an owner-
 authorized known-good microcode path without silently weakening rollback rules.
 
+### Opt-in EFI processor census
+
+The `package_boot_normal_processor_census` UEFI build reports whether
+firmware processor inventory is unavailable, incomplete or observed.
+It queries PI MP Services before ExitBootServices and compares the
+reported BSP against a full-width CPUID topology ID. A complete
+observation requires stable counts and BSP index, enabled healthy
+records and unique processor IDs and package/core/thread locations.
+Intel uses leaf 1FH or 0BH. AMD Family 19h requires its advertised
+TopologyExtensions capability and the extended APIC ID leaf. An
+ambiguous zero AMD ID leaves the observation incomplete.
+
+This diagnostic supplies inventory evidence. It grants no authority,
+starts no APs, reads no microcode revision and performs no update.
+Its result cannot change boot admission. Hosted tests model the
+firmware records and CPUID leaves. The opt-in PE32+ build verifies
+the actual loader linkage. A signed guest boot of this profile remains
+unverified.
+
+The port takes the inventory from `86c1252d`, Intel identity checks from
+`c3e570d0`, and AMD and duplicate-location checks from `b667a81c`.
+At base `5ae8f614e25403514730098b723822e41591b239` none of those
+census changes were present. The base already has the EFI Boot Services
+ABI and the shared x86-64 CPU limit. The old inventory call depended on
+the separate signed microcode receipt and boot-volume chain. The opt-in
+observer here uses the existing pre-exit trace path directly, so that
+chain is unnecessary. The historical Intel update backend, AMD payload
+parser, signed receipt changes and Q35 TPM test provisioner are outside
+this port.
+
 ## CPU vulnerability state
 
 The structured model distinguishes `NOT_AFFECTED`, `VULNERABLE`,

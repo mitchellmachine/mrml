@@ -57,6 +57,9 @@ name = "q35-mmio-probe"
 name = "retained-envelope-boot"
 
 [[feature]]
+name = "processor-census"
+
+[[feature]]
 name = "kernel-ibt-entry-check"
 
 [[artifact]]
@@ -140,6 +143,11 @@ targets = ["UEFI"]
 [[feature_profile]]
 features = ["uefi-image", "package-boot", "retained-envelope-boot"]
 name = "package_boot_normal"
+targets = ["UEFI"]
+
+[[feature_profile]]
+features = ["uefi-image", "package-boot", "retained-envelope-boot", "processor-census"]
+name = "package_boot_normal_processor_census"
 targets = ["UEFI"]
 
 [[feature_profile]]
