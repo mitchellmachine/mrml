@@ -1053,3 +1053,33 @@ The [full dated engineering ledger](https://github.com/mitchellmachine/mrml/blob
 is preserved at the last revision before this rewrite. Use it for prior
 probe commands, exact traces, and earlier measurements. A dated result is
 evidence for its test configuration, not a claim about today's build.
+
+### Native KVM read-only registration control
+
+On Arch, run the following with disposable signed inputs and their independently
+selected test public keys.
+
+    mrml-kvm-run --observe-readonly-kvm-views KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public
+
+The existing artifact verifier checks the package, its signer, the minimum
+version, the signed system release and its exact kernel package membership.
+The launcher hashes the verified system release file and the decoded kernel
+bundle with SHA3-512. An empty VM receives one 4096-byte monitor observation
+page at GPA 0x100000 containing these digests. The monitor checks the KVM
+read-only-memory, SMM and multiple-address-space capabilities, then registers
+the identical userspace backing, GPA, size and read-only flags into slot zero
+of address spaces zero and one on the same VM fd. Either registration can
+fail. The VM is destroyed before the backing goes out of scope in every case.
+No vCPU or device is created. This result proves registration acceptance only.
+
+For a production comparison, the QEMU/OVMF and native lanes need the same
+installed release manifest identity, exact signed kernel package and inner
+PE measurement, and the measured enrolled loader that admitted it. Report
+which byte sequence each digest covers. A system-release digest and a decoded
+bundle digest alone do not establish the inner PE measurement or loader entry.
+Each monitor must independently bind the measured endpoint and its relocated
+IDT VA to the actual frame under the stopped BSP's current root, and record
+the VM incarnation, registration generations in both address spaces, exact
+backing range, permissions and absence of writable aliases. Firmware, SMM
+and device-writer exclusion must survive the entire interval. A new VM's
+observation page cannot authorize that transition or a supervisor start.

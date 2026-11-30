@@ -2273,7 +2273,7 @@ fn read_kernel_package(
     public_path: &str,
     minimum: u64,
     release_binding: Option<(&str, &str)>,
-) -> Result<Vector<u8>> {
+) -> Result<(Vector<u8>, Option<[u8; 64]>)> {
     let bytes = mrml_runtime::read_file_bounded(path, MAX_BOOT_PACKAGE_BYTES)?;
     let public = mrml_runtime::read_file_bounded(public_path, LAMPORT_PUBLIC_KEY_BYTES)?;
     let release = if let Some((release_path, release_public_path)) = release_binding {
@@ -2305,7 +2305,7 @@ fn read_kernel_package(
     payload
         .decode(&mut output)
         .map_err(|_| anyhow!("kernel package decompression rejected"))?;
-    Ok(output)
+    Ok((output, release.as_ref().map(|(record, _)| Sha3_512::digest(record.as_ref()))))
 }
 
 #[cfg(target_os = "linux")]
@@ -2333,18 +2333,26 @@ fn application_main() -> Result<()> {
         );
         return Ok(());
     }
-    if arguments.len() == 7 && arguments[1] == "--verify-boot-artifacts" {
+    if arguments.len() == 7 && matches!(arguments[1].as_str(), "--verify-boot-artifacts" | "--observe-readonly-kvm-views") {
         let minimum = arguments[4]
             .parse::<u64>()
             .ok()
             .filter(|version| *version != 0)
             .ok_or_else(|| anyhow!("minimum version must be a nonzero integer"))?;
-        let payload = read_kernel_package(
+        let (payload, release_digest) = read_kernel_package(
             &arguments[2],
             &arguments[3],
             minimum,
             Some((&arguments[5], &arguments[6])),
         )?;
+        if arguments[1] == "--observe-readonly-kvm-views" {
+            let release = release_digest.ok_or_else(|| anyhow!("signed system release required"))?;
+            let digest = Sha3_512::digest(payload.as_ref());
+            KvmSystem::open().and_then(|system| system.observe_readonly_views(&release, &digest))
+                .map_err(|error| anyhow!("read-only KVM registration refused: {:?}", error))?;
+            println!("kvm-readonly-views|system-release-sha3-512={release:02x?}|decoded-bundle-sha3-512={digest:02x?}|slots=normal,smm|gpa=0x100000|bytes=4096|vcpu=absent|devices=absent");
+            return Ok(());
+        }
         println!(
             "boot-artifacts|status=PASS|backend=kvm|raw_kernel_bytes={}",
             payload.len()
@@ -2358,7 +2366,7 @@ fn application_main() -> Result<()> {
         && arguments.len() != 15
     {
         return Err(anyhow!(
-            "usage: mrml-kvm-run KERNEL.mrp PACKAGE.public KERNEL.public MINIMUM_VERSION MODE [SYSTEM.mrs SYSTEM_RELEASE.public | ARTIFACT.signed ARTIFACT.public ARTIFACT_MINIMUM_VERSION | CONSUMER.signed CONSUMER.public CONSUMER_MINIMUM PROVIDER.signed PROVIDER.public PROVIDER_MINIMUM GENERAL_SYSTEM.mrs GENERAL_SYSTEM.public]\n       MODE component-release-inputs writes GENERATION.bin CATALOG.bin RUNTIME.bin in the final three positions after verifying the same component inputs\n       mrml-kvm-run --verify-boot-artifacts KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public\n       mrml-kvm-run --export-cuda-bundle OUTPUT.ptx\n       mrml-kvm-run --guest-cet\n       Application modes accept APP.mrp with the suffix --application-package PACKAGE_ROOT PACKAGE_MINIMUM PURPOSE\n       mrml-kvm-run --verify-task-package ROLE ID PURPOSE PACKAGE PACKAGE_ROOT PACKAGE_MINIMUM IMAGE_ROOT IMAGE_MINIMUM"
+            "usage: mrml-kvm-run KERNEL.mrp PACKAGE.public KERNEL.public MINIMUM_VERSION MODE [SYSTEM.mrs SYSTEM_RELEASE.public | ARTIFACT.signed ARTIFACT.public ARTIFACT_MINIMUM_VERSION | CONSUMER.signed CONSUMER.public CONSUMER_MINIMUM PROVIDER.signed PROVIDER.public PROVIDER_MINIMUM GENERAL_SYSTEM.mrs GENERAL_SYSTEM.public]\n       MODE component-release-inputs writes GENERATION.bin CATALOG.bin RUNTIME.bin in the final three positions after verifying the same component inputs\n       mrml-kvm-run --verify-boot-artifacts KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public\n       mrml-kvm-run --export-cuda-bundle OUTPUT.ptx\n       mrml-kvm-run --observe-readonly-kvm-views KERNEL.mrp PACKAGE.public MINIMUM_VERSION SYSTEM.mrs SYSTEM_RELEASE.public\n       mrml-kvm-run --guest-cet\n       Application modes accept APP.mrp with the suffix --application-package PACKAGE_ROOT PACKAGE_MINIMUM PURPOSE\n       mrml-kvm-run --verify-task-package ROLE ID PURPOSE PACKAGE PACKAGE_ROOT PACKAGE_MINIMUM IMAGE_ROOT IMAGE_MINIMUM"
         ));
     }
     let minimum_version = arguments[4]
@@ -2432,7 +2440,7 @@ fn application_main() -> Result<()> {
     }
     let release_binding =
         (arguments.len() == 8).then(|| (arguments[6].as_str(), arguments[7].as_str()));
-    let bundle = read_kernel_package(
+    let (bundle, _) = read_kernel_package(
         &arguments[1],
         &arguments[2],
         minimum_version,
