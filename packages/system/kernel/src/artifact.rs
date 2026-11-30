@@ -643,7 +643,64 @@ impl Drop for PendingBootRelease {
     }
 }
 
+/// Independently collected inputs from a single stopped execution. This value
+/// is data, with no authority to stop, resume, or change a VM.
+#[derive(Clone, Copy)]
+pub struct KernelEntryObservation<'a> {
+    pub manifest_digest: [u8; 64],
+    pub inner_pe_digest: [u8; 64],
+    pub placement: crate::BootKernelPlacement,
+    pub entry_va: u64,
+    /// Translation of the entry byte, including its offset within the page.
+    pub entry_gpa: u64,
+    pub page_bytes: &'a [u8; 4096],
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum KernelEntryCheckError {
+    MissingObservation,
+    Executable(ExecutableArtifactError),
+    IdentityMismatch,
+    PlacementMismatch,
+    BytesMismatch,
+}
+
 impl VerifiedRelease {
+    /// Compare a stopped entry snapshot to the exact signed release. Scratch
+    /// must be private verifier storage of SizeOfImage bytes. A match says
+    /// nothing about snapshot provenance, current page custody or execution.
+    pub fn check_kernel_entry_snapshot(
+        &self,
+        kernel: &SignedArtifact<'_>,
+        observation: Option<KernelEntryObservation<'_>>,
+        scratch: &mut [u8],
+    ) -> Result<(), KernelEntryCheckError> {
+        use KernelEntryCheckError::*;
+        let seen = observation.ok_or(MissingObservation)?;
+        let verified = self.verify_executable(kernel, ArtifactKind::Kernel).map_err(Executable)?;
+        if seen.manifest_digest != Sha3_512::digest(&self.manifest.encode())
+            || &seen.inner_pe_digest != verified.artifact().digest() {
+            return Err(IdentityMismatch);
+        }
+        let image = verified.image();
+        if seen.placement.image_bytes() != u64::from(image.image_size())
+            || !image.has_file_backed_rx_entry().map_err(|e| Executable(ExecutableArtifactError::Format(e)))? {
+            return Err(PlacementMismatch);
+        }
+        let entry = image.materialize_at(scratch, seen.placement.virtual_base())
+            .map_err(|e| Executable(ExecutableArtifactError::Format(e)))?;
+        let within = entry % crate::PAGE_SIZE;
+        let frame = seen.placement.image_frame(entry - within).ok_or(PlacementMismatch)?;
+        if entry != seen.entry_va || frame.get().checked_add(within) != Some(seen.entry_gpa) {
+            return Err(PlacementMismatch);
+        }
+        let page = (image.entry_rva() as usize) & !4095;
+        if scratch.get(page..page + 4096) != Some(seen.page_bytes.as_slice()) {
+            return Err(BytesMismatch);
+        }
+        Ok(())
+    }
+
     fn trust_root(&self, kind: ArtifactKind) -> Result<TrustRoot, ArtifactError> {
         let digest = self
             .manifest
@@ -799,6 +856,62 @@ mod tests {
             root.verify(4, artifact, &public, &signature).err(),
             Some(ArtifactError::UntrustedPublicKey)
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stopped_kernel_entry_compares_exact_release_translation_and_page() {
+        extern crate std;
+        use std::io::Read;
+        use KernelEntryCheckError::*;
+        let sign = |kind, bytes: &[u8]| {
+            let mut private = [0; LAMPORT_PRIVATE_KEY_BYTES];
+            std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut private).unwrap();
+            let mut public = [0; LAMPORT_PUBLIC_KEY_BYTES];
+            let mut signature = [0; LAMPORT_SIGNATURE_BYTES];
+            lamport_public_key(&private, &mut public).unwrap();
+            lamport_sign(&private, &artifact_statement(kind, 1, bytes.len() as u64,
+                Sha3_512::digest(bytes)), &mut signature).unwrap();
+            (public, signature)
+        };
+        let mut pe = crate::pe::tests::relocatable_pe();
+        pe[0xa8..0xac].copy_from_slice(&0x1008u32.to_le_bytes());
+        let (key, signature) = sign(ArtifactKind::Kernel, &pe);
+        let kernel = SignedArtifact { kind: ArtifactKind::Kernel, version: 1,
+            payload: &pe, public_key: &key, signature: &signature };
+        let manifest = ReleaseManifest::new(1, [9; 64],
+            [Sha3_512::digest(&key), [2; 64], [3; 64], [4; 64], [5; 64]]).unwrap().encode();
+        let (owner, proof) = sign(ArtifactKind::LaunchPolicy, &manifest);
+        let (release, _) = BootstrapState::genesis(Sha3_512::digest(&owner), 1).unwrap()
+            .verify_release(&manifest, &owner, &proof).unwrap();
+        let base = 0xffff_8000_0100_0000u64;
+        let mut page = [0; 4096];
+        page[..8].copy_from_slice(&(base + 0x1234).to_le_bytes());
+        let physical = crate::PhysAddr::new(0x20_0000).unwrap();
+        let seen = KernelEntryObservation { manifest_digest: Sha3_512::digest(&manifest),
+            inner_pe_digest: Sha3_512::digest(&pe), entry_va: base + 0x1008, entry_gpa: 0x20_1008,
+            placement: crate::BootKernelPlacement::new(physical, base, 0x3000).unwrap(), page_bytes: &page };
+        let mut scratch = [0; 0x3000];
+        let mut check = |obs| release.check_kernel_entry_snapshot(&kernel, obs, &mut scratch);
+        assert_eq!(check(Some(seen)), Ok(()));
+        assert_eq!(check(None), Err(MissingObservation));
+        for obs in [KernelEntryObservation {manifest_digest: [0;64], ..seen},
+            KernelEntryObservation {inner_pe_digest: Sha3_512::digest(&signature), ..seen}] {
+            assert_eq!(check(Some(obs)), Err(IdentityMismatch));
+        }
+        for obs in [KernelEntryObservation {entry_va: seen.entry_va + 1, ..seen},
+            KernelEntryObservation {entry_gpa: 0x20_1000, ..seen},
+            KernelEntryObservation {placement: crate::BootKernelPlacement::new(physical,base,0x4000).unwrap(), ..seen}] {
+            assert_eq!(check(Some(obs)), Err(PlacementMismatch));
+        }
+        let mut changed = page;
+        changed[4095] ^= 1;
+        assert_eq!(check(Some(KernelEntryObservation {page_bytes: &changed, ..seen})), Err(BytesMismatch));
+        let mut bad_proof = signature;
+        bad_proof[0] ^= 1;
+        let bad = SignedArtifact {signature: &bad_proof, ..kernel};
+        assert_eq!(release.check_kernel_entry_snapshot(&bad, Some(seen), &mut scratch),
+            Err(Executable(ExecutableArtifactError::Signature(ArtifactError::InvalidSignature))));
     }
 
     #[test]

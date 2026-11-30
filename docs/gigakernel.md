@@ -1110,3 +1110,35 @@ A positive comparison requires an enrolled release bound to an independently
 verified descriptor layout and a live monitor that borrows the corresponding
 two-bank backing through that same stopped execution. No open or close request
 is needed to establish this read-only observation.
+
+#### Signed kernel entry snapshot comparison
+
+The read-only consumer VerifiedRelease::check_kernel_entry_snapshot takes
+an independently verified release and its signed inner kernel artifact.
+It compares the manifest SHA3-512 and inner PE SHA3-512 with the observation,
+materializes the signed PE at the supplied kernel placement in private
+verifier memory, resolves the entry byte to its VA and GPA, and compares
+every byte of the corresponding relocated page. The entry must lie in the
+file-backed logical extent of an RX section. Its return value carries no
+permission or stop token.
+
+The native dispatcher needs the following producers in order:
+
+1. Admit the manifest from the installed release journal and verify the
+   enrolled loader measurement against the firmware event log and TPM replay.
+   Pass the exact signed kernel artifact to the release verifier.
+2. Retain exclusive ownership of the same stopped VM and BSP at the measured
+   loader transfer. Bind the handoff placement, current root, transfer target,
+   translated entry GPA and readback to this stop. Collect the full page
+   from its verified backing; never use the PE reconstruction as readback.
+3. Compare the snapshot while holding those borrows. Independently exclude
+   CPU, SMM and device writers and retain the current slot generations before
+   claiming stable backing. Prove first fetch separately. Descriptor-page
+   identification additionally requires an authenticated layout in this
+   same release.
+
+The earlier loader transfer and first-fetch proofs are in native checkpoints
+d80fdd44d5091eaa4eadc1c8ac43b98435f9cc75 and
+bad5d7e876011f91ce0fbb69f5d5f259fb6dcc7b. They depend on the firmware
+dispatcher and protected backing for a live VM. The comparison alone can
+be tested on public main without importing that dispatcher.
