@@ -113,6 +113,7 @@ packages/services/gitd/src/production_receive.rs	2	0	0	1	0	2	Linux Git daemon re
 packages/services/graphics/src/queue_probe/mailbox.rs	3	0	0	0	0	0	Signed VM diagnostic only: fixed bounded volatile copies and intercepted HLT.
 packages/services/graphics/src/queue_probe/provider.rs	1	0	0	0	0	0	Signed VM diagnostic only: two fixed intercepted authorization and delivery ports.
 packages/libraries/task-ipc/src/lib.rs	2	0	0	0	0	0	MRML CPL3 buffered trap with live bounded slices and no handle transfer; task-local fault on failed exit.
+packages/services/graphics/src/firmware_probe.rs	3	0	0	0	0	0	Device-free signed guest diagnostic, fixed intercepted input/output ports and halt.
 packages/services/graphics/src/guest_probe.rs	2	0	0	0	0	0	Device-free test VM only: one fixed intercepted port output and HLT. No physical I/O or mapping.
 packages/services/storage/src/allocation.rs	0	0	2	0	1	0	Baseline-admitted low-level repository boundary; count growth is blocked pending focused file-level invariant review.
 packages/services/storage/src/authority_checkpoint.rs	14	3	4	0	1	14	Baseline-admitted low-level repository boundary; count growth is blocked pending focused file-level invariant review.
