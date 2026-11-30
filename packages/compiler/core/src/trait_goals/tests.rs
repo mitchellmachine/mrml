@@ -379,6 +379,106 @@ mod tests {
     }
 
     #[test]
+    fn raw_pointer_trait_identity_preserves_mutability_and_pointee() {
+        let source = concat!(
+            "type Byte = u8; type Ptr = *const Byte; trait Gate { type Item; } ",
+            "impl Gate for Ptr { type Item = *const [u8]; } ",
+            "impl Gate for *mut u8 { type Item = (); } ",
+            "fn check() where *const u8: Gate<Item = *const [u8]>, ",
+            "*mut Byte: Gate<Item = ()> {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let pointer = implementations.get_type("Ptr").unwrap().id;
+        assert_eq!(pointer, implementations.get_type("*const u8").unwrap().id);
+        assert_ne!(pointer, implementations.get_type("*mut u8").unwrap().id);
+    }
+
+    #[test]
+    fn static_reference_trait_identity_preserves_mutability_and_referent() {
+        let source = concat!(
+            "type Text = str; type Shared = &'static Text; trait Gate { type Item; } ",
+            "impl Gate for Shared { type Item = &'static [u8]; } ",
+            "impl Gate for &'static mut str { type Item = (); } ",
+            "fn check() where &'static str: Gate<Item = &'static [u8]>, ",
+            "&'static mut Text: Gate<Item = ()> {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let shared = implementations.get_type("Shared").unwrap().id;
+        assert_eq!(shared, implementations.get_type("&'static str").unwrap().id);
+        assert_ne!(
+            shared,
+            implementations.get_type("&'static mut str").unwrap().id
+        );
+    }
+
+    #[test]
+    fn concrete_slices_match_element_identity_and_are_unsized() {
+        let source = concat!(
+            "type Byte = u8; type Bytes = [Byte]; trait Gate {} ",
+            "impl<T> Gate for T {} impl Gate for Bytes {} ",
+            "fn check() where [u8]: Gate, [u8; 4]: Gate {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let slice = implementations.get_type("Bytes").unwrap().id;
+        assert_eq!(slice, implementations.get_type("[u8]").unwrap().id);
+        assert_ne!(slice, implementations.get_type("[u8; 4]").unwrap().id);
+
+        let source = "trait Gate {} impl Gate for [str] {}";
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::UnsizedSliceElement
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "[str]");
+    }
+
+    #[test]
+    fn implicit_sized_filters_generic_trait_matching_and_overlap() {
+        for source in [
+            concat!(
+                "trait Gate {} impl<T> Gate for T {} impl Gate for str {} ",
+                "fn check() where u8: Gate, str: Gate {}",
+            ),
+            concat!(
+                "trait Gate<Arg> {} impl<T> Gate<T> for T {} ",
+                "impl<T> Gate<T> for str {} ",
+                "fn check() where u8: Gate<u8>, str: Gate<u8> {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+
+        let source = concat!(
+            "trait Gate { type Item; } impl<T> Gate for T { type Item = u8; } ",
+            "fn check() where (u8, str): Gate<Item = u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+    }
+
+    #[test]
     fn trait_arguments_enforce_implicit_sized_requirements() {
         for source in [
             "trait Gate<Arg> {} impl Gate<u16> for str {}",

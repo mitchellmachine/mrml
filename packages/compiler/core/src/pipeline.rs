@@ -434,6 +434,10 @@ impl CompileError {
                 ..
             }) => "only the last tuple field can have an unsized type",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedSliceElement,
+                ..
+            }) => "slice element type must be sized",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsizedAssociatedType,
                 ..
             }) => "associated type must be sized",
@@ -738,6 +742,32 @@ mod tests {
             format,
             TargetLayout::X86_64,
         )
+    }
+
+    #[test]
+    fn trait_tuple_aliases_share_structural_identity_and_check_sizing_at_use() {
+        let source = concat!(
+            "type Inner = (u8,); type Pair = (Inner, u16); ",
+            "use self::Pair as Shape; trait Gate {} ",
+            "impl Gate for Shape {} fn check() where ((u8,), u16): Gate {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        compile(source, "answer", ObjectFormat::Elf64).unwrap();
+
+        let source = concat!(
+            "type Pair = (str, u8); trait Gate {} impl Gate for Pair {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedTupleField,
+                ..
+            })
+        ));
+        let span = error.span.unwrap();
+        assert_eq!(&source[span.start..span.end], "Pair");
     }
 
     #[test]
@@ -2176,7 +2206,7 @@ mod tests {
         let error = compile(&tuple, "answer", ObjectFormat::Coff).unwrap_err();
         assert_eq!(
             error.kind,
-            CompileErrorKind::Parse(ParseErrorKind::UnsupportedScalarTypeAlias)
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedConstantType)
         );
     }
 
