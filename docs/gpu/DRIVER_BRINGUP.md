@@ -84,4 +84,18 @@ For the discrete Linux GSP client path, `RmFetchGspRmImages` requests both files
 
 Native Windows verification used the genuine release and inbox bsdtar 3.8.9 with libzstd 1.5.7. The native CLI saved all four firmware files and the license. Independent hashing of those five output files matched the hashes measured directly from the verified installer. A wrong-sized input and a same-length harmless input with the wrong digest both left the requested directory absent. The ordinary `mrml test org.mrml.tool.build --target windows --release` entry point includes an inert synthetic wrapper and tests for archive bounds, member validation, reserved paths and no-overwrite publication. All 176 Windows package tests passed. The fixtures also exercise omission, duplication and corruption of each microcode companion. An output made by the original two-firmware-file extractor needs a fresh destination when rerunning the complete extraction.
 
+### Check the RTX 5070 Ti driver input offline
+
+After extracting the complete package, run the Windows CLI on the existing private directory:
+
+```powershell
+mrml.exe firmware check-nvidia-pair rtx-5070-ti "$env:LOCALAPPDATA\MRML-GSP-620.73.04"
+```
+
+The target name selects the desktop display candidate recorded by `BlackwellCandidate::from_inventory` at display checkpoint `882a2203399c` (vendor `10de`, device `2c05`, class `030000`). Selection here is an operator-supplied offline target; the command performs no PCI discovery. For that target it requires the `ga10x` runtime and microcode listed above. The consumer checks the exact extractor provenance record against the compiled release metadata, then reads the two pinned filenames into owned snapshots and verifies their lengths and SHA-256 hashes. An absent, renamed, cross-family, or changed member fails. Other package files can coexist in the directory. Only the selected pair's bytes are verified by this command. A copied provenance record alone cannot establish who created the directory.
+
+The self-built Windows CLI accepted the already-extracted 18,278,552-byte runtime and 56,128,512-byte microcode and rejected the earlier incomplete extraction at the provenance check. All 178 tests passed through `mrml test org.mrml.tool.build --target windows --release`, including synthetic cases for a missing member, renamed other-family microcode, same-size altered bytes, an altered record and an unsupported target.
+
+This hosted input check ends before device registration. Delivering an authenticated firmware buffer to an admitted driver microVM, proving the complete platform lease and containment, initializing the GPU, and presenting a verified first frame remain separate requirements for physical display ownership.
+
 Patent review: NOT_TRIGGERED. The host utility combines the existing SHA-256 implementation, the OS archive reader and ordinary filesystem publication. [Review log](../patents/REVIEW_LOG.md)
