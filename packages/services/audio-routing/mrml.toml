@@ -1,0 +1,76 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.service.audio-routing"
+kind = "service"
+name = "mrml-audio-routing"
+profile = "system-service"
+
+[isolation]
+default = "microvm"
+minimum = "microvm"
+must_run = false
+reason = "Routing core; ordinary authenticated peer transport is pending"
+runtime_class = "unsupported-blocker"
+supported = ["microvm"]
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_audio_routing"
+
+[rust]
+crate_name = "mrml_audio_routing"
+crate_type = "lib"
+source = "packages/services/audio-routing/src/lib.rs"
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]
+
+[[dependency]]
+alias = "mrml_kernel"
+compile_name = "mrml-kernel"
+package = "org.mrml.system.kernel"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_package_format"
+compile_name = "mrml-package-format"
+package = "org.mrml.library.package-format"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+provider_profile = "core"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_audio_usb"
+compile_name = "mrml-audio-usb"
+package = "org.mrml.service.audio-usb"
+scope = "compile"
+test_only = true

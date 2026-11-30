@@ -1,0 +1,341 @@
+//! Process-local protocol exercise. Each receiver owns its own directory and
+//! grant table. Only the USB endpoint backend is a generated sample source/sink.
+use super::*;
+use core::cell::Cell;
+use mrml_audio_usb::{Capture, IsochronousIn, IsochronousOut, Playback};
+
+struct Permission {
+    principal: u64,
+    endpoint: Endpoint,
+    grant: u64,
+    live: Cell<bool>,
+}
+impl Grants for Permission {
+    fn permits(&self, client: u64, e: Endpoint, g: u64) -> bool {
+        self.live.get() && (client, e, g) == (self.principal, self.endpoint, self.grant)
+    }
+}
+struct Edge {
+    directory: Router<1, 1>,
+    permission: Permission,
+    port: StreamPort,
+}
+impl Edge {
+    fn new(principal: u64, port: u16, direction: Direction, grant: u64) -> Self {
+        let mut directory = Router::default();
+        let endpoint = directory.attach(port, direction).unwrap();
+        let permission = Permission {
+            principal,
+            endpoint,
+            grant,
+            live: Cell::new(true),
+        };
+        let port =
+            StreamPort::open(&mut directory, principal, endpoint, grant, &permission).unwrap();
+        Self {
+            directory,
+            permission,
+            port,
+        }
+    }
+    fn key(&self) -> (u64, u64) {
+        (self.port.client, self.port.stream)
+    }
+    fn cancel(&mut self) {
+        self.port.close(&mut self.directory)
+    }
+    fn reopen(&mut self) -> StreamPort {
+        let old = self.key();
+        let p = &self.permission;
+        p.live.set(true);
+        let next =
+            StreamPort::open(&mut self.directory, p.principal, p.endpoint, p.grant, p).unwrap();
+        assert_ne!((next.client, next.stream), old);
+        core::mem::replace(&mut self.port, next)
+    }
+}
+fn signal(seed: i16) -> Period {
+    let mut pcm = [0; PERIOD_BYTES];
+    for (i, frame) in pcm.chunks_exact_mut(4).enumerate() {
+        let left = seed + 23 * i as i16;
+        frame[..2].copy_from_slice(&left.to_le_bytes());
+        frame[2..].copy_from_slice(&(-left - 3).to_le_bytes());
+    }
+    pcm
+}
+fn check(pcm: &Period, seed: i16) {
+    for i in 0..48 {
+        let offset = 4 * i;
+        assert_eq!(
+            i16::from_le_bytes([pcm[offset], pcm[offset + 1]]),
+            seed + 23 * i as i16
+        );
+        assert_eq!(
+            i16::from_le_bytes([pcm[offset + 2], pcm[offset + 3]]),
+            -seed - 23 * i as i16 - 3
+        );
+    }
+}
+fn output_request(seq: u64, pcm: &Period) -> [u8; HEADER_BYTES + PERIOD_BYTES] {
+    let mut request = [0; HEADER_BYTES + PERIOD_BYTES];
+    request[..HEADER_BYTES].copy_from_slice(&header(Direction::Output, seq));
+    request[HEADER_BYTES..].copy_from_slice(pcm);
+    request
+}
+struct Sink<'a>(&'a Cell<Option<Period>>);
+impl IsochronousOut for Sink<'_> {
+    type Error = ();
+    fn send_frame(&mut self, pcm: &Period) -> Result<usize, ()> {
+        self.0.set(Some(*pcm));
+        Ok(PERIOD_BYTES)
+    }
+}
+struct Source<'a> {
+    seed: i16,
+    calls: &'a Cell<usize>,
+}
+impl IsochronousIn for Source<'_> {
+    type Error = ();
+    fn receive_frame(&mut self, pcm: &mut Period) -> Result<usize, ()> {
+        self.calls.set(self.calls.get() + 1);
+        *pcm = signal(self.seed);
+        Ok(PERIOD_BYTES)
+    }
+}
+
+#[test]
+fn playback_crosses_two_scoped_receivers_and_rejects_replay() {
+    let mut client = Edge::new(7, 12, Direction::Output, 11);
+    let mut driver = Edge::new(8, 3, Direction::Output, 29);
+    assert_ne!(client.key(), driver.key());
+    let observed = Cell::new(None);
+    let mut usb = Playback::from_bound_pipe(Sink(&observed));
+    for sequence in 1..=2 {
+        let seed = -300 + (sequence as i16) * 71;
+        let request = output_request(sequence, &signal(seed));
+        client
+            .port
+            .playback(
+                &mut client.directory,
+                7,
+                &request,
+                &client.permission,
+                |client_endpoint, period| {
+                    assert_eq!(client_endpoint, client.permission.endpoint);
+                    driver.port.playback(
+                        &mut driver.directory,
+                        8,
+                        &output_request(sequence, period),
+                        &driver.permission,
+                        |driver_endpoint, pcm| {
+                            assert_eq!(driver_endpoint, driver.permission.endpoint);
+                            usb.submit(pcm)
+                                .then_some(())
+                                .ok_or(Error::DriverUnavailable)
+                        },
+                    )
+                },
+            )
+            .unwrap();
+        check(&observed.take().unwrap(), seed);
+        assert_eq!(
+            driver.port.playback(
+                &mut driver.directory,
+                8,
+                &request,
+                &driver.permission,
+                |_, _| panic!("driver replay")
+            ),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            client.port.playback(
+                &mut client.directory,
+                7,
+                &request,
+                &client.permission,
+                |_, _| panic!("client replay")
+            ),
+            Err(Error::InvalidRequest)
+        );
+    }
+    let cancelled = output_request(3, &signal(143));
+    let reply = client.port.playback(
+        &mut client.directory,
+        7,
+        &cancelled,
+        &client.permission,
+        |_, pcm| {
+            driver.permission.live.set(false);
+            driver.port.playback(
+                &mut driver.directory,
+                8,
+                &output_request(3, pcm),
+                &driver.permission,
+                |_, _| panic!("withdrawn playback reached the sink"),
+            )
+        },
+    );
+    assert_eq!(reply, Err(Error::Denied));
+    assert!(observed.take().is_none());
+    driver.permission.live.set(true);
+    assert_eq!(
+        client.port.playback(
+            &mut client.directory,
+            7,
+            &cancelled,
+            &client.permission,
+            |_, _| panic!("cancelled client retried")
+        ),
+        Err(Error::Denied)
+    );
+    client.cancel();
+    driver.cancel();
+    usb.withdraw();
+    assert!(!usb.submit(&signal(1)));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Withdrawal {
+    None,
+    BeforeDriverReply,
+    BeforeClientReply,
+}
+#[test]
+fn capture_reply_requires_both_grants_and_old_bindings_stay_dead() {
+    for withdrawal in [
+        Withdrawal::None,
+        Withdrawal::BeforeDriverReply,
+        Withdrawal::BeforeClientReply,
+    ] {
+        let mut client = Edge::new(7, 12, Direction::Input, 11);
+        let mut driver = Edge::new(8, 3, Direction::Input, 29);
+        assert_ne!(client.key(), driver.key());
+        let calls = Cell::new(0);
+        let mut usb = Capture::from_bound_input(Source {
+            seed: -617,
+            calls: &calls,
+        });
+        let request = header(Direction::Input, 1);
+        let result = client.port.capture(
+            &mut client.directory,
+            7,
+            &request,
+            &client.permission,
+            |_, destination| {
+                let reply = driver.port.capture(
+                    &mut driver.directory,
+                    8,
+                    &request,
+                    &driver.permission,
+                    |_, staged| {
+                        *staged = usb.receive().ok_or(Error::DriverUnavailable)?;
+                        if withdrawal == Withdrawal::BeforeDriverReply {
+                            driver.permission.live.set(false)
+                        }
+                        Ok(())
+                    },
+                )?;
+                *destination = reply;
+                if withdrawal == Withdrawal::BeforeClientReply {
+                    client.permission.live.set(false)
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(calls.get(), 1);
+        if withdrawal == Withdrawal::None {
+            check(&result.unwrap(), -617)
+        } else {
+            assert_eq!(result, Err(Error::Denied))
+        }
+        client.cancel();
+        driver.cancel();
+        usb.withdraw();
+        assert!(usb.receive().is_none());
+        let mut old_client = client.reopen();
+        let mut old_driver = driver.reopen();
+        for (stale, edge) in [
+            (&mut old_client, &mut client),
+            (&mut old_driver, &mut driver),
+        ] {
+            assert_eq!(
+                stale.capture(
+                    &mut edge.directory,
+                    edge.permission.principal,
+                    &request,
+                    &edge.permission,
+                    |_, _| panic!("stale source invoked")
+                ),
+                Err(Error::Denied)
+            );
+            stale.close(&mut edge.directory);
+            let fresh = edge
+                .port
+                .capture(
+                    &mut edge.directory,
+                    edge.permission.principal,
+                    &request,
+                    &edge.permission,
+                    |_, pcm| {
+                        *pcm = signal(31);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            check(&fresh, 31);
+        }
+        assert_eq!(calls.get(), 1);
+    }
+}
+
+#[test]
+fn withdrawn_output_never_acknowledges_or_replays_an_accepted_period() {
+    for revoke_driver in [false, true] {
+        let mut client = Edge::new(7, 12, Direction::Output, 11);
+        let mut driver = Edge::new(8, 3, Direction::Output, 29);
+        let observed = Cell::new(None);
+        let mut usb = Playback::from_bound_pipe(Sink(&observed));
+        let request = output_request(1, &signal(-24));
+        let ack = client.port.playback(
+            &mut client.directory,
+            7,
+            &request,
+            &client.permission,
+            |_, pcm| {
+                let forwarded = output_request(1, pcm);
+                driver.port.playback(
+                    &mut driver.directory,
+                    8,
+                    &forwarded,
+                    &driver.permission,
+                    |_, data| {
+                        assert!(usb.submit(data));
+                        if revoke_driver {
+                            driver.permission.live.set(false)
+                        }
+                        Ok(())
+                    },
+                )?;
+                if !revoke_driver {
+                    client.permission.live.set(false)
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(ack, Err(Error::Denied));
+        check(&observed.take().unwrap(), -24);
+        client.permission.live.set(true);
+        assert_eq!(
+            client.port.playback(
+                &mut client.directory,
+                7,
+                &request,
+                &client.permission,
+                |_, _| panic!("duplicate period")
+            ),
+            Err(Error::Denied)
+        );
+        assert!(observed.get().is_none());
+    }
+}

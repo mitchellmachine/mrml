@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 269
+compile_edges = 274
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 223
+package_edges = 225
 system_release_edges = 3
 
 [[package]]
@@ -696,6 +696,32 @@ isolation_supported = ["microvm"]
 compile_dependencies = ["org.mrml.library.acme", "org.mrml.library.crypto", "org.mrml.library.json", "org.mrml.library.runtime", "org.mrml.service.certificate"]
 
 static_runtime = ["org.mrml.library.acme", "org.mrml.library.crypto", "org.mrml.library.json", "org.mrml.library.runtime", "org.mrml.service.certificate"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.service.audio-routing"
+path = "packages/services/audio-routing"
+isolation_default = "microvm"
+isolation_minimum = "microvm"
+isolation_maximum = "microvm"
+isolation_supported = ["microvm"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.package-format", "org.mrml.library.runtime", "org.mrml.service.audio-usb", "org.mrml.system.kernel"]
+
+static_runtime = ["org.mrml.library.package-format", "org.mrml.system.kernel"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.service.audio-usb"
+path = "packages/services/audio-usb"
+isolation_default = "microvm"
+isolation_minimum = "microvm"
+isolation_maximum = "microvm"
+isolation_supported = ["microvm"]
+compile_dependencies = []
+
+static_runtime = []
 boot_bound = []
 system_release_bound = []
 
