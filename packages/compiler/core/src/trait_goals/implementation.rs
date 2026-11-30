@@ -595,6 +595,7 @@ type TupleTraitFields = [Option<TraitTypeId>; crate::expression::MAX_TUPLE_ELEME
 enum SourceTraitTypeShape {
     Tuple(TupleTraitFields),
     Array { element: TraitTypeId, length: u64 },
+    Slice { element: TraitTypeId },
 }
 
 fn source_array_type_parts(name: &str) -> Option<(&str, &str)> {
@@ -621,6 +622,7 @@ pub enum SourceTraitImplementationErrorKind {
     UnsupportedSelfType,
     TraitUsedAsConcreteType,
     UnsizedTupleField,
+    UnsizedSliceElement,
     UnsizedAssociatedType,
     UnsizedTraitArgument,
     TooManyTypes,
@@ -2216,6 +2218,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
             };
             return self.type_with_shape(shape);
         }
+        if let Some(element) = crate::parser::slice_type(canonical.unwrap_or(name)) {
+            let element = self.get_type_at_depth(element, depth + 1)?.id;
+            return self.type_with_shape(SourceTraitTypeShape::Slice { element });
+        }
         self.interned_type(canonical?)
     }
 
@@ -2560,6 +2566,23 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 depth,
             );
         }
+        if let Some(element) = crate::parser::slice_type(canonical.unwrap_or(source_type.text)) {
+            let element = self.intern_type_at_depth(
+                TypeRef {
+                    text: element,
+                    span: source_type.span,
+                },
+                traits,
+                resolve_module_length,
+                depth + 1,
+            )?;
+            self.check_sized_type(
+                BoundTraitGoalType::Concrete(element),
+                source_type.span,
+                SourceTraitImplementationErrorKind::UnsizedSliceElement,
+            )?;
+            return self.intern_shape(source_type, SourceTraitTypeShape::Slice { element });
+        }
         if crate::parser::flat_type_name(source_type.text)
             .is_some_and(|(name, _)| traits.get(name).is_some())
         {
@@ -2689,6 +2712,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 .flatten()
                 .all(|field| self.type_is_sized(*field)),
             Some(SourceTraitTypeShape::Array { .. }) => true,
+            Some(SourceTraitTypeShape::Slice { .. }) => false,
             None => self.types[index].is_some_and(|ty| ty.name != "str"),
         }
     }
@@ -3081,6 +3105,7 @@ fn supported_source_trait_type(name: &str) -> bool {
         || crate::parser::flat_type_name(name).is_some()
         || crate::parser::tuple_type_fields(name).is_some()
         || source_array_type_parts(name).is_some()
+        || crate::parser::slice_type(name).is_some()
     {
         return true;
     }
