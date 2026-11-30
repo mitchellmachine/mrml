@@ -134,8 +134,9 @@ not introduce nominal types. Raw spellings of primitive names, such as
 as `type Output = Self;` resolves to the implementing type in concrete and
 generic implementations. The unit type `()` has one identity across direct
 uses and aliases in trait positions. Concrete tuples in trait positions
-share identity by their ordered fields, including nested tuples. Field aliases
-and whitespace preserve identity, and a one-element tuple requires its trailing comma.
+share identity by their ordered fields, including nested tuples and tuple type
+aliases. A one-element tuple requires its trailing comma. Tuple aliases resolve
+their field types at declaration and check tuple field sizing on trait use.
 An array with a `usize` length in a trait position uses its resolved element type
 and evaluated length for identity. The compiler uses evaluated module constants
 for supported lengths, including local aliases and qualified names. Nested

@@ -607,19 +607,6 @@ fn source_array_type_parts(name: &str) -> Option<(&str, &str)> {
     .array_type_parts()
 }
 
-fn source_tuple_type_fields(
-    name: &str,
-) -> Option<[Option<TypeRef<'_>>; crate::expression::MAX_TUPLE_ELEMENTS]> {
-    TypeRef {
-        text: name,
-        span: Span {
-            start: 0,
-            end: name.len(),
-        },
-    }
-    .tuple_type_fields()
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceTraitType<'source> {
     pub id: TraitTypeId,
@@ -2206,14 +2193,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if depth == MAX_SOURCE_TRAIT_TYPES {
             return None;
         }
-        if let Some(fields) = source_tuple_type_fields(name) {
+        let canonical = self.canonical_type_name(name);
+        if let Some(fields) = crate::parser::tuple_type_fields(canonical.unwrap_or(name)) {
             let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
             for (index, field) in fields.into_iter().flatten().enumerate() {
                 identity[index] = Some(self.get_type_at_depth(field.text, depth + 1)?.id);
             }
             return self.type_with_shape(SourceTraitTypeShape::Tuple(identity));
         }
-        let canonical = self.canonical_type_name(name);
         if let Some((element, length)) = source_array_type_parts(canonical.unwrap_or(name)) {
             let shape = SourceTraitTypeShape::Array {
                 element: self.get_type_at_depth(element, depth + 1)?.id,
@@ -2523,23 +2510,36 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 span: source_type.span,
             });
         }
-        if let Some(fields) = source_type.tuple_type_fields() {
+        let canonical = self.canonical_type_name(source_type.text);
+        if let Some(fields) = source_type
+            .tuple_type_fields()
+            .or_else(|| canonical.and_then(crate::parser::tuple_type_fields))
+        {
             let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
             let field_count = fields.iter().flatten().count();
             for (index, field) in fields.into_iter().flatten().enumerate() {
-                let ty =
-                    self.intern_type_at_depth(field, traits, resolve_module_length, depth + 1)?;
+                let ty = self
+                    .intern_type_at_depth(field, traits, resolve_module_length, depth + 1)
+                    .map_err(|mut error| {
+                        if canonical.is_some() {
+                            error.span = source_type.span;
+                        }
+                        error
+                    })?;
                 if index + 1 < field_count && !self.type_is_sized(ty) {
                     return Err(SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::UnsizedTupleField,
-                        span: field.span,
+                        span: if canonical.is_some() {
+                            source_type.span
+                        } else {
+                            field.span
+                        },
                     });
                 }
                 identity[index] = Some(ty);
             }
             return self.intern_shape(source_type, SourceTraitTypeShape::Tuple(identity));
         }
-        let canonical = self.canonical_type_name(source_type.text);
         if let Some((element, length)) =
             source_array_type_parts(canonical.unwrap_or(source_type.text))
         {
@@ -3071,7 +3071,7 @@ fn supported_source_trait_type(name: &str) -> bool {
     }
     if crate::parser::is_unit_type(name)
         || crate::parser::flat_type_name(name).is_some()
-        || source_tuple_type_fields(name).is_some()
+        || crate::parser::tuple_type_fields(name).is_some()
         || source_array_type_parts(name).is_some()
     {
         return true;

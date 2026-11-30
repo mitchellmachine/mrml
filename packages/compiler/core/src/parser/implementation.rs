@@ -1530,6 +1530,19 @@ pub(crate) fn scalar_function_pointer_type(text: &str) -> Option<()> {
     Some(())
 }
 
+pub(crate) fn tuple_type_fields(
+    text: &str,
+) -> Option<[Option<TypeRef<'_>>; crate::expression::MAX_TUPLE_ELEMENTS]> {
+    TypeRef {
+        text,
+        span: Span {
+            start: 0,
+            end: text.len(),
+        },
+    }
+    .tuple_type_fields()
+}
+
 pub(crate) fn is_unit_type(text: &str) -> bool {
     let mut tokens = Lexer::new(text);
     matches!(tokens.next_token(), Ok(Some(token)) if token.kind == TokenKind::OpenParen)
@@ -4970,6 +4983,7 @@ impl<'source> Parser<'source> {
         if flat_type_name(target_type).is_none()
             && core_primitive_path(target_type).is_none()
             && !is_unit_type(target_type)
+            && target.tuple_type_fields().is_none()
             && fixed_array_type(target_type).is_none()
             && slice_type(target_type).is_none()
             && raw_pointer_pointee(target_type).is_none()
