@@ -596,11 +596,11 @@ pub(crate) fn resolve_module_type_name<
         if let Some(pointee) = crate::parser::raw_pointer_pointee(name) {
             return Ok(ResolvedSourceType::RawPointer { source: name, pointee, alias_index });
         }
-        if let Some((pointee, has_static_lifetime)) = crate::parser::reference_pointee(name) {
+        if let Some(reference) = crate::parser::reference_type(name) {
             return Ok(ResolvedSourceType::Reference {
                 source: name,
-                pointee,
-                has_static_lifetime,
+                pointee: reference.pointee,
+                has_static_lifetime: reference.has_static_lifetime,
                 alias_index,
             });
         }

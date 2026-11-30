@@ -145,6 +145,9 @@ type aliases. A concrete slice in a trait position has its own identity
 based on the element type. The slice is unsized and its element type must
 be sized. An unsized tuple field may appear only at the end. Implementations
 can use an unsized receiver while providing a sized associated type value.
+An explicitly `'static` reference uses its resolved referent type and
+mutability for identity. The reference is sized even when its referent is
+unsized.
 Trait type parameters have an implicit `Sized` requirement. Concrete defaults,
 supertrait arguments, and explicit or defaulted implementation arguments must
 satisfy it, including when a default resolves to the receiver. Matching a

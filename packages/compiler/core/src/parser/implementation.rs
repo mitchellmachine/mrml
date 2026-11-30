@@ -1445,11 +1445,21 @@ pub(crate) fn raw_pointer_pointee(text: &str) -> Option<&str> {
     .then_some(pointee)
 }
 
-pub(crate) fn reference_pointee(text: &str) -> Option<(&str, bool)> {
+pub(crate) struct ReferenceType<'source> {
+    pub(crate) pointee: &'source str,
+    pub(crate) has_static_lifetime: bool,
+    pub(crate) mutable: bool,
+}
+
+pub(crate) fn reference_type(text: &str) -> Option<ReferenceType<'_>> {
     let mut tokens = Lexer::new(text);
     let reference = tokens.next_token().ok()??;
     if reference.text == "&&" {
-        return Some((text.get(reference.span.start + 1..)?, false));
+        return Some(ReferenceType {
+            pointee: text.get(reference.span.start + 1..)?,
+            has_static_lifetime: false,
+            mutable: false,
+        });
     }
     if reference.text != "&" {
         return None;
@@ -1467,10 +1477,15 @@ pub(crate) fn reference_pointee(text: &str) -> Option<(&str, bool)> {
         }
         _ => false,
     };
-    if first.text == "mut" {
+    let mutable = first.text == "mut";
+    if mutable {
         first = tokens.next_token().ok()??;
     }
-    Some((text.get(first.span.start..)?, has_static_lifetime))
+    Some(ReferenceType {
+        pointee: text.get(first.span.start..)?,
+        has_static_lifetime,
+        mutable,
+    })
 }
 
 fn parse_function_pointer_scalar(tokens: &mut Lexer<'_>, token: Token<'_>) -> Option<()> {
@@ -1695,7 +1710,7 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
         && core_primitive_path(element).is_none()
         && !is_unit_type(element)
         && raw_pointer_pointee(element).is_none()
-        && reference_pointee(element).is_none()
+        && reference_type(element).is_none()
         && scalar_function_pointer_type(element).is_none()
     {
         return None;
@@ -4987,7 +5002,7 @@ impl<'source> Parser<'source> {
             && fixed_array_type(target_type).is_none()
             && slice_type(target_type).is_none()
             && raw_pointer_pointee(target_type).is_none()
-            && reference_pointee(target_type).is_none()
+            && reference_type(target_type).is_none()
             && scalar_function_pointer_type(target_type).is_none()
         {
             return Err(ParseError {
