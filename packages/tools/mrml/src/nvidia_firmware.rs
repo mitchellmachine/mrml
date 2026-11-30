@@ -10,7 +10,10 @@ use sha256::Sha256;
 #[path = "nvidia_firmware_windows.rs"]
 mod windows;
 
-pub(super) const USAGE: &str = "mrml firmware extract-nvidia INSTALLER.run NEW_DIRECTORY";
+#[path = "nvidia_firmware_input.rs"]
+mod input;
+
+pub(super) const USAGE: &str = "mrml firmware extract-nvidia INSTALLER.run NEW_DIRECTORY | mrml firmware check-nvidia-pair rtx-5070-ti DIRECTORY";
 const VERSION: &str = "620.73.04";
 const SOURCE: &str =
     "https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/NVIDIA-Linux-x86_64-620.73.04.run";
@@ -22,37 +25,42 @@ struct Member {
     size: usize,
     sha256: &'static str,
 }
+const GA10X_RUNTIME: Member = Member {
+    archive: "firmware/gsp_ga10x.bin",
+    output: "gsp_ga10x.bin",
+    size: 18_278_552,
+    sha256: "db14c665049472a75bc2f1f1ba8f96345da76188aa9debc287c694445a3f19f2",
+};
+const TU10X_RUNTIME: Member = Member {
+    archive: "firmware/gsp_tu10x.bin",
+    output: "gsp_tu10x.bin",
+    size: 16_700_304,
+    sha256: "29e794f2826c441390a24d92b65476e18000e256a036b075a98b14002fc4693d",
+};
+const GA10X_MICROCODE: Member = Member {
+    archive: "firmware/ucodes_ga10x.bin",
+    output: "ucodes_ga10x.bin",
+    size: 56_128_512,
+    sha256: "bbd68cb1b51f074e2d91107ed3dd10e813bbeadc6947859690f92331625cf58c",
+};
+const TU10X_MICROCODE: Member = Member {
+    archive: "firmware/ucodes_tu10x.bin",
+    output: "ucodes_tu10x.bin",
+    size: 12_532_480,
+    sha256: "ea49202bbab8edd513d532d6b6c5ca1d88475311fb224e0ac9bdba61035060b5",
+};
+const LICENSE: Member = Member {
+    archive: "LICENSE",
+    output: "LICENSE",
+    size: 22_653,
+    sha256: "c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad",
+};
 const MEMBERS: [Member; 5] = [
-    Member {
-        archive: "firmware/gsp_ga10x.bin",
-        output: "gsp_ga10x.bin",
-        size: 18_278_552,
-        sha256: "db14c665049472a75bc2f1f1ba8f96345da76188aa9debc287c694445a3f19f2",
-    },
-    Member {
-        archive: "firmware/gsp_tu10x.bin",
-        output: "gsp_tu10x.bin",
-        size: 16_700_304,
-        sha256: "29e794f2826c441390a24d92b65476e18000e256a036b075a98b14002fc4693d",
-    },
-    Member {
-        archive: "firmware/ucodes_ga10x.bin",
-        output: "ucodes_ga10x.bin",
-        size: 56_128_512,
-        sha256: "bbd68cb1b51f074e2d91107ed3dd10e813bbeadc6947859690f92331625cf58c",
-    },
-    Member {
-        archive: "firmware/ucodes_tu10x.bin",
-        output: "ucodes_tu10x.bin",
-        size: 12_532_480,
-        sha256: "ea49202bbab8edd513d532d6b6c5ca1d88475311fb224e0ac9bdba61035060b5",
-    },
-    Member {
-        archive: "LICENSE",
-        output: "LICENSE",
-        size: 22_653,
-        sha256: "c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad",
-    },
+    GA10X_RUNTIME,
+    TU10X_RUNTIME,
+    GA10X_MICROCODE,
+    TU10X_MICROCODE,
+    LICENSE,
 ];
 // USTAR member headers and padded contents, two end blocks, then optional
 // padding to the inbox reader's 10 KiB record boundary.
@@ -87,6 +95,10 @@ pub(super) fn command(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("NVIDIA firmware: {e}"))?;
             println!("Verified NVIDIA {VERSION} firmware and license saved to {output}");
             Ok(())
+        }
+        [action, target, directory] if action == "check-nvidia-pair" => {
+            input::check(target, Path::new(directory))
+                .map_err(|e| format!("NVIDIA firmware input: {e}"))
         }
         _ => Err(USAGE.into()),
     }
@@ -124,6 +136,10 @@ fn extract(input: &Path, output: &Path) -> io::Result<()> {
     let payload = verified_payload(&bytes, ARCHIVE_SHA, 160_500)?;
     let projection = project(payload)?;
     let selected = members(&projection, &MEMBERS)?;
+    publish(&output, &selected, provenance().as_bytes())
+}
+
+fn provenance() -> String {
     let mut record = format!(
         "release={VERSION}\ninstaller={SOURCE}\nchecksum_source={SOURCE}.sha256sum\ninstaller_sha256={ARCHIVE_SHA}\nverification=pinned whole-file SHA-256 from NVIDIA HTTPS release listing\n"
     );
@@ -133,7 +149,7 @@ fn extract(input: &Path, output: &Path) -> io::Result<()> {
             m.sha256, m.size, m.archive, m.output
         ));
     }
-    publish(&output, &selected, record.as_bytes())
+    record
 }
 
 fn verified_payload<'a>(bytes: &'a [u8], expected: &str, offset: usize) -> io::Result<&'a [u8]> {
