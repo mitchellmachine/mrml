@@ -8,9 +8,13 @@ use std::io::{self, Read};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[path = "nvidia_firmware_handoff.rs"]
+mod handoff;
+
 // Retain the owned snapshots whose bytes passed verification. A path or
 // digest receipt alone would permit a consumer to reopen different bytes.
 struct FirmwareInput {
+    manifest: Vec<u8>,
     runtime: Vec<u8>,
     microcode: Vec<u8>,
 }
@@ -25,11 +29,16 @@ pub(super) fn check(target: &str, directory: &Path) -> io::Result<()> {
         &GA10X_MICROCODE,
         provenance().as_bytes(),
     )?;
+    let receipt = handoff::deliver(pair)?;
     println!(
         "Verified offline firmware input for RTX 5070 Ti (10de:2c05, class 030000), release {VERSION}"
     );
-    println!("{}: {} bytes", GA10X_RUNTIME.output, pair.runtime.len());
-    println!("{}: {} bytes", GA10X_MICROCODE.output, pair.microcode.len());
+    println!("{}: {} bytes", GA10X_RUNTIME.output, receipt.runtime_bytes);
+    println!(
+        "{}: {} bytes",
+        GA10X_MICROCODE.output, receipt.microcode_bytes
+    );
+    println!("Synthetic driver-service handoff accepted the manifest and both images");
     Ok(())
 }
 
@@ -41,12 +50,14 @@ impl FirmwareInput {
         record: &[u8],
     ) -> io::Result<Self> {
         let directory = windows::local_path(directory)?;
-        if snapshot(&directory, "PROVENANCE.txt", record.len())? != record {
+        let manifest = snapshot(&directory, "PROVENANCE.txt", record.len())?;
+        if manifest != record {
             return Err(invalid(
                 "PROVENANCE.txt differs from the pinned release record",
             ));
         }
         Ok(Self {
+            manifest,
             runtime: verified_member(&directory, runtime)?,
             microcode: verified_member(&directory, microcode)?,
         })

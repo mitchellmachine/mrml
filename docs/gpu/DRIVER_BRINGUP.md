@@ -96,6 +96,12 @@ The target name selects the desktop display candidate recorded by `BlackwellCand
 
 The self-built Windows CLI accepted the already-extracted 18,278,552-byte runtime and 56,128,512-byte microcode and rejected the earlier incomplete extraction at the provenance check. All 178 tests passed through `mrml test org.mrml.tool.build --target windows --release`, including synthetic cases for a missing member, renamed other-family microcode, same-size altered bytes, an altered record and an unsupported target.
 
-This hosted input check ends before device registration. Delivering an authenticated firmware buffer to an admitted driver microVM, proving the complete platform lease and containment, initializing the GPU, and presenting a verified first frame remain separate requirements for physical display ownership.
+### Synthetic driver-service delivery
+
+The same Windows command transfers the verified provenance bytes and both owned images to a fresh receiver thread over a one-message bounded channel. The first message identifies the candidate by vendor, device and class and carries the extractor manifest. The receiver compares it to its own expected target and canonical release record. It then checks each role, byte count and SHA-256 against its own release pins. The sender moves the snapshots across the channel, so the receiver never reopens a pathname. A handoff succeeds only after the runtime, microcode, explicit commit and end of this delivery. Any rejection discards that receiver's partial input. On success, the receiver releases its temporary images and returns the two accepted byte counts. The acknowledgement conveys no device authority.
+
+The self-built Windows CLI acknowledged the existing local 620.73.04 manifest, 18,278,552-byte runtime and 56,128,512-byte microcode. All 180 Windows package tests passed. Synthetic cases cover a wrong target or manifest, missing, swapped, altered, duplicate or trailing input, and a successful fresh delivery after rejection.
+
+This transport fixture runs in the Windows host process and ends before device registration. Delivering an authenticated firmware buffer to an admitted driver microVM, proving the complete platform lease and containment, initializing the GPU, and presenting a verified first frame remain separate requirements for physical display ownership.
 
 Patent review: NOT_TRIGGERED. The host utility combines the existing SHA-256 implementation, the OS archive reader and ordinary filesystem publication. [Review log](../patents/REVIEW_LOG.md)
