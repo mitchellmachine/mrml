@@ -12,3 +12,7 @@
 
 include!("config/implementation.rs");
 include!("config/tests.rs");
+
+#[cfg(test)]
+#[path = "../../graphics/src/firmware_receiver_contract_test.rs"]
+mod firmware_receiver_contract;
