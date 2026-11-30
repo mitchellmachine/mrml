@@ -24,6 +24,8 @@ pub use launch::{
 
 const FIRMWARE_TOP: u64 = 0x1_0000_0000;
 const FIRMWARE_RAM_BYTES: usize = 64 * 1024 * 1024;
+const TSEG_BYTES: usize = 8 * 1024 * 1024;
+const TSEG_BASE: usize = FIRMWARE_RAM_BYTES - TSEG_BYTES;
 
 const O_RDWR: c_int = 2;
 const O_CLOEXEC: c_int = 0x80000;
@@ -61,6 +63,9 @@ const MIN_RUN_BYTES: usize = 88;
 const MAX_RUN_BYTES: usize = 1024 * 1024;
 const KVM_CAP_USER_MEMORY: u32 = 3;
 const KVM_CAP_NR_MEMSLOTS: u32 = 10;
+const KVM_CAP_READONLY_MEM: u32 = 81;
+const KVM_CAP_X86_SMM: u32 = 117;
+const KVM_CAP_MULTI_ADDRESS_SPACE: u32 = 118;
 const REQUIRED_MEMORY_SLOTS: i32 = 5;
 const MAX_CPUID_ENTRIES: usize = 128;
 const KVM_KICK_SIGNAL: c_int = 10;
@@ -465,8 +470,22 @@ impl KvmSystem {
     /// memory-slot API does not express execute-only/NX permissions.
     pub fn prepare_firmware_probe(&self, firmware: &[u8]) -> Result<PreparedKvmFirmware, KvmError> {
         let layout = FirmwareProbeLayout::new(firmware.len()).ok_or(KvmError::InvalidMapping)?;
-        let mut backend = self.create_backend::<2>(0)?;
-        backend.map_memory(0, FIRMWARE_RAM_BYTES, false)?;
+        let mut vm = self.create_vm()?;
+        // No ordinary slots exist yet. Install the SMM reservation first.
+        for (fd, cap, required) in [
+            (&vm.file, KVM_CAP_X86_SMM, 1),
+            (&self.file, KVM_CAP_MULTI_ADDRESS_SPACE, 2),
+            (&self.file, KVM_CAP_READONLY_MEM, 1),
+        ] {
+            if Self::extension(fd, cap) < required { return Err(KvmError::UnsupportedCapability(cap)); }
+        }
+        let backing = HostRegion::allocate(4, TSEG_BASE as u64, TSEG_BYTES, true)?;
+        let smm = KvmMemoryRegion::new(backing.slot, backing.guest_address, backing.bytes as u64,
+            backing.host.as_ptr() as u64, true)?.readonly_smm_view()?;
+        vm.register_memory(smm)?;
+        vm.reserved_tseg = Some((smm, backing));
+        let mut backend = self.backend_with_vm::<2>(vm, 0)?;
+        backend.map_memory(0, TSEG_BASE, false)?;
         backend.map_memory(layout.firmware_base, firmware.len(), true)?;
         backend
             .memory
@@ -525,11 +544,8 @@ impl KvmSystem {
         page.0[..64].copy_from_slice(release);
         page.0[64..128].copy_from_slice(payload);
         let vm = self.create_vm()?;
-        const READONLY_MEM: u32 = 81;
-        const X86_SMM: u32 = 117;
-        const MULTI_ADDRESS_SPACE: u32 = 118;
-        for (fd, cap, minimum) in [(&self.file, READONLY_MEM, 1),
-            (&vm.file, X86_SMM, 1), (&self.file, MULTI_ADDRESS_SPACE, 2)] {
+        for (fd, cap, minimum) in [(&self.file, KVM_CAP_READONLY_MEM, 1),
+            (&vm.file, KVM_CAP_X86_SMM, 1), (&self.file, KVM_CAP_MULTI_ADDRESS_SPACE, 2)] {
             if Self::extension(fd, cap) < minimum { return Err(KvmError::UnsupportedCapability(cap)); }
         }
         let normal = KvmMemoryRegion::new(0, 0x100000, PAGE_SIZE, page.0.as_ptr() as u64, true)?;
@@ -587,6 +603,7 @@ impl KvmSystem {
         Ok(KvmVm {
             file: OwnedFd(file),
             run_bytes: self.run_bytes,
+            reserved_tseg: None,
         })
     }
 
@@ -594,8 +611,11 @@ impl KvmSystem {
         &self,
         vcpu_id: u32,
     ) -> Result<KvmBackend<N>, KvmError> {
+        self.backend_with_vm(self.create_vm()?, vcpu_id)
+    }
+
+    fn backend_with_vm<const N: usize>(&self, vm: KvmVm, vcpu_id: u32) -> Result<KvmBackend<N>, KvmError> {
         let cpuid = self.virtual_cpuid(vcpu_id, 1)?;
-        let vm = self.create_vm()?;
         let vcpu = vm.create_vcpu(vcpu_id)?;
         // KVM validates long-mode register state against the guest CPUID,
         // including its physical address width, even without an IRQ chip.
@@ -675,6 +695,8 @@ fn validate_capabilities(user_memory: c_int, memory_slots: c_int) -> Result<(), 
 pub(crate) struct KvmVm {
     file: OwnedFd,
     run_bytes: usize,
+    // Fields drop in declaration order: the VM fd closes before its backing.
+    reserved_tseg: Option<(KvmMemoryRegion, HostRegion)>,
 }
 
 impl KvmVm {
@@ -686,6 +708,9 @@ impl KvmVm {
     }
 
     pub(crate) fn register_memory(&self, region: KvmMemoryRegion) -> Result<(), KvmError> {
+        if self.reserved_tseg.as_ref().is_some_and(|(smm, _)| region.conflicts_with_reservation(*smm)) {
+            return Err(KvmError::MemoryOverlap);
+        }
         let encoded = region.encode();
         if unsafe { ioctl(self.file.0, KVM_SET_USER_MEMORY_REGION, encoded.as_ptr()) } < 0 {
             return Err(KvmError::SystemCall);
@@ -2855,6 +2880,22 @@ mod tests {
         let mut firmware = [0u8; 4096];
         firmware[4080..4085].copy_from_slice(&[0xb0, 0x5a, 0xe6, 0xe9, 0xf4]);
         let mut first = system.prepare_firmware_probe(&firmware).unwrap();
+        let base = TSEG_BASE as u64;
+        let (smm, backing) = first.backend.vm.reserved_tseg.as_ref().unwrap();
+        let host = backing.host.as_ptr() as u64;
+        let normal = KvmMemoryRegion::new(4, base, TSEG_BYTES as u64, host, true).unwrap();
+        assert_eq!(*smm, normal.readonly_smm_view().unwrap());
+        let memory = &first.backend.memory;
+        assert!(memory.locate(base - 1, 1).is_ok());
+        assert!(memory.locate(base - 1, 2).is_err());
+        assert!(memory.locate(base, 1).is_err());
+        assert!(memory.locate(FIRMWARE_RAM_BYTES as u64 - 1, 1).is_err());
+        assert!(memory.locate(FIRMWARE_RAM_BYTES as u64, 1).is_err());
+        // Registration refuses both an ordinary view of the range and a
+        // disjoint GPA reusing the backing. No guest write is attempted.
+        assert_eq!(first.backend.vm.register_memory(normal), Err(KvmError::MemoryOverlap));
+        let alias = KvmMemoryRegion::new(3, 0x8000_0000, PAGE_SIZE, host, false).unwrap();
+        assert_eq!(first.backend.vm.register_memory(alias), Err(KvmError::MemoryOverlap));
         let mut other_image = firmware;
         other_image[0] = 0xa5;
         let mut other = system.prepare_firmware_probe(&other_image).unwrap();

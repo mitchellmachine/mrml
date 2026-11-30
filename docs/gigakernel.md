@@ -1204,3 +1204,19 @@ Separately, public main's usb test-normal-boot-policy command used a
 disposable signed kernel and empty OVMF VARS on QEMU TCG. Its trace reached
 MRML:BOOT:IDT:CHECKED and then MRML:BOOT:POLICY:SECURE-BOOT. The same-VM
 native stock-OVMF variable-service and unenrolled refusal remain unverified.
+
+#### Closed TSEG reservation in the native firmware probe
+
+The 64 MiB firmware probe reserves GPA 0x03800000 through 0x03ffffff
+before creating its BSP. KVM must report SMM, at least two address spaces
+and read-only slot support. SMM address space 1 receives an 8 MiB private
+backing in slot 4 with KVM_MEM_READONLY. Ordinary RAM ends at 0x03800000,
+exclusive. This VM refuses subsequent registrations overlapping the reserved
+GPA range, aliasing its userspace backing, or replacing its SMM slot. The
+backing is held until VM teardown. The firmware reset page remains separately
+mapped at the top of the 32-bit address space.
+
+This is the permanently closed initial layout. A firmware-visible Q35 SMRAM
+lifecycle, legacy SMRAM, SMI delivery and authenticated variable services
+remain separate dependencies. The reservation exposes no guest configuration
+register or command.
