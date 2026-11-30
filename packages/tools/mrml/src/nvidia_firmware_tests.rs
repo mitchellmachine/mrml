@@ -8,7 +8,7 @@ fn checksum(h: &mut [u8]) {
 
 // Each member holds one ASCII x. No NVIDIA archive or firmware is a test asset.
 fn harmless_tar() -> Vec<u8> {
-    let mut tar = vec![0; 4096];
+    let mut tar = vec![0; (MEMBERS.len() + 1) * 1024];
     for (i, m) in MEMBERS.iter().enumerate() {
         let h = &mut tar[i * 1024..i * 1024 + 513];
         h[..m.archive.len()].copy_from_slice(m.archive.as_bytes());
@@ -25,7 +25,7 @@ fn harmless_tar() -> Vec<u8> {
     tar
 }
 
-fn expected() -> [Member; 3] {
+fn expected() -> [Member; MEMBERS.len()] {
     MEMBERS.each_ref().map(|m| Member {
         archive: m.archive,
         output: m.output,
@@ -38,15 +38,15 @@ fn expected() -> [Member; 3] {
 fn harmless_frame_uses_windows_reader_and_identical_verified_bytes() {
     let mut wrapper = b"inert header\n".to_vec();
     let offset = wrapper.len();
-    wrapper.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 4, 0x88, 1, 0x80, 0]); // final 4096-byte raw block
+    wrapper.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 4, 0x88, 1, 0xc0, 0]); // final 6144-byte raw block
     wrapper.extend(harmless_tar());
-    wrapper.extend(0x5fcfc1fdu32.to_le_bytes()); // RFC 8878 checksum of the test tar
+    wrapper.extend(0xaa2c6557u32.to_le_bytes()); // RFC 8878 checksum of the test tar
     let pin = digest(&wrapper);
     let payload = verified_payload(&wrapper, &pin, offset).unwrap();
     let projection = project(payload).unwrap();
     assert_eq!(
         members(&projection, &expected()).unwrap(),
-        [b"x".as_slice(); 3]
+        [b"x".as_slice(); MEMBERS.len()]
     );
     wrapper[0] ^= 1;
     assert_eq!(
@@ -76,7 +76,7 @@ fn malformed_frame_limits_apply_even_with_matching_test_digest() {
 }
 
 #[test]
-fn only_three_exact_regular_members_are_accepted() {
+fn only_exact_regular_members_are_accepted() {
     let spec = expected();
     for name in [
         b"../gsp_ga10x.bin".as_slice(),
@@ -117,6 +117,25 @@ fn only_three_exact_regular_members_are_accepted() {
 }
 
 #[test]
+fn each_microcode_companion_is_required_once_and_digest_checked() {
+    let spec = expected();
+    for index in [2, 3] {
+        assert!(spec[index].archive.starts_with("firmware/ucodes_"));
+        let start = index * 1024;
+        let mut missing = harmless_tar();
+        missing.drain(start..start + 1024);
+        assert!(members(&missing, &spec).is_err());
+        let mut duplicate = harmless_tar();
+        let entry = duplicate[start..start + 1024].to_vec();
+        duplicate.splice(start..start, entry);
+        assert!(members(&duplicate, &spec).is_err());
+        let mut altered = harmless_tar();
+        altered[start + 512] ^= 1;
+        assert!(members(&altered, &spec).is_err());
+    }
+}
+
+#[test]
 fn publication_never_replaces_an_existing_directory_or_file() {
     let parent = std::env::temp_dir().join(format!(
         "mrml-gsp-test-{}-{}",
@@ -128,12 +147,12 @@ fn publication_never_replaces_an_existing_directory_or_file() {
     ));
     fs::create_dir(&parent).unwrap();
     let dest = parent.join("verified");
-    publish(&dest, &[b"a", b"b", b"license"], b"record").unwrap();
-    assert!(publish(&dest, &[b"new"; 3], b"new").is_err());
+    publish(&dest, &[b"a", b"b", b"ucA", b"ucB", b"license"], b"record").unwrap();
+    assert!(publish(&dest, &[b"new"; MEMBERS.len()], b"new").is_err());
     assert_eq!(fs::read(dest.join("gsp_ga10x.bin")).unwrap(), b"a");
     let sentinel = parent.join("sentinel");
     fs::write(&sentinel, b"keep").unwrap();
-    assert!(publish(&sentinel, &[b"new"; 3], b"new").is_err());
+    assert!(publish(&sentinel, &[b"new"; MEMBERS.len()], b"new").is_err());
     assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
     assert_eq!(fs::read_dir(&parent).unwrap().count(), 2);
     fs::remove_dir_all(parent).unwrap();

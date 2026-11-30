@@ -22,7 +22,7 @@ struct Member {
     size: usize,
     sha256: &'static str,
 }
-const MEMBERS: [Member; 3] = [
+const MEMBERS: [Member; 5] = [
     Member {
         archive: "firmware/gsp_ga10x.bin",
         output: "gsp_ga10x.bin",
@@ -36,13 +36,33 @@ const MEMBERS: [Member; 3] = [
         sha256: "29e794f2826c441390a24d92b65476e18000e256a036b075a98b14002fc4693d",
     },
     Member {
+        archive: "firmware/ucodes_ga10x.bin",
+        output: "ucodes_ga10x.bin",
+        size: 56_128_512,
+        sha256: "bbd68cb1b51f074e2d91107ed3dd10e813bbeadc6947859690f92331625cf58c",
+    },
+    Member {
+        archive: "firmware/ucodes_tu10x.bin",
+        output: "ucodes_tu10x.bin",
+        size: 12_532_480,
+        sha256: "ea49202bbab8edd513d532d6b6c5ca1d88475311fb224e0ac9bdba61035060b5",
+    },
+    Member {
         archive: "LICENSE",
         output: "LICENSE",
         size: 22_653,
         sha256: "c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad",
     },
 ];
-const PROJECTION_LIMIT: usize = 36 * 1024 * 1024;
+// USTAR member headers and padded contents, two end blocks, then optional
+// padding to the inbox reader's 10 KiB record boundary.
+fn projection_limit() -> usize {
+    let entries: usize = MEMBERS
+        .iter()
+        .map(|m| 512 + m.size.next_multiple_of(512))
+        .sum();
+    (entries + 1024).next_multiple_of(10 * 1024)
+}
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -156,6 +176,7 @@ fn verified_payload<'a>(bytes: &'a [u8], expected: &str, offset: usize) -> io::R
 // Use Windows' inbox archive reader solely as a pipe-to-pipe format converter.
 // It never receives an input or output pathname, or a command from the archive.
 fn project(payload: &[u8]) -> io::Result<Vec<u8>> {
+    let limit = projection_limit();
     let system = windows::system_directory()?;
     let mut command = Command::new(system.join("tar.exe"));
     command
@@ -175,10 +196,8 @@ fn project(payload: &[u8]) -> io::Result<Vec<u8>> {
     std::thread::scope(|scope| {
         let feed = scope.spawn(move || stdin.write_all(payload));
         let mut bytes = Vec::new();
-        let result = stdout
-            .take((PROJECTION_LIMIT + 1) as u64)
-            .read_to_end(&mut bytes);
-        if result.is_err() || bytes.len() > PROJECTION_LIMIT {
+        let result = stdout.take((limit + 1) as u64).read_to_end(&mut bytes);
+        if result.is_err() || bytes.len() > limit {
             let _ = child.kill();
         }
         let status = child.wait()?;
@@ -186,7 +205,7 @@ fn project(payload: &[u8]) -> io::Result<Vec<u8>> {
             .join()
             .map_err(|_| io::Error::other("archive input worker failed"))?;
         result?;
-        if bytes.len() > PROJECTION_LIMIT {
+        if bytes.len() > limit {
             return Err(invalid("archive projection exceeds limit"));
         }
         if !status.success() {
@@ -206,8 +225,11 @@ fn octal(field: &[u8]) -> io::Result<usize> {
     usize::from_str_radix(field, 8).map_err(|_| invalid("invalid tar number"))
 }
 
-fn members<'a>(mut bytes: &'a [u8], expected: &[Member; 3]) -> io::Result<[&'a [u8]; 3]> {
-    let mut found = [None; 3];
+fn members<'a>(
+    mut bytes: &'a [u8],
+    expected: &[Member; MEMBERS.len()],
+) -> io::Result<[&'a [u8]; MEMBERS.len()]> {
+    let mut found = [None; MEMBERS.len()];
     loop {
         let h = bytes
             .get(..512)
@@ -265,12 +287,12 @@ fn members<'a>(mut bytes: &'a [u8], expected: &[Member; 3]) -> io::Result<[&'a [
             .ok_or_else(|| invalid("truncated tar padding"))?;
     }
     match found {
-        [Some(a), Some(b), Some(c)] => Ok([a, b, c]),
+        [Some(a), Some(b), Some(c), Some(d), Some(e)] => Ok([a, b, c, d, e]),
         _ => Err(invalid("missing firmware or license")),
     }
 }
 
-fn publish(output: &Path, data: &[&[u8]; 3], record: &[u8]) -> io::Result<()> {
+fn publish(output: &Path, data: &[&[u8]; MEMBERS.len()], record: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = output
