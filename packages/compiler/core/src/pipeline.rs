@@ -438,6 +438,10 @@ impl CompileError {
                 ..
             }) => "associated type must be sized",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedTraitArgument,
+                ..
+            }) => "trait type argument must be sized",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnknownTrait,
                 ..
             }) => "unknown trait in implementation",
