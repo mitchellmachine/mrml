@@ -632,6 +632,8 @@ pub enum SourceTraitImplementationErrorKind {
     UnknownTrait,
     UnsupportedSelfType,
     TraitUsedAsConcreteType,
+    UnsizedTupleField,
+    UnsizedAssociatedType,
     TooManyTypes,
     MissingSupertraitImplementation,
     AmbiguousSupertraitImplementation,
@@ -1359,6 +1361,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 seen_count += 1;
                 let value_type = implementation_context_type(source_value.value, implementation);
                 let value = table.get_type(value_type.text).unwrap().id;
+                table.check_sized_associated_type(
+                    BoundTraitGoalType::Concrete(value),
+                    value_type.span,
+                )?;
                 table
                     .associated_types
                     .insert(
@@ -1400,6 +1406,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     source_value
                 };
                 let value = table.get_type(source_value.text).unwrap().id;
+                table.check_sized_associated_type(
+                    BoundTraitGoalType::Concrete(value),
+                    default.span,
+                )?;
                 table
                     .associated_types
                     .insert(
@@ -1526,10 +1536,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 } else {
                     let value_type =
                         implementation_context_type(source_value.value, implementation);
+                    let value = source_bound_type(value_type, implementation, &table)?;
+                    table.check_sized_associated_type(value, value_type.span)?;
                     GenericTraitAssociatedTypeValue::new(
                         GenericTraitImplementationId::new(generic_implementation_index),
                         associated.id,
-                        source_bound_type(value_type, implementation, &table)?,
+                        value,
                     )
                 };
                 let value_index = table.generic_associated_types.value_count;
@@ -1594,15 +1606,17 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         BoundTraitProjection::new(goal, projected_associated.id),
                     )
                 } else {
+                    let value = source_declaration_implementation_bound_type(
+                        default,
+                        &declaration,
+                        implementation,
+                        &table,
+                    )?;
+                    table.check_sized_associated_type(value, default.span)?;
                     GenericTraitAssociatedTypeValue::new(
                         GenericTraitImplementationId::new(generic_implementation_index),
                         associated.id,
-                        source_declaration_implementation_bound_type(
-                            default,
-                            &declaration,
-                            implementation,
-                            &table,
-                        )?,
+                        value,
                     )
                 };
                 table
@@ -2069,9 +2083,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 projection.associated_type_id,
             )
             .map_err(goal_error)?;
-            if !matches!(solution, TraitProjectionSolution::Unique(_)) {
+            let TraitProjectionSolution::Unique(value) = solution else {
                 return Err(unresolved);
-            }
+            };
+            self.check_sized_associated_type(BoundTraitGoalType::Concrete(value), span)?;
         }
         Ok(())
     }
@@ -2107,10 +2122,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
             0,
         )?;
         // An assumed trait can leave its associated value opaque.
-        Ok(matches!(
-            solution,
-            InferredProjectionValueSolution::Unique(_) | InferredProjectionValueSolution::NoSolution
-        ))
+        Ok(match solution {
+            InferredProjectionValueSolution::Unique(TraitGoalType::Concrete(value)) => {
+                self.type_is_sized(value)
+            }
+            InferredProjectionValueSolution::Unique(_)
+            | InferredProjectionValueSolution::NoSolution => true,
+            _ => false,
+        })
     }
 
     fn rigid_projection_environment<'a>(
@@ -2485,8 +2504,16 @@ impl<'source> SourceTraitImplementationTable<'source> {
         }
         if let Some(fields) = source_type.tuple_type_fields() {
             let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
+            let field_count = fields.iter().flatten().count();
             for (index, field) in fields.into_iter().flatten().enumerate() {
-                identity[index] = Some(self.intern_type_at_depth(field, traits, depth + 1)?);
+                let ty = self.intern_type_at_depth(field, traits, depth + 1)?;
+                if index + 1 < field_count && !self.type_is_sized(ty) {
+                    return Err(SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::UnsizedTupleField,
+                        span: field.span,
+                    });
+                }
+                identity[index] = Some(ty);
             }
             return self.intern_shape(source_type, SourceTraitTypeShape::Tuple(identity));
         }
@@ -2549,6 +2576,22 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 length: length as u64,
             },
         )
+    }
+
+    fn check_sized_associated_type(
+        &self,
+        value: BoundTraitGoalType,
+        span: Span,
+    ) -> Result<(), SourceTraitImplementationError> {
+        if let BoundTraitGoalType::Concrete(id) = value
+            && !self.type_is_sized(id)
+        {
+            return Err(SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::UnsizedAssociatedType,
+                span,
+            });
+        }
+        Ok(())
     }
 
     fn type_is_sized(&self, id: TraitTypeId) -> bool {

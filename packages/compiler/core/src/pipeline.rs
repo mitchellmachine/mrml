@@ -430,6 +430,14 @@ impl CompileError {
                 ..
             }) => "a trait name cannot stand alone as a concrete type",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedTupleField,
+                ..
+            }) => "only the last tuple field can have an unsized type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedAssociatedType,
+                ..
+            }) => "associated type must be sized",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnknownTrait,
                 ..
             }) => "unknown trait in implementation",

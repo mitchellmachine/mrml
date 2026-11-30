@@ -139,7 +139,8 @@ and whitespace preserve identity, and a one-element tuple requires its trailing 
 An array with a `usize` literal length in a trait position uses its resolved
 element type and numeric length for identity. This includes nested arrays
 and arrays with tuple elements. Array and element type aliases preserve that
-identity.
+identity. An unsized tuple field may appear only at the end. Implementations
+can use an unsized receiver while providing a sized associated type value.
 An explicit concrete associated type
 projection must resolve during implementation admission, including in generic
 or conditional implementations with no function uses. For a parameter-dependent
