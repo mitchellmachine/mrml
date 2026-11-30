@@ -123,4 +123,22 @@ target/mrml-native/linux/release/mrml_kvm_tests --ignored --exact native::launch
 
 The Windows command still uses its local receiver thread. The production driver needs a release-admitted native microVM endpoint and bounded delivery of the full user-supplied images under its release pins. Hardware activation also requires the verified exclusive requester/reset group, DMA and interrupt containment, successful device initialization and a verified replacement frame before GOP handoff. This diagnostic leaves those gates closed.
 
+### Full-size delivery and the native provider contract
+
+The signed KVM diagnostic also accepts a stream of 18,278,552 synthetic runtime bytes followed by 56,128,512 synthetic companion bytes. The monitor generates each block locally and copies every byte into the stopped guest. The guest checks the candidate and synthetic manifest, checks each announced role and length against the expected offset, hashes both images against independent synthetic pins, and acknowledges one explicit commit. The per-image verifier also runs inside the Windows hosted receiver. A failed or incomplete stream cannot finish successfully. Neither verifier retains an uploadable firmware object.
+
+The diagnostic reuses a single private 16 KiB data window in the signed receiver PE. Before copying, the monitor binds that PE to the verified image digest, resolves the unique initialized writable and non-executable section, and checks all four page translations. It writes only at a bounded input exit while the sole vCPU is stopped and its route is live. The guest reads the window in 256-byte slices and holds no full-image buffer. Delivery consumes 1,116 runtime chunks and 3,426 companion chunks. The guest supplies no destination address to the monitor.
+
+Run the preceding signed-image procedure with the current probe, then run this second test from the same environment:
+
+```sh
+target/mrml-native/linux/release/mrml_kvm_tests --ignored --exact native::launch::tests::firmware_stream::full_size_streams_are_bounded_and_die_with_the_guest
+```
+
+The fixture covers a wrong manifest, oversized or short chunk, wrong role, interruption after one chunk, repeated runtime chunk, changed final companion byte, extra submission in place of commit, and a complete fresh delivery. Re-admission checks that the retired route stays invalid even when the domain identifier is reused. On Arch WSL with the pinned Oracle 5, both signed receiver tests passed explicitly. The ordinary Linux KVM suite passed 25 tests and listed 18 opt-in tests as ignored. The Windows build-tool suite passed all 181 tests.
+
+**Native integration dependency.** In this checkout, `org.mrml.service.graphics` declares `unsupported-blocker` and provides only `org.mrml.interface.graphics.render`. The native VMM snapshot examined at `eb61f5fd989d` has no graphics firmware service or matching interface in its service and interface trees. The existing diagnostic mailbox belongs exclusively to hosted KVM.
+
+The native provider must supply a release-admitted receiver image and versioned firmware-input endpoint, bind the authorized sender and live receiver generation to one delivery, and enforce the receiver's byte quota and copy bounds. A restart, withdrawal or failed copy must retire that delivery before any further reads or receipt. The driver must independently check the canonical release manifest, exact role lengths and vendor release hashes, and bind the verified bytes to immutable, quota-backed staging before an eventual upload. The synthetic manifest and pins in this probe are diagnostic-only. Production acceptance still requires the above checks on the ordinary native service path. Hardware leases and GOP ownership are separate.
+
 Patent review: NOT_TRIGGERED. The host utility combines the existing SHA-256 implementation, the OS archive reader and ordinary filesystem publication. [Review log](../patents/REVIEW_LOG.md)

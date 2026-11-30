@@ -3218,6 +3218,7 @@ mod tests {
     mod graphics_queue;
     mod signed_probe;
     mod firmware_receiver;
+    mod firmware_stream;
 
     #[test]
     fn live_two_vm_peer_page_shares_and_retires_exact_backing() {

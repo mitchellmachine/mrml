@@ -6,6 +6,8 @@ use core::arch::asm;
 #[path = "../../../libraries/crypto/src/sha256.rs"]
 mod sha256;
 use sha256::Sha256;
+#[path = "firmware_stream_probe.rs"]
+mod stream;
 #[path = "firmware_validation.rs"]
 mod validation;
 
@@ -67,9 +69,18 @@ fn input() -> u32 {
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main() -> ! {
+    let command = input();
+    let result = if command == u32::from_le_bytes(*b"STR1") {
+        stream::receive()
+    } else {
+        small_delivery(command as usize)
+    };
+    report(result)
+}
+
+fn small_delivery(size: usize) -> [u8; 4] {
     let mut storage = [0u8; 128];
-    let size = input() as usize;
-    let result = storage
+    storage
         .get_mut(..size)
         .and_then(|frame| {
             for chunk in frame.chunks_mut(4) {
@@ -77,7 +88,10 @@ extern "efiapi" fn efi_main() -> ! {
             }
             receive(frame)
         })
-        .unwrap_or(*b"SIZE");
+        .unwrap_or(*b"SIZE")
+}
+
+fn report(result: [u8; 4]) -> ! {
     // SAFETY: intercepted output sends one result to the diagnostic monitor.
     unsafe {
         asm!("out dx, eax", in("dx") 0x51au16, in("eax") u32::from_le_bytes(result), options(nomem, nostack))
