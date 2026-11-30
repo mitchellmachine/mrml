@@ -379,6 +379,38 @@ mod tests {
     }
 
     #[test]
+    fn implicit_sized_filters_generic_trait_matching_and_overlap() {
+        for source in [
+            concat!(
+                "trait Gate {} impl<T> Gate for T {} impl Gate for str {} ",
+                "fn check() where u8: Gate, str: Gate {}",
+            ),
+            concat!(
+                "trait Gate<Arg> {} impl<T> Gate<T> for T {} ",
+                "impl<T> Gate<T> for str {} ",
+                "fn check() where u8: Gate<u8>, str: Gate<u8> {}",
+            ),
+        ] {
+            let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let implementations =
+                SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+            implementations.prove_module(&module, &traits).unwrap();
+        }
+
+        let source = concat!(
+            "trait Gate { type Item; } impl<T> Gate for T { type Item = u8; } ",
+            "fn check() where (u8, str): Gate<Item = u8> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+    }
+
+    #[test]
     fn trait_arguments_enforce_implicit_sized_requirements() {
         for source in [
             "trait Gate<Arg> {} impl Gate<u16> for str {}",

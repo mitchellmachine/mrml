@@ -19,6 +19,7 @@ pub const MAX_COINDUCTIVE_TRAITS: usize = 64;
 pub const MAX_SOURCE_TRAIT_DECLARATIONS: usize = 64;
 const MAX_SOURCE_TRAIT_IMPORTS: usize = 64;
 pub const MAX_SOURCE_TRAIT_TYPES: usize = 64;
+const _: () = assert!(MAX_SOURCE_TRAIT_TYPES <= u64::BITS as usize);
 pub const MAX_SOURCE_ASSOCIATED_TYPES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -1051,6 +1052,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
             })?;
             implementation_count += 1;
         }
+        let unsized_types = table
+            .types()
+            .iter()
+            .flatten()
+            .filter(|ty| !table.type_is_sized(ty.id))
+            .fold(0u64, |mask, ty| mask | (1u64 << ty.id.get()));
         let mut generic_implementation_count = 0u32;
         let mut explicit_implementation_predicates = [(0, 0); MAX_GENERIC_TRAIT_IMPLEMENTATIONS];
         for item in module.items().iter().flatten() {
@@ -1149,6 +1156,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: implementation.trait_name_span,
                     })?;
+            clause.unsized_parameter_types = unsized_types;
             let lower_predicate_type = |source| {
                 let source = implementation_context_type(source, implementation);
                 source_bound_type(source, implementation, &table)
@@ -3873,6 +3881,7 @@ pub enum TraitWhereClauseElaboration {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TraitWhereClause {
     parameter_count: usize,
+    unsized_parameter_types: u64,
     pub consequence: BoundImplementedTraitGoal,
     premises: [Option<BoundImplementedTraitGoal>; MAX_TRAIT_PREDICATES],
     premise_count: usize,
@@ -3891,6 +3900,7 @@ impl TraitWhereClause {
         validate_bound_goal(consequence, parameter_count)?;
         Ok(Self {
             parameter_count,
+            unsized_parameter_types: 0,
             consequence,
             premises: [None; MAX_TRAIT_PREDICATES],
             premise_count: 0,
@@ -4021,43 +4031,12 @@ impl TraitWhereClause {
         consequence: ImplementedTraitGoal,
     ) -> Result<TraitWhereClauseElaboration, TraitGoalError> {
         validate_concrete_goal(consequence)?;
-        if self.consequence.trait_id != consequence.trait_id
-            || self.consequence.argument_count != consequence.argument_count
-        {
-            return Ok(TraitWhereClauseElaboration::NoSolution);
-        }
-        let mut bindings = [None; MAX_TRAIT_GENERIC_PARAMETERS];
-        if !bound_type_matches_concrete(
-            self.consequence.self_type,
-            concrete_goal_type(consequence.self_type)?,
-            &mut bindings,
-        ) {
-            return Ok(TraitWhereClauseElaboration::NoSolution);
-        }
-        for (bound, concrete) in self
-            .consequence
-            .arguments()
-            .iter()
-            .zip(consequence.arguments())
-        {
-            let bound = bound.as_ref().copied().ok_or(TraitGoalError::InvalidGoal)?;
-            let concrete = concrete
-                .as_ref()
-                .copied()
-                .ok_or(TraitGoalError::InvalidGoal)?;
-            if !bound_type_matches_concrete(bound, concrete_goal_type(concrete)?, &mut bindings) {
-                return Ok(TraitWhereClauseElaboration::NoSolution);
-            }
-        }
-        let mut arguments = [TraitTypeId::new(0); MAX_TRAIT_GENERIC_PARAMETERS];
-        for (index, binding) in bindings[..self.parameter_count].iter().enumerate() {
-            let Some(binding) = binding else {
-                return Ok(TraitWhereClauseElaboration::Ambiguous);
-            };
-            arguments[index] = *binding;
-        }
-        self.instantiate(&arguments[..self.parameter_count])
-            .map(TraitWhereClauseElaboration::Unique)
+        self.elaborate_rigid(consequence)
+    }
+
+    fn allows_parameter_type(&self, ty: TraitTypeId) -> bool {
+        1u64.checked_shl(ty.get())
+            .is_none_or(|bit| self.unsized_parameter_types & bit == 0)
     }
 
     fn rigid_bindings(
@@ -4093,6 +4072,11 @@ impl TraitWhereClause {
                 return Ok(None);
             }
         }
+        if bindings.iter().flatten().any(|binding| {
+            matches!(*binding, TraitGoalType::Concrete(ty) if !self.allows_parameter_type(ty))
+        }) {
+            return Ok(None);
+        }
         Ok(Some(bindings))
     }
 
@@ -4100,32 +4084,9 @@ impl TraitWhereClause {
         self,
         consequence: ImplementedTraitGoal,
     ) -> Result<TraitWhereClauseElaboration, TraitGoalError> {
-        validate_rigid_goal(consequence)?;
-        if self.consequence.trait_id != consequence.trait_id
-            || self.consequence.argument_count != consequence.argument_count
-        {
+        let Some(bindings) = self.rigid_bindings(consequence)? else {
             return Ok(TraitWhereClauseElaboration::NoSolution);
-        }
-        let mut bindings = [None; MAX_TRAIT_GENERIC_PARAMETERS];
-        if !bound_type_matches_rigid(
-            self.consequence.self_type,
-            rigid_goal_type(consequence.self_type)?,
-            &mut bindings,
-        ) {
-            return Ok(TraitWhereClauseElaboration::NoSolution);
-        }
-        for (bound, rigid) in self
-            .consequence
-            .arguments()
-            .iter()
-            .zip(consequence.arguments())
-        {
-            let bound = bound.as_ref().copied().ok_or(TraitGoalError::InvalidGoal)?;
-            let rigid = rigid.as_ref().copied().ok_or(TraitGoalError::InvalidGoal)?;
-            if !bound_type_matches_rigid(bound, rigid_goal_type(rigid)?, &mut bindings) {
-                return Ok(TraitWhereClauseElaboration::NoSolution);
-            }
-        }
+        };
         let mut arguments =
             [TraitGoalType::Concrete(TraitTypeId::new(0)); MAX_TRAIT_GENERIC_PARAMETERS];
         for (index, binding) in bindings[..self.parameter_count].iter().enumerate() {
@@ -4499,6 +4460,9 @@ fn match_generic_existential_head(
     {
         let root = unifier.root(index);
         *argument = if let Some(concrete) = unifier.concrete[root] {
+            if !implementation.allows_parameter_type(concrete) {
+                return Ok(GenericExistentialHeadMatch::NoSolution);
+            }
             TraitGoalType::Concrete(concrete)
         } else if let Some(variable) = existential_root_representative(unifier, root, query) {
             TraitGoalType::InferenceVariable(variable)
@@ -4644,13 +4608,25 @@ pub fn generic_trait_implementation_heads_overlap(
     if !unifier.unify(left.consequence.self_type, right.consequence.self_type) {
         return false;
     }
-    left.consequence
+    if !left
+        .consequence
         .arguments()
         .iter()
         .zip(right.consequence.arguments())
         .all(|(left, right)| {
             left.zip(*right)
                 .is_some_and(|(left, right)| unifier.unify(left, right))
+        })
+    {
+        return false;
+    }
+    [(0, left), (MAX_TRAIT_GENERIC_PARAMETERS, right)]
+        .into_iter()
+        .all(|(offset, clause)| {
+            (0..clause.parameter_count).all(|parameter| {
+                unifier.concrete[unifier.root(offset + parameter)]
+                    .is_none_or(|ty| clause.allows_parameter_type(ty))
+            })
         })
 }
 
@@ -4681,6 +4657,10 @@ pub fn generic_trait_implementation_overlaps_exact(
                 bound_type_matches_exact(generic, exact, &mut bindings)
             })
         })
+        && bindings
+            .into_iter()
+            .flatten()
+            .all(|ty| generic.allows_parameter_type(ty))
 }
 
 fn bound_type_matches_exact(
@@ -6659,28 +6639,6 @@ fn concrete_goal_type(ty: TraitGoalType) -> Result<TraitTypeId, TraitGoalError> 
         TraitGoalType::Concrete(ty) => Ok(ty),
         TraitGoalType::InferenceVariable(_) | TraitGoalType::Placeholder(_) => {
             Err(TraitGoalError::NonConcreteClauseQuery)
-        }
-    }
-}
-
-fn bound_type_matches_concrete(
-    bound: BoundTraitGoalType,
-    concrete: TraitTypeId,
-    bindings: &mut [Option<TraitTypeId>; MAX_TRAIT_GENERIC_PARAMETERS],
-) -> bool {
-    match bound {
-        BoundTraitGoalType::Concrete(bound) => bound == concrete,
-        BoundTraitGoalType::Parameter(parameter) => {
-            let Some(binding) = bindings.get_mut(parameter.get() as usize) else {
-                return false;
-            };
-            match *binding {
-                Some(bound) => bound == concrete,
-                None => {
-                    *binding = Some(concrete);
-                    true
-                }
-            }
         }
     }
 }
