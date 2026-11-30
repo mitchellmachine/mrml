@@ -588,6 +588,38 @@ impl<'source> SourceTraitDeclarationTable<'source> {
     }
 }
 
+type TupleTraitFields = [Option<TraitTypeId>; crate::expression::MAX_TUPLE_ELEMENTS];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceTraitTypeShape {
+    Tuple(TupleTraitFields),
+    Array { element: TraitTypeId, length: u64 },
+}
+
+fn source_literal_array_type(name: &str) -> Option<(&str, u128)> {
+    TypeRef {
+        text: name,
+        span: Span {
+            start: 0,
+            end: name.len(),
+        },
+    }
+    .literal_array_parts()
+}
+
+fn source_tuple_type_fields(
+    name: &str,
+) -> Option<[Option<TypeRef<'_>>; crate::expression::MAX_TUPLE_ELEMENTS]> {
+    TypeRef {
+        text: name,
+        span: Span {
+            start: 0,
+            end: name.len(),
+        },
+    }
+    .tuple_type_fields()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceTraitType<'source> {
     pub id: TraitTypeId,
@@ -656,7 +688,9 @@ pub struct SourceTraitImplementationTable<'source> {
     type_names: [Option<(&'source str, &'source str)>; MAX_SOURCE_TRAIT_TYPES],
     external_core_visible: bool,
     types: [Option<SourceTraitType<'source>>; MAX_SOURCE_TRAIT_TYPES],
+    type_shapes: [Option<SourceTraitTypeShape>; MAX_SOURCE_TRAIT_TYPES],
     type_count: usize,
+    pointer_bits: u8,
     implementations: TraitImplementationDatabase,
     associated_types: TraitAssociatedTypeDatabase,
     generic_implementations: GenericTraitImplementationDatabase,
@@ -668,11 +702,21 @@ impl<'source> SourceTraitImplementationTable<'source> {
         module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<Self, SourceTraitImplementationError> {
+        Self::from_module_for_target(module, traits, crate::TargetLayout::X86_64)
+    }
+
+    pub(crate) fn from_module_for_target<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        traits: &SourceTraitDeclarationTable<'source>,
+        target: crate::TargetLayout,
+    ) -> Result<Self, SourceTraitImplementationError> {
         let mut table = Self {
             type_names: [None; MAX_SOURCE_TRAIT_TYPES],
             external_core_visible: module.resolves_external_core(),
             types: [None; MAX_SOURCE_TRAIT_TYPES],
+            type_shapes: [None; MAX_SOURCE_TRAIT_TYPES],
             type_count: 0,
+            pointer_bits: target.pointer_bits(),
             implementations: TraitImplementationDatabase::EMPTY,
             associated_types: TraitAssociatedTypeDatabase::EMPTY,
             generic_implementations: GenericTraitImplementationDatabase::EMPTY,
@@ -2108,7 +2152,36 @@ impl<'source> SourceTraitImplementationTable<'source> {
     }
 
     pub fn get_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
-        self.interned_type(self.canonical_type_name(name)?)
+        self.get_type_at_depth(name, 0)
+    }
+
+    fn get_type_at_depth(&self, name: &str, depth: usize) -> Option<SourceTraitType<'source>> {
+        if depth == MAX_SOURCE_TRAIT_TYPES {
+            return None;
+        }
+        if let Some(fields) = source_tuple_type_fields(name) {
+            let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
+            for (index, field) in fields.into_iter().flatten().enumerate() {
+                identity[index] = Some(self.get_type_at_depth(field.text, depth + 1)?.id);
+            }
+            return self.type_with_shape(SourceTraitTypeShape::Tuple(identity));
+        }
+        let canonical = self.canonical_type_name(name);
+        if let Some((element, length)) = source_literal_array_type(canonical.unwrap_or(name)) {
+            let shape = SourceTraitTypeShape::Array {
+                element: self.get_type_at_depth(element, depth + 1)?.id,
+                length: u64::try_from(length).ok()?,
+            };
+            return self.type_with_shape(shape);
+        }
+        self.interned_type(canonical?)
+    }
+
+    fn type_with_shape(&self, shape: SourceTraitTypeShape) -> Option<SourceTraitType<'source>> {
+        let index = self.type_shapes[..self.type_count]
+            .iter()
+            .position(|candidate| *candidate == Some(shape))?;
+        self.types[index]
     }
 
     fn interned_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
@@ -2395,6 +2468,34 @@ impl<'source> SourceTraitImplementationTable<'source> {
         source_type: TypeRef<'source>,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<TraitTypeId, SourceTraitImplementationError> {
+        self.intern_type_at_depth(source_type, traits, 0)
+    }
+
+    fn intern_type_at_depth(
+        &mut self,
+        source_type: TypeRef<'source>,
+        traits: &SourceTraitDeclarationTable<'source>,
+        depth: usize,
+    ) -> Result<TraitTypeId, SourceTraitImplementationError> {
+        if depth == MAX_SOURCE_TRAIT_TYPES {
+            return Err(SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::TooManyTypes,
+                span: source_type.span,
+            });
+        }
+        if let Some(fields) = source_type.tuple_type_fields() {
+            let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
+            for (index, field) in fields.into_iter().flatten().enumerate() {
+                identity[index] = Some(self.intern_type_at_depth(field, traits, depth + 1)?);
+            }
+            return self.intern_shape(source_type, SourceTraitTypeShape::Tuple(identity));
+        }
+        let canonical = self.canonical_type_name(source_type.text);
+        if let Some((element, length)) =
+            source_literal_array_type(canonical.unwrap_or(source_type.text))
+        {
+            return self.intern_array_type(source_type, element, length, traits, depth);
+        }
         if crate::parser::flat_type_name(source_type.text)
             .is_some_and(|(name, _)| traits.get(name).is_some())
         {
@@ -2403,8 +2504,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 span: source_type.span,
             });
         }
-        let name = self
-            .canonical_type_name(source_type.text)
+        let name = canonical
             .filter(|name| supported_source_trait_type(name))
             .ok_or(SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
@@ -2413,19 +2513,83 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if let Some(known) = self.interned_type(name) {
             return Ok(known.id);
         }
+        self.insert_type(name, source_type.span, None)
+    }
+
+    fn intern_array_type(
+        &mut self,
+        source_type: TypeRef<'source>,
+        element: &'source str,
+        length: u128,
+        traits: &SourceTraitDeclarationTable<'source>,
+        depth: usize,
+    ) -> Result<TraitTypeId, SourceTraitImplementationError> {
+        let error = SourceTraitImplementationError {
+            kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
+            span: source_type.span,
+        };
+        if length >= (1u128 << self.pointer_bits) {
+            return Err(error);
+        }
+        let element = self.intern_type_at_depth(
+            TypeRef {
+                text: element,
+                span: source_type.span,
+            },
+            traits,
+            depth + 1,
+        )?;
+        if !self.type_is_sized(element) {
+            return Err(error);
+        }
+        self.intern_shape(
+            source_type,
+            SourceTraitTypeShape::Array {
+                element,
+                length: length as u64,
+            },
+        )
+    }
+
+    fn type_is_sized(&self, id: TraitTypeId) -> bool {
+        let index = id.get() as usize;
+        match self.type_shapes[index] {
+            Some(SourceTraitTypeShape::Tuple(fields)) => fields
+                .iter()
+                .flatten()
+                .all(|field| self.type_is_sized(*field)),
+            Some(SourceTraitTypeShape::Array { .. }) => true,
+            None => self.types[index].is_some_and(|ty| ty.name != "str"),
+        }
+    }
+
+    fn intern_shape(
+        &mut self,
+        source_type: TypeRef<'source>,
+        shape: SourceTraitTypeShape,
+    ) -> Result<TraitTypeId, SourceTraitImplementationError> {
+        if let Some(known) = self.type_with_shape(shape) {
+            return Ok(known.id);
+        }
+        self.insert_type(source_type.text, source_type.span, Some(shape))
+    }
+
+    fn insert_type(
+        &mut self,
+        name: &'source str,
+        span: Span,
+        shape: Option<SourceTraitTypeShape>,
+    ) -> Result<TraitTypeId, SourceTraitImplementationError> {
         let slot = self
             .types
             .get_mut(self.type_count)
             .ok_or(SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::TooManyTypes,
-                span: source_type.span,
+                span,
             })?;
         let id = TraitTypeId::new(self.type_count as u32);
-        *slot = Some(SourceTraitType {
-            id,
-            name,
-            span: source_type.span,
-        });
+        *slot = Some(SourceTraitType { id, name, span });
+        self.type_shapes[self.type_count] = shape;
         self.type_count += 1;
         Ok(id)
     }
@@ -2783,7 +2947,11 @@ fn supported_source_trait_type(name: &str) -> bool {
     if let Some(path) = core_primitive_path(name) {
         return path.member.is_some();
     }
-    if crate::parser::is_unit_type(name) || crate::parser::flat_type_name(name).is_some() {
+    if crate::parser::is_unit_type(name)
+        || crate::parser::flat_type_name(name).is_some()
+        || source_tuple_type_fields(name).is_some()
+        || source_literal_array_type(name).is_some()
+    {
         return true;
     }
     !name.is_empty()
