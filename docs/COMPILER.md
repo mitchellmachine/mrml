@@ -141,9 +141,10 @@ An array with a `usize` length in a trait position uses its resolved element typ
 and evaluated length for identity. The compiler uses evaluated module constants
 for supported lengths, including local aliases and qualified names. Nested
 arrays and arrays with tuple elements retain their structural identity through
-type aliases. An unsized tuple field may appear only at
-the end. Implementations can use an unsized receiver while providing a sized
-associated type value.
+type aliases. A concrete slice in a trait position has its own identity
+based on the element type. The slice is unsized and its element type must
+be sized. An unsized tuple field may appear only at the end. Implementations
+can use an unsized receiver while providing a sized associated type value.
 Trait type parameters have an implicit `Sized` requirement. Concrete defaults,
 supertrait arguments, and explicit or defaulted implementation arguments must
 satisfy it, including when a default resolves to the receiver. Matching a
