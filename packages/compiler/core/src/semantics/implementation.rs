@@ -844,7 +844,7 @@ fn validate_array_length_type<const MAX_ITEMS: usize, const MAX_PARAMETERS: usiz
     (!inferred.is_some_and(|ty| ty.common_type(expected).is_none())).then_some(())
 }
 
-fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+pub(crate) fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     text: &str,
     target: TargetLayout,

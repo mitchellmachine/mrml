@@ -346,6 +346,78 @@ mod tests {
     }
 
     #[test]
+    fn trait_type_positions_enforce_implicit_sized_requirements() {
+        let source = concat!(
+            "trait Gate { type Item; } ",
+            "impl Gate for (u8,str) { type Item = u16; } ",
+            "fn check() where (u8, str): Gate<Item = u16> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        for (source, kind, spelling) in [
+            (
+                source.replace("type Item = u16", "type Item = Self"),
+                SourceTraitImplementationErrorKind::UnsizedAssociatedType,
+                "Self",
+            ),
+            (
+                source.replace("for (u8,str)", "for (str,u8)"),
+                SourceTraitImplementationErrorKind::UnsizedTupleField,
+                "str",
+            ),
+        ] {
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
+    fn trait_arguments_enforce_implicit_sized_requirements() {
+        for source in [
+            "trait Gate<Arg> {} impl Gate<u16> for str {}",
+            "trait Gate<Arg = Self> {} impl Gate for u8 {}",
+            "trait Gate<Arg = Self> {} impl<T> Gate for T {}",
+            "trait Gate<Arg = (u8, u16)> {} impl Gate for str {}",
+            "trait Gate<Arg> {} trait Child<T>: Gate<T> {}",
+            "trait Gate<Arg = Self> {} impl<T> Gate<T> for str {}",
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        }
+
+        for (source, spelling) in [
+            ("trait Gate<Arg> {} impl Gate<str> for u8 {}", "str"),
+            ("trait Gate<Arg> {} impl<T> Gate<str> for T {}", "str"),
+            ("trait Gate<Arg = str> {}", "str"),
+            ("trait Gate<Arg = Self> {} impl Gate for str {}", "str"),
+            (
+                "trait Gate<Arg, Other = Self> {} impl<T> Gate<T> for str {}",
+                "str",
+            ),
+            ("trait Gate<Arg> {} trait Child: Gate<str> {}", "str"),
+            ("trait Gate<Arg> {} impl Gate<(u8, str)> for u8 {}", "(u8, str)"),
+            ("type Text = str; trait Gate<Arg = Text> {}", "Text"),
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsizedTraitArgument
+            );
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
     fn nested_trait_arrays_preserve_each_extent_and_element_shape() {
         let source = concat!(
             "type Part = [u8; 2]; trait Gate {} ",
@@ -373,6 +445,51 @@ mod tests {
     }
 
     #[test]
+    fn closed_array_trait_extents_use_their_evaluated_identity() {
+        let source = concat!(
+            "type Buffer = [[u8; 2 + 1]; 1usize << 2]; trait Gate {} ",
+            "impl Gate for Buffer {} ",
+            "fn check() where [[u8; 3]; 4usize]: Gate {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("Buffer").unwrap().id,
+            implementations.get_type("[[u8; 3]; 4]").unwrap().id
+        );
+
+        let duplicate = "trait Gate {} impl Gate for [u8; 2 + 2] {} impl Gate for [u8; 4] {}";
+        let module = Parser::new(duplicate).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::Goal(TraitGoalError::OverlappingImplementation)
+        );
+
+        for (source, spelling) in [
+            ("trait Gate {} impl Gate for [u8; 4u8] {}", "[u8; 4u8]"),
+            (
+                "trait Gate {} impl Gate for [u8; 1usize - 2] {}",
+                "[u8; 1usize - 2]",
+            ),
+            ("trait Gate {} impl Gate for [u8; 2 / 0] {}", "[u8; 2 / 0]"),
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsupportedSelfType
+            );
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
     fn literal_array_trait_types_preserve_length_and_element_identity() {
         let source = concat!(
             "type Byte = u8; type Buffer = [Byte; 0x4usize]; trait Gate {} ",
@@ -393,9 +510,13 @@ mod tests {
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
         SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
         let narrow = crate::TargetLayout::new(16).unwrap();
-        let error =
-            SourceTraitImplementationTable::from_module_for_target(&module, &traits, narrow)
-                .unwrap_err();
+        let error = SourceTraitImplementationTable::from_module_for_target(
+            &module,
+            &traits,
+            narrow,
+            &|_| None,
+        )
+        .unwrap_err();
         assert_eq!(
             error.kind,
             SourceTraitImplementationErrorKind::UnsupportedSelfType
