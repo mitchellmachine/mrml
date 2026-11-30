@@ -589,13 +589,24 @@ pub fn compile_source_function_with_symbol<
             kind: CompileErrorKind::TraitDeclaration(error),
             span: None,
         })?;
-    let implementations =
-        SourceTraitImplementationTable::from_module_for_target(&module, &traits, target).map_err(
-            |error| CompileError {
-                kind: CompileErrorKind::TraitImplementation(error),
-                span: Some(error.span),
-            },
-        )?;
+    let resolve_length = |text: &str| {
+        crate::semantics::resolve_array_length(
+            &module,
+            text,
+            target,
+            Some(&|name| constants.resolve(name)),
+        )
+    };
+    let implementations = SourceTraitImplementationTable::from_module_for_target(
+        &module,
+        &traits,
+        target,
+        &resolve_length,
+    )
+    .map_err(|error| CompileError {
+        kind: CompileErrorKind::TraitImplementation(error),
+        span: Some(error.span),
+    })?;
     implementations
         .prove_module(&module, &traits)
         .map_err(|error| CompileError {
@@ -727,6 +738,28 @@ mod tests {
             format,
             TargetLayout::X86_64,
         )
+    }
+
+    #[test]
+    fn trait_array_lengths_resolve_evaluated_module_constants() {
+        let source = concat!(
+            "const BASE: usize = 2; use self::BASE as PREFIX; ",
+            "trait Gate { type Item; } ",
+            "impl Gate for u8 { type Item = [u16; PREFIX + 2]; } ",
+            "fn check() where u8: Gate<Item = [u16; 4]> {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        compile(source, "answer", ObjectFormat::Elf64).unwrap();
+
+        let source = concat!(
+            "const BASE: u8 = 2; trait Gate {} ",
+            "impl Gate for [u16; BASE + 2] {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let error = compile(source, "answer", ObjectFormat::Elf64).unwrap_err();
+        let span = error.span.unwrap();
+        assert_eq!(&source[span.start..span.end], "[u16; BASE + 2]");
+        assert!(matches!(error.kind, CompileErrorKind::TraitImplementation(_)));
     }
 
     #[test]
