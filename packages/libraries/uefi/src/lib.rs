@@ -1,5 +1,8 @@
 #![no_std]
 
+#[cfg(target_arch = "x86_64")]
+pub mod microcode_census;
+
 pub mod boot_random {
     // One dedicated high-half PML4 slot, away from the boot DMA and MMIO windows.
     pub const KERNEL_WINDOW_START: u64 = 0xffff_e000_0000_0000;
