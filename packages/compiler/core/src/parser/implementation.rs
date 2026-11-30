@@ -1529,7 +1529,33 @@ pub(crate) struct FixedArrayType<'source> {
     dimensions: usize,
 }
 
+fn array_length_literal(token: Token<'_>) -> Option<u128> {
+    if token.kind != TokenKind::Integer {
+        return None;
+    }
+    let literal = crate::expression::decode_integer(token).ok()?;
+    if literal.suffix.is_some_and(|suffix| suffix != "usize") {
+        return None;
+    }
+    Some(literal.value)
+}
+
 impl FixedArrayType<'_> {
+    pub(crate) fn literal_length(self) -> Option<u128> {
+        if self.dimensions != 1 {
+            return None;
+        }
+        let mut tokens = Lexer::new(self.lengths);
+        if tokens.next_token().ok()??.kind != TokenKind::Semicolon {
+            return None;
+        }
+        let length = array_length_literal(tokens.next_token().ok()??)?;
+        if tokens.next_token().ok()??.kind != TokenKind::CloseBracket {
+            return None;
+        }
+        tokens.next_token().ok()?.is_none().then_some(length)
+    }
+
     pub(crate) fn byte_size(
         self,
         element_size: u128,
@@ -1545,21 +1571,16 @@ impl FixedArrayType<'_> {
             }
             let first = tokens.next_token().ok()??;
             let mut close = tokens.next_token().ok()??;
-            let length = if first.kind == TokenKind::Integer
-                && close.kind == TokenKind::CloseBracket
-            {
-                let literal = crate::expression::decode_integer(first).ok()?;
-                if literal.suffix.is_some_and(|suffix| suffix != "usize") {
-                    return None;
-                }
-                literal.value
-            } else {
-                while close.kind != TokenKind::CloseBracket {
-                    close = tokens.next_token().ok()??;
-                }
-                let expression = self.lengths.get(first.span.start..close.span.start)?;
-                resolve_length(expression)?
-            };
+            let length =
+                if first.kind == TokenKind::Integer && close.kind == TokenKind::CloseBracket {
+                    array_length_literal(first)?
+                } else {
+                    while close.kind != TokenKind::CloseBracket {
+                        close = tokens.next_token().ok()??;
+                    }
+                    let expression = self.lengths.get(first.span.start..close.span.start)?;
+                    resolve_length(expression)?
+                };
             size = crate::expression::array_byte_size(size, length, pointer_bits)?;
         }
         tokens.next_token().ok()?.is_none().then_some(size)
