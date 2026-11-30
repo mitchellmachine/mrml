@@ -3315,9 +3315,6 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 reference.has_static_lifetime = lifetime == "'static";
                 if !reference.has_static_lifetime {
                     lifetime_inputs = Self::named_method_lifetime_inputs(method, lifetime);
-                    if lifetime_inputs == 0 {
-                        return Err(error);
-                    }
                 }
             } else if has_borrowed_receiver {
                 lifetime_inputs = METHOD_RECEIVER_LIFETIME_BIT;
@@ -6323,7 +6320,7 @@ enum SourceAssociatedTypeReceiver {
 struct SourceMethodResult<'source> {
     ty: SourceMethodType<'source>,
     // The bits identify inputs sharing the result's lifetime, including the receiver.
-    // Zero represents a lifetime-independent result.
+    // Zero indicates that no input shares the result lifetime.
     lifetime_inputs: u16,
 }
 
@@ -6336,8 +6333,10 @@ impl<'source> SourceMethodResult<'source> {
     }
 
     fn satisfies(self, declared: Self) -> bool {
-        // Depending on fewer inputs allows the result to live at least as long.
-        self.ty == declared.ty && self.lifetime_inputs & !declared.lifetime_inputs == 0
+        // A named output-only lifetime cannot replace one linked to an input.
+        self.ty == declared.ty
+            && (self.lifetime_inputs != 0 || declared.lifetime_inputs == 0)
+            && self.lifetime_inputs & !declared.lifetime_inputs == 0
     }
 
     fn accepts_returned_input(

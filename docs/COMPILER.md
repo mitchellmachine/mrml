@@ -229,7 +229,10 @@ sole borrowed parameter when there is no borrowed receiver. An explicit
 result can name a lifetime shared with the receiver and one or more
 borrowed parameters. A body can return a receiver or parameter
 in that lifetime group, or return a `'static` input with a shorter
-result lifetime. A mutable input can supply a shared result.
+result lifetime. A named result lifetime can be absent from all inputs
+when the returned reference has a static origin. Trait implementations
+preserve whether the result lifetime is linked to an input.
+A mutable input can supply a shared result.
 Borrowed fixed arrays can supply slice results with the same element
 type. An implementation can depend on a subset of the
 declaration's group. A method can return `self` by value when
