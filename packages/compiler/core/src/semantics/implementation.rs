@@ -533,6 +533,10 @@ pub(crate) enum ResolvedSourceType<'module, 'source> {
         alias_index: Option<usize>,
     },
     Enum(&'module crate::EnumDeclaration<'source>),
+    Tuple {
+        source: &'source str,
+        alias_index: Option<usize>,
+    },
     Array {
         source: &'source str,
         shape: crate::parser::FixedArrayType<'source>,
@@ -556,7 +560,7 @@ impl<'source> ResolvedSourceType<'_, 'source> {
             | Self::RawPointer { source, .. }
             | Self::Reference { source, .. } => source,
             Self::Enum(declaration) => declaration.name,
-            Self::Array { source, .. } => source,
+            Self::Array { source, .. } | Self::Tuple { source, .. } => source,
             Self::Struct { declaration, .. } => declaration.name,
         }
     }
@@ -602,6 +606,12 @@ pub(crate) fn resolve_module_type_name<
         }
         if crate::parser::is_unit_type(name) {
             return Ok(ResolvedSourceType::Unit);
+        }
+        if crate::parser::tuple_type_fields(name).is_some() {
+            return Ok(ResolvedSourceType::Tuple {
+                source: name,
+                alias_index,
+            });
         }
         if crate::parser::scalar_function_pointer_type(name).is_some() {
             return Ok(ResolvedSourceType::FunctionPointer(name));
@@ -655,19 +665,46 @@ fn resolve_layout_leaf<
     const MAX_PARAMETERS: usize,
 >(
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
-    mut name: &'source str,
+    name: &'source str,
     target: TargetLayout,
     context: LayoutTypeContext,
     constants: Option<&dyn Fn(&str) -> Option<u128>>,
 ) -> Result<(ResolvedSourceType<'module, 'source>, bool), SemanticErrorKind> {
+    let mut remaining_tuple_fields =
+        crate::parser::MAX_DELIMITER_DEPTH * crate::expression::MAX_TUPLE_ELEMENTS;
+    resolve_layout_leaf_with_budget(
+        module,
+        name,
+        target,
+        context,
+        constants,
+        module.item_count(),
+        &mut remaining_tuple_fields,
+    )
+}
+
+fn resolve_layout_leaf_with_budget<
+    'module,
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    mut name: &'source str,
+    target: TargetLayout,
+    context: LayoutTypeContext,
+    constants: Option<&dyn Fn(&str) -> Option<u128>>,
+    mut remaining_aliases: usize,
+    remaining_tuple_fields: &mut usize,
+) -> Result<(ResolvedSourceType<'module, 'source>, bool), SemanticErrorKind> {
     let mut through_array = false;
     let mut requires_sized = !matches!(context, LayoutTypeContext::Alias);
     let mut pointer = None;
-    let mut remaining_aliases = module.item_count();
     loop {
         let resolved = resolve_module_type_name(module, name)?;
         let alias_index = match &resolved {
             ResolvedSourceType::Array { alias_index, .. }
+            | ResolvedSourceType::Tuple { alias_index, .. }
             | ResolvedSourceType::Slice { alias_index, .. }
             | ResolvedSourceType::RawPointer { alias_index, .. }
             | ResolvedSourceType::Reference { alias_index, .. } => *alias_index,
@@ -696,6 +733,29 @@ fn resolve_layout_leaf<
                 }
                 name = element;
                 requires_sized = true;
+            }
+            ResolvedSourceType::Tuple { source, .. } => {
+                if !matches!(context, LayoutTypeContext::Alias) {
+                    return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget);
+                }
+                let fields = crate::parser::tuple_type_fields(source)
+                    .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
+                // Defining a tuple alias resolves its fields. Sized is checked when the alias is used.
+                for field in fields.into_iter().flatten() {
+                    *remaining_tuple_fields = remaining_tuple_fields
+                        .checked_sub(1)
+                        .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
+                    resolve_layout_leaf_with_budget(
+                        module,
+                        field.text,
+                        target,
+                        context,
+                        constants,
+                        remaining_aliases,
+                        remaining_tuple_fields,
+                    )?;
+                }
+                return Ok((pointer.unwrap_or(resolved), through_array));
             }
             ResolvedSourceType::Str if requires_sized => {
                 return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget);
@@ -948,7 +1008,9 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         }
         ResolvedSourceType::Character => Some(4),
         ResolvedSourceType::Unit => Some(0),
-        ResolvedSourceType::Str | ResolvedSourceType::Slice { .. } => None,
+        ResolvedSourceType::Str
+        | ResolvedSourceType::Slice { .. }
+        | ResolvedSourceType::Tuple { .. } => None,
         ResolvedSourceType::FunctionPointer(_) => Some(u128::from(target.pointer_bits() / 8)),
         ResolvedSourceType::RawPointer { .. } | ResolvedSourceType::Reference { .. } => {
             indirection_byte_size(module, name, target, constants)
@@ -1141,7 +1203,9 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         }
         ResolvedSourceType::Character => Some(CStructLayout { size: 4, alignment: 4 }),
         ResolvedSourceType::Unit => Some(CStructLayout { size: 0, alignment: 1 }),
-        ResolvedSourceType::Str | ResolvedSourceType::Slice { .. } => None,
+        ResolvedSourceType::Str
+        | ResolvedSourceType::Slice { .. }
+        | ResolvedSourceType::Tuple { .. } => None,
         ResolvedSourceType::FunctionPointer(_) => {
             let size = u128::from(TargetLayout::X86_64.pointer_bits() / 8);
             Some(CStructLayout { size, alignment: size })
