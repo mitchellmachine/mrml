@@ -230,9 +230,9 @@ reason = "Read the Windows startup-partition registry value to exclude the start
 fingerprint = "fnv1a64:fa1eafcc263e1481"
 id = "external-command.nvidia-inbox-archive-reader"
 kind = "external-command"
-line = 160
+line = 181
 path = "packages/tools/mrml/src/nvidia_firmware.rs"
-reason = "Project three fixed members from verified installer bytes through the Windows system archive reader using pipes without running the installer."
+reason = "Project five fixed members from verified installer bytes through the Windows system archive reader using pipes without running the installer."
 
 [[build_input]]
 fingerprint = "fnv1a64:75d8d5a0ba5e6f33"
