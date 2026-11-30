@@ -4,6 +4,21 @@
 
 ## Who performs each operation
 
+### Integration evidence on signed main (2026-11-30)
+
+The renderer comparison used signed main `cf797bfa72195bb514994a6bcde22d3ee732c776`. Its `guest_service.rs`, bounded compute executor and transfer pool match the source tree at `19751c33aceab4b6273c522dbec189c9fbf7bf6c` byte for byte. The CPU renderer originated at `957feab05a0b925e8f409758862726678a3212f2`. The Graphics-only handoff uses signed main `b3b3965333bc070d0a95bbb59577d73e1445097d`, which includes the later Audio, boot, firmware-receiver and KVM changes.
+
+On pinned Oracle 5 (`df75c16c97e310baa8accd9e056daa44cc2450c2`), `mrml test org.mrml.service.graphics --target windows --release` and its Linux counterpart each passed 27 default tests. Arch built the native service with `mrml build org.mrml.service.graphics --target native --release`. Its KVM suite passed 25 default tests. The explicit `signed_pair_draws_and_rejects_revoked_write` command below passed against the retained signed queue fixtures. These guests use the runner-owned diagnostic endpoints described below.
+
+The private-stack rendezvous is a distinct result. Source `c6e404396fd415efc97a75d9afb101aeb8d20926` exercised the signed request and reply. Source `e604044d53ae485314cc49f4a41780f98663292b` covered directional withdrawal. The retained test executable from signed `19751c33aceab4b6273c522dbec189c9fbf7bf6c` was rerun with its original signed supervisor, client and provider. Its overlapping bindings withdrew independently. Busy teardown retained both guests, and the restarted and surviving pairs each completed a 92-byte request and a 16-byte reply. Reproduce in that source environment with:
+
+```sh
+MRML_GRAPHICS_SIGNED_PACKAGES="$profile" "$source_runner_tests" --ignored --exact \
+  task_package::graphics_release::installed_tests::live_bindings_survive_independent_withdrawal_and_canceled_startup --nocapture
+```
+
+Porting that executable requires release-bound pair preparation, signed local-peer startup, authenticated complementary task stops and the KVM stopped-frame copy. Those shared launcher and kernel dependencies are absent from this base. The two manifests still classify ordinary launch as `unsupported-blocker`. A production supervisor must authenticate both admitted guests and obtain the render parents and private target from their live owner. The fixture supplies a disposable owner. [Graphics manifest](../../../packages/services/graphics/mrml.toml) · [Client manifest](../../../packages/apps/graphics-client/mrml.toml)
+
 | Participant | Scope and observation |
 | --- | --- |
 | Explicit test profile | Selects one client and one provider image, each with its own previously created signed `VmImage` and public test root. Before preparing a VM, KVM verifies its signature, artifact kind and SHA3-512 payload digest against the selected image. It commits two separate microVM routes in the Total admission table. |
@@ -23,6 +38,16 @@ The service receives one bounded frame with zero transferred handles. It verifie
 Ordinary admission remains blocked. The application probe's syscall dispatcher accepts only `Exit`. The service dispatcher delivers buffered messages through a local task runtime. Neither runner installs a projected, directional cross-VM endpoint in those two userspace tasks or supplies the Graphics target at launch. The diagnostic establishes the draw in two VM contexts using host-owned typed endpoints. Production discovery, CPL3 endpoint installation and compositor surface admission remain separate acceptance gates. Windows' existing two-process WHP fixture selects its own signed block provider. This Graphics pair has no WHP result. [Kernel probe dispatch](../../../packages/system/bootloader/src/main.rs) · [Isolation placement](../../ISOLATION_PLACEMENT.md) · [WHP peer worker](../../../packages/system/vmm/whp/src/native/launch.rs) · [Presentation contract](DESKTOP.md)
 
 ## Suspended task projection and ordinary package pair
+
+### Supervisor contract for the private CPU target
+
+`RenderTargetSupervisor` borrows the original task runtime exclusively. The resource owner provides a `PrivateRenderTarget` containing its authoritative buffer descriptor and 32 private RGBA bytes. `ProviderTargetBinding::stage` compares the entire descriptor, including its generation, with the supervisor's selection before projecting any grant. It uses the existing suspended-task projection to derive only reply SIGNAL and target WRITE. A failed stage returns the backing. `with_staged_entry` exposes the saved provider registers to trusted startup code only while both leaves remain valid and the worker is still under construction. [Backing contract](../../../packages/services/graphics/src/task_projection/provider_target.rs) · [Task projection](../../../packages/services/graphics/src/task_projection.rs)
+
+The supervisor supplies the authenticated caller incarnation to each write. The binding checks that task's exact WRITE handle in its original capability table and checks the complete byte range before changing the target. Withdrawal of the dedicated target parent cuts off later rows. Retirement closes the binding, withdraws its remaining child handles and then returns the backing. A busy retirement keeps the binding closed and returns it for retry. The owner must retain it through retirement before reusing the resource. [Focused tests](../../../packages/services/graphics/src/task_projection/tests/target.rs)
+
+The hosted tests exercise `serve_once` with the existing scheduler and capability implementation. Four pixels changed and four neighbours retained their original bytes. Separate checks cover stale target generation, wrong task or leaf, an out-of-range write, parent withdrawal and reuse of a capability slot. **Ordinary activation remains blocked.** These tests supply a local request and an owner-held target. Trusted cross-guest sender identification, scheduler dispatch and a production target-owner handoff remain required. Rebuilt inventory for the two fixture role images matched the canonical blocked inventory byte for byte (SHA-256 `e61bb438616fc61aa3560e9c80fb2cedba144a002719d39c161c814970bdf0ed`).
+
+On both the `d6d1a4e2` and `b3b39653` bases with this contract, the Oracle 5 Graphics release suites passed 29 tests on Windows and 29 on Arch. Each left one opt-in test unselected. Run `mrml test org.mrml.service.graphics --target windows --release` on Windows or use `--target linux` on Arch. Live installation of this adapter still requires a verified guest supervisor.
 
 The workspace now declares a dynamic, isolated-service requirement for the CPL3 Graphics client and an exact provider declaration for Graphics. Both name generation 1 and fingerprint `32fc043ed892e54ed341b0081a9d8a15bd88999272df92c9ffe2bbcf91bff8e8`. These declarations permit resolution. They grant no runtime rights. The dedicated client submits one rectangle over buffered IPC and accepts a success only from the selected peer, with zero transferred handles and the exact covered area. The client has no image-write grant. Both CPL3 images use the same slice-bounded syscall shim. [Client application](../../../packages/apps/graphics-client/src/draw.rs) · [Task ABI](../../../packages/libraries/task-ipc/src/lib.rs)
 

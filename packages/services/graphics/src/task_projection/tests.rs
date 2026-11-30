@@ -5,16 +5,16 @@ use mrml_kernel::{PhysAddr, PhysicalExtent, Priority};
 fn context(root: u64) -> UserContext {
     UserContext::new(PhysAddr::new(root).unwrap(), 0x400000, 0x70000000).unwrap()
 }
-struct Tasks {
-    runtime: TaskRuntime<3, 4>,
-    supervisor: TaskId,
-    task: TaskId,
-    peer: TaskId,
-    endpoint: EndpointGrant,
-    image: Capability,
+pub(super) struct Tasks {
+    pub(super) runtime: TaskRuntime<3, 4>,
+    pub(super) supervisor: TaskId,
+    pub(super) task: TaskId,
+    pub(super) peer: TaskId,
+    pub(super) endpoint: EndpointGrant,
+    pub(super) image: Capability,
 }
 impl Tasks {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut runtime = TaskRuntime::new(1000, 1).unwrap();
         let supervisor = runtime.create(Priority::NORMAL, context(0x1000)).unwrap();
         let task = runtime
