@@ -4,6 +4,8 @@
 //! Read-only PS/2 routing core. No port, interrupt or guest authority is
 //! created by the byte classification or the resulting stream.
 
+pub mod discovery;
+
 const OBF: u8 = 0x01;
 const AUX_DATA: u8 = 0x20;
 const TIMEOUT_OR_PARITY: u8 = 0xc0;
