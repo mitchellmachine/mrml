@@ -452,5 +452,33 @@ fn run(dir: &Path) -> io::Result<()> {
     }
     assert_eq!(broker.next_keyboard(), None);
     assert_eq!(broker.next_mouse(), None);
+    // Exercise the other controller mode on the same emulated device, using
+    // the controller command byte rather than guessing from a scan prefix.
+    qtest.qtest("outb 0x64 0x60")?;
+    qtest.qtest("outb 0x60 0x40")?;
+    let mut translated = Ps2Keyboard::new(mrml_input_ps2_keyboard::WireFormat::TranslatedSet1);
+    for (down, raw) in [(true, 0x30), (false, 0xb0)] {
+        qmp.qmp(&std::format!(
+            r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"b"}}}}}}]}}}}"#
+        ))?;
+        assert_eq!(broker.poll(&mut qtest)?, 1);
+        assert_eq!(broker.next_keyboard(), Some(InputByte::Data(raw)));
+        let key = translated.push(raw).unwrap();
+        assert_eq!(
+            key,
+            KeyboardEvent::Key {
+                scan: 0x32,
+                extended: false,
+                pressed: down
+            }
+        );
+        if let Some(event) = seat.keyboard(key) {
+            desktop.event(event, &mut terminal).unwrap();
+        }
+    }
+    assert_eq!(
+        terminal.0.as_ref().unwrap().rows().next(),
+        Some(&['a', 'b'][..])
+    );
     verify_pci_supervisor(&mut qtest)
 }
