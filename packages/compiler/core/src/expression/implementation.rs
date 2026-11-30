@@ -7306,7 +7306,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
     }
 }
 
-fn binary_operator(text: &str) -> Option<(BinaryOperator, u8)> {
+pub(crate) fn binary_operator(text: &str) -> Option<(BinaryOperator, u8)> {
     Some(match text {
         "||" => (BinaryOperator::LogicalOr, 1),
         "&&" => (BinaryOperator::LogicalAnd, 2),
