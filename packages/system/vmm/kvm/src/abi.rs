@@ -103,6 +103,14 @@ impl KvmMemoryRegion {
         })
     }
 
+    /// Only a present read-only normal slot may be mirrored into the SMM bank.
+    pub(crate) fn readonly_smm_view(self) -> Result<Self, KvmError> {
+        if self.flags != MEMORY_READONLY || self.size == 0 || self.slot >= MAX_KVM_MEMORY_SLOTS {
+            return Err(KvmError::InvalidMapping);
+        }
+        Ok(Self { slot: self.slot | (1 << 16), ..self })
+    }
+
     pub fn encode(self) -> [u8; KVM_MEMORY_REGION_BYTES] {
         let mut output = [0u8; KVM_MEMORY_REGION_BYTES];
         output[0..4].copy_from_slice(&self.slot.to_ne_bytes());
@@ -293,6 +301,18 @@ fn u64_at(input: &[u8], at: usize) -> Result<u64, KvmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readonly_views_differ_only_in_address_space() {
+        let normal = KvmMemoryRegion::new(3, 0x2000, 4096, 0x8000, true).unwrap();
+        let smm = normal.readonly_smm_view().unwrap();
+        assert_eq!(smm.slot, (1 << 16) | 3);
+        assert_eq!(&normal.encode()[4..], &smm.encode()[4..]);
+        assert!(smm.readonly_smm_view().is_err());
+        assert!(KvmMemoryRegion::removal(3).unwrap().readonly_smm_view().is_err());
+        assert!(KvmMemoryRegion::new(3, 0x2000, 4096, 0x8000, false)
+            .unwrap().readonly_smm_view().is_err());
+    }
 
     #[test]
     fn memory_regions_are_aligned_bounded_and_canonical() {
