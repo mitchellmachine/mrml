@@ -597,8 +597,14 @@ enum SourceTraitTypeShape {
 }
 
 fn source_literal_array_type(name: &str) -> Option<(&str, u128)> {
-    let array = crate::parser::fixed_array_type(crate::parser::ungrouped_type(name))?;
-    Some((array.element, array.literal_length()?))
+    TypeRef {
+        text: name,
+        span: Span {
+            start: 0,
+            end: name.len(),
+        },
+    }
+    .literal_array_parts()
 }
 
 fn source_tuple_type_fields(

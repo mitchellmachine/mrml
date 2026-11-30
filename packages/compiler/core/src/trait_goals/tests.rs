@@ -346,6 +346,33 @@ mod tests {
     }
 
     #[test]
+    fn nested_trait_arrays_preserve_each_extent_and_element_shape() {
+        let source = concat!(
+            "type Part = [u8; 2]; trait Gate {} ",
+            "impl Gate for [Part; 4] {} ",
+            "impl Gate for [(u8, u16); 4] {} ",
+            "fn check() where [[u8; 0x2usize]; 4]: Gate, [(u8,u16); 4]: Gate {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        assert_eq!(
+            implementations.get_type("[Part; 4]").unwrap().id,
+            implementations.get_type("[[u8; 2]; 4]").unwrap().id
+        );
+
+        let swapped = source.replace("where [[u8; 0x2usize]; 4]", "where [[u8; 4]; 2]");
+        let module = Parser::new(&swapped).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        let error = implementations.prove_module(&module, &traits).unwrap_err();
+        assert_eq!(error.kind, SourceTraitObligationErrorKind::Unsatisfied);
+    }
+
+    #[test]
     fn literal_array_trait_types_preserve_length_and_element_identity() {
         let source = concat!(
             "type Byte = u8; type Buffer = [Byte; 0x4usize]; trait Gate {} ",

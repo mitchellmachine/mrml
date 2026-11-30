@@ -80,6 +80,21 @@ impl<'source> TypeRef<'source> {
         self
     }
 
+    pub(crate) fn literal_array_parts(self) -> Option<(&'source str, u128)> {
+        let value = self.ungrouped();
+        let mut parser = Parser::new(value.text);
+        parser.take_text("[").ok().flatten()?;
+        let element = parser.type_until(&[TokenKind::Semicolon]).ok()?;
+        parser.take_text(";").ok().flatten()?;
+        let length = array_length_literal(parser.take().ok().flatten()?)?;
+        parser.take_text("]").ok().flatten()?;
+        parser
+            .peek()
+            .ok()?
+            .is_none()
+            .then_some((element.text, length))
+    }
+
     pub(crate) fn tuple_type_fields(
         self,
     ) -> Option<[Option<TypeRef<'source>>; crate::expression::MAX_TUPLE_ELEMENTS]> {
@@ -1541,21 +1556,6 @@ fn array_length_literal(token: Token<'_>) -> Option<u128> {
 }
 
 impl FixedArrayType<'_> {
-    pub(crate) fn literal_length(self) -> Option<u128> {
-        if self.dimensions != 1 {
-            return None;
-        }
-        let mut tokens = Lexer::new(self.lengths);
-        if tokens.next_token().ok()??.kind != TokenKind::Semicolon {
-            return None;
-        }
-        let length = array_length_literal(tokens.next_token().ok()??)?;
-        if tokens.next_token().ok()??.kind != TokenKind::CloseBracket {
-            return None;
-        }
-        tokens.next_token().ok()?.is_none().then_some(length)
-    }
-
     pub(crate) fn byte_size(
         self,
         element_size: u128,

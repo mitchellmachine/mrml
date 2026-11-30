@@ -136,9 +136,10 @@ generic implementations. The unit type `()` has one identity across direct
 uses and aliases in trait positions. Concrete tuples in trait positions
 share identity by their ordered fields, including nested tuples. Field aliases
 and whitespace preserve identity, and a one-element tuple requires its trailing comma.
-A single-dimensional array with a `usize` literal length in a trait position
-uses the resolved element type and numeric length for its identity. An array
-or element type alias preserves that identity.
+An array with a `usize` literal length in a trait position uses its resolved
+element type and numeric length for identity. This includes nested arrays
+and arrays with tuple elements. Array and element type aliases preserve that
+identity.
 An explicit concrete associated type
 projection must resolve during implementation admission, including in generic
 or conditional implementations with no function uses. For a parameter-dependent
