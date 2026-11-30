@@ -379,6 +379,45 @@ mod tests {
     }
 
     #[test]
+    fn trait_arguments_enforce_implicit_sized_requirements() {
+        for source in [
+            "trait Gate<Arg> {} impl Gate<u16> for str {}",
+            "trait Gate<Arg = Self> {} impl Gate for u8 {}",
+            "trait Gate<Arg = Self> {} impl<T> Gate for T {}",
+            "trait Gate<Arg = (u8, u16)> {} impl Gate for str {}",
+            "trait Gate<Arg> {} trait Child<T>: Gate<T> {}",
+            "trait Gate<Arg = Self> {} impl<T> Gate<T> for str {}",
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        }
+
+        for (source, spelling) in [
+            ("trait Gate<Arg> {} impl Gate<str> for u8 {}", "str"),
+            ("trait Gate<Arg> {} impl<T> Gate<str> for T {}", "str"),
+            ("trait Gate<Arg = str> {}", "str"),
+            ("trait Gate<Arg = Self> {} impl Gate for str {}", "str"),
+            (
+                "trait Gate<Arg, Other = Self> {} impl<T> Gate<T> for str {}",
+                "str",
+            ),
+            ("trait Gate<Arg> {} trait Child: Gate<str> {}", "str"),
+            ("trait Gate<Arg> {} impl Gate<(u8, str)> for u8 {}", "(u8, str)"),
+            ("type Text = str; trait Gate<Arg = Text> {}", "Text"),
+        ] {
+            let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::UnsizedTraitArgument
+            );
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
     fn nested_trait_arrays_preserve_each_extent_and_element_shape() {
         let source = concat!(
             "type Part = [u8; 2]; trait Gate {} ",
