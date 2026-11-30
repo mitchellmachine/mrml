@@ -75,8 +75,7 @@ This diagnostic supplies inventory evidence. It grants no authority,
 starts no APs, reads no microcode revision and performs no update.
 Its result cannot change boot admission. Hosted tests model the
 firmware records and CPUID leaves. The opt-in PE32+ build verifies
-the actual loader linkage. A signed guest boot of this profile remains
-unverified.
+the actual loader linkage. The signed guest controls are recorded below.
 
 The port takes the inventory from `86c1252d`, Intel identity checks from
 `c3e570d0`, and AMD and duplicate-location checks from `b667a81c`.
@@ -88,6 +87,53 @@ observer here uses the existing pre-exit trace path directly, so that
 chain is unnecessary. The historical Intel update backend, AMD payload
 parser, signed receipt changes and Q35 TPM test provisioner are outside
 this port.
+
+#### Signed Q35 firmware ABI verification
+
+Both loaders were built from `81045e2a926501f1f8dc450b22c0f33300abcf6b`
+using Oracle 5 `df75c16c97e310baa8accd9e056daa44cc2450c2`, x86-64
+UEFI release profile, and the same strict Secure Boot, TPM measurement,
+rollback and manifest gates. Both system releases verified with their
+separate throwaway roots and used identical signed kernel and service
+inputs. Each cold control used a fresh exclusive swtpm, a separate
+copy of the enrolled disposable OVMF variables, and a read-only ESP.
+The existing signed test-only TCG2 writer provisioned and read back
+each journal under the live measured PCR 7 policy before normal EFI entry.
+
+| Profile | Signed PE SHA-256 | Disk SHA-256 |
+| --- | --- | --- |
+| `package_boot_normal` | `9c4193ab312527b39d7804ac1ea87b8e3a30316f0f802cd8cef3cde52fadb3df` | `56fb8cc46ae16a00ab466261e8d17d06e5a87e6aecb0968bf15911cb40c80adf` |
+| `package_boot_normal_processor_census` | `89f0a23f2372d6d29c20eaa89e3251feb4d0f72249911a479196aacacb58fb0b` | `cb64b524b3a2a778bdbb8aedec2b170eb2acf44c662e576da192b84c27f501c6` |
+
+| CPU model | Normal profile | Opt-in profile |
+| --- | --- | --- |
+| `max` | No census line | `MRML: firmware processor census incomplete` |
+| `Skylake-Client-v1` | No census line | `MRML: firmware processor inventory observed` |
+
+QEMU model expansion reports `AuthenticAMD` family 0 for the generic
+`max` control, outside the Family 19h observer. Its incomplete status
+distinguishes a located firmware protocol from a complete verified
+inventory. The Intel control exercised the successful one-vCPU
+inventory branch. All four boots reached
+`MRML: final memory map; console ends at ExitBootServices`. Within each
+model, serial logs were byte-identical after removing the one opt-in
+line, and debug traces were byte-identical. Each admission boot made
+one normal release journal write and increment.
+
+Evidence is in `/tmp/mrml-census-81045e2.q2cQkO5b` on Arch WSL, with
+the second pair under `intel-control`. The normal serial SHA-256 on
+both models is `e7337bcfd2ec39fe8d34c45edb7fa89ac4d17d62e8d37ef0937b0b805548d2bf`.
+The opt-in SHA-256 is
+`232e2938a1be63418856d4ed8a5f70137294a2921a0a91b6eb3be2b47445db7f`
+on `max` and
+`cc10476e7cb8eaff13ad8c4c8d30886fa841ff6ab755bca6cea6fe9403dada9d`
+on Intel. The identical debug trace SHA-256 is
+`2e0fb6cd6aed847a4bcf964b1b8045e69d56fcaf9e62e5b4834218367457e7fe`.
+
+This establishes live PI MP Services and advisory output on these
+disposable one-vCPU controls through the final EFI memory map.
+Physical topology completeness, AP dispatch, per-CPU revision, native
+updates, and supervisor service launch were outside this test.
 
 ## CPU vulnerability state
 
