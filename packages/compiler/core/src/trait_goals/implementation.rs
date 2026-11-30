@@ -596,7 +596,7 @@ enum SourceTraitTypeShape {
     Array { element: TraitTypeId, length: u64 },
 }
 
-fn source_literal_array_type(name: &str) -> Option<(&str, u128)> {
+fn source_array_type_parts(name: &str) -> Option<(&str, &str)> {
     TypeRef {
         text: name,
         span: Span {
@@ -604,7 +604,7 @@ fn source_literal_array_type(name: &str) -> Option<(&str, u128)> {
             end: name.len(),
         },
     }
-    .literal_array_parts()
+    .array_type_parts()
 }
 
 fn source_tuple_type_fields(
@@ -2209,10 +2209,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
             return self.type_with_shape(SourceTraitTypeShape::Tuple(identity));
         }
         let canonical = self.canonical_type_name(name);
-        if let Some((element, length)) = source_literal_array_type(canonical.unwrap_or(name)) {
+        if let Some((element, length)) = source_array_type_parts(canonical.unwrap_or(name)) {
             let shape = SourceTraitTypeShape::Array {
                 element: self.get_type_at_depth(element, depth + 1)?.id,
-                length: u64::try_from(length).ok()?,
+                length: self.source_array_length(length)?,
             };
             return self.type_with_shape(shape);
         }
@@ -2542,7 +2542,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         }
         let canonical = self.canonical_type_name(source_type.text);
         if let Some((element, length)) =
-            source_literal_array_type(canonical.unwrap_or(source_type.text))
+            source_array_type_parts(canonical.unwrap_or(source_type.text))
         {
             return self.intern_array_type(source_type, element, length, traits, depth);
         }
@@ -2566,11 +2566,16 @@ impl<'source> SourceTraitImplementationTable<'source> {
         self.insert_type(name, source_type.span, None)
     }
 
+    fn source_array_length(&self, expression: &str) -> Option<u64> {
+        let length = crate::semantics::resolve_closed_array_length(expression, self.pointer_bits)?;
+        (length < (1u128 << self.pointer_bits)).then_some(length as u64)
+    }
+
     fn intern_array_type(
         &mut self,
         source_type: TypeRef<'source>,
         element: &'source str,
-        length: u128,
+        length: &'source str,
         traits: &SourceTraitDeclarationTable<'source>,
         depth: usize,
     ) -> Result<TraitTypeId, SourceTraitImplementationError> {
@@ -2578,9 +2583,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
             kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
             span: source_type.span,
         };
-        if length >= (1u128 << self.pointer_bits) {
-            return Err(error);
-        }
+        let length = self.source_array_length(length).ok_or(error)?;
         let element = self.intern_type_at_depth(
             TypeRef {
                 text: element,
@@ -2592,13 +2595,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if !self.type_is_sized(element) {
             return Err(error);
         }
-        self.intern_shape(
-            source_type,
-            SourceTraitTypeShape::Array {
-                element,
-                length: length as u64,
-            },
-        )
+        self.intern_shape(source_type, SourceTraitTypeShape::Array { element, length })
     }
 
     fn check_sized_trait_argument(
@@ -3038,7 +3035,7 @@ fn supported_source_trait_type(name: &str) -> bool {
     if crate::parser::is_unit_type(name)
         || crate::parser::flat_type_name(name).is_some()
         || source_tuple_type_fields(name).is_some()
-        || source_literal_array_type(name).is_some()
+        || source_array_type_parts(name).is_some()
     {
         return true;
     }
