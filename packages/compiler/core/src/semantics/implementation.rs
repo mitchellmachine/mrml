@@ -593,8 +593,12 @@ pub(crate) fn resolve_module_type_name<
         if let Some(shape) = crate::parser::fixed_array_type(name) {
             return Ok(ResolvedSourceType::Array { source: name, shape, alias_index });
         }
-        if let Some(pointee) = crate::parser::raw_pointer_pointee(name) {
-            return Ok(ResolvedSourceType::RawPointer { source: name, pointee, alias_index });
+        if let Some(pointer) = crate::parser::raw_pointer_type(name) {
+            return Ok(ResolvedSourceType::RawPointer {
+                source: name,
+                pointee: pointer.pointee,
+                alias_index,
+            });
         }
         if let Some(reference) = crate::parser::reference_type(name) {
             return Ok(ResolvedSourceType::Reference {

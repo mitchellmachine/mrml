@@ -379,6 +379,25 @@ mod tests {
     }
 
     #[test]
+    fn raw_pointer_trait_identity_preserves_mutability_and_pointee() {
+        let source = concat!(
+            "type Byte = u8; type Ptr = *const Byte; trait Gate { type Item; } ",
+            "impl Gate for Ptr { type Item = *const [u8]; } ",
+            "impl Gate for *mut u8 { type Item = (); } ",
+            "fn check() where *const u8: Gate<Item = *const [u8]>, ",
+            "*mut Byte: Gate<Item = ()> {}",
+        );
+        let module = Parser::new(source).parse_module::<6, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+        let pointer = implementations.get_type("Ptr").unwrap().id;
+        assert_eq!(pointer, implementations.get_type("*const u8").unwrap().id);
+        assert_ne!(pointer, implementations.get_type("*mut u8").unwrap().id);
+    }
+
+    #[test]
     fn static_reference_trait_identity_preserves_mutability_and_referent() {
         let source = concat!(
             "type Text = str; type Shared = &'static Text; trait Gate { type Item; } ",
