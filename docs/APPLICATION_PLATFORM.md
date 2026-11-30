@@ -382,6 +382,14 @@ and the final screen. The nested-KVM-only transport sends no controller
 commands and gives the guest no keyboard ports. There is no physical input,
 mouse support or general keymap in this boot profile.
 
+The opt-in Linux test ``live_ps2_broker_reaches_clishell_and_scanout``
+uses QEMU i8042 with a verified translated command byte and KVM for the
+two signed guest images. Build ``org.mrml.service.input-ps2-broker`` and
+``org.mrml.service.desktop`` with ``mrml build <package> --target native
+--release``. Set ``MRML_PS2_BROKER_GUEST_PROBE`` and
+``MRML_DESKTOP_GUEST_PROBE`` to the corresponding release guest EFI files.
+No physical controller registers or firmware keyboard input are used.
+
 The external USB boot-keyboard decoder now tracks validated report edges.
 It waits for an all-released report after attach, a gap, or a malformed
 report and suppresses repeated reports and unordered ordinary-key chords.

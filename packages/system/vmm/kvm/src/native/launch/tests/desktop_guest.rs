@@ -13,16 +13,22 @@ const VIRTUAL: u64 = 0xffff_8001_400f_0000;
 #[test]
 #[ignore = "requires KVM and a release desktop guest diagnostic image"]
 fn live_desktop_guest_handles_seat_events_and_withdraws_mailbox() {
-    run_live_desktop_guest(false);
+    run_live_desktop_guest(false, false);
 }
 
 #[test]
 #[ignore = "requires KVM, QEMU and all three release USB and desktop guest diagnostics"]
 fn live_usb_keyboard_reaches_desktop_microvm_and_scanout() {
-    run_live_desktop_guest(true);
+    run_live_desktop_guest(true, false);
 }
 
-fn run_live_desktop_guest(usb_keyboard: bool) {
+#[test]
+#[ignore = "requires KVM, QEMU and signed PS/2 broker and desktop diagnostics"]
+fn live_ps2_broker_reaches_clishell_and_scanout() {
+    run_live_desktop_guest(false, true);
+}
+
+fn run_live_desktop_guest(usb_keyboard: bool, ps2_keyboard: bool) {
     let path = mrml_runtime::environment_variable("MRML_DESKTOP_GUEST_PROBE")
         .expect("set MRML_DESKTOP_GUEST_PROBE to the built release EFI diagnostic");
     let image = mrml_runtime::read_file_bounded(path.as_str(), 1024 * 1024).unwrap();
@@ -137,6 +143,37 @@ fn run_live_desktop_guest(usb_keyboard: bool) {
         page.read_second(&mut packet).unwrap();
         packet
     };
+    if ps2_keyboard {
+        let events = super::ps2_broker::capture(&system, &b);
+        for (index, [scan, extended, pressed]) in events.into_iter().enumerate() {
+            let reply = step(11, [scan, extended, pressed, 0]);
+            assert_eq!(reply[0], 0x51);
+            if index < 2 {
+                assert_eq!(reply[1] & 1, 0, "unfocused typing must not open CLISHELL");
+                assert_eq!(reply[12..16], 0u32.to_le_bytes());
+            }
+        }
+        let packed = step(9, [0; 4]);
+        assert_eq!(packed[0], 0x51);
+        assert_eq!(packed[1] & 1, 1);
+        assert_eq!(packed[8..12], u32::from('i').to_le_bytes());
+        assert_eq!(packed[12..16], 8u32.to_le_bytes());
+        let bytes = usize::from(u16::from_le_bytes(packed[24..26].try_into().unwrap()));
+        let mut frame = mrml_runtime::Vector::with_capacity(raster::FRAME_BYTES).unwrap();
+        frame.resize(raster::FRAME_BYTES, 0);
+        boot_frame::decode(&packed[32..32 + bytes], &mut frame).unwrap();
+        let pixel = |x: usize, y: usize| &frame[y * raster::ROW_BYTES + x * 4..][..4];
+        assert_eq!(pixel(11, 27), &[248, 234, 214, 0]); // H
+        assert_eq!(pixel(18, 27), &[248, 234, 214, 0]); // I
+        admission.retire(route.domain()).unwrap();
+        page.retire()
+            .unwrap_or_else(|(error, _)| panic!("PS/2 desktop retirement: {error:?}"));
+        assert_eq!(
+            first.page_walk(VIRTUAL).unwrap().physical_address(VIRTUAL),
+            None
+        );
+        return;
+    }
     // Tap opens the terminal without a cursor; input still lives in the guest.
     assert_eq!(step(5, [150, 0, 15, 0])[..2], [0x51, 4]);
     let tap = step(6, [150, 0, 15, 0]);
