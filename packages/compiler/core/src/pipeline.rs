@@ -523,7 +523,7 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodImplementationSignature,
                 ..
-            }) => "method implementations currently require a concrete impl and a signature in the supported type subset",
+            }) => "this method signature uses a type outside the supported implementation subset",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedMethodImplementationBound,
                 ..
@@ -532,6 +532,10 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsizedTraitMethodReceiver,
                 ..
             }) => "this concrete receiver type cannot satisfy the method's Sized bound",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsizedByValueMethodReceiver,
+                ..
+            }) => "a method body that takes self by value requires a Sized receiver",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodParameter,
                 ..

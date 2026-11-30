@@ -1773,7 +1773,7 @@ pub(crate) fn reference_type(text: &str) -> Option<ReferenceType<'_>> {
     Some(reference)
 }
 
-fn reference_type_parts(text: &str) -> Option<(ReferenceType<'_>, Option<Token<'_>>)> {
+pub(crate) fn reference_type_parts(text: &str) -> Option<(ReferenceType<'_>, Option<Token<'_>>)> {
     let mut tokens = Lexer::new(text);
     let reference = tokens.next_token().ok()??;
     if reference.text == "&&" {
