@@ -649,6 +649,10 @@ impl Endpoint {
         }
     }
 
+    pub(crate) const fn object(&self) -> ObjectId {
+        self.object
+    }
+
     pub fn authorize_send<const N: usize>(
         &mut self,
         sender_space: &CapabilitySpace<N>,
