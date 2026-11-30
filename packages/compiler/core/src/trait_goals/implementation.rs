@@ -19,6 +19,7 @@ pub const MAX_COINDUCTIVE_TRAITS: usize = 64;
 pub const MAX_SOURCE_TRAIT_DECLARATIONS: usize = 64;
 const MAX_SOURCE_TRAIT_IMPORTS: usize = 64;
 pub const MAX_SOURCE_TRAIT_TYPES: usize = 64;
+const _: () = assert!(MAX_SOURCE_TRAIT_TYPES <= u64::BITS as usize);
 pub const MAX_SOURCE_ASSOCIATED_TYPES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -594,6 +595,18 @@ type TupleTraitFields = [Option<TraitTypeId>; crate::expression::MAX_TUPLE_ELEME
 enum SourceTraitTypeShape {
     Tuple(TupleTraitFields),
     Array { element: TraitTypeId, length: u64 },
+    Slice { element: TraitTypeId },
+    StaticReference { pointee: TraitTypeId, mutable: bool },
+    RawPointer { pointee: TraitTypeId, mutable: bool },
+}
+
+fn source_raw_pointer_type(name: &str) -> Option<crate::parser::RawPointerType<'_>> {
+    crate::parser::raw_pointer_type(crate::parser::ungrouped_type(name))
+}
+
+fn source_static_reference_type(name: &str) -> Option<crate::parser::ReferenceType<'_>> {
+    crate::parser::reference_type(crate::parser::ungrouped_type(name))
+        .filter(|reference| reference.has_static_lifetime)
 }
 
 fn source_array_type_parts(name: &str) -> Option<(&str, &str)> {
@@ -605,19 +618,6 @@ fn source_array_type_parts(name: &str) -> Option<(&str, &str)> {
         },
     }
     .array_type_parts()
-}
-
-fn source_tuple_type_fields(
-    name: &str,
-) -> Option<[Option<TypeRef<'_>>; crate::expression::MAX_TUPLE_ELEMENTS]> {
-    TypeRef {
-        text: name,
-        span: Span {
-            start: 0,
-            end: name.len(),
-        },
-    }
-    .tuple_type_fields()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -633,6 +633,7 @@ pub enum SourceTraitImplementationErrorKind {
     UnsupportedSelfType,
     TraitUsedAsConcreteType,
     UnsizedTupleField,
+    UnsizedSliceElement,
     UnsizedAssociatedType,
     UnsizedTraitArgument,
     TooManyTypes,
@@ -1064,6 +1065,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
             })?;
             implementation_count += 1;
         }
+        let unsized_types = table
+            .types()
+            .iter()
+            .flatten()
+            .filter(|ty| !table.type_is_sized(ty.id))
+            .fold(0u64, |mask, ty| mask | (1u64 << ty.id.get()));
         let mut generic_implementation_count = 0u32;
         let mut explicit_implementation_predicates = [(0, 0); MAX_GENERIC_TRAIT_IMPLEMENTATIONS];
         for item in module.items().iter().flatten() {
@@ -1162,6 +1169,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         kind: SourceTraitImplementationErrorKind::Goal(kind),
                         span: implementation.trait_name_span,
                     })?;
+            clause.unsized_parameter_types = unsized_types;
             let lower_predicate_type = |source| {
                 let source = implementation_context_type(source, implementation);
                 source_bound_type(source, implementation, &table)
@@ -2206,20 +2214,38 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if depth == MAX_SOURCE_TRAIT_TYPES {
             return None;
         }
-        if let Some(fields) = source_tuple_type_fields(name) {
+        let canonical = self.canonical_type_name(name);
+        if let Some(fields) = crate::parser::tuple_type_fields(canonical.unwrap_or(name)) {
             let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
             for (index, field) in fields.into_iter().flatten().enumerate() {
                 identity[index] = Some(self.get_type_at_depth(field.text, depth + 1)?.id);
             }
             return self.type_with_shape(SourceTraitTypeShape::Tuple(identity));
         }
-        let canonical = self.canonical_type_name(name);
         if let Some((element, length)) = source_array_type_parts(canonical.unwrap_or(name)) {
             let shape = SourceTraitTypeShape::Array {
                 element: self.get_type_at_depth(element, depth + 1)?.id,
                 length: self.source_array_length(length)?,
             };
             return self.type_with_shape(shape);
+        }
+        if let Some(element) = crate::parser::slice_type(canonical.unwrap_or(name)) {
+            let element = self.get_type_at_depth(element, depth + 1)?.id;
+            return self.type_with_shape(SourceTraitTypeShape::Slice { element });
+        }
+        if let Some(reference) = source_static_reference_type(canonical.unwrap_or(name)) {
+            let pointee = self.get_type_at_depth(reference.pointee, depth + 1)?.id;
+            return self.type_with_shape(SourceTraitTypeShape::StaticReference {
+                pointee,
+                mutable: reference.mutable,
+            });
+        }
+        if let Some(pointer) = source_raw_pointer_type(canonical.unwrap_or(name)) {
+            let pointee = self.get_type_at_depth(pointer.pointee, depth + 1)?.id;
+            return self.type_with_shape(SourceTraitTypeShape::RawPointer {
+                pointee,
+                mutable: pointer.mutable,
+            });
         }
         self.interned_type(canonical?)
     }
@@ -2523,23 +2549,36 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 span: source_type.span,
             });
         }
-        if let Some(fields) = source_type.tuple_type_fields() {
+        let canonical = self.canonical_type_name(source_type.text);
+        if let Some(fields) = source_type
+            .tuple_type_fields()
+            .or_else(|| canonical.and_then(crate::parser::tuple_type_fields))
+        {
             let mut identity = [None; crate::expression::MAX_TUPLE_ELEMENTS];
             let field_count = fields.iter().flatten().count();
             for (index, field) in fields.into_iter().flatten().enumerate() {
-                let ty =
-                    self.intern_type_at_depth(field, traits, resolve_module_length, depth + 1)?;
+                let ty = self
+                    .intern_type_at_depth(field, traits, resolve_module_length, depth + 1)
+                    .map_err(|mut error| {
+                        if canonical.is_some() {
+                            error.span = source_type.span;
+                        }
+                        error
+                    })?;
                 if index + 1 < field_count && !self.type_is_sized(ty) {
                     return Err(SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::UnsizedTupleField,
-                        span: field.span,
+                        span: if canonical.is_some() {
+                            source_type.span
+                        } else {
+                            field.span
+                        },
                     });
                 }
                 identity[index] = Some(ty);
             }
             return self.intern_shape(source_type, SourceTraitTypeShape::Tuple(identity));
         }
-        let canonical = self.canonical_type_name(source_type.text);
         if let Some((element, length)) =
             source_array_type_parts(canonical.unwrap_or(source_type.text))
         {
@@ -2550,6 +2589,60 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 traits,
                 resolve_module_length,
                 depth,
+            );
+        }
+        if let Some(element) = crate::parser::slice_type(canonical.unwrap_or(source_type.text)) {
+            let element = self.intern_type_at_depth(
+                TypeRef {
+                    text: element,
+                    span: source_type.span,
+                },
+                traits,
+                resolve_module_length,
+                depth + 1,
+            )?;
+            self.check_sized_type(
+                BoundTraitGoalType::Concrete(element),
+                source_type.span,
+                SourceTraitImplementationErrorKind::UnsizedSliceElement,
+            )?;
+            return self.intern_shape(source_type, SourceTraitTypeShape::Slice { element });
+        }
+        if let Some(reference) = source_static_reference_type(canonical.unwrap_or(source_type.text))
+        {
+            let pointee = self.intern_type_at_depth(
+                TypeRef {
+                    text: reference.pointee,
+                    span: source_type.span,
+                },
+                traits,
+                resolve_module_length,
+                depth + 1,
+            )?;
+            return self.intern_shape(
+                source_type,
+                SourceTraitTypeShape::StaticReference {
+                    pointee,
+                    mutable: reference.mutable,
+                },
+            );
+        }
+        if let Some(pointer) = source_raw_pointer_type(canonical.unwrap_or(source_type.text)) {
+            let pointee = self.intern_type_at_depth(
+                TypeRef {
+                    text: pointer.pointee,
+                    span: source_type.span,
+                },
+                traits,
+                resolve_module_length,
+                depth + 1,
+            )?;
+            return self.intern_shape(
+                source_type,
+                SourceTraitTypeShape::RawPointer {
+                    pointee,
+                    mutable: pointer.mutable,
+                },
             );
         }
         if crate::parser::flat_type_name(source_type.text)
@@ -2680,7 +2773,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 .iter()
                 .flatten()
                 .all(|field| self.type_is_sized(*field)),
-            Some(SourceTraitTypeShape::Array { .. }) => true,
+            Some(
+                SourceTraitTypeShape::Array { .. }
+                | SourceTraitTypeShape::StaticReference { .. }
+                | SourceTraitTypeShape::RawPointer { .. },
+            ) => true,
+            Some(SourceTraitTypeShape::Slice { .. }) => false,
             None => self.types[index].is_some_and(|ty| ty.name != "str"),
         }
     }
@@ -3071,8 +3169,11 @@ fn supported_source_trait_type(name: &str) -> bool {
     }
     if crate::parser::is_unit_type(name)
         || crate::parser::flat_type_name(name).is_some()
-        || source_tuple_type_fields(name).is_some()
+        || crate::parser::tuple_type_fields(name).is_some()
         || source_array_type_parts(name).is_some()
+        || crate::parser::slice_type(name).is_some()
+        || source_static_reference_type(name).is_some()
+        || source_raw_pointer_type(name).is_some()
     {
         return true;
     }
@@ -3873,6 +3974,7 @@ pub enum TraitWhereClauseElaboration {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TraitWhereClause {
     parameter_count: usize,
+    unsized_parameter_types: u64,
     pub consequence: BoundImplementedTraitGoal,
     premises: [Option<BoundImplementedTraitGoal>; MAX_TRAIT_PREDICATES],
     premise_count: usize,
@@ -3891,6 +3993,7 @@ impl TraitWhereClause {
         validate_bound_goal(consequence, parameter_count)?;
         Ok(Self {
             parameter_count,
+            unsized_parameter_types: 0,
             consequence,
             premises: [None; MAX_TRAIT_PREDICATES],
             premise_count: 0,
@@ -4021,43 +4124,12 @@ impl TraitWhereClause {
         consequence: ImplementedTraitGoal,
     ) -> Result<TraitWhereClauseElaboration, TraitGoalError> {
         validate_concrete_goal(consequence)?;
-        if self.consequence.trait_id != consequence.trait_id
-            || self.consequence.argument_count != consequence.argument_count
-        {
-            return Ok(TraitWhereClauseElaboration::NoSolution);
-        }
-        let mut bindings = [None; MAX_TRAIT_GENERIC_PARAMETERS];
-        if !bound_type_matches_concrete(
-            self.consequence.self_type,
-            concrete_goal_type(consequence.self_type)?,
-            &mut bindings,
-        ) {
-            return Ok(TraitWhereClauseElaboration::NoSolution);
-        }
-        for (bound, concrete) in self
-            .consequence
-            .arguments()
-            .iter()
-            .zip(consequence.arguments())
-        {
-            let bound = bound.as_ref().copied().ok_or(TraitGoalError::InvalidGoal)?;
-            let concrete = concrete
-                .as_ref()
-                .copied()
-                .ok_or(TraitGoalError::InvalidGoal)?;
-            if !bound_type_matches_concrete(bound, concrete_goal_type(concrete)?, &mut bindings) {
-                return Ok(TraitWhereClauseElaboration::NoSolution);
-            }
-        }
-        let mut arguments = [TraitTypeId::new(0); MAX_TRAIT_GENERIC_PARAMETERS];
-        for (index, binding) in bindings[..self.parameter_count].iter().enumerate() {
-            let Some(binding) = binding else {
-                return Ok(TraitWhereClauseElaboration::Ambiguous);
-            };
-            arguments[index] = *binding;
-        }
-        self.instantiate(&arguments[..self.parameter_count])
-            .map(TraitWhereClauseElaboration::Unique)
+        self.elaborate_rigid(consequence)
+    }
+
+    fn allows_parameter_type(&self, ty: TraitTypeId) -> bool {
+        1u64.checked_shl(ty.get())
+            .is_none_or(|bit| self.unsized_parameter_types & bit == 0)
     }
 
     fn rigid_bindings(
@@ -4093,6 +4165,11 @@ impl TraitWhereClause {
                 return Ok(None);
             }
         }
+        if bindings.iter().flatten().any(|binding| {
+            matches!(*binding, TraitGoalType::Concrete(ty) if !self.allows_parameter_type(ty))
+        }) {
+            return Ok(None);
+        }
         Ok(Some(bindings))
     }
 
@@ -4100,32 +4177,9 @@ impl TraitWhereClause {
         self,
         consequence: ImplementedTraitGoal,
     ) -> Result<TraitWhereClauseElaboration, TraitGoalError> {
-        validate_rigid_goal(consequence)?;
-        if self.consequence.trait_id != consequence.trait_id
-            || self.consequence.argument_count != consequence.argument_count
-        {
+        let Some(bindings) = self.rigid_bindings(consequence)? else {
             return Ok(TraitWhereClauseElaboration::NoSolution);
-        }
-        let mut bindings = [None; MAX_TRAIT_GENERIC_PARAMETERS];
-        if !bound_type_matches_rigid(
-            self.consequence.self_type,
-            rigid_goal_type(consequence.self_type)?,
-            &mut bindings,
-        ) {
-            return Ok(TraitWhereClauseElaboration::NoSolution);
-        }
-        for (bound, rigid) in self
-            .consequence
-            .arguments()
-            .iter()
-            .zip(consequence.arguments())
-        {
-            let bound = bound.as_ref().copied().ok_or(TraitGoalError::InvalidGoal)?;
-            let rigid = rigid.as_ref().copied().ok_or(TraitGoalError::InvalidGoal)?;
-            if !bound_type_matches_rigid(bound, rigid_goal_type(rigid)?, &mut bindings) {
-                return Ok(TraitWhereClauseElaboration::NoSolution);
-            }
-        }
+        };
         let mut arguments =
             [TraitGoalType::Concrete(TraitTypeId::new(0)); MAX_TRAIT_GENERIC_PARAMETERS];
         for (index, binding) in bindings[..self.parameter_count].iter().enumerate() {
@@ -4499,6 +4553,9 @@ fn match_generic_existential_head(
     {
         let root = unifier.root(index);
         *argument = if let Some(concrete) = unifier.concrete[root] {
+            if !implementation.allows_parameter_type(concrete) {
+                return Ok(GenericExistentialHeadMatch::NoSolution);
+            }
             TraitGoalType::Concrete(concrete)
         } else if let Some(variable) = existential_root_representative(unifier, root, query) {
             TraitGoalType::InferenceVariable(variable)
@@ -4644,13 +4701,25 @@ pub fn generic_trait_implementation_heads_overlap(
     if !unifier.unify(left.consequence.self_type, right.consequence.self_type) {
         return false;
     }
-    left.consequence
+    if !left
+        .consequence
         .arguments()
         .iter()
         .zip(right.consequence.arguments())
         .all(|(left, right)| {
             left.zip(*right)
                 .is_some_and(|(left, right)| unifier.unify(left, right))
+        })
+    {
+        return false;
+    }
+    [(0, left), (MAX_TRAIT_GENERIC_PARAMETERS, right)]
+        .into_iter()
+        .all(|(offset, clause)| {
+            (0..clause.parameter_count).all(|parameter| {
+                unifier.concrete[unifier.root(offset + parameter)]
+                    .is_none_or(|ty| clause.allows_parameter_type(ty))
+            })
         })
 }
 
@@ -4681,6 +4750,10 @@ pub fn generic_trait_implementation_overlaps_exact(
                 bound_type_matches_exact(generic, exact, &mut bindings)
             })
         })
+        && bindings
+            .into_iter()
+            .flatten()
+            .all(|ty| generic.allows_parameter_type(ty))
 }
 
 fn bound_type_matches_exact(
@@ -6659,28 +6732,6 @@ fn concrete_goal_type(ty: TraitGoalType) -> Result<TraitTypeId, TraitGoalError> 
         TraitGoalType::Concrete(ty) => Ok(ty),
         TraitGoalType::InferenceVariable(_) | TraitGoalType::Placeholder(_) => {
             Err(TraitGoalError::NonConcreteClauseQuery)
-        }
-    }
-}
-
-fn bound_type_matches_concrete(
-    bound: BoundTraitGoalType,
-    concrete: TraitTypeId,
-    bindings: &mut [Option<TraitTypeId>; MAX_TRAIT_GENERIC_PARAMETERS],
-) -> bool {
-    match bound {
-        BoundTraitGoalType::Concrete(bound) => bound == concrete,
-        BoundTraitGoalType::Parameter(parameter) => {
-            let Some(binding) = bindings.get_mut(parameter.get() as usize) else {
-                return false;
-            };
-            match *binding {
-                Some(bound) => bound == concrete,
-                None => {
-                    *binding = Some(concrete);
-                    true
-                }
-            }
         }
     }
 }
