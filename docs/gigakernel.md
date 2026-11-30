@@ -1083,3 +1083,30 @@ the VM incarnation, registration generations in both address spaces, exact
 backing range, permissions and absence of writable aliases. Firmware, SMM
 and device-writer exclusion must survive the entire interval. A new VM's
 observation page cannot authorize that transition or a supervisor start.
+
+#### Enrolled KVM entry control and descriptor identity
+
+At public base b3b3965333bc070d0a95bbb59577d73e1445097d the enrolled
+native fixture and the endpoint-bearing test kernel are distinct images.
+For the enrolled fixture, the SHA-256 of the media is
+c78bc26801e1361c4dd02f57f6d97b27fd34a928ba83fe2ebf7e4360c82d6227.
+Its recorded PCR4 EFI application measurement is
+6ac37ec230500ca5fa13e9eed9dae660c84458720b9ac3a4fb59294ece7ad8c5.
+The release manifest file has SHA3-512
+0f4cf8708572ce5823a586db864ef70229b28097ae2ce2f19880f503edf88f97760e3657b760610bc4d00f27c1364a572d4e54db68ae8f5e8c2bb28c32d8e59e.
+The retained kernel PE occurs exactly once inside the signed kernel artifact;
+its SHA-256 is a25f0024ac6a4702527446756a2b77e7269f6351c4238528e996f29441293f66.
+The PE section headers contain neither .mrmlidt nor .idtpage.
+
+The archived enrolled run reached the relocated trampoline and the verified
+PUSH R14 debug exit, with 34 replayed events, 12 protected kernel text pages,
+and six unchanged remapper frames. Those six frames belong to the remapper.
+The stop was terminal; the trace supplies no IDT frame or two-bank slot
+custody for that frame. The endpoint-bearing PE has SHA-256
+140971357eea7f81dab2adce215ba6abae532d9a21ef22e207b4c7ad670b7ffa
+and contains both descriptor sections. Its layout cannot identify the IDT of
+the enrolled PE. Public main also lacks the measured loader stop dispatcher.
+A positive comparison requires an enrolled release bound to an independently
+verified descriptor layout and a live monitor that borrows the corresponding
+two-bank backing through that same stopped execution. No open or close request
+is needed to establish this read-only observation.
