@@ -280,7 +280,7 @@ impl CompileError {
                 "use a named method parameter with mut"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitDefaultBody) => {
-                "supported method bodies can end in unit, a scalar literal, a named parameter, or the receiver, including an explicit return"
+                "supported method bodies can return unit, a scalar literal, a named input, or a supported `!` or `-` expression"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateDefaultMethodParameter) => {
                 "this parameter name is already bound in the method"
@@ -611,6 +611,22 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitMethodScalarLiteralResultMismatch,
                 ..
             }) => "this Boolean or character literal's type differs from the method's result type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodNotInput,
+                ..
+            }) => "this method `!` operand needs a by-value Boolean or primitive integer input",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodNegateInput,
+                ..
+            }) => "this method `-` operand needs a by-value signed primitive integer input",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::UnsupportedTraitMethodEqualityInputs,
+                ..
+            }) => "this method comparison needs matching by-value unit or primitive scalar inputs",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitMethodEqualityRequiresBooleanResult,
+                ..
+            }) => "this method comparison produces a bool",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::UnsupportedMethodLocalType,
                 ..

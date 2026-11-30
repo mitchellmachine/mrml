@@ -2683,6 +2683,99 @@ mod tests {
     }
 
     #[test]
+    fn method_input_not_preserves_primitive_operand_types() {
+        let source = concat!(
+            "trait Flip { fn select(value: bool) -> bool { if !value { true } else { false } } ",
+            "fn invert(value: u8) -> u8 { let result: u8 = !value; result } } ",
+            "impl Flip for u8 {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for (source, kind) in [
+            (
+                source.replace("fn invert(value: u8)", "fn invert(value: char)"),
+                SourceTraitImplementationErrorKind::UnsupportedTraitMethodNotInput,
+            ),
+            (
+                source.replace("fn invert(value: u8)", "fn invert(value: u16)"),
+                SourceTraitImplementationErrorKind::MethodLocalInitializerTypeMismatch,
+            ),
+        ] {
+            let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], "!value");
+        }
+    }
+
+    #[test]
+    fn method_signed_input_negation_preserves_the_operand_type() {
+        let source = concat!(
+            "type Count = i16; ",
+            "trait Change { fn flip(value: Count) -> i16 { let result: i16 = -value; result } ",
+            "fn minimum() -> i8 { -128 } } impl Change for u8 {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for (source, kind, spelling) in [
+            (
+                source.replace("type Count = i16", "type Count = u16"),
+                SourceTraitImplementationErrorKind::UnsupportedTraitMethodNegateInput,
+                "-value",
+            ),
+            (
+                source.replace("let result: i16", "let result: i32"),
+                SourceTraitImplementationErrorKind::MethodLocalInitializerTypeMismatch,
+                "-value",
+            ),
+            (
+                source.replace("-128", "-129"),
+                SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral,
+                "-129",
+            ),
+        ] {
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
+    fn method_equality_checks_both_input_types_and_the_boolean_result() {
+        let source = concat!(
+            "trait Match { fn same(left: u8, right: u8) -> bool { ",
+            "let result: bool = left != right; result } } impl Match for u8 {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for (source, kind) in [
+            (
+                source.replace("right: u8", "right: u16"),
+                SourceTraitImplementationErrorKind::UnsupportedTraitMethodEqualityInputs,
+            ),
+            (
+                source.replace("let result: bool", "let result: u8"),
+                SourceTraitImplementationErrorKind::TraitMethodEqualityRequiresBooleanResult,
+            ),
+        ] {
+            let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], "left != right");
+        }
+    }
+
+    #[test]
     fn a_checked_method_local_requires_a_direct_return() {
         let source = "trait Echo { fn read() -> u8 { let result = 42; return 0; } }";
         let error = Parser::new(source).parse_module::<1, 1>().unwrap_err();

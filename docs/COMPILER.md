@@ -243,6 +243,14 @@ A qualifier selects the exact trait instance, including its arguments.
 Implementations can omit default methods and must supply required
 methods. Supported method values can appear as tail expressions or in
 a terminal `return`, with parentheses up to the parser's nesting limit.
+A single prefix `!` on a by-value Boolean or primitive integer input
+preserves the input type. It is also supported as a method condition
+when the input type is Boolean or as a supported local initializer.
+A single prefix `-` on a by-value signed primitive integer input also
+preserves the input type. Signed integer literal bounds remain checked.
+A single `==` or `!=` between two by-value inputs of the same unit,
+Boolean, character, primitive integer, or floating-point type produces a
+Boolean value.
 A bare `return` requires a unit result. A terminal `if` may have a Boolean
 literal or input as its condition and arms with supported tail values
 or empty bodies. The compiler checks each arm against the method result

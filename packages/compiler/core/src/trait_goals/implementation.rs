@@ -1,7 +1,7 @@
 use crate::parser::{
     MAX_TRAIT_METHOD_PARAMETERS, SizedMarkerPath, SizedMarkerScopes, TraitAssociatedConstant,
     TraitMethodBody, TraitMethodBodyInput, TraitMethodReceiver, TraitMethodSignature,
-    TraitMethodValue, core_primitive_path, reference_type_parts,
+    TraitMethodUnaryOp, TraitMethodValue, core_primitive_path, reference_type_parts,
     trait_object_pointee_has_ambiguous_bounds, trait_object_type,
 };
 use crate::{
@@ -1152,6 +1152,10 @@ pub enum SourceTraitImplementationErrorKind {
     InvalidIntegerDefaultMethodLiteral,
     InvalidTraitMethodScalarLiteral,
     TraitMethodScalarLiteralResultMismatch,
+    UnsupportedTraitMethodNotInput,
+    UnsupportedTraitMethodNegateInput,
+    UnsupportedTraitMethodEqualityInputs,
+    TraitMethodEqualityRequiresBooleanResult,
     TraitMethodParameterResultMismatch,
     NonBooleanMethodCondition,
     MissingMethodConditionalElse,
@@ -3619,7 +3623,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         method: &TraitMethodSignature<'source>,
         value: TraitMethodValue<'source>,
         result: Option<SourceMethodResult<'source>>,
-        type_of: impl FnOnce(
+        type_of: impl Fn(
             TypeRef<'source>,
         ) -> Result<
             Option<SourceMethodBodyType<'source>>,
@@ -3680,9 +3684,53 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     });
                 }
             }
-            TraitMethodValue::Input { source, span } => {
+            TraitMethodValue::InputEquality {
+                left, right, span, ..
+            } => {
+                let (left, _) = Self::check_method_body_input(method, left, span, &type_of)?;
+                let (right, _) = Self::check_method_body_input(method, right, span, type_of)?;
+                if left != right
+                    || !matches!(
+                        left,
+                        SourceMethodType::Value(SourceMethodBodyType::Concrete(name))
+                            if is_simple_method_value_type(name)
+                    )
+                {
+                    return Err(SourceTraitImplementationError {
+                        kind:
+                            SourceTraitImplementationErrorKind::UnsupportedTraitMethodEqualityInputs,
+                        span,
+                    });
+                }
+                if concrete_result != Some("bool") {
+                    return Err(SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::TraitMethodEqualityRequiresBooleanResult,
+                        span,
+                    });
+                }
+            }
+            TraitMethodValue::Input { source, span }
+            | TraitMethodValue::UnaryInput { source, span, .. } => {
                 let (source_type, lifetime_bit) =
                     Self::check_method_body_input(method, source, span, type_of)?;
+                if let TraitMethodValue::UnaryInput { operator, .. } = value {
+                    let name = match source_type {
+                        SourceMethodType::Value(SourceMethodBodyType::Concrete(name)) => Some(name),
+                        _ => None,
+                    };
+                    let integer = name.and_then(crate::IntegerType::from_name);
+                    let error = match operator {
+                        TraitMethodUnaryOp::Not if name != Some("bool") && integer.is_none() =>
+                            Some(SourceTraitImplementationErrorKind::UnsupportedTraitMethodNotInput),
+                        TraitMethodUnaryOp::Negate
+                            if !integer.is_some_and(crate::IntegerType::is_signed) =>
+                            Some(SourceTraitImplementationErrorKind::UnsupportedTraitMethodNegateInput),
+                        _ => None,
+                    };
+                    if let Some(kind) = error {
+                        return Err(SourceTraitImplementationError { kind, span });
+                    }
+                }
                 if !result.is_some_and(|result| {
                     result.accepts_returned_input(source_type, lifetime_bit, &self.type_shapes)
                 }) {
