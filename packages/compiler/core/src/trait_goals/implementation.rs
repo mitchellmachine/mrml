@@ -1,7 +1,8 @@
 use crate::parser::{
     MAX_TRAIT_METHOD_PARAMETERS, SizedMarkerPath, SizedMarkerScopes, TraitAssociatedConstant,
-    TraitMethodBodyInput, TraitMethodReceiver, TraitMethodSignature, core_primitive_path,
-    reference_type_parts, trait_object_pointee_has_ambiguous_bounds, trait_object_type,
+    TraitMethodBody, TraitMethodBodyInput, TraitMethodReceiver, TraitMethodSignature,
+    TraitMethodValue, core_primitive_path, reference_type_parts,
+    trait_object_pointee_has_ambiguous_bounds, trait_object_type,
 };
 use crate::{
     Function, FunctionWherePredicate, Item, MAX_FUNCTION_WHERE_PREDICATES,
@@ -1152,6 +1153,7 @@ pub enum SourceTraitImplementationErrorKind {
     InvalidTraitMethodScalarLiteral,
     TraitMethodScalarLiteralResultMismatch,
     TraitMethodParameterResultMismatch,
+    NonBooleanMethodCondition,
     UnsizedTraitMethodParameter,
     WrongTraitObjectArgumentCount,
     MissingSelfDependentTraitObjectArgument,
@@ -1465,6 +1467,17 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         }
                     }
                     if implementation.generic_parameter_count() == 0 {
+                        for constant in implementation.associated_constants().iter().flatten() {
+                            if let Some(SourceMethodProjection::Qualified(projection)) =
+                                source_method_projection(constant.ty)
+                            {
+                                for argument in projection.trait_arguments().iter().flatten() {
+                                    let argument =
+                                        implementation_context_type(*argument, implementation);
+                                    intern_type(&mut table, argument)?;
+                                }
+                            }
+                        }
                         for method in implementation.methods().iter().flatten() {
                             for ty in method.parameter_types().iter().flatten().copied() {
                                 if reference_type_parts(ty.text).is_none() {
@@ -1641,6 +1654,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
                                         intern_method_type(ty)?;
                                     }
                                 }
+                            }
+                        }
+                    }
+                    for constant in declaration.associated_constants().iter().flatten() {
+                        if let Some(SourceMethodProjection::Qualified(projection)) =
+                            source_method_projection(constant.ty)
+                        {
+                            for argument in projection.trait_arguments().iter().flatten() {
+                                intern_method_type(*argument)?;
                             }
                         }
                     }
@@ -2976,13 +2998,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 span: implementation.trait_name_span,
             }
         })?;
-        self.check_implementation_constants(
-            source,
-            implementation,
-            owner.arguments(),
-            concrete_owner,
-            traits,
-        )?;
+        self.check_implementation_constants(source, implementation, owner, concrete_owner, traits)?;
         for method in implementation.methods().iter().flatten() {
             let error = |kind| SourceTraitImplementationError {
                 kind,
@@ -3406,6 +3422,39 @@ impl<'source> SourceTraitImplementationTable<'source> {
         &self,
         method: &TraitMethodSignature<'source>,
         result: Option<SourceMethodResult<'source>>,
+        type_of: impl Fn(
+            TypeRef<'source>,
+        ) -> Result<
+            Option<SourceMethodBodyType<'source>>,
+            SourceTraitImplementationError,
+        >,
+    ) -> Result<(), SourceTraitImplementationError> {
+        match method.body.unwrap() {
+            TraitMethodBody::Value(value) => {
+                self.check_method_value(method, value, result, type_of)
+            }
+            TraitMethodBody::Conditional {
+                condition,
+                then_value,
+                else_value,
+            } => {
+                let boolean = SourceMethodResult::value(SourceMethodBodyType::Concrete("bool"));
+                self.check_method_value(method, condition, Some(boolean), &type_of)
+                    .map_err(|_| SourceTraitImplementationError {
+                        kind: SourceTraitImplementationErrorKind::NonBooleanMethodCondition,
+                        span: condition.span(),
+                    })?;
+                self.check_method_value(method, then_value, result, &type_of)?;
+                self.check_method_value(method, else_value, result, type_of)
+            }
+        }
+    }
+
+    fn check_method_value(
+        &self,
+        method: &TraitMethodSignature<'source>,
+        value: TraitMethodValue<'source>,
+        result: Option<SourceMethodResult<'source>>,
         type_of: impl FnOnce(
             TypeRef<'source>,
         ) -> Result<
@@ -3417,8 +3466,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
             SourceMethodType::Value(value) => value.concrete_name(),
             SourceMethodType::Borrowed { .. } => None,
         });
-        match method.body.unwrap() {
-            crate::parser::TraitMethodBody::Unit(span) => {
+        match value {
+            TraitMethodValue::Unit(span) => {
                 if !concrete_result.is_some_and(crate::parser::is_unit_type) {
                     return Err(SourceTraitImplementationError {
                         kind:
@@ -3427,7 +3476,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     });
                 }
             }
-            crate::parser::TraitMethodBody::Integer { literal, span } => {
+            TraitMethodValue::Integer { literal, span } => {
                 let ty = concrete_result.and_then(crate::IntegerType::from_name).ok_or(
                     SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::IntegerDefaultMethodRequiresIntegerResult,
@@ -3443,7 +3492,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     .map_err(|_| invalid())?;
                 crate::semantics::evaluate_closed_integer(&value, ty).map_err(|_| invalid())?;
             }
-            crate::parser::TraitMethodBody::ScalarLiteral { literal, span } => {
+            TraitMethodValue::ScalarLiteral { literal, span } => {
                 let invalid = || SourceTraitImplementationError {
                     kind: SourceTraitImplementationErrorKind::InvalidTraitMethodScalarLiteral,
                     span,
@@ -3467,7 +3516,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     });
                 }
             }
-            crate::parser::TraitMethodBody::Input { source, span } => {
+            TraitMethodValue::Input { source, span } => {
                 let (source_type, lifetime_bit) = match source {
                     TraitMethodBodyInput::Receiver => {
                         let ty = TypeRef { text: "Self", span };
@@ -3516,20 +3565,28 @@ impl<'source> SourceTraitImplementationTable<'source> {
         constant: &TraitAssociatedConstant<'source>,
         parameters: &[Option<&'source str>],
         arguments: &[Option<BoundTraitGoalType>],
+        self_type: Option<BoundTraitGoalType>,
     ) -> Result<&'source str, SourceTraitImplementationError> {
+        let concrete_name = |bound| match bound {
+            BoundTraitGoalType::Concrete(id) => self.types[id.get() as usize].map(|ty| ty.name),
+            BoundTraitGoalType::Parameter(_) => None,
+        };
         let parameter_name = source_parameter_name(constant.ty.text);
-        let ty = match parameters
+        let ty = if is_source_self_type(constant.ty.text) {
+            self_type.and_then(concrete_name)
+        } else if let Some(index) = parameters
             .iter()
             .position(|parameter| *parameter == Some(parameter_name))
         {
-            Some(index) => match arguments.get(index) {
-                Some(Some(BoundTraitGoalType::Concrete(id))) => {
-                    self.types[id.get() as usize].map(|ty| ty.name)
-                }
-                _ => None,
-            },
-            None if object_argument_uses_parameter(constant.ty.text, parameters) => None,
-            None => self.canonical_type_name(constant.ty.text),
+            arguments
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(concrete_name)
+        } else if object_argument_uses_parameter(constant.ty.text, parameters) {
+            None
+        } else {
+            self.canonical_type_name(constant.ty.text)
         };
         Self::require_associated_constant_scalar(ty, constant.ty.span)
     }
@@ -3547,14 +3604,12 @@ impl<'source> SourceTraitImplementationTable<'source> {
         })
     }
 
-    fn check_associated_constant(
-        &self,
+    fn check_associated_constant_initializer(
         constant: &TraitAssociatedConstant<'source>,
-        parameters: &[Option<&'source str>],
-    ) -> Result<&'source str, SourceTraitImplementationError> {
-        let ty = self.associated_constant_type(constant, parameters, &[])?;
+        ty: &str,
+    ) -> Result<(), SourceTraitImplementationError> {
         let Some((initializer, span)) = constant.initializer else {
-            return Ok(ty);
+            return Ok(());
         };
         let error = SourceTraitImplementationError {
             kind: SourceTraitImplementationErrorKind::InvalidAssociatedConstantInitializer,
@@ -3580,19 +3635,23 @@ impl<'source> SourceTraitImplementationTable<'source> {
         if !valid {
             return Err(error);
         }
-        Ok(ty)
+        Ok(())
     }
 
     fn check_implementation_constants(
         &self,
         declaration: &crate::parser::TraitDeclaration<'source>,
         implementation: &crate::TraitImplementation<'source>,
-        arguments: &[Option<BoundTraitGoalType>],
+        bound_owner: BoundImplementedTraitGoal,
         owner: Option<ImplementedTraitGoal>,
         traits: &SourceTraitDeclarationTable<'source>,
     ) -> Result<(), SourceTraitImplementationError> {
         let declared = declaration.associated_constants();
         let provided = implementation.associated_constants();
+        let project = |ty: TypeRef<'source>, parameters: &[Option<&'source str>]| {
+            let resolved = self.concrete_method_type(ty, owner, parameters, traits)?;
+            Self::require_associated_constant_scalar(resolved, ty.span)
+        };
         for constant in provided.iter().flatten() {
             let expected = declared
                 .iter()
@@ -3602,23 +3661,29 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     kind: SourceTraitImplementationErrorKind::UnknownAssociatedConstant,
                     span: constant.name_span,
                 })?;
-            let expected_type = if associated_constant_projection(expected.ty).is_some() {
-                let ty = self.concrete_method_type(
-                    expected.ty,
-                    owner,
-                    declaration.generic_parameters(),
-                    traits,
-                )?;
-                Self::require_associated_constant_scalar(ty, expected.ty.span)?
+            let expected_type = if source_method_projection(expected.ty).is_some() {
+                project(expected.ty, declaration.generic_parameters())?
             } else {
                 self.associated_constant_type(
                     expected,
                     declaration.generic_parameters(),
-                    arguments,
+                    bound_owner.arguments(),
+                    Some(bound_owner.self_type),
                 )?
             };
-            let actual_type =
-                self.check_associated_constant(constant, implementation.generic_parameters())?;
+            let actual_type = if implementation.generic_parameter_count() == 0
+                && source_method_projection(constant.ty).is_some()
+            {
+                project(constant.ty, &[])?
+            } else {
+                self.associated_constant_type(
+                    constant,
+                    implementation.generic_parameters(),
+                    &[],
+                    Some(bound_owner.self_type),
+                )?
+            };
+            Self::check_associated_constant_initializer(constant, actual_type)?;
             if expected_type != actual_type {
                 return Err(SourceTraitImplementationError {
                     kind: SourceTraitImplementationErrorKind::AssociatedConstantTypeMismatch,
@@ -3651,14 +3716,21 @@ impl<'source> SourceTraitImplementationTable<'source> {
             let declaration = traits.get(source.name).unwrap();
             for constant in source.associated_constants().iter().flatten() {
                 if constant.initializer.is_none()
-                    && (source
-                        .generic_parameters()
-                        .contains(&Some(source_parameter_name(constant.ty.text)))
-                        || associated_constant_projection(constant.ty).is_some())
+                    && (is_source_self_type(constant.ty.text)
+                        || source
+                            .generic_parameters()
+                            .contains(&Some(source_parameter_name(constant.ty.text)))
+                        || source_method_projection(constant.ty).is_some())
                 {
                     continue;
                 }
-                self.check_associated_constant(constant, source.generic_parameters())?;
+                let ty = self.associated_constant_type(
+                    constant,
+                    source.generic_parameters(),
+                    &[],
+                    None,
+                )?;
+                Self::check_associated_constant_initializer(constant, ty)?;
             }
             for method in source.methods().iter().flatten() {
                 if method.body.is_none() {
@@ -3760,8 +3832,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     .iter()
                     .flatten()
                     .filter_map(|constant| {
-                        associated_constant_projection(constant.ty)
-                            .map(|projection| (projection, false))
+                        source_method_projection(constant.ty).map(|projection| (projection, false))
                     });
             let mut uses = uses.chain(constant_uses).peekable();
             if uses.peek().is_none() {
@@ -6090,11 +6161,6 @@ fn source_method_projection(ty: TypeRef<'_>) -> Option<SourceMethodProjection<'_
     let projection = ty.parse_trait_projection().ok()??;
     is_source_self_type(projection.self_type.text)
         .then_some(SourceMethodProjection::Qualified(projection))
-}
-
-fn associated_constant_projection(ty: TypeRef<'_>) -> Option<SourceMethodProjection<'_>> {
-    source_method_projection(ty)
-        .filter(|projection| matches!(projection, SourceMethodProjection::Shorthand(_)))
 }
 
 fn source_associated_type_path<'source>(

@@ -1172,6 +1172,16 @@ pub(crate) enum TraitMethodReceiver<'source> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TraitMethodBody<'source> {
+    Value(TraitMethodValue<'source>),
+    Conditional {
+        condition: TraitMethodValue<'source>,
+        then_value: TraitMethodValue<'source>,
+        else_value: TraitMethodValue<'source>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TraitMethodValue<'source> {
     Unit(Span),
     Integer {
         literal: &'source str,
@@ -1185,6 +1195,17 @@ pub(crate) enum TraitMethodBody<'source> {
         source: TraitMethodBodyInput,
         span: Span,
     },
+}
+
+impl TraitMethodValue<'_> {
+    pub(crate) const fn span(self) -> Span {
+        match self {
+            Self::Unit(span)
+            | Self::Integer { span, .. }
+            | Self::ScalarLiteral { span, .. }
+            | Self::Input { span, .. } => span,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2595,6 +2616,9 @@ pub enum ParseErrorKind {
     UnknownMethodLifetime,
     MethodResultLifetimeRequired,
     UnsupportedTraitDefaultBody,
+    ExpectedMethodConditionalElse,
+    MutableMethodBindingRequiresBody,
+    MutableWildcardMethodParameter,
     DuplicateDefaultMethodParameter,
     TooManyGenericArguments,
     TooManyLocals,
@@ -5889,39 +5913,123 @@ impl<'source> Parser<'source> {
             if self.take_text(";")?.is_some() {
                 continue;
             }
-            if token.kind == TokenKind::Integer || token.text == "-" {
-                self.take_text("-")?;
-                let literal = self.expect_kind(
-                    TokenKind::Integer,
-                    ParseErrorKind::UnsupportedTraitDefaultBody,
-                )?;
-                self.expect_kind(
-                    TokenKind::CloseBrace,
-                    ParseErrorKind::UnsupportedTraitDefaultBody,
-                )?;
-                let span = Span {
-                    start: token.span.start,
-                    end: literal.span.end,
-                };
-                return Ok(TraitMethodBody::Integer {
-                    literal: &self.source[span.start..span.end],
-                    span,
-                });
-            }
-            if matches!(token.kind, TokenKind::Character | TokenKind::ByteCharacter)
-                || matches!(token.text, "true" | "false")
-            {
+            let explicit_return = self.take_text("return")?;
+            let token = if let Some(keyword) = explicit_return {
+                let value = self
+                    .peek()?
+                    .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
+                if matches!(value.kind, TokenKind::Semicolon | TokenKind::CloseBrace) {
+                    self.close_method_body_tail(true)?;
+                    return Ok(TraitMethodBody::Value(TraitMethodValue::Unit(keyword.span)));
+                }
+                value
+            } else {
+                token
+            };
+            if token.text == "if" {
                 self.take()?;
-                self.expect_kind(
-                    TokenKind::CloseBrace,
-                    ParseErrorKind::UnsupportedTraitDefaultBody,
-                )?;
-                return Ok(TraitMethodBody::ScalarLiteral {
-                    literal: token.text,
-                    span: token.span,
+                let condition = self
+                    .peek()?
+                    .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
+                let condition = self.method_body_value(condition, has_receiver, parameter_names)?;
+                let then_value = self.method_conditional_arm(has_receiver, parameter_names)?;
+                if self.take_text("else")?.is_none() {
+                    let token = self.peek()?;
+                    return Err(self.error(ParseErrorKind::ExpectedMethodConditionalElse, token));
+                }
+                let else_value = self.method_conditional_arm(has_receiver, parameter_names)?;
+                self.close_method_body_tail(explicit_return.is_some())?;
+                return Ok(TraitMethodBody::Conditional {
+                    condition,
+                    then_value,
+                    else_value,
                 });
             }
-            let input = if token.text == "self" && has_receiver {
+            let value = self.method_body_value(token, has_receiver, parameter_names)?;
+            if explicit_return.is_none() && matches!(value, TraitMethodValue::Unit(_)) {
+                if self.take_text(";")?.is_some() {
+                    continue;
+                }
+                break;
+            }
+            self.close_method_body_tail(explicit_return.is_some())?;
+            return Ok(TraitMethodBody::Value(value));
+        }
+        let close = self.expect_kind(
+            TokenKind::CloseBrace,
+            ParseErrorKind::UnsupportedTraitDefaultBody,
+        )?;
+        Ok(TraitMethodBody::Value(TraitMethodValue::Unit(Span {
+            start: open.span.start,
+            end: close.span.end,
+        })))
+    }
+
+    fn method_conditional_arm(
+        &mut self,
+        has_receiver: bool,
+        parameter_names: &[Option<&str>],
+    ) -> Result<TraitMethodValue<'source>, ParseError> {
+        let open = self.expect_kind(
+            TokenKind::OpenBrace,
+            ParseErrorKind::UnsupportedTraitDefaultBody,
+        )?;
+        if let Some(close) = self.take_text("}")? {
+            return Ok(TraitMethodValue::Unit(Span {
+                start: open.span.start,
+                end: close.span.end,
+            }));
+        }
+        let token = self
+            .peek()?
+            .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
+        let value = self.method_body_value(token, has_receiver, parameter_names)?;
+        self.close_method_body_tail(false)?;
+        Ok(value)
+    }
+
+    fn method_body_value(
+        &mut self,
+        first: Token<'source>,
+        has_receiver: bool,
+        parameter_names: &[Option<&str>],
+    ) -> Result<TraitMethodValue<'source>, ParseError> {
+        let mut groups = 0;
+        while let Some(open) = self.take_text("(")? {
+            if groups == MAX_DELIMITER_DEPTH {
+                return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(open)));
+            }
+            groups += 1;
+        }
+        let token = self
+            .peek()?
+            .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
+        let mut value = if groups != 0 && token.kind == TokenKind::CloseParen {
+            TraitMethodValue::Unit(first.span)
+        } else if token.kind == TokenKind::Integer || token.text == "-" {
+            self.take_text("-")?;
+            let literal = self.expect_kind(
+                TokenKind::Integer,
+                ParseErrorKind::UnsupportedTraitDefaultBody,
+            )?;
+            let span = Span {
+                start: token.span.start,
+                end: literal.span.end,
+            };
+            TraitMethodValue::Integer {
+                literal: &self.source[span.start..span.end],
+                span,
+            }
+        } else if matches!(token.kind, TokenKind::Character | TokenKind::ByteCharacter)
+            || matches!(token.text, "true" | "false")
+        {
+            self.take()?;
+            TraitMethodValue::ScalarLiteral {
+                literal: token.text,
+                span: token.span,
+            }
+        } else {
+            let source = if token.text == "self" && has_receiver {
                 Some(TraitMethodBodyInput::Receiver)
             } else {
                 token
@@ -5934,37 +6042,40 @@ impl<'source> Parser<'source> {
                     })
                     .map(TraitMethodBodyInput::Parameter)
             };
-            if let Some(source) = input {
-                self.take()?;
-                self.expect_kind(
-                    TokenKind::CloseBrace,
+            let source = source.ok_or_else(|| {
+                self.error(ParseErrorKind::UnsupportedTraitDefaultBody, Some(token))
+            })?;
+            self.take()?;
+            TraitMethodValue::Input {
+                source,
+                span: token.span,
+            }
+        };
+        let mut end = token.span.end;
+        for _ in 0..groups {
+            end = self
+                .expect_kind(
+                    TokenKind::CloseParen,
                     ParseErrorKind::UnsupportedTraitDefaultBody,
-                )?;
-                return Ok(TraitMethodBody::Input {
-                    source,
-                    span: token.span,
-                });
-            }
-            self.expect_kind(
-                TokenKind::OpenParen,
-                ParseErrorKind::UnsupportedTraitDefaultBody,
-            )?;
-            self.expect_kind(
-                TokenKind::CloseParen,
-                ParseErrorKind::UnsupportedTraitDefaultBody,
-            )?;
-            if self.take_text(";")?.is_none() {
-                break;
-            }
+                )?
+                .span
+                .end;
         }
-        let close = self.expect_kind(
+        if let TraitMethodValue::Unit(span) = &mut value {
+            span.end = end;
+        }
+        Ok(value)
+    }
+
+    fn close_method_body_tail(&mut self, explicit_return: bool) -> Result<(), ParseError> {
+        if explicit_return {
+            while self.take_text(";")?.is_some() {}
+        }
+        self.expect_kind(
             TokenKind::CloseBrace,
             ParseErrorKind::UnsupportedTraitDefaultBody,
-        )?;
-        Ok(TraitMethodBody::Unit(Span {
-            start: open.span.start,
-            end: close.span.end,
-        }))
+        )
+        .map(|_| ())
     }
 
     fn trait_method_signature(
@@ -6051,7 +6162,13 @@ impl<'source> Parser<'source> {
             }
             mutable = self.take_text("mut")?.is_some();
         }
+        let mut parameter_mut = if borrowed {
+            None
+        } else {
+            self.take_text("mut")?
+        };
         let receiver = self.take_text("self")?.is_some();
+        let mut first_mutable_binding = if receiver { parameter_mut.take() } else { None };
         if borrowed && !receiver {
             let token = self.peek()?;
             return Err(self.error(ParseErrorKind::UnsupportedTraitBody, token));
@@ -6083,15 +6200,29 @@ impl<'source> Parser<'source> {
         let mut parameter_names = [None; MAX_TRAIT_METHOD_PARAMETERS];
         let mut duplicate_parameter = None;
         let mut parameter_count = 0;
-        while self
-            .peek()?
-            .is_some_and(|token| token.kind != TokenKind::CloseParen)
+        while parameter_mut.is_some()
+            || self
+                .peek()?
+                .is_some_and(|token| token.kind != TokenKind::CloseParen)
         {
             if parameter_count == parameters.len() {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyParameters, token));
             }
+            let binding = match parameter_mut.take() {
+                Some(binding) => Some(binding),
+                None => self.take_text("mut")?,
+            };
             let parameter = self.function_parameter()?;
+            if let Some(binding) = binding {
+                if parameter.name == "_" {
+                    return Err(self.error(
+                        ParseErrorKind::MutableWildcardMethodParameter,
+                        Some(binding),
+                    ));
+                }
+                first_mutable_binding.get_or_insert(binding);
+            }
             if parameter.name != "_"
                 && parameter_names[..parameter_count].contains(&Some(parameter.name))
             {
@@ -6130,6 +6261,12 @@ impl<'source> Parser<'source> {
             }
             Some(self.method_body(receiver, &parameter_names[..parameter_count])?)
         } else {
+            if let Some(binding) = first_mutable_binding {
+                return Err(self.error(
+                    ParseErrorKind::MutableMethodBindingRequiresBody,
+                    Some(binding),
+                ));
+            }
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
             None
         };
@@ -6193,6 +6330,7 @@ impl<'source> Parser<'source> {
         constants: &mut [Option<TraitAssociatedConstant<'source>>; MAX_TRAIT_ASSOCIATED_CONSTANTS],
         count: &mut usize,
         methods: &[Option<TraitMethodSignature<'source>>],
+        trait_parameters: &[Option<&'source str>],
         requires_initializer: bool,
     ) -> Result<(), ParseError> {
         let name = self.value_identifier()?;
@@ -6213,6 +6351,13 @@ impl<'source> Parser<'source> {
         }
         self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedType)?;
         let ty = self.type_until_kinds_or_text(&[TokenKind::Semicolon], "=")?;
+        if let Ok(Some(projection)) = ty.parse_trait_projection() {
+            self.validate_trait_reference_scope(
+                projection.trait_name,
+                projection.trait_name_span,
+                trait_parameters,
+            )?;
+        }
         let initializer = if self.take_text("=")?.is_some() {
             Some(self.initializer()?)
         } else {
@@ -6435,6 +6580,7 @@ impl<'source> Parser<'source> {
                     &mut associated_constants,
                     &mut associated_constant_count,
                     &methods[..method_count],
+                    &generic_parameters[..generic_parameter_count],
                     false,
                 )?;
                 continue;
@@ -6620,6 +6766,7 @@ impl<'source> Parser<'source> {
                     &mut associated_constants,
                     &mut associated_constant_count,
                     &methods[..method_count],
+                    &generic_parameters[..generic_parameter_count],
                     true,
                 )?;
                 continue;

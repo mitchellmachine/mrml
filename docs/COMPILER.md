@@ -239,7 +239,15 @@ in the declaration or implementation resolve through the concrete trait
 instance and its declared ancestors before comparison and body checking.
 A qualifier selects the exact trait instance, including its arguments.
 Implementations can omit default methods and must supply required
-methods. A local trait and each implementation may declare up to eight
+methods. Supported method values can appear as tail expressions or in
+a terminal `return`, with parentheses up to the parser's nesting limit.
+A bare `return` requires a unit result. A terminal `if` may have a Boolean
+literal or input as its condition and two arms with supported tail
+values or empty bodies. The compiler checks both arms against the method
+result type and lifetime. Method definitions can use `mut self` or
+`mut` before a named parameter, including a typed `self` binding.
+The parameter and receiver types still determine signature matching.
+A local trait and each implementation may declare up to eight
 associated constants of unit, Boolean, character, or primitive integer
 type. Declarations can provide a bounded closed initializer. An
 implementation can use the default initializer or supply its own with
@@ -248,8 +256,14 @@ required constant can name a bare trait type parameter. Its
 implementation substitutes the resolved trait argument or default
 and checks the supplied constant's concrete scalar type. A required
 constant can also name a local or inherited associated type as
-`Self::Item`. A concrete implementation resolves that projection and
-supplies a constant of the same scalar type.
+`Self::Item` or `<Self as Trait>::Item`. A qualifier selects the exact
+trait instance, including its arguments. A concrete implementation
+resolves that projection and supplies a constant of the same scalar type.
+The supplied constant can use either projection spelling in a
+concrete implementation. Its initializer is checked against the
+resolved type. A required constant or its implementation can name
+`Self` as its type. A scalar implementation receiver supplies the
+resolved type, including when trait arguments are generic.
 Methods and associated constants share the value namespace. A trait
 with an associated constant cannot be used as a trait object principal
 or supertrait. Looking up associated constant values in expressions,
