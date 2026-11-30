@@ -346,6 +346,39 @@ mod tests {
     }
 
     #[test]
+    fn trait_type_positions_enforce_implicit_sized_requirements() {
+        let source = concat!(
+            "trait Gate { type Item; } ",
+            "impl Gate for (u8,str) { type Item = u16; } ",
+            "fn check() where (u8, str): Gate<Item = u16> {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        for (source, kind, spelling) in [
+            (
+                source.replace("type Item = u16", "type Item = Self"),
+                SourceTraitImplementationErrorKind::UnsizedAssociatedType,
+                "Self",
+            ),
+            (
+                source.replace("for (u8,str)", "for (str,u8)"),
+                SourceTraitImplementationErrorKind::UnsizedTupleField,
+                "str",
+            ),
+        ] {
+            let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
     fn nested_trait_arrays_preserve_each_extent_and_element_shape() {
         let source = concat!(
             "type Part = [u8; 2]; trait Gate {} ",
