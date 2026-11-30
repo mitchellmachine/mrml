@@ -6,26 +6,57 @@ use core::arch::asm;
 use core::num::NonZeroU64;
 use mrml_desktop::{Control, Desktop, Event, Key, Point, RouteError, TerminalRoute};
 use mrml_desktop::{boot_frame, raster};
-use mrml_terminal_probe::Terminal;
+use mrml_terminal_probe::{CliShell, Terminal};
 
 const PAGE: *mut u8 = 0xffff_8001_400f_0000 as *mut u8;
 const RECORD: usize = 32;
 
-struct Echo(Option<Terminal>);
+#[derive(Default)]
+struct Echo {
+    terminal: Option<Terminal>,
+    shell: Option<CliShell>,
+    shell_mode: bool,
+}
+
+impl Echo {
+    fn line(&self) -> &[char] {
+        if let Some(shell) = &self.shell {
+            if shell.input().is_empty() {
+                shell.output()
+            } else {
+                shell.input()
+            }
+        } else {
+            self.terminal
+                .as_ref()
+                .and_then(|app| app.rows().last())
+                .unwrap_or(&[])
+        }
+    }
+}
 
 impl TerminalRoute for Echo {
     fn launch_terminal(&mut self) -> Result<NonZeroU64, RouteError> {
-        self.0 = Some(Terminal::new());
+        if self.shell_mode {
+            self.shell = Some(CliShell::new());
+        } else {
+            self.terminal = Some(Terminal::new());
+        }
         Ok(NonZeroU64::MIN)
     }
 
     fn send_key(&mut self, _: NonZeroU64, key: Key) -> Result<(), RouteError> {
-        self.0.as_mut().ok_or(RouteError::Retired)?.key(key);
+        if let Some(shell) = &mut self.shell {
+            shell.key(key);
+        } else {
+            self.terminal.as_mut().ok_or(RouteError::Retired)?.key(key);
+        }
         Ok(())
     }
 
     fn retire_terminal(&mut self, _: NonZeroU64) -> Result<(), RouteError> {
-        self.0 = None;
+        self.terminal = None;
+        self.shell = None;
         Ok(())
     }
 }
@@ -33,7 +64,8 @@ impl TerminalRoute for Echo {
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main() -> ! {
     let mut desktop = Desktop::new(480, 280).unwrap();
-    let mut echo = Echo(None);
+    let mut echo = Echo::default();
+    let mut ps2 = mrml_desktop::seat::Ps2Seat::default();
     loop {
         let request: [u8; RECORD] = core::array::from_fn(|offset| {
             // SAFETY: in this signed diagnostic the harness maps the dedicated
@@ -42,6 +74,9 @@ extern "efiapi" fn efi_main() -> ! {
         });
         let x = u16::from_le_bytes([request[2], request[3]]);
         let y = u16::from_le_bytes([request[4], request[5]]);
+        let canonical = request[1] == 0 && request[6..].iter().all(|&byte| byte == 0);
+        let ps2_consumed =
+            canonical && request[0] == 11 && request[3] <= 1 && request[4] <= 1 && request[5] == 0;
         let event = match request[0] {
             1 => Some(Event::Enter),
             2 => Some(Event::AttachMouse),
@@ -55,20 +90,25 @@ extern "efiapi" fn efi_main() -> ! {
                 usage: request[2],
                 modifiers: request[3],
             }),
+            11 if ps2_consumed => {
+                if echo.terminal.is_none() {
+                    echo.shell_mode = true;
+                }
+                ps2.keyboard(mrml_input_ps2_keyboard::KeyboardEvent::Key {
+                    scan: request[2],
+                    extended: request[3] != 0,
+                    pressed: request[4] != 0,
+                })
+            }
             _ => None,
         };
         let wants_row = request[0] == 8 && y == 0;
         let wants_frame = request[0] == 9 && x == 0 && y == 0;
         let mut pixels = [0; boot_frame::MAX_BYTES];
         let mut payload_bytes = 0;
-        let canonical = request[1] == 0 && request[6..].iter().all(|&byte| byte == 0);
         let accepted = canonical
             && if wants_row || wants_frame {
-                let echo_line = echo
-                    .0
-                    .as_ref()
-                    .and_then(|app| app.rows().last())
-                    .unwrap_or(&[]);
+                let echo_line = echo.line();
                 if wants_frame {
                     payload_bytes =
                         boot_frame::encode(&desktop, echo_line, &mut pixels).unwrap_or(0);
@@ -82,7 +122,9 @@ extern "efiapi" fn efi_main() -> ! {
                     painted
                 }
             } else {
-                event.is_some_and(|event| desktop.event(event, &mut echo).is_ok())
+                event.map_or(ps2_consumed, |event| {
+                    desktop.event(event, &mut echo).is_ok()
+                })
             };
         if accepted {
             for (offset, &byte) in pixels[..payload_bytes].iter().enumerate() {
@@ -105,13 +147,7 @@ extern "efiapi" fn efi_main() -> ! {
             reply[2..4].copy_from_slice(&x.to_le_bytes());
             reply[4..6].copy_from_slice(&y.to_le_bytes());
         }
-        let last = echo
-            .0
-            .as_ref()
-            .and_then(|app| app.rows().last())
-            .and_then(|row| row.last())
-            .copied()
-            .unwrap_or('\0');
+        let last = echo.line().last().copied().unwrap_or('\0');
         reply[8..12].copy_from_slice(&(last as u32).to_le_bytes());
         reply[12..16].copy_from_slice(&d.keys_delivered.to_le_bytes());
         reply[16..20].copy_from_slice(&d.touch_reports.to_le_bytes());

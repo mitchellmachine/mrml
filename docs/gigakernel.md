@@ -87,6 +87,17 @@ runtime code, not execution of the native supervisor or the three guests.
 The route does not grant hardware access. The platform still needs to
 prove xHCI and DMA custody and invoke these routes at live startup.
 
+A separate translated PS/2 fixture runs an isolated signed broker/decoder
+against QEMU i8042 and an independently signed desktop guest. A synthetic
+GOOG000A node with a PNP0303 alias corroborates the fixture's keyboard
+route despite a clear FADT legacy bit. The emulator owner verifies the
+translated scan mode and grants only intercepted byte reads of status
+and data, in that order and only while the exclusive test claim is live.
+Decoded events go through a diagnostic mailbox to the desktop seat and
+its CLISHELL; unfocused input, empty polls, and retirement produce no text.
+This does not claim that the Chromebook currently exposes the same
+evaluated namespace or that a physical controller has been claimed.
+
 ## Boot display and compositor service
 
 UEFI GOP mode selection stays in the loader: GOP is a firmware boot

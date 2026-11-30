@@ -3214,6 +3214,7 @@ mod tests {
     mod usb_write_probe;
     mod xhci_lifecycle;
     mod desktop_guest;
+    mod ps2_broker;
     mod graphics_cpu;
     mod graphics_queue;
     mod signed_probe;

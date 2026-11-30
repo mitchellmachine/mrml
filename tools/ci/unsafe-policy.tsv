@@ -104,6 +104,7 @@ packages/services/config/src/config/implementation.rs	0	1	2	0	0	0	Baseline-admit
 packages/services/config/src/config/tests.rs	9	0	5	0	0	7	Configuration service test backends; exact carry-forward baseline authorized to restore regression tracking, not a completed safety review.
 packages/services/desktop/src/boot_probe.rs	3	0	0	0	0	0	Opt-in desktop image accesses only its fixed mailbox pages between trapped yields; no device mapping.
 packages/services/desktop/src/guest_probe.rs	4	0	0	0	0	0	Opt-in desktop diagnostic, bounded access to a private mapped fixture mailbox and HLT to synchronize with the test VMM.
+packages/services/input-ps2-broker/src/guest_probe.rs	4	0	0	0	0	0	Opt-in PS/2 guest only: trapped byte reads from the disposable controller, one bounded test mailbox, and HLT.
 packages/services/input-usb-keyboard/src/guest_probe.rs	3	0	0	0	0	0	Opt-in keyboard decoder diagnostic: bounded volatile access to one private fixture mailbox and intercepted HLT. No device mapping.
 packages/services/compositor/src/scanout_probe_main.rs	3	0	0	0	0	0	Single-task private raster storage, bounded MRML syscall entry, and task-local terminal fault; no firmware or hardware operation.
 packages/services/config/src/hosted_recovery_probe.rs	3	3	4	0	0	2	Baseline-admitted low-level repository boundary; count growth is blocked pending focused file-level invariant review.

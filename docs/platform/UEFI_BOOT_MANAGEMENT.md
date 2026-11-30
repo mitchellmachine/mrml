@@ -109,10 +109,12 @@ lacking it. Its [i8042 PnP driver](https://kernel.googlesource.com/pub/scm/linux
 matches ACPI/PnP IDs and reads port and interrupt resources. The
 [MrChromebox board database](https://github.com/MrChromebox/scripts/blob/main/device-db.sh)
 associates Dragonair with Dratini, whose coreboot board configuration
-includes the Chrome EC. The [Chrome EC PS/2 declaration](https://github.com/mitchellmachine/dasharo-coreboot/blob/19f49e352c36beccd3dbd41e3e02d07aac319ffe/src/ec/google/chromeec/acpi/superio.asl)
-uses `GOOG000A` with `PNP0303` and `PNP030B` compatibility IDs when the
-PS/2 keyboard declaration is enabled. This source is a lead, not evidence
-that the installed firmware exposes that node.
+includes the Chrome EC. In the source matching the reported MrChromebox
+2606.1 firmware, the [Hatch board header](https://github.com/MrChromebox/coreboot/blob/5c8ac8a174703c24e5d20d693f7d42d87c391b39/src/mainboard/google/hatch/variants/baseboard/include/baseboard/ec.h#L71)
+enables the [Chrome EC PS/2 declaration](https://github.com/MrChromebox/coreboot/blob/5c8ac8a174703c24e5d20d693f7d42d87c391b39/src/ec/google/chromeec/acpi/superio.asl#L88-L110).
+The source declares `GOOG000A`, compatibility IDs `PNP0303` and `PNP030B`,
+and defaults to IRQ 1. The actual evaluated namespace and ownership still
+need verification on the booted machine.
 
 The PS/2 broker can now classify an evaluated ACPI PnP inventory. It
 requires one present, enabled and functioning keyboard and the two exact
