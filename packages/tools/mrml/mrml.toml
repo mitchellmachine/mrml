@@ -225,3 +225,19 @@ kind = "native-link"
 line = 32
 path = "packages/tools/mrml/src/usb_windows.rs"
 reason = "Read the Windows startup-partition registry value to exclude the startup disk from explicit USB erase."
+
+[[build_input]]
+fingerprint = "fnv1a64:fa1eafcc263e1481"
+id = "external-command.nvidia-inbox-archive-reader"
+kind = "external-command"
+line = 160
+path = "packages/tools/mrml/src/nvidia_firmware.rs"
+reason = "Project three fixed members from verified installer bytes through the Windows system archive reader using pipes without running the installer."
+
+[[build_input]]
+fingerprint = "fnv1a64:75d8d5a0ba5e6f33"
+id = "native-link.nvidia-private-extraction"
+kind = "native-link"
+line = 9
+path = "packages/tools/mrml/src/nvidia_firmware_windows.rs"
+reason = "Resolve the Windows system directory, require a local path and atomically publish the verified private directory without replacing another output."

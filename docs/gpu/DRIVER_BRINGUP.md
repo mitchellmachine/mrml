@@ -55,3 +55,27 @@ Python/framework bindings are not the GPU ABI.
 
 Patent review: `TRIGGERED`; see
 [`../patents/REVIEW_LOG.md`](../patents/REVIEW_LOG.md).
+
+## Extract matching NVIDIA firmware on Windows
+
+A builder can use the native Windows `mrml.exe` to extract the matching GSP files for private use. Download **NVIDIA-Linux-x86_64-620.73.04.run** (the full x86-64 package) and choose a new destination in an existing private local directory. The inbox Windows `tar.exe` must support Zstandard. The command works outside the MRML checkout and requires no elevation, WSL, Linux installer execution, network access or GPU. [Official installer and checksum](https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/) · [Matching open driver source](https://github.com/NVIDIA/open-gpu-kernel-modules/commit/a4b95f6a2db0bba10ccaccef79190a3c18dcf14a)
+
+```powershell
+mrml.exe firmware extract-nvidia "$env:USERPROFILE\Downloads\NVIDIA-Linux-x86_64-620.73.04.run" "$env:LOCALAPPDATA\MRML-GSP-620.73.04"
+```
+
+The CLI pins the entire 549,727,763-byte installer to SHA-256 `b5f2e2d5da8435b32539304015b89bf7eb22fe0aec8cd6905b7a6e8a9f9b8f1b` from NVIDIA's separately published HTTPS checksum. The check establishes equality with that pinned release. Publisher provenance relies on the HTTPS release source and the reviewed MRML pin. No detached vendor signature is asserted. Other releases and the no-compat32 package require separate review. [NVIDIA SHA-256](https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/NVIDIA-Linux-x86_64-620.73.04.run.sha256sum)
+
+MRML hashes one immutable in-memory snapshot and reads its reviewed Zstandard frame at byte 160,500. It bounds the window to 128 MiB, the expanded archive to 15,000 blocks of at most 128 KiB each, and the selected tar stream to 36 MiB. The reviewed installer has 14,842 blocks. MRML passes the payload through pipes to the system archive reader, asks for three fixed members and validates the resulting regular USTAR entries, names, sizes and hashes in Rust. No archive member controls an output path. Budget for the installer snapshot plus decoder and output memory. Existing destinations, network paths and reparse points are refused. The builder must control the destination parent throughout extraction. MRML creates new files in a sibling staging directory and publishes them together with a no-replace rename.
+
+| Local output | Source member | Bytes | SHA-256 measured from the verified installer |
+| --- | --- | ---: | --- |
+| `gsp_ga10x.bin` | `firmware/gsp_ga10x.bin` | 18,278,552 | `db14c665049472a75bc2f1f1ba8f96345da76188aa9debc287c694445a3f19f2` |
+| `gsp_tu10x.bin` | `firmware/gsp_tu10x.bin` | 16,700,304 | `29e794f2826c441390a24d92b65476e18000e256a036b075a98b14002fc4693d` |
+| `LICENSE` | `LICENSE` | 22,653 | `c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad` |
+
+`PROVENANCE.txt` records the release, source, checksum URL, installer digest and per-member hashes. These files stay under the builder's control and the original license travels with them. Extraction leaves the build graph, installation, firmware loading and display ownership unchanged. MRML's physical driver still needs a verified platform grant and hardware bring-up. A redistribution grant for these files in CC0 MRML remains unconfirmed. [NVIDIA GSP documentation](https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/README/gsp.html) · [Release license](https://download.nvidia.com/XFree86/Linux-x86_64/620.73.04/license.txt)
+
+Native Windows verification used the genuine release and inbox bsdtar 3.8.9 with libzstd 1.5.7. Independent hashing of the published files reproduced the three digests above. A wrong-sized input and a same-length harmless input with the wrong digest both left the requested directory absent. The ordinary `mrml test org.mrml.tool.build --target windows --release` entry point includes an inert synthetic wrapper and tests for archive bounds, member validation, reserved paths and no-overwrite publication. All 175 Windows package tests passed.
+
+Patent review: NOT_TRIGGERED. The host utility combines the existing SHA-256 implementation, the OS archive reader and ordinary filesystem publication. [Review log](../patents/REVIEW_LOG.md)

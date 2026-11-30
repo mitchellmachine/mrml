@@ -2,6 +2,8 @@ pub mod abi;
 #[path = "../../../libraries/package-format/src/activation.rs"]
 pub mod activation;
 mod assurance;
+#[cfg(windows)]
+mod nvidia_firmware;
 pub mod binding;
 #[path = "../../../services/certificate/src/caa.rs"]
 mod certificate_caa;
@@ -271,6 +273,12 @@ fn run() -> Result<(), String> {
         print_help();
         return Ok(());
     }
+    if args[0] == "firmware" {
+        #[cfg(windows)]
+        return nvidia_firmware::command(&args[1..]);
+        #[cfg(not(windows))]
+        return Err("NVIDIA firmware extraction requires Windows".into());
+    }
     if args[0] == "usb" {
         return usb_media::command(&args[1..]);
     }
@@ -299,6 +307,8 @@ fn print_help() {
     println!(
         "usage: mrml <list|doctor|audit|assurance|build|test|compiler|manifest|interface|package|release|cert> [component] [options]"
     );
+    #[cfg(windows)]
+    println!("       {}", nvidia_firmware::USAGE);
     println!("       mrml manifest <check|fmt|lock> [--check]");
     println!("       mrml assurance <check|generate|inspect>");
     println!(
