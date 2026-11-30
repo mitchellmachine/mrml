@@ -394,10 +394,16 @@ descriptor, checks the control request, routes typed events into the focused
 `clishell`, and checks the submitted `echo hi` output. A separate opt-in
 QEMU test sends Enter, H and I through an emulated full-speed boot
 keyboard and the scoped xHCI transport. The Linux KVM test
-`live_usb_keyboard_reaches_desktop_microvm_and_scanout` forwards the
-decoded presses through a diagnostic mailbox to a signed desktop guest,
-checks its terminal state and the two rendered glyphs, and verifies
-withdrawal. Its compositor output is disposable memory, not a screen.
+`live_usb_keyboard_reaches_desktop_microvm_and_scanout` sends the raw
+reports through a diagnostic mailbox to a signed decoder guest. A host
+fixture forwards its validated presses to a separate signed desktop guest
+and verifies terminal state, the two rendered glyphs, and mailbox withdrawal.
+Its compositor output is disposable memory, not a screen. Build
+`mrml build org.mrml.service.input-usb-keyboard --target native --release`
+and `mrml build org.mrml.service.desktop --target native --release`.
+Set `MRML_USB_KEYBOARD_GUEST_PROBE` and `MRML_DESKTOP_GUEST_PROBE` to
+the resulting `mrml-input-usb-keyboard-guest-probe.efi` and
+`mrml-desktop-guest-probe.efi` respectively for the opt-in test.
 Production ownership, service-to-service input delivery and external
 keyboards on physical hardware remain unverified.
 

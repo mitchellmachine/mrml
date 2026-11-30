@@ -51,6 +51,10 @@ extern "efiapi" fn efi_main() -> ! {
             6 => Some(Event::TouchUp(1, Point(x, y))),
             7 => char::from_u32(u32::from_le_bytes(request[2..6].try_into().unwrap()))
                 .map(|ch| Event::TerminalKey(Key::Text(ch))),
+            10 if y == 0 => mrml_desktop::seat::usb_keyboard(mrml_input_usb_keyboard::KeyPress {
+                usage: request[2],
+                modifiers: request[3],
+            }),
             _ => None,
         };
         let wants_row = request[0] == 8 && y == 0;
