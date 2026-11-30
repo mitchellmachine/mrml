@@ -56,7 +56,9 @@ amendment instead of bypassing the rule.
   IA32_FEATURE_CONTROL value. It does not ignore faults or turn off CET.
   Separate WHP probes tested IBT and shadow stacks; those are not tests of
   the Gigakernel's own CET enforcement.
-- **OVMF:** Use the [patched firmware fork](https://github.com/mitchellmachine/ovmf-secure)
+- **Dasharo:** Use the [pinned Q35 smoke lane](../platform/DASHARO_Q35.md) for
+  day-to-day firmware compatibility. It checks the loader policy refusal.
+- **OVMF security controls:** Use the [archived patched firmware fork](https://github.com/mitchellmachine/ovmf-secure)
   ([development prerelease](https://github.com/mitchellmachine/ovmf-secure/releases/tag/edk2-stable202608-q35-ecam-dev.1)) only as an opt-in,
   disposable Q35 fixture for the PCIe configuration-space (ECAM) check.
   Preserve stock OVMF as the negative control. Neither fork supplies
