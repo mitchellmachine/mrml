@@ -34,3 +34,11 @@ No hardware access or guest launcher changes are part of this checkpoint.
 
 The generated inventory and assurance checks passed for 92 packages. The unsafe
 inventory content is unchanged.
+
+The integration also includes verified main cf797bfa72195bb514994a6bcde22d3ee732c776.
+The supervisor preflight adapter resolves existing task-local capability spaces
+and checks exact object and directional rights for the two selected principals.
+Its focused test raised the ordinary routing count to 13 on each host. Missing
+or withdrawn grants cannot authorize a period. Installed supervisor selection,
+cross-guest grant import, both authenticated notification bindings and driver
+dispatch still require integration. No production launch eligibility changed.

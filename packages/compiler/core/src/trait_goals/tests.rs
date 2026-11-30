@@ -1148,6 +1148,136 @@ mod tests {
     }
 
     #[test]
+    fn concrete_trait_implementation_supplies_required_methods() {
+        let source = concat!(
+            "type Count = u16; trait Gauge { fn read(&self) -> Count; } ",
+            "impl Gauge for u8 { fn read(self: &Self) -> u16 { 42 } } ",
+            "fn check() where u8: Gauge {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("self: &Self", "self: &mut Self");
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "read");
+    }
+
+    #[test]
+    fn concrete_trait_method_implementations_check_their_body_type() {
+        let source = concat!(
+            "trait Gauge { fn read(&self) -> u8 { 42 } } ",
+            "impl Gauge for u16 { fn read(&self) -> u8 { 256 } }",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "256");
+    }
+
+    #[test]
+    fn concrete_trait_methods_match_parameter_types_and_aliases() {
+        let source = concat!(
+            "type Sample = i16; ",
+            "trait Gauge { fn read(&self, sample: Sample, enabled: bool) -> u8; } ",
+            "impl Gauge for u16 { fn read(&self, _: i16, _: bool) -> u8 { 42 } } ",
+            "fn check() where u16: Gauge {}",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("_: i16", "_: u16");
+        let module = Parser::new(&source).parse_module::<4, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "u16");
+    }
+
+    #[test]
+    fn concrete_trait_methods_reject_missing_and_extra_parameters() {
+        for source in [
+            "trait Gauge { fn reset(&self, value: u8); } impl Gauge for u8 { fn reset(&self) {} }",
+            "trait Gauge { fn reset(&self); } impl Gauge for u8 { fn reset(&self, value: u8) {} }",
+        ] {
+            let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+            );
+        }
+    }
+
+    #[test]
+    fn concrete_trait_methods_use_each_implementations_trait_arguments() {
+        let source = concat!(
+            "type Sample = i16; ",
+            "trait Read<T> { fn read(&self, input: T) -> T; } ",
+            "impl Read<Sample> for u8 { fn read(&self, _: i16) -> i16 { -42 } } ",
+            "impl Read<u16> for u8 { fn read(&self, _: u16) -> u16 { 42 } } ",
+            "fn check() where u8: Read<Sample> + Read<u16> {}",
+        );
+        let module = Parser::new(source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("_: i16", "_: u16");
+        let module = Parser::new(&source).parse_module::<5, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "u16");
+    }
+
+    #[test]
+    fn concrete_trait_methods_use_resolved_default_arguments_and_self() {
+        let source = concat!(
+            "trait Read<T = Self, Output = T> { fn read(&self, input: T) -> Output; } ",
+            "impl Read for u8 { fn read(&self, _: Self) -> Self { 42 } } ",
+            "fn check() where u8: Read {}",
+        );
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let implementations =
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        implementations.prove_module(&module, &traits).unwrap();
+
+        let source = source.replace("-> Self", "-> u16");
+        let module = Parser::new(&source).parse_module::<3, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+        assert_eq!(
+            error.kind,
+            SourceTraitImplementationErrorKind::TraitMethodSignatureMismatch
+        );
+    }
+
+    #[test]
     fn trait_object_bindings_resolve_parameterized_inherited_associated_types() {
         let source = concat!(
             "trait Supply<T> { type Item; } trait Middle<T> where Self: Supply<T> {} ",

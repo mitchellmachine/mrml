@@ -1136,17 +1136,27 @@ impl<'source> TraitDeclaration<'source> {
 pub(crate) struct TraitMethodSignature<'source> {
     pub(crate) name: &'source str,
     pub(crate) name_span: Span,
-    pub(crate) receiver: bool,
+    pub(crate) receiver: Option<TraitMethodReceiver>,
     generic_parameters: [Option<&'source str>; MAX_SOURCE_TRAIT_ARGUMENTS],
     generic_parameter_count: usize,
+    lifetime_parameter_count: usize,
     parameters: [Option<TypeRef<'source>>; MAX_TRAIT_METHOD_PARAMETERS],
     pub(crate) return_type: Option<TypeRef<'source>>,
-    pub(crate) default_body: Option<TraitMethodDefault<'source>>,
+    pub(crate) body: Option<TraitMethodBody<'source>>,
     pub(crate) receiver_bound: Option<(TypeRef<'source>, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TraitMethodDefault<'source> {
+pub(crate) enum TraitMethodReceiver {
+    Value,
+    Borrowed {
+        mutable: bool,
+        static_lifetime: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TraitMethodBody<'source> {
     Unit(Span),
     Integer { literal: &'source str, span: Span },
 }
@@ -1154,6 +1164,16 @@ pub(crate) enum TraitMethodDefault<'source> {
 impl<'source> TraitMethodSignature<'source> {
     pub(crate) fn generic_parameters(&self) -> &[Option<&'source str>] {
         &self.generic_parameters[..self.generic_parameter_count]
+    }
+
+    pub(crate) fn supports_concrete_implementation(&self) -> bool {
+        self.generic_parameter_count == 0
+            && self.lifetime_parameter_count == 0
+            && self.receiver_bound.is_none()
+    }
+
+    pub(crate) fn parameter_types(&self) -> &[Option<TypeRef<'source>>] {
+        &self.parameters
     }
 
     pub(crate) fn non_receiver_types(&self) -> impl Iterator<Item = TypeRef<'source>> + '_ {
@@ -1265,6 +1285,8 @@ pub struct TraitImplementation<'source> {
     associated_types:
         [Option<TraitAssociatedTypeImplementation<'source>>; MAX_TRAIT_ASSOCIATED_TYPES],
     associated_type_count: usize,
+    methods: [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS],
+    method_count: usize,
     pub body: Span,
 }
 
@@ -1297,6 +1319,10 @@ impl<'source> TraitImplementation<'source> {
 
     pub const fn associated_type_count(&self) -> usize {
         self.associated_type_count
+    }
+
+    pub(crate) fn methods(&self) -> &[Option<TraitMethodSignature<'source>>] {
+        &self.methods[..self.method_count]
     }
 }
 
@@ -5815,7 +5841,7 @@ impl<'source> Parser<'source> {
         Ok((references, nested, elided))
     }
 
-    fn method_default_body(&mut self) -> Result<TraitMethodDefault<'source>, ParseError> {
+    fn method_body(&mut self) -> Result<TraitMethodBody<'source>, ParseError> {
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
         while let Some(token) = self.peek()? {
             if token.kind == TokenKind::CloseBrace {
@@ -5838,7 +5864,7 @@ impl<'source> Parser<'source> {
                     start: token.span.start,
                     end: literal.span.end,
                 };
-                return Ok(TraitMethodDefault::Integer {
+                return Ok(TraitMethodBody::Integer {
                     literal: &self.source[span.start..span.end],
                     span,
                 });
@@ -5859,7 +5885,7 @@ impl<'source> Parser<'source> {
             TokenKind::CloseBrace,
             ParseErrorKind::UnsupportedTraitDefaultBody,
         )?;
-        Ok(TraitMethodDefault::Unit(Span {
+        Ok(TraitMethodBody::Unit(Span {
             start: open.span.start,
             end: close.span.end,
         }))
@@ -5935,6 +5961,8 @@ impl<'source> Parser<'source> {
             ParseErrorKind::ExpectedParameterSeparator,
         )?;
         let mut borrowed = self.take_text("&")?.is_some();
+        let mut mutable = false;
+        let mut static_lifetime = false;
         let lifetime_names = &lifetime_parameters[..lifetime_parameter_count];
         if borrowed {
             if self
@@ -5943,8 +5971,9 @@ impl<'source> Parser<'source> {
             {
                 let lifetime = self.take()?.unwrap();
                 self.check_method_lifetime(lifetime, lifetime_names)?;
+                static_lifetime = lifetime.text == "'static";
             }
-            self.take_text("mut")?;
+            mutable = self.take_text("mut")?.is_some();
         }
         let receiver = self.take_text("self")?.is_some();
         if borrowed && !receiver {
@@ -5953,8 +5982,12 @@ impl<'source> Parser<'source> {
         }
         if receiver && !borrowed && self.take_text(":")?.is_some() {
             let ty = self.type_until(&[TokenKind::Comma, TokenKind::CloseParen])?;
-            let (references, _, _) = self.method_reference_lifetimes(ty, lifetime_names)?;
-            borrowed = references != 0;
+            self.method_reference_lifetimes(ty, lifetime_names)?;
+            if let Some((reference, _)) = reference_type_parts(ty.text) {
+                borrowed = true;
+                mutable = reference.mutable;
+                static_lifetime = reference.has_static_lifetime;
+            }
             if ungrouped_type(ty.referent_or_self().text) != "Self" {
                 return Err(ParseError {
                     kind: ParseErrorKind::UnsupportedTraitBody,
@@ -6009,7 +6042,7 @@ impl<'source> Parser<'source> {
                 None
             };
         let receiver_bound = self.associated_type_receiver_bound()?;
-        let default_body = if self
+        let body = if self
             .peek()?
             .is_some_and(|token| token.kind == TokenKind::OpenBrace)
         {
@@ -6019,7 +6052,7 @@ impl<'source> Parser<'source> {
                     span,
                 });
             }
-            Some(self.method_default_body()?)
+            Some(self.method_body()?)
         } else {
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
             None
@@ -6043,15 +6076,24 @@ impl<'source> Parser<'source> {
                 });
             }
         }
+        let receiver = receiver.then_some(if borrowed {
+            TraitMethodReceiver::Borrowed {
+                mutable,
+                static_lifetime,
+            }
+        } else {
+            TraitMethodReceiver::Value
+        });
         let method = TraitMethodSignature {
             name: name.text,
             name_span: name.span,
             receiver,
             generic_parameters,
             generic_parameter_count,
+            lifetime_parameter_count,
             parameters,
             return_type,
-            default_body,
+            body,
             receiver_bound,
         };
         for ty in method.non_receiver_types() {
@@ -6069,6 +6111,36 @@ impl<'source> Parser<'source> {
             }
         }
         Ok(method)
+    }
+
+    fn trait_method_item(
+        &mut self,
+        methods: &mut [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS],
+        method_count: &mut usize,
+        parameters: &[Option<&'source str>],
+        requires_body: bool,
+    ) -> Result<(), ParseError> {
+        let method = self.trait_method_signature(parameters)?;
+        let error = |kind| ParseError {
+            kind,
+            span: method.name_span,
+        };
+        if *method_count == methods.len() {
+            return Err(error(ParseErrorKind::TooManyTraitMethods));
+        }
+        if methods[..*method_count]
+            .iter()
+            .flatten()
+            .any(|known| known.name == method.name)
+        {
+            return Err(error(ParseErrorKind::DuplicateTraitMethod));
+        }
+        if requires_body && method.body.is_none() {
+            return Err(error(ParseErrorKind::ExpectedBody));
+        }
+        methods[*method_count] = Some(method);
+        *method_count += 1;
+        Ok(())
     }
 
     fn trait_declaration(&mut self, public: bool) -> Result<TraitDeclaration<'source>, ParseError> {
@@ -6218,24 +6290,13 @@ impl<'source> Parser<'source> {
             {
                 break self.take()?.unwrap();
             }
-            if let Some(keyword) = self.take_text("fn")? {
-                if method_count == methods.len() {
-                    return Err(self.error(ParseErrorKind::TooManyTraitMethods, Some(keyword)));
-                }
-                let method =
-                    self.trait_method_signature(&generic_parameters[..generic_parameter_count])?;
-                if methods[..method_count]
-                    .iter()
-                    .flatten()
-                    .any(|known| known.name == method.name)
-                {
-                    return Err(ParseError {
-                        kind: ParseErrorKind::DuplicateTraitMethod,
-                        span: method.name_span,
-                    });
-                }
-                methods[method_count] = Some(method);
-                method_count += 1;
+            if self.take_text("fn")?.is_some() {
+                self.trait_method_item(
+                    &mut methods,
+                    &mut method_count,
+                    &generic_parameters[..generic_parameter_count],
+                    false,
+                )?;
                 continue;
             }
             if associated_type_count == MAX_TRAIT_ASSOCIATED_TYPES {
@@ -6391,12 +6452,23 @@ impl<'source> Parser<'source> {
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
         let mut associated_types = [None; MAX_TRAIT_ASSOCIATED_TYPES];
         let mut associated_type_count = 0usize;
+        let mut methods = [None; MAX_TRAIT_METHODS];
+        let mut method_count = 0;
         let close = loop {
             if self
                 .peek()?
                 .is_some_and(|token| token.kind == TokenKind::CloseBrace)
             {
                 break self.take()?.unwrap();
+            }
+            if self.take_text("fn")?.is_some() {
+                self.trait_method_item(
+                    &mut methods,
+                    &mut method_count,
+                    &generic_parameters[..generic_parameter_count],
+                    true,
+                )?;
+                continue;
             }
             if associated_type_count == MAX_TRAIT_ASSOCIATED_TYPES {
                 let token = self.peek()?;
@@ -6448,6 +6520,8 @@ impl<'source> Parser<'source> {
             where_predicate_count,
             associated_types,
             associated_type_count,
+            methods,
+            method_count,
             body: Span {
                 start: open.span.start,
                 end: close.span.end,
