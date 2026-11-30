@@ -520,6 +520,20 @@ impl<'a> PeImage<'a> {
             characteristics: u32::from_le_bytes(record[36..40].try_into().unwrap()),
         })
     }
+    pub(crate) fn has_file_backed_rx_entry(&self) -> Result<bool, PeError> {
+        for index in 0..self.section_count() {
+            let section = self.section(index)?;
+            let raw = self.sections.get(index).ok_or(PeError::InvalidSection)?;
+            let logical_bytes = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            if section.readable() && section.executable() && !section.writable()
+                && self.entry_rva.checked_sub(section.virtual_address)
+                    .is_some_and(|offset| offset < logical_bytes.min(section.file_size)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
 
     /// Check the linked PE entry landing instruction, not the presence of
@@ -734,7 +748,7 @@ pub(crate) mod tests {
         pe
     }
 
-    fn relocatable_pe() -> [u8; 1536] {
+    pub(crate) fn relocatable_pe() -> [u8; 1536] {
         let mut pe = [0u8; 1536];
         pe[..1024].copy_from_slice(&valid_pe());
         pe[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
@@ -756,6 +770,15 @@ pub(crate) mod tests {
         pe[0x404..0x408].copy_from_slice(&12u32.to_le_bytes());
         pe[0x408..0x40a].copy_from_slice(&0xa000u16.to_le_bytes());
         pe
+    }
+
+    #[test]
+    fn observed_entry_must_be_inside_logical_and_file_backed_code() {
+        let mut bytes = valid_pe();
+        assert_eq!(PeImage::parse(&bytes).unwrap().has_file_backed_rx_entry(), Ok(true));
+        // The raw section extends to 0x1200, but its linked code ends at 0x1020.
+        bytes[0xa8..0xac].copy_from_slice(&0x1020u32.to_le_bytes());
+        assert_eq!(PeImage::parse(&bytes).unwrap().has_file_backed_rx_entry(), Ok(false));
     }
 
     #[test]

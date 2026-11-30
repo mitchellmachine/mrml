@@ -101,6 +101,9 @@ impl BootKernelPlacement {
         Ok(Self { physical, virtual_base, bytes })
     }
 
+    pub(crate) const fn virtual_base(self) -> u64 { self.virtual_base }
+    pub(crate) const fn image_bytes(self) -> u64 { self.bytes }
+
     /// Translate one complete page within the relocated allocation.
     pub fn image_frame(self, virtual_page: u64) -> Option<PhysAddr> {
         let offset = virtual_page.checked_sub(self.virtual_base)?;
