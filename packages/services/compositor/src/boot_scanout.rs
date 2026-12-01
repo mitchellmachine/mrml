@@ -99,11 +99,96 @@ pub fn publish_total_guest_panel<E, const N: usize, const DOMAINS: usize>(
     reply: &[u8; mrml_boot_frame::BOOT_REPLY_BYTES],
     scanout: &mut [u8],
 ) -> Result<(), BootScanoutError> {
+    prepare_total_guest_panel(
+        admission, route, expected, capabilities, control, binding, current, output, reply,
+    )?.paint(current, output, scanout)
+}
+
+/// One publication from the broker's immutable panel reply. Its lifetime keeps
+/// the original admission and grant tables borrowed until painting finishes.
+/// MDP2 includes pixels in the same stopped Desktop guest reply. It carries
+/// no reference or read authority to another service's backing.
+pub struct PreparedBootPanel<'a> {
+    panel: mrml_boot_frame::BootPanel<'a>,
+    raster: Option<mrml_boot_frame::BootRaster<'a>>,
+    identity: DisplayOutputIdentity,
+    layout: FramebufferLayout,
+}
+
+impl PreparedBootPanel<'_> {
+    pub fn paint(
+        self,
+        current: DisplayOutputIdentity,
+        layout: FramebufferLayout,
+        scanout: &mut [u8],
+    ) -> Result<(), BootScanoutError> {
+        if self.identity != current || self.layout != layout {
+            return Err(BootScanoutError::StaleOutput);
+        }
+        if let Some(raster) = self.raster {
+            project_boot_raster(raster, layout, scanout)
+        } else {
+            crate::boot_panel::paint(self.panel, layout, scanout)
+        }.map_err(BootScanoutError::Framebuffer)
+    }
+}
+
+/// Validate before the output owner opens its writable framebuffer view.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_total_guest_panel<'a, E, const N: usize, const DOMAINS: usize>(
+    admission: &'a IsolationAdmissionTable<DOMAINS>,
+    route: &'a RoutedIsolationService<E>,
+    expected: IsolationServiceSpec,
+    capabilities: &'a CapabilitySpace<N>,
+    control: Capability,
+    binding: DisplayOutputIdentity,
+    current: DisplayOutputIdentity,
+    layout: FramebufferLayout,
+    reply: &'a [u8; mrml_boot_frame::BOOT_REPLY_BYTES],
+) -> Result<PreparedBootPanel<'a>, BootScanoutError> {
     validate_route(admission, route, expected)?;
     validate_output(capabilities, control, binding, current)?;
-    let panel = mrml_boot_frame::BootPanel::decode(reply)
+    let (panel, raster) = mrml_boot_frame::BootPanel::decode_projection(reply)
         .map_err(|_| BootScanoutError::CaptureUnavailable)?;
-    crate::boot_panel::paint(panel, output, scanout).map_err(BootScanoutError::Framebuffer)
+    Ok(PreparedBootPanel { panel, raster, identity: current, layout })
+}
+
+/// Expand literal guest colors directly into the owner's checked viewport.
+/// Splitting at each source row keeps temporary storage constant.
+fn project_boot_raster(
+    raster: mrml_boot_frame::BootRaster<'_>,
+    layout: FramebufferLayout,
+    pixels: &mut [u8],
+) -> Result<(), FramebufferError> {
+    use mrml_boot_frame::{HEIGHT, WIDTH};
+    let mut surface = FramebufferSurface::from_layout(layout, pixels)?;
+    let (x, y, width, height) = fit_viewport(
+        WIDTH, HEIGHT, layout.width() as usize, layout.height() as usize,
+    );
+    surface.fill_rectangle(0, 0, layout.width(), layout.height(), Color {
+        red: 0x0b, green: 0x3b, blue: 0x5a,
+    })?;
+    let mut offset = 0;
+    for (mut count, [blue, green, red, _]) in raster.runs() {
+        while count > 0 {
+            let row = offset / WIDTH;
+            let column = offset % WIDTH;
+            let span = count.min(WIDTH - column);
+            let left = (column * width).div_ceil(WIDTH);
+            let right = ((column + span) * width).div_ceil(WIDTH);
+            let top = (row * height).div_ceil(HEIGHT);
+            let bottom = ((row + 1) * height).div_ceil(HEIGHT);
+            if right > left && bottom > top {
+                surface.fill_rectangle(
+                    (x + left) as u32, (y + top) as u32,
+                    (right - left) as u32, (bottom - top) as u32, Color { red, green, blue },
+                )?;
+            }
+            offset += span;
+            count -= span;
+        }
+    }
+    Ok(())
 }
 
 fn validate_route<E, const DOMAINS: usize>(
@@ -461,6 +546,95 @@ mod tests {
             Err(BootScanoutError::InvalidRoute)
         );
         assert_eq!(screen, frame);
+    }
+
+    #[test]
+    fn guest_runs_match_raw_snapshot_projection_with_padding_and_channel_order() {
+        use mrml_boot_frame::{BOOT_REPLY_BYTES, BootPanel, COLORS, FRAME_BYTES, HEIGHT, TAG, WIDTH};
+        let mut reply = [0; BOOT_REPLY_BYTES];
+        let mut raw = [0; FRAME_BYTES];
+        let panel = BootPanel { open: true, keys: 0, input: b"", output: b"OK" };
+        panel.encode_with_raster(&mut reply, |slot| {
+            let mut end = 8usize;
+            for (i, span) in raw.chunks_mut(153 * 4).enumerate() {
+                let index = i % COLORS.len();
+                for pixel in span.chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&COLORS[index]);
+                }
+                slot[end..end + 2].copy_from_slice(&[(span.len() / 4) as u8, index as u8]);
+                end += 2;
+            }
+            slot[..4].copy_from_slice(&TAG);
+            slot[4..6].copy_from_slice(&(end as u16).to_le_bytes());
+            Ok(())
+        }).unwrap();
+        let source = FramebufferLayout::new(
+            FRAME_BYTES as u64, WIDTH as u32, HEIGHT as u32, WIDTH as u32,
+            PixelFormat::BlueGreenRedReserved,
+        ).unwrap();
+        for (w, h) in [(37, 24), (245, 143)] {
+            for format in [PixelFormat::RedGreenBlueReserved, PixelFormat::BlueGreenRedReserved] {
+                let layout = FramebufferLayout::new((w + 3) as u64 * h as u64 * 4, w, h, w + 3, format).unwrap();
+                let mut expected = [0x7b; 248 * 143 * 4];
+                let mut actual = expected;
+                fit_visible_pixels(source, &raw, layout, &mut expected).unwrap();
+                let (_, raster) = BootPanel::decode_projection(&reply).unwrap();
+                project_boot_raster(raster.unwrap(), layout, &mut actual).unwrap();
+                assert_eq!(actual.as_slice(), expected.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn panel_publication_is_bound_to_its_output_and_live_grants() {
+        use mrml_kernel::{ObjectId, prepare_isolation_service_route};
+
+        let mut admission = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+            TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+        ).unwrap();
+        let route = prepare_isolation_service_route(&mut admission, spec).unwrap()
+            .commit(&mut admission, ()).unwrap();
+        let output = DisplayOutputIdentity::new(ObjectId(3), 1).unwrap();
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(output.object(), Rights::CONTROL).unwrap();
+        let format = PixelFormat::BlueGreenRedReserved;
+        let layout = FramebufferLayout::new(32, 2, 2, 4, format).unwrap();
+        let mut reply = [0; mrml_boot_frame::BOOT_REPLY_BYTES];
+        mrml_boot_frame::BootPanel { open: false, keys: 0, input: &[], output: &[] }
+            .encode(&mut reply).unwrap();
+        let mut screen = [0x55; 32];
+        let prepare = || prepare_total_guest_panel(
+            &admission, &route, spec, &caps, control, output, output, layout, &reply,
+        ).unwrap();
+        for (identity, observed) in [
+            (DisplayOutputIdentity::new(output.object(), 2).unwrap(), layout),
+            (output, FramebufferLayout::new(32, 2, 2, 3, format).unwrap()),
+        ] {
+            assert_eq!(prepare().paint(identity, observed, &mut screen), Err(BootScanoutError::StaleOutput));
+            assert_eq!(screen, [0x55; 32]);
+        }
+        prepare().paint(output, layout, &mut screen).unwrap();
+        for row in screen.chunks_exact(16) {
+            assert_eq!(row[..8], [27, 22, 19, 0, 27, 22, 19, 0]);
+            assert_eq!(row[8..], [0x55; 8]);
+        }
+        let displayed = screen;
+        let raster_prefix = [0x55; mrml_boot_frame::BOOT_REPLY_BYTES];
+        assert_eq!(publish_total_guest_panel(
+            &admission, &route, spec, &caps, control, output, output, layout, &raster_prefix, &mut screen,
+        ), Err(BootScanoutError::CaptureUnavailable));
+        caps.revoke(control).unwrap();
+        assert_eq!(publish_total_guest_panel(
+            &admission, &route, spec, &caps, control, output, output, layout, &reply, &mut screen,
+        ), Err(BootScanoutError::WrongAuthority));
+        let fresh = caps.insert(output.object(), Rights::CONTROL).unwrap();
+        admission.retire(route.domain()).unwrap();
+        assert_eq!(publish_total_guest_panel(
+            &admission, &route, spec, &caps, fresh, output, output, layout, &reply, &mut screen,
+        ), Err(BootScanoutError::InvalidRoute));
+        assert_eq!(screen, displayed);
     }
 
     #[test]

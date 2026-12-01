@@ -211,7 +211,7 @@ impl BootDisplay {
             Self::Desktop(crate::qemu_display::DesktopScene::Idle) => "desktop-responsive-idle",
             Self::Desktop(crate::qemu_display::DesktopScene::Draft) => "desktop-responsive-draft",
             Self::Desktop(crate::qemu_display::DesktopScene::Enter) => "desktop-responsive-enter",
-            Self::Desktop(crate::qemu_display::DesktopScene::Persistent) => "desktop-responsive-clishell-demo",
+            Self::Desktop(crate::qemu_display::DesktopScene::Persistent) => "desktop-guest-raster-ready",
             Self::Desktop(crate::qemu_display::DesktopScene::LiveKeyboard) => "desktop-responsive-clishell-live",
         }
     }

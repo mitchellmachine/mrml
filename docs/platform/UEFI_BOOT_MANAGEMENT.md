@@ -39,8 +39,8 @@ internal system disk is not a target.
 
 Use the device-free persistent-desktop image for a display-only check. It
 boots one signed desktop microVM and uses a synthetic `echo ready` command.
-The boot compositor tiles the panels at the active framebuffer resolution
-and keeps controls and glyphs compact. This does not set the video mode or
+The boot compositor presents the opened panel, then fits the signed guest's
+120 x 70 raster into the current framebuffer. This does not set the video mode or
 confirm EDID matching. Do not use the KVM-only keyboard image on hardware.
 
 ```text
@@ -60,8 +60,8 @@ preflight the exact file to be written.
 
 Use the same dedicated expendable stick and one-time boot procedure above.
 Record the firmware version, current Secure Boot state and a photo of the
-screen. In the current image, look for a full-width workspace bar, `READY`
-in `CLISHELL`, and (when there is room for the input pane) `11` under `KEYS`.
+screen. In the current persistent profile, the final centered raster shows
+`>READY` in the terminal and `11` under `KEYS`.
 No key presses are required. The earlier images showed `>A` and `1` as a
 small upper-left tile or a scaled centered preview. A lingering `VMX`
 startup label, blank screen, or `NOT PASSED` is not a pass. The diagnostic
