@@ -7794,12 +7794,23 @@ impl<'source> Parser<'source> {
     }
 
     pub fn parse_module<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
-        mut self,
+        self,
     ) -> Result<Module<'source, MAX_ITEMS, MAX_PARAMETERS>, ParseError> {
+        let mut module = Module::empty();
+        self.parse_empty_module_into(&mut module)?;
+        Ok(module)
+    }
+
+    // Keep the large module out of the parser's return value on the compile path.
+    // Callers supply a fresh empty table and discard it if parsing fails.
+    pub(crate) fn parse_empty_module_into<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        mut self,
+        module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    ) -> Result<(), ParseError> {
+        debug_assert_eq!(module.item_count, 0);
         self.lexer.skip_source_header();
         // The supported source subset already compiles without a standard library.
         self.crate_attributes()?;
-        let mut module = Module::empty();
         while self.peek()?.is_some() {
             if module.item_count == MAX_ITEMS {
                 let token = self.peek()?;
@@ -7860,7 +7871,7 @@ impl<'source> Parser<'source> {
                 if visibility.is_some() || no_mangle || naked || export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
                 }
-                self.use_declaration(&mut module)?;
+                self.use_declaration(module)?;
                 continue;
             }
             if let Some(keyword) = keyword
@@ -8083,8 +8094,8 @@ impl<'source> Parser<'source> {
             module.item_count += 1;
         }
         module.resolve_import_targets();
-        self.validate_named_sized_bounds(&module)?;
-        Ok(module)
+        self.validate_named_sized_bounds(module)?;
+        Ok(())
     }
 
     fn validate_named_sized_bounds<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
