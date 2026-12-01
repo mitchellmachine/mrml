@@ -190,53 +190,56 @@ impl Screen {
         }
     }
     pub fn input(&mut self) -> Result<Input> {
-        loop {
-            let mut msg = Msg::default();
-            // SAFETY: messages and window belong to this thread. Dispatch
-            // performs default painting before the retained image is redrawn.
-            unsafe {
-                if IsWindow(self.window) == 0 {
-                    return Ok(Input::Quit);
+        pump(self.window, || self.draw())
+    }
+}
+pub(crate) fn pump(window: Handle, mut repaint: impl FnMut() -> Result<()>) -> Result<Input> {
+    loop {
+        let mut msg = Msg::default();
+        // SAFETY: messages and window belong to this thread. Dispatch
+        // performs default painting before the retained image is redrawn.
+        unsafe {
+            if IsWindow(window) == 0 {
+                return Ok(Input::Quit);
+            }
+            match GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) {
+                -1 => return Err("window input failed".into()),
+                0 => return Ok(Input::Quit),
+                _ => {}
+            }
+            if msg.message == 0x100 {
+                let modifier = if GetKeyState(0x5b) < 0 || GetKeyState(0x5c) < 0 {
+                    8
+                } else if GetKeyState(16) < 0 {
+                    2
+                } else {
+                    0
+                };
+                if GetKeyState(17) < 0 || GetKeyState(18) < 0 {
+                    continue;
                 }
-                match GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) {
-                    -1 => return Err("window input failed".into()),
-                    0 => return Ok(Input::Quit),
-                    _ => {}
+                let scan = match msg.w {
+                    65..=90 => msg.w as i32 - 65 + 4,
+                    49..=57 => msg.w as i32 - 49 + 30,
+                    48 => 39,
+                    13 => 40,
+                    27 => 41,
+                    8 => 42,
+                    9 => 43,
+                    32 => 44,
+                    33 => 75,
+                    34 => 78,
+                    116 => 62,
+                    117 => 63,
+                    _ => 0,
+                };
+                if let Some(input) = super::key(scan, modifier) {
+                    return Ok(input);
                 }
-                if msg.message == 0x100 {
-                    let modifier = if GetKeyState(0x5b) < 0 || GetKeyState(0x5c) < 0 {
-                        8
-                    } else if GetKeyState(16) < 0 {
-                        2
-                    } else {
-                        0
-                    };
-                    if GetKeyState(17) < 0 || GetKeyState(18) < 0 {
-                        continue;
-                    }
-                    let scan = match msg.w {
-                        65..=90 => msg.w as i32 - 65 + 4,
-                        49..=57 => msg.w as i32 - 49 + 30,
-                        48 => 39,
-                        13 => 40,
-                        27 => 41,
-                        8 => 42,
-                        9 => 43,
-                        32 => 44,
-                        33 => 75,
-                        34 => 78,
-                        116 => 62,
-                        117 => 63,
-                        _ => 0,
-                    };
-                    if let Some(input) = super::key(scan, modifier) {
-                        return Ok(input);
-                    }
-                }
-                DispatchMessageW(&msg);
-                if msg.message == 15 && IsWindow(self.window) != 0 {
-                    self.draw()?;
-                }
+            }
+            DispatchMessageW(&msg);
+            if msg.message == 15 && IsWindow(window) != 0 {
+                repaint()?;
             }
         }
     }
@@ -252,11 +255,12 @@ impl Drop for Screen {
     }
 }
 #[repr(C)]
-struct Guid(u32, u16, u16, [u8; 8]);
+#[derive(PartialEq, Eq)]
+pub(crate) struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 #[link(name = "ole32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn CoInitializeEx(reserved: Handle, mode: u32) -> i32;
-    fn CoCreateInstance(
+    pub(crate) fn CoCreateInstance(
         class: *const Guid,
         outer: Handle,
         context: u32,

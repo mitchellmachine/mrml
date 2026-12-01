@@ -36,6 +36,37 @@ Host binaries are in `target/mrml-native/windows/release` or `target/mrml-native
 
 Try opening CLISHELL, typing `status` and pressing Enter. The reader announces “Shell ready.” The `help` command gives the built-ins. Ordinary echo arguments and unknown command text remain private to the local visual session. The public history represents these submissions with “Private output.” Private input is never sent to speech, Braille, the event stream or the text tree.
 
+## Use a host screen reader
+
+Launch the semantic window with the same signed guest and independent verification key. The default leaves built-in speech off. The window works without a framebuffer grant. Add `--inspect-only` for inspection and local review with guest keyboard and routing endpoints withheld.
+
+```text
+mrml-desktop-vmm desktop.signed desktop.public --reader --cells 80
+```
+
+On Windows, the UI Automation control tree uses the guest's reading order and full `slot.incarnation` as AutomationId. Workspaces are tab items with SelectionItem state. Launch and close are buttons, regions are panes and CLISHELL is a document. Its read-only Value pattern contains up to six public rows. The child named **Public output history** provides native text ranges for review. HelpText carries the public output cursor or “No public output cursor.” Native keyboard focus follows committed guest focus. Destroying a terminal retires its provider before publishing the replacement.
+
+A submission produces a UI Automation Notification containing the already-redacted output. History changes also produce a Value property event; live speech does not require diffing history. The provider accepts no guest action callbacks. Use the keyboard table above to operate the local seat. Page Down reviews the next Braille label or segment and F5 routes the first mapped cell. Screen-reader character echo is a separate local reader setting. MRML publishes no keystrokes or editing buffer in its automation tree or notification payloads. [Windows Terminal accessibility notes](https://github.com/microsoft/terminal/blob/main/doc/terminal-a11y-2023.md#ui-automation-notification-related-improvements) · [Microsoft UI Automation providers](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-serversideprovider)
+
+On Linux, `--reader` opens a GTK 3 window on the session display. GTK's accessibility bridge publishes labelled controls on AT-SPI with the same guest IDs. Workspaces are a group of radio buttons, CLISHELL is a read-only text widget with the terminal role, and GTK supplies text, focus and child-change events. Installations running the console or SDL entry can use those paths without GTK. [GTK widget accessibility](https://docs.gtk.org/gtk3/method.Widget.get_accessible.html) · [AT-SPI interfaces](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/)
+
+### Repeat the Windows client check
+
+```text
+mrml-desktop-vmm.exe --reader-client-check desktop.signed desktop.public
+```
+
+The command starts a standard Microsoft UI Automation client and the actual WHP guest on a private, unshown Windows desktop. It leaves the user's desktop selected. It directs Tab, Enter, text, Page Down and F5 to the fixture window only. The client independently checks ordered focus, selected workspace, CLISHELL's role and name, public history and cursor, submitted-text notifications and ValueChanged payloads. It checks that routing focuses Close terminal while CLISHELL remains available, then closes and reopens it and queries the retired ID. The SDK reports element-unavailable for new name and ID queries. A previously acquired value pattern can return an empty string after disconnection.
+
+### Manual reader acceptance
+
+Use a disposable interactive session with one already-configured reader at a time. Repeat separately with Narrator and NVDA on Windows, or Orca on Linux. Start the semantic window with 80 cells and built-in voice off. Record the reader version, navigation mode, speech or Braille output and any duplicate or skipped announcements.
+
+1. Tab through the six initial controls back to Open terminal. Check the workspace selection, names and order. Press Enter. Check that the reader follows focus to CLISHELL.
+2. Type `status` and press Enter. Listen for “Shell ready,” then independently review the public history and cursor. Type a disposable `echo` canary and submit. The new history entry and app-originated live message should contain only “Private output.” Distinguish local keyboard echo from an application announcement.
+3. Press Page Down and F5. Confirm the focused item is Close terminal and the same terminal remains available. Press Enter to close it and Enter again to reopen it. Confirm the new terminal has empty history, a new ID and fresh focus.
+4. Repeat inspection with `--reader --inspect-only`. Enter and routing cannot open or close a guest control. End the session with Escape.
+
 ## Text and Braille
 
 Pass `--inspect-only` for a local session with semantic inspection only. Pass `--agent` to also grant ordinary semantic focus and activation. Both modes exclude screen capture, keyboard and Braille routing rights. The platform boundary independently validates the task's endpoint capability. Flags select fixture grants at startup. Scope is this disposable workspace, including only visible tiles. This tool exposes no remote listener.
@@ -86,7 +117,13 @@ The base was GitHub main `fc8f8115af3c01939284a44edb7a0197cd783531`. Oracle 5 bu
 | Package tests and assurance | Desktop passed 18 tests on each host. The VMM tool passed 3 on each host. Windows also passed the terminal-probe, boot-frame, graphics and compositor default suites. Optional independently signed graphics and compositor cases were skipped by their default suites. Manifest formatting, lock validation and repository assurance passed. |
 | Existing QEMU boot regression | `mrml usb image-vmx-desktop-persistent target/desktop-vmm-check/development.img` followed by `mrml usb test-vmx-desktop-persistent` with that image, Arch OVMF CODE/VARS and QEMU passed the TCG control and nested KVM boot. The 1024 × 768 output verifier reported `desktop-guest-raster-ready`. This exercises the separate existing boot diagnostic. |
 
-This path is a single signed desktop microVM containing a bounded shell fixture. The runner uses a host-side kernel task inbox and a guest port bridge. The separately scheduled installed CLISHELL service, production desktop startup, multi-user scopes, UI Automation/AT-SPI providers, real Braille hardware, trusted-prompt operation and disabled-user acceptance require further integration or testing. The code does not establish acoustic measurements or physical display evidence.
+This path is a single signed desktop microVM containing a bounded shell fixture. The runner uses a host-side kernel task inbox and a guest port bridge. The separately scheduled installed CLISHELL service, production desktop startup, multi-user scopes, physical Braille hardware, trusted-prompt operation and disabled-user acceptance require further integration or testing. The code does not establish acoustic measurements or physical display evidence.
+
+### Native reader development evidence, 2026-12-01
+
+The host-only change started at signed main `76af459d678b2576fac570f4c2f337970a1e91df` and reused the same signed guest. A Windows SDK client on a private desktop received actual focus, structure, ValueChanged and Notification events from WHP. It read the native history text range, saw exactly “Shell ready” and “Private output” as live notifications, and rejected the retired element after opening its replacement. No built-in voice was enabled. The external client exercised UI Automation, not a particular reader's speech rules.
+
+In Arch WSL2, a private D-Bus session with GTK and KVM registered the application in the AT-SPI registry. An independent D-Bus client walked the application and workspace, then read the IDs and names of the six initial guest controls. The KVM launcher's separate `--voice --check` run completed local eSpeak playback. A separate eSpeak-to-PulseAudio playback also completed against WSLg's configured RDP sink. These results cover engine and sink completion; acoustic output was not measured. No Orca executable was available. Narrator, NVDA, a human listener and blind-user usability acceptance remain unverified. No personal assistive settings were changed.
 
 Complexity impact is medium. TCB impact is low and confined to the opt-in hosted development monitor. The bounded event and device records introduce a parser boundary. The design reuses existing IPC, capabilities, isolation, graphics, signature and compositor objects. It introduces no persistent state or authority model. Local platform window and voice libraries are external host dependencies. Session failure is isolated to the disposable guest.
 
