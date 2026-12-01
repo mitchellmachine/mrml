@@ -142,3 +142,53 @@ mrml package verify kernel.mrp --require-signature --output structured
 mrml-kvm-run kernel.mrp package.public kernel.public 1 scanout-service-probe service.signed service.public 1
 mrml-whp-run.exe kernel.mrp package.public kernel.public 1 scanout-service-probe service.signed service.public 1
 ```
+
+### Signed Desktop raster on the virtual display
+
+In the persistent development profile, the output owner first presents the
+signed Desktop microVM's terminal-open panel. The same guest processes
+the synthetic `echo ready` command and renders its 120 × 70 desktop with
+the CPU. Its 4 KiB reply carries the semantic panel fields and a complete
+run-length encoded frame. While the guest is stopped, the owner copies the
+reply, validates the live route, current output generation, CONTROL grant,
+pixel runs and padding, then projects the pixels into the checked viewport.
+With the route still live, withdrawing CONTROL rejects a second publication
+of the same immutable reply before the framebuffer view opens.
+[Guest renderer](../../../packages/services/desktop/src/boot_frame.rs) ·
+[Projection](../../../packages/services/compositor/src/boot_scanout.rs) ·
+[Output owner](../../../packages/system/bootloader/src/vmx_kernel_guest.rs)
+
+On 2026-12-01, the candidate based on `cac4388d3b0eb781e76f60748c37bee7ac2a98fb`
+built a fresh disposable image with SHA-256
+`2bf6b8f3ded02ad2b41118a1d0e687cf8594c52db195c742d996c8b34acef204`.
+On Arch under WSL2 the TCG control reached the expected VMX-absent trace.
+Nested KVM completed the 44-byte trace. QMP captured the 1024 × 768 emulated
+VGA output. The independent verifier checked the viewport edges, border and
+the foreground and background of every scaled glyph cell in `>READY` and
+`11`. It returned `desktop-guest-raster-ready`.
+[Screenshot verifier](../../../packages/tools/mrml/src/qemu_display.rs)
+
+```text
+mrml usb image-vmx-desktop-persistent desktop.img
+mrml usb test-vmx-desktop-persistent desktop.img /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2/x64/OVMF_VARS.4m.fd /usr/bin/qemu-system-x86_64
+mrml test org.mrml.library.boot-frame --target windows --release
+mrml test org.mrml.service.desktop --target windows --release
+mrml test org.mrml.service.compositor --target windows --release
+mrml test org.mrml.library.boot-frame --target linux --release
+mrml test org.mrml.service.desktop --target linux --release
+mrml test org.mrml.service.compositor --target linux --release
+```
+
+With Oracle 5 (`df75c16c97e310baa8accd9e056daa44cc2450c2`), Windows and
+Arch each passed 2 boot-frame, 15 Desktop and 21 default compositor tests.
+The separate signed-application admission command above also passed on both
+hosts with envelope SHA-256
+`0def1624b8f21813c032cc0b7c1f1580923499c6a2ac85235447dbfa0cdf9706`.
+Hosted tests compared all 8,400 guest pixels with the source raster and
+checked scaled output in both channel orders with padded rows.
+
+The live result covers a single signed Desktop service in an opt-in
+development VM. Ordinary delivery of a separately signed compositor's
+snapshot still needs an owner-authorized binding to the scheduled display
+recipient and output generation. Physical scanout and keyboard input were
+outside this test.

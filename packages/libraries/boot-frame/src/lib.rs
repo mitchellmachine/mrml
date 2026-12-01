@@ -143,9 +143,28 @@ pub fn validate_boot_reply(reply: &[u8; BOOT_REPLY_BYTES]) -> Result<(), Error> 
     validate_packet(boot_packet(reply)?)
 }
 
-fn boot_packet(reply: &[u8; BOOT_REPLY_BYTES]) -> Result<&[u8], Error> {
+/// An immutable, fully validated fixed-size raster. Each run is BGRX.
+pub struct BootRaster<'a>(&'a [u8]);
+
+impl BootRaster<'_> {
+    pub fn runs(&self) -> impl Iterator<Item = (usize, [u8; 4])> + '_ {
+        self.0[HEADER_BYTES..].chunks_exact(2)
+            .map(|r| (usize::from(r[0]), COLORS[usize::from(r[1])]))
+    }
+}
+
+fn raster_in_slot(slot: &[u8]) -> Result<BootRaster<'_>, Error> {
+    let packet = boot_packet(slot)?;
+    validate_packet(packet)?;
+    Ok(BootRaster(packet))
+}
+
+fn boot_packet(reply: &[u8]) -> Result<&[u8], Error> {
+    if reply.len() < HEADER_BYTES {
+        return Err(Error::InvalidPacket);
+    }
     let len = usize::from(u16::from_le_bytes([reply[4], reply[5]]));
-    if !(HEADER_BYTES + 2..=MAX_BYTES).contains(&len) || reply[len..].iter().any(|&byte| byte != 0)
+    if !(HEADER_BYTES + 2..=MAX_BYTES.min(reply.len())).contains(&len) || reply[len..].iter().any(|&byte| byte != 0)
     {
         return Err(Error::InvalidPacket);
     }
