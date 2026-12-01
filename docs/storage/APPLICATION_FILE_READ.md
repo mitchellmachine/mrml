@@ -32,7 +32,7 @@ The owner supplies at most 65,536 bytes of private reply staging. On success the
 
 ### Hosted original joiner
 
-The opt-in test reads the original 259,335-byte ONNX file from the host into a deterministic, block-padded COW test backing. It verifies the six-case 12,000-byte ONNX Runtime oracle against its pinned hash. A real storage broker opens this one file, and the hosted admission uses a unit guest payload. The test supplies the provider lookup and application endpoint. The model reader verifies the file's pinned SHA-256 through the READ protocol before using the original operators. Four READs authenticate the entire backing, four fetch pages for the forward pass, and one refetches the bias page. The repeat read from that resident page fails immediately after mount revocation. The test verifies erasure of owner staging, the private reader page, and its digest index. [Pinned identities, Mixed 1 inputs and thresholds](../gpu/graphics-api/MODEL_EXTENTS_AND_JOINER.md)
+The opt-in test reads the original 259,335-byte ONNX file from the host into a deterministic, block-padded COW test backing. It verifies the six-case 12,000-byte ONNX Runtime oracle against its pinned hash. A real storage broker opens this one file, and the hosted admission uses a unit guest payload. The test supplies the provider lookup and application endpoint. The model reader verifies the file's pinned SHA-256 through the READ protocol before using the original operators. Four READs authenticate the entire backing, four fetch pages for the forward pass, and one refetches the bias page. A second consumer opens the same binding, fetches the bias page and confirms that mount revocation blocks its repeated resident read without further backing access. The test verifies erasure of owner staging, the private reader page, and its digest index. [Pinned identities, Mixed 1 inputs and thresholds](../gpu/graphics-api/MODEL_EXTENTS_AND_JOINER.md)
 
 | Host, Oracle 5 release | Mixed 1 logits | Maximum absolute error | RMS error | MRML / reference top ID |
 | --- | ---: | ---: | ---: | ---: |
@@ -42,6 +42,25 @@ The opt-in test reads the original 259,335-byte ONNX file from the host into a d
 To reproduce, build the release host harness with `mrml test org.mrml.service.storage --target windows --release` or the corresponding Linux target. Set `MRML_ZIPFORMER_JOINER` and `MRML_ZIPFORMER_ORACLE` to the two external files. Run the generated `mrml_storage_tests` executable with `--ignored original_mixed_one_through_owner_read_protocol --nocapture` and the package test stack setting `RUST_MIN_STACK=67108864`.
 
 The logical backing is 259,335 bytes. The hosted fixture pads its extent to 262,144 bytes and places it after ten 4,096-byte blocks. Its in-memory block store totals 303,104 bytes. Separate buffers account for 65,536 owner staging bytes, 65,536 reader page bytes and 128 private digest bytes. These are buffer sizes, excluding operator workspace, stack overhead, reference data and transient host fixture construction.
+
+### Freestanding Mixed 1 diagnostic
+
+The opt-in `original_joiner` profile links the complete evaluator and numerical check into the ordinary isolation-probe application. Its local Rust entry accepts a borrowed read backing. The caller keeps ownership and provides bounded reads and liveness, including on resident-page hits. The verified reader requires the exact 259,335-byte original ONNX identity. The binary builds with only the independent oracle as an external input. It retains the 2,000-byte synthetic Mixed 1 vector, whose SHA-256 is `5e96f603bea5c4137e7e1df2be6bf5229c7e2d4923bf6ed89be51633f9c3907f`. The check verifies that digest and evaluates all 500 finite logits against the existing absolute, RMS and top-ID limits. No model bytes are embedded. [Application entry](../../packages/apps/isolation-probe/src/mixed_one.rs) · [Numerical check](../../packages/libraries/model-cpu/src/mixed_one.rs)
+
+Build with Oracle 5 using `mrml build org.mrml.app.isolation-probe --target native --release --feature-profile original_joiner --compile-env MRML_ZIPFORMER_ORACLE=ABSOLUTE_PATH_TO_ORIGINAL.f32le`. The inspected AMD64 PE was 20,992 bytes, SHA-256 `880c5bb6312c6e5cd0fe58908da7b8f110134c2475e97bebcb5c8a37e71fcaaf`, with a 106,496-byte mapped image and an empty import table. Its read-only data contained the Mixed 1 vector. None of the other five complete oracle vectors appeared in the file.
+
+| Application-private workspace | Bytes |
+| --- | ---: |
+| Resident verification page and four digests | 65,664 |
+| Activations, integer sums, weight row and bias bytes | 6,548 |
+| All output logits | 2,000 |
+| Total zero-fill workspace | 74,212 |
+
+The PE declares the workspace as a writable, non-executable section with zero file bytes at RVA `0x6000`. It spans 19 image pages. The entry passes this image address to the Rust check, with the optional file handoff set to absent. Only a successful comparison reaches the passing exit. This is static evidence from the linked PE. No guest ran this profile. [Image entry](../../packages/apps/isolation-probe/src/main.rs)
+
+On Windows and Arch the same freestanding Rust check ran through the existing owner READ protocol. Each host made nine data reads and produced the 500-logit result above. Reusing the workspace with the withdrawn file failed before another data read. The hosted regression also checks missing handoff, a wrong reference and independent rejection under the maximum and RMS thresholds. The 65,536-byte owner staging area remains separate from the application's workspace. [Hosted protocol harness](../../packages/services/storage/src/filesystem_open/protocol_tests.rs)
+
+Both hosts passed the five model CPU tests, the 176 default storage tests and the opt-in owner-backed diagnostic. The existing six-case joiner comparator also passed on both hosts. The workspace-wide build-input audit stopped at the inherited undeclared self-spawn in the hosted runtime stdin test, fingerprint `fnv1a64:a7911a4d7fb5a317`. The runtime test and its manifest match source base `6daea7aa`. [Runtime test](../../packages/libraries/runtime/src/stdin.rs)
 
 ### Native delivery prerequisite
 

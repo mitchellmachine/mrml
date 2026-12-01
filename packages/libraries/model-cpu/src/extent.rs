@@ -32,6 +32,14 @@ pub trait Backing {
     fn byte_len(&self) -> Result<u64, Error>;
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error>;
 }
+impl<S: Backing + ?Sized> Backing for &mut S {
+    fn byte_len(&self) -> Result<u64, Error> {
+        (**self).byte_len()
+    }
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        (**self).read_at(offset, out)
+    }
+}
 impl Backing for &[u8] {
     fn byte_len(&self) -> Result<u64, Error> {
         Ok(self.len() as u64)

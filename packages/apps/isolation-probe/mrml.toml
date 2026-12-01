@@ -104,6 +104,33 @@ path = "packages/apps/isolation-probe/src/joiner.rs"
 reason = "Bind the bounded INT8 tile and synthetic activations to the disposable image."
 
 [[feature]]
+name = "original-joiner"
+
+[[feature_profile]]
+features = ["original-joiner"]
+name = "original_joiner"
+targets = ["MRML_NATIVE"]
+
+[[absent_compile_env]]
+name = "MRML_ZIPFORMER_ORACLE"
+
+[[build_input]]
+fingerprint = "fnv1a64:c66fdf3c7ae90a7f"
+id = "compile-env.original-joiner-oracle"
+kind = "compile-env"
+line = 6
+path = "packages/apps/isolation-probe/src/mixed_one.rs"
+reason = "Locate the external pinned six-case reference for the opt-in numerical check."
+
+[[build_input]]
+fingerprint = "fnv1a64:8d990e2b1be6879d"
+id = "included-file.original-joiner-oracle"
+kind = "included-file"
+line = 6
+path = "packages/apps/isolation-probe/src/mixed_one.rs"
+reason = "Select only the synthetic Mixed 1 reference outputs for the native diagnostic."
+
+[[feature]]
 name = "reader-scratch"
 
 [[feature_profile]]

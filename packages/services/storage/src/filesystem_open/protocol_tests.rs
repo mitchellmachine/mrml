@@ -3,7 +3,7 @@ use crate::file::tests::{Backend as FileBackend, single_extent};
 use mrml_interface_storage_filesystem_v3::{
     BorrowedWriteView, READ_REQUEST_BYTES, ReadError, decode_read_response, encode_read_request,
 };
-use mrml_model_cpu::joiner;
+use mrml_model_cpu::{joiner, mixed_one};
 
 fn open_fixture(
     object: StorageObjectId,
@@ -223,49 +223,41 @@ fn original_mixed_one_through_owner_read_protocol() {
     let protocol = ApplicationFileProtocol::bind(open).unwrap();
     let reads = Cell::new(0);
     let mut staging = [0; PAGE_BYTES];
-    let adapter = ProtocolBacking {
+    let mut adapter = ProtocolBacking {
         protocol,
         source: *app.route.endpoint(),
         staging: &mut staging,
         reads: &reads,
     };
+    let mut work = mixed_one::Workspace::zeroed();
+    let oracle = oracle[2000..4000].try_into().unwrap();
+    let mut inputs = mixed_one::Inputs {
+        model: &mut adapter,
+        oracle,
+    };
+    let got = mixed_one::run(Some(&mut inputs), &mut work).unwrap();
+    std::println!(
+        "freestanding diagnostic (host): READs={} logits=500 max_abs={:.12} rms={:.12} top={}/{} workspace={}",
+        reads.get(),
+        got.max_abs,
+        got.mean_squared_error.sqrt(),
+        got.top,
+        got.oracle_top,
+        core::mem::size_of::<mixed_one::Workspace>()
+    );
+    assert_eq!(reads.get(), 9);
+    assert!(got.max_abs <= 0.0001 && got.mean_squared_error.sqrt() <= 0.00002);
+    assert_eq!((got.top, got.oracle_top), (314, 314));
+
+    // The diagnostic closed its reader. Open a new consumer for the independent
+    // resident-page revocation check, with the same backing and binding.
     let mut index = [[0; 32]; 4];
     let mut page = [0; PAGE_BYTES];
-    let mut reader = Reader::open(adapter, joiner::MODEL, &mut index, &mut page).unwrap();
-    let enc = core::array::from_fn(|i| ((i as i32 * 14) % 31 - 15) as f32 / 16.0);
-    let dec = core::array::from_fn(|i| ((i as i32 * 7) % 19 - 9) as f32 / 16.0);
-    let got = joiner::evaluate(&mut reader, &enc, &dec).unwrap();
-    let mut max = 0.0_f64;
-    let mut sum = 0.0;
-    let mut top = (0, 0);
-    let mut ref_max = f32::NEG_INFINITY;
-    for (i, (&value, bytes)) in got
-        .iter()
-        .zip(oracle[2000..4000].chunks_exact(4))
-        .enumerate()
-    {
-        let target = f32::from_le_bytes(bytes.try_into().unwrap());
-        assert!(value.is_finite() && target.is_finite());
-        let diff = f64::from(value) - f64::from(target);
-        max = max.max(diff.abs());
-        sum += diff * diff;
-        if value > got[top.0] {
-            top.0 = i;
-        }
-        if target > ref_max {
-            top.1 = i;
-            ref_max = target;
-        }
-    }
-    let rms = (sum / 500.0).sqrt();
-    std::println!(
-        "hosted owner READs={} logits=500 max_abs={max:.12} rms={rms:.12} top={top:?}",
-        reads.get()
-    );
-    assert!(max <= 0.0001 && rms <= 0.00002);
-    assert_eq!(top, (314, 314));
-    let before = reads.get();
+    let mut reader = Reader::open(&mut adapter, joiner::MODEL, &mut index, &mut page).unwrap();
     let mut row = [0; 4];
+    reader.read_exact(822, &mut row).unwrap();
+    let before = reads.get();
+    assert_eq!(before, 14);
     reader.read_exact(822, &mut row).unwrap();
     assert_eq!(reads.get(), before);
     broker
@@ -275,6 +267,15 @@ fn original_mixed_one_through_owner_read_protocol() {
     assert_eq!(row, [0; 4]);
     assert_eq!(reads.get(), before);
     drop(reader);
+    let mut withdrawn = mixed_one::Inputs {
+        model: &mut adapter,
+        oracle,
+    };
+    assert_eq!(
+        mixed_one::run(Some(&mut withdrawn), &mut work),
+        Err(mixed_one::CheckError::ModelRead(Error::Io))
+    );
+    assert_eq!(reads.get(), before);
     assert!(page.iter().chain(staging.iter()).all(|&v| v == 0));
     assert_eq!(index, [[0; 32]; 4]);
 }
