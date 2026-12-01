@@ -394,6 +394,7 @@ struct BoundReleasePackage {
     artifact_digest: [u8; 64],
     domain: ObjectId,
     class: TotalMicrovmClass,
+    permits_microvm: bool,
 }
 
 impl<const N: usize> ReleaseTotalMicrovmInventory<N> {
@@ -562,12 +563,51 @@ impl<const N: usize> ActivatedReleaseTotalMicrovmInventory<N> {
         {
             return None;
         }
+        self.eligible_package_slot(spec.domain(), package_id, executable)
+    }
+
+    /// Checks membership in the recovered assignment. Matching an image does
+    /// not reserve a domain, start a guest or convey any interface rights.
+    pub fn matches_application_service_pair(
+        &self,
+        spec: crate::IsolationApplicationSpec,
+        package_id: &str,
+        executable: &VerifiedExecutable<'_>,
+        service: IsolationServiceSpec,
+        service_package: &str,
+        service_image: &VerifiedExecutable<'_>,
+    ) -> bool {
+        let artifact = executable.artifact();
+        let permitted = |slot: Option<usize>| {
+            slot.and_then(|slot| self.release.packages[slot])
+                .is_some_and(|record| record.permits_microvm)
+        };
+        package_id != service_package
+            && spec.domain() != service.domain()
+            && spec.system_generation() == self.system_generation()
+            && spec.policy_generation() == self.policy_generation()
+            && spec.placement() == IsolationPlacement::Microvm
+            && artifact.kind() == ArtifactKind::ApplicationImage
+            && artifact.version() == spec.application_generation()
+            && artifact.digest() == &spec.application_artifact()
+            && permitted(self.eligible_package_slot(spec.domain(), package_id, executable))
+            && service_image.artifact().version() == service.provider_generation()
+            && permitted(self.service_package_slot(service, service_package, service_image))
+    }
+
+    fn eligible_package_slot(
+        &self,
+        domain: ObjectId,
+        package_id: &str,
+        executable: &VerifiedExecutable<'_>,
+    ) -> Option<usize> {
+        let artifact = executable.artifact();
         let name_digest = Sha3_256::digest(package_id.as_bytes());
         self.release.packages.iter().position(|package| {
             package.as_ref().is_some_and(|package| {
                 package.name_digest == name_digest
-                    && package.domain == spec.domain()
-                    && package.class == spec.class()
+                    && package.domain == domain
+                    && package.class == TotalMicrovmClass::MicrovmEligible
                     && package.version == artifact.version()
                     && &package.artifact_digest == artifact.digest()
             })
@@ -655,6 +695,8 @@ pub fn total_inventory_from_system_release<const N: usize>(
             artifact_digest: *record.artifact_digest,
             domain: binding.domain,
             class: binding.class,
+            permits_microvm: record.maximum == mrml_package_format::RuntimeIsolationPlacement::Microvm
+                && record.supported & mrml_package_format::RuntimeIsolationPlacement::Microvm.bit() != 0,
         });
     }
     for (index, binding) in bindings.iter().enumerate() {

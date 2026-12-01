@@ -1660,6 +1660,12 @@ pub(crate) mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
 
     pub(crate) fn signed_recovery_service_fixture(marker: u8) -> (std::vec::Vec<u8>, TrustRoot) {
+        signed_recovery_image_fixture(marker, ArtifactKind::ServiceImage)
+    }
+
+    pub(crate) fn signed_recovery_image_fixture(
+        marker: u8, kind: ArtifactKind,
+    ) -> (std::vec::Vec<u8>, TrustRoot) {
         use mrml_crypto::{
             LAMPORT_PRIVATE_KEY_BYTES, LAMPORT_PUBLIC_KEY_BYTES, LAMPORT_SIGNATURE_BYTES,
             lamport_public_key, lamport_sign,
@@ -1708,14 +1714,14 @@ pub(crate) mod tests {
         let mut public = std::vec![0; LAMPORT_PUBLIC_KEY_BYTES];
         let mut signature = std::vec![0; LAMPORT_SIGNATURE_BYTES];
         lamport_public_key(&private, &mut public).unwrap();
-        let root = TrustRoot::new(ArtifactKind::ServiceImage, Sha3_512::digest(&public), 1);
+        let root = TrustRoot::new(kind, Sha3_512::digest(&public), 1);
         let digest = Sha3_512::digest(&image);
         let statement =
-            artifact_statement(ArtifactKind::ServiceImage, 1, image.len() as u64, digest);
+            artifact_statement(kind, 1, image.len() as u64, digest);
         lamport_sign(&private, &statement, &mut signature).unwrap();
         let mut signed = std::vec![0; SIGNED_ARTIFACT_OVERHEAD_BYTES + image.len()];
         signed[..16].copy_from_slice(b"MRML-SIGNED-v1\0\0");
-        signed[16] = ArtifactKind::ServiceImage as u8;
+        signed[16] = kind as u8;
         signed[24..32].copy_from_slice(&1u64.to_le_bytes());
         signed[32..40].copy_from_slice(&(image.len() as u64).to_le_bytes());
         signed[40..104].copy_from_slice(&digest);
