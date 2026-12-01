@@ -4,6 +4,8 @@ An offline hosted replay on 2026-12-01 exercised the original English **Zipforme
 
 Arch under WSL2 ran sherpa-onnx on CPU. MRML received only the final UTF-8 transcript via the compiled `mrml-graphics-projection --match-final-stdin` diagnostic. The process reads up to 64 bytes framed by EOF, prints one inert label or `Abstain`, and erases its input buffer. The dictionary and exact-phrase matching rules are those of the signed baseline. An empty transcript, unsupported phrase, invalid UTF-8 or overlength input yields abstention. A read error fails the diagnostic. [Matcher](../../../packages/tools/graphics-projection/src/command_matcher.rs) · [Original matcher and model results](SMOLLM2_COMPACT_CPU.md)
 
+The paired study followed the original controls across five synthetic voices. [Sample-rate comparison and GGUF requirements](ZIPFORMER_RATE_LAB.md)
+
 ## Measured streaming behavior
 
 File replay supplied 20 ms of mono signed 16-bit PCM per arrival at its original sample rate. Each file had a fresh stream and shared the loaded recognizer. Measurements start immediately before stream creation. “First” is the first nonempty partial, potentially an incomplete word. Finalization uses the known file boundary, followed by 800 ms of zero samples supplied without waiting and an explicit end-of-input signal. “Intent” includes the private pipe, fresh MRML process and reading its result. The last column starts after consuming the last recorded frame and draining any ready decode. All times are wall-clock milliseconds on the same i9-13900KF. ∅ indicates an empty result.

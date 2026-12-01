@@ -1,0 +1,44 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.tool.zipformer-lab"
+kind = "tool"
+name = "mrml-zipformer-lab"
+profile = "host-tool"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "bin"
+name = "mrml-zipformer-lab"
+
+[rust]
+crate_name = "mrml_zipformer_lab_action"
+crate_type = "none"
+source = "-"
+
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_linux"
+compile_name = "mrml-linux"
+package = "org.mrml.library.linux"
+scope = "compile"
+
+[[binary]]
+crate_name = "mrml_zipformer_lab"
+output = "mrml-zipformer-lab"
+self_extern = false
+source = "packages/tools/zipformer-lab/src/main.rs"
+
+[[host_test]]
+targets = ["LINUX"]
