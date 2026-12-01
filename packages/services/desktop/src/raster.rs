@@ -7,9 +7,20 @@ pub fn row(desktop: &Desktop, echo: &[char], y: usize, pixels: &mut [u8; ROW_BYT
     if desktop.size() != (480, 280) || y >= HEIGHT {
         return false;
     }
+    let Ok(mut image) = mrml_graphics::ImageMut::new(
+        pixels,
+        WIDTH as u32,
+        1,
+        ROW_BYTES as u32,
+        mrml_graphics::SurfaceFormat::Bgra8Srgb,
+    ) else {
+        return false;
+    };
     let mut count = [0; 10];
     let digits = decimal(desktop.diagnostics().keys_delivered, &mut count);
-    for (x, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+    let mut start = 0;
+    let mut previous = [0; 3];
+    for x in 0..WIDTH {
         let p = Point((x * 4) as u16, (y * 4) as u16);
         let mut rgb = if p.1 < 44 { [24, 32, 44] } else { [14, 21, 31] };
         for n in desktop.nodes() {
@@ -22,6 +33,9 @@ pub fn row(desktop: &Desktop, echo: &[char], y: usize, pixels: &mut [u8; ROW_BYT
                     _ if n.focused || n.selected => [36, 72, 103],
                     _ => [26, 39, 54],
                 };
+                if n.focused && p.1 == n.bounds.1 {
+                    rgb = [214, 234, 248];
+                }
             }
         }
         let text = desktop.nodes().any(|n| match n.control {
@@ -71,9 +85,46 @@ pub fn row(desktop: &Desktop, echo: &[char], y: usize, pixels: &mut [u8; ROW_BYT
                 rgb = [245, 251, 255];
             }
         }
-        pixel.copy_from_slice(&[rgb[2], rgb[1], rgb[0], 0]);
+        if x != 0 && rgb != previous {
+            if !paint_span(&mut image, start, x, previous) {
+                return false;
+            }
+            start = x;
+        }
+        previous = rgb;
+    }
+    if !paint_span(&mut image, start, WIDTH, previous) {
+        return false;
+    }
+    // The private Graphics API image is opaque BGRA. The boot transport
+    // encodes BGRX with a canonical zero reserved byte.
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[3] = 0;
     }
     true
+}
+
+fn paint_span(
+    image: &mut mrml_graphics::ImageMut<'_>,
+    start: usize,
+    end: usize,
+    rgb: [u8; 3],
+) -> bool {
+    image
+        .replace_opaque(
+            mrml_graphics::Rect {
+                x: start as u32,
+                y: 0,
+                width: (end - start) as u32,
+                height: 1,
+            },
+            mrml_graphics::Color {
+                red: rgb[0],
+                green: rgb[1],
+                blue: rgb[2],
+            },
+        )
+        .is_ok()
 }
 
 fn decimal(mut value: u32, data: &mut [u8; 10]) -> &[u8] {
