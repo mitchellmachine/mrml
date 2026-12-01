@@ -38,4 +38,6 @@ mod mixed_images {
     fn recovered_signed_graphics_pair_stages_and_unwinds() {
         exercise_signed_pair(|_| {});
     }
+
+    include!("development_release_tests.rs");
 }

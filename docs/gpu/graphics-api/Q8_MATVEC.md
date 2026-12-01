@@ -253,6 +253,58 @@ Patent review: NOT_TRIGGERED. This preparation reuses private KVM memory slots,
 the existing PE mapping and handoff formats, and existing CPU and RAM budgets.
 [Review log](../../patents/REVIEW_LOG.md)
 
+### Device-free development release for the Graphics service
+
+**PARTIALLY IMPLEMENTED.** Config can recover a separately signed development
+SystemRelease for these exact worker images and export the selected provider
+handoff as a public input to a supervisor build. The fixture uses generation
+33, two distinct microVM-only roles, and only the version 1 render interface.
+The assembler checks both package signatures, exact package names, classes,
+x86_64 payload purposes, inner image signatures and versions. The MRML release
+tool signs the three resulting records using a separate one-use fixture key.
+[Fixture assembly and recovery](../../../packages/services/config/src/config/development_release_tests.rs)
+
+The recovered pair retains its catalog resolution. Export requires the
+matching release identity, including its signer, signed content and inventory.
+The 344-byte `ComponentServiceLaunchHandoff` names the exact client and
+provider payloads, domain, interface object, placement, interface fingerprint,
+and system, policy, interface and provider generations. Export issues zero
+capabilities. A live supervisor must separately authenticate its scheduled
+local transport peer, project the owner's reply SIGNAL and target WRITE leaves,
+and withdraw them before backing reuse.
+[Config pair lifetime](../../../packages/services/config/src/config/mixed_pair.rs) ·
+[Provider entry registers](../../../packages/services/graphics/src/service_main.rs)
+
+Reproduction uses the compiled release-mode Config test binary on Windows or
+Arch. Set `MRML_GRAPHICS_SIGNED_PACKAGES` to the two fixture packages and their
+four public roots. Use a new private temporary directory for this run.
+`MRML_GRAPHICS_FIXTURE_RECORDS` names a new child directory. Prefix each test
+name below with `tests::mixed_images::development_release::`.
+
+1. Run `mrml test org.mrml.service.config --target linux --release`, then
+   `mrml_config_tests --exact --ignored <prefix>assemble_records_from_verified_graphics_roles`.
+2. In the private fixture directory run `mrml-sign keygen release.private release.public`,
+   then `mrml release system-create records/generation.mrmlbin records/interfaces.mrmlbin records/runtime.mrmlbin release.private graphics.mrs`
+   and `mrml release system-verify graphics.mrs release.public`. The signer
+   consumes the one-use private file.
+3. Set `MRML_GRAPHICS_FIXTURE_RELEASE` and `MRML_GRAPHICS_FIXTURE_RELEASE_PUBLIC`
+   to those public files. Run `mrml_config_tests --exact --ignored <prefix>recover_external_release_for_exact_graphics_roles`.
+   Set `MRML_GRAPHICS_FIXTURE_HANDOFF` to a new output filename and run
+   `mrml_config_tests --exact --ignored <prefix>export_recovered_service_handoff`.
+
+On 2026-12-01 the 99,451-byte development release had SHA-256
+`6d92a82a27a2d2dc6ef0164e3140be3401c6c69069ce0a639d6351ea1261a22e`.
+The recovered handoff had SHA-256
+`ca714bf5b124a2fbeae39bdef5f0747123556235fbaf47dfc1d630b6d6041ba3`.
+A fresh signing key changes the release identity. Windows and Arch used the
+same signed release with Oracle 5. This is hosted release, placement and
+handoff evidence. Guest execution, grant delivery and task retirement require
+a separate test. Compute dispatch remains outside this render fixture.
+
+Patent review: NOT_TRIGGERED. This step reuses the SystemRelease encoding,
+existing signature verifier, catalog resolver and component launch handoff.
+[Review log](../../patents/REVIEW_LOG.md)
+
 ## Exact model formats and remaining work
 
 The inspected SmolLM2-360M-Instruct GGUF v3 SHA-256 was `48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201`. Its architecture metadata says `llama`, its embedding length is 960, and its first attention-key and feed-forward down weights use type 8 at the two larger shapes above. Running this tokenizer, transformer, KV cache and decoding loop together needs a compatible model loader and separate inference parity evidence.

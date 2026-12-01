@@ -5,7 +5,10 @@ use mrml_kernel::{
     IsolationApplicationSpec, IsolationLaunchError, PeError, PreparedIsolationApplicationRoute,
     prepare_isolation_application_route,
 };
-use mrml_package_format::{ComponentServicePlacement, resolve_activated_interface_catalog};
+use mrml_package_format::{
+    ComponentServiceLaunchHandoff, ComponentServicePlacement, SystemReleaseIdentity,
+    resolve_activated_interface_catalog,
+};
 
 #[derive(Clone, Copy)]
 pub struct MixedPairSelection<'a> {
@@ -47,9 +50,21 @@ pub struct PreparedMixedPair<'a, 'img> {
     application: PrivateImageStage<'a, 'img>,
     service: PrivateImageStage<'a, 'img>,
     entries: [u64; 2],
+    release_identity: SystemReleaseIdentity,
+    service_handoff: ComponentServiceLaunchHandoff,
 }
 
 impl PreparedMixedPair<'_, '_> {
+    /// Export the selected provider binding for the same authenticated release.
+    /// The caller must independently authenticate its release selection. The
+    /// returned record describes the route and conveys no endpoint capabilities.
+    pub fn service_handoff(
+        &self,
+        selected: SystemReleaseIdentity,
+    ) -> Option<&ComponentServiceLaunchHandoff> {
+        (selected == self.release_identity).then_some(&self.service_handoff)
+    }
+
     /// Loaded bytes and virtual entry in each role's own address space.
     pub fn application_image(&self) -> (&[u8], u64) {
         (self.application.backing, self.entries[0])
@@ -162,6 +177,7 @@ impl<const G: usize, const S: usize, const A: usize, const C: usize>
         {
             return Err(MixedPairError::BackingSize);
         }
+        let release_identity = release.active_release().release();
         let table = self.admission_mut();
         let client =
             prepare_isolation_application_route(table, app).map_err(MixedPairError::Admission)?;
@@ -178,6 +194,8 @@ impl<const G: usize, const S: usize, const A: usize, const C: usize>
             application,
             service,
             entries: [0; 2],
+            release_identity,
+            service_handoff: binding,
         };
         pair.entries[0] = pair
             .application

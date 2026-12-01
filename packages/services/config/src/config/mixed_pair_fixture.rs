@@ -1,17 +1,19 @@
 // Compiled only by the hosted configuration and explicit native custody tests.
-fn exercise_signed_pair(inspect: impl FnMut(&PreparedMixedPair<'_, '_>)) {
+fn read_fixture_file(path: &std::path::Path, limit: usize) -> std::vec::Vec<u8> {
     use std::io::Read;
+    let mut bytes = vec![];
+    std::fs::File::open(path)
+        .unwrap()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert!(bytes.len() <= limit);
+    bytes
+}
+
+fn exercise_signed_pair(inspect: impl FnMut(&PreparedMixedPair<'_, '_>)) {
     let dir = std::path::PathBuf::from(std::env::var_os("MRML_GRAPHICS_SIGNED_PACKAGES").unwrap());
-    let read = |name, limit: usize| {
-        let mut bytes = vec![];
-        std::fs::File::open(dir.join(name))
-            .unwrap()
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .unwrap();
-        assert!(bytes.len() <= limit);
-        bytes
-    };
+    let read = |name: &str, limit| read_fixture_file(&dir.join(name), limit);
     let root = |name, kind| {
         let bytes = read(name, LAMPORT_PUBLIC_KEY_BYTES);
         assert_eq!(bytes.len(), LAMPORT_PUBLIC_KEY_BYTES);
@@ -44,13 +46,18 @@ const FINGERPRINT: [u8; 32] = [
     0xbd, 0x88, 0x99, 0x92, 0x72, 0xdf, 0x92, 0xc9, 0xff, 0xe2, 0xbb, 0xcf, 0x91, 0xbf, 0xf8, 0xe8,
 ];
 
-fn exercise_with_custody(
+struct GraphicsFixtureRecords {
+    generation: std::vec::Vec<u8>,
+    catalog: std::vec::Vec<u8>,
+    inventory: std::vec::Vec<u8>,
+}
+
+fn graphics_fixture_records(
+    gen_id: u64,
     app: &VerifiedExecutable<'_>,
     provider: &VerifiedExecutable<'_>,
     service_max: RuntimeIsolationPlacement,
-    mut inspect: impl FnMut(&PreparedMixedPair<'_, '_>),
-) {
-    let gen_id = 33;
+) -> GraphicsFixtureRecords {
     let roles = [(APP, app.artifact()), (SERVICE, provider.artifact())];
     let records = roles.map(|(package_id, a)| SystemGenerationDigestRecord {
         package_id,
@@ -98,25 +105,61 @@ fn exercise_with_custody(
     });
     let mut inventory = [0; 512];
     let len = encode_runtime_inventory(gen_id, &runtime, &mut inventory).unwrap();
+    GraphicsFixtureRecords {
+        generation: generation.to_vec(),
+        catalog: catalog.to_vec(),
+        inventory: inventory[..len].to_vec(),
+    }
+}
+
+fn exercise_with_custody(
+    app: &VerifiedExecutable<'_>,
+    provider: &VerifiedExecutable<'_>,
+    service_max: RuntimeIsolationPlacement,
+    inspect: impl FnMut(&PreparedMixedPair<'_, '_>),
+) {
+    let gen_id = 33;
+    let records = graphics_fixture_records(gen_id, app, provider, service_max);
     // Public, deterministic host-test material, scoped to these exact records.
     let mut key = vec![0; LAMPORT_PRIVATE_KEY_BYTES];
     let mut fixture_key = mrml_crypto::Shake256::new();
-    fixture_key.update(generation);
-    fixture_key.update(catalog);
-    fixture_key.update(&inventory[..len]);
+    fixture_key.update(&records.generation);
+    fixture_key.update(&records.catalog);
+    fixture_key.update(&records.inventory);
     fixture_key.finalize(&mut key);
     let mut release = vec![0; MAX_SYSTEM_RELEASE_BYTES];
     let len = encode_system_release_with_runtime_inventory(
-        generation,
-        catalog,
-        &inventory[..len],
+        &records.generation,
+        &records.catalog,
+        &records.inventory,
         &key,
         &mut release,
     )
     .unwrap();
     let release = &release[..len];
-    let mut owner =
-        recover_two_role_fixture(release, &parse_system_release(release).unwrap().key_id());
+    let key_id = parse_system_release(release).unwrap().key_id();
+    exercise_recovered_pair(
+        app,
+        provider,
+        service_max,
+        &records,
+        release,
+        &key_id,
+        inspect,
+    );
+}
+
+fn exercise_recovered_pair(
+    app: &VerifiedExecutable<'_>,
+    provider: &VerifiedExecutable<'_>,
+    service_max: RuntimeIsolationPlacement,
+    records: &GraphicsFixtureRecords,
+    release: &[u8],
+    key_id: &[u8; 64],
+    mut inspect: impl FnMut(&PreparedMixedPair<'_, '_>),
+) {
+    let mut owner = recover_two_role_fixture(release, key_id);
+    let gen_id = owner.installed_admission().release().system_generation();
     let app_domain = hosted_recovery_probe::HOSTED_TOTAL_COMPONENT_DOMAIN;
     let service_domain = hosted_recovery_probe::HOSTED_TOTAL_SECONDARY_DOMAIN;
     let app_spec = IsolationApplicationSpec::new(
@@ -154,8 +197,8 @@ fn exercise_with_custody(
         ($selection:expr, $app:expr, $base:expr) => {
             owner.prepare_application_service(
                 $selection,
-                generation,
-                catalog,
+                &records.generation,
+                &records.catalog,
                 PrivateImageStage {
                     image: $app,
                     backing: &mut client_ram,
