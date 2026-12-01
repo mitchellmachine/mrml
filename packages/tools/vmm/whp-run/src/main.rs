@@ -48,7 +48,7 @@ use mrml_kernel::{
     DeadlineVmBackend, GPU_DOORBELL_PORT, GPU_QUEUE_MESSAGE_BYTES, GpuCommandRing,
     GpuQueueIdentity, GpuQueueReceiver, GpuResourceResponse, GpuResourceResponseSender,
     GpuSharedQueueLayout, GpuVmmQueueBridge, GuestMemory, HypercallRouter, InterruptPolicy,
-    IsolationAdmissionTable, IsolationApplicationBackend, IsolationApplicationSpec, IsolationMode,
+    IsolationAdmissionTable, IsolationApplicationSpec, IsolationMode,
     IsolationPlacement, IsolationUnavailableReason,
     MAX_COMPONENT_IMAGE_REGIONS, MemoryPoolTable, MicrovmPageProjectionKind,
     MicrovmProjectionDescriptor, MicrovmProjectionKind, MicrovmProjectionPlan,
@@ -151,7 +151,7 @@ const APPLICATION_CPU_NAMESPACE: u16 = 0x3a51;
 #[cfg(target_os = "windows")]
 struct WhpApplicationProjection {
     prepared: Option<MicrovmProjectionPlan<1>>,
-    active: Option<ActiveMicrovmProjectionPlan<1>>,
+    active: Option<(ApplicationMicrovmEndpoint, ActiveMicrovmProjectionPlan<1>)>,
     memory: MemoryPoolTable<1, 1>,
     cpu: CpuBudgetTable<1, 1>,
     capabilities: CapabilitySpace<4>,
@@ -236,19 +236,32 @@ impl WhpApplicationProjection {
         })
     }
 
-    fn activate(&mut self) -> Result<()> {
+    fn activate(
+        &mut self,
+        endpoint: ApplicationMicrovmEndpoint,
+        staged: &ApplicationLaunch,
+    ) -> Result<()> {
+        let matches = self.prepared.as_ref().is_some_and(|plan| {
+            plan.requirements().matches_application(endpoint.spec(), staged)
+        });
+        if !matches {
+            return Err(anyhow!("application projection does not match the routed image"));
+        }
         let active = self
             .prepared
             .take()
             .ok_or_else(|| anyhow!("application projection was already consumed"))?
             .activate_data_plane()
             .map_err(|error| anyhow!("application RAM activation failed: {:?}", error))?;
-        self.active = Some(active);
+        self.active = Some((endpoint, active));
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
-        let active = self
+    fn finish(&mut self, retired: mrml_kernel::RetiredApplicationMicrovm) -> Result<()> {
+        if self.active.as_ref().map(|(owner, _)| *owner) != Some(retired.endpoint()) {
+            return Err(anyhow!("application projection retirement requires its original launch"));
+        }
+        let (_, active) = self
             .active
             .take()
             .ok_or_else(|| anyhow!("application projection was not active"))?;
@@ -807,10 +820,10 @@ impl<'system> WhpGuestOwner<'system> {
             } => {
                 route.retire_in(admission)
                     .map_err(|error| anyhow!("application admission retirement failed: {:?}", error))?;
-                launcher
-                    .revoke(route.endpoint())
+                let retired = launcher
+                    .retire_guest(route.endpoint())
                     .map_err(|error| anyhow!("WHP application teardown failed: {:?}", error))?;
-                projection.finish()?;
+                projection.finish(retired)?;
             }
             Self::Configuration { launcher, endpoint } => launcher
                 .revoke_microvm(endpoint)
@@ -3215,10 +3228,6 @@ fn application_main() -> Result<()> {
         guest = guest
             .attach_application_boot_resources(application, bundle, application_executable)
             .map_err(|error| anyhow!("application boot-resource attachment failed: {:?}", error))?;
-        application_projection
-            .as_mut()
-            .ok_or_else(|| anyhow!("missing admitted WHP application projection"))?
-            .activate()?;
     }
     let mut component_launch = if component_service_mode {
         let prepared = isolation_preparation
@@ -3538,14 +3547,23 @@ fn application_main() -> Result<()> {
         );
         let routed = route_isolation_application(&mut admission, &mut launcher, spec)
             .map_err(|error| anyhow!("application Total route failed: {:?}", error))?;
+        let staged = launcher.active_guest(*routed.endpoint())
+            .map_err(|error| anyhow!("application guest unavailable: {:?}", error))?
+            .staged_application()
+            .ok_or_else(|| anyhow!("missing staged application backing"))?;
         if !routed.is_live_in(&admission)
             || routed.endpoint().spec() != spec
+            || Some(*staged) != application_launch
             || !admission.total_microvm_report().satisfied()
         {
             return Err(anyhow!(
                 "application Total MicroVM admission was not satisfied"
             ));
         }
+        let mut projection = application_projection
+            .take()
+            .ok_or_else(|| anyhow!("missing admitted WHP application projection"))?;
+        projection.activate(*routed.endpoint(), staged)?;
         let report = admission.total_microvm_report();
         println!(
             "application-isolation|status=PASS|scope=single-application|backend=whp|system_generation={}|policy_generation={}|eligible={}|microvm={}|native_fallback={}",
@@ -3559,9 +3577,7 @@ fn application_main() -> Result<()> {
             launcher,
             route: routed,
             admission,
-            projection: application_projection
-                .take()
-                .ok_or_else(|| anyhow!("missing active WHP application projection"))?,
+            projection,
         }
     } else if component_service_mode {
         let configured = configured_total_policy
