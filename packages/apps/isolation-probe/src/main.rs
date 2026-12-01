@@ -2,6 +2,14 @@
 #![no_std]
 
 use core::arch::global_asm;
+#[cfg(feature = "smollm-head")]
+mod head;
+#[cfg(feature = "smollm-head")]
+use head::matches as check_head;
+#[cfg(not(feature = "smollm-head"))]
+extern "sysv64" fn check_head() -> bool {
+    true
+}
 
 // This image is an ordinary application payload, not a service and not a UEFI
 // loader. Its PE entry uses only the MRML task syscall boundary. Operation 3
@@ -20,6 +28,12 @@ global_asm!(
         pop rdi
         cmp rax, rdi
         jne .Ltrap
+        .if {head}
+        and rsp, -16
+        call {check}
+        test al, al
+        jz .Ltrap
+        .endif
         mov rax, 3
         xor rdi, rdi
         xor rsi, rsi
@@ -34,7 +48,7 @@ global_asm!(
         .balign 8
     .Labsolute_entry:
         .quad efi_main
-    "#
+    "#, head = const cfg!(feature = "smollm-head") as u8, check = sym check_head
 );
 
 #[panic_handler]
