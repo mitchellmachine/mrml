@@ -27,6 +27,8 @@ impl Identity {
 }
 /// No path lookup or authority acquisition. Short reads are errors.
 pub trait Backing {
+    /// Revalidate the live read grant here for revocable sources. The reader
+    /// calls this even on cache hits, before it releases any cached bytes.
     fn byte_len(&self) -> Result<u64, Error>;
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<usize, Error>;
 }
