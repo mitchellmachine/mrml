@@ -1,7 +1,7 @@
 //! One native HWND per visible guest node. No HWND forwards control messages
 //! into the guest. The existing seat processes keyboard events on the UI thread.
 use super::*;
-use std::{cell::Cell, ptr, sync::Arc};
+use std::{cell::Cell, ptr, rc::Rc, sync::Arc};
 #[path = "reader_uia.rs"]
 mod uia;
 use uia::{Handle, Provider};
@@ -53,7 +53,7 @@ impl Drop for Apartment {
 }
 struct Binding {
     provider: Arc<Provider>,
-    child_focus: Cell<Handle>,
+    child_focus: Rc<Cell<Handle>>,
 }
 extern "system" fn subclass(
     hwnd: Handle,
@@ -71,7 +71,7 @@ extern "system" fn subclass(
     if msg == 0x82 {
         binding.provider.forget_hwnd();
     }
-    if msg == 7 && !binding.child_focus.get().is_null() {
+    if msg == 7 && hwnd != binding.child_focus.get() && !binding.child_focus.get().is_null() {
         // SAFETY: root remembers only a live child, cleared before any child is retired.
         unsafe {
             SetFocus(binding.child_focus.get());
@@ -91,7 +91,7 @@ struct Element {
     node: Node,
 }
 impl Element {
-    fn create(parent: Handle, node: Node) -> Result<Self> {
+    fn create(parent: Handle, node: Node, child_focus: Rc<Cell<Handle>>) -> Result<Self> {
         let root = parent.is_null();
         let title = wide(node.name);
         let class = wide("STATIC");
@@ -118,7 +118,7 @@ impl Element {
         }
         let binding = Box::new(Binding {
             provider: Provider::new(hwnd, parent, node.clone()),
-            child_focus: Cell::new(none),
+            child_focus,
         });
         let mut e = Self {
             hwnd,
@@ -221,7 +221,11 @@ impl Window {
             return Err("reader apartment unavailable".into());
         }
         let apartment = Apartment;
-        let root = Element::create(ptr::null_mut(), Node::root())?;
+        let root = Element::create(
+            ptr::null_mut(),
+            Node::root(),
+            Rc::new(Cell::new(ptr::null_mut())),
+        )?;
         // SAFETY: show our top-level reader window as the interactive seat.
         unsafe {
             ShowWindow(root.hwnd, 5);
@@ -234,25 +238,33 @@ impl Window {
         })
     }
     pub fn update(&mut self, view: Snapshot, events: &[Announcement]) -> Result<()> {
-        let previous = self.root.binding.child_focus.replace(ptr::null_mut());
+        self.root.binding.child_focus.set(ptr::null_mut());
+        let nodes: Vec<_> = view
+            .nodes()
+            .map(|control| Node::from_view(view, control))
+            .collect();
+        let changed = self
+            .children
+            .iter()
+            .map(|e| &e.node.id)
+            .ne(nodes.iter().map(|n| &n.id));
         let mut retained = std::mem::take(&mut self.children);
-        let mut changed = false;
         let mut after = ptr::null_mut();
         let mut top = 10;
-        for control in view.nodes() {
-            let node = Node::from_view(view, control);
+        for node in nodes {
             let e = if let Some(at) = retained.iter().position(|e| e.node.id == node.id) {
                 let mut e = retained.remove(at);
                 e.publish(node);
                 e
             } else {
-                changed = true;
-                Element::create(self.root.hwnd, node)?
+                Element::create(self.root.hwnd, node, self.root.binding.child_focus.clone())?
             };
             let height = if e.history.is_null() { 40 } else { 90 };
-            // SAFETY: arrange visible sibling HWNDs in guest reading order without activation.
-            unsafe {
-                SetWindowPos(e.hwnd, after, 12, top, 500, height, 0x0010);
+            if changed {
+                // SAFETY: arrange siblings only on a structural change, without activation.
+                unsafe {
+                    SetWindowPos(e.hwnd, after, 12, top, 500, height, 0x0010);
+                }
             }
             top += height + 4;
             after = e.hwnd;
@@ -261,7 +273,7 @@ impl Window {
             }
             self.children.push(e);
         }
-        changed |= !retained.is_empty();
+
         drop(retained);
         if changed {
             self.root.binding.provider.structure();
@@ -275,9 +287,6 @@ impl Window {
         unsafe {
             if GetActiveWindow() == self.root.hwnd && GetFocus() != focus.hwnd {
                 SetFocus(focus.hwnd);
-            }
-            if previous != focus.hwnd && GetFocus() == focus.hwnd {
-                focus.binding.provider.focus();
             }
         }
         for event in events {
@@ -295,5 +304,10 @@ impl Window {
     }
     pub fn input(&mut self) -> Result<Input> {
         crate::ui::platform::pump(self.root.hwnd, || Ok(()))
+    }
+}
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.root.binding.child_focus.set(ptr::null_mut());
     }
 }

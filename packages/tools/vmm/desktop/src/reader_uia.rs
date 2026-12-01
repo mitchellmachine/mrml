@@ -176,7 +176,7 @@ unsafe extern "system" {
     fn UiaHostProviderFromHwnd(hwnd: Handle, out: &mut Handle) -> Hr;
     fn UiaReturnRawElementProvider(hwnd: Handle, w: usize, l: isize, provider: Handle) -> isize;
     fn UiaDisconnectProvider(provider: Handle) -> Hr;
-    fn UiaRaiseAutomationEvent(provider: Handle, id: i32) -> Hr;
+
     fn UiaRaiseStructureChangedEvent(provider: Handle, kind: i32, id: *const i32, len: i32) -> Hr;
     fn UiaRaiseNotificationEvent(
         provider: Handle,
@@ -203,6 +203,7 @@ pub(super) struct Provider {
     selection: Interface,
     hwnd: usize,
     parent: usize,
+    control: Option<Control>,
     node: RwLock<Option<Node>>,
 }
 impl Provider {
@@ -218,6 +219,7 @@ impl Provider {
                 selection: iface(ptr::from_ref(&SELECT_TABLE).cast()),
                 hwnd: hwnd as usize,
                 parent: parent as usize,
+                control: node.control,
                 node: RwLock::new(Some(node)),
             }
         })
@@ -295,12 +297,7 @@ impl Provider {
             UiaRaiseStructureChangedEvent(self.raw(), 2, ptr::null(), 0);
         }
     }
-    pub(super) fn focus(&self) {
-        // SAFETY: the matching live child is now the native keyboard focus.
-        unsafe {
-            UiaRaiseAutomationEvent(self.raw(), 20005);
-        }
-    }
+
     pub(super) fn announce(&self, text: &str) -> super::Result<()> {
         let message = bstr(text);
         let activity = bstr("MRML public output");
@@ -326,25 +323,24 @@ extern "system" fn add_ref(i: &Interface) -> u32 {
     // SAFETY: COM caller already owns a live reference to this Arc allocation.
     unsafe {
         Arc::increment_strong_count(i.owner);
+        let reference = std::mem::ManuallyDrop::new(Arc::from_raw(i.owner));
+        Arc::strong_count(&reference).min(u32::MAX as usize) as u32
     }
-    2
 }
 extern "system" fn release(i: &Interface) -> u32 {
     // SAFETY: balance one reference transferred to a COM caller; no subsequent access.
     unsafe {
-        Arc::decrement_strong_count(i.owner);
+        let reference = Arc::from_raw(i.owner);
+        (Arc::strong_count(&reference) - 1).min(u32::MAX as usize) as u32
     }
-    1
 }
 extern "system" fn query(i: &Interface, id: &Guid, out: &mut Handle) -> Hr {
     let p = i.owner();
     *out = if *id == UNKNOWN || *id == SIMPLE {
         p.simple.expose()
-    } else if *id == VALUE && p.read(|n| i32::from(n.control == Some(Control::Terminal))) == 1 {
+    } else if *id == VALUE && p.control == Some(Control::Terminal) {
         p.value.expose()
-    } else if *id == SELECTION
-        && p.read(|n| i32::from(matches!(n.control, Some(Control::Workspace(_))))) == 1
-    {
+    } else if *id == SELECTION && matches!(p.control, Some(Control::Workspace(_))) {
         p.selection.expose()
     } else {
         ptr::null_mut()

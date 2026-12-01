@@ -97,6 +97,10 @@ unsafe extern "system" {
     fn WaitForSingleObject(process: Raw, ms: u32) -> u32;
     fn TerminateProcess(process: Raw, code: u32) -> i32;
     fn CloseHandle(handle: Raw) -> i32;
+    fn CreateJobObjectW(attrs: Raw, name: *const u16) -> Raw;
+    fn SetInformationJobObject(job: Raw, class: u32, limits: &JobLimits, size: u32) -> i32;
+    fn AssignProcessToJobObject(job: Raw, process: Raw) -> i32;
+    fn ResumeThread(thread: Raw) -> u32;
 }
 pub(super) struct Desktop {
     current: Raw,
@@ -165,7 +169,52 @@ impl Drop for Desktop {
         }
     }
 }
+// Windows SDK JOBOBJECT_EXTENDED_LIMIT_INFORMATION for the x86-64 host target.
+#[repr(C)]
+#[derive(Default)]
+struct JobLimits {
+    cpu_time: [i64; 2],
+    flags: u32,
+    working_set: [usize; 2],
+    active_limit: u32,
+    affinity: usize,
+    priority: u32,
+    scheduling: u32,
+    io_counters: [u64; 6],
+    memory: [usize; 4],
+}
+struct Job(Raw);
+impl Job {
+    fn new() -> Result<Self> {
+        let limits = JobLimits {
+            flags: 0x2000,
+            ..Default::default()
+        }; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        // SAFETY: own a new unnamed job, with a correctly sized SDK structure.
+        unsafe {
+            let handle = CreateJobObjectW(ptr::null_mut(), ptr::null());
+            if handle.is_null() {
+                return Err("private fixture job unavailable".into());
+            }
+            let job = Self(handle);
+            if SetInformationJobObject(handle, 9, &limits, mem::size_of::<JobLimits>() as u32) == 0
+            {
+                return Err("private fixture lifetime limit failed".into());
+            }
+            Ok(job)
+        }
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: this is the last non-inherited job handle. Windows reaps any fixture descendants.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
 pub(super) struct Fixture {
+    _job: Option<Job>,
     process: Raw,
     pub(super) pid: u32,
     pub(super) hwnd: Raw,
@@ -208,6 +257,7 @@ impl Fixture {
             },
             attributes: ptr::null_mut(),
         };
+        let job = worker.then(Job::new).transpose()?;
         let output = worker.then(Output::new).transpose()?;
         if let Some(out) = &output {
             start.base.size = mem::size_of::<StartEx>() as u32;
@@ -226,7 +276,7 @@ impl Fixture {
                 ptr::null_mut(),
                 ptr::null_mut(),
                 i32::from(worker),
-                if worker { 0x08080000 } else { 0x08000000 },
+                if worker { 0x08080004 } else { 0x08000000 },
                 ptr::null_mut(),
                 ptr::null(),
                 &start.base,
@@ -238,9 +288,20 @@ impl Fixture {
                     std::io::Error::last_os_error()
                 ));
             }
+            if let Some(job) = &job {
+                if AssignProcessToJobObject(job.0, process.process) == 0
+                    || ResumeThread(process.thread) == u32::MAX
+                {
+                    TerminateProcess(process.process, 1);
+                    CloseHandle(process.thread);
+                    CloseHandle(process.process);
+                    return Err("private client could not join its fixture job".into());
+                }
+            }
             CloseHandle(process.thread);
         }
         Ok(Self {
+            _job: job,
             process: process.process,
             pid: process.pid,
             hwnd: ptr::null_mut(),
