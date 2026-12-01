@@ -71,6 +71,32 @@ The ordinary launcher currently requests the interface transport. Its owner must
 
 The inspected SmolLM2-360M-Instruct GGUF v3 SHA-256 was `48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201`. Its architecture metadata says `llama`, its embedding length is 960, and its first attention-key and feed-forward down weights use type 8 at the two larger shapes above. Running this tokenizer, transformer, KV cache and decoding loop together needs a compatible model loader and separate inference parity evidence.
 
+### Real SmolLM2 gate projection on CPU
+
+The hosted validator checks the complete 386,404,992-byte artifact against SHA-256 `48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201`. It resolves dimensions from the GGUF v3 `llama.*` metadata. The file declares a width of 960, 32 blocks, a feed-forward width of 2,560, 15 query heads, 5 KV heads, 64 rotary dimensions, an 8,192-token context and a 49,152-entry vocabulary. The file has neither generic nor Gemma dimension keys. The existing full-model loader consults those keys and defaults to width 2,816 and 30 blocks. This check reads the tensor through the GGUF parser and never constructs that model. [Validator](../../../packages/tools/graphics-projection/src/main.rs) · [Full-model loader](../../../packages/gpu/tensor/src/model.rs)
+
+Block 0's `ffn_gate.weight` is GGML type 8, with 960 contiguous input weights in each of 2,560 rows. It begins at file byte 54,536,832, occupies 2,611,200 bytes and has SHA-256 `05b6bd694c63a43ae48eb75d5f7c0265a9549e0cace5e2c815bc9e06e71dab26`. The synthetic activation at column `i` is `((37*i mod 257) - 128)/128`. The Graphics service processes rows 0–1,023, 1,024–2,047 and 2,048–2,559 in that order, writing each tile into its slice of the final output.
+
+The independent reference uses the tensor library's Q8_0 dequantizer and a full-width FP64 dot product on every row. A second GGUF reader decoded each scale as IEEE binary16 and each weight as a signed byte, accumulated products with Python `math.fsum` and hashed all 2,560 little-endian FP64 outputs. Both references produced SHA-256 `d2376292d3676956835033f6eaac0fc81dfc229044e8178aae5d26a719242ec0`. Each service output must be finite and within `0.00002 + 0.000002 * abs(reference)`. Windows and Linux both passed on the first pass and all nine subsequent passes. The largest observed absolute error was 0.00000946224.
+
+Host measurements on 2026-12-01 used the same external model file on the Windows volume. The Linux run read that file from Arch under WSL2. These samples include the effects of host scheduling and filesystem caches. Each projection wall time includes binding and validating all three row views, CPU selection, scalar dispatch and result publication. Preparation and execution values are the three individual tiles from the median run. The model hash, metadata parsing, reading the owned tensor and computing the oracle all occur before this timing.
+
+| Measurement | Windows | Linux under WSL2 |
+| --- | ---: | ---: |
+| Complete artifact hash/read | 1.083 s | 2.928 s |
+| GGUF metadata and tensor directory parse | 289 ms | 26.598 s |
+| Selected weight read into host memory | 1.160 ms | 11.511 ms |
+| First full projection | 0.975 ms | 0.991 ms |
+| Full projection, median / maximum of nine subsequent runs | 0.949 / 1.217 ms | 0.937 / 1.023 ms |
+| Per-tile CPU preparation, median run | 28.8 / 27.2 / 8.9 µs | 20.4 / 17.3 / 8.6 µs |
+| Per-tile CPU dispatch, median run | 353.1 / 353.6 / 176.8 µs | 361.8 / 352.6 / 176.5 µs |
+
+Build `org.mrml.tool.graphics-projection` with `mrml build`, `--release` and `--target windows` or `--target linux`. Run `mrml-graphics-projection MODEL.gguf` from the resulting target's release directory. It uses the CPU-only Graphics session and validates the returned backend and reason for every tile. The run performed no device transfer. Ordinary guest IPC, GPU execution of this projection, full generation and voice latency remain unmeasured.
+
+On base `2562846cd7795610f4fa0d5621b45b433be390d9`, both ordinary launchers request only the `InterfaceTransport` projection and supply its `SIGNAL` handle. The only call site for `OneShotRow::bind` in the source is the hosted lifecycle test. An ordinary signed application still needs the dedicated execute grant and a dispatcher that resolves its owned activation and routes both calls under a monotonic lease before it can collect −48. [WHP owner](../../../packages/tools/vmm/whp-run/src/main.rs) · [KVM owner](../../../packages/tools/vmm/kvm-run/src/main.rs)
+
+### Original English Zipformer
+
 The original English streaming transducer has separate encoder, decoder and joiner ONNX graphs, a BPE model and token IDs. The encoder identifies itself as Zipformer2 with six encoder stacks, `T=45` and `decode_chunk_len=32`. Its graph includes 264 dynamic-quantization nodes and 290 integer matrix-multiplication nodes. The decoder declares context size 2 and vocabulary size 500. The joiner declares dimension 512. These are properties of the downloaded graph files.
 
 A true GGUF conversion needs a versioned Zipformer architecture description and matching runtime. Map graph operators, tensor layouts, per-tensor or per-channel scales, zero points, dynamic activation quantization, convolution, attention masks and each cache input/output into a documented execution contract. Preserve feature extraction, chunk stride, left context, subsampling and tail padding, blank ID, tokenizer IDs, decoder history and joiner search behavior. Record hashes for each source and reject unsupported graph variants or operators. Q8_0 blocks cannot stand in for the ONNX integer operator semantics.
