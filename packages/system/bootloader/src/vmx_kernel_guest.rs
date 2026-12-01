@@ -157,12 +157,12 @@ pub(super) fn run_desktop_probe(
     let mut caps = CapabilitySpace::<1>::new();
     let control = caps.insert(identity.object(), Rights::CONTROL).ok()?;
     let mut present = |reply: &[u8; BOOT_REPLY_BYTES]| -> Option<()> {
-        // Validate the bounded immutable host copy, then draw at output geometry.
+        let panel = mrml_compositor::prepare_total_guest_panel(
+            &admission, &route, spec, &caps, control, identity, identity,
+            framebuffer.layout(), reply,
+        ).ok()?;
         super::with_diagnostic_framebuffer(framebuffer, |output| {
-            mrml_compositor::publish_total_guest_panel(
-                &admission, &route, spec, &caps, control, identity, identity,
-                framebuffer.layout(), reply, output,
-            )
+            panel.paint(identity, framebuffer.layout(), output)
         }).ok()
     };
     #[cfg(feature = "vmx-desktop-qemu-keyboard")]
@@ -170,7 +170,7 @@ pub(super) fn run_desktop_probe(
     #[cfg(not(feature = "vmx-desktop-qemu-keyboard"))]
     let result = (|| {
         let reply: [u8; BOOT_REPLY_BYTES] = if cfg!(feature = "vmx-desktop-persistent-probe") {
-            persistent_desktop(service, controller, controls, ticks)?
+            persistent_desktop(service, controller, controls, ticks, &mut present)?
         } else {
             let scene = if cfg!(feature = "vmx-desktop-input-probe") {
                 BootScene::Enter
@@ -179,10 +179,23 @@ pub(super) fn run_desktop_probe(
             };
             service.exchange(controller, controls, ticks, scene.request())?
         };
-        present(&reply)
+        present(&reply)?;
+        Some(reply)
     })();
-    admission.retire(route.domain()).ok()?;
     caps.revoke(control).ok()?;
+    // Reuse the guest's actual immutable reply while its route is still live.
+    // The output owner must reject a second presentation before opening a view.
+    #[cfg(not(feature = "vmx-desktop-qemu-keyboard"))]
+    let result = result.and_then(|reply| {
+        matches!(
+            mrml_compositor::prepare_total_guest_panel(
+                &admission, &route, spec, &caps, control, identity, identity,
+                framebuffer.layout(), &reply,
+            ),
+            Err(mrml_compositor::BootScanoutError::WrongAuthority)
+        ).then_some(())
+    });
+    admission.retire(route.domain()).ok()?;
     result?;
     // The caller retires this VMCS after restoring the separately parked
     // timer guest. The desktop is already stopped and cannot be reloaded.
@@ -257,6 +270,7 @@ fn persistent_desktop(
     controller: &mut VmxController<NativeVmx>,
     controls: VmxControlPolicy,
     ticks: u32,
+    present: &mut impl FnMut(&[u8; mrml_boot_frame::BOOT_REPLY_BYTES]) -> Option<()>,
 ) -> Option<[u8; mrml_boot_frame::BOOT_REPLY_BYTES]> {
     use mrml_boot_frame::{BOOT_REPLY_BYTES, BootPanel, BootScene};
     let guest = service.guest;
@@ -283,6 +297,7 @@ fn persistent_desktop(
     if entered == idle {
         return None;
     }
+    present(&entered)?;
     super::vmx_probe::trace(0xcb);
     let text = BootScene::TextA;
     ServiceLaunch::write_request(text.request())?;
@@ -291,7 +306,8 @@ fn persistent_desktop(
     controller.resume().ok()?;
     terminal(controller, 0xe8)?;
     let typed = ServiceLaunch::read_reply()?;
-    (typed != entered).then_some(typed)
+    let (panel, raster) = BootPanel::decode_projection(&typed).ok()?;
+    (panel.output.eq_ignore_ascii_case(b"READY") && raster.is_some()).then_some(typed)
 }
 
 fn terminal(controller: &mut VmxController<NativeVmx>, port: u16) -> Option<()> {

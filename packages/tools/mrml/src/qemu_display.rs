@@ -68,6 +68,50 @@ fn verify_desktop(bytes: &[u8], scene: DesktopScene) -> Result<(usize, usize), &
         return Err("unexpected QEMU desktop reference resolution");
     }
     let pixel = |x: usize, y: usize| &rgb[(y * w + x) * 3..][..3];
+    let check_glyphs = |x: usize, y: usize, scale: usize, letters: &[[u8; 7]], ink, paper| {
+        for (i, glyph) in letters.iter().enumerate() {
+            for (dy, row) in glyph.iter().enumerate() {
+                for dx in 0..6 {
+                    let expected: [u8; 3] = if dx < 5 && row & (16 >> dx) != 0 { ink } else { paper };
+                    let left = x + (i * 6 + dx) * scale;
+                    let top = y + dy * scale;
+                    for py in top..top + scale {
+                        for px in left..left + scale {
+                            if pixel(px, py) != expected {
+                                return Err("desktop glyph or background pixels differ");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    if matches!(scene, DesktopScene::Persistent) {
+        // The signed guest draws the 120x70 raster. At this output mode it
+        // projects 8:1 from (32,104); the broker supplies only the border.
+        for (x, y) in [(0, 0), (31, 104), (992, 104), (991, 664), (1023, 767)] {
+            if pixel(x, y) != BG {
+                return Err("missing guest raster letterbox");
+            }
+        }
+        let glyphs = [
+            [16, 8, 4, 2, 4, 8, 16],       // >
+            [30, 17, 17, 30, 20, 18, 17],  // R
+            [31, 16, 16, 30, 16, 16, 31],  // E
+            [14, 17, 17, 31, 17, 17, 17],  // A
+            [30, 17, 17, 17, 17, 17, 30],  // D
+            [17, 17, 10, 4, 4, 4, 4],      // Y
+        ];
+        if pixel(32, 104) != [24, 32, 44] || pixel(991, 663) != [14, 21, 31] {
+            return Err("guest raster viewport edges differ");
+        }
+        let ink = [214, 234, 248];
+        check_glyphs(32 + 5 * 8, 104 + 27 * 8, 8, &glyphs, ink, [16, 23, 34])?;
+        let one = [4, 12, 4, 4, 4, 4, 14];
+        check_glyphs(32 + 83 * 8, 104 + 39 * 8, 8, &[one, one], ink, [35, 52, 73])?;
+        return Ok((w, h));
+    }
     const WALL: [u8; 3] = [30, 34, 41];
     const PANE: [u8; 3] = [20, 24, 30];
     const GREEN: [u8; 3] = [146, 208, 153];
@@ -82,25 +126,7 @@ fn verify_desktop(bytes: &[u8], scene: DesktopScene) -> Result<(usize, usize), &
     }
 
     let check_text = |x: usize, y: usize, letters: &[[u8; 7]], ink: [u8; 3]| {
-        for (i, glyph) in letters.iter().enumerate() {
-            for (dy, row) in glyph.iter().enumerate() {
-                for dx in 0..6 {
-                    let expected = if dx < 5 && row & (16 >> dx) != 0 {
-                        ink
-                    } else {
-                        PANE
-                    };
-                    for by in 0..2 {
-                        for bx in 0..2 {
-                            if pixel(x + i * 12 + dx * 2 + bx, y + dy * 2 + by) != expected {
-                                return Err("clishell command, output, or key count pixels differ");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        check_glyphs(x, y, 2, letters, ink, PANE)
     };
     const EMPTY: [u8; 7] = [0; 7];
     const E: [u8; 7] = [31, 16, 16, 30, 16, 16, 31];
@@ -108,12 +134,7 @@ fn verify_desktop(bytes: &[u8], scene: DesktopScene) -> Result<(usize, usize), &
     const H: [u8; 7] = [17, 17, 17, 31, 17, 17, 17];
     const O: [u8; 7] = [14, 17, 17, 17, 17, 17, 14];
     const I: [u8; 7] = [14, 4, 4, 4, 4, 4, 14];
-    const R: [u8; 7] = [30, 17, 17, 30, 20, 18, 17];
-    const A: [u8; 7] = [14, 17, 17, 31, 17, 17, 17];
-    const D: [u8; 7] = [30, 17, 17, 17, 17, 17, 30];
-    const Y: [u8; 7] = [17, 17, 10, 4, 4, 4, 4];
     const ZERO: [u8; 7] = [14, 17, 19, 21, 25, 17, 14];
-    const ONE: [u8; 7] = [4, 12, 4, 4, 4, 4, 14];
     const SEVEN: [u8; 7] = [31, 1, 2, 4, 8, 8, 8];
     const EIGHT: [u8; 7] = [14, 17, 17, 14, 17, 17, 14];
     if matches!(scene, DesktopScene::Idle) {
@@ -131,7 +152,7 @@ fn verify_desktop(bytes: &[u8], scene: DesktopScene) -> Result<(usize, usize), &
         return Err("desktop panes do not fill the available workspace with normal gaps");
     }
     match scene {
-        DesktopScene::Idle => unreachable!(),
+        DesktopScene::Idle | DesktopScene::Persistent => unreachable!(),
         DesktopScene::Enter => {
             check_text(42, 126, &[EMPTY], WHITE)?;
             check_text(24, 102, &[EMPTY], GREEN)?;
@@ -146,11 +167,6 @@ fn verify_desktop(bytes: &[u8], scene: DesktopScene) -> Result<(usize, usize), &
             check_text(42, 126, &[EMPTY], WHITE)?;
             check_text(24, 102, &[H, I, EMPTY], GREEN)?;
             check_text(820, 102, &[EIGHT], WHITE)?;
-        }
-        DesktopScene::Persistent => {
-            check_text(42, 126, &[EMPTY], WHITE)?;
-            check_text(24, 102, &[R, E, A, D, Y, EMPTY], GREEN)?;
-            check_text(820, 102, &[ONE, ONE], WHITE)?;
         }
     }
     Ok((w, h))

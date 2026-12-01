@@ -16,6 +16,13 @@ pub fn encode(
     echo: &[char],
     packet: &mut [u8; MAX_BYTES],
 ) -> Result<usize, Error> {
+    encode_into(desktop, echo, packet)
+}
+
+fn encode_into(desktop: &Desktop, echo: &[char], packet: &mut [u8]) -> Result<usize, Error> {
+    if packet.len() < HEADER_BYTES || packet.len() > MAX_BYTES {
+        return Err(Error::WrongOutputSize);
+    }
     packet[..HEADER_BYTES].fill(0);
     let mut row = [0; raster::ROW_BYTES];
     let mut end = HEADER_BYTES;
@@ -229,13 +236,20 @@ impl BootPanelDesktop {
             m = copy_ascii(terminal.output(), &mut output)?;
         }
         let diagnostics = self.desktop.diagnostics();
-        mrml_boot_frame::BootPanel {
+        let panel = mrml_boot_frame::BootPanel {
             open: diagnostics.terminal_open,
             keys: u8::try_from(diagnostics.keys_delivered).map_err(|_| Error::InvalidDesktop)?,
             input: &input[..n],
             output: &output[..m],
+        };
+        if scene == BootScene::TextA {
+            let shell = self.terminal.0.as_ref().ok_or(Error::InvalidDesktop)?;
+            panel.encode_with_raster(reply, |slot| {
+                encode_into(&self.desktop, shell.output(), slot).map(|_| ())
+            })
+        } else {
+            panel.encode(reply)
         }
-        .encode(reply)
     }
 }
 
@@ -271,6 +285,36 @@ fn panel_routes_shell_commands_and_preserves_literal_echo() {
     assert_eq!(panel.output, b"HI");
     assert_eq!(panel.input, b"");
     assert_eq!(panel.keys, 8);
+}
+
+#[cfg(test)]
+#[test]
+fn persistent_raster_matches_every_private_desktop_row_and_retains_semantics() {
+    let mut app = BootPanelDesktop::new().unwrap();
+    let mut page = [0; BOOT_REPLY_BYTES];
+    app.step(BootScene::Begin, &mut page).unwrap();
+    app.step(BootScene::Enter, &mut page).unwrap();
+    assert!(mrml_boot_frame::BootPanel::decode_projection(&page).unwrap().1.is_none());
+    app.step(BootScene::TextA, &mut page).unwrap();
+    let (panel, raster) = mrml_boot_frame::BootPanel::decode_projection(&page).unwrap();
+    assert!(panel.output.eq_ignore_ascii_case(b"READY"));
+    assert_eq!(panel.keys, 11);
+    let raster = raster.unwrap();
+    let mut pixels = raster.runs().flat_map(|(n, pixel)| core::iter::repeat_n(pixel, n));
+    let mut row = [0; raster::ROW_BYTES];
+    for y in 0..raster::HEIGHT {
+        assert!(raster::row(&app.desktop, app.terminal.0.as_ref().unwrap().output(), y, &mut row));
+        for pixel in row.chunks_exact(4) {
+            assert_eq!(pixels.next().unwrap().as_slice(), pixel);
+        }
+    }
+    assert!(pixels.next().is_none());
+    let mut damaged = page;
+    damaged[BOOT_REPLY_BYTES - 1] = 1;
+    assert!(mrml_boot_frame::BootPanel::decode(&damaged).is_err());
+    damaged = page;
+    damaged[..4].copy_from_slice(b"MDP1");
+    assert!(mrml_boot_frame::BootPanel::decode(&damaged).is_err());
 }
 
 #[cfg(test)]

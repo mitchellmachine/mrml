@@ -368,7 +368,13 @@ the terminal. The `image-vmx-desktop-persistent` image keeps the same
 VMCS/EPT and guest stack across two yields and submits a synthetic
 `echo ready` to the guest-private `clishell`. The shell parses only the
 `echo` built-in and treats its argument as literal text; unknown commands
-are rejected. There is no external process launch, redirection, disk or
+are rejected. After showing the opened panel, this profile replaces it with
+a 120 x 70 CPU raster generated inside the signed Desktop guest. The final
+reply also preserves the shell's semantic text. The display owner checks
+the live route, output grant and bounded pixel payload before projecting
+the update. [QEMU display evidence](gpu/graphics-api/CPU_REFERENCE.md#signed-desktop-raster-on-the-virtual-display)
+
+There is no external process launch, redirection, disk or
 network access. None of these profiles reads a hardware keyboard.
 
 The `image-vmx-desktop-keyboard` profile shows the idle desktop and opens

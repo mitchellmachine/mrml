@@ -4,6 +4,7 @@ use crate::{BOOT_REPLY_BYTES, Error};
 const TEXT: usize = 32;
 const BYTES: usize = 8 + TEXT * 2;
 const TAG: [u8; 4] = *b"MDP1";
+const RASTER_TAG: [u8; 4] = *b"MDP2";
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct BootPanel<'a> {
@@ -29,15 +30,37 @@ impl<'a> BootPanel<'a> {
         Ok(())
     }
 
+    /// MDP2 keeps the semantic fields and carries one complete MDF1 raster.
+    pub fn encode_with_raster(
+        &self,
+        reply: &mut [u8; BOOT_REPLY_BYTES],
+        render: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.encode(reply)?;
+        if let Err(error) = render(&mut reply[BYTES..])
+            .and_then(|()| crate::raster_in_slot(&reply[BYTES..]).map(|_| ()))
+        {
+            reply.fill(0);
+            return Err(error);
+        }
+        reply[..4].copy_from_slice(&RASTER_TAG);
+        Ok(())
+    }
+
     pub fn decode(reply: &'a [u8; BOOT_REPLY_BYTES]) -> Result<Self, Error> {
+        Self::decode_projection(reply).map(|(panel, _)| panel)
+    }
+
+    pub fn decode_projection(
+        reply: &'a [u8; BOOT_REPLY_BYTES],
+    ) -> Result<(Self, Option<crate::BootRaster<'a>>), Error> {
         let input_end = 8 + usize::from(reply[6]);
         let output_end = 8 + TEXT + usize::from(reply[7]);
-        if reply[..4] != TAG
-            || reply[4] > 1
+        if reply[4] > 1
             || input_end > 8 + TEXT
             || output_end > BYTES
             || reply[input_end..8 + TEXT].iter().any(|&b| b != 0)
-            || reply[output_end..].iter().any(|&b| b != 0)
+            || reply[output_end..BYTES].iter().any(|&b| b != 0)
         {
             return Err(Error::InvalidPacket);
         }
@@ -48,7 +71,12 @@ impl<'a> BootPanel<'a> {
             output: &reply[8 + TEXT..output_end],
         };
         Self::check(result.open, result.keys, result.input, result.output)?;
-        Ok(result)
+        let raster = match &reply[..4] {
+            tag if tag == TAG && reply[BYTES..].iter().all(|&b| b == 0) => None,
+            tag if tag == RASTER_TAG => Some(crate::raster_in_slot(&reply[BYTES..])?),
+            _ => return Err(Error::InvalidPacket),
+        };
+        Ok((result, raster))
     }
 
     fn check(open: bool, keys: u8, input: &[u8], output: &[u8]) -> Result<(), Error> {
