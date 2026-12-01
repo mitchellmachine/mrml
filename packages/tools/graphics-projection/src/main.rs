@@ -18,6 +18,7 @@ mod command_matcher;
 mod cpu_logits;
 #[cfg(feature = "cuda")]
 mod hosted_cuda;
+mod model_checks;
 mod tokenizer_cases;
 
 const NAME: &str = "blk.0.ffn_gate.weight";
@@ -203,6 +204,12 @@ fn application_main() -> Result<()> {
     if args.len() == 2 && args[1].as_str() == "--matcher-bench" {
         return command_matcher::benchmark();
     }
+    if args.len() == 3 && args[2].as_str() == "--model-extents" {
+        return model_checks::smollm(&args[1]);
+    }
+    if args.len() == 4 && args[2].as_str() == "--joiner-logits" {
+        return model_checks::check_joiner(&args[1], &args[3]);
+    }
     if args.len() == 4 {
         let mode = match args[2].as_str() {
             "--cpu-logits" => Some(cpu_logits::Storage::Compact),
@@ -222,7 +229,7 @@ fn application_main() -> Result<()> {
     let cuda = args.len() == 3 && args[2].as_str() == "--hosted-cuda";
     if args.len() != 2 && !cuda {
         bail!(
-            "usage: mrml-graphics-projection --match-final-stdin | --matcher-bench | <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda | --tokenizer | --proposal-bench | --cpu-logits REFERENCE | --cpu-logits-expanded REFERENCE]"
+            "usage: mrml-graphics-projection --match-final-stdin | --matcher-bench | <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda | --tokenizer | --proposal-bench | --cpu-logits REFERENCE | --cpu-logits-expanded REFERENCE | --model-extents] | MODEL.onnx --joiner-logits REFERENCE"
         );
     }
     #[cfg(not(feature = "cuda"))]

@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 298
+compile_edges = 300
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 245
+package_edges = 247
 system_release_edges = 3
 
 [[package]]
@@ -475,6 +475,19 @@ isolation_supported = ["in-process"]
 compile_dependencies = ["org.mrml.library.json", "org.mrml.library.runtime", "org.mrml.library.tensor"]
 
 static_runtime = ["org.mrml.library.json", "org.mrml.library.runtime", "org.mrml.library.tensor"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.library.model-cpu"
+path = "packages/libraries/model-cpu"
+isolation_default = "in-process"
+isolation_minimum = "in-process"
+isolation_maximum = "in-process"
+isolation_supported = ["in-process"]
+compile_dependencies = ["org.mrml.library.crypto"]
+
+static_runtime = ["org.mrml.library.crypto"]
 boot_bound = []
 system_release_bound = []
 
@@ -1148,9 +1161,9 @@ isolation_default = "native-process"
 isolation_minimum = "native-process"
 isolation_maximum = "native-process"
 isolation_supported = ["native-process"]
-compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.math", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.service.graphics"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.math", "org.mrml.library.model-cpu", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.service.graphics"]
 
-static_runtime = ["org.mrml.library.crypto", "org.mrml.library.math", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.service.graphics"]
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.math", "org.mrml.library.model-cpu", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.service.graphics"]
 boot_bound = []
 system_release_bound = []
 

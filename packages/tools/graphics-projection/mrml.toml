@@ -81,3 +81,9 @@ crate_name = "mrml_graphics_projection"
 output = "mrml-graphics-projection"
 self_extern = false
 source = "packages/tools/graphics-projection/src/main.rs"
+
+[[dependency]]
+alias = "mrml_model_cpu"
+compile_name = "mrml-model-cpu"
+package = "org.mrml.library.model-cpu"
+scope = "compile"
