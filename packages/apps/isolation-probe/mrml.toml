@@ -102,3 +102,17 @@ kind = "included-file"
 line = 6
 path = "packages/apps/isolation-probe/src/joiner.rs"
 reason = "Bind the bounded INT8 tile and synthetic activations to the disposable image."
+
+[[feature]]
+name = "reader-scratch"
+
+[[feature_profile]]
+features = ["reader-scratch"]
+name = "reader_scratch"
+targets = ["MRML_NATIVE"]
+
+[[dependency]]
+alias = "mrml_model_cpu"
+compile_name = "mrml-model-cpu"
+package = "org.mrml.library.model-cpu"
+scope = "compile"
