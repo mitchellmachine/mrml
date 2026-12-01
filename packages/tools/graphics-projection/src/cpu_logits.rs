@@ -1,15 +1,24 @@
 //! Single-stream exact-weight CPU diagnostic. Reference logits are independent input.
 use super::{tokenizer_cases::plain_prompt, verify_artifact};
 use mrml_crypto::Sha256;
-use mrml_runtime::{File, Instant, Vector, mrml_println};
+use mrml_runtime::{File, Instant, Vector, mrml_format, mrml_println};
 use mrml_tensor::{
     GgufFile,
     error::{Result, bail},
 };
 mod graph;
 pub(super) mod proposals;
+use super::{FILE_BYTES, FILE_SHA, model_checks::with_reader};
 pub(super) use graph::Storage;
-use graph::{Model, VOCAB};
+use graph::{Model, Streamed, VOCAB};
+use mrml_model_cpu::extent::Identity;
+use mrml_tensor::error::anyhow;
+
+trait Evaluation {
+    fn reset(&mut self);
+    fn logits(&mut self, ids: &[u32]) -> Result<Vector<f32>>;
+    fn check_cache(&self, pos: usize) -> Result<()>;
+}
 
 const ORACLE_SHA: [u8; 32] = [
     0x62, 0x1c, 0x01, 0xe7, 0xd0, 0xb5, 0xd7, 0xf8, 0x59, 0xe0, 0xbe, 0xc8, 0x58, 0x7f, 0x95, 0xcc,
@@ -74,17 +83,55 @@ pub(super) fn check(path: &str, oracle_path: &str, storage: Storage) -> Result<(
     drop(file);
     let weights_ns = start.elapsed().as_nanos();
     let ready_ns = total.elapsed().as_nanos();
+    let timing = mrml_format!(
+        "storage={storage:?} cold_ready_ns={ready_ns} artifact_hash_ns={hash_ns} metadata_prompt_ns={metadata_prompt_ns} weights_ns={weights_ns}"
+    );
+    evaluate(&mut model, &prompt, &golden, &timing)
+}
+
+pub(super) fn check_streamed(path: &str, oracle_path: &str) -> Result<()> {
+    let start = Instant::now();
+    let golden = reference(oracle_path)?;
+    with_reader(
+        File::open(path)?,
+        Identity {
+            bytes: FILE_BYTES,
+            sha256: FILE_SHA,
+        },
+        |reader| {
+            let verify_ns = start.elapsed().as_nanos();
+            let mut read = |at, dst: &mut [u8]| {
+                reader
+                    .read_exact(at, dst)
+                    .map_err(|e| anyhow!("model extent at {at}: {e:?}"))
+            };
+            let file = GgufFile::from_extents(FILE_BYTES, &mut read)?;
+            let prompt = plain_prompt(&file)?;
+            let mut model = Streamed::new(&file, &mut read)?;
+            let ready_ns = start.elapsed().as_nanos();
+            let timing = mrml_format!(
+                "storage=Streamed cold_ready_ns={ready_ns} oracle_and_backing_verify_ns={verify_ns}"
+            );
+            evaluate(&mut model, &prompt, &golden, &timing)
+        },
+    )
+}
+
+fn evaluate(
+    model: &mut impl Evaluation,
+    prompt: &[u32],
+    golden: &[f32],
+    timing: &str,
+) -> Result<()> {
     model.check_cache(0)?;
     let start = Instant::now();
-    let pre = model.logits(&prompt)?;
+    let pre = model.logits(prompt)?;
     let prefill_ns = start.elapsed().as_nanos();
     model.check_cache(prompt.len())?;
     let start = Instant::now();
     let decoded = model.logits(&[NEXT])?;
     let decode_ns = start.elapsed().as_nanos();
-    mrml_println!(
-        "storage={storage:?} cold_ready_ns={ready_ns} artifact_hash_ns={hash_ns} metadata_prompt_ns={metadata_prompt_ns} weights_ns={weights_ns} prefill_33_ns={prefill_ns} cached_token_ns={decode_ns}"
-    );
+    mrml_println!("{timing} prefill_33_ns={prefill_ns} cached_token_ns={decode_ns}");
     let mut digest = Sha256::new();
     for value in pre.iter().chain(decoded.iter()) {
         digest.update(&value.to_le_bytes());
@@ -95,7 +142,7 @@ pub(super) fn check(path: &str, oracle_path: &str, storage: Storage) -> Result<(
     let b = compare("cached_decode", &decoded, &golden[VOCAB..])?;
     model.reset();
     model.check_cache(0)?;
-    let mut fresh = prompt.clone();
+    let mut fresh: Vector<u32> = prompt.iter().copied().collect();
     fresh.push(NEXT);
     let replay = model.logits(&fresh)?;
     model.check_cache(fresh.len())?;
