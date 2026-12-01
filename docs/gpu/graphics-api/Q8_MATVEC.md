@@ -94,6 +94,47 @@ application incarnation and copies its authorized activation into private
 storage. A sender task ID alone does not establish that association. The next
 guest check is a signed application collecting −48 through that route.
 
+#### Scheduled caller on the guest side
+
+The opt-in `application_probe` supervisor retains the scheduler, the exact task
+it created, the mapping plan derived from the verified application image, and
+the page tables it installed. Before CPL3 entry it checks each planned mapping
+against the installed leaves. At the exit trap it checks the scheduler's current
+task, the saved task root and the CPU's active CR3 against that same owner. It
+rechecks the leaf frame and permissions before accepting the frame, terminating
+the task and dropping the owner. The hosted launcher subsequently destroys the VM
+and retires its projection. The check concerns this guest's CPU mappings;
+it does not establish cross-VM ownership or DMA exclusion.
+[Guest-local owner](../../../packages/system/bootloader/src/application_task.rs)
+
+On 2026-12-01 Windows WHP and Arch nested KVM ran the same signed ASLR probe
+application (envelope SHA-256
+`b5f35ebb7ed7141aad5208f11666030901d0c91a845944dc968976f8aa485a43`).
+The revised supervisor PE had SHA-256
+`c33474f8168d1558847c4d504fa6aad2074377243c9fdf8b29d8bbe2046154b1`;
+the single-use development-signed kernel package had SHA-256
+`07397e0883f986a4a14da15deee53fedf5bec470d6aca9f8b3a7837abbe2f279`.
+Both runners observed one admitted application, zero native fallbacks, and
+the expected signed-kernel sequence through CPL3 exit and teardown:
+
+```text
+mrml-kvm-run kernel.mrp package.public kernel.public 1 application-aslr-probe application.signed application.public 1
+mrml-whp-run.exe kernel.mrp package.public kernel.public 1 application-aslr-probe application.signed application.public 1
+```
+
+Separately, both launchers' `--verify-task-package` entry checked the
+development packages and executables for `org.mrml.app.graphics-client`
+(application, purpose `client`, version 1) and `org.mrml.service.graphics`
+(service, purpose `provider`, version 1) against their respective public
+roots. Neither Graphics executable ran in the ASLR probe.
+
+This profile has one task and zero capability slots. Its exit observation
+conveys no sender or mapping authority to the host. A compute ingress still
+needs an owner-selected, authenticated application/service pair, a dedicated
+execute leaf bound to that pair, and a checked transfer from this scheduled
+caller into the service's private activation. No guest submitted or collected
+a compute result in these runs.
+
 ## Exact model formats and remaining work
 
 The inspected SmolLM2-360M-Instruct GGUF v3 SHA-256 was `48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201`. Its architecture metadata says `llama`, its embedding length is 960, and its first attention-key and feed-forward down weights use type 8 at the two larger shapes above. Running this tokenizer, transformer, KV cache and decoding loop together needs a compatible model loader and separate inference parity evidence.

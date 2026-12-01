@@ -107,7 +107,6 @@ use mrml_kernel::SharedBufferUserCopy;
 ))]
 use mrml_kernel::SyscallRequest;
 #[cfg(any(
-    feature = "application-probe",
     feature = "user-probe",
     feature = "service-probe",
     feature = "preemption-probe",
@@ -239,7 +238,6 @@ use mrml_kernel::{
 ))]
 use mrml_kernel::{PAGE_SIZE, VIRTUAL_BLOCK_CONFIGURATION_BYTES, VirtualBlockGuestDriver};
 #[cfg(any(
-    feature = "application-probe",
     feature = "timer-probe",
     feature = "deadline-receive-probe",
     feature = "preemption-probe",
@@ -528,7 +526,9 @@ static mut USER_RUNTIME: Option<TaskRuntime<2, 1>> = None;
 #[cfg(feature = "user-probe")]
 static mut USER_ENDPOINT: Option<Endpoint> = None;
 #[cfg(feature = "application-probe")]
-static mut APPLICATION_RUNTIME: Option<TaskRuntime<1, 0>> = None;
+mod application_task;
+#[cfg(feature = "application-probe")]
+static mut APPLICATION_TASK: Option<application_task::ApplicationTask> = None;
 #[cfg(feature = "service-probe")]
 const SERVICE_TASK_CAPACITY: usize = 3;
 #[cfg(feature = "service-probe")]
@@ -1362,27 +1362,12 @@ unsafe extern "sysv64" fn mrml_user_call_dispatch(frame: *mut UserCallFrame) {
         if frame.request().unwrap_or_else(|_| halt()) != SyscallRequest::Exit {
             halt();
         }
-        let runtime = (*core::ptr::addr_of_mut!(APPLICATION_RUNTIME))
-            .as_mut()
+        let root = ActivePageTables::current().unwrap_or_else(|_| halt()).root();
+        let slot = &mut *core::ptr::addr_of_mut!(APPLICATION_TASK);
+        slot.as_mut()
+            .and_then(|owner| owner.exit(root, frame))
             .unwrap_or_else(|| halt());
-        let current = runtime.current().unwrap_or_else(|| halt());
-        let root = runtime
-            .context(current)
-            .unwrap_or_else(|_| halt())
-            .page_table();
-        *runtime.context_mut(current).unwrap_or_else(|_| halt()) =
-            UserContext::from_user_call(root, frame).unwrap_or_else(|_| halt());
-        if ActivePageTables::current()
-            .unwrap_or_else(|_| halt())
-            .root()
-            != root
-        {
-            halt();
-        }
-        let terminated = runtime.terminate_current().unwrap_or_else(|_| halt());
-        if terminated.task() != current || terminated.outcome() != ScheduleOutcome::Idle {
-            halt();
-        }
+        *slot = None;
         asm!(
             "out dx, eax",
             in("dx") APPLICATION_PROBE_PORT,
@@ -5319,24 +5304,14 @@ unsafe fn run_bringup(
             }
         };
         application_probe_trace(4);
-        let context = UserContext::new(tables.root(), plan.entry(), plan.stack_top())
-            .unwrap_or_else(|_| halt());
-        let mut runtime = TaskRuntime::<1, 0>::new(1_000, 1).unwrap_or_else(|_| halt());
-        let task = runtime
-            .create(Priority::NORMAL, context)
-            .unwrap_or_else(|_| halt());
-        if !matches!(runtime.start(), ScheduleOutcome::Switch { from: None, to } if to == task) {
-            halt();
-        }
+        let owner = application_task::ApplicationTask::start(plan, tables).unwrap_or_else(|| halt());
         application_probe_trace(5);
-        core::ptr::addr_of_mut!(APPLICATION_RUNTIME).write(Some(runtime));
-        let context = (*core::ptr::addr_of!(APPLICATION_RUNTIME))
-            .as_ref()
-            .and_then(|runtime| runtime.context(task).ok())
-            .map(|context| context as *const UserContext)
-            .unwrap_or_else(|| halt());
+        // Restore registers from a value independent of the owner that the
+        // next trap will borrow mutably and retire.
+        let context = *owner.context().unwrap_or_else(|| halt());
+        core::ptr::addr_of_mut!(APPLICATION_TASK).write(Some(owner));
         application_probe_trace(6);
-        enter_application_probe_context(&*context);
+        enter_application_probe_context(&context);
     }
     #[cfg(feature = "service-preemption-probe")]
     unsafe {
