@@ -271,7 +271,7 @@ mod platform {
 }
 #[cfg(windows)]
 #[path = "windows.rs"]
-mod platform;
+pub(crate) mod platform;
 pub use platform::speak;
 
 /// The bottom strip is the VMM's disposable refreshable display. Guest
@@ -381,7 +381,7 @@ mod tests {
     }
 }
 
-fn key(scan: i32, modifier: u8) -> Option<Input> {
+pub(crate) fn key(scan: i32, modifier: u8) -> Option<Input> {
     Some(match (scan, modifier) {
         (41, _) => Input::Quit,
         (75, 0) => Input::Previous,

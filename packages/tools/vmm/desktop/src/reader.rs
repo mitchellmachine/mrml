@@ -1,0 +1,102 @@
+//! Native readers receive only the validated public semantic snapshot.
+//! There is no VM route, key injector, framebuffer or private string here.
+use super::{Control, Result, Snapshot, ui::Input};
+use mrml_desktop::semantics::Announcement;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Node {
+    control: Option<Control>,
+    id: String,
+    name: &'static str,
+    value: String,
+    detail: String,
+    selected: bool,
+    focused: bool,
+}
+impl Node {
+    #[cfg(windows)]
+    fn root() -> Self {
+        Self {
+            control: None,
+            id: "workspace".into(),
+            name: "MRML workspace",
+            value: String::new(),
+            detail: String::new(),
+            selected: false,
+            focused: false,
+        }
+    }
+    fn from_view(view: Snapshot, control: Control) -> Self {
+        let terminal = control == Control::Terminal;
+        let generation = if terminal || control == Control::CloseTerminal {
+            view.instance()
+        } else {
+            0
+        };
+        let value = if terminal {
+            view.history()
+                .map(|line| line.text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            view.value(control).into()
+        };
+        let detail = if terminal {
+            view.output_cursor().map_or_else(
+                || "No public output cursor".into(),
+                |(row, column)| format!("Public output cursor, row {row}, column {column}"),
+            )
+        } else {
+            String::new()
+        };
+        Self {
+            control: Some(control),
+            id: format!("{}.{generation}", control.slot()),
+            name: control.accessible_name(),
+            value,
+            detail,
+            selected: view.selected(control),
+            focused: view.focus() == control,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[path = "reader_windows.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+#[path = "reader_linux.rs"]
+mod platform;
+pub use platform::Window;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mrml_desktop::semantics::SNAPSHOT_BYTES;
+    #[test]
+    fn terminal_projection_retains_six_public_lines_and_the_full_incarnation() {
+        let mut bytes = [0u8; SNAPSHOT_BYTES];
+        bytes[..12].copy_from_slice(&[1, 8, 7, 1, 1, 2, 3, 4, 5, 7, 8, 9]);
+        bytes[13..19].copy_from_slice(&[1, 3, 1, 3, 1, 3]);
+        bytes[19] = 6;
+        bytes[20..28].copy_from_slice(&17u64.to_le_bytes());
+        bytes[28..36].copy_from_slice(&u64::MAX.to_le_bytes());
+        let view = Snapshot::parse(bytes).unwrap();
+        let node = Node::from_view(view, Control::Terminal);
+        assert_eq!(node.id, "7.18446744073709551615");
+        assert_eq!(node.value.lines().count(), 6);
+        assert!(
+            node.value
+                .lines()
+                .all(|line| matches!(line, "Shell ready" | "Private output"))
+        );
+        assert_eq!(node.detail, "No public output cursor");
+        assert!(node.focused);
+        assert_eq!(
+            Node::from_view(view, Control::CloseTerminal).id,
+            "8.18446744073709551615"
+        );
+        assert!(Node::from_view(view, Control::Workspace(1)).selected);
+        assert_eq!(Node::from_view(view, Control::Workspace(1)).id, "1.0");
+    }
+}
