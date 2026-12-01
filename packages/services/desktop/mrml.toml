@@ -111,5 +111,11 @@ compile_name = "mrml-input-usb-keyboard"
 package = "org.mrml.service.input-usb-keyboard"
 scope = "compile"
 
+[[dependency]]
+alias = "mrml_graphics"
+compile_name = "mrml-graphics"
+package = "org.mrml.service.graphics"
+scope = "compile"
+
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
