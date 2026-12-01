@@ -133,6 +133,8 @@ The current graph also hard-codes a six-layer pattern of sliding/global attentio
 
 ### Original English Zipformer
 
+The original INT8 ONNX graphs were exercised in an offline streaming PCM test with two synthetic voices, silence, and final-only intent matching. [Transcription, latency and abstentions](ZIPFORMER_RECORDED_PCM.md)
+
 The original English streaming transducer has separate encoder, decoder and joiner ONNX graphs, a BPE model and token IDs. The encoder identifies itself as Zipformer2 with six encoder stacks, `T=45` and `decode_chunk_len=32`. Its graph includes 264 dynamic-quantization nodes and 290 integer matrix-multiplication nodes. The decoder declares context size 2 and vocabulary size 500. The joiner declares dimension 512. These are properties of the downloaded graph files.
 
 A true GGUF conversion needs a versioned Zipformer architecture description and matching runtime. Map graph operators, tensor layouts, per-tensor or per-channel scales, zero points, dynamic activation quantization, convolution, attention masks and each cache input/output into a documented execution contract. Preserve feature extraction, chunk stride, left context, subsampling and tail padding, blank ID, tokenizer IDs, decoder history and joiner search behavior. Record hashes for each source and reject unsupported graph variants or operators. Q8_0 blocks cannot stand in for the ONNX integer operator semantics.
