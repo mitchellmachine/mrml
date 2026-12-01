@@ -132,6 +132,28 @@ extern "efiapi" fn efi_main() -> ! {
     for value in result {
         report(value);
     }
+    use mrml_graphics::matvec::{
+        Matrix, Matvec, Shape,
+        latency::{Backend, Selector},
+    };
+    let mut weights = [0xff; 34];
+    weights[..2].copy_from_slice(&0x3800u16.to_le_bytes());
+    let matrix = Matrix::new(
+        Shape {
+            rows: 1,
+            columns: 32,
+        },
+        black_box(&weights),
+    )
+    .unwrap();
+    let command = Matvec::new(matrix, black_box(&[3.0; 32])).unwrap();
+    let mut dot = [0.0];
+    let decision = Selector::default()
+        .begin(None)
+        .dispatch(command, &mut dot, None, None)
+        .unwrap();
+    assert_eq!(decision.backend, Backend::Cpu);
+    assert_eq!(dot, [-48.0]);
     report(u32::from_le_bytes(*b"DONE"));
     stop()
 }

@@ -11,6 +11,7 @@
 | Submit an opaque rectangle to one writable image | [Staged render queue](RENDER_QUEUE.md) |
 | Signed client draw, revoked write and CPL3 service packaging | [Two-guest handoff](GUEST_HANDOFF.md) |
 | Implemented CPU operations and signed guest test | [CPU reference backend](CPU_REFERENCE.md) |
+| Choose a backend for a bounded Q8_0 projection | [Matrix-vector dispatch](Q8_MATVEC.md) |
 | Reference vectors, evidence, open decisions and review | [Acceptance](ACCEPTANCE.md) |
 
 The host admits a **dedicated graphics-service microVM**. Its versioned service interface expresses work on MRML objects. The selected execution backend can use CPU memory, an admitted virtual device, or a separately isolated physical driver. VirtualGPU projects that same contract into client microVMs. A CPU backend can serve VirtualGPU clients. These are independent choices of execution and transport. The broker binds them at admission. The SDK exposes neither global mutable graphics state nor hardware command buffers.

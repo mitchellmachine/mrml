@@ -65,6 +65,8 @@ const EMBEDDED_KERNEL_NAMES: [&str; 28] = [
     "rust_cuda_embedding_q8_0_f32",
 ];
 
+pub mod graphics_matvec;
+
 /// Exact PTX bytes compiled into this runtime. Callers may hash these bytes for
 /// signed-bundle admission but cannot replace the module through this API.
 pub fn embedded_cuda_bundle() -> &'static [u8] {

@@ -556,6 +556,29 @@ pub unsafe extern "ptx-kernel" fn rust_cuda_gemv_q8_0_f32(
     rows: i32,
     cols: i32,
 ) {
+    q8_matvec::<true>(weights, input, output, rows, cols)
+}
+
+/// Plain linear projection. This symbol has no guest-selected kernel ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_graphics_q8_matvec(
+    weights: *const u8,
+    input: *const f32,
+    output: *mut f32,
+    rows: i32,
+    cols: i32,
+) {
+    q8_matvec::<false>(weights, input, output, rows, cols)
+}
+
+#[inline(always)]
+unsafe fn q8_matvec<const SOFT_CAP: bool>(
+    weights: *const u8,
+    input: *const f32,
+    output: *mut f32,
+    rows: i32,
+    cols: i32,
+) {
     let lane = _thread_idx_x() & 31;
     let sublane = (lane & 15) as usize;
     let warp = _thread_idx_x() >> 5;
@@ -590,7 +613,11 @@ pub unsafe extern "ptx-kernel" fn rust_cuda_gemv_q8_0_f32(
     }
     let total = half_warp_sum(sum);
     if active && sublane == 0 {
-        *output.add(row) = 30.0 * fast_tanh(total / 30.0)
+        *output.add(row) = if SOFT_CAP {
+            30.0 * fast_tanh(total / 30.0)
+        } else {
+            total
+        };
     }
 }
 

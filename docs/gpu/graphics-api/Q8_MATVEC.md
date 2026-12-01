@@ -1,0 +1,62 @@
+# Q8_0 matrix-vector dispatch
+
+**PARTIALLY IMPLEMENTED.** The Graphics service accepts one bounded matrix-vector command over resolved private views. A signed device-free diagnostic exercises the CPU implementation in a VM. An opt-in hosted CUDA provider executes the same command against a driver-owned stream. Ordinary application-to-compute IPC and an admitted GPU endpoint for the service VM are still open. The render interface keeps its existing fingerprint. [Service command](../../../packages/services/graphics/src/matvec.rs) · [CUDA adapter](../../../packages/gpu/tensor/src/cuda/graphics_matvec.rs)
+
+## Command and scheduling
+
+A row consists of GGML Q8_0 blocks, each containing a little-endian binary16 scale followed by 32 two's-complement bytes. For each row, multiply each decoded weight by the corresponding FP32 activation and sum into one FP32 output. The plain CUDA symbol shares the existing half-warp reduction with the soft-capped vocabulary kernel. Only the vocabulary entry applies the final activation. Input views must be exact and disjoint from the output. The service checks finite inputs and scales, whole blocks, checked products, at most 1,024 rows and 4 MiB per view. A nonfinite result fails before publication. FP32 reduction order can differ between processors.
+
+The service opens one `Selector::begin` scope per utterance or independent stateless request. It calls `dispatch` with the same validated command for either backend. The service supplies the matching CPU sample, optional provider and remaining deadline. Clients and model data cannot supply a driver symbol, timing policy, pointer or capability through the command. [Selector and outcome](../../../packages/services/graphics/src/matvec/latency.rs)
+
+| At the first dispatch in a scope | Selection |
+| --- | --- |
+| No admitted GPU provider | CPU, with reason `CpuOnly` |
+| Shape mismatch, missing required phase, unknown CPU time or estimate overflow | CPU, with reason `UnknownLatency` |
+| Only one estimate meets the deadline | Choose that backend, with reason `Deadline` |
+| Both estimates miss | Execute the faster best-effort path and report `PredictedDeadlineMiss` |
+| Both meet the deadline, or no deadline supplied | Change the prior backend only for savings greater than both 10% of its estimate and 50 μs. Report `Hysteresis` when retaining it inside this margin. |
+
+The GPU estimate adds queue wait, compute through synchronization, activation upload and result readback. It also charges setup on a cold binding and weight upload on a nonresident binding. Observations must describe the same shape and live provider. The hosted adapter opens candidates without allocating GPU memory. A separate explicit calibration on synthetic data can seed a provider. It measures the fence on its exclusive stream, CPU-to-device and device-to-CPU copies, and launch through completion. Its next forecast uses the last completed sample. A new same-shape binding can inherit those observations while charging its own setup and upload. These estimates describe this stream and are sensitive to contention and driver scheduling.
+
+Each live scope pins its first successful choice. Exclusive borrowing serializes these synchronous calls. A GPU writes private staging, fences and reads back before the service publishes one complete result. Provider failure or an invalid result ends the scope. Stateful callers must discard or recover their utterance state before opening a new scope after loss. The hosted adapter binds one immutable matrix per provider. Extending it to a model’s whole layer set requires separately bound weights and cache ownership.
+
+## Measured on 2026-12-01
+
+Windows, Intel Core i9-13900KF and RTX 5070 Ti, driver 621.40, compute capability 12.0. Inputs and weights were synthetic. Each row shows nine wall-time samples after preparation. CPU includes scalar command dispatch. Hosted CUDA includes activation transfer, kernel, fence and readback, with weights already resident. The last column reports the actual selector decision and its GPU forecast, which uses the latest phase measurements. These are individual projection measurements on this host.
+
+| Rows × columns | CPU median / max, μs | CUDA median / max, μs | Selected backend and GPU estimate, μs |
+| --- | ---: | ---: | --- |
+| 9 × 64 | 0.2 / 1.8 | 27.1 / 74.3 | CPU, lower latency, 22.4 |
+| 320 × 960 | 110.3 / 110.5 | 43.2 / 72.8 | CPU, hysteresis, 70.3 |
+| 960 × 2560 | 900.8 / 927.5 | 57.9 / 152.9 | GPU, lower latency, 57.6 |
+
+The first provider initialization took 71.189 ms in this run. For 960 × 2560, the observed setup and weight upload were 144.7 and 398.7 μs. A fresh nonresident binding selected the GPU with a 617.5 μs forecast and returned the checked result. Every shape also passed an explicit GPU-to-scalar comparison with tolerance `0.005 + 0.00001 × abs(reference)`. Separately, deterministic policy fixtures cover unavailable phases, overflow, pinning, deadline override and failed-output preservation. [Hardware diagnostic](../../../packages/gpu/tensor/examples/graphics_q8_matvec.rs) · [CPU and policy tests](../../../packages/services/graphics/src/matvec/tests.rs)
+
+## Reproduction and evidence
+
+Use the pinned Oracle 5 toolchain and compiled MRML frontend. Run from the checkout root.
+
+```text
+mrml test org.mrml.service.graphics --target windows --release
+mrml test org.mrml.service.graphics --target linux --release
+mrml build org.mrml.library.tensor --target windows --feature-profile cuda --release
+target\mrml-native\windows\release\graphics_q8_matvec.exe
+mrml build org.mrml.library.tensor --target cuda-nvidia --gpu-arch sm_120 --release
+mrml build org.mrml.service.graphics --target native --release
+mrml test org.mrml.system.vmm-whp --target windows --release
+mrml test org.mrml.system.vmm-kvm --target linux --release
+```
+
+Windows and Linux each passed 33 default Graphics tests and the separately selected signed-role test. The default VMM suites passed 29 WHP and 27 KVM tests. The existing two-guest signed render/revocation check passed on nested KVM. Follow the signed [CPU validation](CPU_REFERENCE.md) and [queue validation](GUEST_HANDOFF.md) procedures. Both VMMs executed the identical CPU probe, which checks the Q8_0 result −48 and CPU selection before issuing its final completion marker. The PE SHA-256 was `21083be202877dc0410ee6f7b73f7cea0827762a0ce682c58f873df7e615ffc2`. Its one-time test envelope SHA-256 was `2eefd189ebea6606d6a24c640af462a53f4f163cff5c60e296495ebdc90ceedf`.
+
+## Exact model formats and remaining work
+
+The inspected SmolLM2-360M-Instruct GGUF v3 SHA-256 was `48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201`. Its architecture metadata says `llama`, its embedding length is 960, and its first attention-key and feed-forward down weights use type 8 at the two larger shapes above. Running this tokenizer, transformer, KV cache and decoding loop together needs a compatible model loader and separate inference parity evidence.
+
+The original English streaming transducer has separate encoder, decoder and joiner ONNX graphs, a BPE model and token IDs. The encoder identifies itself as Zipformer2 with six encoder stacks, `T=45` and `decode_chunk_len=32`. Its graph includes 264 dynamic-quantization nodes and 290 integer matrix-multiplication nodes. The decoder declares context size 2 and vocabulary size 500. The joiner declares dimension 512. These are properties of the downloaded graph files.
+
+A true GGUF conversion needs a versioned Zipformer architecture description and matching runtime. Map graph operators, tensor layouts, per-tensor or per-channel scales, zero points, dynamic activation quantization, convolution, attention masks and each cache input/output into a documented execution contract. Preserve feature extraction, chunk stride, left context, subsampling and tail padding, blank ID, tokenizer IDs, decoder history and joiner search behavior. Record hashes for each source and reject unsupported graph variants or operators. Q8_0 blocks cannot stand in for the ONNX integer operator semantics.
+
+Before publishing converted weights, run the three original graphs with ONNX Runtime as the oracle. Feed identical deterministic synthetic feature frames across several chunks, save each outgoing cache and feed it into the next chunk. Compare dimensions, integer states and token IDs exactly. Compare floating states and logits against a fixed documented error budget at every step. Cover silence, short and partial final chunks, reset and two independent streams. Compare blank decisions, emitted IDs, emission positions and final decoded text. Test synthetic PCM through the same frontend separately so feature extraction errors can be localized. End-to-end recognition accuracy and speech-to-action latency need their own evaluation.
+
+Patent review: NOT_TRIGGERED for this bounded arithmetic and selection slice. It reuses Q8_0 scalar products, an existing reduction, duration comparison and an exclusive synchronous call. [Review log](../../patents/REVIEW_LOG.md)
