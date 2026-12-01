@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 295
+compile_edges = 297
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 242
+package_edges = 244
 system_release_edges = 3
 
 [[package]]
@@ -1216,6 +1216,19 @@ isolation_supported = ["native-process"]
 compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.error", "org.mrml.library.package-format", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.service.config", "org.mrml.service.deployment", "org.mrml.system.kernel", "org.mrml.system.vmm-whp"]
 
 static_runtime = ["org.mrml.library.crypto", "org.mrml.library.error", "org.mrml.library.package-format", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.service.config", "org.mrml.service.deployment", "org.mrml.system.kernel", "org.mrml.system.vmm-whp"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.tool.zipformer-lab"
+path = "packages/tools/zipformer-lab"
+isolation_default = "native-process"
+isolation_minimum = "native-process"
+isolation_maximum = "native-process"
+isolation_supported = ["native-process"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.linux"]
+
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.linux"]
 boot_bound = []
 system_release_bound = []
 
