@@ -5,9 +5,13 @@ use core::arch::global_asm;
 #[cfg(feature = "smollm-head")]
 mod head;
 #[cfg(feature = "smollm-head")]
-use head::matches as check_head;
-#[cfg(not(feature = "smollm-head"))]
-extern "sysv64" fn check_head() -> bool {
+use head::matches as check_fixture;
+#[cfg(feature = "zipformer-joiner")]
+mod joiner;
+#[cfg(feature = "zipformer-joiner")]
+use joiner::matches as check_fixture;
+#[cfg(not(any(feature = "smollm-head", feature = "zipformer-joiner")))]
+extern "sysv64" fn check_fixture() -> bool {
     true
 }
 
@@ -48,7 +52,7 @@ global_asm!(
         .balign 8
     .Labsolute_entry:
         .quad efi_main
-    "#, head = const cfg!(feature = "smollm-head") as u8, check = sym check_head
+    "#, head = const cfg!(any(feature = "smollm-head", feature = "zipformer-joiner")) as u8, check = sym check_fixture
 );
 
 #[panic_handler]
