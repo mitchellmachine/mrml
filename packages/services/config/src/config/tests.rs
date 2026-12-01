@@ -457,25 +457,32 @@ mod tests {
         ));
     }
 
+    fn recover_two_role_fixture(
+        release: &[u8],
+        key_id: &[u8; 64],
+    ) -> RecoveredDeploymentTotalControlPlane<1, 4, 2, 1, 2> {
+        let (handoff_bytes, handoff_length) = hosted_total_handoff(8, Some([0x51; 16]), 14);
+        let handoff = BootHandoff::decode(&handoff_bytes[..handoff_length], |_| {}).unwrap();
+        let mut release_output = [0; mrml_package_format::MAX_SYSTEM_RELEASE_BYTES];
+        // SAFETY: the helper's private controlled hosted fixture does not
+        // establish owner presence, durable recovery, or a backend guest.
+        unsafe {
+            hosted_recovery_probe::recover_distinct_total_control_plane(
+                &handoff,
+                release,
+                key_id,
+                &mut release_output,
+            )
+        }
+        .unwrap()
+    }
+
+    include!("mixed_pair_tests.rs");
+
     #[test]
     fn hosted_recovery_distinct_policy_binds_every_release_member_to_its_own_domain() {
         let (release, release_length, key_id, _) = two_domain_release_records();
-        let (handoff_bytes, handoff_length) = hosted_total_handoff(8, Some([0x51; 16]), 14);
-        let handoff = BootHandoff::decode(&handoff_bytes[..handoff_length], |_| {}).unwrap();
-        let recover = || {
-            let mut release_output = [0; mrml_package_format::MAX_SYSTEM_RELEASE_BYTES];
-            // SAFETY: the helper's private controlled hosted fixture does not
-            // establish owner presence, durable recovery, or a backend guest.
-            unsafe {
-                hosted_recovery_probe::recover_distinct_total_control_plane(
-                    &handoff,
-                    &release[..release_length],
-                    &key_id,
-                    &mut release_output,
-                )
-            }
-            .unwrap()
-        };
+        let recover = || recover_two_role_fixture(&release[..release_length], &key_id);
         let total = recover();
         let entries: std::vec::Vec<_> = total
             .installed_admission()

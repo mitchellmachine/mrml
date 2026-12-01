@@ -135,6 +135,42 @@ execute leaf bound to that pair, and a checked transfer from this scheduled
 caller into the service's private activation. No guest submitted or collected
 a compute result in these runs.
 
+#### Preparing an application and service in one recovered deployment
+
+The configuration service's opt-in `prepare_application_service` takes the
+installed two-member deployment owner, its activated generation and catalog,
+and one separately verified executable per role. It checks the package/domain
+assignments, image kinds and digests, placement limits, interface fingerprint
+and generations before reserving the application and service in the owner's
+admission table. It materializes each PE into an exclusive, exact-size staging
+buffer. The preparation keeps the verified identities and both domain slots
+until drop. If the second reservation fails, the client slot is cancelled.
+If a load fails, both slots are cancelled and both buffers are cleared.
+
+**Hosted evidence, 2026-12-01.** On Windows and Arch with Oracle 5
+(`df75c16c97e310baa8accd9e056daa44cc2450c2`), the configuration suite
+exercised second-slot failure, second-load failure, release placement denial,
+reuse and cleanup. The separately invoked test staged the existing signed
+Graphics client and provider under a disposable fixture release using their
+render interface. It compared both full loaded images and virtual entries on
+each host. SHA-256 of the client envelope was
+`f560dfb04abe08637266008152b7fe01a4ff483df20294559f3fe3ad3c129e51`
+and of the service envelope
+`34b8c6e01ee1934c6344f297469e89903f0f128b39a391594a1562e4e7bf447f`.
+
+Reproduce with `mrml test org.mrml.service.config --target windows --release`
+or the Linux target. Set `MRML_GRAPHICS_SIGNED_PACKAGES` to the public fixture
+directory containing `app.signed`, `service.signed`, `app.public` and
+`service.public`. Run the resulting `mrml_config_tests` binary with
+`--ignored --exact tests::mixed_images::recovered_signed_graphics_pair_stages_and_unwinds`.
+
+The guest count stays zero throughout preparation. Normal launch still needs
+a backend that takes custody of both verified loads in separate protected VM
+backing, commits the pair only after both guests are constructed, and tears
+down both on failure. CPU dispatch additionally requires an eligible release
+selecting compute, the dedicated execute lease and authenticated task ingress.
+The production Graphics manifests still declare render and remain blocked.
+
 ## Exact model formats and remaining work
 
 The inspected SmolLM2-360M-Instruct GGUF v3 SHA-256 was `48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201`. Its architecture metadata says `llama`, its embedding length is 960, and its first attention-key and feed-forward down weights use type 8 at the two larger shapes above. Running this tokenizer, transformer, KV cache and decoding loop together needs a compatible model loader and separate inference parity evidence.
