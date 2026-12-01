@@ -2,6 +2,7 @@
 //! matcher classifies final text. The recognizer never receives a command sink.
 mod pcm;
 mod recognizer;
+mod release;
 use mrml_crypto::Sha256;
 use recognizer::Recognizer;
 use std::{
@@ -90,32 +91,32 @@ struct Lab {
     converter: pcm::To16k,
     scores: BTreeMap<(String, String), Score>,
 }
-impl Lab {
-    fn label(&self, text: &str) -> Result<String> {
-        let mut child = Command::new(&self.matcher)
-            .arg("--match-final-stdin")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let write = child
-            .stdin
-            .take()
-            .ok_or("missing stdin")?
-            .write_all(text.as_bytes());
-        let output = child.wait_with_output()?;
-        write?;
-        if !output.status.success() {
-            return Err("matcher failed".into());
-        }
-        let label = std::str::from_utf8(&output.stdout)?.trim_end();
-        if !matches!(
-            label,
-            "ReadFocus" | "RepeatAnnouncement" | "DescribeWindow" | "Abstain"
-        ) {
-            return Err("unknown matcher output".into());
-        }
-        Ok(label.to_owned())
+fn label(matcher: &Path, text: &str) -> Result<String> {
+    let mut child = Command::new(matcher)
+        .arg("--match-final-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let write = child
+        .stdin
+        .take()
+        .ok_or("missing stdin")?
+        .write_all(text.as_bytes());
+    let output = child.wait_with_output()?;
+    write?;
+    if !output.status.success() {
+        return Err("matcher failed".into());
     }
+    let label = std::str::from_utf8(&output.stdout)?.trim_end();
+    if !matches!(
+        label,
+        "ReadFocus" | "RepeatAnnouncement" | "DescribeWindow" | "Abstain"
+    ) {
+        return Err("unknown matcher output".into());
+    }
+    Ok(label.to_owned())
+}
+impl Lab {
     fn measure(
         &mut self,
         voice: &str,
@@ -129,7 +130,7 @@ impl Lab {
         let digest = hex(pcm_digest(samples));
         for pass in 1..=2 {
             let text = self.recognizer.transcribe(rate, samples)?;
-            let label = self.label(&text)?;
+            let label = label(&self.matcher, &text)?;
             println!(
                 "trial\t{voice}\t{case}\t{condition}\t{rate}\t{}\t{digest}\t{pass}\t{expected}\t{label}\t{text:?}",
                 samples.len()
@@ -225,11 +226,7 @@ fn pcm_digest(samples: &[i16]) -> [u8; 32] {
     hash.finalize()
 }
 
-fn run() -> Result<()> {
-    let a: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let [model, lib, fixture_dir, baseline] = a.as_slice() else {
-        return Err("usage: mrml-zipformer-lab MODEL_DIR WHEEL_LIB CORPUS_DIR BASELINE_DIR".into());
-    };
+fn verified_assets(model: &Path, lib: &Path) -> Result<(PathBuf, [CString; 5])> {
     let lib = lib.canonicalize()?;
     let provider = lib.join("libsherpa-onnx-c-api.so");
     verify(
@@ -247,6 +244,19 @@ fn run() -> Result<()> {
         paths.push(CString::new(path.as_os_str().as_encoded_bytes())?);
     }
     let paths = paths.try_into().map_err(|_| "wrong number of assets")?;
+    Ok((provider, paths))
+}
+fn run() -> Result<()> {
+    let a: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if let [mode, model, lib, fixtures] = a.as_slice() {
+        if mode == Path::new("--release-lab") {
+            return release::run(model, lib, fixtures);
+        }
+    }
+    let [model, lib, fixture_dir, baseline] = a.as_slice() else {
+        return Err("usage: mrml-zipformer-lab MODEL_DIR WHEEL_LIB CORPUS_DIR BASELINE_DIR | --release-lab MODEL_DIR WHEEL_LIB FIXTURES".into());
+    };
+    let (provider, paths) = verified_assets(model, lib)?;
     let clips = corpus(fixture_dir, baseline)?;
     let mut lab = Lab {
         recognizer: Recognizer::new(&provider, &paths)?,

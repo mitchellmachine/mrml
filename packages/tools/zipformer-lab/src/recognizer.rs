@@ -140,33 +140,52 @@ impl Recognizer {
             handle: NonNull::new(handle.cast_mut()).ok_or("recognizer creation failed")?,
         })
     }
-    pub fn transcribe(&self, rate: u32, pcm: &[i16]) -> Result<String, String> {
+    pub fn stream(&self) -> Result<Stream<'_>, String> {
         let handle = self.handle.as_ptr();
         // SAFETY: the recognizer is live; each call returns a fresh stream.
         let stream = unsafe { (self.api.stream)(handle) };
-        let stream = Stream {
+        Ok(Stream {
             owner: self,
             ptr: NonNull::new(stream.cast_mut()).ok_or("stream creation failed")?,
-        };
+        })
+    }
+    pub fn transcribe(&self, rate: u32, pcm: &[i16]) -> Result<String, String> {
+        let stream = self.stream()?;
         let n = (rate / 50) as usize;
-        let mut chunk = vec![0.0; n];
         for samples in pcm.chunks(n) {
-            for (dst, &sample) in chunk.iter_mut().zip(samples) {
-                *dst = f32::from(sample) / 32768.0;
-            }
-            stream.feed(rate, &chunk[..samples.len()])?;
+            stream.feed_pcm(rate, samples)?;
         }
-        chunk.fill(0.0);
+        stream.finalize(rate)
+    }
+}
+pub struct Stream<'a> {
+    owner: &'a Recognizer,
+    ptr: NonNull<c_void>,
+}
+impl Stream<'_> {
+    pub fn feed_pcm(&self, rate: u32, samples: &[i16]) -> Result<(), String> {
+        // Both recorded modes support 16 kHz or 22.05 kHz in chunks up to 20 ms.
+        let mut chunk = [0.0; 441];
+        if samples.len() > chunk.len() || !matches!(rate, 16000 | 22050) {
+            return Err("unsupported PCM chunk".into());
+        }
+        for (dst, &sample) in chunk.iter_mut().zip(samples) {
+            *dst = f32::from(sample) / 32768.0;
+        }
+        self.feed(rate, &chunk[..samples.len()])
+    }
+    pub fn finalize(self, rate: u32) -> Result<String, String> {
+        let silence = [0.0; 441];
         for _ in 0..40 {
-            stream.feed(rate, &chunk)?;
+            self.feed(rate, &silence[..(rate / 50) as usize])?;
         }
         // SAFETY: this fresh stream has received its complete recording and tail.
-        unsafe { (self.api.finish)(stream.ptr.as_ptr()) };
-        stream.drain()?;
+        unsafe { (self.owner.api.finish)(self.ptr.as_ptr()) };
+        self.drain()?;
         // SAFETY: stream belongs to this recognizer. The C API owns the text
         // until destroy_result; copy the text before releasing the result.
         unsafe {
-            let ptr = (self.api.result)(handle, stream.ptr.as_ptr());
+            let ptr = (self.owner.api.result)(self.owner.handle.as_ptr(), self.ptr.as_ptr());
             let result = ptr.as_ref().ok_or("missing final result")?;
             let text = if result.text.is_null() {
                 Err("missing final text".into())
@@ -177,16 +196,10 @@ impl Recognizer {
                     .map(str::to_owned)
                     .map_err(|e| e.to_string())
             };
-            (self.api.destroy_result)(ptr);
+            (self.owner.api.destroy_result)(ptr);
             text
         }
     }
-}
-struct Stream<'a> {
-    owner: &'a Recognizer,
-    ptr: NonNull<c_void>,
-}
-impl Stream<'_> {
     fn feed(&self, rate: u32, samples: &[f32]) -> Result<(), String> {
         // SAFETY: this synchronous call consumes exactly the borrowed 20 ms
         // slice (or final short slice), whose length fits the signed ABI count.
