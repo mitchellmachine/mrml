@@ -4,7 +4,7 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 289
+compile_edges = 290
 build_tool_edges = 0
 runtime_interface_edges = 6
 package_edges = 237
@@ -221,6 +221,19 @@ system_release_bound = []
 [[package]]
 id = "org.mrml.interface.compression.zstd"
 path = "packages/interfaces/org.mrml.interface.compression.zstd"
+isolation_default = "platform"
+isolation_minimum = "platform"
+isolation_maximum = "platform"
+isolation_supported = ["platform"]
+compile_dependencies = []
+
+static_runtime = []
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.interface.graphics.compute"
+path = "packages/interfaces/org.mrml.interface.graphics.compute"
 isolation_default = "platform"
 isolation_minimum = "platform"
 isolation_maximum = "platform"
@@ -836,7 +849,7 @@ isolation_default = "microvm"
 isolation_minimum = "microvm"
 isolation_maximum = "microvm"
 isolation_supported = ["microvm"]
-compile_dependencies = ["org.mrml.interface.graphics.render", "org.mrml.interface.gui.surface", "org.mrml.library.task-ipc", "org.mrml.system.kernel"]
+compile_dependencies = ["org.mrml.interface.graphics.compute", "org.mrml.interface.graphics.render", "org.mrml.interface.gui.surface", "org.mrml.library.task-ipc", "org.mrml.system.kernel"]
 
 static_runtime = ["org.mrml.library.task-ipc", "org.mrml.system.kernel"]
 boot_bound = []
