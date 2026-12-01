@@ -211,6 +211,9 @@ fn application_main() -> Result<()> {
         return model_checks::check_joiner(&args[1], &args[3]);
     }
     if args.len() == 4 {
+        if args[2].as_str() == "--cpu-logits-streamed" {
+            return cpu_logits::check_streamed(&args[1], &args[3]);
+        }
         let mode = match args[2].as_str() {
             "--cpu-logits" => Some(cpu_logits::Storage::Compact),
             "--cpu-logits-expanded" => Some(cpu_logits::Storage::Expanded),
@@ -229,7 +232,7 @@ fn application_main() -> Result<()> {
     let cuda = args.len() == 3 && args[2].as_str() == "--hosted-cuda";
     if args.len() != 2 && !cuda {
         bail!(
-            "usage: mrml-graphics-projection --match-final-stdin | --matcher-bench | <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda | --tokenizer | --proposal-bench | --cpu-logits REFERENCE | --cpu-logits-expanded REFERENCE | --model-extents] | MODEL.onnx --joiner-logits REFERENCE"
+            "usage: mrml-graphics-projection --match-final-stdin | --matcher-bench | <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda | --tokenizer | --proposal-bench | --cpu-logits REFERENCE | --cpu-logits-expanded REFERENCE | --cpu-logits-streamed REFERENCE | --model-extents] | MODEL.onnx --joiner-logits REFERENCE"
         );
     }
     #[cfg(not(feature = "cuda"))]

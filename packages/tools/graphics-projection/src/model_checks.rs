@@ -9,7 +9,7 @@ use mrml_model_cpu::{
 use mrml_runtime::{File, Vector, mrml_println};
 use mrml_tensor::error::{Result, anyhow, bail};
 
-struct Input(File);
+pub(super) struct Input(File);
 impl Backing for Input {
     fn byte_len(&self) -> core::result::Result<u64, Error> {
         self.0.len().map_err(|_| Error::Io)
@@ -20,7 +20,7 @@ impl Backing for Input {
         Ok(out.len())
     }
 }
-fn with_reader(
+pub(super) fn with_reader(
     file: File,
     id: Identity,
     f: impl FnOnce(&mut Reader<'_, Input>) -> Result<()>,
