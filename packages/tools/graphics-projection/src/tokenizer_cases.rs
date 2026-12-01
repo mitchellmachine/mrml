@@ -107,6 +107,17 @@ const CASES: [Case; 6] = [
     },
 ];
 
+pub(super) fn plain_prompt(gguf: &GgufFile) -> Result<mrml_runtime::Vector<u32>> {
+    let case = &CASES[0];
+    let codec = SmolLmPromptCodec::from_gguf(gguf)?;
+    let rendered = codec.render_user(case.system, case.user, case.generation)?;
+    let ids = codec.encode(&rendered)?;
+    if Sha256::digest(rendered.as_bytes()) != case.render_hash || &ids[..] != case.ids {
+        bail!("prefill input differs from verified prompt");
+    }
+    Ok(ids)
+}
+
 pub(super) fn check(path: &str) -> Result<()> {
     verify_artifact(path)?;
     let gguf = GgufFile::open(path)?;
