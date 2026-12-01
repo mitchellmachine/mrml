@@ -1124,6 +1124,36 @@ fallback, and an enumerated justified host/boot/recovery substrate.
 
 ## Hosted application microVM ASLR
 
+Each hosted launcher now retains the application layout decoded from its own
+VM's boot handoff. Before mapping the signed application it checks that layout
+in full. After staging succeeds, the launcher retrieves the layout from the
+guest owned by the admitted route. The RAM and vCPU projection binds to the
+complete application specification and records that launch's incarnation.
+Incarnations are unique across launcher instances in the same host runtime.
+If teardown fails, the owner retains the guest for a teardown retry and denies
+further guest access. A successful teardown produces the receipt required to
+release that incarnation's projection.
+
+On 2026-12-01 the Oracle 5 release builds on Arch KVM and Windows WHP ran
+the following existing device-free application probe with identical signed
+inputs:
+
+```text
+mrml-kvm-run kernel.mrp package.public kernel.public 1 application-aslr-probe application.signed application.public 1
+mrml-whp-run.exe kernel.mrp package.public kernel.public 1 application-aslr-probe application.signed application.public 1
+```
+
+The kernel package SHA-256 was
+`2c865be6c8eda6a252f47edc0fff16c291b2d982b9e31f20c6e480b92bc2e1aa`.
+The application envelope SHA-256 was
+`b5f35ebb7ed7141aad5208f11666030901d0c91a845944dc968976f8aa485a43`.
+Both launchers reported one eligible microVM, zero native fallbacks and the
+authenticated CPL3 exit, and completed teardown. Hosted regression tests also
+exercise independent launches of the same image, replacement, and failed
+destruction. This evidence covers host application ownership. Binding a guest
+supervisor's constructed CLISHELL task to the same private mapping lifetime
+remains open.
+
 The signed isolation-probe application can opt in to virtual address layout
 randomization with `application-aslr-probe` on both `mrml-whp-run` and
 `mrml-kvm-run`. Use the same arguments as `application-probe`. The launch

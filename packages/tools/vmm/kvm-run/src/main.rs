@@ -35,7 +35,7 @@ use mrml_kernel::{
     DeadlineVmBackend, GPU_DOORBELL_PORT, GPU_QUEUE_MESSAGE_BYTES, GpuCommandRing,
     GpuQueueIdentity, GpuQueueReceiver, GpuResourceResponse, GpuResourceResponseSender,
     GpuSharedQueueLayout, GpuVmmQueueBridge, GuestMemory, HypercallRouter, InterruptPolicy,
-    IsolationAdmissionTable, IsolationApplicationBackend, IsolationApplicationSpec, IsolationMode,
+    IsolationAdmissionTable, IsolationApplicationSpec, IsolationMode,
     IsolationPlacement, IsolationUnavailableReason,
     MAX_COMPONENT_IMAGE_REGIONS, MemoryPoolTable, MicrovmPageProjectionKind,
     MicrovmProjectionDescriptor, MicrovmProjectionKind, MicrovmProjectionPlan,
@@ -141,7 +141,7 @@ const APPLICATION_CPU_NAMESPACE: u16 = 0x3a51;
 #[cfg(target_os = "linux")]
 struct KvmApplicationProjection {
     prepared: Option<MicrovmProjectionPlan<1>>,
-    active: Option<ActiveMicrovmProjectionPlan<1>>,
+    active: Option<(ApplicationMicrovmEndpoint, ActiveMicrovmProjectionPlan<1>)>,
     memory: MemoryPoolTable<1, 1>,
     cpu: CpuBudgetTable<1, 1>,
     capabilities: CapabilitySpace<4>,
@@ -226,19 +226,32 @@ impl KvmApplicationProjection {
         })
     }
 
-    fn activate(&mut self) -> Result<()> {
+    fn activate(
+        &mut self,
+        endpoint: ApplicationMicrovmEndpoint,
+        staged: &ApplicationLaunch,
+    ) -> Result<()> {
+        let matches = self.prepared.as_ref().is_some_and(|plan| {
+            plan.requirements().matches_application(endpoint.spec(), staged)
+        });
+        if !matches {
+            return Err(anyhow!("application projection does not match the routed image"));
+        }
         let active = self
             .prepared
             .take()
             .ok_or_else(|| anyhow!("application projection was already consumed"))?
             .activate_data_plane()
             .map_err(|error| anyhow!("application RAM activation failed: {:?}", error))?;
-        self.active = Some(active);
+        self.active = Some((endpoint, active));
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
-        let active = self
+    fn finish(&mut self, retired: mrml_kernel::RetiredApplicationMicrovm) -> Result<()> {
+        if self.active.as_ref().map(|(owner, _)| *owner) != Some(retired.endpoint()) {
+            return Err(anyhow!("application projection retirement requires its original launch"));
+        }
+        let (_, active) = self
             .active
             .take()
             .ok_or_else(|| anyhow!("application projection was not active"))?;
@@ -828,10 +841,10 @@ impl KvmGuestOwner {
             } => {
                 route.retire_in(admission)
                     .map_err(|error| anyhow!("application admission retirement failed: {:?}", error))?;
-                launcher
-                    .revoke(route.endpoint())
+                let retired = launcher
+                    .retire_guest(route.endpoint())
                     .map_err(|error| anyhow!("KVM application teardown failed: {:?}", error))?;
-                projection.finish()?;
+                projection.finish(retired)?;
             }
             Self::Configuration { launcher, endpoint } => launcher
                 .revoke_microvm(endpoint)
@@ -3454,10 +3467,6 @@ fn application_main() -> Result<()> {
         guest = guest
             .attach_application_boot_resources(application, bundle, application_executable)
             .map_err(|error| anyhow!("application boot-resource attachment failed: {:?}", error))?;
-        application_projection
-            .as_mut()
-            .ok_or_else(|| anyhow!("missing admitted KVM application projection"))?
-            .activate()?;
     }
     let mut component_launch = if component_service_mode {
         let prepared = isolation_preparation
@@ -3809,14 +3818,23 @@ fn application_main() -> Result<()> {
         );
         let routed = route_isolation_application(&mut admission, &mut launcher, spec)
             .map_err(|error| anyhow!("application Total route failed: {:?}", error))?;
+        let staged = launcher.active_guest(*routed.endpoint())
+            .map_err(|error| anyhow!("application guest unavailable: {:?}", error))?
+            .staged_application()
+            .ok_or_else(|| anyhow!("missing staged application backing"))?;
         if !routed.is_live_in(&admission)
             || routed.endpoint().spec() != spec
+            || Some(*staged) != application_launch
             || !admission.total_microvm_report().satisfied()
         {
             return Err(anyhow!(
                 "application Total MicroVM admission was not satisfied"
             ));
         }
+        let mut projection = application_projection
+            .take()
+            .ok_or_else(|| anyhow!("missing admitted KVM application projection"))?;
+        projection.activate(*routed.endpoint(), staged)?;
         let report = admission.total_microvm_report();
         println!(
             "application-isolation|status=PASS|scope=single-application|backend=kvm|system_generation={}|policy_generation={}|eligible={}|microvm={}|native_fallback={}",
@@ -3830,9 +3848,7 @@ fn application_main() -> Result<()> {
             launcher,
             route: routed,
             admission,
-            projection: application_projection
-                .take()
-                .ok_or_else(|| anyhow!("missing active KVM application projection"))?,
+            projection,
         }
     } else if component_service_mode {
         let configured = configured_total_policy
@@ -6516,9 +6532,8 @@ mod tests {
         assert!(!decoded.evidence().rollback_protected());
     }
 
-    #[test]
-    fn application_handoff_is_typed_and_does_not_invent_smp_state() {
-        let application = ApplicationLaunch::new(
+    fn application_layout(version: u64, measurement: [u8; 64]) -> ApplicationLaunch {
+        ApplicationLaunch::new(
             PhysAddr::new(APPLICATION_ARTIFACT_PHYSICAL).unwrap(),
             100_000,
             PhysAddr::new(APPLICATION_IMAGE_PHYSICAL).unwrap(),
@@ -6530,10 +6545,47 @@ mod tests {
             APPLICATION_STACK_TOP,
             PhysAddr::new(APPLICATION_TABLE_PHYSICAL).unwrap(),
             32,
-            7,
-            [0x71; 64],
+            version,
+            measurement,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn projection_releases_only_after_its_own_launch_retires() {
+        let spec = |object| IsolationApplicationSpec::new(
+            ObjectId(0x901), ObjectId(object), 7, [0x71; 64], 3, 1,
+            IsolationPlacement::Microvm,
+        ).unwrap();
+        let route = |spec| {
+            let mut table = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 3, 1).unwrap();
+            let mut backend = PreparedMicrovmApplicationBackend::new(
+                AdmittedApplicationGuestFactory::new(spec, ()),
+            );
+            let route = route_isolation_application(&mut table, &mut backend, spec).unwrap();
+            (backend, *route.endpoint())
+        };
+        let expected = spec(0x902);
+        let mut projection = KvmApplicationProjection::prepare(expected, 8).unwrap();
+        let (mut owner, endpoint) = route(expected);
+        let (mut sibling, other_launch) = route(expected);
+        let (_, other_app) = route(spec(0x903));
+        let layout = application_layout(7, [0x71; 64]);
+        assert!(projection.activate(other_app, &layout).is_err());
+        assert!(projection.activate(endpoint, &application_layout(8, [0x71; 64])).is_err());
+        assert!(projection.activate(endpoint, &application_layout(7, [0x72; 64])).is_err());
+        projection.activate(endpoint, &layout).unwrap();
+        assert!(projection.activate(endpoint, &layout).is_err());
+        assert!(projection.finish(sibling.retire_guest(&other_launch).unwrap()).is_err());
+        assert!(owner.active_guest(endpoint).is_ok());
+        projection.finish(owner.retire_guest(&endpoint).unwrap()).unwrap();
+        assert!(owner.active_guest(endpoint).is_err());
+        assert!(projection.active.is_none());
+    }
+
+    #[test]
+    fn application_handoff_is_typed_and_does_not_invent_smp_state() {
+        let application = application_layout(7, [0x71; 64]);
         let encoded = application_boot_handoff(19, [0x35; 32], [0xa7; 64], application).unwrap();
         let decoded = BootHandoff::decode(encoded.as_slice(), |_| {}).unwrap();
         assert_eq!(decoded.application(), Some(application));

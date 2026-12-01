@@ -80,6 +80,7 @@ impl MicrovmProjectionIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MicrovmProjectionRequirements {
     identity: MicrovmProjectionIdentity,
+    application: Option<IsolationApplicationSpec>,
     guest_ram_pages: u64,
     vcpus: u16,
     required: u16,
@@ -107,6 +108,7 @@ impl MicrovmProjectionRequirements {
         }
         Ok(Self {
             identity,
+            application: None,
             guest_ram_pages,
             vcpus,
             required: mask,
@@ -131,7 +133,21 @@ impl MicrovmProjectionRequirements {
             spec.system_generation(),
             spec.policy_generation(),
         )?;
-        Self::new(identity, guest_ram_pages, vcpus, required)
+        let mut requirements = Self::new(identity, guest_ram_pages, vcpus, required)?;
+        requirements.application = Some(spec);
+        Ok(requirements)
+    }
+
+    /// Match the projection selected during admission to the application in
+    /// the retained guest. Service projections cannot satisfy this check.
+    pub fn matches_application(
+        &self,
+        spec: IsolationApplicationSpec,
+        staged: &crate::ApplicationLaunch,
+    ) -> bool {
+        self.application == Some(spec)
+            && staged.version() == spec.application_generation()
+            && staged.measurement() == spec.application_artifact()
     }
 }
 

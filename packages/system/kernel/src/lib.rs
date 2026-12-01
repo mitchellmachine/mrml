@@ -66,7 +66,7 @@ pub use application_lifecycle::{
 pub use application_microvm::{
     AdmittedApplicationGuestError, AdmittedApplicationGuestFactory, ApplicationMicrovmAccessError,
     ApplicationMicrovmEndpoint, ApplicationMicrovmError, ApplicationMicrovmFactory,
-    PreparedMicrovmApplicationBackend,
+    PreparedMicrovmApplicationBackend, RetiredApplicationMicrovm,
 };
 pub use artifact::{
     ArtifactError, ArtifactKind, BOOTSTRAP_STATE_BYTES, BootstrapState, ExecutableArtifactError,

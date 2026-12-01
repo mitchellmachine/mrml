@@ -2,6 +2,11 @@ use crate::{
     IsolationApplicationBackend, IsolationApplicationSpec, IsolationBackendFailure,
     IsolationPlacement, IsolationUnavailableReason,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
+
+// Host-runtime incarnations, including concurrently retained launchers.
+// These numbers cannot authenticate a task in another runtime.
+static NEXT_APPLICATION_LAUNCH: AtomicU64 = AtomicU64::new(1);
 
 pub trait ApplicationMicrovmFactory {
     type Guest;
@@ -79,6 +84,16 @@ impl ApplicationMicrovmEndpoint {
     }
 }
 
+/// The backend has destroyed and dropped this exact host-side guest.
+/// This receipt conveys no guest task or mapping authority.
+pub struct RetiredApplicationMicrovm(ApplicationMicrovmEndpoint);
+
+impl RetiredApplicationMicrovm {
+    pub const fn endpoint(&self) -> ApplicationMicrovmEndpoint {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplicationMicrovmError<E> {
     AlreadyRunning,
@@ -91,6 +106,7 @@ pub enum ApplicationMicrovmError<E> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplicationMicrovmAccessError {
     WrongEndpoint,
+    Retiring,
 }
 
 /// Owns one backend-prepared application microVM until confirmed destruction.
@@ -99,7 +115,7 @@ pub enum ApplicationMicrovmAccessError {
 pub struct PreparedMicrovmApplicationBackend<Factory: ApplicationMicrovmFactory> {
     factory: Factory,
     active: Option<(ApplicationMicrovmEndpoint, Factory::Guest)>,
-    next_generation: u64,
+    retiring: bool,
 }
 
 impl<Factory: ApplicationMicrovmFactory> PreparedMicrovmApplicationBackend<Factory> {
@@ -107,12 +123,20 @@ impl<Factory: ApplicationMicrovmFactory> PreparedMicrovmApplicationBackend<Facto
         Self {
             factory,
             active: None,
-            next_generation: 1,
+            retiring: false,
         }
     }
 
     pub const fn factory(&self) -> &Factory {
         &self.factory
+    }
+
+    pub fn retire_guest(
+        &mut self,
+        endpoint: &ApplicationMicrovmEndpoint,
+    ) -> Result<RetiredApplicationMicrovm, ApplicationMicrovmError<Factory::Error>> {
+        self.revoke(endpoint)?;
+        Ok(RetiredApplicationMicrovm(*endpoint))
     }
 
     pub fn factory_mut(&mut self) -> &mut Factory {
@@ -128,6 +152,9 @@ impl<Factory: ApplicationMicrovmFactory> PreparedMicrovmApplicationBackend<Facto
         endpoint: ApplicationMicrovmEndpoint,
     ) -> Result<&Factory::Guest, ApplicationMicrovmAccessError> {
         match self.active.as_ref() {
+            Some((active, _)) if *active == endpoint && self.retiring => {
+                Err(ApplicationMicrovmAccessError::Retiring)
+            }
             Some((active, guest)) if *active == endpoint => Ok(guest),
             _ => Err(ApplicationMicrovmAccessError::WrongEndpoint),
         }
@@ -138,6 +165,9 @@ impl<Factory: ApplicationMicrovmFactory> PreparedMicrovmApplicationBackend<Facto
         endpoint: ApplicationMicrovmEndpoint,
     ) -> Result<&mut Factory::Guest, ApplicationMicrovmAccessError> {
         match self.active.as_mut() {
+            Some((active, _)) if *active == endpoint && self.retiring => {
+                Err(ApplicationMicrovmAccessError::Retiring)
+            }
             Some((active, guest)) if *active == endpoint => Ok(guest),
             _ => Err(ApplicationMicrovmAccessError::WrongEndpoint),
         }
@@ -177,21 +207,20 @@ impl<Factory: ApplicationMicrovmFactory> IsolationApplicationBackend
                 ApplicationMicrovmError::AlreadyRunning,
             ));
         }
-        let next_generation = self.next_generation.checked_add(1).ok_or_else(|| {
-            IsolationBackendFailure::new(
-                IsolationUnavailableReason::VmmResource,
-                ApplicationMicrovmError::GenerationExhausted,
-            )
-        })?;
+        let launch_generation = NEXT_APPLICATION_LAUNCH
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
+            .map_err(|_| IsolationBackendFailure::new(
+                IsolationUnavailableReason::VmmResource, ApplicationMicrovmError::GenerationExhausted,
+            ))?;
         let guest = self.factory.prepare(spec).map_err(|(reason, error)| {
             IsolationBackendFailure::new(reason, ApplicationMicrovmError::Backend(error))
         })?;
         let endpoint = ApplicationMicrovmEndpoint {
-            launch_generation: self.next_generation,
+            launch_generation,
             spec,
         };
         self.active = Some((endpoint, guest));
-        self.next_generation = next_generation;
+        self.retiring = false;
         Ok(endpoint)
     }
 
@@ -203,6 +232,7 @@ impl<Factory: ApplicationMicrovmFactory> IsolationApplicationBackend
         if active != endpoint {
             return Err(ApplicationMicrovmError::WrongEndpoint);
         }
+        self.retiring = true;
         self.factory
             .destroy(guest)
             .map_err(ApplicationMicrovmError::Backend)?;
@@ -283,7 +313,7 @@ mod tests {
             IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 14, 9).unwrap();
         let routed = route_isolation_application(&mut admission, &mut backend, expected).unwrap();
         let endpoint = *routed.endpoint();
-        assert_eq!(endpoint.launch_generation(), 1);
+        assert_ne!(endpoint.launch_generation(), 0);
         assert_eq!(endpoint.spec(), expected);
         assert_eq!(backend.active_guest(endpoint), Ok(&3));
         *backend.active_guest_mut(endpoint).unwrap() = 4;
@@ -326,16 +356,35 @@ mod tests {
             IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 14, 9).unwrap();
         let routed = route_isolation_application(&mut admission, &mut backend, expected).unwrap();
         let endpoint = *routed.endpoint();
-        assert_eq!(
-            backend.revoke(&endpoint),
+        assert!(matches!(
+            backend.retire_guest(&endpoint),
             Err(ApplicationMicrovmError::Backend(FactoryError::Destroy))
-        );
+        ));
         assert_eq!(backend.active(), Some(endpoint));
-        assert_eq!(backend.active_guest(endpoint), Ok(&3));
+        assert_eq!(backend.active_guest(endpoint), Err(ApplicationMicrovmAccessError::Retiring));
+        assert_eq!(backend.active_guest_mut(endpoint), Err(ApplicationMicrovmAccessError::Retiring));
         backend.factory_mut().fail_destroy = false;
         backend.revoke(&endpoint).unwrap();
         assert_eq!(backend.active(), None);
         assert_eq!(backend.factory().destroy_calls, 2);
+    }
+
+    #[test]
+    fn independent_launchers_keep_equal_release_routes_separate_through_replacement() {
+        let spec = spec(3);
+        let mut first = PreparedMicrovmApplicationBackend::new(Factory::default());
+        let mut sibling = PreparedMicrovmApplicationBackend::new(Factory::default());
+        let a = first.launch_microvm_application(spec).unwrap();
+        let b = sibling.launch_microvm_application(spec).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(first.active_guest(b), Err(ApplicationMicrovmAccessError::WrongEndpoint));
+        assert_eq!(sibling.revoke(&a), Err(ApplicationMicrovmError::WrongEndpoint));
+        first.revoke(&a).unwrap();
+        let replacement = first.launch_microvm_application(spec).unwrap();
+        assert_ne!(replacement, a);
+        assert_eq!(first.active_guest_mut(a), Err(ApplicationMicrovmAccessError::WrongEndpoint));
+        assert_eq!(first.active_guest(replacement), Ok(&3));
+        assert_eq!(sibling.active_guest(b), Ok(&3));
     }
 
     #[test]

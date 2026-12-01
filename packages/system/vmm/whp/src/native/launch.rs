@@ -186,6 +186,8 @@ pub struct PreparedWhpGuest<'system> {
     trapped_mmio: Option<u64>,
     trapped_mmio_mapped: bool,
     trapped_mmio_retired: bool,
+    application_handoff: Option<ApplicationLaunch>,
+    application_staged: bool,
     service_entry: [Option<u64>; MAX_ISOLATED_SERVICES],
     service_root: [Option<PhysAddr>; MAX_ISOLATED_SERVICES],
     service_instance: [Option<ServiceInstance>; MAX_ISOLATED_SERVICES],
@@ -769,6 +771,9 @@ impl<'system> PreparedWhpGuest<'system> {
         container: &[u8],
         executable: &VerifiedExecutable<'_>,
     ) -> Result<Self, WhpError> {
+        if self.application_staged || self.application_handoff != Some(application) {
+            return Err(WhpError::InvalidMapping);
+        }
         let signed = SignedArtifact::decode(container).map_err(|_| WhpError::InvalidMapping)?;
         let image_bytes = page_bytes(u64::from(executable.image().image_size()))?;
         let artifact_bytes =
@@ -864,7 +869,14 @@ impl<'system> PreparedWhpGuest<'system> {
         ] {
             tables.map(mapping).map_err(|_| WhpError::PageTable)?;
         }
+        self.application_staged = true;
         Ok(self)
+    }
+
+    /// Layout retained after this guest's authenticated application was staged.
+    /// Guest-physical addresses describe the initial allocation only.
+    pub fn staged_application(&self) -> Option<&ApplicationLaunch> {
+        self.application_handoff.as_ref().filter(|_| self.application_staged)
     }
 
     pub fn service_eraser<'guest, 'artifact>(
@@ -2866,6 +2878,8 @@ impl WhpSystem {
             trapped_mmio,
             trapped_mmio_mapped: trapped_mmio.is_some(),
             trapped_mmio_retired: false,
+            application_handoff: decoded.application(),
+            application_staged: false,
             service_entry: [None; MAX_ISOLATED_SERVICES],
             service_root: [None; MAX_ISOLATED_SERVICES],
             service_instance: [None; MAX_ISOLATED_SERVICES],
@@ -3808,6 +3822,8 @@ mod tests {
             trapped_mmio: None,
             trapped_mmio_mapped: false,
             trapped_mmio_retired: false,
+            application_handoff: None,
+            application_staged: false,
             service_entry: [None; MAX_ISOLATED_SERVICES],
             service_root: [None; MAX_ISOLATED_SERVICES],
             service_instance: [None; MAX_ISOLATED_SERVICES],
