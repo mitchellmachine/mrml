@@ -197,6 +197,62 @@ eligible release selecting compute, a dedicated execute lease and authenticated
 task ingress. The production Graphics manifests declare render. This custody
 test stops before guest instruction execution, IPC and result collection.
 
+#### Stopped KVM boot contexts for both roles
+
+The device-free development launcher can now construct both private task
+layouts under the recovered pair using the existing application boot record
+and a single-vCPU service boot record. The service attachment checks its
+signed envelope, role, image version, measurement, preferred base, entry,
+page count and W^X mapping plan before installing the backing. The unpublished
+kernel root maps the envelope read-only and the private table arena writable.
+Attachment verifies both leaves before the guest can leave the constructor.
+These records use the development handoff format. [KVM boot attachment](../../../packages/system/vmm/kvm/src/native/launch.rs)
+
+Each domain needs its own CPU reservation and enough pool capacity for its
+kernel, task, envelope, handoff, stacks, tables and MRML control storage.
+The launcher checks the stopped register state through KVM and compares the
+private task images with the recovered staging buffers. It closes both VMs
+and vCPUs before returning the RAM charges. The caller retains both CPU
+reservations until it releases them. [Pair construction](../../../packages/tools/vmm/kvm-run/src/mixed_custody/boot.rs)
+
+To reproduce, use the same Arch runner test binary and public task fixture
+as above. Set `MRML_GRAPHICS_SIGNED_SUPERVISOR` to the directory containing
+`launch-kernel.public` and `launch-kernel.signed`. The retained development
+kernel envelope has SHA-256
+`aadfe562e51230dced8a9a15b4a09c98eb1c013b0d41608dae5b48527725b321`.
+Run the binary with
+`--exact --ignored mixed_custody::tests::boot::recovered_pair_owns_two_stopped_supervisor_vcpus`.
+The checks cover simultaneous handles, a provider assigned the client's CPU
+reservation, substitution of the client envelope, cleanup and a second fresh
+pair. On Arch KVM on 2026-12-01, the successful case held two VM descriptors
+and two vCPU descriptors above baseline. Each vCPU had the expected kernel RIP,
+privilege level and CR3. The success and both refusal cases returned to the
+baseline descriptor count and zero charged object pages. The owner released
+both CPU reservations. No guest instructions ran in this test. [Test source](../../../packages/tools/vmm/kvm-run/src/mixed_custody/tests/boot.rs)
+
+The two-member fixture release selects the Graphics render client and provider.
+It carries no separately authenticated selection of a runtime supervisor.
+The normal kernel also halts after checking the retained service source and
+DMA inventory. The missing entry transition must bind the owner-selected
+supervisor to the accepted release, hold private backing protection through
+retirement, install the matching task, and obtain a CPU runtime slice. The
+stopped registers identify the kernel's initial instruction pointer. They do
+not establish that either CPL3 task ran or returned a compute result.
+[Supervisor binding](../../../packages/system/kernel/src/boot_service.rs)
+[Normal kernel entry](../../../packages/system/bootloader/src/normal_boot.rs)
+
+The existing device-free application probe accepts only `SyscallRequest::Exit`
+at its task trap. The service-preemption probe using a verified `ServiceLaunch`
+also schedules a second context at the service entry plus `0x80`. Neither
+supplies a single ordinary Graphics task with its scheduled IPC context.
+A compatible development supervisor needs to consume the matching task record,
+schedule that one entry, and retain its identity across the first syscall.
+[Guest startup and trap handlers](../../../packages/system/bootloader/src/main.rs)
+
+Patent review: NOT_TRIGGERED. This preparation reuses private KVM memory slots,
+the existing PE mapping and handoff formats, and existing CPU and RAM budgets.
+[Review log](../../patents/REVIEW_LOG.md)
+
 ## Exact model formats and remaining work
 
 The inspected SmolLM2-360M-Instruct GGUF v3 SHA-256 was `48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201`. Its architecture metadata says `llama`, its embedding length is 960, and its first attention-key and feed-forward down weights use type 8 at the two larger shapes above. Running this tokenizer, transformer, KV cache and decoding loop together needs a compatible model loader and separate inference parity evidence.
