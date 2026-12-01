@@ -42,3 +42,36 @@ targets = ["MRML_NATIVE"]
 [[target_triple]]
 target = "MRML_NATIVE"
 triple = "x86_64-unknown-uefi"
+
+[[feature]]
+name = "smollm-head"
+
+[[feature_profile]]
+features = ["smollm-head"]
+name = "smollm_head"
+targets = ["MRML_NATIVE"]
+
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+scope = "compile"
+
+[[absent_compile_env]]
+name = "MRML_SMOLLM_HEAD_FIXTURE"
+
+[[build_input]]
+fingerprint = "fnv1a64:b832bffb50baf807"
+id = "compile-env.smollm-head"
+kind = "compile-env"
+line = 6
+path = "packages/apps/isolation-probe/src/head.rs"
+reason = "Select the approved external native head fixture for the opt-in profile."
+
+[[build_input]]
+fingerprint = "fnv1a64:18eccbad170650f5"
+id = "included-file.smollm-head"
+kind = "included-file"
+line = 6
+path = "packages/apps/isolation-probe/src/head.rs"
+reason = "Embed the bounded input only in the native isolation probe diagnostic."
