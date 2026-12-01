@@ -45,6 +45,12 @@ package = "org.mrml.service.graphics"
 scope = "compile"
 
 [[dependency]]
+alias = "mrml_math"
+compile_name = "mrml-math"
+package = "org.mrml.library.math"
+scope = "compile"
+
+[[dependency]]
 alias = "mrml_runtime"
 compile_name = "mrml-runtime"
 package = "org.mrml.library.runtime"
