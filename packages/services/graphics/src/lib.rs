@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compute;
+pub mod compute_endpoint;
 pub mod guest_service;
 pub mod matvec;
 pub mod peer_pair;
