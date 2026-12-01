@@ -1,4 +1,6 @@
 //! Owner-level tests. Admission uses a hosted backend with a unit payload.
+#[path = "protocol_tests.rs"]
+mod protocol_tests;
 use super::{tests::lookup, *};
 use crate::file::tests::state;
 extern crate std;

@@ -661,6 +661,7 @@ fn complete_digest(input: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    extern crate std;
     use super::*;
     use crate::{
         CowMetadataWrite, StorageTransaction, StorageTransactionId, Superblock, VolumeHeader,
@@ -689,7 +690,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct Backend {
-        bytes: [u8; 40 * BLOCK_SIZE],
+        bytes: std::vec::Vec<u8>,
         calls: usize,
         staged: usize,
         flushed: bool,
@@ -880,9 +881,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// Build an ordinary immutable COW test file from owner-held data.
+    pub(crate) fn single_extent(bytes: &[u8]) -> (FileState<1>, Backend) {
+        let blocks = bytes.len().div_ceil(BLOCK_SIZE);
+        let start = 10 * BLOCK_SIZE;
+        let mut storage = std::vec![0; start + blocks * BLOCK_SIZE];
+        storage[start..start + bytes.len()].copy_from_slice(bytes);
+        let record = ExtentRecord::data(
+            object(7), 3, 0, blocks.try_into().unwrap(), 10, digest(&storage[start..]),
+        )
+        .unwrap();
+        let header = VolumeHeader::new(volume(), BLOCK_SIZE as u32, 100, 1, 2).unwrap();
+        let length = bytes.len() as u64;
+        let map = ExtentMap::build(header, object(7), 3, length, &[record]).unwrap();
+        let backend = Backend {
+            bytes: storage,
+            calls: 0,
+            staged: 0,
+            flushed: false,
+            fail_stage: false,
+        };
+        (FileState::new(object(7), 3, length, map).unwrap(), backend)
+    }
+
     pub(crate) fn state() -> (FileState<3>, Backend) {
         let mut backend = Backend {
-            bytes: [0; 40 * BLOCK_SIZE],
+            bytes: std::vec![0; 40 * BLOCK_SIZE],
             calls: 0,
             staged: 0,
             flushed: false,
@@ -923,7 +947,7 @@ pub(crate) mod tests {
         let mut metadata = [0; crate::FILE_METADATA_BYTES];
         let mut extents = [0; BLOCK_SIZE];
         let mut backend = Backend {
-            bytes: [0; 40 * BLOCK_SIZE],
+            bytes: std::vec![0; 40 * BLOCK_SIZE],
             calls: 0,
             staged: 0,
             flushed: false,
@@ -975,7 +999,7 @@ pub(crate) mod tests {
         assert_eq!(transaction.participant_count(), 1);
 
         let mut rejected = Backend {
-            bytes: [0; 40 * BLOCK_SIZE],
+            bytes: std::vec![0; 40 * BLOCK_SIZE],
             calls: 0,
             staged: 0,
             flushed: false,
