@@ -48,6 +48,19 @@ Three fixed requests share one resident compact model. For each request the diag
 
 Both hosts matched **1 of 3** expected labels. The out-of-scope request elicited a false positive. This benchmark measures constrained text classification and exposes its current quality limit. Its only external output is diagnostic text. It exercises neither an action executor nor an audio pipeline.
 
+### Deterministic common-command comparison
+
+Run `mrml-graphics-projection --matcher-bench` with the default release build and no model argument. Five exact English phrases map to three inert labels: `ReadFocus`, `RepeatAnnouncement`, and `DescribeWindow`. The matcher accepts up to 64 UTF-8 bytes, trims outer ASCII spaces, allows one terminal period and compares the entire phrase with ASCII case folding. Every other input yields no label. The standalone benchmark has no action executor and receives only its fixed synthetic texts. [Matcher and fixtures](../../../packages/tools/graphics-projection/src/command_matcher.rs)
+
+Both hosts passed all 14 fixtures. Five matched their expected intent. Nine returned no label, including a compound request, an ambiguous pronoun, a negation, a weather question, a control character and a Unicode lookalike. For each timing sample, the process performed 4,096 passes over the 14 inputs with an optimization barrier on input and output. Timing includes dispatch over the fixed phrase table and loop overhead.
+
+| Oracle 5 release host | Calls per batch | Median of nine batches | Maximum batch | Amortized time per input, median batch |
+| --- | ---: | ---: | ---: | ---: |
+| Windows | 57,344 | 215.700 µs | 233.600 µs | 3.76 ns |
+| Arch under WSL2 | 57,344 | 199.294 µs | 232.422 µs | 3.48 ns |
+
+These hot-loop figures measure text matching alone. ASR, full-model inference, audio and desktop dispatch are outside the benchmark. The model's three-case result above remains the measurement of learned proposal quality.
+
 The hosted Graphics owner and selector now have a signed CPU-first ordering test. [Readiness proof and real projection timing](CPU_FIRST_READINESS.md)
 
 The original follow-up criterion was to hold GPU initialization pending at a controllable readiness event, submit a bounded request through the normal CPU path, and observe its completed result before releasing the event. After release, verify that the already completed request receives exactly one result. Guest GPU transport and end-to-end speech latency require separate measurements.
