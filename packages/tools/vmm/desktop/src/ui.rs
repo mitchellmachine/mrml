@@ -237,15 +237,35 @@ mod platform {
     pub fn speak(text: &str) -> Result<()> {
         // A fixed local voice engine reads a closed-vocabulary message as
         // one argument. It never receives shell or terminal input.
-        let status = checked(
+        let mut child = checked(
             std::process::Command::new("espeak-ng")
                 .args(["--", text])
-                .status(),
+                .stderr(std::process::Stdio::piped())
+                .spawn(),
         )?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("eSpeak NG playback failed".into())
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            if let Some(status) = checked(child.try_wait())? {
+                // Some pcaudiolib failures print an error but leave eSpeak's
+                // process status successful. Treat any sink diagnostic as
+                // unverified playback; never present it as completed speech.
+                use std::io::Read;
+                let mut diagnostic = Vec::new();
+                if let Some(stderr) = child.stderr.take() {
+                    checked(stderr.take(1024).read_to_end(&mut diagnostic))?;
+                }
+                return if status.success() && diagnostic.is_empty() {
+                    Ok(())
+                } else {
+                    Err("eSpeak NG playback failed".into())
+                };
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Linux audio sink did not finish playback within 12 seconds".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }
