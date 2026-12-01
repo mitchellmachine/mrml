@@ -6,6 +6,7 @@
 
 pub mod compute;
 pub mod guest_service;
+pub mod matvec;
 pub mod peer_pair;
 pub mod render_queue;
 pub mod task_projection;

@@ -48,6 +48,10 @@ kind = "example"
 name = "gguf_inspect"
 
 [[artifact]]
+kind = "bin"
+name = "graphics_q8_matvec"
+
+[[artifact]]
 kind = "bench"
 name = "hot_paths"
 
@@ -91,6 +95,14 @@ name = "speculative_test"
 crate_name = "mrml_tensor"
 crate_type = "lib"
 source = "packages/gpu/tensor/src/lib.rs"
+
+[[dependency]]
+alias = "mrml_graphics"
+compile_name = "mrml-graphics"
+feature = "cuda"
+package = "org.mrml.service.graphics"
+scope = "compile"
+targets = ["WINDOWS", "LINUX", "CUDA"]
 
 [[dependency]]
 alias = "mrml_kernel"
@@ -198,6 +210,14 @@ targets = ["CUDA"]
 [[example]]
 name = "gguf_inspect"
 source = "packages/gpu/tensor/examples/gguf_inspect.rs"
+targets = ["WINDOWS", "LINUX"]
+
+[[binary]]
+crate_name = "graphics_q8_matvec"
+feature = "cuda"
+output = "graphics_q8_matvec"
+self_extern = true
+source = "packages/gpu/tensor/examples/graphics_q8_matvec.rs"
 targets = ["WINDOWS", "LINUX"]
 
 [[example]]
