@@ -87,3 +87,58 @@ Both reported the original fourteen words, then [14, 1, 4294967292, 49] and
 X, five instructions, and a budget of twenty. The expected words are
 `(input * 2) XOR lane` for [7, 0, 4294967295, 25]. Each
 selected live test passed. The default suites passed 29 WHP and 25 KVM tests.
+
+## Signed application admission and guest compositor pixels
+
+On 2026-12-01 the Windows and Arch Linux hosted compositor tests each
+authenticated the same version-1 Graphics client against its separately supplied
+development public root, then admitted a surface commit for that image digest.
+The client PE SHA-256 was
+`eb6ea3fa2b178b67379888e47a40c160dc90812a74c5da7363e863f03f8a26b0`.
+Its signed application envelope SHA-256 was
+`0def1624b8f21813c032cc0b7c1f1580923499c6a2ac85235447dbfa0cdf9706`.
+The application check executes in the host process. [Hosted test](../../../packages/services/compositor/src/presentation/tests.rs)
+
+Separately, a signed CPL3 compositor rasterized a 128 × 32 BGRX frame in
+guest-private RAM. It copied the frame under its scoped write grant, released
+the grant and sent completion. Each runner verified all 4,096 ordered pixel
+words, including 243 white glyph pixels, 3,853 background pixels and the
+FNV-1a-64 checksum `bc3e34ff2bb477d0` over the 16,384 little-endian bytes.
+Nested KVM also observed the expected halt. WHP reached the terminal frame
+marker and closed the partition. Both reported one service guest and zero
+native fallbacks. This disposable service fixture ends at private-frame
+capture. Display presentation and an application-to-compositor handoff in
+the ordinary desktop remain unverified by these runs. [Guest compositor](../../../packages/services/compositor/src/scanout_probe.rs)
+
+Each row used the same signed artifacts on KVM and WHP. The earlier main
+runner and the later development runner use different supervisor bootstrap
+contracts.
+
+| Runner sources or checkpoint | Signed kernel package SHA-256 | Signed compositor bundle SHA-256 |
+| --- | --- | --- |
+| Rebuilt from main `75a46e07398efc25772964095b0cab649e5e33c4` | `104f990587bbc86d7fabae69039fbec2d19b58f90ee758a31ca82568403c1a1f` | `933566f77e98a0899a38e5d25a461b3576c2b237b1878137093fb4749251a0a7` |
+| Existing development runners at checkpoint `bca7463e018ce671ae6b879c8a3a3df3510024a8` | `f72ecc365deff36081d33492e3bfb15409651e4ecc2486c1ea587690da64c11d` | `639b29210b9e6174e2cd6d5aab841ad572a1e45421c91e3e08a84c71a68b0486` |
+
+To repeat the hosted check, build the compositor suite with Oracle 5
+`df75c16c97e310baa8accd9e056daa44cc2450c2`. Set
+`MRML_PRESENT_CLIENT_ENVELOPE` to the signed application file and
+`MRML_GRAPHICS_CLIENT_ROOT` to the output of `mrml-sign key-digest` for the
+independently selected application public key. Run the matching test binary
+in its target release directory.
+
+```text
+mrml test org.mrml.service.compositor --target windows --release
+mrml_compositor_tests.exe --ignored --exact presentation::tests::signed_application_identity_admits_a_hosted_surface_commit --nocapture
+mrml test org.mrml.service.compositor --target linux --release
+./mrml_compositor_tests --ignored --exact presentation::tests::signed_application_identity_admits_a_hosted_surface_commit --nocapture
+```
+
+On main each host passed 19 default tests and the separately selected signed
+test. For the guest check, use the matching disposable kernel package,
+compositor bundle and their independent public keys with the platform runner.
+
+```text
+mrml package verify kernel.mrp --require-signature --output structured
+mrml-kvm-run kernel.mrp package.public kernel.public 1 scanout-service-probe service.signed service.public 1
+mrml-whp-run.exe kernel.mrp package.public kernel.public 1 scanout-service-probe service.signed service.public 1
+```
