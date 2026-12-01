@@ -67,7 +67,32 @@ The dispatcher supplies the authenticated source and a service-owned snapshot of
 
 The hosted signed-application test uses the real admission, projection, budget and capability types. It checks a row of 32 signed weights of −1, scale 0.5 and activation 3, yielding −48 on CPU. It covers a second launch of the same signed image, a render grant, mismatched fence, expiry during submission and before collection, explicit withdrawal, route retirement, loss of the pending result on drop and an interface-only projection. Supply a development-signed Graphics application envelope in `MRML_COMPUTE_APP` and the separately trusted application root digest in `MRML_GRAPHICS_CLIENT_ROOT`. Run the release Graphics suite, then its test binary with `--ignored --exact compute_endpoint::tests::signed_app_scoped_row_lifecycle`. [Lifecycle test](../../../packages/services/graphics/src/compute_endpoint/tests.rs)
 
-The ordinary launcher currently requests the interface transport. Its owner must deliberately request and activate this additional execute grant, retain the handler for that launch, resolve the borrowed view through the normal IPC dispatcher and route both generated calls. The service manifest therefore keeps the running render-only entry point's existing advertised interfaces. The next transport test is the same −48 result collected by a running signed application, first with CPU, then with a separately admitted and fenced GPU provider. Record guest round-trip and provider execution times separately. The hosted lifecycle test measures neither.
+The CPU adapter takes custody of one 128-byte activation at installation. The client
+encodes the generated submit or collect request in a 72-byte `mrml-call-v1`
+header with a 16- or 8-byte body, respectively. The dispatcher validates the
+header and view against its own snapshot, and returns a 16-byte completion.
+Each call requires the authenticated source endpoint and presented capability
+from the ingress. Neither is encoded in the frame. The adapter constructs a
+CPU-only session. Withdrawal between submit and collect discards the private
+result and revokes the leaf. [Wire adapter](../../../packages/interfaces/org.mrml.interface.graphics.compute/src/frame.rs) · [CPU dispatcher](../../../packages/services/graphics/src/compute_endpoint.rs)
+
+On 2026-12-01 the hosted signed lifecycle test exercised the complete frames
+on Windows and Arch using Graphics application envelope SHA-256
+`f560dfb04abe08637266008152b7fe01a4ff483df20294559f3fe3ad3c129e51` and
+its independent development root. Both decoded the exact FP32 value −48,
+backend `CPU` and reason `CpuOnly`. The same-image sibling and render SIGNAL
+handle were denied. Withdrawing the execute leaf before collection made the
+pending result unavailable. The application image established fixture identity;
+the hosted test process issued the calls.
+
+On base `df129f07f2d6d7ca74703f6a618525a0220eee45`, the KVM and WHP
+application projection owners install only `InterfaceTransport/SIGNAL`.
+The signed client and service declare the render interface. Live compute needs
+an owner-selected compute route with its own projected `VirtualGpu/EXECUTE`
+leaf and an ingress that associates the scheduled sender with the retained
+application incarnation and copies its authorized activation into private
+storage. A sender task ID alone does not establish that association. The next
+guest check is a signed application collecting −48 through that route.
 
 ## Exact model formats and remaining work
 

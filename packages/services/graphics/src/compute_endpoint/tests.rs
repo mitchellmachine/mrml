@@ -15,6 +15,8 @@ use std::io::Read;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
+    Dispatch,
+    DispatchWithdraw,
     Collect,
     Expiry,
     ExpireDuringSubmit,
@@ -187,11 +189,6 @@ fn exercise(
     weights[..2].copy_from_slice(&0x3800u16.to_le_bytes());
     let mut unmeasured = Unmeasured::default();
     let acquired = Cell::new(false);
-    let provider = readiness.provider(|| {
-        acquired.set(true);
-        &mut unmeasured
-    });
-    assert_eq!(acquired.get(), expect_ready);
     let time = Cell::new(10);
     let clock_reads = Cell::new(0);
     let now = || {
@@ -203,11 +200,30 @@ fn exercise(
         time.get()
     };
     'lease: {
-        let endpoint = OneShotRow::bind(owner, &weights, selector.begin(provider), None, &now, 20);
-        if case == Case::NoComputeProjection {
-            assert!(matches!(endpoint, Err(ComputeError::Denied)));
-            return;
+        if matches!(
+            case,
+            Case::Dispatch | Case::DispatchWithdraw | Case::NoComputeProjection
+        ) {
+            let mut activation = [0; 128];
+            for bytes in activation.chunks_exact_mut(4) {
+                bytes.copy_from_slice(&3.0f32.to_le_bytes());
+            }
+            let bound = CpuRowDispatcher::bind(owner, &weights, activation, selector, &now, 20);
+            if case == Case::NoComputeProjection {
+                assert!(matches!(bound, Err(ComputeError::Denied)));
+                drop(bound);
+                assert_eq!(caps.authorize_exact(grant, Rights::EXECUTE), Ok(object));
+                return;
+            }
+            exercise_dispatch(&mut bound.unwrap(), source, other, grant, render, case);
+            break 'lease;
         }
+        let provider = readiness.provider(|| {
+            acquired.set(true);
+            &mut unmeasured
+        });
+        assert_eq!(acquired.get(), expect_ready);
+        let endpoint = OneShotRow::bind(owner, &weights, selector.begin(provider), None, &now, 20);
         let mut endpoint = endpoint.unwrap();
         let mut snapshot = [0; 132];
         for b in snapshot[4..].chunks_exact_mut(4) {
@@ -304,7 +320,10 @@ fn exercise(
                 );
             }
             Case::DropPending => {}
-            Case::NoComputeProjection | Case::ExpireDuringSubmit => unreachable!(),
+            Case::Dispatch
+            | Case::DispatchWithdraw
+            | Case::NoComputeProjection
+            | Case::ExpireDuringSubmit => unreachable!(),
         }
     }
 
@@ -315,6 +334,54 @@ fn exercise(
         Ok(ObjectId(83))
     );
     backend.retire_guest(&source).unwrap();
+}
+
+fn exercise_dispatch(
+    dispatcher: &mut CpuRowDispatcher<'_, 1, 8, 2>,
+    source: ApplicationMicrovmEndpoint,
+    sibling: ApplicationMicrovmEndpoint,
+    grant: Capability,
+    signal: Capability,
+    case: Case,
+) {
+    let submit = wire::SubmitRowRequest {
+        activation: wire::BorrowedReadView::within(0, 128, 128).unwrap(),
+    };
+    let submit_frame = submit.encode();
+    for (caller, leaf) in [(sibling, grant), (source, signal)] {
+        let reply = dispatcher.dispatch(caller, leaf, &submit_frame).unwrap();
+        assert_eq!(
+            submit.decode_reply(&reply),
+            Some(Err(wire::SubmitRowError::PermissionDenied))
+        );
+    }
+    let completed = dispatcher.dispatch(source, grant, &submit_frame).unwrap();
+    let fence = submit.decode_reply(&completed).unwrap().unwrap();
+    let collect = wire::CollectRowRequest { fence };
+    let collect_frame = collect.encode();
+    for (caller, leaf) in [(sibling, grant), (source, signal)] {
+        let reply = dispatcher.dispatch(caller, leaf, &collect_frame).unwrap();
+        assert_eq!(
+            collect.decode_reply(&reply),
+            Some(Err(wire::CollectRowError::PermissionDenied))
+        );
+    }
+    if case == Case::DispatchWithdraw {
+        dispatcher.retire();
+    } else {
+        let reply = dispatcher.dispatch(source, grant, &collect_frame).unwrap();
+        let row = collect.decode_reply(&reply).unwrap().unwrap();
+        assert_eq!(row.value_bits, (-48.0f32).to_bits());
+        assert_eq!(
+            (row.backend, row.reason),
+            (wire::BACKEND_CPU, wire::REASON_CPU_ONLY)
+        );
+    }
+    let reply = dispatcher.dispatch(source, grant, &collect_frame).unwrap();
+    assert_eq!(
+        collect.decode_reply(&reply),
+        Some(Err(wire::CollectRowError::Unavailable))
+    );
 }
 
 #[test]
@@ -339,6 +406,8 @@ fn signed_app_scoped_row_lifecycle() {
     let readiness = ProviderReadiness::default();
     let mut selector = Selector::default();
     for case in [
+        Case::Dispatch,
+        Case::DispatchWithdraw,
         Case::Expiry,
         Case::ExpireDuringSubmit,
         Case::Withdraw,
