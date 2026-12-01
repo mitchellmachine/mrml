@@ -75,3 +75,30 @@ kind = "included-file"
 line = 6
 path = "packages/apps/isolation-probe/src/head.rs"
 reason = "Embed the bounded input only in the native isolation probe diagnostic."
+
+[[feature]]
+name = "zipformer-joiner"
+
+[[feature_profile]]
+features = ["zipformer-joiner"]
+name = "zipformer_joiner"
+targets = ["MRML_NATIVE"]
+
+[[absent_compile_env]]
+name = "MRML_ZIPFORMER_JOINER_FIXTURE"
+
+[[build_input]]
+fingerprint = "fnv1a64:263adaf83f3f314a"
+id = "compile-env.zipformer-joiner"
+kind = "compile-env"
+line = 6
+path = "packages/apps/isolation-probe/src/joiner.rs"
+reason = "Select the external exact Zipformer joiner stage fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:661262420ae15644"
+id = "included-file.zipformer-joiner"
+kind = "included-file"
+line = 6
+path = "packages/apps/isolation-probe/src/joiner.rs"
+reason = "Bind the bounded INT8 tile and synthetic activations to the disposable image."
