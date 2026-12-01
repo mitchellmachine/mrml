@@ -1,4 +1,6 @@
 mod application_read;
+mod read_protocol;
+pub use read_protocol::{ApplicationFileProtocol, ApplicationReadNames};
 #[cfg(test)]
 mod application_read_tests;
 pub use application_read::{
