@@ -1,12 +1,14 @@
 //! Single-stream exact-weight CPU diagnostic. Reference logits are independent input.
 use super::{tokenizer_cases::plain_prompt, verify_artifact};
 use mrml_crypto::Sha256;
-use mrml_runtime::{File, Vector, mrml_println};
+use mrml_runtime::{File, Instant, Vector, mrml_println};
 use mrml_tensor::{
     GgufFile,
     error::{Result, bail},
 };
 mod graph;
+pub(super) mod proposals;
+pub(super) use graph::Storage;
 use graph::{Model, VOCAB};
 
 const ORACLE_SHA: [u8; 32] = [
@@ -57,16 +59,37 @@ fn compare(label: &str, actual: &[f32], expected: &[f32]) -> Result<bool> {
     );
     Ok(max <= 0.30 && rms <= 0.060 && top == reference_top)
 }
-pub(super) fn check(path: &str, oracle_path: &str) -> Result<()> {
+pub(super) fn check(path: &str, oracle_path: &str, storage: Storage) -> Result<()> {
+    let total = Instant::now();
+    let start = Instant::now();
     verify_artifact(path)?;
+    let hash_ns = start.elapsed().as_nanos();
     let golden = reference(oracle_path)?;
+    let start = Instant::now();
     let file = GgufFile::open(path)?;
     let prompt = plain_prompt(&file)?;
-    let mut model = Model::load(&file)?;
+    let metadata_prompt_ns = start.elapsed().as_nanos();
+    let start = Instant::now();
+    let mut model = Model::load(&file, storage)?;
+    drop(file);
+    let weights_ns = start.elapsed().as_nanos();
+    let ready_ns = total.elapsed().as_nanos();
     model.check_cache(0)?;
+    let start = Instant::now();
     let pre = model.logits(&prompt)?;
+    let prefill_ns = start.elapsed().as_nanos();
     model.check_cache(prompt.len())?;
+    let start = Instant::now();
     let decoded = model.logits(&[NEXT])?;
+    let decode_ns = start.elapsed().as_nanos();
+    mrml_println!(
+        "storage={storage:?} cold_ready_ns={ready_ns} artifact_hash_ns={hash_ns} metadata_prompt_ns={metadata_prompt_ns} weights_ns={weights_ns} prefill_33_ns={prefill_ns} cached_token_ns={decode_ns}"
+    );
+    let mut digest = Sha256::new();
+    for value in pre.iter().chain(decoded.iter()) {
+        digest.update(&value.to_le_bytes());
+    }
+    mrml_println!("ordered prefill+decode SHA-256 {:02x?}", digest.finalize());
     model.check_cache(prompt.len() + 1)?;
     let a = compare("prefill", &pre, &golden[..VOCAB])?;
     let b = compare("cached_decode", &decoded, &golden[VOCAB..])?;

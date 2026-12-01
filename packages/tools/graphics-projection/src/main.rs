@@ -1,4 +1,4 @@
-//! Hosted check of one real feed-forward projection; no model execution or guest I/O.
+//! Hosted checks of the pinned SmolLM2 model and its first gate projection.
 #![no_std]
 #![no_main]
 
@@ -196,16 +196,26 @@ fn cpu_projection(weights: &[u8], input: &[f32], output: &mut [f32]) -> Result<C
 
 fn application_main() -> Result<()> {
     let args = command_arguments();
-    if args.len() == 4 && args[2].as_str() == "--cpu-logits" {
-        return cpu_logits::check(&args[1], &args[3]);
+    if args.len() == 4 {
+        let mode = match args[2].as_str() {
+            "--cpu-logits" => Some(cpu_logits::Storage::Compact),
+            "--cpu-logits-expanded" => Some(cpu_logits::Storage::Expanded),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            return cpu_logits::check(&args[1], &args[3], mode);
+        }
     }
     if args.len() == 3 && args[2].as_str() == "--tokenizer" {
         return tokenizer_cases::check(&args[1]);
     }
+    if args.len() == 3 && args[2].as_str() == "--proposal-bench" {
+        return cpu_logits::proposals::benchmark(&args[1]);
+    }
     let cuda = args.len() == 3 && args[2].as_str() == "--hosted-cuda";
     if args.len() != 2 && !cuda {
         bail!(
-            "usage: mrml-graphics-projection <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda | --tokenizer | --cpu-logits REFERENCE]"
+            "usage: mrml-graphics-projection <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda | --tokenizer | --proposal-bench | --cpu-logits REFERENCE | --cpu-logits-expanded REFERENCE]"
         );
     }
     #[cfg(not(feature = "cuda"))]

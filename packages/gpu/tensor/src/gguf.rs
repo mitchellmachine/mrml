@@ -141,8 +141,9 @@ pub struct GgufFile {
 impl GgufFile {
     pub fn open(path: &str) -> Result<Self> {
         let stored_path = Text::from(path);
-        let mut file = File::open(path)?;
+        let file = File::open(path)?;
         let file_bytes = file.len()?;
+        let mut file = HeaderReader::new(file);
         let mut budget = ParseBudget::new(file_bytes)?;
 
         let magic = read_u32_le(&mut file)?;
@@ -326,7 +327,49 @@ impl GgufFile {
     }
 }
 
-fn read_gguf_string(reader: &mut File, budget: &mut ParseBudget) -> Result<Text> {
+/// Metadata includes many short strings. Buffer sequential header reads while
+/// keeping tensor offsets relative to the logical parser position.
+struct HeaderReader {
+    file: File,
+    buffer: [u8; 16384],
+    next: usize,
+    end: usize,
+}
+impl HeaderReader {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            buffer: [0; 16384],
+            next: 0,
+            end: 0,
+        }
+    }
+    fn position(&self) -> u64 {
+        self.file.position() - (self.end - self.next) as u64
+    }
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<()> {
+        while !dst.is_empty() {
+            if self.next == self.end {
+                if dst.len() >= self.buffer.len() {
+                    self.file.read_exact(dst)?;
+                    return Ok(());
+                }
+                self.end = self.file.read(&mut self.buffer)?;
+                self.next = 0;
+                if self.end == 0 {
+                    return Err(anyhow!("unexpected end of GGUF header"));
+                }
+            }
+            let n = dst.len().min(self.end - self.next);
+            dst[..n].copy_from_slice(&self.buffer[self.next..self.next + n]);
+            self.next += n;
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+}
+
+fn read_gguf_string(reader: &mut HeaderReader, budget: &mut ParseBudget) -> Result<Text> {
     let len = ParseBudget::count(read_u64_le(reader)?, MAX_STRING_BYTES, "string byte")?;
     budget.allocate(len)?;
     let mut buf =
@@ -339,7 +382,7 @@ fn read_gguf_string(reader: &mut File, budget: &mut ParseBudget) -> Result<Text>
 }
 
 fn read_gguf_value(
-    reader: &mut File,
+    reader: &mut HeaderReader,
     val_type: u32,
     budget: &mut ParseBudget,
     depth: usize,
@@ -380,61 +423,61 @@ fn read_gguf_value(
     }
 }
 
-fn read_u8(reader: &mut File) -> Result<u8> {
+fn read_u8(reader: &mut HeaderReader) -> Result<u8> {
     let mut b = [0u8; 1];
     reader.read_exact(&mut b)?;
     Ok(b[0])
 }
 
-fn read_i8(reader: &mut File) -> Result<i8> {
+fn read_i8(reader: &mut HeaderReader) -> Result<i8> {
     let mut b = [0u8; 1];
     reader.read_exact(&mut b)?;
     Ok(b[0] as i8)
 }
 
-fn read_u16_le(reader: &mut File) -> Result<u16> {
+fn read_u16_le(reader: &mut HeaderReader) -> Result<u16> {
     let mut b = [0u8; 2];
     reader.read_exact(&mut b)?;
     Ok(u16::from_le_bytes(b))
 }
 
-fn read_i16_le(reader: &mut File) -> Result<i16> {
+fn read_i16_le(reader: &mut HeaderReader) -> Result<i16> {
     let mut b = [0u8; 2];
     reader.read_exact(&mut b)?;
     Ok(i16::from_le_bytes(b))
 }
 
-fn read_u32_le(reader: &mut File) -> Result<u32> {
+fn read_u32_le(reader: &mut HeaderReader) -> Result<u32> {
     let mut b = [0u8; 4];
     reader.read_exact(&mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 
-fn read_i32_le(reader: &mut File) -> Result<i32> {
+fn read_i32_le(reader: &mut HeaderReader) -> Result<i32> {
     let mut b = [0u8; 4];
     reader.read_exact(&mut b)?;
     Ok(i32::from_le_bytes(b))
 }
 
-fn read_f32_le(reader: &mut File) -> Result<f32> {
+fn read_f32_le(reader: &mut HeaderReader) -> Result<f32> {
     let mut b = [0u8; 4];
     reader.read_exact(&mut b)?;
     Ok(f32::from_le_bytes(b))
 }
 
-fn read_u64_le(reader: &mut File) -> Result<u64> {
+fn read_u64_le(reader: &mut HeaderReader) -> Result<u64> {
     let mut b = [0u8; 8];
     reader.read_exact(&mut b)?;
     Ok(u64::from_le_bytes(b))
 }
 
-fn read_i64_le(reader: &mut File) -> Result<i64> {
+fn read_i64_le(reader: &mut HeaderReader) -> Result<i64> {
     let mut b = [0u8; 8];
     reader.read_exact(&mut b)?;
     Ok(i64::from_le_bytes(b))
 }
 
-fn read_f64_le(reader: &mut File) -> Result<f64> {
+fn read_f64_le(reader: &mut HeaderReader) -> Result<f64> {
     let mut b = [0u8; 8];
     reader.read_exact(&mut b)?;
     Ok(f64::from_le_bytes(b))
@@ -495,6 +538,28 @@ mod tests {
     fn pad_data(bytes: &mut Vector<u8>) {
         while bytes.len() % 32 != 0 {
             bytes.push(0);
+        }
+    }
+
+    #[test]
+    fn header_refill_and_large_direct_read_preserve_tensor_offset() {
+        for length in [16320, 40000] {
+            let mut value = Vector::new();
+            value.resize(length, b'a');
+            let mut bytes = header(1, 1);
+            string(&mut bytes, b"note");
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            string(&mut bytes, &value);
+            tensor(&mut bytes, b"row", &[32], 8, 0);
+            pad_data(&mut bytes);
+            let offset = bytes.len() as u64;
+            bytes.extend_from_slice(&[0; 34]);
+            let file = parse(&bytes, "header-buffer").unwrap();
+            assert_eq!(file.data_offset, offset);
+            assert_eq!(
+                file.get_meta("note").unwrap().as_str().unwrap().as_bytes(),
+                &value[..]
+            );
         }
     }
 
