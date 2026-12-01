@@ -1,5 +1,8 @@
 //! Native hosted development VMM for an owner-selected disposable desktop.
 mod braille;
+mod reader;
+#[cfg(windows)]
+mod reader_client;
 mod transport;
 mod ui;
 mod voice;
@@ -42,6 +45,7 @@ struct Options {
     inspect_only: bool,
     agent: bool,
     screen: bool,
+    reader: bool,
     voice: bool,
     check: bool,
     images: Option<std::path::PathBuf>,
@@ -55,13 +59,30 @@ fn main() {
 }
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "mrml-desktop-vmm SIGNED_VM INDEPENDENT_PUBLIC_KEY [--screen] [--voice] [--inspect-only | --agent] [--cells 1..80] [--check]";
+    let usage = "mrml-desktop-vmm SIGNED_VM INDEPENDENT_PUBLIC_KEY [--screen | --reader] [--voice] [--inspect-only | --agent] [--cells 1..80] [--check]";
     let path = args.next().ok_or(usage)?;
+    #[cfg(windows)]
+    if matches!(
+        path.as_str(),
+        "--reader-client-check" | "--reader-client-worker"
+    ) {
+        let signed = args.next().ok_or(usage)?;
+        let key = args.next().ok_or(usage)?;
+        if args.next().is_some() {
+            return Err(usage.into());
+        }
+        return if path == "--reader-client-check" {
+            reader_client::run(signed, key)
+        } else {
+            reader_client::worker(signed, key)
+        };
+    }
     let public_path = args.next().ok_or(usage)?;
     let mut options = Options {
         inspect_only: false,
         agent: false,
         screen: false,
+        reader: false,
         voice: false,
         check: false,
         images: None,
@@ -69,6 +90,7 @@ fn run() -> Result<()> {
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--reader" => options.reader = true,
             "--screen" => options.screen = true,
             "--voice" => options.voice = true,
             "--check" => options.check = true,
@@ -81,6 +103,9 @@ fn run() -> Result<()> {
     }
     if (options.inspect_only || options.agent) && (options.screen || options.check) {
         return Err("inspection mode accepts only semantic and local reader options".into());
+    }
+    if options.reader && (options.screen || options.check || options.agent) {
+        return Err("--reader uses the local keyboard seat or --inspect-only".into());
     }
     if options.images.is_some() && !(options.screen && options.check) {
         return Err("check images require --check and --screen".into());
@@ -258,6 +283,7 @@ struct Console<'a> {
     last_announcement: u32,
     braille: Braille,
     window: Option<ui::Screen>,
+    reader: Option<reader::Window>,
     voice: Option<voice::Voice>,
 }
 impl Console<'_> {
@@ -273,6 +299,9 @@ impl Console<'_> {
                 .ok_or("invalid reader batch")?
             {
                 self.view = snapshot(self.exchange, self.revision)?;
+                if let Some(reader) = &mut self.reader {
+                    reader.update(self.view, &events)?;
+                }
             }
             self.braille.update(self.view, self.revision);
             self.last_announcement = self.revision;
@@ -475,6 +504,7 @@ fn session(
         } else {
             None
         },
+        reader: options.reader.then(reader::Window::new).transpose()?,
         voice: options
             .voice
             .then(|| voice::Voice::new(options.check))
@@ -560,9 +590,17 @@ fn session(
     println!(
         "tree, focus ID, activate ID, history, cells, pan next/prev, route CELL, next, previous, enter, open, workspace 1/2/3, type TEXT, backspace, quit"
     );
-    if c.window.is_some() {
+    if c.window.is_some() || c.reader.is_some() {
         loop {
-            match c.window.as_mut().unwrap().input()? {
+            let input = if let Some(window) = &mut c.reader {
+                window.input()?
+            } else {
+                c.window.as_mut().unwrap().input()?
+            };
+            if options.inspect_only && matches!(input, ui::Input::Key(..) | ui::Input::Route) {
+                continue;
+            }
+            match input {
                 ui::Input::Quit => return Ok(()),
                 ui::Input::Key(usage, mods) => {
                     c.action([3, usage, mods, 0])?;
