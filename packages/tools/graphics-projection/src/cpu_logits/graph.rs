@@ -17,12 +17,22 @@ const LIMIT: usize = 64;
 const EPS: f32 = 1e-5;
 const BASE: f32 = 100000.0;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Storage {
+    Compact,
+    Expanded,
+}
+
+enum Weights {
+    Q8(Vector<u8>),
+    Expanded(Vector<f32>),
+}
 struct Matrix {
-    weights: Vector<f32>,
+    weights: Weights,
     width: usize,
 }
 impl Matrix {
-    fn load(g: &GgufFile, name: &str, width: usize, rows: usize) -> Result<Self> {
+    fn load(g: &GgufFile, name: &str, width: usize, rows: usize, storage: Storage) -> Result<Self> {
         let t = g
             .tensors
             .get(name)
@@ -34,33 +44,80 @@ impl Matrix {
         {
             bail!("wrong matrix {name}");
         }
-        // Q8_0 values dequantize exactly into FP32. Activations stay floating
-        // point, matching the upstream Transformers GGUF load path.
-        let mut weights = Vector::new();
-        weights
-            .try_resize(rows * width, 0.0)
-            .map_err(|_| anyhow!("weight allocation for {name}"))?;
-        quant::dequantize_q8_0(&g.read_tensor_bytes(t)?, &mut weights);
+        let packed = g.read_tensor_bytes(t)?;
+        let weights = match storage {
+            Storage::Compact => Weights::Q8(packed),
+            Storage::Expanded => {
+                let mut weights = Vector::new();
+                weights
+                    .try_resize(rows * width, 0.0)
+                    .map_err(|_| anyhow!("weight allocation for {name}"))?;
+                quant::dequantize_q8_0(&packed, &mut weights);
+                Weights::Expanded(weights)
+            }
+        };
         Ok(Self { weights, width })
     }
-    fn row(&self, id: usize) -> &[f32] {
-        &self.weights[id * self.width..(id + 1) * self.width]
+    fn read_row(&self, id: usize, out: &mut [f32]) {
+        match &self.weights {
+            Weights::Q8(weights) => {
+                let stride = self.width / 32 * 34;
+                quant::dequantize_q8_0(&weights[id * stride..(id + 1) * stride], out);
+            }
+            Weights::Expanded(weights) => {
+                out.copy_from_slice(&weights[id * self.width..(id + 1) * self.width])
+            }
+        }
     }
     fn project(&self, input: &[f32]) -> Result<Vector<f32>> {
         if input.len() != self.width {
             bail!("projection width mismatch");
         }
-        Ok(self
-            .weights
-            .chunks_exact(self.width)
-            .map(|row| {
-                row.iter()
-                    .zip(input)
-                    .map(|(&w, &x)| f64::from(w) * f64::from(x))
-                    .sum::<f64>() as f32
-            })
-            .collect())
+        Ok(match &self.weights {
+            Weights::Expanded(weights) => weights
+                .chunks_exact(self.width)
+                .map(|row| {
+                    row.iter()
+                        .zip(input)
+                        .map(|(&w, &x)| f64::from(w) * f64::from(x))
+                        .sum::<f64>() as f32
+                })
+                .collect(),
+            Weights::Q8(weights) => {
+                let input: Vector<f64> = input.iter().copied().map(f64::from).collect();
+                weights
+                    .chunks_exact(self.width / 32 * 34)
+                    .map(|row| compact_dot(row, &input))
+                    .collect()
+            }
+        })
     }
+}
+/// Each binary16 scale is shared by 32 consecutive signed weights. Multiplying
+/// the block dot by that scale avoids materializing 32 FP32 weights per block.
+fn compact_dot(row: &[u8], input: &[f64]) -> f32 {
+    let mut sum = 0.0_f64;
+    for (block, x) in row
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(input.as_chunks::<32>().0)
+    {
+        let scale = f64::from(quant::f16_to_f32(u16::from_le_bytes([block[0], block[1]])));
+        let mut lanes = [0.0_f64; 4];
+        for (qs, vs) in block[2..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<4>().0)
+        {
+            for lane in 0..4 {
+                lanes[lane] += f64::from(qs[lane] as i8) * vs[lane];
+            }
+        }
+        sum += scale * ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]));
+    }
+    sum as f32
 }
 
 fn norm_weights(g: &GgufFile, name: &str) -> Result<Vector<f32>> {
@@ -111,16 +168,16 @@ struct Layer {
     values: Vector<f32>,
 }
 impl Layer {
-    fn load(g: &GgufFile, i: usize) -> Result<Self> {
+    fn load(g: &GgufFile, i: usize, storage: Storage) -> Result<Self> {
         let name = |part: &str| mrml_format!("blk.{i}.{part}.weight");
         Ok(Self {
-            q: Matrix::load(g, &name("attn_q"), DIM, DIM)?,
-            k: Matrix::load(g, &name("attn_k"), DIM, KV)?,
-            v: Matrix::load(g, &name("attn_v"), DIM, KV)?,
-            o: Matrix::load(g, &name("attn_output"), DIM, DIM)?,
-            gate: Matrix::load(g, &name("ffn_gate"), DIM, FF)?,
-            up: Matrix::load(g, &name("ffn_up"), DIM, FF)?,
-            down: Matrix::load(g, &name("ffn_down"), FF, DIM)?,
+            q: Matrix::load(g, &name("attn_q"), DIM, DIM, storage)?,
+            k: Matrix::load(g, &name("attn_k"), DIM, KV, storage)?,
+            v: Matrix::load(g, &name("attn_v"), DIM, KV, storage)?,
+            o: Matrix::load(g, &name("attn_output"), DIM, DIM, storage)?,
+            gate: Matrix::load(g, &name("ffn_gate"), DIM, FF, storage)?,
+            up: Matrix::load(g, &name("ffn_up"), DIM, FF, storage)?,
+            down: Matrix::load(g, &name("ffn_down"), FF, DIM, storage)?,
             attn_norm: norm_weights(g, &name("attn_norm"))?,
             ffn_norm: norm_weights(g, &name("ffn_norm"))?,
             keys: Vector::new(),
@@ -200,7 +257,7 @@ pub(super) struct Model {
     position: usize,
 }
 impl Model {
-    pub fn load(g: &GgufFile) -> Result<Self> {
+    pub fn load(g: &GgufFile, storage: Storage) -> Result<Self> {
         for (key, exact) in [
             ("llama.context_length", 8192),
             ("llama.embedding_length", DIM),
@@ -225,11 +282,11 @@ impl Model {
         {
             bail!("unexpected architecture or tied head");
         }
-        let embedding = Matrix::load(g, "token_embd.weight", DIM, VOCAB)?;
+        let embedding = Matrix::load(g, "token_embd.weight", DIM, VOCAB, storage)?;
         let output_norm = norm_weights(g, "output_norm.weight")?;
         let mut layers = Vector::new();
         for i in 0..LAYERS {
-            layers.push(Layer::load(g, i)?);
+            layers.push(Layer::load(g, i, storage)?);
         }
         Ok(Self {
             embedding,
@@ -254,7 +311,7 @@ impl Model {
         }
         let mut hidden = [0.0; DIM];
         for &id in ids {
-            hidden.copy_from_slice(self.embedding.row(id as usize));
+            self.embedding.read_row(id as usize, &mut hidden);
             for layer in &mut self.layers {
                 if let Err(e) = layer.step(&mut hidden, self.position) {
                     self.reset();
