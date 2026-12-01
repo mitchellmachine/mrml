@@ -29,6 +29,25 @@ fn match_intent(input: &str) -> Option<Intent> {
         .find_map(|(text, intent)| phrase.eq_ignore_ascii_case(text).then_some(*intent))
 }
 
+/// Read exactly one finalized transcript from a private pipe, framed by EOF.
+pub(super) fn match_final_stdin() -> Result<()> {
+    use mrml_runtime::{StdinError, read_stdin_secret_bounded};
+    let intent = match read_stdin_secret_bounded(64) {
+        Ok(mut bytes) => {
+            let intent = core::str::from_utf8(&bytes).ok().and_then(match_intent);
+            mrml_crypto::erase_secret_bytes(&mut bytes);
+            intent
+        }
+        Err(StdinError::TooLarge) => None,
+        Err(_) => bail!("final transcript pipe read failed"),
+    };
+    match intent {
+        Some(label) => mrml_println!("{label:?}"),
+        None => mrml_println!("Abstain"),
+    }
+    Ok(())
+}
+
 const CASES: &[(&str, Option<Intent>)] = &[
     ("read focus", Some(Intent::ReadFocus)),
     ("  READ THE FOCUSED ITEM. ", Some(Intent::ReadFocus)),

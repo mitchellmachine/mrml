@@ -117,6 +117,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closed_anonymous_pipe_ends_a_bounded_stdin_read() {
+        extern crate std;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "MRML_TEST_BOUNDED_STDIN_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(&read_stdin_secret_bounded(4).unwrap()[..], b"test");
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            // Keep the test on the process that owns the redirected handle.
+            .args([
+                "-Z",
+                "unstable-options",
+                "--force-run-in-process",
+                "--exact",
+                "stdin::tests::closed_anonymous_pipe_ends_a_bounded_stdin_read",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"test").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
     fn bounded_secret_reads_clear_scratch_between_reads() {
         let mut call = 0;
         let secret = read_secret_with(4, |scratch| {

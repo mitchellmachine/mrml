@@ -197,6 +197,9 @@ fn cpu_projection(weights: &[u8], input: &[f32], output: &mut [f32]) -> Result<C
 
 fn application_main() -> Result<()> {
     let args = command_arguments();
+    if args.len() == 2 && args[1].as_str() == "--match-final-stdin" {
+        return command_matcher::match_final_stdin();
+    }
     if args.len() == 2 && args[1].as_str() == "--matcher-bench" {
         return command_matcher::benchmark();
     }
@@ -219,7 +222,7 @@ fn application_main() -> Result<()> {
     let cuda = args.len() == 3 && args[2].as_str() == "--hosted-cuda";
     if args.len() != 2 && !cuda {
         bail!(
-            "usage: mrml-graphics-projection --matcher-bench | <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda | --tokenizer | --proposal-bench | --cpu-logits REFERENCE | --cpu-logits-expanded REFERENCE]"
+            "usage: mrml-graphics-projection --match-final-stdin | --matcher-bench | <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda | --tokenizer | --proposal-bench | --cpu-logits REFERENCE | --cpu-logits-expanded REFERENCE]"
         );
     }
     #[cfg(not(feature = "cuda"))]

@@ -2229,16 +2229,24 @@ pub fn read_stdin(buffer: &mut [u8]) -> Option<usize> {
     }
     let amount = buffer.len().min(u32::MAX as usize) as u32;
     let mut read = 0;
-    (unsafe {
-        ReadFile(
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    // SAFETY: the slice covers the requested length and the synchronous call
+    // initializes the read count. Inspect this thread's error immediately.
+    unsafe {
+        if ReadFile(
             handle,
             buffer.as_mut_ptr().cast(),
             amount,
             &mut read,
             core::ptr::null_mut(),
-        )
-    } != 0)
-        .then_some(read as usize)
+        ) != 0 {
+            Some(read as usize)
+        } else if GetLastError() == ERROR_BROKEN_PIPE {
+            Some(0)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(windows)]
