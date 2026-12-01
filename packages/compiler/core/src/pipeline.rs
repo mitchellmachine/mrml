@@ -849,6 +849,57 @@ pub fn compile_source_function_with_options<
     .map(|(object, _)| object)
 }
 
+// Keep the bounded trait tables in the validation frame, not in the frame
+// that emits code and builds the object.
+#[inline(never)]
+fn validate_function_module_traits<
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
+>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    constants: &ConstantTable<'_, MAX_CONSTANTS>,
+    target: TargetLayout,
+) -> Result<(), CompileError> {
+    let traits =
+        SourceTraitDeclarationTable::from_module(module).map_err(|error| CompileError {
+            kind: CompileErrorKind::TraitDeclaration(error),
+            span: match error {
+                crate::SourceTraitDeclarationError::ShadowedAssociatedSizedBound(span)
+                | crate::SourceTraitDeclarationError::UnsupportedAssociatedReceiverBound(span)
+                | crate::SourceTraitDeclarationError::UnsupportedMethodReceiverBound(span)
+                | crate::SourceTraitDeclarationError::UnsizedAssociatedReceiver(span)
+                | crate::SourceTraitDeclarationError::ShadowedCoreMarkerImport(span) => Some(span),
+                _ => None,
+            },
+        })?;
+    let resolve_length = |text: &str| {
+        crate::semantics::resolve_array_length(
+            module,
+            text,
+            target,
+            Some(&|name| constants.resolve(name)),
+        )
+    };
+    let implementations = SourceTraitImplementationTable::from_module_for_target(
+        module,
+        &traits,
+        target,
+        &resolve_length,
+    )
+    .map_err(|error| CompileError {
+        kind: CompileErrorKind::TraitImplementation(error),
+        span: Some(error.span),
+    })?;
+    implementations
+        .prove_module(module, &traits)
+        .map_err(|error| CompileError {
+            kind: CompileErrorKind::TraitObligation(error),
+            span: Some(error.span),
+        })?;
+    Ok(())
+}
+
 /// Compiles the selected Rust function and returns its emitted object symbol.
 pub fn compile_source_function_with_symbol<
     'source,
@@ -865,8 +916,9 @@ pub fn compile_source_function_with_symbol<
     target: TargetLayout,
     options: CodegenOptions,
 ) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
-    let module = Parser::new(source)
-        .parse_module::<MAX_ITEMS, MAX_PARAMETERS>()
+    let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
+    Parser::new(source)
+        .parse_empty_module_into(&mut module)
         .map_err(|error| CompileError {
             kind: CompileErrorKind::Parse(error.kind),
             span: Some(error.span),
@@ -891,42 +943,7 @@ pub fn compile_source_function_with_symbol<
             kind: CompileErrorKind::FunctionNotFound,
             span: None,
         })?;
-    let traits =
-        SourceTraitDeclarationTable::from_module(&module).map_err(|error| CompileError {
-            kind: CompileErrorKind::TraitDeclaration(error),
-            span: match error {
-                crate::SourceTraitDeclarationError::ShadowedAssociatedSizedBound(span)
-                | crate::SourceTraitDeclarationError::UnsupportedAssociatedReceiverBound(span)
-                | crate::SourceTraitDeclarationError::UnsupportedMethodReceiverBound(span)
-                | crate::SourceTraitDeclarationError::UnsizedAssociatedReceiver(span)
-                | crate::SourceTraitDeclarationError::ShadowedCoreMarkerImport(span) => Some(span),
-                _ => None,
-            },
-        })?;
-    let resolve_length = |text: &str| {
-        crate::semantics::resolve_array_length(
-            &module,
-            text,
-            target,
-            Some(&|name| constants.resolve(name)),
-        )
-    };
-    let implementations = SourceTraitImplementationTable::from_module_for_target(
-        &module,
-        &traits,
-        target,
-        &resolve_length,
-    )
-    .map_err(|error| CompileError {
-        kind: CompileErrorKind::TraitImplementation(error),
-        span: Some(error.span),
-    })?;
-    implementations
-        .prove_module(&module, &traits)
-        .map_err(|error| CompileError {
-            kind: CompileErrorKind::TraitObligation(error),
-            span: Some(error.span),
-        })?;
+    validate_function_module_traits(&module, &constants, target)?;
     let abi = match format {
         ObjectFormat::Elf64 => X86_64Abi::SystemV,
         ObjectFormat::Coff => X86_64Abi::Windows,
