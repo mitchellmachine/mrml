@@ -140,10 +140,30 @@ pub struct GgufFile {
 
 impl GgufFile {
     pub fn open(path: &str) -> Result<Self> {
-        let stored_path = Text::from(path);
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let file_bytes = file.len()?;
-        let mut file = HeaderReader::new(file);
+        let mut header = Self::from_extents(file_bytes, &mut |_, dst| {
+            file.read_exact(dst)?;
+            Ok(())
+        })?;
+        header.path = Text::from(path);
+        Ok(header)
+    }
+
+    /// Parse metadata from bounded sequential extents of the caller's backing.
+    /// Tensor data remains in that backing and the result carries no file path.
+    pub fn from_extents(
+        file_bytes: u64,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<Self> {
+        let mut file = HeaderReader {
+            read,
+            file_bytes,
+            fetched: 0,
+            buffer: [0; 16384],
+            next: 0,
+            end: 0,
+        };
         let mut budget = ParseBudget::new(file_bytes)?;
 
         let magic = read_u32_le(&mut file)?;
@@ -294,13 +314,16 @@ impl GgufFile {
             metadata,
             tensors,
             data_offset,
-            path: stored_path,
+            path: Text::new(),
             file_bytes,
         })
     }
 
     /// Read raw tensor bytes directly from file on-demand
     pub fn read_tensor_bytes(&self, tensor: &GgufTensorInfo) -> Result<Vector<u8>> {
+        if self.path.is_empty() {
+            return Err(anyhow!("tensor data requires the caller's extent reader"));
+        }
         let mut file = File::open(&self.path)?;
         let start = self
             .data_offset
@@ -329,36 +352,29 @@ impl GgufFile {
 
 /// Metadata includes many short strings. Buffer sequential header reads while
 /// keeping tensor offsets relative to the logical parser position.
-struct HeaderReader {
-    file: File,
+struct HeaderReader<'a> {
+    read: &'a mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+    file_bytes: u64,
+    fetched: u64,
     buffer: [u8; 16384],
     next: usize,
     end: usize,
 }
-impl HeaderReader {
-    fn new(file: File) -> Self {
-        Self {
-            file,
-            buffer: [0; 16384],
-            next: 0,
-            end: 0,
-        }
-    }
+impl HeaderReader<'_> {
     fn position(&self) -> u64 {
-        self.file.position() - (self.end - self.next) as u64
+        self.fetched - (self.end - self.next) as u64
     }
     fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<()> {
         while !dst.is_empty() {
             if self.next == self.end {
-                if dst.len() >= self.buffer.len() {
-                    self.file.read_exact(dst)?;
-                    return Ok(());
-                }
-                self.end = self.file.read(&mut self.buffer)?;
-                self.next = 0;
-                if self.end == 0 {
+                let count = (self.file_bytes - self.fetched).min(self.buffer.len() as u64) as usize;
+                if count == 0 {
                     return Err(anyhow!("unexpected end of GGUF header"));
                 }
+                (self.read)(self.fetched, &mut self.buffer[..count])?;
+                self.fetched += count as u64;
+                self.next = 0;
+                self.end = count;
             }
             let n = dst.len().min(self.end - self.next);
             dst[..n].copy_from_slice(&self.buffer[self.next..self.next + n]);
@@ -542,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn header_refill_and_large_direct_read_preserve_tensor_offset() {
+    fn header_refills_preserve_tensor_offset() {
         for length in [16320, 40000] {
             let mut value = Vector::new();
             value.resize(length, b'a');
@@ -561,6 +577,43 @@ mod tests {
                 &value[..]
             );
         }
+    }
+
+    #[test]
+    fn extent_header_reads_are_sequential_bounded_and_propagate_failure() {
+        let mut bytes = header(1, 1);
+        string(&mut bytes, b"note");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut bytes, &[b'a'; 33000]);
+        tensor(&mut bytes, b"row", &[32], 8, 0);
+        pad_data(&mut bytes);
+        let data_offset = bytes.len() as u64;
+        bytes.extend_from_slice(&[0; 34]);
+
+        let mut next = 0;
+        let file = GgufFile::from_extents(bytes.len() as u64, &mut |at, out| {
+            assert_eq!(at, next);
+            assert!(out.len() <= 16384);
+            next += out.len() as u64;
+            out.copy_from_slice(&bytes[at as usize..next as usize]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(file.data_offset, data_offset);
+        assert!(
+            file.read_tensor_bytes(file.tensors.get("row").unwrap())
+                .is_err()
+        );
+        assert!(
+            GgufFile::from_extents(bytes.len() as u64, &mut |at, out| {
+                if at != 0 {
+                    return Err(anyhow!("backing unavailable"));
+                }
+                out.copy_from_slice(&bytes[..out.len()]);
+                Ok(())
+            })
+            .is_err()
+        );
     }
 
     #[test]

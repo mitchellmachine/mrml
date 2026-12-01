@@ -1,7 +1,7 @@
 //! Fixed-shape CPU graph for the verified SmolLM2-360M-Instruct GGUF.
 use mrml_runtime::{Vector, mrml_format};
 use mrml_tensor::{
-    DType, GgufFile,
+    DType, GgufFile, GgufTensorInfo,
     error::{Result, anyhow, bail},
     ops, quant,
 };
@@ -23,6 +23,31 @@ pub(crate) enum Storage {
     Expanded,
 }
 
+type TensorRead<'a> = dyn FnMut(&GgufTensorInfo) -> Result<Vector<u8>> + 'a;
+
+fn matrix_info<'g>(
+    g: &'g GgufFile,
+    name: &str,
+    width: usize,
+    rows: usize,
+) -> Result<&'g GgufTensorInfo> {
+    let t = g
+        .tensors
+        .get(name)
+        .ok_or_else(|| anyhow!("missing {name}"))?;
+    if t.dtype != DType::Q8_0
+        || t.shape.n_dims != 2
+        || t.shape.dims != [width, rows, 1, 1]
+        || t.size_bytes != rows * (width / 32) * 34
+    {
+        bail!("wrong matrix {name}");
+    }
+    Ok(t)
+}
+mod streamed;
+use super::Evaluation;
+pub(super) use streamed::Streamed;
+
 enum Weights {
     Q8(Vector<u8>),
     Expanded(Vector<f32>),
@@ -32,19 +57,16 @@ struct Matrix {
     width: usize,
 }
 impl Matrix {
-    fn load(g: &GgufFile, name: &str, width: usize, rows: usize, storage: Storage) -> Result<Self> {
-        let t = g
-            .tensors
-            .get(name)
-            .ok_or_else(|| anyhow!("missing {name}"))?;
-        if t.dtype != DType::Q8_0
-            || t.shape.n_dims != 2
-            || t.shape.dims != [width, rows, 1, 1]
-            || t.size_bytes != rows * (width / 32) * 34
-        {
-            bail!("wrong matrix {name}");
-        }
-        let packed = g.read_tensor_bytes(t)?;
+    fn load(
+        g: &GgufFile,
+        name: &str,
+        width: usize,
+        rows: usize,
+        storage: Storage,
+        read: &mut TensorRead<'_>,
+    ) -> Result<Self> {
+        let t = matrix_info(g, name, width, rows)?;
+        let packed = read(t)?;
         let weights = match storage {
             Storage::Compact => Weights::Q8(packed),
             Storage::Expanded => {
@@ -120,7 +142,7 @@ fn compact_dot(row: &[u8], input: &[f64]) -> f32 {
     sum as f32
 }
 
-fn norm_weights(g: &GgufFile, name: &str) -> Result<Vector<f32>> {
+fn norm_weights(g: &GgufFile, name: &str, read: &mut TensorRead<'_>) -> Result<Vector<f32>> {
     let t = g
         .tensors
         .get(name)
@@ -128,7 +150,7 @@ fn norm_weights(g: &GgufFile, name: &str) -> Result<Vector<f32>> {
     if t.dtype != DType::F32 || t.shape.n_dims != 1 || t.shape.dims != [DIM, 1, 1, 1] {
         bail!("wrong normalization {name}");
     }
-    Ok(g.read_tensor_bytes(t)?
+    Ok(read(t)?
         .chunks_exact(4)
         .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
         .collect())
@@ -168,18 +190,18 @@ struct Layer {
     values: Vector<f32>,
 }
 impl Layer {
-    fn load(g: &GgufFile, i: usize, storage: Storage) -> Result<Self> {
+    fn load(g: &GgufFile, i: usize, storage: Storage, read: &mut TensorRead<'_>) -> Result<Self> {
         let name = |part: &str| mrml_format!("blk.{i}.{part}.weight");
         Ok(Self {
-            q: Matrix::load(g, &name("attn_q"), DIM, DIM, storage)?,
-            k: Matrix::load(g, &name("attn_k"), DIM, KV, storage)?,
-            v: Matrix::load(g, &name("attn_v"), DIM, KV, storage)?,
-            o: Matrix::load(g, &name("attn_output"), DIM, DIM, storage)?,
-            gate: Matrix::load(g, &name("ffn_gate"), DIM, FF, storage)?,
-            up: Matrix::load(g, &name("ffn_up"), DIM, FF, storage)?,
-            down: Matrix::load(g, &name("ffn_down"), FF, DIM, storage)?,
-            attn_norm: norm_weights(g, &name("attn_norm"))?,
-            ffn_norm: norm_weights(g, &name("ffn_norm"))?,
+            q: Matrix::load(g, &name("attn_q"), DIM, DIM, storage, read)?,
+            k: Matrix::load(g, &name("attn_k"), DIM, KV, storage, read)?,
+            v: Matrix::load(g, &name("attn_v"), DIM, KV, storage, read)?,
+            o: Matrix::load(g, &name("attn_output"), DIM, DIM, storage, read)?,
+            gate: Matrix::load(g, &name("ffn_gate"), DIM, FF, storage, read)?,
+            up: Matrix::load(g, &name("ffn_up"), DIM, FF, storage, read)?,
+            down: Matrix::load(g, &name("ffn_down"), FF, DIM, storage, read)?,
+            attn_norm: norm_weights(g, &name("attn_norm"), read)?,
+            ffn_norm: norm_weights(g, &name("ffn_norm"), read)?,
             keys: Vector::new(),
             values: Vector::new(),
         })
@@ -256,37 +278,42 @@ pub(super) struct Model {
     layers: Vector<Layer>,
     position: usize,
 }
+fn validate_model(g: &GgufFile) -> Result<()> {
+    for (key, exact) in [
+        ("llama.context_length", 8192),
+        ("llama.embedding_length", DIM),
+        ("llama.block_count", LAYERS),
+        ("llama.feed_forward_length", FF),
+        ("llama.attention.head_count", Q_HEADS),
+        ("llama.attention.head_count_kv", KV_HEADS),
+        ("llama.rope.dimension_count", HEAD),
+        ("llama.vocab_size", VOCAB),
+    ] {
+        if g.get_meta(key).and_then(|v| v.as_u32()) != Some(exact as u32) {
+            bail!("incompatible {key}");
+        }
+    }
+    if g.get_meta("general.architecture").and_then(|v| v.as_str()) != Some("llama")
+        || g.get_meta("llama.rope.freq_base").and_then(|v| v.as_f32()) != Some(BASE)
+        || g.get_meta("llama.attention.layer_norm_rms_epsilon")
+            .and_then(|v| v.as_f32())
+            != Some(EPS)
+        || g.tensors.get("output.weight").is_some()
+        || g.tensors.len() != LAYERS * 9 + 2
+    {
+        bail!("unexpected architecture or tied head");
+    }
+    Ok(())
+}
 impl Model {
     pub fn load(g: &GgufFile, storage: Storage) -> Result<Self> {
-        for (key, exact) in [
-            ("llama.context_length", 8192),
-            ("llama.embedding_length", DIM),
-            ("llama.block_count", LAYERS),
-            ("llama.feed_forward_length", FF),
-            ("llama.attention.head_count", Q_HEADS),
-            ("llama.attention.head_count_kv", KV_HEADS),
-            ("llama.rope.dimension_count", HEAD),
-            ("llama.vocab_size", VOCAB),
-        ] {
-            if g.get_meta(key).and_then(|v| v.as_u32()) != Some(exact as u32) {
-                bail!("incompatible {key}");
-            }
-        }
-        if g.get_meta("general.architecture").and_then(|v| v.as_str()) != Some("llama")
-            || g.get_meta("llama.rope.freq_base").and_then(|v| v.as_f32()) != Some(BASE)
-            || g.get_meta("llama.attention.layer_norm_rms_epsilon")
-                .and_then(|v| v.as_f32())
-                != Some(EPS)
-            || g.tensors.get("output.weight").is_some()
-            || g.tensors.len() != LAYERS * 9 + 2
-        {
-            bail!("unexpected architecture or tied head");
-        }
-        let embedding = Matrix::load(g, "token_embd.weight", DIM, VOCAB, storage)?;
-        let output_norm = norm_weights(g, "output_norm.weight")?;
+        validate_model(g)?;
+        let read = &mut |t: &GgufTensorInfo| g.read_tensor_bytes(t);
+        let embedding = Matrix::load(g, "token_embd.weight", DIM, VOCAB, storage, read)?;
+        let output_norm = norm_weights(g, "output_norm.weight", read)?;
         let mut layers = Vector::new();
         for i in 0..LAYERS {
-            layers.push(Layer::load(g, i, storage)?);
+            layers.push(Layer::load(g, i, storage, read)?);
         }
         Ok(Self {
             embedding,
@@ -295,14 +322,16 @@ impl Model {
             position: 0,
         })
     }
-    pub fn reset(&mut self) {
+}
+impl Evaluation for Model {
+    fn reset(&mut self) {
         for layer in &mut self.layers {
             layer.keys.clear();
             layer.values.clear();
         }
         self.position = 0;
     }
-    pub fn logits(&mut self, ids: &[u32]) -> Result<Vector<f32>> {
+    fn logits(&mut self, ids: &[u32]) -> Result<Vector<f32>> {
         if ids.is_empty()
             || ids.len() > LIMIT - self.position
             || ids.iter().any(|&id| id as usize >= VOCAB)
@@ -322,7 +351,7 @@ impl Model {
         }
         self.embedding.project(&norm(&hidden, &self.output_norm))
     }
-    pub fn check_cache(&self, pos: usize) -> Result<()> {
+    fn check_cache(&self, pos: usize) -> Result<()> {
         if self.position != pos
             || self
                 .layers

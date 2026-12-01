@@ -1,5 +1,5 @@
 //! A closed, inert classification benchmark. Only these three label tokens compete.
-use super::{Model, Storage, verify_artifact};
+use super::{Evaluation, Model, Storage, verify_artifact};
 use mrml_runtime::{Instant, mrml_println};
 use mrml_tensor::{
     GgufFile,
