@@ -24,6 +24,8 @@ pub mod ops;
 pub mod parallel;
 pub mod quant;
 #[cfg(feature = "runtime")]
+pub mod smollm_tokenizer;
+#[cfg(feature = "runtime")]
 pub mod speculative;
 #[doc(hidden)]
 pub mod sync;

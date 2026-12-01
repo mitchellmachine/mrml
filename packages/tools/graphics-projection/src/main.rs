@@ -16,6 +16,7 @@ use mrml_tensor::{
 
 #[cfg(feature = "cuda")]
 mod hosted_cuda;
+mod tokenizer_cases;
 
 const NAME: &str = "blk.0.ffn_gate.weight";
 const ROWS: usize = 2560;
@@ -194,10 +195,13 @@ fn cpu_projection(weights: &[u8], input: &[f32], output: &mut [f32]) -> Result<C
 
 fn application_main() -> Result<()> {
     let args = command_arguments();
+    if args.len() == 3 && args[2].as_str() == "--tokenizer" {
+        return tokenizer_cases::check(&args[1]);
+    }
     let cuda = args.len() == 3 && args[2].as_str() == "--hosted-cuda";
     if args.len() != 2 && !cuda {
         bail!(
-            "usage: mrml-graphics-projection <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda]"
+            "usage: mrml-graphics-projection <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda | --tokenizer]"
         );
     }
     #[cfg(not(feature = "cuda"))]
