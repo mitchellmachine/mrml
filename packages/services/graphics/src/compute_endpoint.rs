@@ -66,6 +66,61 @@ pub struct OneShotRow<'a, const D: usize, const C: usize, const P: usize> {
     state: State,
 }
 
+/// CPU-only owner-side adapter for a single pre-bound activation. The ingress
+/// supplies the authenticated source and presented leaf separately for each
+/// call. The request frame can select neither a caller nor another buffer.
+pub struct CpuRowDispatcher<'a, const D: usize, const C: usize, const P: usize> {
+    row: OneShotRow<'a, D, C, P>,
+    activation: [u8; 128],
+}
+
+impl<'a, const D: usize, const C: usize, const P: usize> CpuRowDispatcher<'a, D, C, P> {
+    pub fn bind(
+        owner: ComputeOwner<'a, D, C, P>,
+        weights: &'a [u8; 34],
+        activation: [u8; 128],
+        selector: &'a mut crate::matvec::latency::Selector,
+        now_ns: &'a dyn Fn() -> u64,
+        expires_ns: u64,
+    ) -> Result<Self, ComputeError> {
+        let row = OneShotRow::bind(
+            owner,
+            weights,
+            selector.begin(None),
+            None,
+            now_ns,
+            expires_ns,
+        )?;
+        Ok(Self { row, activation })
+    }
+
+    /// Malformed frames produce no reply. Well-formed calls use the handler's
+    /// typed errors and recheck the live route, grant and expiry.
+    pub fn dispatch(
+        &mut self,
+        source: ApplicationMicrovmEndpoint,
+        handle: Capability,
+        frame: &[u8],
+    ) -> Option<[u8; wire::REPLY_BYTES]> {
+        let reply =
+            match wire::ComputeCall::decode(frame, self.activation.len())? {
+                wire::ComputeCall::Submit(request) => wire::ComputeReply::Submit(
+                    self.row
+                        .submit_row(source, handle, request, &self.activation),
+                ),
+                wire::ComputeCall::Collect(request) => {
+                    wire::ComputeReply::Collect(self.row.collect_row(source, handle, request))
+                }
+            };
+        Some(reply.encode())
+    }
+
+    pub fn retire(&mut self) {
+        self.row.retire();
+        self.activation.fill(0);
+    }
+}
+
 impl<'a, const D: usize, const C: usize, const P: usize> OneShotRow<'a, D, C, P> {
     /// Takes custody of an already-projected, dedicated EXECUTE leaf. Binding
     /// never inserts capabilities. Failure before installation preserves it.
