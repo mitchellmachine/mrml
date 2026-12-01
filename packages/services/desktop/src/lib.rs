@@ -386,6 +386,7 @@ pub mod raster;
 pub mod seat;
 pub mod semantics;
 pub mod tasks;
+pub mod workspace;
 
 #[cfg(test)]
 mod tests;

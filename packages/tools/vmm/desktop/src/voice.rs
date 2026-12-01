@@ -1,0 +1,99 @@
+//! A local reader must not hold up the seat while a voice is speaking.
+//! Retain the most recent pending focus and up to seven public utterances.
+use super::Result;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+#[derive(Default)]
+struct Queue {
+    lines: VecDeque<(bool, String)>,
+    working: bool,
+    closed: bool,
+    error: Option<String>,
+}
+#[derive(Default)]
+struct State {
+    queue: Mutex<Queue>,
+    changed: Condvar,
+}
+pub struct Voice {
+    state: Arc<State>,
+    worker: Option<JoinHandle<()>>,
+    verify: bool,
+}
+impl Voice {
+    pub fn new(verify: bool) -> Result<Self> {
+        let state = Arc::new(State::default());
+        let shared = Arc::clone(&state);
+        let worker = std::thread::Builder::new()
+            .name("local desktop speech".into())
+            .spawn(move || {
+                loop {
+                    let mut queue = shared.queue.lock().unwrap();
+                    queue = shared
+                        .changed
+                        .wait_while(queue, |q| q.lines.is_empty() && !q.closed)
+                        .unwrap();
+                    if queue.closed {
+                        break;
+                    }
+                    let (_, line) = queue.lines.pop_front().unwrap();
+                    queue.working = true;
+                    drop(queue);
+                    let result = super::ui::speak(&line);
+                    let mut queue = shared.queue.lock().unwrap();
+                    queue.working = false;
+                    if let Err(error) = result {
+                        queue.error = Some(error);
+                        queue.closed = true;
+                        queue.lines.clear();
+                    }
+                    shared.changed.notify_all();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            state,
+            worker: Some(worker),
+            verify,
+        })
+    }
+    pub fn say(&self, text: &str, focus: bool) -> Result<()> {
+        let mut queue = self.state.queue.lock().unwrap();
+        if let Some(error) = &queue.error {
+            return Err(error.clone());
+        }
+        if focus {
+            queue.lines.retain(|(pending, _)| !*pending);
+        }
+        if queue.lines.len() >= 7 {
+            queue.lines.pop_front();
+        }
+        queue.lines.push_back((focus, text.to_owned()));
+        self.state.changed.notify_one();
+        if self.verify {
+            queue = self
+                .state
+                .changed
+                .wait_while(queue, |q| !q.closed && (q.working || !q.lines.is_empty()))
+                .unwrap();
+            if let Some(error) = &queue.error {
+                return Err(error.clone());
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for Voice {
+    fn drop(&mut self) {
+        let mut queue = self.state.queue.lock().unwrap();
+        queue.lines.clear();
+        queue.closed = true;
+        self.state.changed.notify_one();
+        drop(queue);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
