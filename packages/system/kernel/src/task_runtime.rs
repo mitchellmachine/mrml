@@ -13,7 +13,7 @@ use crate::{
     BalancePolicyError, BalanceTarget, Capability, CapabilitySpace, DetachedTask, Endpoint,
     IpcError, KernelScheduleError, KernelScheduler, MemoryBackingKind, MemoryObjectId,
     MemoryPoolId, MemoryPoolTable, MemoryResourceError, Message, ObjectId, OwnershipMailbox,
-    PAGE_SIZE, PeriodicBalancer, Priority, Rights, ScheduleOutcome, SchedulerLoad, TaskId,
+    PAGE_SIZE, PeriodicBalancer, PhysAddr, Priority, Rights, ScheduleOutcome, SchedulerLoad, TaskId,
     TaskMigration, TaskState, UserReturnError,
 };
 
@@ -423,6 +423,7 @@ struct BlockedReceiveIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use = "a blocked receive token must be retained for wake or cancellation"]
 pub struct BlockedReceive {
+    original_root: PhysAddr,
     identity: BlockedReceiveIdentity,
     outcome: ScheduleOutcome,
 }
@@ -2804,14 +2805,7 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         }
     }
 
-    /// Cancels one exact blocked receive and makes its task runnable. A stale,
-    /// substituted, or cross-runtime token changes neither wait nor scheduler
-    /// state.
-    pub fn cancel_blocked_receive(
-        &mut self,
-        blocked: BlockedReceive,
-    ) -> Result<(), TaskRuntimeError> {
-        self.ensure_no_device_quiescence()?;
+    fn retained_receive_slot(&self, blocked: BlockedReceive) -> Result<usize, TaskRuntimeError> {
         if blocked.identity.runtime != self.identity {
             return Err(TaskRuntimeError::ReceiveWaitMismatch);
         }
@@ -2826,6 +2820,37 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         {
             return Err(TaskRuntimeError::ReceiveWaitMismatch);
         }
+        Ok(slot)
+    }
+
+    /// Check that the receive is still blocked in this runtime and that its
+    /// task's saved root matches the root at issuance. Valid only at this
+    /// check; it grants no mapping access and does not consume the receipt.
+    pub fn validate_blocked_receive_context(
+        &self,
+        blocked: BlockedReceive,
+        task: TaskId,
+        root: PhysAddr,
+    ) -> Result<(), TaskRuntimeError> {
+        self.retained_receive_slot(blocked)?;
+        if blocked.task() != task || self.scheduler.state(task).map_err(TaskRuntimeError::Scheduler)? != TaskState::Blocked {
+            return Err(TaskRuntimeError::ReceiveWaitMismatch);
+        }
+        if blocked.original_root != root || self.context(task)?.page_table() != root {
+            return Err(TaskRuntimeError::AddressSpaceMismatch);
+        }
+        Ok(())
+    }
+
+    /// Cancels one exact blocked receive and makes its task runnable. A stale,
+    /// substituted, or cross-runtime token changes neither wait nor scheduler
+    /// state.
+    pub fn cancel_blocked_receive(
+        &mut self,
+        blocked: BlockedReceive,
+    ) -> Result<(), TaskRuntimeError> {
+        self.ensure_no_device_quiescence()?;
+        let slot = self.retained_receive_slot(blocked)?;
         let wake = self
             .scheduler
             .prepare_wake(blocked.identity.task)
@@ -2949,7 +2974,7 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
             .expect("blocking preserves the prevalidated current domain");
         domain.blocked_receive = Some(identity);
         domain.next_receive_wait_generation = next_generation;
-        Ok(BlockedReceive { identity, outcome })
+        Ok(BlockedReceive { original_root: domain.context.page_table(), identity, outcome })
     }
 }
 
@@ -4764,6 +4789,40 @@ mod tests {
             runtime.yield_current(),
             Ok(ScheduleOutcome::Switch { to, .. }) if to == receiver
         ));
+    }
+
+    #[test]
+    fn receive_context_matches_only_the_live_task_generation_and_original_root() {
+        let root = PhysAddr::new(0x20_0000).unwrap();
+        let other_root = PhysAddr::new(0x30_0000).unwrap();
+        let setup = || {
+            let mut runtime = TaskRuntime::<2, 1>::new(1_000, 1).unwrap();
+            let receiver = runtime.create(Priority::NORMAL, context(root.get(), 0x40_0000)).unwrap();
+            let sender = runtime.create(Priority::NORMAL, context(other_root.get(), 0x50_0000)).unwrap();
+            runtime.start();
+            let wait = runtime.receive_or_block_current().unwrap().err().unwrap();
+            (runtime, receiver, sender, wait)
+        };
+        let (mut runtime, task, other, wait) = setup();
+        let (_, _, _, foreign) = setup();
+        let mismatch = Err(TaskRuntimeError::ReceiveWaitMismatch);
+        assert_eq!(runtime.validate_blocked_receive_context(wait, task, root), Ok(()));
+        assert_eq!(runtime.validate_blocked_receive_context(wait, other, root), mismatch);
+        assert_eq!(runtime.validate_blocked_receive_context(foreign, task, root), mismatch);
+
+        let original = *runtime.context(task).unwrap();
+        *runtime.context_mut(task).unwrap() = context(other_root.get(), 0x40_0000);
+        for candidate in [root, other_root] {
+            assert_eq!(runtime.validate_blocked_receive_context(wait, task, candidate),
+                Err(TaskRuntimeError::AddressSpaceMismatch));
+        }
+        *runtime.context_mut(task).unwrap() = original;
+        runtime.cancel_blocked_receive(wait).unwrap();
+        assert_eq!(runtime.validate_blocked_receive_context(wait, task, root), mismatch);
+        runtime.yield_current().unwrap();
+        let next = runtime.receive_or_block_current().unwrap().err().unwrap();
+        assert_eq!(runtime.validate_blocked_receive_context(wait, task, root), mismatch);
+        assert_eq!(runtime.validate_blocked_receive_context(next, task, root), Ok(()));
     }
 
     #[test]
