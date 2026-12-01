@@ -88,7 +88,7 @@ unsafe extern "system" {
     fn GetWindowThreadProcessId(w: Raw, pid: *mut u32) -> u32;
     fn PostMessageW(w: Raw, m: u32, key: usize, l: isize) -> i32;
     fn SetForegroundWindow(w: Raw) -> i32;
-    fn GetForegroundWindow() -> Raw;
+
 }
 fn ok(hr: Hr, op: &str) -> Result<()> {
     if hr < 0 {
@@ -157,9 +157,8 @@ fn pattern(obj: Raw, id: i32, iid: &Guid) -> Result<Com> {
 }
 fn document(walker: &Com, terminal: &Com) -> Result<String> {
     let descendants = children(walker, terminal)?;
-    let mut roles = Vec::new();
+
     for child in descendants {
-        roles.push((integer(child.0, 21)?, string(child.0, 23)?));
         if !matches!(integer(child.0, 21)?, 50004 | 50030) {
             continue;
         }
@@ -182,7 +181,7 @@ fn document(walker: &Com, terminal: &Com) -> Result<String> {
                 .to_owned()
         });
     }
-    Err(format!("missing public text control; children {roles:?}"))
+    Err("missing public text control".into())
 }
 fn children(walker: &Com, root: &Com) -> Result<Vec<Com>> {
     let next =
@@ -244,15 +243,16 @@ extern "system" fn add(h: &Handler) -> u32 {
     // SAFETY: every handler is allocated in an Arc retained through unsubscription.
     unsafe {
         Arc::increment_strong_count(ptr::from_ref(h));
+        let reference = mem::ManuallyDrop::new(Arc::from_raw(ptr::from_ref(h)));
+        Arc::strong_count(&reference).min(u32::MAX as usize) as u32
     }
-    2
 }
 extern "system" fn release(h: &Handler) -> u32 {
     // SAFETY: balance the corresponding externally held interface reference.
     unsafe {
-        Arc::decrement_strong_count(ptr::from_ref(h));
+        let reference = Arc::from_raw(ptr::from_ref(h));
+        (Arc::strong_count(&reference) - 1).min(u32::MAX as usize) as u32
     }
-    1
 }
 extern "system" fn focus(h: &Handler, sender: Raw) -> Hr {
     if !sender.is_null() && integer(sender, 20) == Ok(h.pid as i32) {
@@ -396,16 +396,11 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
             }
         }
     })?;
-    // SAFETY: request activation only of the new interactive fixture, never send global input.
     guest.hwnd = hwnd;
-    // SAFETY: this private desktop contains only the owned fixture window.
+    // SAFETY: activate only the PID-verified guest on this worker's unshown test desktop.
     unsafe {
         SetForegroundWindow(hwnd);
     }
-    // SAFETY: compare the foreground HWND only with the fixture handle.
-    println!("Fixture foreground {}", unsafe {
-        GetForegroundWindow() == hwnd
-    });
     let root = object(|out| method!(api.0,6,(Raw,&mut Raw)->Hr)(api.0, hwnd, out))?
         .ok_or("no UIA root")?;
     let walker =
@@ -472,6 +467,11 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
     if integer(pattern(tab.0, 10010, &SELECT)?.0, 6)? != 1 {
         return Err("selected workspace missing".into());
     }
+    let second = find("2.0")?.ok_or("second workspace missing")?;
+    let selection = pattern(second.0, 10010, &SELECT)?;
+    if method!(selection.0,3,()->Hr)(selection.0) >= 0 || integer(selection.0, 6)? != 0 {
+        return Err("semantic client changed the guest workspace".into());
+    }
     focused("4.0")?;
     // One complete Tab traversal, then Enter on the launcher.
     for id in ["5.0", "9.0", "1.0", "2.0", "3.0", "4.0"] {
@@ -486,6 +486,12 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
     let history = pattern(terminal.0, 10002, &VALUE)?;
     if integer(history.0, 5)? != 1 {
         return Err("terminal value writable".into());
+    }
+    let attempt: Vec<_> = "fixture\0".encode_utf16().collect();
+    if method!(history.0,3,(*const u16)->Hr)(history.0, attempt.as_ptr()) >= 0
+        || !string(history.0, 4)?.is_empty()
+    {
+        return Err("semantic client modified public terminal history".into());
     }
     post(hwnd, b"STATUS\r")?;
     until("readable Shell ready", || {
@@ -534,9 +540,7 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
         || stale_value.as_ref().is_ok_and(|value| !value.is_empty())
         || pattern(terminal.0, 10002, &VALUE).is_ok()
     {
-        return Err(format!(
-            "retired terminal access: id {stale_id:?}, name {stale_name:?}, history {stale_value:?}"
-        ));
+        return Err("retired terminal still supplies a property or pattern".into());
     }
     until("focus and structure events", || {
         let l = log.lock().unwrap();
@@ -546,8 +550,11 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
     .map_err(|error| {
         let l = log.lock().unwrap();
         format!(
-            "{error}; observed global {:?}, structure {}, notifications {:?}, values {:?}",
-            l.focus, l.structure, l.notice, l.values
+            "{error}; received {} focus, {} structure, {} notification and {} value events",
+            l.focus.len(),
+            l.structure,
+            l.notice.len(),
+            l.values.len()
         )
     })?;
     until("public value change events", || {
@@ -567,15 +574,15 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
     }
     if l.overflow || l.notice != ["Shell ready", "Private output"] {
         return Err(format!(
-            "unexpected UIA events; overflow {}, focus {}, notices {:?}, values {:?}",
+            "unexpected UIA events; overflow {}, focus {}, notices {}, values {}",
             l.overflow,
             l.focus.len(),
-            l.notice,
-            l.values
+            l.notice.len(),
+            l.values.len()
         ));
     }
     println!(
-        "PASS WHP UIA client: ordered keyboard focus, selected workspace, read-only history, two redacted notifications, Braille focus without activation, retired element unavailable and no readable retained value; {} structure, {} global focus events",
+        "PASS WHP UIA client: ordered keyboard focus, selected workspace, read-only history, public and private-marker notifications, Braille focus without activation, retired element unavailable and no readable retained value; {} structure, {} global focus events",
         l.structure,
         l.focus.len()
     );
