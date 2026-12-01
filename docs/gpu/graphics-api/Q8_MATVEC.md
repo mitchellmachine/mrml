@@ -164,12 +164,38 @@ directory containing `app.signed`, `service.signed`, `app.public` and
 `service.public`. Run the resulting `mrml_config_tests` binary with
 `--ignored --exact tests::mixed_images::recovered_signed_graphics_pair_stages_and_unwinds`.
 
-The guest count stays zero throughout preparation. Normal launch still needs
-a backend that takes custody of both verified loads in separate protected VM
-backing, commits the pair only after both guests are constructed, and tears
-down both on failure. CPU dispatch additionally requires an eligible release
-selecting compute, the dedicated execute lease and authenticated task ingress.
-The production Graphics manifests still declare render and remain blocked.
+The configuration service keeps both roles unpublished throughout preparation.
+The following Linux launcher step exercises custody of their private backing.
+
+#### Linux launcher custody before vCPU entry
+
+The opt-in KVM launcher adapter borrows the prepared pair and exclusively
+holds its caller's RAM ledger and capability space. It charges the pool for
+each complete signed image, creates a distinct KVM VM for each role, and
+registers one guest-read-only image slot in each VM. Both slots can start at
+the same guest-physical address because the VMs have separate address spaces.
+Before reporting success, the launcher compares every image byte in the
+registered host backing with the corresponding recovered PE staging buffer.
+The visitor receives no VM handle or guest address. Both VM handles close
+before either charge is returned. [Launcher implementation](../../../packages/tools/vmm/kvm-run/src/mixed_custody.rs)
+
+The disposable Arch test uses the public Graphics envelopes identified
+above. It checks for two additional Linux KVM VM descriptors simultaneously
+and zero additional vCPU descriptors. With the pool one page short, provider
+allocation fails after the client slot is installed. The test checks that
+the descriptor count returns to baseline and the pool carries zero object
+pages after both outcomes, then repeats with a fresh recovered pair.
+Build with `mrml test org.mrml.tool.vmm-kvm-run --target linux --release`.
+With `MRML_GRAPHICS_SIGNED_PACKAGES` set as above, run the resulting
+`mrml-kvm-run_bin_tests` with
+`--exact --ignored mixed_custody::tests::signed_pair_holds_then_retires_two_private_vms`.
+[Disposable custody test](../../../packages/tools/vmm/kvm-run/src/mixed_custody/tests.rs)
+
+Ordinary compute launch still requires a verified supervisor and private
+execution layout for both roles, atomic admission of the runnable pair, an
+eligible release selecting compute, a dedicated execute lease and authenticated
+task ingress. The production Graphics manifests declare render. This custody
+test stops before guest instruction execution, IPC and result collection.
 
 ## Exact model formats and remaining work
 

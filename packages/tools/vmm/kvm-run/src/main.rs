@@ -6,6 +6,9 @@
 mod task_package;
 
 #[cfg(target_os = "linux")]
+pub mod mixed_custody;
+
+#[cfg(target_os = "linux")]
 use mrml_config::{
     AdmittedConfigurationGuestFactory, ConfigTransaction, ConfigurationMicrovmEndpoint,
     ConfigurationService, EffectiveBootIsolationPolicy, IsolationPolicyApplicationPlan,
@@ -616,15 +619,22 @@ where
 }
 
 #[cfg(target_os = "linux")]
+enum HostedComponentImages<'src, 'out, 'file> {
+    #[cfg(test)]
+    MixedPreparation,
+    Services(Option<(
+        [mrml_config::hosted_recovery_probe::HostedInstalledService<'src, 'out>; 2],
+        mrml_config::hosted_recovery_probe::HostedRecoveryDisk<'file>,
+    )>),
+}
+
+#[cfg(target_os = "linux")]
 fn recover_hosted_component_owner<'out>(
     handoff: &BootHandoff,
     release: &[u8],
     release_key: &[u8; 64],
     output: &mut [u8],
-    installed: Option<(
-        [mrml_config::hosted_recovery_probe::HostedInstalledService<'_, 'out>; 2],
-        mrml_config::hosted_recovery_probe::HostedRecoveryDisk<'_>,
-    )>,
+    installed: HostedComponentImages<'_, 'out, '_>,
 ) -> core::result::Result<
     (
         RecoveredDeploymentTotalControlPlane<1, 4, 2, 1, 2>,
@@ -635,13 +645,16 @@ fn recover_hosted_component_owner<'out>(
     // SAFETY: both modes build only controlled hosted fixtures. Their synthesized
     // approval is not production recovery or physical evidence.
     unsafe {
-        if let Some((services, image)) = installed {
-            mrml_config::hosted_recovery_probe::recover_distinct_total_control_plane_with_installed_services(
+        match installed {
+            HostedComponentImages::Services(Some((services, image))) => mrml_config::hosted_recovery_probe::recover_distinct_total_control_plane_with_installed_services(
                 handoff, release, release_key, output, services, image,
-            ).map(|(owner, executables)| (owner, Some(executables)))
-        } else {
-            recover_total_control_plane::<2>(handoff, release, release_key, output)
-                .map(|owner| (owner, None))
+            ).map(|(owner, executables)| (owner, Some(executables))),
+            HostedComponentImages::Services(None) => recover_total_control_plane::<2>(handoff, release, release_key, output)
+                .map(|owner| (owner, None)),
+            #[cfg(test)]
+            HostedComponentImages::MixedPreparation => mrml_config::hosted_recovery_probe::recover_distinct_total_control_plane(
+                handoff, release, release_key, output,
+            ).map(|owner| (owner, None)),
         }
     }
 }
@@ -3178,7 +3191,7 @@ fn application_main() -> Result<()> {
             release_bytes,
             expected_release_key,
             &mut release_output,
-            None,
+            HostedComponentImages::Services(None),
         )
         .map_err(|error| anyhow!("KVM recovered boot Total admission failed: {:?}", error))?;
         println!(
@@ -6163,7 +6176,7 @@ mod tests {
                 release,
                 release_key,
                 &mut output,
-                Some((services, image)),
+                HostedComponentImages::Services(Some((services, image))),
             )?;
             Ok((
                 owner,
