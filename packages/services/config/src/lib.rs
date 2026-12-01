@@ -11,6 +11,9 @@
 //! neither grants capabilities nor becomes an invocation-path data transport.
 
 include!("config/implementation.rs");
+#[path = "config/mixed_pair.rs"]
+mod mixed_pair;
+pub use mixed_pair::{MixedPairError, MixedPairSelection, PreparedMixedPair, PrivateImageStage};
 include!("config/tests.rs");
 
 #[cfg(test)]
