@@ -17,6 +17,12 @@ environment = "windows"
 arch = "x86_64"
 environment = "linux"
 
+[[feature]]
+name = "cuda"
+
+[[feature]]
+name = "default"
+
 [[artifact]]
 kind = "bin"
 name = "mrml-graphics-projection"
@@ -49,6 +55,20 @@ alias = "mrml_tensor"
 compile_name = "mrml-tensor"
 package = "org.mrml.library.tensor"
 scope = "compile"
+
+[[feature_set]]
+features = []
+targets = ["WINDOWS", "LINUX"]
+
+[[feature_profile]]
+features = ["cuda"]
+name = "cuda"
+targets = ["WINDOWS", "LINUX"]
+
+[[extern_profile]]
+compile_name = "mrml-tensor"
+consumer = "cuda"
+provider = "cuda"
 
 [[binary]]
 crate_name = "mrml_graphics_projection"

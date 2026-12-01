@@ -91,9 +91,43 @@ Host measurements on 2026-12-01 used the same external model file on the Windows
 | Per-tile CPU preparation, median run | 28.8 / 27.2 / 8.9 µs | 20.4 / 17.3 / 8.6 µs |
 | Per-tile CPU dispatch, median run | 353.1 / 353.6 / 176.8 µs | 361.8 / 352.6 / 176.5 µs |
 
-Build `org.mrml.tool.graphics-projection` with `mrml build`, `--release` and `--target windows` or `--target linux`. Run `mrml-graphics-projection MODEL.gguf` from the resulting target's release directory. It uses the CPU-only Graphics session and validates the returned backend and reason for every tile. The run performed no device transfer. Ordinary guest IPC, GPU execution of this projection, full generation and voice latency remain unmeasured.
+Build `org.mrml.tool.graphics-projection` with `mrml build`, `--release` and `--target windows` or `--target linux`. Run `mrml-graphics-projection MODEL.gguf` from the resulting target's release directory. It uses the CPU-only Graphics session and validates the returned backend and reason for every tile. This CPU run performed no device transfer. The hosted GPU measurement follows below.
 
 On base `2562846cd7795610f4fa0d5621b45b433be390d9`, both ordinary launchers request only the `InterfaceTransport` projection and supply its `SIGNAL` handle. The only call site for `OneShotRow::bind` in the source is the hosted lifecycle test. An ordinary signed application still needs the dedicated execute grant and a dispatcher that resolves its owned activation and routes both calls under a monotonic lease before it can collect −48. [WHP owner](../../../packages/tools/vmm/whp-run/src/main.rs) · [KVM owner](../../../packages/tools/vmm/kvm-run/src/main.rs)
+
+### Real SmolLM2 gate projection on the hosted RTX
+
+The opt-in `cuda` build profile and `--hosted-cuda` argument enable the existing device-0 host driver provider. The default build runs the CPU-only check. Build with `mrml build org.mrml.tool.graphics-projection --target windows --feature-profile cuda --release` (or `--target linux`) and run `mrml-graphics-projection MODEL.gguf --hosted-cuda`. The three providers each own one immutable row range, its weights and working buffers. Each full projection revalidates the three host views, uploads the 960-element activation once per tile, fences the launch and reads back every scalar. Every run checks all 2,560 outputs against the pinned FP64 reference above. A failed direct CUDA request terminates the check. [Three-tile driver check](../../../packages/tools/graphics-projection/src/hosted_cuda.rs) · [Provider timings](../../../packages/gpu/tensor/src/cuda/graphics_matvec.rs)
+
+Windows and Arch under WSL2 executed sequentially on the same NVIDIA GeForce RTX 5070 Ti with driver 621.40 on 2026-12-01. Both ran the exact gate from the external artifact. The largest absolute error was 0.000001475215 for CUDA and 0.000009462237 for the same-process CPU comparator.
+
+| All three tiles, host elapsed time | Windows | Linux under WSL2 |
+| --- | ---: | ---: |
+| CPU full projection, median of nine | 929.6 µs | 972.8 µs |
+| Create three host bindings, before driver use | 49.5 µs | 47.9 µs |
+| First direct CUDA projection in process | 92.579 ms | 999.191 ms |
+| Of first projection, device/stream, kernel and working-buffer setup | 91.524 ms | 995.854 ms |
+| Of first projection, allocate and upload all weights | 0.309 ms | 0.936 ms |
+| Resident direct CUDA, median / maximum of nine | 348.3 / 447.0 µs | 351.3 / 520.2 µs |
+| Resident adaptive dispatch, one full projection | 341.1 µs | 358.4 µs |
+
+| Host-observed phases of the median resident run, summed across tiles | Windows | Linux under WSL2 |
+| --- | ---: | ---: |
+| Queue synchronization | 0.4 µs | 1.4 µs |
+| Activation upload | 16.0 µs | 16.7 µs |
+| Kernel launch through completion fence | 90.7 µs | 115.7 µs |
+| Result readback | 128.1 µs | 173.2 µs |
+| Additional weight uploads | 0 bytes | 0 bytes |
+
+Full wall time includes validation, dispatch and timing overhead outside the named driver phases. Each reported cold run starts before the first provider execution in that process. OS and driver caches may already contain code or data. Model hashing, file reads, the reference calculation and the one-time creation of host bindings are timed outside the projection.
+
+Before the provider had timings, all three independent stateless tile selectors returned `CPU / UnknownLatency`. After nine real resident CUDA samples, all three chose `GPU / LowerLatency`. The Windows CPU execution estimates in tile order were 352.9, 352.8 and 176.4 µs, versus observed GPU estimates of 90.4, 77.1 and 89.6 µs. On Linux they were 354.0, 352.9 and 176.6 µs versus 92.0, 91.2 and 89.6 µs. CPU estimates are per-tile medians from nine runs; GPU estimates are the last matching queue, compute and transfer observations before selection. Both adaptive runs passed the same all-row comparison. These are host-driver results for one feed-forward gate. Ordinary guest GPU transport and full voice latency remain open.
+
+### Prerequisite for exact SmolLM2 generation
+
+The pinned GGUF declares the GPT-2 tokenizer model, `smollm` pretokenizer, 49,152 tokens, 48,900 ordered merges and a chat template. It disables automatic BOS insertion and space prefixing. Token IDs 0, 1 and 2 are `<|endoftext|>`, `<|im_start|>` and `<|im_end|>`. The current full-model path uses Gemma-style, SentencePiece-normalized tokenization. The first parity test should compare exact token IDs and round-trip pieces for fixed plain text and one formatted chat prompt, including whitespace, non-ASCII bytes and chat delimiters. [Current tokenizer and loader](../../../packages/gpu/tensor/src/model.rs)
+
+The current graph also hard-codes a six-layer pattern of sliding/global attention, with 256- or 512-element heads. This GGUF has 15 query heads and five KV heads of width 64, giving query width 960 and key/value width 320. An architecture-specific execution path must implement the declared RoPE base of 100,000, RMSNorm epsilon of 0.00001, SiLU gate/up and tied token embeddings for the output projection. The next graph parity check should compare the same token IDs against a trusted execution of the same GGUF at one prefill position and one cached decode step, checking attention/cache dimensions, activations and all vocabulary logits before token sampling. No full-model inference was run here. [Upstream Instruct configuration](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/29ba36fc600930f3cfe6e1a93ab43af299542dc4/config.json)
 
 ### Original English Zipformer
 
