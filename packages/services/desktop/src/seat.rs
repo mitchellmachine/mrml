@@ -6,6 +6,13 @@ use mrml_input_ps2_mouse::MouseReport;
 /// Map a press from the validated USB keyboard service to desktop policy.
 /// This does not bind a device, acquire USB authority, or bypass seat focus.
 pub fn usb_keyboard(press: mrml_input_usb_keyboard::KeyPress) -> Option<Event> {
+    if matches!(press.modifiers, 0x08 | 0x80) {
+        return match press.usage {
+            0x28 => Some(Event::SuperEnter),
+            0x1e..=0x20 => Some(Event::Workspace(press.usage - 0x1d)),
+            _ => None,
+        };
+    }
     // Only a Shift modifier belongs to this minimal US keymap.
     if press.modifiers & !0x22 != 0 {
         return None;
@@ -18,7 +25,7 @@ pub fn usb_keyboard(press: mrml_input_usb_keyboard::KeyPress) -> Option<Event> {
         }
         0x28 if !shift => return Some(Event::Enter),
         0x2a if !shift => return Some(Event::TerminalKey(Key::Backspace)),
-        0x2b if !shift => return Some(Event::Tab),
+        0x2b => return Some(if shift { Event::Previous } else { Event::Tab }),
         0x2c => b' ',
         _ => return None,
     };
@@ -68,11 +75,26 @@ impl Ps2Seat {
             return None;
         }
         if self.modifiers & 0x0c != 0 {
-            return (scan == 0x5a && self.modifiers & 3 == 0).then_some(Event::SuperEnter);
+            if extended || self.modifiers & 3 != 0 {
+                return None;
+            }
+            return match scan {
+                0x5a => Some(Event::SuperEnter),
+                0x16 => Some(Event::Workspace(1)),
+                0x1e => Some(Event::Workspace(2)),
+                0x26 => Some(Event::Workspace(3)),
+                _ => None,
+            };
         }
         match (extended, scan) {
             (_, 0x5a) => return Some(Event::Enter),
-            (false, 0x0d) if self.modifiers & 3 == 0 => return Some(Event::Tab),
+            (false, 0x0d) => {
+                return Some(if self.modifiers & 3 == 0 {
+                    Event::Tab
+                } else {
+                    Event::Previous
+                });
+            }
             (false, 0x66) => return Some(Event::TerminalKey(Key::Backspace)),
             (false, 0x29) => return Some(Event::TerminalKey(Key::Text(' '))),
             (true, _) => return None,
