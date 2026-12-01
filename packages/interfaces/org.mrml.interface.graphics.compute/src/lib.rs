@@ -3,6 +3,8 @@
 #[path = "../1.rs"]
 mod generated;
 pub use generated::*;
+mod frame;
+pub use frame::{ComputeCall, ComputeReply, REPLY_BYTES};
 
 /// Backend that produced the collected scalar.
 pub const BACKEND_CPU: u32 = 1;
