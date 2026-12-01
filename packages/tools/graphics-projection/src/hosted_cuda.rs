@@ -1,6 +1,6 @@
 //! Timed host-driver runs over the same three immutable GGUF row views.
 use super::*;
-use mrml_graphics::matvec::latency::{CpuSample, Decision, GpuMatvec};
+use mrml_graphics::matvec::latency::{CpuSample, Decision, GpuMatvec, ProviderReadiness};
 use mrml_tensor::cuda::graphics_matvec::HostedMatvec;
 
 struct Binding<'a> {
@@ -29,12 +29,12 @@ struct Run {
 }
 
 #[derive(Clone, Copy)]
-enum Mode {
+enum Mode<'a> {
     DirectCuda,
-    Adaptive,
+    Adaptive(&'a ProviderReadiness),
 }
 
-fn run(bindings: &mut [Binding<'_>], input: &[f32], oracle: &[f64], mode: Mode) -> Result<Run> {
+fn run(bindings: &mut [Binding<'_>], input: &[f32], oracle: &[f64], mode: Mode<'_>) -> Result<Run> {
     let mut out = [f32::NAN; ROWS];
     let mut run = Run::default();
     let start = Instant::now();
@@ -44,19 +44,21 @@ fn run(bindings: &mut [Binding<'_>], input: &[f32], oracle: &[f64], mode: Mode) 
         let end = first + rows;
         let command = tile_command(binding.weights, rows, input)?;
         let p = &mut binding.provider;
-        let before = p
-            .estimate(command)
-            .ok_or_else(|| anyhow!("wrong CUDA row binding"))?;
+        let mut before = None;
         let backend = match mode {
             Mode::DirectCuda => {
+                before = p.estimate(command);
                 p.execute(command, &mut out[first..end])
                     .map_err(|e| anyhow!("host CUDA tile {tile}: {e:?}"))?;
                 Backend::Gpu
             }
-            Mode::Adaptive => {
+            Mode::Adaptive(readiness) => {
                 let decision = binding
                     .selector
-                    .begin(Some(p))
+                    .begin(readiness.provider(|| {
+                        before = p.estimate(command);
+                        p
+                    }))
                     .dispatch(command, &mut out[first..end], Some(binding.cpu), None)
                     .map_err(|e| anyhow!("adaptive tile {tile}: {e:?}"))?;
                 run.decisions[tile] = Some(decision);
@@ -64,6 +66,7 @@ fn run(bindings: &mut [Binding<'_>], input: &[f32], oracle: &[f64], mode: Mode) 
             }
         };
         if backend == Backend::Gpu {
+            let before = before.ok_or_else(|| anyhow!("wrong CUDA row binding"))?;
             let measured = p
                 .estimate(command)
                 .ok_or_else(|| anyhow!("missing fenced estimate"))?;
@@ -112,16 +115,19 @@ pub(super) fn check(weights: &[u8], input: &[f32], oracle: &[f64], cpu_ns: [u64;
         first = end;
     }
     let bind_ns = start.elapsed().as_nanos();
-    let unknown = run(&mut bindings, input, oracle, Mode::Adaptive)?;
-    for decision in unknown.decisions.into_iter().flatten() {
-        if (decision.backend, decision.reason) != (Backend::Cpu, Reason::UnknownLatency) {
-            bail!("unexpected uncalibrated selection");
-        }
+    let readiness = ProviderReadiness::default();
+    let pending = run(&mut bindings, input, oracle, Mode::Adaptive(&readiness))?;
+    if !pending
+        .decisions
+        .iter()
+        .all(|d| matches!(d, Some(d) if (d.backend, d.reason) == (Backend::Cpu, Reason::CpuOnly)))
+    {
+        bail!("pending initialization did not complete all three tiles on CPU");
     }
     mrml_println!(
-        "host bind_ns={bind_ns} uncalibrated_ns={} decisions={:?}",
-        unknown.wall_ns,
-        unknown.decisions
+        "host bind_ns={bind_ns} pending_cpu_ns={} decisions={:?}",
+        pending.wall_ns,
+        pending.decisions
     );
     let cold = run(&mut bindings, input, oracle, Mode::DirectCuda)?;
     mrml_println!(
@@ -145,7 +151,8 @@ pub(super) fn check(weights: &[u8], input: &[f32], oracle: &[f64], cpu_ns: [u64;
         samples[8].wall_ns,
         median.phases
     );
-    let chosen = run(&mut bindings, input, oracle, Mode::Adaptive)?;
+    readiness.publish_ready();
+    let chosen = run(&mut bindings, input, oracle, Mode::Adaptive(&readiness))?;
     mrml_println!(
         "resident adaptive_ns={} phases={:?} decisions={:?} max_abs_error={}",
         chosen.wall_ns,

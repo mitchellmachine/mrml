@@ -2,7 +2,7 @@
 //! application image. The retained application backing here is staged metadata.
 extern crate std;
 use super::*;
-use crate::matvec::latency::Selector;
+use crate::matvec::latency::{Failure, GpuEstimate, GpuMatvec, ProviderReadiness, Selector};
 use core::cell::Cell;
 use mrml_kernel::{
     AdmittedApplicationGuestFactory, CpuBudgetSpec, CpuBudgetTable, IsolationApplicationSpec,
@@ -24,7 +24,30 @@ enum Case {
     NoComputeProjection,
 }
 
-fn exercise(image: &VerifiedExecutable<'_>, length: usize, case: Case) {
+// Eligibility probe only. A ready but unmeasured provider must stay off GPU.
+#[derive(Default)]
+struct Unmeasured {
+    estimates: Cell<usize>,
+}
+impl GpuMatvec for Unmeasured {
+    fn estimate(&self, _: Matvec<'_>) -> Option<GpuEstimate> {
+        self.estimates.set(self.estimates.get() + 1);
+        None
+    }
+    fn execute(&mut self, _: Matvec<'_>, _: &mut [f32]) -> Result<(), Failure> {
+        panic!("unmeasured provider was dispatched");
+    }
+}
+
+fn exercise(
+    image: &VerifiedExecutable<'_>,
+    length: usize,
+    case: Case,
+    selector: &mut Selector,
+    readiness: &ProviderReadiness,
+    expect_ready: bool,
+    after_collect: impl FnOnce(),
+) {
     let a = image.artifact();
     let domain = ObjectId(80);
     let spec = IsolationApplicationSpec::new(
@@ -162,7 +185,13 @@ fn exercise(image: &VerifiedExecutable<'_>, length: usize, case: Case) {
     };
     let mut weights = [0xff; 34];
     weights[..2].copy_from_slice(&0x3800u16.to_le_bytes());
-    let mut selector = Selector::default();
+    let mut unmeasured = Unmeasured::default();
+    let acquired = Cell::new(false);
+    let provider = readiness.provider(|| {
+        acquired.set(true);
+        &mut unmeasured
+    });
+    assert_eq!(acquired.get(), expect_ready);
     let time = Cell::new(10);
     let clock_reads = Cell::new(0);
     let now = || {
@@ -174,7 +203,7 @@ fn exercise(image: &VerifiedExecutable<'_>, length: usize, case: Case) {
         time.get()
     };
     'lease: {
-        let endpoint = OneShotRow::bind(owner, &weights, selector.begin(None), None, &now, 20);
+        let endpoint = OneShotRow::bind(owner, &weights, selector.begin(provider), None, &now, 20);
         if case == Case::NoComputeProjection {
             assert!(matches!(endpoint, Err(ComputeError::Denied)));
             return;
@@ -228,7 +257,20 @@ fn exercise(image: &VerifiedExecutable<'_>, length: usize, case: Case) {
                         reply.backend,
                         reply.reason
                     ),
-                    (-48.0, wire::BACKEND_CPU, wire::REASON_CPU_ONLY)
+                    (
+                        -48.0,
+                        wire::BACKEND_CPU,
+                        if expect_ready {
+                            wire::REASON_UNKNOWN_LATENCY
+                        } else {
+                            wire::REASON_CPU_ONLY
+                        }
+                    )
+                );
+                after_collect();
+                assert_eq!(
+                    endpoint.submit_row(source, grant, request, &snapshot),
+                    Err(wire::SubmitRowError::Unavailable)
                 );
                 assert_eq!(
                     endpoint.collect_row(source, grant, collect),
@@ -244,6 +286,11 @@ fn exercise(image: &VerifiedExecutable<'_>, length: usize, case: Case) {
             }
             Case::Withdraw => {
                 endpoint.retire();
+                after_collect();
+                assert_eq!(
+                    endpoint.submit_row(source, grant, request, &snapshot),
+                    Err(wire::SubmitRowError::Unavailable)
+                );
                 assert_eq!(
                     endpoint.collect_row(source, grant, collect),
                     Err(wire::CollectRowError::Unavailable)
@@ -261,6 +308,7 @@ fn exercise(image: &VerifiedExecutable<'_>, length: usize, case: Case) {
         }
     }
 
+    assert_eq!(unmeasured.estimates.get(), usize::from(expect_ready));
     assert!(caps.authorize_exact(grant, Rights::EXECUTE).is_err());
     assert_eq!(
         caps.authorize_exact(render, Rights::SIGNAL),
@@ -288,8 +336,9 @@ fn signed_app_scoped_row_lifecycle() {
         .unwrap()
         .verify_executable(&root, ArtifactKind::ApplicationImage)
         .unwrap();
+    let readiness = ProviderReadiness::default();
+    let mut selector = Selector::default();
     for case in [
-        Case::Collect,
         Case::Expiry,
         Case::ExpireDuringSubmit,
         Case::Withdraw,
@@ -297,6 +346,52 @@ fn signed_app_scoped_row_lifecycle() {
         Case::DropPending,
         Case::NoComputeProjection,
     ] {
-        exercise(&image, bytes.len(), case);
+        exercise(
+            &image,
+            bytes.len(),
+            case,
+            &mut selector,
+            &readiness,
+            false,
+            || {},
+        );
     }
+
+    // The worker cannot complete startup until the owner collects the CPU
+    // answer. Synchronize entry too, so a late-starting worker cannot pass.
+    let (release, wait) = std::sync::mpsc::sync_channel::<()>(1);
+    let (entered, entering) = std::sync::mpsc::sync_channel::<()>(0);
+    let timeout = std::time::Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        let event = &readiness;
+        let init = scope.spawn(move || {
+            entered.send(()).unwrap();
+            let release = wait.recv_timeout(timeout);
+            // Unblock both sides on test failure, then propagate the error.
+            event.publish_ready();
+            release.unwrap();
+        });
+        entering.recv_timeout(timeout).unwrap();
+        exercise(
+            &image,
+            bytes.len(),
+            Case::Collect,
+            &mut selector,
+            &readiness,
+            false,
+            || {
+                release.send(()).unwrap();
+                init.join().unwrap();
+            },
+        );
+    });
+    exercise(
+        &image,
+        bytes.len(),
+        Case::Collect,
+        &mut selector,
+        &readiness,
+        true,
+        || {},
+    );
 }

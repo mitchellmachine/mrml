@@ -2,6 +2,8 @@
 
 **PARTIALLY IMPLEMENTED.** The Graphics service accepts one bounded matrix-vector command over resolved private views. A signed device-free diagnostic exercises the CPU implementation in a VM. An opt-in hosted CUDA provider executes the same command against a driver-owned stream. Ordinary application-to-compute IPC and an admitted GPU endpoint for the service VM are still open. The render interface keeps its existing fingerprint. [Service command](../../../packages/services/graphics/src/matvec.rs) · [CUDA adapter](../../../packages/gpu/tensor/src/cuda/graphics_matvec.rs)
 
+The hosted readiness check now completes a CPU request before publishing GPU availability. [Signed completion ordering and subsequent real CUDA execution](CPU_FIRST_READINESS.md)
+
 ## Command and scheduling
 
 A row consists of GGML Q8_0 blocks, each containing a little-endian binary16 scale followed by 32 two's-complement bytes. For each row, multiply each decoded weight by the corresponding FP32 activation and sum into one FP32 output. The plain CUDA symbol shares the existing half-warp reduction with the soft-capped vocabulary kernel. Only the vocabulary entry applies the final activation. Input views must be exact and disjoint from the output. The service checks finite inputs and scales, whole blocks, checked products, at most 1,024 rows and 4 MiB per view. A nonfinite result fails before publication. FP32 reduction order can differ between processors.

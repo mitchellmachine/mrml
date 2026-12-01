@@ -119,6 +119,36 @@ const CPU: Option<CpuSample> = Some(CpuSample {
 });
 
 #[test]
+fn readiness_is_sampled_at_the_session_boundary() {
+    let mut gpu = fixture();
+    let mut policy = Selector::default();
+    let event = ProviderReadiness::default();
+    let mut bytes = [0xff; 34];
+    bytes[..2].copy_from_slice(&0x3800u16.to_le_bytes());
+    let cmd = Matvec::new(Matrix::new(SHAPE, &bytes).unwrap(), &[3.0; 32]).unwrap();
+    let mut out = [0.0];
+    {
+        let mut session = policy.begin(event.provider(|| panic!("pending provider was acquired")));
+        let d = session.dispatch(cmd, &mut out, CPU, None).unwrap();
+        assert_eq!(
+            (d.backend, d.reason, out[0]),
+            (Backend::Cpu, Reason::CpuOnly, -48.0)
+        );
+        event.publish_ready();
+        let d = session.dispatch(cmd, &mut out, CPU, None).unwrap();
+        assert_eq!((d.backend, d.reason), (Backend::Cpu, Reason::SessionPinned));
+    }
+    let d = policy
+        .begin(event.provider(|| &mut gpu))
+        .dispatch(cmd, &mut out, CPU, Some(205_000))
+        .unwrap();
+    assert_eq!(
+        (d.backend, d.reason, gpu.calls),
+        (Backend::Gpu, Reason::Deadline, 1)
+    );
+}
+
+#[test]
 fn costs_require_matching_measurements_and_all_applicable_phases() {
     let cmd = Matvec::new(Matrix::new(SHAPE, &[0; 34]).unwrap(), &[1.0; 32]).unwrap();
     let mut gpu = fixture();

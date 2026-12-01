@@ -48,4 +48,6 @@ Three fixed requests share one resident compact model. For each request the diag
 
 Both hosts matched **1 of 3** expected labels. The out-of-scope request elicited a false positive. This benchmark measures constrained text classification and exposes its current quality limit. Its only external output is diagnostic text. It exercises neither an action executor nor an audio pipeline.
 
-A subsequent readiness test should hold GPU initialization pending at a controllable readiness event, submit a bounded request through the normal CPU path, and observe its completed result before releasing the event. After release, verify that the already completed request receives exactly one result. Guest GPU transport and end-to-end speech latency require separate measurements.
+The hosted Graphics owner and selector now have a signed CPU-first ordering test. [Readiness proof and real projection timing](CPU_FIRST_READINESS.md)
+
+The original follow-up criterion was to hold GPU initialization pending at a controllable readiness event, submit a bounded request through the normal CPU path, and observe its completed result before releasing the event. After release, verify that the already completed request receives exactly one result. Guest GPU transport and end-to-end speech latency require separate measurements.

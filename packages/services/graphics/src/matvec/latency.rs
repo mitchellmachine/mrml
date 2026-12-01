@@ -82,6 +82,27 @@ pub trait GpuMatvec {
     fn execute(&mut self, command: Matvec<'_>, staging: &mut [f32]) -> Result<(), Failure>;
 }
 
+/// Owner-side startup event for one provider generation. The initializer
+/// signals only after preparation succeeds. A fresh generation starts pending.
+/// The request path takes a single snapshot and never waits for startup.
+#[derive(Default)]
+pub struct ProviderReadiness(core::sync::atomic::AtomicBool);
+
+impl ProviderReadiness {
+    pub fn publish_ready(&self) {
+        self.0.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    pub fn provider<'a>(
+        &self,
+        acquire: impl FnOnce() -> &'a mut dyn GpuMatvec,
+    ) -> Option<&'a mut dyn GpuMatvec> {
+        self.0
+            .load(core::sync::atomic::Ordering::Acquire)
+            .then(acquire)
+    }
+}
+
 #[derive(Default)]
 pub struct Selector {
     previous: Option<Backend>,
