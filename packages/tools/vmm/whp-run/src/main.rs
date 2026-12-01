@@ -950,15 +950,7 @@ const FRAMEBUFFER: u64 = 0x00a0_0000;
 #[cfg(target_os = "windows")]
 const APPLICATION_PROBE_PORT: u16 = 0x4d66;
 #[cfg(target_os = "windows")]
-const APPLICATION_ARTIFACT_PHYSICAL: u64 = 0x00a0_1000;
-#[cfg(target_os = "windows")]
-const APPLICATION_IMAGE_PHYSICAL: u64 = 0x00a2_0000;
-#[cfg(target_os = "windows")]
-const APPLICATION_STACK_PHYSICAL: u64 = 0x00a2_8000;
-#[cfg(target_os = "windows")]
 const APPLICATION_STACK_TOP: u64 = 0x0090_0000;
-#[cfg(target_os = "windows")]
-const APPLICATION_TABLE_PHYSICAL: u64 = 0x00a3_0000;
 #[cfg(target_os = "windows")]
 const COMMAND_BASE: u64 = 0x00b0_0000;
 #[cfg(target_os = "windows")]
@@ -2412,6 +2404,7 @@ fn application_main() -> Result<()> {
             .checked_add(PAGE_SIZE - 1)
             .ok_or_else(|| anyhow!("application image-page rounding overflow"))?
             / PAGE_SIZE;
+        let layout = task_package::PhysicalLayout::new(bundle.len() as u64, image_pages)?;
         let (image_virtual, stack_top) = if arguments[5] == "application-aslr-probe" {
             let mut random = [0u8; 6];
             mrml_runtime::fill_random(&mut random)
@@ -2424,23 +2417,23 @@ fn application_main() -> Result<()> {
         };
         Some(
             ApplicationLaunch::new(
-                PhysAddr::new(APPLICATION_ARTIFACT_PHYSICAL)
+                PhysAddr::new(task_package::ARENA_START)
                     .map_err(|_| anyhow!("invalid application artifact address"))?,
                 bundle.len() as u64,
-                PhysAddr::new(APPLICATION_IMAGE_PHYSICAL)
+                PhysAddr::new(task_package::IMAGE_START)
                     .map_err(|_| anyhow!("invalid application image address"))?,
                 image_pages,
                 image_virtual,
                 image_virtual
                     .checked_add(u64::from(application.image().entry_rva()))
                     .ok_or_else(|| anyhow!("application entry overflow"))?,
-                PhysAddr::new(APPLICATION_STACK_PHYSICAL)
+                PhysAddr::new(layout.stack)
                     .map_err(|_| anyhow!("invalid application stack address"))?,
-                8,
+                task_package::STACK_PAGES,
                 stack_top,
-                PhysAddr::new(APPLICATION_TABLE_PHYSICAL)
+                PhysAddr::new(layout.tables)
                     .map_err(|_| anyhow!("invalid application table address"))?,
-                32,
+                task_package::TABLE_PAGES,
                 application.artifact().version(),
                 *application.artifact().digest(),
             )
@@ -5380,7 +5373,7 @@ fn application_boot_handoff(
         region(0x1000, 2, MemoryKind::Free)?,
         region(0x3000, 1, MemoryKind::Kernel)?,
         region(FRAMEBUFFER, 1, MemoryKind::Mmio)?,
-        region(APPLICATION_ARTIFACT_PHYSICAL, 0xff, MemoryKind::Reserved)?,
+        region(task_package::ARENA_START, task_package::ARENA_PAGES, MemoryKind::Reserved)?,
     ];
     let mut encoded = [0u8; 512];
     let length = encode_handoff_with_application(
@@ -5530,17 +5523,18 @@ mod tests {
 
     #[test]
     fn application_handoff_is_typed_and_does_not_invent_smp_state() {
+        let layout = task_package::PhysicalLayout::new(100_000, 5).unwrap();
         let application = ApplicationLaunch::new(
-            PhysAddr::new(APPLICATION_ARTIFACT_PHYSICAL).unwrap(),
+            PhysAddr::new(task_package::ARENA_START).unwrap(),
             100_000,
-            PhysAddr::new(APPLICATION_IMAGE_PHYSICAL).unwrap(),
+            PhysAddr::new(task_package::IMAGE_START).unwrap(),
             5,
             0x1_4000_0000,
             0x1_4000_0080,
-            PhysAddr::new(APPLICATION_STACK_PHYSICAL).unwrap(),
+            PhysAddr::new(layout.stack).unwrap(),
             8,
             APPLICATION_STACK_TOP,
-            PhysAddr::new(APPLICATION_TABLE_PHYSICAL).unwrap(),
+            PhysAddr::new(layout.tables).unwrap(),
             32,
             7,
             [0x71; 64],

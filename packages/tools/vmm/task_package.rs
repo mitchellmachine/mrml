@@ -10,6 +10,42 @@ use mrml_kernel::{
 use mrml_package_format::{MAX_BOOT_PACKAGE_BYTES, parse};
 use mrml_runtime::{Text, Vector, read_file_bounded};
 
+/// The existing device-free application handoff reserves these pages below
+/// 0x00b00000. Only pages actually used by the signed launch are charged.
+pub(super) const ARENA_START: u64 = 0x00a0_1000;
+pub(super) const ARENA_PAGES: u64 = 0xff;
+pub(super) const IMAGE_START: u64 = 0x00a2_0000;
+pub(super) const STACK_PAGES: u64 = 8;
+pub(super) const TABLE_PAGES: u64 = 32;
+
+pub(super) struct PhysicalLayout {
+    pub stack: u64,
+    pub tables: u64,
+}
+
+impl PhysicalLayout {
+    /// Keep the signed envelope and image base fixed. Move only the stack
+    /// and table arena when the mapped PE needs more private pages.
+    pub fn new(artifact_bytes: u64, image_pages: u64) -> Result<Self> {
+        use mrml_kernel::PAGE_SIZE;
+        if artifact_bytes == 0
+            || artifact_bytes > IMAGE_START - ARENA_START
+            || image_pages == 0
+            || image_pages > ARENA_PAGES
+        {
+            return Err(anyhow!("application exceeds the reserved launch arena"));
+        }
+        let stack = (IMAGE_START + image_pages * PAGE_SIZE).max(0x00a2_8000);
+        let tables = (stack + STACK_PAGES * PAGE_SIZE).max(0x00a3_0000);
+        if tables + TABLE_PAGES * PAGE_SIZE > ARENA_START + ARENA_PAGES * PAGE_SIZE {
+            return Err(anyhow!(
+                "application regions exceed the reserved launch arena"
+            ));
+        }
+        Ok(Self { stack, tables })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Role {
     Application,
@@ -187,6 +223,129 @@ pub(super) fn verify_request(args: &[Text]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_application_arena_preserves_small_layout_and_places_large_images() {
+        use mrml_kernel::PAGE_SIZE;
+        let small = PhysicalLayout::new(100_000, 5).unwrap();
+        assert_eq!(
+            (IMAGE_START, small.stack, small.tables),
+            (0x00a2_0000, 0x00a2_8000, 0x00a3_0000)
+        );
+        let large = PhysicalLayout::new(IMAGE_START - ARENA_START, 25).unwrap();
+        assert!(PhysicalLayout::new(IMAGE_START - ARENA_START + 1, 1).is_err());
+        assert_eq!(large.stack, IMAGE_START + 25 * PAGE_SIZE);
+        assert_eq!(large.tables, large.stack + STACK_PAGES * PAGE_SIZE);
+        let limit = (ARENA_START + ARENA_PAGES * PAGE_SIZE - IMAGE_START) / PAGE_SIZE
+            - STACK_PAGES
+            - TABLE_PAGES;
+        assert!(PhysicalLayout::new(1, limit).is_ok());
+        for (envelope, pages) in [(1, limit + 1), (u64::MAX, 1), (1, u64::MAX), (1, 0), (0, 1)] {
+            assert!(PhysicalLayout::new(envelope, pages).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the independently signed reader-scratch application package and its development public roots"]
+    fn signed_reader_workspace_maps_private_rw_nx_apart_from_stack() {
+        use mrml_kernel::{
+            ApplicationLaunch, PAGE_SIZE, PhysAddr,
+            arch::x86_64::{ApplicationAddressSpace, PageTableEntry},
+        };
+        use mrml_runtime::{environment_variable, join_path};
+        let dir = environment_variable("MRML_READER_SCRATCH_PROFILE").unwrap();
+        let package_root = join_path(&dir, "app-package.public");
+        let pkg = PackageInput {
+            public: &package_root,
+            minimum: 1,
+            purpose: "reader-scratch",
+        };
+        let bytes = application_bundle(
+            &join_path(&dir, "application.mrp"),
+            "org.mrml.app.isolation-probe",
+            Some(pkg),
+        )
+        .unwrap();
+        let exe = application_image(&bytes, &join_path(&dir, "application.public"), "1").unwrap();
+        let image = exe.image();
+        let pages = u64::from(image.image_size()).div_ceil(PAGE_SIZE);
+        let layout = PhysicalLayout::new(bytes.len() as u64, pages).unwrap();
+        let phys = |address| PhysAddr::new(address).unwrap();
+        let stack_top = 0x0090_0000;
+        let launch = ApplicationLaunch::new(
+            phys(ARENA_START),
+            bytes.len() as u64,
+            phys(IMAGE_START),
+            pages,
+            image.image_base(),
+            image.image_base() + u64::from(image.entry_rva()),
+            phys(layout.stack),
+            STACK_PAGES,
+            stack_top,
+            phys(layout.tables),
+            TABLE_PAGES,
+            exe.artifact().version(),
+            *exe.artifact().digest(),
+        )
+        .unwrap();
+        let space = ApplicationAddressSpace::<64>::from_handoff(launch, &exe, &[]).unwrap();
+        let mut sections = (0..image.section_count())
+            .map(|i| image.section(i).unwrap())
+            .filter(|s| s.writable());
+        let workspace = sections.next().unwrap();
+        assert!(sections.next().is_none());
+        assert_eq!(
+            (workspace.virtual_size(), workspace.file_size()),
+            (65536 + 128, 0)
+        );
+        assert!(workspace.readable() && !workspace.executable());
+        let start = image.image_base() + u64::from(workspace.virtual_address());
+        let scratch = space
+            .mappings()
+            .find(|m| m.virtual_start().get() == start)
+            .unwrap();
+        let stack = space
+            .mappings()
+            .find(|m| m.virtual_start().get() == stack_top - STACK_PAGES * PAGE_SIZE)
+            .unwrap();
+        assert_eq!(
+            scratch.physical_start().get(),
+            IMAGE_START + u64::from(workspace.virtual_address())
+        );
+        assert_eq!((scratch.pages(), stack.pages()), (17, STACK_PAGES));
+        assert_eq!(stack.physical_start().get(), layout.stack);
+        assert!(
+            scratch.physical_start().get() + scratch.pages() * PAGE_SIZE
+                <= stack.physical_start().get()
+        );
+        for m in [scratch, stack] {
+            let permissions = m.permissions();
+            assert!(
+                permissions.user()
+                    && permissions.writable()
+                    && !permissions.executable()
+                    && !permissions.device_memory()
+            );
+            assert_ne!(
+                PageTableEntry::leaf(m.physical_start(), permissions)
+                    .unwrap()
+                    .bits()
+                    >> 63,
+                0
+            );
+        }
+        assert!(space.mappings().all(|m| {
+            !(m.virtual_start().get()..m.virtual_start().get() + m.pages() * PAGE_SIZE)
+                .contains(&space.lower_guard())
+        }));
+        mrml_runtime::mrml_println!(
+            "signed scratch: envelope_bytes={} image_pages={pages} scratch_physical={:#x} stack_physical={:#x} tables_physical={:#x}",
+            bytes.len(),
+            scratch.physical_start().get(),
+            layout.stack,
+            layout.tables
+        );
+    }
 
     #[test]
     fn package_inputs_are_explicit_and_only_for_application_modes() {
