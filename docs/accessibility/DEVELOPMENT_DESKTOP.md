@@ -59,7 +59,7 @@ This MRML-specific development transport carries scalar commands on intercepted 
 
 The monitor derives the fixed video backing from the independently verified VM image's unique, page-aligned, exact-size readable/writable non-executable region tagged `MRMLVD01`. The guest supplies no pointer, stride, dimensions or transfer length. The compositor rechecks the live Total route, current display identity and exact output CONTROL capability before projecting into private host scanout. GDI or SDL presents this copy in a window. The host has no access to another guest through this interface.
 
-Braille uses uncontracted lower-case English letters, space and the punctuation in the public vocabulary. Panning preserves the logical target. Speech uses the same admitted events and public values. Normal playback runs outside the keyboard loop with a bounded local queue. New focus replaces obsolete pending focus speech. There is no microphone, cloud voice, raw HID, trusted prompt or global desktop access.
+Braille uses uncontracted lower-case English letters, space and the punctuation in the public vocabulary. Panning preserves the logical target. Speech uses the same admitted events and public values. Normal playback runs outside the keyboard loop with a bounded local queue. New focus replaces obsolete pending focus speech. If the Linux audio sink stalls for 12 seconds, the adapter stops its own voice process. Interactive text, Braille and keyboard operation continue. The explicit voice verification reports the failure. There is no microphone, cloud voice, raw HID, trusted prompt or global desktop access.
 
 ## Verification and limits
 
@@ -72,6 +72,19 @@ mrml-desktop-vmm desktop.signed desktop.public --screen --voice --check
 Pass `--check-images EXISTING_DIRECTORY` with `--check --screen` to save the two public fixture images, including the Braille strip. The tool requires new filenames and captures only its own presentation buffer.
 
 Repeat with `--target linux` on KVM. The window check posts a synthetic Enter to its own platform event queue, consumes it through ordinary keyboard handling, and compares a window-target pixel with the compositor before and after opening CLISHELL. It checks public and private output events, changed Braille cells and a routing press that moves focus to Close terminal. Windows reads a pixel from the Win32 client DC. Linux reads the SDL software renderer and presents it on WSLg. With `--voice`, the check waits for each actual local voice operation. With `--check` alone it exercises compositor memory and semantic events without opening a window or producing speech.
+
+### Recorded development run, 2026-12-01
+
+The base was GitHub main `fc8f8115af3c01939284a44edb7a0197cd783531`. Oracle 5 built the guest against the CPU Graphics API. Its SHA-256 was `3359bca919f53b98196085fc2144536c8e7e8e8c08235260ee919de553e08f1f`. Both native backends loaded the same independently verified development envelope, SHA-256 `7eca60f9103cb33a9ee7d4f192e3c130cea2d850ddcba3499b4a082f629b7673`.
+
+| Check | Observed result |
+| --- | --- |
+| Windows WHP, 40 cells, `--screen --voice --check` | Passed through the launcher. The Win32 key queue delivered Enter. GDI client-area readback matched the guest compositor tile before and after opening CLISHELL. SAPI completed the focus, public output, redaction and routed-focus announcements. |
+| Arch Linux in WSL2, native KVM, 20 cells, `--screen --cells 20 --check` | Passed through the launcher. SDL accepted Enter in its window event queue. The software renderer presented the two images in WSLg. Both platforms sampled BGR [207, 193, 174] followed by [48, 36, 25]. The visible six-dot device changed. Routing focused Close terminal and left the terminal running. |
+| Linux speech | eSpeak NG synthesized the live KVM “Shell ready” event to a 39,462-byte WAV. Peak signed PCM magnitude was 24,368. WSLg PulseAudio intermittently stalled during direct playback and its configured socket timed out on an independent query. A human listener and reliable Linux speaker output were not verified. |
+| Normal console, no screen | Read-only inspection rejected opening a terminal. The semantic-only client opened, closed and reopened it as a new incarnation, rejected an old ID and lacked keyboard authority. Public output reported row 1, column 11. The private output marker had no public cursor. A stale Braille display generation and an independently mismatched signing root were rejected. |
+| Package tests and assurance | Desktop passed 18 tests on each host. The VMM tool passed 3 on each host. Windows also passed the terminal-probe, boot-frame, graphics and compositor default suites. Optional independently signed graphics and compositor cases were skipped by their default suites. Manifest formatting, lock validation and repository assurance passed. |
+| Existing QEMU boot regression | `mrml usb image-vmx-desktop-persistent target/desktop-vmm-check/development.img` followed by `mrml usb test-vmx-desktop-persistent` with that image, Arch OVMF CODE/VARS and QEMU passed the TCG control and nested KVM boot. The 1024 × 768 output verifier reported `desktop-guest-raster-ready`. This exercises the separate existing boot diagnostic. |
 
 This path is a single signed desktop microVM containing a bounded shell fixture. The runner uses a host-side kernel task inbox and a guest port bridge. The separately scheduled installed CLISHELL service, production desktop startup, multi-user scopes, UI Automation/AT-SPI providers, real Braille hardware, trusted-prompt operation and disabled-user acceptance require further integration or testing. The code does not establish acoustic measurements or physical display evidence.
 

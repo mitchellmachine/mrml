@@ -45,6 +45,7 @@ impl Voice {
                     let mut queue = shared.queue.lock().unwrap();
                     queue.working = false;
                     if let Err(error) = result {
+                        eprintln!("Local voice unavailable: {error}");
                         queue.error = Some(error);
                         queue.closed = true;
                         queue.lines.clear();
@@ -62,7 +63,11 @@ impl Voice {
     pub fn say(&self, text: &str, focus: bool) -> Result<()> {
         let mut queue = self.state.queue.lock().unwrap();
         if let Some(error) = &queue.error {
-            return Err(error.clone());
+            return if self.verify {
+                Err(error.clone())
+            } else {
+                Ok(())
+            };
         }
         if focus {
             queue.lines.retain(|(pending, _)| !*pending);
