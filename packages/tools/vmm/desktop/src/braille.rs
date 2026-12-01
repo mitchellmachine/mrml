@@ -1,0 +1,159 @@
+//! MRML-specific disposable 6-dot display. Zero-based cell routing names
+//! only the object shown by that cell in this exact desktop revision.
+use super::Result;
+use mrml_desktop::{Control, semantics::Snapshot};
+
+pub struct Braille {
+    width: usize,
+    revision: u32,
+    epoch: u64,
+    review: Control,
+    offset: usize,
+    cells: Vec<u8>,
+    mapped: usize,
+}
+impl Braille {
+    pub fn new(width: usize) -> Result<Self> {
+        if !(1..=80).contains(&width) {
+            return Err("cell count must be 1 to 80".into());
+        }
+        Ok(Self {
+            width,
+            revision: 0,
+            epoch: 0,
+            review: Control::OpenTerminal,
+            offset: 0,
+            cells: vec![0; width],
+            mapped: 0,
+        })
+    }
+    pub fn update(&mut self, view: Snapshot, revision: u32) {
+        self.review = view.focus();
+        self.offset = 0;
+        self.draw(view, revision);
+    }
+    fn label(&self, view: Snapshot) -> String {
+        let mut label = format!(
+            "{} {}{}{}",
+            self.review.accessible_name(),
+            self.review.role(),
+            if view.selected(self.review) {
+                " selected"
+            } else {
+                ""
+            },
+            if view.focus() == self.review {
+                " focused"
+            } else {
+                ""
+            }
+        );
+        if self.review == Control::Terminal {
+            for line in view.history() {
+                label.push(' ');
+                label.push_str(line.text());
+            }
+        }
+        label
+    }
+    fn draw(&mut self, view: Snapshot, revision: u32) {
+        let line = self.label(view);
+        self.cells.fill(0);
+        let visible = &line.as_bytes()[self.offset..];
+        self.mapped = visible.len().min(self.width);
+        for (cell, byte) in self.cells.iter_mut().zip(visible) {
+            *cell = dots(*byte);
+        }
+        self.revision = revision;
+        self.epoch = self.epoch.saturating_add(1);
+    }
+    pub fn pan(&mut self, view: Snapshot, revision: u32, forward: bool) -> Result<()> {
+        if revision != self.revision {
+            return Err("stale braille display".into());
+        }
+        let order: Vec<_> = view.nodes().collect();
+        let index = order
+            .iter()
+            .position(|&n| n == self.review)
+            .ok_or("retired braille object")?;
+        if forward && self.offset + self.width < self.label(view).len() {
+            self.offset += self.width;
+        } else if !forward && self.offset != 0 {
+            self.offset = self.offset.saturating_sub(self.width);
+        } else {
+            self.review = order[if forward {
+                (index + 1) % order.len()
+            } else {
+                (index + order.len() - 1) % order.len()
+            }];
+            self.offset = if forward {
+                0
+            } else {
+                (self.label(view).len() - 1) / self.width * self.width
+            };
+        }
+        self.draw(view, revision);
+        Ok(())
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn route(&self, revision: u32, epoch: u64, cell: usize) -> Result<[u8; 4]> {
+        if revision == 0
+            || self.revision != revision
+            || epoch != self.epoch
+            || epoch == u64::MAX
+            || cell >= self.mapped
+        {
+            return Err("unmapped or stale routing cell".into());
+        }
+        Ok([4, self.review.slot(), 0, 0])
+    }
+    pub fn description(&self, view: Snapshot) -> String {
+        let label = self.label(view);
+        label[self.offset..(self.offset + self.width).min(label.len())].into()
+    }
+    pub fn cells(&self) -> &[u8] {
+        &self.cells
+    }
+}
+fn dots(byte: u8) -> u8 {
+    const LETTERS: [u8; 26] = [
+        1, 3, 9, 25, 17, 11, 27, 19, 10, 26, 5, 7, 13, 29, 21, 15, 31, 23, 14, 30, 37, 39, 58, 45,
+        61, 53,
+    ];
+    match byte.to_ascii_lowercase() {
+        b @ b'a'..=b'z' => LETTERS[(b - b'a') as usize],
+        b' ' => 0,
+        b',' => 2,
+        b':' => 18,
+        _ => 63,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn routing_tracks_review_and_rejects_padding_and_old_revisions() {
+        let view = mrml_desktop::Desktop::new(480, 280)
+            .unwrap()
+            .public_snapshot(None);
+        for width in [14, 20, 32, 40, 64, 80] {
+            let mut display = Braille::new(width).unwrap();
+            display.update(view, 1);
+            assert_eq!(display.cells()[..4], [21, 15, 17, 29]);
+            assert!(display.route(1, display.epoch(), width).is_err());
+            assert!(display.route(2, display.epoch(), 0).is_err());
+            let old = display.epoch();
+            for _ in 0..3 {
+                display.pan(view, 1, true).unwrap();
+                if display.review != view.focus() {
+                    break;
+                }
+            }
+            assert!(display.route(1, old, 0).is_err());
+            assert_eq!(display.route(1, display.epoch(), 0).unwrap(), [4, 5, 0, 0]);
+        }
+    }
+}

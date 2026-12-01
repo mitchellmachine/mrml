@@ -201,3 +201,6 @@ packages/tools/vmm/kvm-run/src/main.rs	11	0	3	0	0	9	Baseline-admitted KVM runner
 packages/tools/vmm/whp-run/src/main.rs	11	0	3	0	0	10	Baseline-admitted WHP runner host ABI boundary; count growth is blocked pending focused file-level invariant review.
 packages/libraries/storage-usb/src/xhci/ecam_lease.rs	1	1	0	0	0	0	Exclusive pinned PCI requester lease forwards exactly one checked bus-master operation through writable ECAM.
 packages/libraries/storage-usb/src/xhci/tests.rs	2	0	0	0	0	0	Two documented operations construct and exclusively borrow an aligned synthetic ECAM test buffer; no hardware is accessed.
+packages/services/desktop/src/accessible_guest.rs	4	0	0	0	0	0	Signed development guest uses two fixed intercepted ports, a single-vCPU exclusive private video backing and HLT on failure.
+packages/tools/vmm/desktop/src/ui.rs	6	0	0	1	0	0	Local SDL2 presentation of owned fixed-size pixels, teardown, bounded software-target readback and keyboard event decoding on Linux.
+packages/tools/vmm/desktop/src/windows.rs	7	0	0	5	0	0	Owned Win32 window and DIB lifetime, scoped drawing context and pixel readback, keyboard pump and synchronous ISpVoice COM calls.
