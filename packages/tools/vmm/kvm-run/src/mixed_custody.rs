@@ -8,13 +8,15 @@ use mrml_kernel::{
 };
 use mrml_kvm::{KvmError, KvmSystem};
 
+pub mod boot;
+
 #[derive(Debug, PartialEq)]
 pub enum CustodyError {
     Budget(MemoryResourceError),
     Prepare(MicrovmGuestRamError),
     Backend(KvmError),
     /// Retain the exact object and owner capability if retirement needs a retry.
-    Retirement([Option<(MemoryObjectId, Capability, MemoryResourceError)>; 2]),
+    Retirement([Option<(MemoryObjectId, Capability, MemoryResourceError)>; 4]),
 }
 
 struct ImageCharges<'a, const P: usize, const O: usize, const M: usize, const C: usize> {
@@ -22,7 +24,7 @@ struct ImageCharges<'a, const P: usize, const O: usize, const M: usize, const C:
     caps: &'a mut CapabilitySpace<C>,
     pool: MemoryPoolId,
     grant: Capability,
-    objects: [Option<(MemoryObjectId, Capability)>; 2],
+    objects: [Option<(MemoryObjectId, Capability)>; 4],
 }
 
 impl<const P: usize, const O: usize, const M: usize, const C: usize> ImageCharges<'_, P, O, M, C> {
@@ -40,7 +42,7 @@ impl<const P: usize, const O: usize, const M: usize, const C: usize> ImageCharge
     }
 
     fn retire(&mut self) -> Result<(), CustodyError> {
-        let mut retained = [None; 2];
+        let mut retained = [None; 4];
         for (index, slot) in self.objects.iter_mut().enumerate().rev() {
             if let Some((id, handle)) = slot.take() {
                 if let Err(cause) = self.table.release_object(id, handle, self.caps) {
@@ -83,7 +85,7 @@ pub fn with_private_pair<R, const P: usize, const O: usize, const M: usize, cons
         caps,
         pool,
         grant,
-        objects: [None; 2],
+        objects: [None; 4],
     };
     let outcome = (|| {
         let mut first_ram = charges.reserve(0, client.len())?;

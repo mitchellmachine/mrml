@@ -2073,8 +2073,9 @@ impl<const N: usize> PageTableStore for KvmPageTableStore<'_, N> {
 pub(crate) struct KvmBackend<const N: usize> {
     vcpu: KvmVcpu,
     secondary: Option<KvmVcpu>,
-    memory: KvmGuestMemory<N>,
+    // Drop both vCPUs and the VM registration before freeing private slot RAM.
     vm: KvmVm,
+    memory: KvmGuestMemory<N>,
     vcpu_id: u32,
     mapping_poisoned: bool,
 }

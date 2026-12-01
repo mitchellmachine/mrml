@@ -1874,6 +1874,40 @@ pub fn encode_handoff_with_application(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn encode_handoff_with_service(
+    image_version: u64,
+    entropy: [u8; 32],
+    image_measurement: [u8; 64],
+    secure_boot: bool,
+    measured_boot: bool,
+    rollback_protected: bool,
+    acpi_root: u64,
+    framebuffer: FramebufferInfo,
+    regions: &[MemoryRegion],
+    service: ServiceLaunch,
+    output: &mut [u8],
+) -> Result<usize, HandoffError> {
+    encode_handoff_inner(
+        image_version,
+        entropy,
+        image_measurement,
+        secure_boot,
+        measured_boot,
+        rollback_protected,
+        false,
+        acpi_root,
+        framebuffer,
+        regions,
+        None,
+        None,
+        Some(service),
+        None,
+        None,
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn encode_handoff_with_smp_and_service(
     image_version: u64,
     entropy: [u8; 32],

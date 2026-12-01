@@ -22,6 +22,8 @@ use std::vec;
 
 include!("../../../../../services/config/src/config/mixed_pair_fixture.rs");
 
+mod boot;
+
 fn recover_two_role_fixture(
     release: &[u8],
     key_id: &[u8; 64],

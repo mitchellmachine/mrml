@@ -34,6 +34,20 @@ struct KernelDevices {
     service_shared: bool,
 }
 
+impl KernelDevices {
+    const DEVICE_FREE: Self = Self {
+        framebuffer: false,
+        local_apic: false,
+        gpu_queue: None,
+        block_queue: None,
+        block_configuration: None,
+        block_resume: None,
+        trapped_mmio: None,
+        cpus: 1,
+        service_shared: false,
+    };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KvmLaunchLayout {
     table_physical: u64,
@@ -107,6 +121,8 @@ pub struct PreparedKvmGuest<const N: usize> {
     trapped_mmio_retired: bool,
     application_handoff: Option<ApplicationLaunch>,
     application_staged: bool,
+    service_boot_handoff: Option<mrml_kernel::ServiceLaunch>,
+    service_boot_staged: bool,
     service_entry: [Option<u64>; MAX_ISOLATED_SERVICES],
     service_root: [Option<PhysAddr>; MAX_ISOLATED_SERVICES],
     service_instance: [Option<ServiceInstance>; MAX_ISOLATED_SERVICES],
@@ -552,10 +568,20 @@ impl<const N: usize> PreparedKvmGuest<N> {
     /// resources. The kernel remains responsible for signature revalidation,
     /// final W^X page tables, CPL3 entry, and lifecycle publication.
     pub fn attach_application_boot_resources(
+        self,
+        application: ApplicationLaunch,
+        container: &[u8],
+        executable: &VerifiedExecutable<'_>,
+    ) -> Result<Self, KvmError> {
+        self.attach_application_resources(application, container, executable, false)
+    }
+
+    fn attach_application_resources(
         mut self,
         application: ApplicationLaunch,
         container: &[u8],
         executable: &VerifiedExecutable<'_>,
+        premapped: bool,
     ) -> Result<Self, KvmError> {
         if self.application_staged || self.application_handoff != Some(application) {
             return Err(KvmError::InvalidMapping);
@@ -589,41 +615,124 @@ impl<const N: usize> PreparedKvmGuest<N> {
         {
             return Err(KvmError::InvalidMapping);
         }
+        self.map_private_task_boot_resources(
+            container,
+            executable,
+            application.artifact_physical(),
+            artifact_bytes,
+            application.image_physical(),
+            image_bytes,
+            application.image_virtual(),
+            application.entry(),
+            application.stack_physical(),
+            stack_bytes,
+            application.table_physical(),
+            table_bytes,
+            premapped,
+        )?;
+        self.application_staged = true;
+        Ok(self)
+    }
+
+    /// Installs one authenticated service envelope and its private memory for a
+    /// supervisor that consumes the typed service boot contract.
+    fn attach_service_boot_resources(
+        mut self,
+        service: mrml_kernel::ServiceLaunch,
+        container: &[u8],
+        executable: &VerifiedExecutable<'_>,
+    ) -> Result<Self, KvmError> {
+        if self.service_boot_handoff != Some(service)
+            || self.service_boot_staged
+            || self.application_handoff.is_some()
+            || self.service_instance.iter().any(Option::is_some)
+        {
+            return Err(KvmError::InvalidMapping);
+        }
+        let signed = SignedArtifact::decode(container).map_err(|_| KvmError::InvalidMapping)?;
+        let image_bytes = page_bytes(u64::from(executable.image().image_size()))?;
+        if !signed.matches_verified_executable(executable)
+            || service.artifact_length() != container.len() as u64
+            || service.image_pages().checked_mul(PAGE_SIZE) != Some(image_bytes)
+        {
+            return Err(KvmError::InvalidMapping);
+        }
+        mrml_kernel::arch::x86_64::ServiceAddressSpace::<40>::from_handoff(
+            service,
+            executable,
+            &[],
+        )
+        .map_err(|_| KvmError::InvalidMapping)?;
+        self.map_private_task_boot_resources(
+            container,
+            executable,
+            service.artifact_physical(),
+            page_bytes(container.len() as u64)?,
+            service.image_physical(),
+            image_bytes,
+            service.image_virtual(),
+            service.entry(),
+            service.stack_physical(),
+            service
+                .stack_pages()
+                .checked_mul(PAGE_SIZE)
+                .ok_or(KvmError::MemoryOverflow)?,
+            service.table_physical(),
+            service
+                .table_pages()
+                .checked_mul(PAGE_SIZE)
+                .ok_or(KvmError::MemoryOverflow)?,
+            true,
+        )?;
+        self.service_boot_staged = true;
+        Ok(self)
+    }
+
+    pub fn staged_service(&self) -> Option<&mrml_kernel::ServiceLaunch> {
+        self.service_boot_handoff
+            .as_ref()
+            .filter(|_| self.service_boot_staged)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_private_task_boot_resources(
+        &mut self,
+        container: &[u8],
+        executable: &VerifiedExecutable<'_>,
+        artifact: PhysAddr,
+        artifact_bytes: u64,
+        image: PhysAddr,
+        image_bytes: u64,
+        base: u64,
+        entry: u64,
+        stack: PhysAddr,
+        stack_bytes: u64,
+        table: PhysAddr,
+        table_bytes: u64,
+        premapped: bool,
+    ) -> Result<(), KvmError> {
         validate_ranges(&[
-            (application.artifact_physical().get(), artifact_bytes),
-            (application.image_physical().get(), image_bytes),
-            (application.stack_physical().get(), stack_bytes),
-            (application.table_physical().get(), table_bytes),
+            (artifact.get(), artifact_bytes),
+            (image.get(), image_bytes),
+            (stack.get(), stack_bytes),
+            (table.get(), table_bytes),
         ])?;
-        self.backend.map_memory(
-            application.artifact_physical().get(),
-            artifact_bytes as usize,
-            false,
-        )?;
-        self.backend.map_memory(
-            application.image_physical().get(),
-            image_bytes as usize,
-            false,
-        )?;
-        self.backend.map_memory(
-            application.stack_physical().get(),
-            stack_bytes as usize,
-            false,
-        )?;
-        self.backend.map_memory(
-            application.table_physical().get(),
-            table_bytes as usize,
-            false,
-        )?;
+        self.backend
+            .map_memory(artifact.get(), artifact_bytes as usize, false)?;
+        self.backend
+            .map_memory(image.get(), image_bytes as usize, false)?;
+        self.backend
+            .map_memory(stack.get(), stack_bytes as usize, false)?;
+        self.backend
+            .map_memory(table.get(), table_bytes as usize, false)?;
         self.backend
             .memory
-            .write_service(application.artifact_physical().get(), container)?;
-        let loaded = self.backend.memory.load_verified_executable(
-            executable,
-            application.image_physical().get(),
-            application.image_virtual(),
-        )?;
-        if loaded.entry() != application.entry() {
+            .write_service(artifact.get(), container)?;
+        let loaded = self
+            .backend
+            .memory
+            .load_verified_executable(executable, image.get(), base)?;
+        if loaded.entry() != entry {
             return Err(KvmError::InvalidMapping);
         }
         let store = KvmPageTableStore::open_existing(
@@ -632,28 +741,21 @@ impl<const N: usize> PreparedKvmGuest<N> {
             self.table_pages,
         )?;
         let mut tables = PageTableBuilder::from_existing_root(store, self.root);
-        for mapping in [
-            Mapping::new(
-                VirtAddr::new(application.artifact_physical().get())
-                    .map_err(|_| KvmError::InvalidMapping)?,
-                application.artifact_physical(),
-                artifact_bytes / PAGE_SIZE,
-                PagePermissions::KERNEL_SHARED_READ,
-            )
-            .map_err(|_| KvmError::InvalidMapping)?,
-            Mapping::new(
-                VirtAddr::new(application.table_physical().get())
-                    .map_err(|_| KvmError::InvalidMapping)?,
-                application.table_physical(),
-                application.table_pages(),
-                PagePermissions::KERNEL_LOW_READ_WRITE,
-            )
-            .map_err(|_| KvmError::InvalidMapping)?,
-        ] {
-            tables.map(mapping).map_err(|_| KvmError::PageTable)?;
+        for mapping in task_boot_mappings(
+            artifact,
+            artifact_bytes / PAGE_SIZE,
+            table,
+            table_bytes / PAGE_SIZE,
+        )? {
+            if premapped {
+                tables
+                    .verify_mapped(mapping)
+                    .map_err(|_| KvmError::PageTable)?;
+            } else {
+                tables.map(mapping).map_err(|_| KvmError::PageTable)?;
+            }
         }
-        self.application_staged = true;
-        Ok(self)
+        Ok(())
     }
 
     /// Layout retained after this guest's authenticated application was staged.
@@ -1348,6 +1450,7 @@ impl<const N: usize> PreparedKvmGuest<N> {
         local_apic: bool,
     ) -> Result<Self, KvmError> {
         if slot >= MAX_ISOLATED_SERVICES
+            || self.service_boot_staged
             || self.service_root[slot].is_some()
             || kernel.artifact().kind() != ArtifactKind::Kernel
             || service.artifact().kind() != ArtifactKind::ServiceImage
@@ -1684,6 +1787,64 @@ impl<const N: usize> VirtualBlockVmmMemory for PreparedKvmGuest<N> {
 }
 
 impl KvmSystem {
+    /// One device-free construction transaction. Only the unpublished root
+    /// builder allocates intermediate tables. No partially attached guest is returned.
+    pub fn prepare_task_guest<const N: usize>(
+        &self,
+        kernel: &VerifiedExecutable<'_>,
+        handoff: &[u8],
+        layout: KvmLaunchLayout,
+        task: &VerifiedExecutable<'_>,
+        container: &[u8],
+    ) -> Result<PreparedKvmGuest<N>, KvmError> {
+        let decoded = BootHandoff::decode_normal(handoff).map_err(KvmError::Handoff)?;
+        let signed = SignedArtifact::decode(container).map_err(|_| KvmError::InvalidMapping)?;
+        if layout.user
+            || kernel.artifact().kind() != ArtifactKind::Kernel
+            || decoded.evidence().image_version() != kernel.artifact().version()
+            || decoded.evidence().image_measurement() != kernel.artifact().digest()
+            || !signed.matches_verified_executable(task)
+        {
+            return Err(KvmError::InvalidMapping);
+        }
+        let (artifact, length, table, pages) = match (
+            decoded.application(),
+            decoded.service(),
+            task.artifact().kind(),
+        ) {
+            (Some(a), None, ArtifactKind::ApplicationImage) => (
+                a.artifact_physical(),
+                a.artifact_length(),
+                a.table_physical(),
+                a.table_pages(),
+            ),
+            (None, Some(s), ArtifactKind::ServiceImage) => (
+                s.artifact_physical(),
+                s.artifact_length(),
+                s.table_physical(),
+                s.table_pages(),
+            ),
+            _ => return Err(KvmError::InvalidMapping),
+        };
+        if length != container.len() as u64 {
+            return Err(KvmError::InvalidMapping);
+        }
+        let leaves = task_boot_mappings(artifact, length.div_ceil(PAGE_SIZE), table, pages)?;
+        let guest = self.build_guest(
+            0,
+            kernel,
+            handoff,
+            layout,
+            KernelDevices::DEVICE_FREE,
+            Some(leaves),
+        )?;
+        match (decoded.application(), decoded.service()) {
+            (Some(a), None) => guest.attach_application_resources(a, container, task, true),
+            (None, Some(s)) => guest.attach_service_boot_resources(s, container, task),
+            _ => Err(KvmError::InvalidMapping),
+        }
+    }
+
     pub fn prepare_guest<const N: usize>(
         &self,
         vcpu_id: u32,
@@ -1696,17 +1857,7 @@ impl KvmSystem {
             executable,
             handoff,
             layout,
-            KernelDevices {
-                framebuffer: false,
-                local_apic: false,
-                gpu_queue: None,
-                block_queue: None,
-                block_configuration: None,
-                block_resume: None,
-                trapped_mmio: None,
-                cpus: 1,
-                service_shared: false,
-            },
+            KernelDevices::DEVICE_FREE,
         )
     }
 
@@ -1985,6 +2136,18 @@ impl KvmSystem {
         handoff: &[u8],
         layout: KvmLaunchLayout,
         devices: KernelDevices,
+    ) -> Result<PreparedKvmGuest<N>, KvmError> {
+        self.build_guest(vcpu_id, executable, handoff, layout, devices, None)
+    }
+
+    fn build_guest<const N: usize>(
+        &self,
+        vcpu_id: u32,
+        executable: &VerifiedExecutable<'_>,
+        handoff: &[u8],
+        layout: KvmLaunchLayout,
+        devices: KernelDevices,
+        task_leaves: Option<[Mapping; 2]>,
     ) -> Result<PreparedKvmGuest<N>, KvmError> {
         let map_framebuffer = devices.framebuffer;
         let local_apic = devices.local_apic;
@@ -2430,6 +2593,9 @@ impl KvmSystem {
                 )
                 .map_err(|_| KvmError::PageTable)?;
         }
+        for leaf in task_leaves.into_iter().flatten() {
+            tables.map(leaf).map_err(|_| KvmError::PageTable)?;
+        }
         let root = tables.root();
         let _ = tables.into_store();
         backend.vcpu.configure_long_mode_entry(
@@ -2456,6 +2622,8 @@ impl KvmSystem {
             trapped_mmio_retired: false,
             application_handoff: decoded.application(),
             application_staged: false,
+            service_boot_handoff: decoded.service(),
+            service_boot_staged: false,
             service_entry: [None; MAX_ISOLATED_SERVICES],
             service_root: [None; MAX_ISOLATED_SERVICES],
             service_instance: [None; MAX_ISOLATED_SERVICES],
@@ -2465,6 +2633,31 @@ impl KvmSystem {
             service_resource_live: [false; 2],
         })
     }
+}
+
+fn task_boot_mappings(
+    artifact: PhysAddr,
+    artifact_pages: u64,
+    table: PhysAddr,
+    table_pages: u64,
+) -> Result<[Mapping; 2], KvmError> {
+    let identity = |address: PhysAddr, pages, permissions| {
+        Mapping::new(
+            VirtAddr::new(address.get()).map_err(|_| KvmError::InvalidMapping)?,
+            address,
+            pages,
+            permissions,
+        )
+        .map_err(|_| KvmError::InvalidMapping)
+    };
+    Ok([
+        identity(
+            artifact,
+            artifact_pages,
+            PagePermissions::KERNEL_SHARED_READ,
+        )?,
+        identity(table, table_pages, PagePermissions::KERNEL_LOW_READ_WRITE)?,
+    ])
 }
 
 fn zero_kvm_range<const N: usize>(
