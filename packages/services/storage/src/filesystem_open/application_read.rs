@@ -41,6 +41,7 @@ pub struct ApplicationFileRead<
     const E: usize,
 > {
     recipient: ApplicationFileRecipient<'a, F, D>,
+    pub(super) mount_generation: u64,
     authorities: &'a RefCell<StorageAuthorityTable<A>>,
     opened: StorageHandle,
     owner: StoragePrincipal,
@@ -67,15 +68,19 @@ impl<const N: usize> FilesystemOpenBroker<N> {
         snapshot: &'a FileState<E>,
         backing: &'a mut B,
     ) -> Result<ApplicationFileRead<'a, F, B, D, A, E>, ApplicationFileReadError<B::Error>> {
-        if !self.opened.iter().flatten().any(|r| {
-            r.owner == owner
-                && r.state == FilesystemOpenState::Active(opened)
-                && r.volume == snapshot.object().volume()
-        }) {
-            return Err(ApplicationFileReadError::Denied);
-        }
+        let record = self
+            .opened
+            .iter()
+            .flatten()
+            .find(|r| {
+                r.owner == owner
+                    && r.state == FilesystemOpenState::Active(opened)
+                    && r.volume == snapshot.object().volume()
+            })
+            .ok_or(ApplicationFileReadError::Denied)?;
         let source = *recipient.route.endpoint();
         let read = ApplicationFileRead {
+            mount_generation: record.mount_generation,
             recipient,
             authorities,
             opened,
@@ -153,6 +158,17 @@ impl<
         offset: u64,
         private: &mut [u8],
     ) -> Result<(), ApplicationFileReadError<B::Error>> {
+        self.with_staged_extent(source, offset, private, |_| ())
+    }
+
+    /// Keep admission, backend and storage authority borrowed through delivery.
+    pub(super) fn with_staged_extent<R>(
+        &mut self,
+        source: ApplicationMicrovmEndpoint,
+        offset: u64,
+        private: &mut [u8],
+        consume: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, ApplicationFileReadError<B::Error>> {
         if private.len() > MAX_APPLICATION_FILE_READ {
             return Err(ApplicationFileReadError::TooLarge);
         }
@@ -171,7 +187,7 @@ impl<
                     self.backing,
                 )
                 .map_err(ApplicationFileReadError::File)?;
-            Ok(())
+            Ok(consume(private))
         });
         if result.is_err() {
             private.fill(0);
