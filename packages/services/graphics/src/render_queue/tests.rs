@@ -206,7 +206,25 @@ fn revoke_after_submission_prevents_mutation_even_after_capability_slot_reuse() 
 }
 
 #[test]
-fn malformed_or_out_of_bounds_requests_and_wrong_operation_do_not_write() {
+fn unsupported_operation_returns_invalid_request_without_writing() {
+    // A complete, valid frame on a live target, with only the separately
+    // submitted operation outside the render endpoint's supported set.
+    check_rejected_calls(&[(9, &request().encode().unwrap())]);
+}
+
+#[test]
+fn malformed_or_out_of_bounds_requests_do_not_write() {
+    let valid = request().encode().unwrap();
+    let outside = wire::ReplaceOpaqueRequest { x: 3, ..request() }
+        .encode()
+        .unwrap();
+    check_rejected_calls(&[
+        (wire::OP_REPLACE_OPAQUE, &valid[..8]),
+        (wire::OP_REPLACE_OPAQUE, &outside),
+    ]);
+}
+
+fn check_rejected_calls(cases: &[(u32, &[u8])]) {
     let f = Fixture::new(993);
     let mut pixels = [7; 40];
     let mut page = [0; PAGE_SIZE as usize];
@@ -214,15 +232,7 @@ fn malformed_or_out_of_bounds_requests_and_wrong_operation_do_not_write() {
     client
         .initialize(&mut page, &f.projection, &f.caps)
         .unwrap();
-    let valid = request().encode().unwrap();
-    let outside = wire::ReplaceOpaqueRequest { x: 3, ..request() }
-        .encode()
-        .unwrap();
-    for (op, frame) in [
-        (wire::OP_REPLACE_OPAQUE, &valid[..8]),
-        (wire::OP_REPLACE_OPAQUE, &outside[..]),
-        (9, &valid[..]),
-    ] {
+    for &(op, frame) in cases {
         let call = client
             .submit(&mut page, &f.projection, &f.caps, op, frame)
             .unwrap();
