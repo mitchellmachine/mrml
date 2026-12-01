@@ -37,3 +37,5 @@ To reproduce the oracle, use indices `i=0..511` for each input, cast both vector
 Build `org.mrml.tool.graphics-projection` with Oracle 5 for Windows or Linux in release mode. Run `mrml-graphics-projection JOINER.onnx --joiner-logits ORIGINAL.f32le` and `mrml-graphics-projection MODEL.gguf --model-extents`. Run `mrml test org.mrml.library.model-cpu --target windows --release` or its Linux counterpart. The native library build uses `mrml build org.mrml.library.model-cpu --target native --release`. Remaining transcription work includes native feature extraction, the two-token prediction network and encoder parity across adjacent chunks with all 98 state pairs. [Streaming cache contract](ZIPFORMER_RATE_LAB.md)
 
 The complete SmolLM2 CPU graph now streams the pinned GGUF through this reader in the opt-in hosted diagnostic. [Memory, timing, oracle results and native admission boundary](SMOLLM2_STREAMED_CPU.md)
+
+The storage owner now stages bounded reads for one live application incarnation. [Broker checks, resident-page revocation and pending native scratch](../../storage/APPLICATION_FILE_READ.md)
