@@ -14,6 +14,9 @@ use mrml_tensor::{
     quant::dequantize_q8_0,
 };
 
+#[cfg(feature = "cuda")]
+mod hosted_cuda;
+
 const NAME: &str = "blk.0.ffn_gate.weight";
 const ROWS: usize = 2560;
 const COLS: usize = 960;
@@ -149,6 +152,18 @@ struct CpuTiming {
     execute_ns: [u128; 3],
 }
 
+fn tile_command<'a>(weights: &'a [u8], rows: usize, input: &'a [f32]) -> Result<Matvec<'a>> {
+    let matrix = Matrix::new(
+        Shape {
+            rows,
+            columns: COLS,
+        },
+        weights,
+    )
+    .map_err(|e| anyhow!("invalid gate tile: {e:?}"))?;
+    Matvec::new(matrix, input).map_err(|e| anyhow!("invalid activation: {e:?}"))
+}
+
 fn cpu_projection(weights: &[u8], input: &[f32], output: &mut [f32]) -> Result<CpuTiming> {
     let start = Instant::now();
     let mut timing = CpuTiming::default();
@@ -157,16 +172,7 @@ fn cpu_projection(weights: &[u8], input: &[f32], output: &mut [f32]) -> Result<C
     for (tile, rows) in TILES.into_iter().enumerate() {
         let end = first + rows;
         let prepare = Instant::now();
-        let matrix = Matrix::new(
-            Shape {
-                rows,
-                columns: COLS,
-            },
-            &weights[first * ROW_BYTES..end * ROW_BYTES],
-        )
-        .map_err(|e| anyhow!("invalid gate tile: {e:?}"))?;
-        let command =
-            Matvec::new(matrix, input).map_err(|e| anyhow!("invalid activation: {e:?}"))?;
+        let command = tile_command(&weights[first * ROW_BYTES..end * ROW_BYTES], rows, input)?;
         timing.prepare_ns[tile] = prepare.elapsed().as_nanos();
         let execute = Instant::now();
         let decision = selector
@@ -188,8 +194,15 @@ fn cpu_projection(weights: &[u8], input: &[f32], output: &mut [f32]) -> Result<C
 
 fn application_main() -> Result<()> {
     let args = command_arguments();
-    if args.len() != 2 {
-        bail!("usage: mrml-graphics-projection <exact-smollm2-360m-instruct-q8_0.gguf>");
+    let cuda = args.len() == 3 && args[2].as_str() == "--hosted-cuda";
+    if args.len() != 2 && !cuda {
+        bail!(
+            "usage: mrml-graphics-projection <exact-smollm2-360m-instruct-q8_0.gguf> [--hosted-cuda]"
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    if cuda {
+        bail!("--hosted-cuda requires the cuda build profile");
     }
     let weights = load_gate(&args[1])?;
     let input: [f32; COLS] =
@@ -217,6 +230,15 @@ fn application_main() -> Result<()> {
         median.prepare_ns,
         median.execute_ns
     );
+    #[cfg(feature = "cuda")]
+    if cuda {
+        let cpu_ns = core::array::from_fn(|tile| {
+            let mut costs = samples.map(|sample| sample.execute_ns[tile] as u64);
+            costs.sort_unstable();
+            costs[4]
+        });
+        hosted_cuda::check(&weights, &input, &oracle, cpu_ns)?;
+    }
     Ok(())
 }
 

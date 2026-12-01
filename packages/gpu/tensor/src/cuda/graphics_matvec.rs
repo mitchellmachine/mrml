@@ -20,6 +20,7 @@ pub struct HostedMatvec<'w> {
     buffers: Option<Buffers>,
     timing: GpuEstimate,
     lost: bool,
+    last_transfers_ns: Option<(u64, u64)>,
 }
 
 struct Buffers {
@@ -36,6 +37,7 @@ impl<'w> HostedMatvec<'w> {
             matrix,
             buffers: None,
             lost: false,
+            last_transfers_ns: None,
             timing: GpuEstimate {
                 shape: matrix.shape(),
                 queue_ns: None,
@@ -85,6 +87,16 @@ impl<'w> HostedMatvec<'w> {
             output,
         });
         Ok(())
+    }
+
+    /// Host wall times of activation upload and result readback, respectively,
+    /// from the last successful execution on this binding.
+    pub fn last_transfers_ns(&self) -> Option<(u64, u64)> {
+        if self.lost {
+            None
+        } else {
+            self.last_transfers_ns
+        }
     }
 
     fn accepts(&self, command: Matvec<'_>) -> bool {
@@ -144,7 +156,9 @@ impl<'w> HostedMatvec<'w> {
         let compute = elapsed(start);
         let start = Instant::now();
         buffers.output.copy_to_host(staging)?;
-        self.timing.transfer_ns = elapsed(start).checked_add(upload);
+        let readback = elapsed(start);
+        self.last_transfers_ns = Some((upload, readback));
+        self.timing.transfer_ns = readback.checked_add(upload);
         self.timing.compute_ns = Some(compute);
         self.timing.queue_ns = Some(queue);
         Ok(())
