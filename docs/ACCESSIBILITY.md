@@ -4,6 +4,8 @@
 currently implements a desktop, screen reader, speech recognizer, or Braille
 device stack.
 
+A disposable [accessible desktop](accessibility/DEVELOPMENT_DESKTOP.md) exercises keyboard, speech, Braille and text interaction on native WHP and KVM. The runbook gives the exact entry point, supported controls and evidence limits.
+
 > Accessibility belongs in the architecture, not on top of it.
 
 > **If MRML can expose meaningful structured interface state to a text-only AI,

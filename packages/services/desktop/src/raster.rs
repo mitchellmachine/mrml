@@ -16,6 +16,9 @@ pub fn row(desktop: &Desktop, echo: &[char], y: usize, pixels: &mut [u8; ROW_BYT
     ) else {
         return false;
     };
+    let occupied = desktop
+        .nodes()
+        .any(|node| matches!(node.control, Control::Terminal | Control::TaskManager));
     let mut count = [0; 10];
     let digits = decimal(desktop.diagnostics().keys_delivered, &mut count);
     let mut start = 0;
@@ -66,9 +69,11 @@ pub fn row(desktop: &Desktop, echo: &[char], y: usize, pixels: &mut [u8; ROW_BYT
                     || lit(x, y, 83, 39, digits.iter().copied().map(char::from))
             }
             Control::TaskManager => lit(x, y, 5, 16, "TASKS".chars()),
-            _ => false,
+            Control::CloseTerminal => lit(x, y, 70, 16, "X".chars()),
         });
-        if text {
+        let empty_workspace = !occupied
+            && (lit(x, y, 5, 19, "WORKSPACE".chars()) || lit(x, y, 5, 32, "SUPER ENTER".chars()));
+        if text || empty_workspace {
             rgb = [214, 234, 248];
         }
         if let Some(Point(cx, cy)) = desktop.cursor() {

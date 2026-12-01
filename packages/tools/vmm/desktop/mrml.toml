@@ -1,0 +1,81 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.tool.desktop-vmm"
+kind = "tool"
+name = "mrml-desktop-vmm"
+profile = "host-tool"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "bin"
+name = "mrml-desktop-vmm"
+
+[rust]
+crate_name = "mrml_desktop_vmm_action"
+crate_type = "none"
+source = "-"
+
+[[dependency]]
+alias = "mrml_compositor"
+compile_name = "mrml-compositor"
+package = "org.mrml.service.compositor"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+provider_profile = "core"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_desktop"
+compile_name = "mrml-desktop"
+package = "org.mrml.service.desktop"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_kernel"
+compile_name = "mrml-kernel"
+package = "org.mrml.system.kernel"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_kvm"
+compile_name = "mrml-kvm"
+package = "org.mrml.system.vmm-kvm"
+scope = "compile"
+targets = ["LINUX"]
+
+[[dependency]]
+alias = "mrml_whp"
+compile_name = "mrml-whp"
+package = "org.mrml.system.vmm-whp"
+scope = "compile"
+targets = ["WINDOWS"]
+
+[[binary]]
+crate_name = "mrml_desktop_vmm"
+output = "mrml-desktop-vmm"
+self_extern = false
+source = "packages/tools/vmm/desktop/src/main.rs"
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]

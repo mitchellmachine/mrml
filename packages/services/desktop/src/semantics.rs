@@ -42,7 +42,7 @@ impl Control {
             Self::OpenTerminal => "Open terminal",
             Self::TaskManagerButton => "Task manager",
             Self::TaskManager => "MicroVM task manager",
-            Self::Terminal => "Terminal",
+            Self::Terminal => "CLISHELL",
             Self::CloseTerminal => "Close terminal",
             Self::Diagnostics => "Diagnostics",
         }
@@ -77,6 +77,12 @@ impl Desktop {
             if let Some(shell) = shell {
                 let (sequence, history) = shell.public_history();
                 bytes[19] = history.len() as u8;
+                if history
+                    .last()
+                    .is_some_and(|line| *line != PublicLine::Private)
+                {
+                    bytes[36] = shell.output().len() as u8;
+                }
                 bytes[20..28].copy_from_slice(&sequence.to_le_bytes());
                 for (to, line) in bytes[13..19].iter_mut().zip(history) {
                     *to = *line as u8;
@@ -112,7 +118,7 @@ impl Snapshot {
         if bytes[0] != 1
             || !(6..=MAX_NODES).contains(&count)
             || len > 6
-            || bytes[36..].iter().any(|&b| b != 0)
+            || bytes[37..].iter().any(|&b| b != 0)
             || !(1..=3).contains(&bytes[3])
         {
             return None;
@@ -129,7 +135,13 @@ impl Snapshot {
             return None;
         }
         let view = Self(bytes);
-        if ids.contains(&7) != (view.instance() != 0)
+        let public_column = view
+            .history()
+            .next_back()
+            .filter(|line| *line != PublicLine::Private)
+            .map_or(0, |line| line.text().len());
+        if usize::from(bytes[36]) != public_column
+            || ids.contains(&7) != (view.instance() != 0)
             || len != view.sequence().min(6) as usize
             || (len != 0 && view.instance() == 0)
         {
@@ -148,6 +160,18 @@ impl Snapshot {
     }
     pub fn selected(&self, control: Control) -> bool {
         control == Control::Workspace(self.0[3])
+    }
+    pub fn output_cursor(&self) -> Option<(u64, u8)> {
+        (self.0[36] != 0).then_some((self.sequence(), self.0[36]))
+    }
+    pub fn value(&self, control: Control) -> &'static str {
+        match control {
+            Control::Terminal => self.history().next_back().map_or("Empty", PublicLine::text),
+            Control::TaskManager => "Task list unavailable",
+            Control::Diagnostics => "Desktop microVM, CPU renderer",
+            Control::Workspace(_) if self.selected(control) => "Current workspace",
+            _ => "",
+        }
     }
     pub fn instance(&self) -> u64 {
         u64::from_le_bytes(self.0[28..36].try_into().unwrap())
@@ -202,6 +226,32 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn corrupt_event_batches_publish_no_partial_announcements() {
+        let desktop = super::Desktop::new(480, 280).unwrap();
+        let mut reader = super::Reader::default();
+        let batch = super::event_batch(&mut reader, desktop.public_snapshot(None), 1);
+        let mut emitted = 0;
+        assert_eq!(super::read_events(&batch, 1, |_| emitted += 1), Some(true));
+        assert_eq!(emitted, 1);
+        for (i, value) in [(0, 0), (4, 2), (5, 8), (6, 3), (7, 0), (19, 1)] {
+            let mut bad = batch;
+            bad[i] = value;
+            assert_eq!(
+                super::read_events(&bad, 1, |_| panic!("partial publication")),
+                None
+            );
+        }
+        let mut bad = batch;
+        bad[5] = 2;
+        bad[8] = 3;
+        bad[9] = 255;
+        assert_eq!(
+            super::read_events(&bad, 1, |_| panic!("partial publication")),
+            None
+        );
+    }
+
     use super::*;
     use crate::Key;
 
@@ -252,6 +302,7 @@ mod tests {
             assert_eq!(e, Announcement::Line(PublicLine::Private));
         });
         assert_eq!(events, 1);
+        assert_eq!(changed.output_cursor(), None);
         reader.update(changed, |_| panic!("duplicate event"));
         for _ in 0..8 {
             for c in "status".chars() {
@@ -261,6 +312,7 @@ mod tests {
         }
         let changed = desktop.public_snapshot(Some(&shell));
         assert_eq!(changed.sequence(), 9);
+        assert_eq!(changed.output_cursor(), Some((9, 11)));
         assert_eq!(changed.history().count(), 6);
         reader.update(changed, |e| {
             events += 1;

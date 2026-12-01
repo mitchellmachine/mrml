@@ -71,6 +71,17 @@ self_extern = true
 source = "packages/services/desktop/src/boot_probe.rs"
 targets = ["MRML_NATIVE"]
 
+[[artifact]]
+kind = "bin"
+name = "mrml-accessible-desktop-guest"
+
+[[binary]]
+crate_name = "mrml_accessible_desktop_guest"
+output = "mrml-accessible-desktop-guest"
+self_extern = true
+source = "packages/services/desktop/src/accessible_guest.rs"
+targets = ["MRML_NATIVE"]
+
 [[target_triple]]
 target = "MRML_NATIVE"
 triple = "x86_64-unknown-uefi"
