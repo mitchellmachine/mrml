@@ -85,6 +85,13 @@ package = "org.mrml.library.storage.fat32"
 scope = "compile"
 test_only = true
 
+[[dependency]]
+alias = "mrml_model_cpu"
+compile_name = "mrml-model-cpu"
+package = "org.mrml.library.model-cpu"
+scope = "compile"
+test_only = true
+
 [[projected_build]]
 targets = ["UEFI"]
 

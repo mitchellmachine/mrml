@@ -122,6 +122,7 @@ pub use filesystem_mount::{
     FILESYSTEM_BOOT_SECTOR_BYTES, FilesystemBootSectorError, FilesystemBootSectorReader,
 };
 pub use filesystem_open::{
+    ApplicationFileRead, ApplicationFileReadError, ApplicationFileRecipient, MAX_APPLICATION_FILE_READ,
     AuthenticatedFilesystemLookup, FilesystemOpenBroker, FilesystemOpenError, FilesystemOpenKind,
     FilesystemOpenReservation,
 };

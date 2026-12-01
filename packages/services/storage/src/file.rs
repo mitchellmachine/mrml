@@ -660,7 +660,7 @@ fn complete_digest(input: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         CowMetadataWrite, StorageTransaction, StorageTransactionId, Superblock, VolumeHeader,
@@ -688,7 +688,7 @@ mod tests {
         digest.finalize()
     }
 
-    struct Backend {
+    pub(crate) struct Backend {
         bytes: [u8; 40 * BLOCK_SIZE],
         calls: usize,
         staged: usize,
@@ -880,7 +880,7 @@ mod tests {
         }
     }
 
-    fn state() -> (FileState<3>, Backend) {
+    pub(crate) fn state() -> (FileState<3>, Backend) {
         let mut backend = Backend {
             bytes: [0; 40 * BLOCK_SIZE],
             calls: 0,

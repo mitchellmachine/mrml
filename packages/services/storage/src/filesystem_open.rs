@@ -1,3 +1,11 @@
+mod application_read;
+#[cfg(test)]
+mod application_read_tests;
+pub use application_read::{
+    ApplicationFileRead, ApplicationFileReadError, ApplicationFileRecipient,
+    MAX_APPLICATION_FILE_READ,
+};
+
 use crate::{
     StorageAuthorityError, StorageAuthorityReservation, StorageAuthorityTable, StorageHandle,
     StorageObjectId, StorageObjectKind, StoragePrincipal, StorageRights, VolumeId,
@@ -296,7 +304,7 @@ mod tests {
         StoragePrincipal::new(value).unwrap()
     }
 
-    fn lookup(
+    pub(super) fn lookup(
         volume: VolumeId,
         parent: StorageObjectId,
         child: StorageObjectId,
