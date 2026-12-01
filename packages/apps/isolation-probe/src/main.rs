@@ -10,7 +10,15 @@ use head::matches as check_fixture;
 mod joiner;
 #[cfg(feature = "zipformer-joiner")]
 use joiner::matches as check_fixture;
-#[cfg(not(any(feature = "smollm-head", feature = "zipformer-joiner")))]
+#[cfg(feature = "reader-scratch")]
+mod scratch;
+#[cfg(feature = "reader-scratch")]
+use scratch::check as check_fixture;
+#[cfg(not(any(
+    feature = "smollm-head",
+    feature = "zipformer-joiner",
+    feature = "reader-scratch"
+)))]
 extern "sysv64" fn check_fixture() -> bool {
     true
 }
@@ -18,6 +26,10 @@ extern "sysv64" fn check_fixture() -> bool {
 // This image is an ordinary application payload, not a service and not a UEFI
 // loader. Its PE entry uses only the MRML task syscall boundary. Operation 3
 // requests termination; no metadata or image byte grants the operation.
+#[cfg(feature = "reader-scratch")]
+const WORKSPACE_BYTES: usize = core::mem::size_of::<scratch::Workspace>();
+#[cfg(not(feature = "reader-scratch"))]
+const WORKSPACE_BYTES: usize = 0;
 global_asm!(
     r#"
         .section .text$a,"xr"
@@ -32,8 +44,14 @@ global_asm!(
         pop rdi
         cmp rax, rdi
         jne .Ltrap
-        .if {head}
+        .if {check_enabled}
         and rsp, -16
+        .if {scratch}
+        // The single application entry exclusively lends the zero-fill image
+        // region to Rust for this call. No stack-sized workspace temporary.
+        lea rdi, [rip + .Lreader_workspace]
+        mov rsi, rsp
+        .endif
         call {check}
         test al, al
         jz .Ltrap
@@ -52,7 +70,15 @@ global_asm!(
         .balign 8
     .Labsolute_entry:
         .quad efi_main
-    "#, head = const cfg!(any(feature = "smollm-head", feature = "zipformer-joiner")) as u8, check = sym check_fixture
+        .if {scratch}
+        .section .bss,"bw"
+        .balign 4096
+    .Lreader_workspace:
+        .zero {workspace_bytes}
+        .endif
+    "#, check_enabled = const cfg!(any(feature = "smollm-head", feature = "zipformer-joiner", feature = "reader-scratch")) as u8,
+    scratch = const cfg!(feature = "reader-scratch") as u8,
+    workspace_bytes = const WORKSPACE_BYTES, check = sym check_fixture
 );
 
 #[panic_handler]
