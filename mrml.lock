@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 290
+compile_edges = 294
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 237
+package_edges = 241
 system_release_edges = 3
 
 [[package]]
@@ -1138,6 +1138,19 @@ isolation_supported = ["native-process"]
 compile_dependencies = ["org.mrml.interface.security.detached-signing", "org.mrml.library.crypto", "org.mrml.library.error", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.ssh", "org.mrml.library.terminal-style"]
 
 static_runtime = ["org.mrml.library.crypto", "org.mrml.library.error", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.ssh", "org.mrml.library.terminal-style"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.tool.graphics-projection"
+path = "packages/tools/graphics-projection"
+isolation_default = "native-process"
+isolation_minimum = "native-process"
+isolation_maximum = "native-process"
+isolation_supported = ["native-process"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.service.graphics"]
+
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.service.graphics"]
 boot_bound = []
 system_release_bound = []
 
