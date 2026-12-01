@@ -463,6 +463,9 @@ pub struct KvmSystem {
     cpuid: KvmCpuidSet,
 }
 
+mod private_image;
+pub use private_image::PrivateKvmImage;
+
 impl KvmSystem {
     /// Prepares one x86 bootstrap processor at the architectural reset vector.
     /// The caller supplies an exact, page-aligned firmware image which is mapped

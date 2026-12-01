@@ -13,5 +13,5 @@ pub use native::{
     FirmwareFirstStop, FirmwareProbeLayout, KvmGuestMemory, KvmLaunchLayout, KvmLoadedHandoff, KvmLoadedImage,
     KvmPageTableStore, KvmPageWalk, KvmPeerPageError, KvmPeerPagePrepareFailure,
     KvmServiceEraser, KvmSystem, KvmVcpuSnapshot, PreparedKvmFirmware, PreparedKvmGuest,
-    PreparedKvmPeerPage, map_loaded_handoff, map_loaded_pe,
+    PreparedKvmPeerPage, PrivateKvmImage, map_loaded_handoff, map_loaded_pe,
 };
