@@ -7,7 +7,31 @@ const UNKNOWN: [char; 15] = [
     'U', 'N', 'K', 'N', 'O', 'W', 'N', ' ', 'C', 'O', 'M', 'M', 'A', 'N', 'D',
 ];
 
+/// Only messages generated from this closed vocabulary may cross the
+/// ordinary reader boundary. A private command, argument or prompt cannot
+/// enter the buffer, including through echo or an unknown command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PublicLine {
+    Ready = 1,
+    Help = 2,
+    Private = 3,
+}
+
+impl PublicLine {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Ready => "Shell ready",
+            Self::Help => "Commands: status, help, echo",
+            Self::Private => "Private output",
+        }
+    }
+}
+
 pub struct CliShell {
+    history: [PublicLine; 6],
+    retained: usize,
+    sequence: u64,
     input: [char; LIMIT],
     input_len: usize,
     output: [char; LIMIT],
@@ -23,6 +47,9 @@ impl Default for CliShell {
 impl CliShell {
     pub const fn new() -> Self {
         Self {
+            history: [PublicLine::Private; 6],
+            retained: 0,
+            sequence: 0,
             input: [' '; LIMIT],
             input_len: 0,
             output: [' '; LIMIT],
@@ -38,6 +65,11 @@ impl CliShell {
     /// Most recent command output, without the implicit line break.
     pub fn output(&self) -> &[char] {
         &self.output[..self.output_len]
+    }
+
+    /// Oldest to newest. The cursor refers only to the public review line.
+    pub fn public_history(&self) -> (u64, &[PublicLine]) {
+        (self.sequence, &self.history[..self.retained])
     }
 
     pub fn key(&mut self, key: Key) {
@@ -59,6 +91,7 @@ impl CliShell {
         let line = &self.input[..self.input_len];
         self.output.fill(' ');
         self.output_len = 0;
+        let mut public = PublicLine::Private;
         if let Some(start) = line.iter().position(|&ch| ch != ' ') {
             let line = &line[start..];
             let end = line.iter().position(|&ch| ch == ' ').unwrap_or(line.len());
@@ -68,7 +101,21 @@ impl CliShell {
                     .iter()
                     .map(char::to_ascii_lowercase)
                     .eq(['e', 'c', 'h', 'o']);
-            let result = if echo {
+            public = if rest.is_empty() && command.iter().copied().eq("status".chars()) {
+                PublicLine::Ready
+            } else if rest.is_empty() && command.iter().copied().eq("help".chars()) {
+                PublicLine::Help
+            } else {
+                PublicLine::Private
+            };
+            let mut built_in = [' '; LIMIT];
+            let result = if public != PublicLine::Private {
+                let text = public.text();
+                for (dest, byte) in built_in.iter_mut().zip(text.bytes()) {
+                    *dest = char::from(byte);
+                }
+                &built_in[..text.len()]
+            } else if echo {
                 // There are no expansions, escapes, flags, operators, or external
                 // commands: the remainder of the line is just printable text.
                 let first = rest.iter().position(|&ch| ch != ' ').unwrap_or(rest.len());
@@ -79,6 +126,13 @@ impl CliShell {
             self.output_len = result.len();
             self.output[..self.output_len].copy_from_slice(result);
         }
+        if self.retained == self.history.len() {
+            self.history.rotate_left(1);
+        } else {
+            self.retained += 1;
+        }
+        self.history[self.retained - 1] = public;
+        self.sequence = self.sequence.saturating_add(1);
         self.input.fill(' ');
         self.input_len = 0;
     }

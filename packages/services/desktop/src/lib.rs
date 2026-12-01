@@ -41,6 +41,8 @@ pub enum Event {
     TouchUp(u32, Point),
     TouchCancel(u32),
     Tab,
+    Previous,
+    Workspace(u8),
     ActivateFocused,
     Enter,
     SuperEnter,
@@ -327,6 +329,21 @@ impl Desktop {
                     .and_then(|(_, target)| target)
                     .filter(|&target| self.hit(point) == Some(target));
             }
+            Event::Workspace(number) => action = Some(Control::Workspace(number)),
+            Event::Previous => {
+                let mut previous = None;
+                for node in self.nodes() {
+                    if node.focused {
+                        break;
+                    }
+                    previous = Some(node.control);
+                }
+                if let Some(node) =
+                    previous.or_else(|| self.nodes().last().map(|node| node.control))
+                {
+                    self.focus = node;
+                }
+            }
             Event::Tab => {
                 let mut nodes = self.nodes();
                 let first = nodes.next().map(|n| n.control);
@@ -367,6 +384,7 @@ impl Desktop {
 pub mod boot_frame;
 pub mod raster;
 pub mod seat;
+pub mod semantics;
 pub mod tasks;
 
 #[cfg(test)]

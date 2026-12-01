@@ -4,7 +4,7 @@
 //! Bounded terminal display and echo-only shell.
 
 mod clishell;
-pub use clishell::CliShell;
+pub use clishell::{CliShell, PublicLine};
 
 const COLUMNS: usize = 48;
 const ROWS: usize = 6;
