@@ -572,6 +572,13 @@ fn append_materialized_archive_member(
         .len()
         .checked_add(bytes.len())
         .ok_or_else(|| anyhow!("thin archive member size overflow"))?;
+    let record_size = 60usize
+        .checked_add(stored_size)
+        .and_then(|size| size.checked_add(stored_size & 1))
+        .ok_or_else(|| anyhow!("thin archive materialization size overflow"))?;
+    if checked_materialized_archive_size(archive.len(), record_size).is_none() {
+        return Err(anyhow!("thin archive materialization exceeds 64 MiB"));
+    }
     let mut header = [b' '; 60];
     header[..3].copy_from_slice(b"#1/");
     write_archive_decimal(&mut header[3..16], name.len())?;
@@ -588,6 +595,12 @@ fn append_materialized_archive_member(
             .map_err(|_| anyhow!("thin archive materialization exceeds 64 MiB"))?;
     }
     Ok(())
+}
+
+fn checked_materialized_archive_size(current: usize, record: usize) -> Option<usize> {
+    current
+        .checked_add(record)
+        .filter(|size| *size <= MAX_ARCHIVE_BYTES)
 }
 
 fn write_archive_decimal(field: &mut [u8], mut value: usize) -> Result<()> {
@@ -3460,6 +3473,18 @@ mod tests {
         assert_eq!(decoded.members()[0].name, "objects/helper.o");
         assert_eq!(decoded.members()[0].bytes, b"object");
         assert!(!decoded.members()[0].external);
+    }
+
+    #[test]
+    fn accounts_for_thin_member_headers_names_and_alignment() {
+        assert_eq!(
+            checked_materialized_archive_size(8, 60 + 1 + 4 + 1),
+            Some(74)
+        );
+        assert_eq!(
+            checked_materialized_archive_size(MAX_ARCHIVE_BYTES - 66, 66),
+            Some(MAX_ARCHIVE_BYTES)
+        );
     }
 
     #[test]
