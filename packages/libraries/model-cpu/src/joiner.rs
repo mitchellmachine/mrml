@@ -60,6 +60,31 @@ impl From<Error> for JoinerError {
     }
 }
 
+pub(crate) struct OperatorWorkspace {
+    active: [f32; INPUTS],
+    sums: [i32; OUTPUTS],
+    row: [u8; OUTPUTS],
+    bias: [u8; OUTPUTS * 4],
+}
+
+impl OperatorWorkspace {
+    pub(crate) const fn zeroed() -> Self {
+        Self {
+            active: [0.0; INPUTS],
+            sums: [0; OUTPUTS],
+            row: [0; OUTPUTS],
+            bias: [0; OUTPUTS * 4],
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active.fill(0.0);
+        self.sums.fill(0);
+        self.row.fill(0);
+        self.bias.fill(0);
+    }
+}
+
 /// Output is returned only after the complete graph succeeds. The original
 /// [512,500] signed weight initializer is consumed one row at a time.
 pub fn evaluate<S: Backing>(
@@ -67,12 +92,24 @@ pub fn evaluate<S: Backing>(
     encoder: &[f32; INPUTS],
     decoder: &[f32; INPUTS],
 ) -> Result<[f32; OUTPUTS], JoinerError> {
+    let mut work = OperatorWorkspace::zeroed();
+    let mut output = [0.0; OUTPUTS];
+    evaluate_into(reader, |i| (encoder[i], decoder[i]), &mut work, &mut output)?;
+    Ok(output)
+}
+
+pub(crate) fn evaluate_into<S: Backing>(
+    reader: &mut Reader<'_, S>,
+    input: impl Fn(usize) -> (f32, f32),
+    work: &mut OperatorWorkspace,
+    output: &mut [f32; OUTPUTS],
+) -> Result<(), JoinerError> {
     if reader.identity() != MODEL {
         return Err(JoinerError::Model);
     }
-    let mut active = [0.0; INPUTS];
     let (mut lo, mut hi) = (0.0f32, 0.0f32);
-    for ((value, &enc), &dec) in active.iter_mut().zip(encoder).zip(decoder) {
+    for (i, value) in work.active.iter_mut().enumerate() {
+        let (enc, dec) = input(i);
         if !enc.is_finite() || !dec.is_finite() {
             return Err(JoinerError::Input);
         }
@@ -90,20 +127,20 @@ pub fn evaluate<S: Backing>(
     let multiplier = step * f32::from_le_bytes(scalar);
     let mut weight_zero = [0];
     reader.read_exact(ZERO, &mut weight_zero)?;
-    let mut sums = [0i32; OUTPUTS];
-    let mut row = [0u8; OUTPUTS];
-    for (i, x) in active.into_iter().enumerate() {
+    work.sums.fill(0);
+    for (i, &x) in work.active.iter().enumerate() {
         let q = (nearest_even(x / step) + zero).clamp(0, 255) - zero;
-        reader.read_exact(WEIGHTS + (i * OUTPUTS) as u64, &mut row)?;
-        for (sum, &weight) in sums.iter_mut().zip(&row) {
+        reader.read_exact(WEIGHTS + (i * OUTPUTS) as u64, &mut work.row)?;
+        for (sum, &weight) in work.sums.iter_mut().zip(&work.row) {
             *sum += q * (i32::from(weight as i8) - i32::from(weight_zero[0] as i8));
         }
     }
-    let mut bias = [0u8; OUTPUTS * 4];
-    reader.read_exact(BIAS, &mut bias)?;
-    Ok(core::array::from_fn(|i| {
-        sums[i] as f32 * multiplier + f32::from_le_bytes(bias[i * 4..i * 4 + 4].try_into().unwrap())
-    }))
+    reader.read_exact(BIAS, &mut work.bias)?;
+    for (i, value) in output.iter_mut().enumerate() {
+        *value = work.sums[i] as f32 * multiplier
+            + f32::from_le_bytes(work.bias[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
