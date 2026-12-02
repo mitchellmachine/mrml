@@ -332,6 +332,9 @@ impl<'source> SourceTraitDeclarationTable<'source> {
             {
                 return Err(SourceTraitDeclarationError::ShadowedCoreMarkerImport(span));
             }
+            if !alias.binds_name() {
+                continue;
+            }
             let binding = match module.import_targets(index).type_binding {
                 Some(crate::parser::TypeBinding::SizedMarker) => SourceTraitImport::SizedMarker,
                 Some(crate::parser::TypeBinding::Declaration(target)) => {
@@ -1391,7 +1394,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 Some(Item::TypeAlias(alias)) => {
                     (alias.name, alias.name_span, declaration, alias.target.span)
                 }
-                Some(Item::UseAlias(alias)) => {
+                Some(Item::UseAlias(alias)) if alias.binds_name() => {
                     let Some(binding) = module.import_targets(item_index).type_binding else {
                         continue;
                     };

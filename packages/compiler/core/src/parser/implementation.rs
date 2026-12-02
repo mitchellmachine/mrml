@@ -1587,6 +1587,10 @@ pub struct UseAlias<'source> {
 }
 
 impl UseAlias<'_> {
+    pub(crate) fn binds_name(&self) -> bool {
+        self.name != "_"
+    }
+
     pub(crate) fn relative_sized_core_root(&self) -> Option<Span> {
         match self.external {
             Some(ExternalUse::SizedMarker { relative_root }) => relative_root,
@@ -2448,7 +2452,9 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             .iter()
             .zip(self.import_targets.iter().copied())
             .find_map(|(item, targets)| match item {
-                Some(Item::UseAlias(alias)) if alias.name == name => target(targets),
+                Some(Item::UseAlias(alias)) if alias.binds_name() && alias.name == name => {
+                    target(targets)
+                }
                 _ => None,
             })
     }
@@ -2690,7 +2696,9 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         // Retain the unresolved path for missing-target and cycle diagnostics.
         for _ in 0..=self.item_count {
             let Some(target) = self.items().iter().flatten().find_map(|item| match item {
-                Item::UseAlias(alias) if alias.name == name => Some(alias.target),
+                Item::UseAlias(alias) if alias.binds_name() && alias.name == name => {
+                    Some(alias.target)
+                }
                 _ => None,
             }) else {
                 return Some(name);
@@ -2861,7 +2869,7 @@ impl ParseErrorKind {
                 "explicit discriminants in an enum with payloads require an integer representation",
             ),
             Self::InvalidEnumDiscriminant => Some(
-                "expected an integer literal that fits the enum representation and uses its suffix if present",
+                "expected a discriminant literal compatible with the enum's integer representation",
             ),
             Self::InvalidEnumDiscriminantExpression => Some(
                 "expected a closed integer constant expression that fits the enum representation",
@@ -4847,7 +4855,10 @@ impl<'source> Parser<'source> {
             });
         }
         let name = self.named_identifier()?;
-        if name.text == "core" && self.take_text("::")?.is_some() {
+        if name.text == "core"
+            && self.take_text("::")?.is_some()
+            && !self.peek()?.is_some_and(|token| token.text == "<")
+        {
             return self.core_sized_trait_reference(name.span.start, SizedMarkerPath::RelativeCore);
         }
         Ok(name)
@@ -5179,7 +5190,11 @@ impl<'source> Parser<'source> {
     > {
         let mut arguments = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
         let mut count = 0usize;
+        let separator = self.take_text("::")?;
         if self.take_text("<")?.is_none() {
+            if let Some(separator) = separator {
+                return Err(self.error(ParseErrorKind::UnsupportedTraitPath, Some(separator)));
+            }
             return Ok((arguments, count, false));
         }
         loop {
@@ -7393,7 +7408,7 @@ impl<'source> Parser<'source> {
         maximum: u128,
     ) -> Result<u128, ParseError> {
         use crate::expression::IntegerAssociatedConstant;
-        use crate::{ExprKind, IntegerType, UnaryOperator};
+        use crate::{CastType, ExprKind, IntegerType, UnaryOperator};
 
         if matches!(representation, IntegerType::Isize | IntegerType::Usize) {
             return self.enum_literal_discriminant(representation, zero, maximum);
@@ -7420,6 +7435,7 @@ impl<'source> Parser<'source> {
             span: absolute(relative),
         };
         let expression = crate::ExpressionParser::<MAX_ENUM_DISCRIMINANT_NODES>::new(text)
+            .without_block_bindings()
             .parse()
             .map_err(|error| invalid(error.span))?;
         for node in expression.nodes().iter().flatten() {
@@ -7435,7 +7451,20 @@ impl<'source> Parser<'source> {
                         )
                 }
                 ExprKind::Unary { operator: UnaryOperator::Negate | UnaryOperator::Not, .. }
-                | ExprKind::Binary { .. } => true,
+                | ExprKind::Binary { .. }
+                | ExprKind::InlineConst { .. } => true,
+                ExprKind::Cast {
+                    operand,
+                    target: CastType::Integer(target),
+                } => {
+                    !matches!(target, IntegerType::Isize | IntegerType::Usize)
+                        && crate::semantics::expression_integer_type(
+                            &expression,
+                            operand,
+                            &crate::NoConstants,
+                        )
+                        .is_some()
+                }
                 _ => false,
             };
             if !supported {
@@ -7465,14 +7494,27 @@ impl<'source> Parser<'source> {
         }
         let token = self.take()?;
         let literal = token
-            .filter(|token| token.kind == TokenKind::Integer)
-            .and_then(|token| crate::expression::decode_integer(token).ok())
-            .filter(|literal| literal.suffix.is_none_or(|suffix| suffix == representation.name()))
+            .and_then(|token| match token.kind {
+                TokenKind::Integer => crate::expression::decode_integer(token)
+                    .ok()
+                    .filter(|literal| {
+                        literal
+                            .suffix
+                            .is_none_or(|suffix| suffix == representation.name())
+                    })
+                    .map(|literal| literal.value),
+                TokenKind::ByteCharacter if representation == crate::IntegerType::U8 => {
+                    crate::expression::decode_byte_character(token)
+                        .ok()
+                        .map(u128::from)
+                }
+                _ => None,
+            })
             .ok_or_else(|| self.error(ParseErrorKind::InvalidEnumDiscriminant, token))?;
         let value = if minus.is_some() {
-            zero.checked_sub(literal.value)
+            zero.checked_sub(literal)
         } else {
-            zero.checked_add(literal.value)
+            zero.checked_add(literal)
         };
         value
             .filter(|value| *value <= maximum)
@@ -7867,7 +7909,7 @@ impl<'source> Parser<'source> {
             _ => None,
         };
         let name = if self.take_text("as")?.is_some() {
-            self.named_identifier()?
+            self.value_identifier()?
         } else if external.is_some() {
             target
         } else {

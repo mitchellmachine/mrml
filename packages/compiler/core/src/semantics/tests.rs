@@ -2576,6 +2576,84 @@ mod tests {
     }
 
     #[test]
+    fn represented_enum_discriminants_accept_closed_inline_const() {
+        let module = Parser::new(concat!(
+            "#[repr(u8)] enum Count { Answer = const { 21 * 2 } } ",
+            "#[repr(i16)] enum Delta { Answer = const { -2i16 } + 44 } ",
+            "#[repr(u16)] enum Bits { Answer = const { u8::BITS } as u16 * 5 + 2 } ",
+            "const COUNT: i32 = Count::Answer as i32; ",
+            "const SIGNED: i32 = Delta::Answer as i32; ",
+            "const BITS: i32 = Bits::Answer as i32;",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 12, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        for name in ["COUNT", "SIGNED", "BITS"] {
+            assert_eq!(values.resolve(name), Some(42));
+        }
+
+        for invalid in [
+            "#[repr(u8)] enum Bad { A = const { 42u16 } }",
+            "#[repr(u8)] enum Bad { A = const { 255u8 + 1u8 } }",
+        ] {
+            let error = Parser::new(invalid).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(
+                error.kind,
+                crate::ParseErrorKind::InvalidEnumDiscriminantExpression
+            );
+        }
+    }
+
+    #[test]
+    fn u8_enum_discriminants_accept_byte_characters() {
+        let module = Parser::new(concat!(
+            "#[repr(u8)] enum Bytes { First = b')', Next, Last = b'\\xff' } ",
+            "const NEXT: u8 = Bytes::Next as u8; ",
+            "const LAST: u8 = Bytes::Last as u8;",
+        ))
+        .parse_module::<3, 1>()
+        .unwrap();
+        let values = analyze_constants::<2, 8, 3, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("NEXT"), Some(42));
+        assert_eq!(values.resolve("LAST"), Some(255));
+
+        const WRONG_TYPE: &str = "#[repr(i8)] enum Tag { Value = b'*' }";
+        let error = Parser::new(WRONG_TYPE).parse_module::<1, 1>().unwrap_err();
+        assert_eq!(error.kind, crate::ParseErrorKind::InvalidEnumDiscriminant);
+        assert_eq!(&WRONG_TYPE[error.span.start..error.span.end], "b'*'");
+    }
+
+    #[test]
+    fn represented_enum_discriminants_use_known_fixed_width_cast_operands() {
+        let module = Parser::new(concat!(
+            "#[repr(u8)] enum Count { Answer = 298u16 as u8 } ",
+            "#[repr(i16)] enum Delta { Answer = (-2i8) as i16 + 44 } ",
+            "#[repr(u16)] enum Bits { Answer = u8::BITS as u16 * 5 + 2 } ",
+            "const NARROW: i32 = Count::Answer as i32; ",
+            "const SIGNED: i32 = Delta::Answer as i32; ",
+            "const BITS: i32 = Bits::Answer as i32;",
+        ))
+        .parse_module::<6, 1>()
+        .unwrap();
+        let values = analyze_constants::<3, 12, 6, 1>(&module, TargetLayout::X86_64).unwrap();
+        for name in ["NARROW", "SIGNED", "BITS"] {
+            assert_eq!(values.resolve(name), Some(42));
+        }
+
+        for invalid in [
+            "#[repr(u8)] enum Bad { A = 42u8 as u16 }",
+            "#[repr(u8)] enum Bad { A = 298u8 as u8 }",
+            "#[repr(u8)] enum Bad { A = 42usize as u8 }",
+        ] {
+            let error = Parser::new(invalid).parse_module::<1, 1>().unwrap_err();
+            assert_eq!(
+                error.kind,
+                crate::ParseErrorKind::InvalidEnumDiscriminantExpression
+            );
+        }
+    }
+
+    #[test]
     fn layout_prelude_respects_the_value_namespace_in_module_initializers() {
         let module = Parser::new(concat!(
             "#![no_std] type size_of = u16; ",
@@ -3177,6 +3255,29 @@ mod tests {
             .unwrap();
         let error = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap_err();
         assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+    }
+
+    #[test]
+    fn declared_array_lengths_can_cast_fieldless_enum_variants() {
+        let source = concat!(
+            "#[repr(i8)] enum Delta { Offset = -2 } ",
+            "use self::Delta as Adjustment; ",
+            "type Data = [u8; (crate::Adjustment::Offset as i16 + 44) as usize]; ",
+            "const SIZE: usize = core::mem::size_of::<Data>();",
+        );
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let values = analyze_constants::<1, 24, 4, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("SIZE"), Some(42));
+
+        for invalid in [
+            source.replace("Adjustment::Offset", "Adjustment::Missing"),
+            source.replace("44) as usize", "44) as u32"),
+        ] {
+            let module = Parser::new(&invalid).parse_module::<4, 1>().unwrap();
+            let error =
+                analyze_constants::<1, 24, 4, 1>(&module, TargetLayout::X86_64).unwrap_err();
+            assert_eq!(error.kind, SemanticErrorKind::UnknownScalarTypeAliasTarget);
+        }
     }
 
     #[test]

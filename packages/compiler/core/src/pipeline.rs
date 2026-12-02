@@ -2664,6 +2664,31 @@ mod tests {
     }
 
     #[test]
+    fn trait_paths_accept_the_explicit_generic_separator() {
+        let source = concat!(
+            "trait Rule<T> { type Output; } trait Child: Rule::<u8> {} ",
+            "impl Rule::<u8> for u32 { type Output = u16; } impl Child for u32 {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where u32: Child + Rule::<u8, Output = u16> { 42 }",
+        );
+        let ordinary = source.replace("::<", "<");
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(source, "answer", format).unwrap().bytes(),
+                compile(&ordinary, "answer", format).unwrap().bytes(),
+            );
+        }
+        let invalid = source.replace("Rule::<u8, Output = u16>", "Rule::u8");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitPath),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&invalid[span.start..span.end], "::");
+    }
+
+    #[test]
     fn parenthesized_concrete_types_preserve_identity() {
         let source = concat!(
             "type Number = (u8); const VALUE: ((Number)) = 42; ",
@@ -2681,6 +2706,35 @@ mod tests {
             error.kind,
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedConstantType)
         );
+    }
+
+    #[test]
+    fn underscore_imports_validate_targets_without_binding_names() {
+        let imports = concat!(
+            "use self::Rule as _; use crate::Rule as _; ",
+            "use core::{primitive::u8 as _, mem::size_of as _, marker::Sized as _}; ",
+        );
+        let body = concat!(
+            "trait Rule {} impl Rule for u8 {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where u8: Rule { 42 }",
+        );
+        let source = [imports, body].concat();
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(&source, "answer", format).unwrap().bytes(),
+                compile(body, "answer", format).unwrap().bytes(),
+            );
+        }
+
+        let missing = source.replace("self::Rule as _", "self::Missing as _");
+        let error = compile(&missing, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&missing[span.start..span.end], "Missing");
     }
 
     #[test]
