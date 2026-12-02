@@ -56,3 +56,10 @@ output = "mrml-linux-ipc-baseline"
 self_extern = false
 source = "packages/tests/kernel-bench/src/linux_ipc/main.rs"
 targets = ["LINUX"]
+
+[[dependency]]
+alias = "mrml_graphics"
+compile_name = "mrml-graphics"
+package = "org.mrml.service.graphics"
+scope = "compile"
+targets = ["LINUX"]
