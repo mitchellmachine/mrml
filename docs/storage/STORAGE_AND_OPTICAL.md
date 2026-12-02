@@ -2879,6 +2879,25 @@ directory metadata. Its caller must prove exclusive partition access and
 validate the file extent, including absence of aliases. It is not exposed by
 the read-only FAT32 service.
 
+Storage can register a supervised FAT32 Mount reply against the selected parent
+directory. The launch receipt retains the exact filesystem and block bindings,
+volume, block session and association generation. Root lookup rechecks the
+parent capability and directory generation, both module bindings, both live
+microVM routes and their task-local SIGNAL capabilities. Unmount withdraws
+the local root before submission. Hosted tests exercise the kernel inbox,
+reply sequence, directory revocation and provider replacement.
+
+Live registration requires the placement owner to return a
+`SupervisedMountEndpoint` from `FilesystemProviderLaunchBackend::launch` with
+the original Storage and FAT32 task routes, owner tables and a dedicated
+bidirectional endpoint. READY and subsequent replies must come from the
+launched task on that endpoint. Each Mount or Unmount request and its reply
+occupy consecutive positions in the endpoint sequence. The installed FAT32
+entry still uses block-read transport. An existing-file write needs an
+authenticated association between the stable child and the provider open,
+a controller-issued exclusive sector grant for that medium and open, and
+a flush completion from the same medium.
+
 The polled xHCI controller engine validates MMIO and DMA ranges, initializes
 command/event rings, and addresses one direct USB 2 High-Speed or USB 3
 SuperSpeed device. It reads descriptors on endpoint zero, binds one
