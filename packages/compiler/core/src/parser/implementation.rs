@@ -1560,9 +1560,10 @@ impl<'source> ConstItem<'source> {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum UseScope {
+enum UseScope<'source> {
     Root,
     Local,
+    Enum(Token<'source>),
     Core { root: Span, absolute: bool },
     CoreMemory,
     CorePrimitive,
@@ -1583,6 +1584,7 @@ pub struct UseAlias<'source> {
     pub target_span: Span,
     pub name: &'source str,
     pub name_span: Span,
+    enum_owner: Option<Token<'source>>,
     external: Option<ExternalUse>,
 }
 
@@ -2626,6 +2628,7 @@ impl EnumVariantForm {
 struct ParsedEnumVariant<'source> {
     name: Token<'source>,
     value: u128,
+    computed_discriminant: bool,
     form: EnumVariantForm,
     payload_layout: Option<HostedEnumLayout>,
     explicit_discriminant: Option<Token<'source>>,
@@ -2810,6 +2813,10 @@ pub(crate) enum TypeBinding<'source> {
     Declaration(usize),
     Primitive(&'source str),
     SizedMarker,
+    EnumVariant {
+        declaration: usize,
+        source_import: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2862,6 +2869,19 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             Item::Const(constant) | Item::Static(constant) => constant.name == name,
             _ => false,
         })
+    }
+
+    pub(crate) fn binding_conflicts_with_value(&self, name: &str) -> bool {
+        if self.imported_enum_variant(name).is_some() {
+            return true;
+        }
+        let Some(name) = self.value_name(name) else {
+            return false;
+        };
+        matches!(self.value_item(name), Some(Item::Const(_) | Item::Static(_)))
+            || self.type_item(name).is_some_and(|(_, item)| {
+                matches!(item, Item::Struct(declaration) if declaration.has_value_constructor)
+            })
     }
 
     pub(crate) fn import_targets(&self, item_index: usize) -> ImportTargets<'source> {
@@ -2926,6 +2946,27 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         }
     }
 
+    pub(crate) fn imported_enum_variant(
+        &self,
+        path: &str,
+    ) -> Option<(&EnumDeclaration<'source>, &'source str)> {
+        let (name, _) = flat_type_name(path)?;
+        let TypeBinding::EnumVariant {
+            declaration,
+            source_import,
+        } = self.imported_target(name, |targets| targets.type_binding)?
+        else {
+            return None;
+        };
+        let Some(Item::Enum(declaration)) = &self.items[declaration] else {
+            return None;
+        };
+        let Some(Item::UseAlias(alias)) = &self.items[source_import] else {
+            return None;
+        };
+        Some((declaration, alias.target))
+    }
+
     pub(crate) fn imported_primitive(&self, name: &str) -> Option<&'source str> {
         self.imported_target(name, |targets| match targets.type_binding {
             Some(TypeBinding::Primitive(primitive)) => Some(primitive),
@@ -2963,6 +3004,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     fn shadows_prelude_value(&self, name: &str) -> bool {
         self.declares_value(name)
             || self.imported_target(name, |targets| targets.value).is_some()
+            || self.imported_enum_variant(name).is_some()
             || self.type_item(name).is_some_and(|(_, item)| {
                 matches!(item, Item::Struct(declaration) if declaration.has_value_constructor)
             })
@@ -2972,13 +3014,22 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         self.type_item("core").is_none()
             && self.imported_primitive("core").is_none()
             && !self.imported_sized_marker("core")
+            && self.imported_enum_variant("core").is_none()
     }
 
-    fn validate_public_imports(&self) -> Result<(), ParseError> {
+    fn validate_imports(&self) -> Result<(), ParseError> {
         for (index, item) in self.items().iter().enumerate() {
             let Some(Item::UseAlias(alias)) = item else {
                 continue;
             };
+            if let Some(owner) = alias.enum_owner
+                && !matches!(self.type_item(owner.text), Some((_, Item::Enum(_))))
+            {
+                return Err(ParseError {
+                    kind: ParseErrorKind::UnsupportedUsePath,
+                    span: owner.span,
+                });
+            }
             if !alias.public {
                 continue;
             }
@@ -3023,6 +3074,28 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     };
                     changed |= current != previous;
                     self.import_targets[index] = current;
+                    continue;
+                }
+                if let Some(owner) = alias.enum_owner {
+                    if previous.type_binding.is_none()
+                        && let Some((declaration, Item::Enum(enumeration))) =
+                            self.type_item(owner.text)
+                        && enumeration
+                            .variant_discriminant(alias.target)
+                            .is_some_and(|(_, _, form)| form == EnumVariantForm::Unit)
+                    {
+                        let public = alias.public && enumeration.public;
+                        self.import_targets[index] = ImportTargets {
+                            type_binding: Some(TypeBinding::EnumVariant {
+                                declaration,
+                                source_import: index,
+                            }),
+                            public_type: public,
+                            public_value: public,
+                            ..ImportTargets::default()
+                        };
+                        changed = true;
+                    }
                     continue;
                 }
                 let direct_type = self.declared_type_index(alias.target);
@@ -3084,6 +3157,9 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                                 targets.type_binding.filter(|_| targets.public_type)
                             }) == Some(resolved)
                     });
+                    if matches!(current.type_binding, Some(TypeBinding::EnumVariant { .. })) {
+                        current.public_value = current.public_type;
+                    }
                 }
                 changed |= current != previous;
                 self.import_targets[index] = current;
@@ -3115,13 +3191,18 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         if let Some(target) = self.imported_target(name, |targets| targets.value) {
             return Some(target);
         }
+        if self.imported_enum_variant(name).is_some() {
+            return None;
+        }
         if !self.imported_layout_names(name).is_empty() {
             return Some(name);
         }
         // Retain the unresolved path for missing-target and cycle diagnostics.
         for _ in 0..=self.item_count {
             let Some(target) = self.items().iter().flatten().find_map(|item| match item {
-                Item::UseAlias(alias) if alias.binds_name() && alias.name == name => {
+                Item::UseAlias(alias)
+                    if alias.enum_owner.is_none() && alias.binds_name() && alias.name == name =>
+                {
                     Some(alias.target)
                 }
                 _ => None,
@@ -7852,13 +7933,11 @@ impl<'source> Parser<'source> {
         representation: crate::IntegerType,
         zero: u128,
         maximum: u128,
-    ) -> Result<u128, ParseError> {
+    ) -> Result<(u128, bool), ParseError> {
         use crate::expression::IntegerAssociatedConstant;
         use crate::{CastType, ExprKind, IntegerType, UnaryOperator};
 
-        if matches!(representation, IntegerType::Isize | IntegerType::Usize) {
-            return self.enum_literal_discriminant(representation, zero, maximum);
-        }
+        let pointer_sized = matches!(representation, IntegerType::Isize | IntegerType::Usize);
         let (text, span) = self.initializer_until(
             &[TokenKind::Comma, TokenKind::CloseBrace],
             ParseErrorKind::ExpectedEnumVariantSeparator,
@@ -7870,10 +7949,12 @@ impl<'source> Parser<'source> {
         let mut literal = Self::new(text);
         let literal_value = literal.enum_literal_discriminant(representation, zero, maximum);
         if literal.peek()?.is_none() {
-            return literal_value.map_err(|error| ParseError {
-                span: absolute(error.span),
-                ..error
-            });
+            return literal_value
+                .map(|value| (value, false))
+                .map_err(|error| ParseError {
+                    span: absolute(error.span),
+                    ..error
+                });
         }
 
         let invalid = |relative: Span| ParseError {
@@ -7886,10 +7967,16 @@ impl<'source> Parser<'source> {
             .map_err(|error| invalid(error.span))?;
         for node in expression.nodes().iter().flatten() {
             let supported = match node.kind {
-                ExprKind::Integer(literal) => !matches!(literal.suffix, Some("isize" | "usize")),
+                ExprKind::Integer(literal) => {
+                    pointer_sized || !matches!(literal.suffix, Some("isize" | "usize"))
+                }
                 ExprKind::Bool(_) | ExprKind::Char(_) | ExprKind::ByteChar(_) => true,
-                ExprKind::IntegerAssociatedConstant { integer_type, constant } => {
-                    !matches!(integer_type, IntegerType::Isize | IntegerType::Usize)
+                ExprKind::IntegerAssociatedConstant {
+                    integer_type,
+                    constant,
+                } => {
+                    (pointer_sized
+                        || !matches!(integer_type, IntegerType::Isize | IntegerType::Usize))
                         && matches!(
                             constant,
                             IntegerAssociatedConstant::Minimum
@@ -7903,7 +7990,7 @@ impl<'source> Parser<'source> {
                 ExprKind::Cast {
                     target: CastType::Integer(target),
                     ..
-                } => !matches!(target, IntegerType::Isize | IntegerType::Usize),
+                } => pointer_sized || !matches!(target, IntegerType::Isize | IntegerType::Usize),
                 _ => false,
             };
             if !supported {
@@ -7918,7 +8005,9 @@ impl<'source> Parser<'source> {
             .map_err(|_| invalid_result)?;
         // The sign bit maps a signed integer's representation to the ordered discriminant.
         let value = bits ^ zero;
-        (value <= maximum).then_some(value).ok_or(invalid_result)
+        (value <= maximum)
+            .then_some((value, true))
+            .ok_or(invalid_result)
     }
 
     fn enum_literal_discriminant(
@@ -8053,19 +8142,23 @@ impl<'source> Parser<'source> {
             }
         }
         let explicit_discriminant = self.take_text("=")?;
-        let value = if explicit_discriminant.is_some() {
+        let (value, computed_discriminant) = if explicit_discriminant.is_some() {
             self.enum_discriminant(representation, zero, maximum)?
         } else if let Some(previous) = previous {
-            previous
+            let value = previous
                 .checked_add(1)
                 .filter(|value| *value <= maximum)
-                .ok_or_else(|| self.error(ParseErrorKind::EnumDiscriminantOverflow, Some(variant)))?
+                .ok_or_else(|| {
+                    self.error(ParseErrorKind::EnumDiscriminantOverflow, Some(variant))
+                })?;
+            (value, false)
         } else {
-            zero
+            (zero, false)
         };
         Ok(ParsedEnumVariant {
             name: variant,
             value,
+            computed_discriminant,
             form,
             payload_layout,
             explicit_discriminant,
@@ -8142,6 +8235,7 @@ impl<'source> Parser<'source> {
             let ParsedEnumVariant {
                 name: variant,
                 value,
+                computed_discriminant,
                 form,
                 payload_layout,
                 explicit_discriminant,
@@ -8208,7 +8302,11 @@ impl<'source> Parser<'source> {
                 } else {
                     value - zero
                 };
-                let required = (u128::BITS - magnitude.leading_zeros()) as u8 + u8::from(signed);
+                let required = if computed_discriminant {
+                    crate::TargetLayout::X86_64.pointer_bits()
+                } else {
+                    (u128::BITS - magnitude.leading_zeros()) as u8 + u8::from(signed)
+                };
                 if pointer_width_requirement.is_none_or(|(width, _)| required > width) {
                     pointer_width_requirement = Some((required, variant.span));
                 }
@@ -8350,7 +8448,7 @@ impl<'source> Parser<'source> {
     fn use_alias(
         &mut self,
         target: Token<'source>,
-        scope: UseScope,
+        scope: UseScope<'source>,
         public: bool,
     ) -> Result<UseAlias<'source>, ParseError> {
         let external = match scope {
@@ -8371,7 +8469,7 @@ impl<'source> Parser<'source> {
         };
         let name = if self.take_text("as")?.is_some() {
             self.value_identifier()?
-        } else if external.is_some() {
+        } else if external.is_some() || matches!(scope, UseScope::Enum(_)) {
             target
         } else {
             let expected_alias = self.peek()?;
@@ -8383,6 +8481,10 @@ impl<'source> Parser<'source> {
             target_span: target.span,
             name: name.text,
             name_span: name.span,
+            enum_owner: match scope {
+                UseScope::Enum(owner) => Some(owner),
+                _ => None,
+            },
             external,
         })
     }
@@ -8390,7 +8492,7 @@ impl<'source> Parser<'source> {
     fn use_tree<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         &mut self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
-        scope: UseScope,
+        scope: UseScope<'source>,
         group_depth: usize,
         public: bool,
     ) -> Result<(), ParseError> {
@@ -8422,6 +8524,15 @@ impl<'source> Parser<'source> {
                     absolute,
                 },
                 (false, "self" | "crate") => UseScope::Local,
+                (false, _)
+                    if self.peek()?.is_some_and(|token| token.kind == TokenKind::PathSeparator) =>
+                {
+                    let owner = root
+                        .value_identifier()
+                        .filter(|name| name.text != "_")
+                        .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, Some(root)))?;
+                    UseScope::Enum(owner)
+                }
                 _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(root))),
             };
             self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
@@ -8468,6 +8579,9 @@ impl<'source> Parser<'source> {
             .and_then(Token::value_identifier)
             .filter(|target| target.text != "_")
             .ok_or_else(|| self.error(kind, target))?;
+        if scope == UseScope::Local && self.take_text("::")?.is_some() {
+            return self.use_tree(module, UseScope::Enum(target), group_depth, public);
+        }
         let alias = self.use_alias(target, scope, public)?;
         module.items[module.item_count] = Some(Item::UseAlias(alias));
         module.item_count += 1;
@@ -8788,7 +8902,7 @@ impl<'source> Parser<'source> {
             module.item_count += 1;
         }
         module.resolve_import_targets();
-        module.validate_public_imports()?;
+        module.validate_imports()?;
         self.validate_named_sized_bounds(module)?;
         Ok(())
     }

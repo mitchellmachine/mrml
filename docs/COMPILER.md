@@ -118,7 +118,11 @@ at least one supported public binding. Cross-crate re-export metadata is
 outside this flat-module subset.
 Each import binds in the namespaces of its target. A type binding
 can share a name with a value binding, and duplicate definitions are checked
-within each namespace.
+within each namespace. Ordinary function parameters diagnose names that
+resolve to a constant, static, or struct constructor, including imports.
+A type-only name or a function name can be reused as a parameter binding.
+Inline const bindings in module initializers apply the same value namespace
+checks. Later local bindings can shadow earlier ones in the block.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
 Imports from `core::primitive` bind supported primitive types in the type
@@ -633,6 +637,11 @@ can use empty braces. Cast evaluation preserves
 the discriminant's signedness and width, including the target width for
 `isize` and `usize`. Variant paths resolve through local type aliases and
 imports and can use `self::` or `crate::`.
+A unit variant of a supported castable enum can be imported by path,
+renamed, grouped, or re-exported if public. The import resolves the
+declaring enum directly or through a local nominal enum import. The
+variant occupies both namespaces. Its value supports the same integer
+casts, and its name reserves the type binding for duplicate checks.
 Fieldless `repr(C)` enums on the hosted x86-64 targets have four-byte
 size and alignment when all discriminants fit one C `int` or C
 `unsigned int` range. Literals use the Rust `isize` discriminant type.
@@ -659,8 +668,8 @@ alignment and rounds the enum size. A packed struct caps placement alignment
 for an enum field and uses the full enum size. A supported transparent enum
 has one variant. At most one field can contribute nonzero size or alignment
 greater than one. A zero-length array retains its element alignment.
-Explicit discriminants under a fixed-width integer representation can use
-closed integer arithmetic, bitwise operations, and the primitive constants
+Explicit discriminants can use closed integer arithmetic, bitwise operations,
+and the primitive associated constants
 `MIN`, `MAX`, and `BITS`. An integer cast retains a known operand type.
 An untyped binary integer computation uses i32 before casting.
 An otherwise unsuffixed literal uses the destination type, including
@@ -673,6 +682,9 @@ The compiler checks operand types before evaluating short-circuit logic.
 An inline `const { expression }` block can contain a supported closed
 discriminant expression. The evaluator bounds the expression to 16 nodes
 and checks intermediate arithmetic in the inferred integer types.
+Computed isize and usize discriminants use 64-bit arithmetic and require
+a 64-bit target. This includes the implicit isize type in native and C
+enums. Literal discriminants continue to check the selected pointer width.
 Constant initializers and const helpers can cast a computed unsigned
 integer to a signed type after checked arithmetic in its source width.
 Constant initializers and ordinary native expressions use the same value

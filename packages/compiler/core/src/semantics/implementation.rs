@@ -185,6 +185,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SemanticErrorKind {
     DuplicateDefinition,
+    UnsupportedParameterPattern,
     UnknownUseTarget,
     PrimitiveTypeImportShadow,
     CyclicImport,
@@ -310,7 +311,12 @@ pub fn analyze_constants<
             }
             Item::UseAlias(alias) => {
                 let targets = module.import_targets(item_index);
-                let has_value = targets.value.is_some() || targets.layout.function.is_some();
+                let has_value = targets.value.is_some()
+                    || targets.layout.function.is_some()
+                    || matches!(
+                        targets.type_binding,
+                        Some(crate::parser::TypeBinding::EnumVariant { .. })
+                    );
                 let has_macro = targets.layout.offset_of;
                 if !has_value && !has_macro && targets.type_binding.is_none() {
                     let kind = if module.value_name(alias.target).is_none() {
@@ -397,12 +403,18 @@ pub fn analyze_constants<
                 }
                 continue;
             }
-            Item::Function(_)
-            | Item::UseAlias(_)
-            | Item::Trait(_)
-            | Item::TraitImplementation(_) => {
+            Item::Function(function) => {
+                for parameter in function.parameters().iter().flatten() {
+                    if module.binding_conflicts_with_value(parameter.name) {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::UnsupportedParameterPattern,
+                            span: parameter.span,
+                        });
+                    }
+                }
                 continue;
             }
+            Item::UseAlias(_) | Item::Trait(_) | Item::TraitImplementation(_) => continue,
         };
         if declared_count == MAX_CONSTANTS {
             return Err(SemanticError {
@@ -2108,11 +2120,17 @@ fn resolve_enum_variant_casts<
         };
         let Some(source) = tree.expression(operand).copied() else { continue };
         let ExprKind::Identifier(path) = source.kind else { continue };
-        let Some((name, variant, form)) = enum_variant_operand(path) else {
-            continue;
-        };
-        let Ok(ResolvedSourceType::Enum(declaration)) = resolve_module_type_name(module, name)
-        else {
+        let (declaration, variant, form) = if let Some((name, variant, form)) =
+            enum_variant_operand(path)
+        {
+            let Ok(ResolvedSourceType::Enum(declaration)) = resolve_module_type_name(module, name)
+            else {
+                continue;
+            };
+            (declaration, variant, form)
+        } else if let Some((declaration, variant)) = module.imported_enum_variant(path) {
+            (declaration, variant, crate::parser::EnumVariantForm::Unit)
+        } else {
             continue;
         };
         let span = Span {
@@ -2200,7 +2218,9 @@ fn evaluate_module_constant<
         resolve_module_scalar_type_name(module, name).ok().and_then(crate::IntegerType::from_name)
     };
     let layout_names = |name: &str| module.layout_names(name);
+    let binding_conflicts = |name: &str| module.binding_conflicts_with_value(name);
     let mut tree = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(constant.initializer)
+        .with_value_binding_conflicts(&binding_conflicts)
         .parse_module_initializer(Some(&cast_types), Some(&layout_names))
         .map_err(|error| SemanticError {
             kind: SemanticErrorKind::Expression(error.kind),

@@ -354,7 +354,8 @@ impl<'source> SourceTraitDeclarationTable<'source> {
         }
         table.builtin_sized_shadowed = table.get("Sized").is_some()
             || module.type_item("Sized").is_some()
-            || module.imported_primitive("Sized").is_some();
+            || module.imported_primitive("Sized").is_some()
+            || module.imported_enum_variant("Sized").is_some();
         for item in module.items().iter().flatten() {
             let Item::Trait(declaration) = item else {
                 continue;
@@ -1433,7 +1434,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
             };
             let target = match binding {
                 crate::parser::TypeBinding::Primitive(primitive) => primitive,
-                crate::parser::TypeBinding::SizedMarker => continue,
+                crate::parser::TypeBinding::SizedMarker
+                | crate::parser::TypeBinding::EnumVariant { .. } => continue,
                 crate::parser::TypeBinding::Declaration(index) => match &module.items()[index] {
                     Some(Item::Struct(structure)) => structure.name,
                     Some(Item::Enum(enumeration)) => enumeration.name,
