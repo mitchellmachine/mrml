@@ -3,6 +3,9 @@
 use super::{MEDIA, PAYLOADS, verify, verify_reader};
 use std::{fs::File, io::Read, path::Path};
 
+#[path = "arch_guest_materialize.rs"]
+pub mod materialize;
+
 const RAM_END: u64 = 1 << 30;
 const PARAMS: u64 = 1 << 20;
 const COMMAND: u64 = PARAMS + 4096;
@@ -143,7 +146,7 @@ pub(super) fn command(cache: &Path, prepared: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn header() -> [u8; 1024] {
+    pub(super) fn header() -> [u8; 1024] {
         let mut h = [0; 1024];
         h[0x1fe..0x200].copy_from_slice(&0xaa55u16.to_le_bytes());
         h[0x200..0x208].copy_from_slice(b"\xeb\x65HdrS\x0f\x02");
