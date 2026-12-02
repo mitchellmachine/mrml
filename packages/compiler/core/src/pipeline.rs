@@ -390,6 +390,10 @@ impl CompileError {
                 "name already defined in this namespace"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::ExpectedInlineConstType
+                | crate::ExpressionErrorKind::UnsupportedInlineConstType,
+            )) => "the const binding annotation must resolve to a supported scalar type",
+            CompileErrorKind::Semantic(SemanticErrorKind::Expression(
                 crate::ExpressionErrorKind::UnsupportedInlineConstBindingPattern,
             )) => "this name resolves to a constant, static, or struct constructor. Use a local binding name",
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedParameterPattern) => {
@@ -442,7 +446,7 @@ impl CompileError {
                 "a packed struct cannot contain an explicitly aligned struct by direct fields"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::EnumDiscriminantTargetWidth) => {
-                "enum discriminant exceeds the selected target's pointer-sized representation"
+                "enum discriminant requires a wider target pointer width"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownScalarTypeAliasTarget) => {
                 "unknown local type alias target"
@@ -476,6 +480,12 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(SemanticErrorKind::ConditionalConstantTypeMismatch) => {
                 "incompatible branch types in scalar constant"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ConstBindingTypeMismatch) => {
+                "this value does not match the local const binding's type"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ConstBlockResultTypeMismatch) => {
+                "constant block result does not match the declared type"
             }
             CompileErrorKind::Semantic(
                 SemanticErrorKind::ConditionalConstantResultTypeMismatch,
@@ -2782,6 +2792,283 @@ mod tests {
                 CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
             );
         }
+    }
+
+    #[test]
+    fn parenthesized_scalar_const_annotations_preserve_type_identity() {
+        let source = concat!(
+            "type Byte = u8; ",
+            "const VALUE: i32 = const { let mut bytes: ((crate::Byte)) = 0; ",
+            "bytes = 213; (!bytes) as i32 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let unknown = source.replace("crate::Byte", "crate::Missing");
+        let error = compile(&unknown, "answer", ObjectFormat::Elf64).unwrap_err();
+        let span = error.span.unwrap();
+        assert_eq!(&unknown[span.start..span.end], "crate::Missing");
+
+        let tuple = source.replace("((crate::Byte))", "(crate::Byte,)");
+        assert!(compile(&tuple, "answer", ObjectFormat::Elf64).is_err());
+        let overflow = source.replace("bytes = 213", "bytes = 256");
+        assert!(compile(&overflow, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn layout_queries_supply_usize_to_inline_const_bindings() {
+        let source = concat!(
+            "#[repr(C)] struct Pair { tag: u8, body: u32 } ",
+            "const VALUE: i32 = const { let mut bytes = core::mem::offset_of!(Pair, body); ",
+            "bytes = 1; ((bytes >> 32) as i32) + 42 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let mismatch = source.replace("bytes = 1;", "bytes = 1u8;");
+        let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::ConstBindingTypeMismatch)
+        );
+        let underflow = source.replace("bytes = 1;", "bytes -= 5; bytes = 1;");
+        assert!(compile(&underflow, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn const_binding_types_follow_module_values_and_helper_results() {
+        let source = concat!(
+            "type Small = u8; const INITIAL: Small = 0; ",
+            "const fn initial() -> Small { INITIAL } ",
+            "const VALUE: i32 = const { let mut n = initial(); n = 213; (!n) as i32 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+        let constant = source.replace("let mut n = initial();", "let mut n = INITIAL;");
+        let object = compile(&constant, "answer", ObjectFormat::Elf64).unwrap();
+        let expected = compile(control, "answer", ObjectFormat::Elf64).unwrap();
+        assert_eq!(object.bytes(), expected.bytes());
+
+        let non_const = source.replace("const fn initial", "fn initial");
+        let error = compile(&non_const, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::InvalidScalarConstCallTarget)
+        );
+        let wrong_type = source.replace("n = 213", "n = 213u16");
+        assert!(compile(&wrong_type, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn computed_inline_const_initializers_supply_their_known_type() {
+        let source = concat!(
+            "const VALUE: i32 = const { let mut n = if true { 1 } else { 0u8 }; ",
+            "n = 213; let selected = 1u8 < 2; ",
+            "if selected { (!n) as i32 } else { 0 } }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let overflow = source.replace("if true { 1 } else { 0u8 }", "u8::MAX + 1");
+        assert!(compile(&overflow, "answer", ObjectFormat::Elf64).is_err());
+        let mismatch = source.replace(
+            "let selected = 1u8 < 2;",
+            "let mut selected = 1u8 < 2; selected = 1;",
+        );
+        assert!(compile(&mismatch, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn inline_const_bindings_keep_a_known_initializer_type() {
+        let source = concat!(
+            "const VALUE: i32 = const { let mut n = 0u8; n = 213; ",
+            "let enabled = true; if enabled { (!n) as i32 } else { 0 } }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let mismatch = source.replace("n = 213", "n = 213u16");
+        let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::ConstBindingTypeMismatch)
+        );
+        let overflow = source.replace("n = 0u8; n = 213", "n = 255u8; n += 1; n = 213");
+        assert!(compile(&overflow, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn const_bindings_resolve_scoped_scalar_type_annotations() {
+        let source = concat!(
+            "type Word = u8; type Flag = bool; use self::Word as Byte; ",
+            "const VALUE: i32 = const { let mut n: crate::Byte = 40; ",
+            "n += 2; let enabled: self::Flag = true; ",
+            "if enabled { n as i32 } else { 0 } }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let unknown = source.replace("crate::Byte", "crate::Missing");
+        let error = compile(&unknown, "answer", ObjectFormat::Elf64).unwrap_err();
+        let span = error.span.unwrap();
+        assert_eq!(&unknown[span.start..span.end], "crate::Missing");
+        let overflow = source.replace("crate::Byte = 40", "crate::Byte = 256");
+        assert!(compile(&overflow, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn const_wildcard_patterns_evaluate_the_value_without_binding_a_name() {
+        let source = concat!(
+            "const fn increment(value: u8) -> u8 { value + 1 } ",
+            "const VALUE: i32 = const { let _ = increment(1); let _: u8 = 42; 42 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for invalid in [
+            source.replace("increment(1)", "increment(255)"),
+            source.replace("let _: u8 = 42; 42", "let _: u8 = 42; _"),
+            source.replace("let _ = increment", "let mut _ = increment"),
+        ] {
+            assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn annotated_const_bindings_evaluate_each_assignment() {
+        let source = concat!(
+            "const VALUE: i32 = const { let mut count: u8 = 38; ",
+            "count += 2; let ready: bool = count < 41; count += 2; ",
+            "if ready { count as i32 } else { 0 } }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let overflow = source.replace("u8 = 38; count += 2;", "u8 = 255; count += 2; count = 40;");
+        assert!(compile(&overflow, "answer", ObjectFormat::Elf64).is_err());
+
+        let unused = source.replace("let ready:", "let _unused: u8 = 256; let ready:");
+        assert!(compile(&unused, "answer", ObjectFormat::Elf64).is_err());
+
+        let mismatch = source.replace("bool = count < 41", "bool = 42");
+        let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::ConstBindingTypeMismatch)
+        );
+    }
+
+    #[test]
+    fn typed_const_blocks_evaluate_discarded_scalar_statements() {
+        let source = concat!(
+            "const ZERO: i32 = 0; ",
+            "const fn step() -> u8 { 3 } ",
+            "const VALUE: i32 = const { step(); 20u8 + 22; ",
+            "false && (1 / ZERO == 0); 42 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let overflow = source.replace("20u8 + 22", "u8::MAX + 1");
+        assert!(compile(&overflow, "answer", ObjectFormat::Elf64).is_err());
+        let default_overflow = source.replace("20u8 + 22", "2147483647 + 1");
+        assert!(compile(&default_overflow, "answer", ObjectFormat::Elf64).is_err());
+        let executed = source.replace("false &&", "true &&");
+        assert!(compile(&executed, "answer", ObjectFormat::Elf64).is_err());
+        let mismatch = source.replace("; 42 };", "; if true { 42 } else { 43u16 } };");
+        assert!(compile(&mismatch, "answer", ObjectFormat::Elf64).is_err());
+
+        for (statement, literal) in [
+            ("false && (256u8 == 0)", "256u8"),
+            ("false && (256 == 0u8)", "256"),
+            ("if false { 256 } else { 0u8 }", "256"),
+        ] {
+            let invalid = source.replace("false && (1 / ZERO == 0)", statement);
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::ConstantOutOfRange)
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&invalid[span.start..span.end], literal);
+        }
+    }
+
+    #[test]
+    fn fixed_width_discriminants_track_pointer_sized_operands() {
+        let source = concat!(
+            "#[repr(u8)] enum Mode { Value = (usize::BITS / 2) as u8 + 10 } ",
+            "const ANSWER: i32 = Mode::Value as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ANSWER }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let layout = TargetLayout::new(32).unwrap();
+        let module = Parser::new(source).parse_module::<3, 1>().unwrap();
+        let error = analyze_constants::<1, 32, 3, 1>(&module, layout).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::EnumDiscriminantTargetWidth);
+        assert_eq!(&source[error.span.start..error.span.end], "Value");
+
+        let independent = source.replace("usize::BITS / 2", "u64::BITS / 2");
+        let module = Parser::new(&independent).parse_module::<3, 1>().unwrap();
+        let constants = analyze_constants::<1, 32, 3, 1>(&module, layout).unwrap();
+        assert_eq!(
+            crate::ConstantResolver::resolve(&constants, "ANSWER"),
+            Some(42)
+        );
+
+        let overflow = source.replace("(usize::BITS / 2) as u8 + 10", "(usize::MAX + 1) as u8");
+        assert!(compile(&overflow, "answer", ObjectFormat::Elf64).is_err());
     }
 
     #[test]

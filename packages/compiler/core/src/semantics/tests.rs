@@ -2652,10 +2652,21 @@ mod tests {
             assert_eq!(values.resolve(name), Some(42));
         }
 
+        const POINTER_CAST: &str = concat!(
+            "#[repr(u8)] enum Bad { A = 42usize as u8 } ",
+            "const VALUE: i32 = Bad::A as i32;",
+        );
+        let module = Parser::new(POINTER_CAST).parse_module::<2, 1>().unwrap();
+        let values = analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("VALUE"), Some(42));
+        let error =
+            analyze_constants::<1, 12, 2, 1>(&module, TargetLayout::new(32).unwrap()).unwrap_err();
+        assert_eq!(error.kind, SemanticErrorKind::EnumDiscriminantTargetWidth);
+        assert_eq!(&POINTER_CAST[error.span.start..error.span.end], "A");
+
         for invalid in [
             "#[repr(u8)] enum Bad { A = 42u8 as u16 }",
             "#[repr(u8)] enum Bad { A = 298u8 as u8 }",
-            "#[repr(u8)] enum Bad { A = 42usize as u8 }",
         ] {
             let error = Parser::new(invalid).parse_module::<1, 1>().unwrap_err();
             assert_eq!(

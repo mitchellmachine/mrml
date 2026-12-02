@@ -214,6 +214,8 @@ pub enum SemanticErrorKind {
     IncompatibleScalarBinaryOperands,
     ConditionalConstantTypeMismatch,
     ConditionalConstantResultTypeMismatch,
+    ConstBlockResultTypeMismatch,
+    ConstBindingTypeMismatch,
     InvalidScalarConstCallTarget,
     ScalarConstCallArityMismatch,
     ScalarConstCallArgumentTypeMismatch,
@@ -976,7 +978,8 @@ fn validate_array_length_type<const MAX_ITEMS: usize, const MAX_PARAMETERS: usiz
     module: Option<&Module<'_, MAX_ITEMS, MAX_PARAMETERS>>,
 ) -> Option<()> {
     let expected = ScalarConstantType::Integer(Some(crate::IntegerType::Usize));
-    let inferred = check_scalar_constant_types(expression, module, expected, &|_| None).ok()?;
+    let inferred =
+        check_scalar_constant_types(expression, module, expected, None, &|_| None).ok()?;
     (!inferred.is_some_and(|ty| ty.common_type(expected).is_none())).then_some(())
 }
 
@@ -993,13 +996,15 @@ pub(crate) fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS:
         }
         return constants.map_or(Some(0), |lookup| lookup(name));
     }
-    let cast_types = |name: &str| {
-        resolve_module_scalar_type_name(module, name).ok().and_then(crate::IntegerType::from_name)
+    let scalar_types = |name: &str| {
+        resolve_module_scalar_type_name(module, name)
+            .ok()
+            .and_then(crate::ScalarType::from_name)
     };
     let layout_names = |name: &str| module.layout_names(name);
     let mut expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
         .without_block_bindings()
-        .parse_module_initializer(Some(&cast_types), Some(&layout_names))
+        .parse_module_initializer(Some(&scalar_types), Some(&layout_names))
         .ok()?;
     resolve_enum_variant_casts(module, &mut expression, 0).ok()?;
     let resolver = ArrayLengthValues { module, constants, target };
@@ -1432,6 +1437,40 @@ fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {
     )
 }
 
+fn const_statement_shape(kind: ExprKind<'_>) -> bool {
+    matches!(
+        kind,
+        ExprKind::Unit
+            | ExprKind::InlineConst { .. }
+            | ExprKind::Sequence { .. }
+            | ExprKind::Ascribe {
+                target: crate::ScalarType::Integer(_) | crate::ScalarType::Bool,
+                ..
+            }
+    )
+}
+
+fn contains_scalar_const_statements<const MAX_NODES: usize>(
+    tree: &ExpressionTree<'_, MAX_NODES>,
+) -> bool {
+    let has_inline_const = tree
+        .nodes()
+        .iter()
+        .flatten()
+        .any(|expression| matches!(expression.kind, ExprKind::InlineConst { .. }));
+    tree.nodes().iter().flatten().any(|expression| {
+        let ExprKind::Sequence { first, .. } = expression.kind else {
+            return false;
+        };
+        has_inline_const
+            || tree
+                .expression(first)
+                .is_some_and(|statement| matches!(statement.kind, ExprKind::Ascribe { .. }))
+    }) && tree.nodes().iter().flatten().all(|expression| {
+        scalar_dependency_shape(expression.kind) || const_statement_shape(expression.kind)
+    })
+}
+
 fn check_scalar_const_dependencies<
     'source,
     const MAX_CONSTANTS: usize,
@@ -1445,6 +1484,7 @@ fn check_scalar_const_dependencies<
 ) -> Result<Option<&'source str>, SemanticError> {
     let module = values.module;
     let table = values.table;
+    let has_const_statements = contains_scalar_const_statements(tree);
     let mut pending = None;
     let mut unresolved = None;
     for expression in tree.nodes().iter().flatten() {
@@ -1457,7 +1497,11 @@ fn check_scalar_const_dependencies<
                     end: expression.span.start + callee.len(),
                 },
             ),
-            kind if scalar_dependency_shape(kind) => continue,
+            kind if scalar_dependency_shape(kind)
+                || (has_const_statements && const_statement_shape(kind)) =>
+            {
+                continue;
+            }
             // Other expression forms may require their own lexical scopes.
             _ => return Ok(None),
         };
@@ -1484,7 +1528,13 @@ fn check_scalar_const_dependencies<
             span,
         });
     }
-    let _ = check_scalar_constant_types(tree, Some(module), result_type, &|_| None)?;
+    let _ = check_scalar_constant_types(
+        tree,
+        Some(module),
+        result_type,
+        has_const_statements.then_some(values.target.pointer_bits()),
+        &|_| None,
+    )?;
     Ok(pending.or_else(|| unavailable_scalar_const_helper_dependency(tree, values)))
 }
 
@@ -1906,6 +1956,7 @@ fn check_scalar_constant_types<
     tree: &ExpressionTree<'_, MAX_NODES>,
     module: Option<&Module<'_, MAX_ITEMS, MAX_PARAMETERS>>,
     result_type: ScalarConstantType,
+    literal_pointer_bits: Option<u8>,
     local_type: &dyn Fn(&str) -> Option<ScalarConstantType>,
 ) -> Result<Option<ScalarConstantType>, SemanticError> {
     use crate::IntegerType;
@@ -2015,6 +2066,22 @@ fn check_scalar_constant_types<
                         || (operator == UnaryOperator::Not && *ty == ScalarConstantType::Bool)
                 })
             }
+            ExprKind::Ascribe { operand, target } if literal_pointer_bits.is_some() => {
+                let annotation = match target {
+                    crate::ScalarType::Integer(ty) => Some(ScalarConstantType::Integer(Some(ty))),
+                    crate::ScalarType::Bool => Some(ScalarConstantType::Bool),
+                    _ => None,
+                };
+                if annotation.is_some_and(|expected| {
+                    type_of(operand).is_none_or(|actual| actual.common_type(expected).is_none())
+                }) {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::ConstBindingTypeMismatch,
+                        span: operand_span(operand),
+                    });
+                }
+                annotation
+            }
             ExprKind::Cast {
                 target: crate::CastType::Integer(ty),
                 ..
@@ -2055,17 +2122,174 @@ fn check_scalar_constant_types<
             _ => None,
         };
         if index == tree.root().index()
-            && matches!(expression.kind, ExprKind::If { .. })
             && inferred.is_some_and(|ty| ty.common_type(result_type).is_none())
         {
-            return Err(SemanticError {
-                kind: SemanticErrorKind::ConditionalConstantResultTypeMismatch,
-                span: expression.span,
-            });
+            let kind = match expression.kind {
+                ExprKind::If { .. } => {
+                    Some(SemanticErrorKind::ConditionalConstantResultTypeMismatch)
+                }
+                ExprKind::InlineConst { .. } if contains_scalar_const_statements(tree) => {
+                    Some(SemanticErrorKind::ConstBlockResultTypeMismatch)
+                }
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                return Err(SemanticError { kind, span: expression.span });
+            }
         }
         types[index] = inferred;
     }
+    if let Some(pointer_bits) = literal_pointer_bits {
+        check_const_statement_literal_ranges(
+            tree,
+            &types,
+            result_type,
+            pointer_bits,
+            &|name, index| {
+                let function = find_declared_const_function(module?, name)?;
+                let parameter = function.parameters().get(index)?.as_ref()?;
+                match declared_type(parameter.ty.text)? {
+                    ScalarConstantType::Integer(ty) => ty,
+                    _ => None,
+                }
+            },
+        )?;
+    }
     Ok(types[tree.root().index()])
+}
+
+fn check_const_statement_literal_ranges<const MAX_NODES: usize>(
+    tree: &ExpressionTree<'_, MAX_NODES>,
+    types: &[Option<ScalarConstantType>; MAX_NODES],
+    result_type: ScalarConstantType,
+    pointer_bits: u8,
+    parameter_integer_type: &dyn Fn(&str, usize) -> Option<crate::IntegerType>,
+) -> Result<(), SemanticError> {
+    use crate::IntegerType;
+
+    let known_type = |id: ExprId| match types[id.index()] {
+        Some(ScalarConstantType::Integer(ty)) => ty,
+        _ => None,
+    };
+    let mut contexts = [None; MAX_NODES];
+    if let ScalarConstantType::Integer(Some(ty)) = result_type {
+        contexts[tree.root().index()] = Some((ty, false));
+    }
+    // The type pass visits operands first. Propagate their contextual widths in reverse.
+    for (index, expression) in tree.nodes().iter().enumerate().rev() {
+        let Some(expression) = expression else {
+            continue;
+        };
+        let (context_type, directly_negated) = contexts[index].unwrap_or((IntegerType::I32, false));
+        let ty = match types[index] {
+            Some(ScalarConstantType::Integer(Some(ty))) => ty,
+            _ => context_type,
+        };
+        let mut expect = |id: ExprId, ty: IntegerType, directly_negated: bool| {
+            if !matches!(types[id.index()], Some(ScalarConstantType::Integer(_))) {
+                return Ok(());
+            }
+            let slot = &mut contexts[id.index()];
+            let mut negated_in_all_uses = directly_negated;
+            if let Some((prior_type, prior_negated)) = *slot {
+                if prior_type != ty {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::IncompatibleScalarBinaryOperands,
+                        span: tree
+                            .expression(id)
+                            .map_or(expression.span, |operand| operand.span),
+                    });
+                }
+                negated_in_all_uses &= prior_negated;
+            }
+            *slot = Some((ty, negated_in_all_uses));
+            Ok(())
+        };
+        match expression.kind {
+            ExprKind::Integer(literal) => {
+                let bits = ty.bits(pointer_bits).ok_or(SemanticError {
+                    kind: SemanticErrorKind::UnsupportedConstantType,
+                    span: expression.span,
+                })?;
+                let maximum = if ty.is_signed() {
+                    signed_maximum(bits) as u128 + u128::from(directly_negated)
+                } else {
+                    signed_mask(bits)
+                };
+                if literal.value > maximum {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::ConstantOutOfRange,
+                        span: expression.span,
+                    });
+                }
+            }
+            ExprKind::Unary { operator, operand } => {
+                let negated = operator == UnaryOperator::Negate;
+                if negated && !ty.is_signed() {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::NegationRequiresSignedInteger,
+                        span: expression.span,
+                    });
+                }
+                expect(operand, ty, negated)?;
+            }
+            ExprKind::Binary { operator, left, right } => {
+                let (left_type, right_type) = match operator {
+                    BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
+                        (ty, known_type(right).unwrap_or(IntegerType::I32))
+                    }
+                    BinaryOperator::Equal
+                    | BinaryOperator::NotEqual
+                    | BinaryOperator::Less
+                    | BinaryOperator::LessEqual
+                    | BinaryOperator::Greater
+                    | BinaryOperator::GreaterEqual => {
+                        let operand = known_type(left)
+                            .or(known_type(right))
+                            .unwrap_or(IntegerType::I32);
+                        (operand, operand)
+                    }
+                    _ => (ty, ty),
+                };
+                expect(left, left_type, false)?;
+                expect(right, right_type, false)?;
+            }
+            ExprKind::Cast {
+                operand,
+                target: crate::CastType::Integer(target),
+            } => {
+                let source_type = known_type(operand)
+                    .unwrap_or_else(|| default_integer_cast_source_type(tree, operand, target));
+                expect(operand, source_type, false)?;
+            }
+            ExprKind::Ascribe {
+                operand,
+                target: crate::ScalarType::Integer(annotation),
+            } => expect(operand, annotation, false)?,
+            ExprKind::If { then_branch, else_branch, .. } => {
+                expect(then_branch, ty, false)?;
+                expect(else_branch, ty, false)?;
+            }
+            ExprKind::InlineConst { operand } | ExprKind::Sequence { then: operand, .. } => {
+                expect(operand, ty, false)?;
+            }
+            ExprKind::Call {
+                callee,
+                arguments,
+                argument_count,
+            } => {
+                for (index, argument) in arguments[..argument_count].iter().enumerate() {
+                    if let (Some(argument), Some(ty)) =
+                        (argument, parameter_integer_type(callee, index))
+                    {
+                        expect(*argument, ty, false)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 enum ModuleConstantEvaluation<'source> {
@@ -2214,14 +2438,37 @@ fn evaluate_module_constant<
         }
     })?;
     let integer_type = crate::IntegerType::from_name(ty);
-    let cast_types = |name: &str| {
-        resolve_module_scalar_type_name(module, name).ok().and_then(crate::IntegerType::from_name)
+    let scalar_types = |name: &str| match resolve_module_type_name(module, name).ok()? {
+        ResolvedSourceType::Scalar(name) => crate::ScalarType::from_name(name),
+        ResolvedSourceType::Character => Some(crate::ScalarType::Char),
+        _ => None,
     };
     let layout_names = |name: &str| module.layout_names(name);
     let binding_conflicts = |name: &str| module.binding_conflicts_with_value(name);
+    let value_types = |expression: &ExprKind<'_>| {
+        let ty = match *expression {
+            ExprKind::Identifier(name) => {
+                let Item::Const(declaration) = module.value_item(module.value_name(name)?)? else {
+                    return None;
+                };
+                declaration.ty
+            }
+            ExprKind::Call { callee, .. } => {
+                let Item::Function(function) = module.value_item(module.value_name(callee)?)? else {
+                    return None;
+                };
+                function.return_type?
+            }
+            _ => return None,
+        };
+        scalar_types(ty.text).filter(|ty| {
+            matches!(ty, crate::ScalarType::Integer(_) | crate::ScalarType::Bool)
+        })
+    };
     let mut tree = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(constant.initializer)
         .with_value_binding_conflicts(&binding_conflicts)
-        .parse_module_initializer(Some(&cast_types), Some(&layout_names))
+        .with_const_binding_statements(&value_types)
+        .parse_module_initializer(Some(&scalar_types), Some(&layout_names))
         .map_err(|error| SemanticError {
             kind: SemanticErrorKind::Expression(error.kind),
             span: Span {
@@ -3174,14 +3421,19 @@ fn validate_const_scalar_expression<
             ConstCallType::Bool => ScalarConstantType::Bool,
         };
         let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
-        let actual = check_scalar_constant_types(tree, Some(context.module), expected, &|name| {
-            bindings.iter().rev().flatten().find(|binding| binding.name == name)
-                .map(|binding| match binding.ty {
-                    ConstCallType::Integer(ty) => ScalarConstantType::Integer(Some(ty)),
-                    ConstCallType::Bool => ScalarConstantType::Bool,
-                })
-        })
-        .map_err(|error| error.kind)?;
+        let actual =
+            check_scalar_constant_types(tree, Some(context.module), expected, None, &|name| {
+                bindings
+                    .iter()
+                    .rev()
+                    .flatten()
+                    .find(|binding| binding.name == name)
+                    .map(|binding| match binding.ty {
+                        ConstCallType::Integer(ty) => ScalarConstantType::Integer(Some(ty)),
+                        ConstCallType::Bool => ScalarConstantType::Bool,
+                    })
+            })
+            .map_err(|error| error.kind)?;
         if actual.is_some_and(|ty| ty.common_type(expected).is_none()) {
             return Err(SemanticErrorKind::Execution(match result_type {
                 ConstCallType::Integer(_) => ExecutionError::IntegerResultTypeMismatch,
@@ -4267,6 +4519,9 @@ fn expression_requires_typed_integer_evaluation<R: ConstantResolver, const MAX_N
     tree: &ExpressionTree<'_, MAX_NODES>,
     constants: &R,
 ) -> bool {
+    if contains_scalar_const_statements(tree) {
+        return true;
+    }
     tree.nodes().iter().flatten().any(|expression| {
         // Compute unsigned cast operands at their inferred source width.
         if let ExprKind::Cast {
@@ -4866,6 +5121,7 @@ pub(crate) fn evaluate_closed_integer<const MAX_EXPRESSION_NODES: usize>(
         expression,
         Some(&module),
         ScalarConstantType::Integer(Some(ty)),
+        None,
         &|_| None,
     )
     .map_err(|error| error.kind)?;
@@ -4986,7 +5242,9 @@ fn evaluate_call_aware_integer<
             then_branch,
             else_branch,
         } => {
-            let condition = if expression_contains_call(tree, condition, 0) {
+            let condition = if expression_contains_call(tree, condition, 0)
+                || contains_scalar_const_statements(tree)
+            {
                 evaluate_call_aware_boolean(context, tree, condition, constants, depth)?
             } else {
                 evaluate_boolean_constant(tree, condition, constants, 0)
@@ -5001,6 +5259,14 @@ fn evaluate_call_aware_integer<
         ExprKind::Return { operand }
         | ExprKind::LoopBreak { operand }
         | ExprKind::InlineConst { operand } => recurse(operand)?,
+        ExprKind::Ascribe {
+            operand,
+            target: crate::ScalarType::Integer(annotation),
+        } if annotation == ty => recurse(operand)?,
+        ExprKind::Sequence { first, then } => {
+            evaluate_discarded_const_statement(context, tree, first, constants, depth)?;
+            recurse(then)?
+        }
         ExprKind::Binary {
             operator,
             left,
@@ -5614,6 +5880,7 @@ fn integer_expression_type<
 ) -> Option<crate::IntegerType> {
     match tree.expression(id)?.kind {
         ExprKind::InlineConst { operand }
+        | ExprKind::Sequence { then: operand, .. }
         | ExprKind::Binary {
             operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
             left: operand,
@@ -5628,6 +5895,33 @@ fn integer_expression_type<
         }
         _ => expression_integer_type(tree, id, constants),
     }
+}
+
+fn evaluate_discarded_const_statement<
+    const MAX_NODES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    context: &ConstCallContext<'_, '_, MAX_ITEMS, MAX_PARAMETERS>,
+    tree: &ExpressionTree<'_, MAX_NODES>,
+    id: ExprId,
+    constants: &ConstCallResolver<'_, '_>,
+    depth: ConstEvalDepth,
+) -> Result<(), SemanticErrorKind> {
+    if tree
+        .expression(id)
+        .is_some_and(|expression| matches!(expression.kind, ExprKind::Unit | ExprKind::Char(_)))
+    {
+        return Ok(());
+    }
+    if tree.is_boolean_expression_with_resolver(id, 0, constants) {
+        evaluate_call_aware_boolean(context, tree, id, constants, depth)?;
+    } else {
+        let ty = integer_expression_type(context, tree, id, constants)
+            .unwrap_or(crate::IntegerType::I32);
+        evaluate_call_aware_integer(context, tree, id, ty, constants, depth)?;
+    }
+    Ok(())
 }
 
 fn evaluate_call_aware_boolean<
@@ -5657,7 +5951,15 @@ fn evaluate_call_aware_boolean<
                 ExecutionError::UnknownConstant,
             )),
         ExprKind::Call { .. } => evaluate_boolean_const_call(context, tree, id, constants, depth),
-        ExprKind::InlineConst { operand } => recurse(operand),
+        ExprKind::InlineConst { operand }
+        | ExprKind::Ascribe {
+            operand,
+            target: crate::ScalarType::Bool,
+        } => recurse(operand),
+        ExprKind::Sequence { first, then } => {
+            evaluate_discarded_const_statement(context, tree, first, constants, depth)?;
+            recurse(then)
+        }
         ExprKind::Unary {
             operator: UnaryOperator::Not,
             operand,
@@ -6588,6 +6890,10 @@ pub(crate) fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usiz
 ) -> Option<crate::IntegerType> {
     match tree.expression(id)?.kind {
         ExprKind::InlineConst { operand } => expression_integer_type(tree, operand, constants),
+        ExprKind::Ascribe {
+            target: crate::ScalarType::Integer(ty),
+            ..
+        } => Some(ty),
         ExprKind::Integer(literal) => literal.suffix.and_then(crate::IntegerType::from_name),
         ExprKind::ByteChar(_) => Some(crate::IntegerType::U8),
         ExprKind::Identifier(name) => constants.resolve_type(name),
