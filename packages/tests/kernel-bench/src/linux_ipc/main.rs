@@ -1,5 +1,6 @@
-//! Standalone Linux process comparator. All roles inherit the invoking CPU affinity.
+//! Standalone Linux process comparator for ordered records and rendered frames.
 mod os;
+mod render;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
@@ -118,6 +119,34 @@ struct Channel {
     queue: Option<os::Queue>,
 }
 impl Channel {
+    fn inherited(kind: &str) -> Self {
+        let socket = File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+        let queue = (kind == "shm").then(|| {
+            os::Queue::map(&File::from(
+                io::stdout().as_fd().try_clone_to_owned().unwrap(),
+            ))
+            .unwrap()
+        });
+        Channel { socket, queue }
+    }
+    fn spawn(mut cmd: Command, kind: &str) -> (Child, Self) {
+        let (socket, other) = os::packet_pair().unwrap();
+
+        cmd.stdin(other);
+        let queue = if kind == "shm" {
+            let backing = os::shared_file().unwrap();
+            let q = os::Queue::map(&backing).unwrap();
+            cmd.stdout(backing);
+            Some(q)
+        } else {
+            cmd.stdout(Stdio::null());
+            None
+        };
+        let worker = cmd.spawn().unwrap();
+        drop(cmd);
+        (worker, Channel { socket, queue })
+    }
+
     fn send(&mut self, reply: bool, first: usize, data: &[u8]) {
         if let Some(q) = &self.queue {
             for (i, rec) in data.chunks_exact(16).enumerate() {
@@ -159,14 +188,7 @@ fn marker(fd: &mut File, expected: u8) {
     assert_eq!(v[0], expected);
 }
 fn server(kind: &str, case: Case, lane: usize) {
-    let socket = File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
-    let queue = (kind == "shm").then(|| {
-        os::Queue::map(&File::from(
-            io::stdout().as_fd().try_clone_to_owned().unwrap(),
-        ))
-        .unwrap()
-    });
-    let mut chan = Channel { socket, queue };
+    let mut chan = Channel::inherited(kind);
     send(&mut chan.socket, b"R");
     marker(&mut chan.socket, b'G');
     let start = Counters::sample();
@@ -195,21 +217,7 @@ fn announce(msg: &str) {
     io::stdout().flush().unwrap();
 }
 fn client(kind: &str, case: Case, lane: usize) {
-    let (socket, other) = os::packet_pair().unwrap();
-    let mut cmd = child("server", kind, case, lane);
-    cmd.stdin(other);
-    let queue = if kind == "shm" {
-        let backing = os::shared_file().unwrap();
-        let q = os::Queue::map(&backing).unwrap();
-        cmd.stdout(backing);
-        Some(q)
-    } else {
-        cmd.stdout(Stdio::null());
-        None
-    };
-    let mut worker = cmd.spawn().unwrap();
-    drop(cmd);
-    let mut chan = Channel { socket, queue };
+    let (mut worker, mut chan) = Channel::spawn(child("server", kind, case, lane), kind);
     marker(&mut chan.socket, b'R');
     let mut samples = Vec::with_capacity(case.records() / case.width);
     announce("ready");
@@ -339,6 +347,17 @@ fn run(kind: &str, case: Case) {
 }
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [role, kind, width, gap, cpu] = args.as_slice() {
+        assert!(matches!(role.as_str(), "render" | "render-server"));
+        render::run(
+            role,
+            kind,
+            width.parse().unwrap(),
+            gap.parse().unwrap(),
+            cpu.parse().unwrap(),
+        );
+        return;
+    }
     if let [role, kind, name, lane] = args.as_slice() {
         assert!(kind == "socket" || kind == "shm");
         let case = *CASES.iter().find(|c| c.name == name).unwrap();
