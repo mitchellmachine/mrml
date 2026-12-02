@@ -14,6 +14,8 @@ pub use generated::{
     ReplaceOpaqueError, ReplaceOpaqueRequest, ReplaceOpaqueResponse,
 };
 
+pub mod ready;
+
 const HEADER_BYTES: usize = 72;
 pub const REQUEST_BYTES: usize = HEADER_BYTES + 20;
 pub const RESPONSE_BYTES: usize = 16;

@@ -8,6 +8,7 @@ use crate::{
 const QUEUE_MAGIC: [u8; 8] = *b"MRMLQ1\0\0";
 const QUEUE_VERSION: u16 = 1;
 const HEADER_BYTES: usize = 112;
+pub const MICROVM_INTERFACE_QUEUE_MAX_READY_ITEMS: usize = 8;
 pub const MICROVM_INTERFACE_QUEUE_MAX_PAYLOAD: usize = PAGE_SIZE as usize - HEADER_BYTES;
 
 const STATE_IDLE: u16 = 0;
@@ -23,6 +24,7 @@ pub enum MicrovmInterfaceQueueError {
     InvalidSequence,
     InvalidNotification,
     InvalidOperation,
+    InvalidRecordCount,
     PayloadTooLarge,
     OutputTooSmall,
     SequenceExhausted,
@@ -89,9 +91,16 @@ pub struct MicrovmInterfaceRequestNotification {
     projection: MicrovmPeerPageIdentity,
     sequence: u64,
     operation: u32,
+    payload_bytes: usize,
+    ready_items: u8,
 }
 
 impl MicrovmInterfaceRequestNotification {
+    /// Scalar submission always reports one, independent of the page contents.
+    pub const fn ready_items(self) -> usize {
+        self.ready_items as usize
+    }
+
     pub(crate) const fn identity(self) -> MicrovmInterfaceQueueIdentity {
         self.identity
     }
@@ -115,6 +124,7 @@ pub struct MicrovmInterfaceResponseNotification {
     projection: MicrovmPeerPageIdentity,
     sequence: u64,
     operation: u32,
+    payload_bytes: usize,
 }
 
 impl MicrovmInterfaceResponseNotification {
@@ -213,12 +223,58 @@ impl MicrovmInterfaceQueueConsumer {
         operation: u32,
         payload: &[u8],
     ) -> Result<MicrovmInterfaceRequestNotification, MicrovmInterfaceQueueError> {
+        self.publish(page, projection, capabilities, operation, &[], payload)
+    }
+
+    /// Publish only the fixed-size records already supplied by this producer.
+    /// This consumes the existing one-slot credit and returns one notification.
+    /// The interface owner validates each record and defines its optional prefix.
+    pub fn submit_ready<const C: usize, const RECORD: usize>(
+        &self,
+        page: &mut [u8],
+        projection: &MicrovmPeerPageProjection,
+        capabilities: &CapabilitySpace<C>,
+        operation: u32,
+        prefix: &[u8],
+        records: &[[u8; RECORD]],
+    ) -> Result<MicrovmInterfaceRequestNotification, MicrovmInterfaceQueueError> {
+        if RECORD == 0
+            || records.is_empty()
+            || records.len() > MICROVM_INTERFACE_QUEUE_MAX_READY_ITEMS
+        {
+            return Err(MicrovmInterfaceQueueError::InvalidRecordCount);
+        }
+        let mut note = self.publish(
+            page,
+            projection,
+            capabilities,
+            operation,
+            prefix,
+            records.as_flattened(),
+        )?;
+        note.ready_items = records.len() as u8;
+        Ok(note)
+    }
+
+    fn publish<const C: usize>(
+        &self,
+        page: &mut [u8],
+        projection: &MicrovmPeerPageProjection,
+        capabilities: &CapabilitySpace<C>,
+        operation: u32,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Result<MicrovmInterfaceRequestNotification, MicrovmInterfaceQueueError> {
         self.authorize(projection, capabilities)?;
         validate_header(page, self.identity)?;
         if operation == 0 {
             return Err(MicrovmInterfaceQueueError::InvalidOperation);
         }
-        if payload.len() > MICROVM_INTERFACE_QUEUE_MAX_PAYLOAD {
+        let length = prefix
+            .len()
+            .checked_add(payload.len())
+            .ok_or(MicrovmInterfaceQueueError::PayloadTooLarge)?;
+        if length > MICROVM_INTERFACE_QUEUE_MAX_PAYLOAD {
             return Err(MicrovmInterfaceQueueError::PayloadTooLarge);
         }
         self.next_sequence
@@ -232,10 +288,12 @@ impl MicrovmInterfaceQueueConsumer {
             return Err(MicrovmInterfaceQueueError::InvalidState);
         }
         page[HEADER_BYTES..].fill(0);
-        page[HEADER_BYTES..HEADER_BYTES + payload.len()].copy_from_slice(payload);
+        let body = HEADER_BYTES + prefix.len();
+        page[HEADER_BYTES..body].copy_from_slice(prefix);
+        page[body..HEADER_BYTES + length].copy_from_slice(payload);
         write_u64(page, 88, self.next_sequence);
         write_u32(page, 96, operation);
-        write_u32(page, 100, payload.len() as u32);
+        write_u32(page, 100, length as u32);
         // State is published last. The matching receiver observes it before
         // its acquire fence and then validates the exact notification token.
         fence(Ordering::Release);
@@ -245,6 +303,8 @@ impl MicrovmInterfaceQueueConsumer {
             projection: self.projection.page,
             sequence: self.next_sequence,
             operation,
+            payload_bytes: length,
+            ready_items: 1,
         })
     }
 
@@ -277,6 +337,10 @@ impl MicrovmInterfaceQueueConsumer {
             return Err(MicrovmInterfaceQueueError::InvalidNotification);
         }
         let length = payload_length(page)?;
+        // Bind the extent to the private notification before exposing a prefix.
+        if length != notification.payload_bytes {
+            return Err(MicrovmInterfaceQueueError::InvalidNotification);
+        }
         if output.len() < length {
             return Err(MicrovmInterfaceQueueError::OutputTooSmall);
         }
@@ -335,6 +399,10 @@ impl MicrovmInterfaceQueueProvider {
             return Err(MicrovmInterfaceQueueError::InvalidNotification);
         }
         let length = payload_length(page)?;
+        // Bind the extent to the private notification before exposing a prefix.
+        if length != notification.payload_bytes {
+            return Err(MicrovmInterfaceQueueError::InvalidNotification);
+        }
         if output.len() < length {
             return Err(MicrovmInterfaceQueueError::OutputTooSmall);
         }
@@ -381,6 +449,7 @@ impl MicrovmInterfaceQueueProvider {
             projection: self.projection.page,
             sequence,
             operation,
+            payload_bytes: payload.len(),
         })
     }
 
@@ -649,9 +718,46 @@ mod tests {
         consumer
             .initialize(&mut page, &projection, &capabilities)
             .unwrap();
+        for count in [0, MICROVM_INTERFACE_QUEUE_MAX_READY_ITEMS + 1] {
+            let records = [[1u8; 4]; MICROVM_INTERFACE_QUEUE_MAX_READY_ITEMS + 1];
+            assert_eq!(
+                consumer.submit_ready(
+                    &mut page,
+                    &projection,
+                    &capabilities,
+                    1,
+                    &[],
+                    &records[..count]
+                ),
+                Err(MicrovmInterfaceQueueError::InvalidRecordCount)
+            );
+        }
+        assert_eq!(
+            consumer.submit_ready(
+                &mut page,
+                &projection,
+                &capabilities,
+                1,
+                &[0; MICROVM_INTERFACE_QUEUE_MAX_PAYLOAD],
+                &[[1u8]]
+            ),
+            Err(MicrovmInterfaceQueueError::PayloadTooLarge)
+        );
         let request_notification = consumer
             .submit(&mut page, &projection, &capabilities, 1, b"request")
             .unwrap();
+        write_u32(&mut page, 100, 3);
+        assert_eq!(
+            provider.receive_request(
+                &page,
+                &projection,
+                &capabilities,
+                request_notification,
+                &mut [0; 16]
+            ),
+            Err(MicrovmInterfaceQueueError::InvalidNotification)
+        );
+        write_u32(&mut page, 100, 7);
         assert_eq!(request_notification.sequence(), 1);
         assert_eq!(request_notification.operation(), 1);
         let mut request = [0_u8; 16];
@@ -703,6 +809,18 @@ mod tests {
             .unwrap();
         assert_eq!(response_notification.sequence(), 1);
         assert_eq!(response_notification.operation(), 1);
+        write_u32(&mut page, 100, 3);
+        assert_eq!(
+            consumer.consume_response(
+                &mut page,
+                &projection,
+                &capabilities,
+                response_notification,
+                &mut [0; 16]
+            ),
+            Err(MicrovmInterfaceQueueError::InvalidNotification)
+        );
+        write_u32(&mut page, 100, 8);
         let mut too_small = [0_u8; 1];
         let wrong_response_notification = MicrovmInterfaceResponseNotification {
             operation: 2,

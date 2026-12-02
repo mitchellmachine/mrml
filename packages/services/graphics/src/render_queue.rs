@@ -11,6 +11,11 @@ use mrml_kernel::{
     MicrovmInterfaceResponseNotification, MicrovmPeerPageProjection, Rights,
 };
 
+const _: () = assert!(
+    wire::ready::MAX_REQUEST <= mrml_kernel::MICROVM_INTERFACE_QUEUE_MAX_PAYLOAD
+        && wire::ready::MAX_REPLY <= mrml_kernel::MICROVM_INTERFACE_QUEUE_MAX_PAYLOAD
+);
+
 pub struct RenderTarget<'a> {
     pub descriptor: GraphicsBufferDescriptor,
     pub private_bytes: &'a mut [u8],
@@ -107,18 +112,54 @@ impl<'a> CpuRenderProvider<'a> {
         if self.uncertain {
             return Err(RenderQueueError::CompletionUncertain);
         }
-        let mut snapshot = [0; wire::REQUEST_BYTES];
+        let mut snapshot = [0; wire::ready::MAX_REQUEST];
+        let capacity = if notification.ready_items() == 1 {
+            wire::REQUEST_BYTES
+        } else {
+            snapshot.len()
+        };
         let (sequence, operation, length) = self
             .queue
-            .receive_request(page, projection, caps, notification, &mut snapshot)
+            .receive_request(
+                page,
+                projection,
+                caps,
+                notification,
+                &mut snapshot[..capacity],
+            )
             .map_err(RenderQueueError::Queue)?;
-        let result = if operation != wire::OP_REPLACE_OPAQUE {
-            Err(wire::ReplaceOpaqueError::InvalidRequest)
-        } else if caps.authorize_exact(self.write, Rights::WRITE) != Ok(self.descriptor.object()) {
-            Err(wire::ReplaceOpaqueError::PermissionDenied)
+        let mut replies = [0; wire::ready::MAX_REPLY];
+        let mut render = |call: &[u8]| {
+            let result = if operation != wire::OP_REPLACE_OPAQUE {
+                Err(wire::ReplaceOpaqueError::InvalidRequest)
+            } else if caps.authorize_exact(self.write, Rights::WRITE)
+                != Ok(self.descriptor.object())
+            {
+                Err(wire::ReplaceOpaqueError::PermissionDenied)
+            } else {
+                wire::ReplaceOpaqueRequest::decode(call)
+                    .and_then(|request| self.image.apply_opaque(request))
+            };
+            wire::encode_response(result)
+        };
+        let reply_length = if notification.ready_items() == 1 {
+            replies[..wire::RESPONSE_BYTES].copy_from_slice(&render(&snapshot[..length]));
+            wire::RESPONSE_BYTES
+        } else if let Some(calls) = wire::ready::records(&snapshot[..length])
+            .filter(|items| items.len() == notification.ready_items())
+        {
+            for (call, reply) in calls
+                .iter()
+                .zip(replies.chunks_exact_mut(wire::RESPONSE_BYTES))
+            {
+                reply.copy_from_slice(&render(call));
+            }
+            calls.len() * wire::RESPONSE_BYTES
         } else {
-            wire::ReplaceOpaqueRequest::decode(&snapshot[..length])
-                .and_then(|request| self.image.apply_opaque(request))
+            replies[..wire::RESPONSE_BYTES].copy_from_slice(&wire::encode_response(Err(
+                wire::ReplaceOpaqueError::InvalidRequest,
+            )));
+            wire::RESPONSE_BYTES
         };
         self.queue
             .respond(
@@ -127,7 +168,7 @@ impl<'a> CpuRenderProvider<'a> {
                 caps,
                 sequence,
                 operation,
-                &wire::encode_response(result),
+                &replies[..reply_length],
             )
             .map_err(|_| {
                 self.uncertain = true;

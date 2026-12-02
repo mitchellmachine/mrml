@@ -1,6 +1,6 @@
 //! Application code has no raw syscall, framebuffer or pixel-memory access.
 #![forbid(unsafe_code)]
-use mrml_interface_graphics_render_v1::{RESPONSE_BYTES, ReplaceOpaqueRequest};
+use mrml_interface_graphics_render_v1::{ReplaceOpaqueRequest, ready};
 
 pub fn run(endpoint: u64, provider: u64) -> bool {
     if endpoint >> 32 == 0 || provider >> 32 == 0 {
@@ -13,17 +13,14 @@ pub fn run(endpoint: u64, provider: u64) -> bool {
         height: 2,
         rgb: 0x12ab34,
     };
-    let Ok(cmd) = draw.encode() else {
-        return false;
-    };
-    if !mrml_task_ipc::send(endpoint, provider, &cmd) {
-        return false;
-    }
-    let mut frame = [0; RESPONSE_BYTES];
-    let Some(receipt) = mrml_task_ipc::receive(&mut frame) else {
-        return false;
-    };
-    receipt.sender == provider
-        && receipt.bytes == frame.len()
-        && draw.decode_response(&frame) == Some(Ok(4))
+    let mut results = [Ok(0)];
+    ready::exchange(&[draw], &mut results, |request, reply| {
+        if !mrml_task_ipc::send(endpoint, provider, request) {
+            return None;
+        }
+        let receipt = mrml_task_ipc::receive(reply)?;
+        (receipt.sender == provider).then_some(receipt.bytes)
+    })
+    .is_ok()
+        && results == [Ok(4)]
 }

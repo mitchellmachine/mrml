@@ -11,6 +11,9 @@ use mrml_kernel::{
     RoutedIsolationApplication, RoutedIsolationService, TotalMicrovmClass,
 };
 
+const _: () =
+    assert!(wire::ready::MAX_CALLS <= mrml_kernel::MICROVM_INTERFACE_QUEUE_MAX_READY_ITEMS);
+
 /// An exact owner-selected pair and its two directional call objects. The broker
 /// assigns a fresh binding generation and call objects for every installation.
 #[derive(Clone, Copy)]
@@ -97,9 +100,10 @@ pub struct RenderPeerPair<'a, A, S> {
     signals: [Capability; 2],
     consumer: MicrovmInterfaceQueueConsumer,
     provider: MicrovmInterfaceQueueProvider,
-    pending: Option<wire::ReplaceOpaqueRequest>,
+    pending: [u8; wire::ready::MAX_REQUEST],
+    pending_bytes: usize,
     accepted: Option<MicrovmInterfaceRequestNotification>,
-    completed: Option<[u8; wire::RESPONSE_BYTES]>,
+    completed: Option<([u8; wire::ready::MAX_REPLY], usize)>,
 }
 
 impl<'a, A, S> RenderPeerPair<'a, A, S> {
@@ -164,7 +168,8 @@ impl<'a, A, S> RenderPeerPair<'a, A, S> {
             signals,
             consumer,
             provider,
-            pending: None,
+            pending: [0; wire::ready::MAX_REQUEST],
+            pending_bytes: 0,
             accepted: None,
             completed: None,
         };
@@ -210,16 +215,52 @@ impl<'a, A, S> RenderPeerPair<'a, A, S> {
     ) -> Result<MicrovmInterfaceRequestNotification, PeerError> {
         self.authorize(admission, caps)?;
         self.role(client, self.signals[0])?;
-        if self.pending.is_some() {
+        if self.pending_bytes != 0 {
             return Err(PeerError::PendingCall);
         }
-        let request =
-            wire::ReplaceOpaqueRequest::decode(frame).map_err(|_| PeerError::InvalidFrame)?;
+        wire::ReplaceOpaqueRequest::decode(frame).map_err(|_| PeerError::InvalidFrame)?;
         let note =
             self.consumer
                 .submit(page, self.projection, caps, wire::OP_REPLACE_OPAQUE, frame)?;
-        self.pending = Some(request);
+        self.remember(frame);
         Ok(note)
+    }
+
+    /// Only an authenticated bridge serving the matched grouping convention
+    /// calls this entry. A legacy scalar route continues to call submit.
+    pub fn submit_ready<const N: usize, const C: usize>(
+        &mut self,
+        admission: &IsolationAdmissionTable<N>,
+        caps: &CapabilitySpace<C>,
+        client: Capability,
+        page: &mut [u8],
+        frame: &[u8],
+    ) -> Result<MicrovmInterfaceRequestNotification, PeerError> {
+        self.authorize(admission, caps)?;
+        self.role(client, self.signals[0])?;
+        if self.pending_bytes != 0 {
+            return Err(PeerError::PendingCall);
+        }
+        let calls = wire::ready::records(frame).ok_or(PeerError::InvalidFrame)?;
+        for call in calls {
+            wire::ReplaceOpaqueRequest::decode(call).map_err(|_| PeerError::InvalidFrame)?;
+        }
+        let prefix = &frame[..frame.len() - calls.len() * wire::REQUEST_BYTES];
+        let note = self.consumer.submit_ready(
+            page,
+            self.projection,
+            caps,
+            wire::OP_REPLACE_OPAQUE,
+            prefix,
+            calls,
+        )?;
+        self.remember(frame);
+        Ok(note)
+    }
+
+    fn remember(&mut self, frame: &[u8]) {
+        self.pending[..frame.len()].copy_from_slice(frame);
+        self.pending_bytes = frame.len();
     }
 
     pub fn receive<const N: usize, const C: usize>(
@@ -230,21 +271,35 @@ impl<'a, A, S> RenderPeerPair<'a, A, S> {
         page: &[u8],
         note: MicrovmInterfaceRequestNotification,
     ) -> Result<[u8; wire::REQUEST_BYTES], PeerError> {
+        let mut frame = [0; wire::REQUEST_BYTES];
+        self.receive_ready(admission, caps, provider, page, note, &mut frame)?;
+        Ok(frame)
+    }
+
+    pub fn receive_ready<const N: usize, const C: usize>(
+        &mut self,
+        admission: &IsolationAdmissionTable<N>,
+        caps: &CapabilitySpace<C>,
+        provider: Capability,
+        page: &[u8],
+        note: MicrovmInterfaceRequestNotification,
+        output: &mut [u8],
+    ) -> Result<usize, PeerError> {
         self.authorize(admission, caps)?;
         self.role(provider, self.signals[1])?;
-        let expected = self.pending.as_ref().ok_or(PeerError::InvalidFrame)?;
-        let mut snapshot = [0; wire::REQUEST_BYTES];
+        if self.pending_bytes == 0 || output.len() < self.pending_bytes {
+            return Err(PeerError::InvalidFrame);
+        }
+        let mut snapshot = [0; wire::ready::MAX_REQUEST];
         let (_, op, len) =
             self.provider
                 .receive_request(page, self.projection, caps, note, &mut snapshot)?;
-        if op != wire::OP_REPLACE_OPAQUE
-            || len != snapshot.len()
-            || wire::ReplaceOpaqueRequest::decode(&snapshot).ok().as_ref() != Some(expected)
-        {
+        if op != wire::OP_REPLACE_OPAQUE || snapshot[..len] != self.pending[..self.pending_bytes] {
             return Err(PeerError::InvalidFrame);
         }
+        output[..len].copy_from_slice(&snapshot[..len]);
         self.accepted = Some(note);
-        Ok(snapshot)
+        Ok(len)
     }
 
     pub fn respond<const N: usize, const C: usize>(
@@ -254,14 +309,15 @@ impl<'a, A, S> RenderPeerPair<'a, A, S> {
         provider: Capability,
         page: &mut [u8],
         note: MicrovmInterfaceRequestNotification,
-        reply: &[u8; wire::RESPONSE_BYTES],
+        reply: &[u8],
     ) -> Result<MicrovmInterfaceResponseNotification, PeerError> {
         self.authorize(admission, caps)?;
         self.role(provider, self.signals[1])?;
-        if self.accepted != Some(note) {
+        if self.accepted != Some(note)
+            || !wire::ready::valid_reply(&self.pending[..self.pending_bytes], reply)
+        {
             return Err(PeerError::InvalidFrame);
         }
-        self.validate_reply(reply)?;
         let done = self.provider.respond(
             page,
             self.projection,
@@ -270,7 +326,9 @@ impl<'a, A, S> RenderPeerPair<'a, A, S> {
             wire::OP_REPLACE_OPAQUE,
             reply,
         )?;
-        self.completed = Some(*reply);
+        let mut expected = [0; wire::ready::MAX_REPLY];
+        expected[..reply.len()].copy_from_slice(reply);
+        self.completed = Some((expected, reply.len()));
         self.accepted = None;
         Ok(done)
     }
@@ -283,26 +341,37 @@ impl<'a, A, S> RenderPeerPair<'a, A, S> {
         page: &mut [u8],
         note: MicrovmInterfaceResponseNotification,
     ) -> Result<[u8; wire::RESPONSE_BYTES], PeerError> {
-        self.authorize(admission, caps)?;
-        self.role(client, self.signals[0])?;
-        let expected = self.completed.ok_or(PeerError::InvalidFrame)?;
         let mut reply = [0; wire::RESPONSE_BYTES];
-        let (op, len) =
-            self.consumer
-                .consume_response(page, self.projection, caps, note, &mut reply)?;
-        if op != wire::OP_REPLACE_OPAQUE || len != reply.len() || reply != expected {
-            return Err(PeerError::InvalidFrame);
-        }
-        self.pending = None;
-        self.completed = None;
+        self.collect_ready(admission, caps, client, page, note, &mut reply)?;
         Ok(reply)
     }
 
-    fn validate_reply(&self, reply: &[u8]) -> Result<(), PeerError> {
-        self.pending
-            .as_ref()
-            .and_then(|request| request.decode_response(reply))
-            .map(|_| ())
-            .ok_or(PeerError::InvalidFrame)
+    pub fn collect_ready<const N: usize, const C: usize>(
+        &mut self,
+        admission: &IsolationAdmissionTable<N>,
+        caps: &CapabilitySpace<C>,
+        client: Capability,
+        page: &mut [u8],
+        note: MicrovmInterfaceResponseNotification,
+        output: &mut [u8],
+    ) -> Result<usize, PeerError> {
+        self.authorize(admission, caps)?;
+        self.role(client, self.signals[0])?;
+        let (expected, length) = self.completed.as_ref().ok_or(PeerError::InvalidFrame)?;
+        if output.len() < *length {
+            return Err(PeerError::InvalidFrame);
+        }
+        let mut reply = [0; wire::ready::MAX_REPLY];
+        let (op, len) =
+            self.consumer
+                .consume_response(page, self.projection, caps, note, &mut reply)?;
+        if op != wire::OP_REPLACE_OPAQUE || len != *length || reply[..len] != expected[..*length] {
+            return Err(PeerError::InvalidFrame);
+        }
+        output[..len].copy_from_slice(&reply[..len]);
+        self.pending[..self.pending_bytes].fill(0);
+        self.pending_bytes = 0;
+        self.completed = None;
+        Ok(len)
     }
 }

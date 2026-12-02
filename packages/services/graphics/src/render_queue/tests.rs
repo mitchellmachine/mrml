@@ -4,6 +4,7 @@ use mrml_kernel::{
 };
 
 mod peer_pair;
+mod ready_bench;
 
 struct Fixture {
     caps: CapabilitySpace<12>,
@@ -302,4 +303,79 @@ fn foreign_notification_or_retired_peer_projection_never_writes_target() {
             .is_err()
     );
     assert_eq!(pixels, [7; 40]);
+}
+
+#[test]
+fn only_ready_submission_can_render_a_group_and_retired_write_denies_each_item() {
+    let mut f = Fixture::new(1149);
+    let mut storage = [0; wire::ready::MAX_REQUEST];
+    let calls = [
+        request(),
+        wire::ReplaceOpaqueRequest {
+            rgb: 0x102030,
+            ..request()
+        },
+    ];
+    let frame = wire::ready::encode(&calls, &mut storage).unwrap();
+    let records = wire::ready::records(frame).unwrap();
+    let prefix = &frame[..frame.len() - records.len() * wire::REQUEST_BYTES];
+    let mut pixels = [7; 40];
+    let mut page = [0; PAGE_SIZE as usize];
+    let (mut client, mut server) = f.bind(&mut pixels, f.write).unwrap();
+    client
+        .initialize(&mut page, &f.projection, &f.caps)
+        .unwrap();
+    let mut output = [0; wire::ready::MAX_REPLY];
+    for turn in [1, 2, 0] {
+        let call = if turn == 0 {
+            client.submit(
+                &mut page,
+                &f.projection,
+                &f.caps,
+                wire::OP_REPLACE_OPAQUE,
+                frame,
+            )
+        } else {
+            client.submit_ready(
+                &mut page,
+                &f.projection,
+                &f.caps,
+                wire::OP_REPLACE_OPAQUE,
+                prefix,
+                records,
+            )
+        }
+        .unwrap();
+        if turn == 2 {
+            f.caps.revoke(f.write).unwrap();
+        }
+        let done = server.serve(&mut page, &f.projection, &f.caps, call);
+        if turn == 0 {
+            assert_eq!(
+                done,
+                Err(RenderQueueError::Queue(
+                    MicrovmInterfaceQueueError::OutputTooSmall
+                ))
+            );
+            break;
+        }
+        let done = done.unwrap();
+        let (_, n) = client
+            .consume_response(&mut page, &f.projection, &f.caps, done, &mut output)
+            .unwrap();
+        let expected = if turn == 1 {
+            Ok(4)
+        } else {
+            Err(wire::ReplaceOpaqueError::PermissionDenied)
+        };
+        assert_eq!(n, wire::RESPONSE_BYTES * call.ready_items());
+        for result in output[..n].chunks_exact(wire::RESPONSE_BYTES) {
+            assert_eq!(request().decode_response(result), Some(expected));
+        }
+    }
+    for row in pixels.chunks_exact(20) {
+        assert_eq!(&row[..4], &[7; 4]);
+        assert_eq!(&row[4..12], &[0x30, 0x20, 0x10, 255, 0x30, 0x20, 0x10, 255]);
+        assert_eq!(&row[12..], &[7; 8]);
+    }
 }

@@ -5,7 +5,6 @@
 
 use core::arch::naked_asm;
 use mrml_graphics::guest_service::{GuestRenderIo, Receipt, serve_once};
-use mrml_interface_graphics_render_v1::{REQUEST_BYTES, RESPONSE_BYTES};
 use mrml_kernel::{Rights, TaskId};
 use mrml_task_ipc as ipc;
 
@@ -39,7 +38,7 @@ struct TaskIo {
     object: u64,
 }
 impl GuestRenderIo for TaskIo {
-    fn receive(&mut self, frame: &mut [u8; REQUEST_BYTES]) -> Option<Receipt> {
+    fn receive(&mut self, frame: &mut [u8]) -> Option<Receipt> {
         let received = ipc::receive(frame)?;
         Some(Receipt {
             sender: TaskId::from_token(received.sender),
@@ -53,7 +52,7 @@ impl GuestRenderIo for TaskIo {
     fn write_target(&mut self, offset: usize, bytes: &[u8]) -> bool {
         ipc::write_buffer(self.write, offset, bytes)
     }
-    fn reply(&mut self, frame: &[u8; RESPONSE_BYTES]) -> bool {
+    fn reply(&mut self, frame: &[u8]) -> bool {
         ipc::send(self.reply, self.sender, frame)
     }
 }

@@ -112,9 +112,10 @@ pub use component_memory::{
     reserve_microvm_peer_page_projection,
 };
 pub use component_queue::{
-    MICROVM_INTERFACE_QUEUE_MAX_PAYLOAD, MicrovmInterfaceQueueConsumer, MicrovmInterfaceQueueError,
-    MicrovmInterfaceQueueIdentity, MicrovmInterfaceQueuePair, MicrovmInterfaceQueueProvider,
-    MicrovmInterfaceRequestNotification, MicrovmInterfaceResponseNotification,
+    MICROVM_INTERFACE_QUEUE_MAX_PAYLOAD, MICROVM_INTERFACE_QUEUE_MAX_READY_ITEMS,
+    MicrovmInterfaceQueueConsumer, MicrovmInterfaceQueueError, MicrovmInterfaceQueueIdentity,
+    MicrovmInterfaceQueuePair, MicrovmInterfaceQueueProvider, MicrovmInterfaceRequestNotification,
+    MicrovmInterfaceResponseNotification,
 };
 pub use cpu_resource::{
     CpuBudgetId, CpuBudgetSpec, CpuBudgetTable, CpuBudgetUsage, CpuResourceError,

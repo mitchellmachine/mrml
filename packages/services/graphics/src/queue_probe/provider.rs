@@ -24,12 +24,14 @@ struct Io {
 }
 
 impl GuestRenderIo for Io {
-    fn receive(&mut self, frame: &mut [u8; REQUEST_BYTES]) -> Option<Receipt> {
+    fn receive(&mut self, frame: &mut [u8]) -> Option<Receipt> {
         let slot = port_value(SENDER);
-        *frame = mailbox::receive();
+        frame
+            .get_mut(..REQUEST_BYTES)?
+            .copy_from_slice(&mailbox::receive::<REQUEST_BYTES>());
         Some(Receipt {
             sender: TaskId::from_token((1u64 << 32) | u64::from(slot)),
-            bytes: frame.len(),
+            bytes: REQUEST_BYTES,
             capabilities: 0,
         })
     }
@@ -49,7 +51,10 @@ impl GuestRenderIo for Io {
         row.copy_from_slice(bytes);
         true
     }
-    fn reply(&mut self, frame: &[u8; RESPONSE_BYTES]) -> bool {
+    fn reply(&mut self, frame: &[u8]) -> bool {
+        if frame.len() != RESPONSE_BYTES {
+            return false;
+        }
         mailbox::publish(frame);
         true
     }
