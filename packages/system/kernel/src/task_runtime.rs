@@ -2083,6 +2083,7 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         )
     }
 
+    #[inline(always)]
     fn send_ipc_prepared(
         &mut self,
         sender: TaskId,
