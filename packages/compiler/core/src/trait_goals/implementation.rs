@@ -1,5 +1,6 @@
 use crate::parser::{
-    MAX_TRAIT_METHOD_PARAMETERS, SizedMarkerPath, SizedMarkerScopes, TraitAssociatedConstant,
+    FunctionPointerBuiltinType, FunctionPointerOperand, MAX_TRAIT_METHOD_PARAMETERS,
+    ScalarFunctionPointerSignature, SizedMarkerPath, SizedMarkerScopes, TraitAssociatedConstant,
     TraitMethodBinaryExpression, TraitMethodBinaryOperand, TraitMethodBody, TraitMethodBodyInput,
     TraitMethodBranch, TraitMethodLogicalOperand, TraitMethodReceiver, TraitMethodSignature,
     TraitMethodUnaryOp, TraitMethodValue, core_primitive_path, reference_type_parts,
@@ -1055,9 +1056,9 @@ const MAX_SCALAR_FUNCTION_POINTER_PARAMETERS: usize = 8;
 enum SourceTraitTypeShape {
     Tuple(TupleTraitFields),
     ScalarFunctionPointer {
-        signature: crate::parser::ScalarFunctionPointerSignature,
-        parameters:
-            [Option<crate::parser::FunctionPointerOperand>; MAX_SCALAR_FUNCTION_POINTER_PARAMETERS],
+        signature: ScalarFunctionPointerSignature<FunctionPointerBuiltinType>,
+        parameters: [Option<FunctionPointerOperand<FunctionPointerBuiltinType>>;
+            MAX_SCALAR_FUNCTION_POINTER_PARAMETERS],
     },
     Array {
         element: TraitTypeId,
@@ -1097,11 +1098,15 @@ fn source_imported_trait_id(
         })
 }
 
-fn source_scalar_function_pointer_shape(name: &str) -> Option<SourceTraitTypeShape> {
+fn source_scalar_function_pointer_shape<'source>(
+    name: &'source str,
+    resolve_scalar: impl Fn(&'source str) -> Option<FunctionPointerBuiltinType>,
+) -> Option<SourceTraitTypeShape> {
     let mut parameters = [None; MAX_SCALAR_FUNCTION_POINTER_PARAMETERS];
     let mut slots = parameters.iter_mut();
     let signature = crate::parser::scalar_function_pointer_signature(
         crate::parser::ungrouped_type(name),
+        resolve_scalar,
         |parameter| {
             *slots.next()? = Some(parameter);
             Some(())
@@ -5651,7 +5656,14 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 mutable: pointer.mutable,
             });
         }
-        if let Some(shape) = source_scalar_function_pointer_shape(canonical.unwrap_or(name)) {
+        let resolve_scalar = |operand| {
+            FunctionPointerBuiltinType::from_name(
+                self.canonical_type_name(operand).unwrap_or(operand),
+            )
+        };
+        if let Some(shape) =
+            source_scalar_function_pointer_shape(canonical.unwrap_or(name), resolve_scalar)
+        {
             return self.type_with_shape(shape);
         }
         self.interned_type(canonical?)
@@ -6297,9 +6309,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 },
             );
         }
-        if let Some(shape) =
-            source_scalar_function_pointer_shape(canonical.unwrap_or(source_type.text))
-        {
+        let resolve_scalar = |operand| {
+            FunctionPointerBuiltinType::from_name(
+                self.canonical_type_name(operand).unwrap_or(operand),
+            )
+        };
+        if let Some(shape) = source_scalar_function_pointer_shape(
+            canonical.unwrap_or(source_type.text),
+            resolve_scalar,
+        ) {
             if object_argument_uses_parameter(source_type.text, parameters) {
                 return Err(SourceTraitImplementationError {
                     kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
@@ -7201,7 +7219,7 @@ fn supported_source_trait_type(name: &str) -> bool {
         || crate::parser::slice_type(name).is_some()
         || source_static_reference_type(name).is_some()
         || source_raw_pointer_type(name).is_some()
-        || source_scalar_function_pointer_shape(name).is_some()
+        || crate::parser::scalar_function_pointer_syntax(name).is_some()
         || trait_object_type(name).is_some()
     {
         return true;
