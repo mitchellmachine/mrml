@@ -77,16 +77,35 @@ impl<const RATE: usize> Sponge<RATE> {
         }
     }
 
-    fn update(&mut self, input: &[u8]) {
+    fn update(&mut self, mut input: &[u8]) {
+        if self.position != 0 {
+            let (prefix, rest) = input.split_at(input.len().min(RATE - self.position));
+            self.absorb_partial(prefix);
+            if self.position < RATE {
+                return;
+            }
+            permute(&mut self.state);
+            self.position = 0;
+            input = rest;
+        }
+
+        let (blocks, tail) = input.as_chunks::<RATE>();
+        for block in blocks {
+            // Every supported rate is a whole number of little-endian lanes.
+            for (lane, bytes) in self.state.iter_mut().zip(block.as_chunks::<8>().0) {
+                *lane ^= u64::from_le_bytes(*bytes);
+            }
+            permute(&mut self.state);
+        }
+        self.absorb_partial(tail);
+    }
+
+    fn absorb_partial(&mut self, input: &[u8]) {
         for &byte in input {
             let lane = self.position / 8;
             let shift = (self.position % 8) * 8;
             self.state[lane] ^= (byte as u64) << shift;
             self.position += 1;
-            if self.position == RATE {
-                permute(&mut self.state);
-                self.position = 0;
-            }
         }
     }
 
@@ -219,6 +238,81 @@ mod tests {
                 "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be"
             )
         );
+    }
+
+    #[test]
+    fn unaligned_split_updates_match_independent_vectors() {
+        let buffer: [u8; 354] =
+            core::array::from_fn(|n| (n.wrapping_sub(1) as u8).wrapping_mul(37).wrapping_add(11));
+        let data = &buffer[1..];
+        for (length, hex) in [
+            (
+                71,
+                "bf5828621a2ea8d1d96d5a0100852a995705cd5a60bf13e8d5161dd8fc051f0a51c5c0cae86438659f1a0fb30efc8a1ed01a837fd93725245f24f3efcc79e1de",
+            ),
+            (
+                72,
+                "7163023fb85589362e8f184399accaa14e0d17da87dcc69cece725c9bef23b0e4dfb12ed015213d3e6f5c5cc98f23c20303dd5a2091df35815f5f242e7a9bfeb",
+            ),
+            (
+                73,
+                "c2823e8b428215ecacce41592b976554f6dbdb5aeba524cdcda69d3e86ac791f7750c24720fc0ffec0966909c519fb53a915f8c9c7b9caba1d2b25d5a3b97cab",
+            ),
+            (
+                143,
+                "184fc1e3dd25ba031bf141c649b7b235d73a43bd6eb469fcca15e7b7b209eb4277ddfba7bdb7a87cec74d960c6b6aa26bbc2e1922ad2d995eb7a5222d6bed1a0",
+            ),
+            (
+                144,
+                "aa338f9f30a37ff886c24a7b4beec1694f3a59a1dc4757e035155525dd791fd9f8e0247228421e60b4c6fa6fb11f1790c4ae40c90883dc5eafd0da054d2f09b8",
+            ),
+            (
+                145,
+                "39359856a4904c9273d5a33fd6927213abd7ba2d608748c4963ee796ee6aede8dd193c820de4b4e0c49880ce63ed09d4058f1c6ec1797c1c00c659c883980b8c",
+            ),
+            (
+                353,
+                "b379ff30b6d48f838c1d9a9794a4862842563d34b7eea3aa183f908cb983ff5a1c0e859439e4c85cbf86cd70460b5774c0eb3d1cca6758e124685ba6f4cdf73f",
+            ),
+        ] {
+            let expected = decode::<64>(hex);
+            for split in 0..=length {
+                let mut sha = Sha3_512::new();
+                sha.update(&data[..split]);
+                sha.update(&[]);
+                sha.update(&data[split..length]);
+                assert_eq!(sha.finalize(), expected);
+            }
+        }
+        for chunk_size in [1, 7, 8, 9, 71, 72, 73, 135, 136, 137, 167, 168, 169, 353] {
+            let mut sha = Sha3_256::new();
+            let mut xof128 = Shake128::new();
+            let mut xof256 = Shake256::new();
+            for chunk in data.chunks(chunk_size) {
+                sha.update(chunk);
+                xof128.update(chunk);
+                xof256.update(chunk);
+            }
+            let mut out = [0; 48];
+            assert_eq!(
+                sha.finalize(),
+                decode("2b77d7bc22d4aac2da5a063ad7a243622933e3f3c59d9cbe11fc3c05db17a7aa")
+            );
+            xof128.finalize(&mut out);
+            assert_eq!(
+                out,
+                decode(
+                    "3c55182c21b2fb90700bef32bda76c5b59ee7fbb9ee4d9decd8af317015dbe51cd24099fc50220abbb263da0d1f99fa9"
+                )
+            );
+            xof256.finalize(&mut out);
+            assert_eq!(
+                out,
+                decode(
+                    "6a08888862b237611aa4abecb7543b058a57e1a3b0955ec6e2f7b35cb1a701a193e51739cf46867a87c0bcc9b249016c"
+                )
+            );
+        }
     }
 
     #[test]
