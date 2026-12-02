@@ -284,9 +284,9 @@ mod tests {
                 "impl",
             ),
             (
-                "pub(crate) use self::step as next;",
-                ParseErrorKind::UnsupportedUsePath,
-                "use",
+                "pub use self::step as next;",
+                ParseErrorKind::UnsupportedPublicUseTarget,
+                "step",
             ),
             (
                 "#[mrml_abi::export(version = 1)] pub(crate) fn step() {}",
@@ -2696,6 +2696,64 @@ mod tests {
         let error = Parser::new(source).parse_module::<2, 2>().unwrap_err();
         assert_eq!(error.kind, ParseErrorKind::ExpectedStructBody);
         assert_eq!(error.span, Span { start: 12, end: 12 });
+    }
+
+    #[test]
+    fn public_struct_imports_track_constructor_visibility() {
+        let template = "ITEM pub use self::Number as Earlier; pub use self::Earlier as Selected;";
+        for (declaration, public_constructor) in [
+            ("pub struct Number;", true),
+            ("pub struct Number(pub u32);", true),
+            ("pub struct Number(u32);", false),
+            ("pub struct Number(pub(crate) u32);", false),
+            ("pub struct Number(pub u32, u8);", false),
+        ] {
+            let source = template.replace("ITEM", declaration);
+            let module = Parser::new(&source).parse_module::<3, 0>().unwrap();
+            for index in [1, 2] {
+                let targets = module.import_targets(index);
+                assert_eq!(targets.type_binding, Some(TypeBinding::Declaration(0)));
+                assert_eq!(targets.value, Some("Number"));
+                assert!(targets.public_type);
+                assert_eq!(targets.public_value, public_constructor);
+            }
+        }
+
+        let private = template.replace("ITEM", "struct Number(pub u32);");
+        let error = Parser::new(&private).parse_module::<3, 0>().unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::UnsupportedPublicUseTarget);
+        assert_eq!(&private[error.span.start..error.span.end], "Number");
+    }
+
+    #[test]
+    fn public_mixed_imports_track_visibility_per_namespace() {
+        let source = concat!(
+            "pub type Number = i32; fn Number() -> i32 { 42 } ",
+            "pub use self::Number as Earlier; pub use self::Earlier as Selected;",
+        );
+        let reversed = source
+            .replace("pub type", "type")
+            .replace("fn Number", "pub fn Number");
+        let both = source.replace("fn Number", "pub fn Number");
+        for (source, public_type, public_value) in [
+            (source, true, false),
+            (reversed.as_str(), false, true),
+            (both.as_str(), true, true),
+        ] {
+            let module = Parser::new(source).parse_module::<4, 0>().unwrap();
+            for index in [2, 3] {
+                let targets = module.import_targets(index);
+                assert_eq!(targets.type_binding, Some(TypeBinding::Declaration(0)));
+                assert_eq!(targets.value, Some("Number"));
+                assert_eq!(targets.public_type, public_type);
+                assert_eq!(targets.public_value, public_value);
+            }
+        }
+
+        let private = source.replace("pub type", "type");
+        let error = Parser::new(&private).parse_module::<4, 0>().unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::UnsupportedPublicUseTarget);
+        assert_eq!(&private[error.span.start..error.span.end], "Number");
     }
 
     #[test]

@@ -2462,6 +2462,120 @@ mod tests {
     }
 
     #[test]
+    fn compound_method_conditions_report_the_invalid_operand() {
+        for (condition, kind, spelling) in [
+            (
+                "0u8 < 256",
+                SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral,
+                "256",
+            ),
+            (
+                "true == 'a'",
+                SourceTraitImplementationErrorKind::TraitMethodScalarLiteralResultMismatch,
+                "'a'",
+            ),
+            (
+                "flag && 1",
+                SourceTraitImplementationErrorKind::TraitMethodLogicalRequiresBooleanOperands,
+                "1",
+            ),
+            (
+                "flag && value",
+                SourceTraitImplementationErrorKind::TraitMethodLogicalRequiresBooleanOperands,
+                "value",
+            ),
+            (
+                "value < flag",
+                SourceTraitImplementationErrorKind::UnsupportedTraitMethodComparisonInputs,
+                "flag",
+            ),
+            (
+                "value",
+                SourceTraitImplementationErrorKind::NonBooleanMethodCondition,
+                "value",
+            ),
+        ] {
+            let source = concat!(
+                "trait Check { fn choose(flag: bool, value: u8) -> u8 { ",
+                "if CONDITION { value } else { 42 } } } impl Check for u8 {}",
+            )
+            .replace("CONDITION", condition);
+            let module = Parser::new(&source).parse_module::<2, 2>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
+    fn method_constant_conditions_respect_comparison_and_logical_types() {
+        let method_source = |condition: &str| {
+            concat!(
+                "trait Check { fn choose(flag: bool, value: u8) -> u8 { ",
+                "if CONDITION { value / 0 } else { value } } } impl Check for u8 {}",
+            )
+            .replace("CONDITION", condition)
+        };
+        for condition in [
+            "-128i8 > -127",
+            "'é' < 'Z'",
+            "b'A' < 64",
+            "64 > b'A'",
+            "flag && false",
+            "(1 < 2) && (2 < 1)",
+        ] {
+            let source = method_source(condition);
+            let module = Parser::new(&source).parse_module::<2, 2>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+        }
+
+        for condition in ["-128i8 < -127", "b'A' > 64", "flag || true", "flag"] {
+            let source = method_source(condition);
+            let module = Parser::new(&source).parse_module::<2, 2>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(
+                error.kind,
+                SourceTraitImplementationErrorKind::ZeroMethodArithmeticDivisor
+            );
+            assert_eq!(&source[error.span.start..error.span.end], "0");
+        }
+    }
+
+    #[test]
+    fn method_literal_conditions_only_check_divisors_on_reachable_paths() {
+        let source = concat!(
+            "trait Check { fn choose(value: u8) -> u8 { ",
+            "if false { let quotient: u8 = value / 0; quotient } else { value } ",
+            "} } impl Check for u8 {}",
+        );
+        let module = Parser::new(source).parse_module::<2, 1>().unwrap();
+        let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+        SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
+
+        for (source, kind, spelling) in [
+            (
+                source.replace("if false", "if true"),
+                SourceTraitImplementationErrorKind::ZeroMethodArithmeticDivisor,
+                "0",
+            ),
+            (
+                source.replace("value / 0", "value / 256"),
+                SourceTraitImplementationErrorKind::InvalidIntegerDefaultMethodLiteral,
+                "256",
+            ),
+        ] {
+            let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
+            let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
+            let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
+        }
+    }
+
+    #[test]
     fn method_division_checks_integer_divisors_and_accepts_zero_numerators() {
         let source = concat!(
             "trait Check { ",
@@ -2984,21 +3098,23 @@ mod tests {
         let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
         SourceTraitImplementationTable::from_module(&module, &traits).unwrap();
 
-        for (source, kind) in [
+        for (source, kind, spelling) in [
             (
                 source.replace("right: u8", "right: u16"),
                 SourceTraitImplementationErrorKind::UnsupportedTraitMethodComparisonInputs,
+                "right",
             ),
             (
                 source.replace("let result: bool", "let result: u8"),
                 SourceTraitImplementationErrorKind::TraitMethodComparisonRequiresBooleanResult,
+                "left != right",
             ),
         ] {
             let module = Parser::new(&source).parse_module::<2, 1>().unwrap();
             let traits = SourceTraitDeclarationTable::from_module(&module).unwrap();
             let error = SourceTraitImplementationTable::from_module(&module, &traits).unwrap_err();
             assert_eq!(error.kind, kind);
-            assert_eq!(&source[error.span.start..error.span.end], "left != right");
+            assert_eq!(&source[error.span.start..error.span.end], spelling);
         }
     }
 
@@ -3027,7 +3143,7 @@ mod tests {
             error.kind,
             SourceTraitImplementationErrorKind::UnsupportedTraitMethodComparisonInputs
         );
-        assert_eq!(&source[error.span.start..error.span.end], "left >= right");
+        assert_eq!(&source[error.span.start..error.span.end], "right");
     }
 
     #[test]
@@ -3135,7 +3251,7 @@ mod tests {
             (
                 source.replace("false && value", "false && 1u8"),
                 SourceTraitImplementationErrorKind::TraitMethodLogicalRequiresBooleanOperands,
-                "false && 1u8",
+                "1u8",
             ),
             (
                 source.replace("fn closed() -> bool", "fn closed() -> u8"),

@@ -1243,15 +1243,24 @@ pub(crate) enum TraitMethodLogicalOperand<'source> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TraitMethodBinaryOperand<'source> {
-    Input(TraitMethodBodyInput),
-    Integer { literal: &'source str, span: Span },
-    ScalarLiteral { literal: &'source str, span: Span },
+    Input {
+        source: TraitMethodBodyInput,
+        span: Span,
+    },
+    Integer {
+        literal: &'source str,
+        span: Span,
+    },
+    ScalarLiteral {
+        literal: &'source str,
+        span: Span,
+    },
 }
 
 impl<'source> TraitMethodValue<'source> {
     fn binary_operand(self) -> Option<TraitMethodBinaryOperand<'source>> {
         match self {
-            Self::Input { source, .. } => Some(TraitMethodBinaryOperand::Input(source)),
+            Self::Input { source, span } => Some(TraitMethodBinaryOperand::Input { source, span }),
             Self::Integer { literal, span } => {
                 Some(TraitMethodBinaryOperand::Integer { literal, span })
             }
@@ -1554,6 +1563,7 @@ impl<'source> ConstItem<'source> {
 enum UseScope {
     Root,
     Local,
+    Core { root: Span, absolute: bool },
     CoreMemory,
     CorePrimitive,
     CoreMarker(Option<Span>),
@@ -1568,6 +1578,7 @@ enum ExternalUse {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UseAlias<'source> {
+    pub public: bool,
     pub target: &'source str,
     pub target_span: Span,
     pub name: &'source str,
@@ -1586,6 +1597,7 @@ impl UseAlias<'_> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TypeAlias<'source> {
+    pub public: bool,
     pub name: &'source str,
     pub name_span: Span,
     pub target: TypeRef<'source>,
@@ -2333,6 +2345,37 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
     TraitImplementation(TraitImplementation<'source>),
 }
 
+impl<'source, const MAX_PARAMETERS: usize> Item<'source, MAX_PARAMETERS> {
+    fn public_value_name(&self) -> Option<&'source str> {
+        match self {
+            Self::Function(function) if function.public => Some(function.name),
+            Self::Const(item) | Self::Static(item) if item.public => Some(item.name),
+            Self::Struct(declaration)
+                if declaration.public
+                    && declaration.has_value_constructor
+                    && declaration
+                        .fields()
+                        .iter()
+                        .flatten()
+                        .all(|field| field.public) =>
+            {
+                Some(declaration.name)
+            }
+            _ => None,
+        }
+    }
+
+    fn public_type_name(&self) -> Option<&'source str> {
+        match self {
+            Self::TypeAlias(alias) if alias.public => Some(alias.name),
+            Self::Struct(declaration) if declaration.public => Some(declaration.name),
+            Self::Enum(declaration) if declaration.public => Some(declaration.name),
+            Self::Trait(declaration) if declaration.public => Some(declaration.name),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TypeBinding<'source> {
     Declaration(usize),
@@ -2345,6 +2388,9 @@ pub(crate) struct ImportTargets<'source> {
     pub(crate) value: Option<&'source str>,
     pub(crate) type_binding: Option<TypeBinding<'source>>,
     pub(crate) layout: crate::expression::LayoutNames,
+    pub(crate) public_value: bool,
+    pub(crate) public_type: bool,
+    pub(crate) public_macro: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2497,6 +2543,25 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             && !self.imported_sized_marker("core")
     }
 
+    fn validate_public_imports(&self) -> Result<(), ParseError> {
+        for (index, item) in self.items().iter().enumerate() {
+            let Some(Item::UseAlias(alias)) = item else {
+                continue;
+            };
+            if !alias.public {
+                continue;
+            }
+            let targets = self.import_targets(index);
+            if !targets.public_value && !targets.public_type && !targets.public_macro {
+                return Err(ParseError {
+                    kind: ParseErrorKind::UnsupportedPublicUseTarget,
+                    span: alias.target_span,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_import_targets(&mut self) {
         // Each pass can resolve at least one more link in a forward import chain.
         for _ in 0..self.item_count {
@@ -2510,14 +2575,18 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     let current = match external {
                         ExternalUse::Layout(layout) => ImportTargets {
                             layout,
+                            public_value: alias.public && layout.function.is_some(),
+                            public_macro: alias.public && layout.offset_of,
                             ..ImportTargets::default()
                         },
                         ExternalUse::Primitive => ImportTargets {
                             type_binding: Some(TypeBinding::Primitive(alias.target)),
+                            public_type: alias.public,
                             ..ImportTargets::default()
                         },
                         ExternalUse::SizedMarker { .. } => ImportTargets {
                             type_binding: Some(TypeBinding::SizedMarker),
+                            public_type: alias.public,
                             ..ImportTargets::default()
                         },
                     };
@@ -2533,7 +2602,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     _ => None,
                 });
                 let imported_layout = self.imported_layout_names(alias.target);
-                let current = ImportTargets {
+                let mut current = ImportTargets {
                     // Constructor names participate in import binding and duplicate checks.
                     // The scalar evaluator still only looks up functions, constants, and statics.
                     value: previous.value.or_else(|| {
@@ -2552,7 +2621,39 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                         function: previous.layout.function.or(imported_layout.function),
                         offset_of: previous.layout.offset_of || imported_layout.offset_of,
                     },
+                    ..ImportTargets::default()
                 };
+                if alias.public {
+                    current.public_value = current.value.is_some_and(|resolved| {
+                        (resolved == alias.target
+                            && self
+                                .items()
+                                .iter()
+                                .flatten()
+                                .any(|item| item.public_value_name() == Some(resolved)))
+                            || self.imported_target(alias.target, |targets| {
+                                targets.value.filter(|_| targets.public_value)
+                            }) == Some(resolved)
+                    }) || self
+                        .imported_target(alias.target, |targets| {
+                            targets.layout.function.filter(|_| targets.public_value)
+                        })
+                        .is_some();
+                    current.public_macro = self
+                        .imported_target(alias.target, |targets| targets.public_macro.then_some(()))
+                        .is_some();
+                    current.public_type = current.type_binding.is_some_and(|resolved| {
+                        matches!(resolved, TypeBinding::Declaration(index)
+                            if direct_type == Some(index)
+                                && self.items[index]
+                                    .as_ref()
+                                    .and_then(Item::public_type_name)
+                                    .is_some())
+                            || self.imported_target(alias.target, |targets| {
+                                targets.type_binding.filter(|_| targets.public_type)
+                            }) == Some(resolved)
+                    });
+                }
                 changed |= current != previous;
                 self.import_targets[index] = current;
             }
@@ -2642,6 +2743,7 @@ pub enum ParseErrorKind {
     UnsupportedStructDeclaration,
     UnsupportedEnumDeclaration,
     UnsupportedUsePath,
+    UnsupportedPublicUseTarget,
     UnsupportedScalarTypeAlias,
     ExpectedUseSeparator,
     UnsupportedVisibilityScope,
@@ -5547,7 +5649,7 @@ impl<'source> Parser<'source> {
         Ok(attributes)
     }
 
-    fn type_alias(&mut self) -> Result<TypeAlias<'source>, ParseError> {
+    fn type_alias(&mut self, public: bool) -> Result<TypeAlias<'source>, ParseError> {
         let name = self.value_identifier()?;
         if name.text == "_" || is_primitive_type_name(name.text) {
             return Err(self.error(ParseErrorKind::UnsupportedScalarTypeAlias, Some(name)));
@@ -5576,6 +5678,7 @@ impl<'source> Parser<'source> {
             });
         }
         Ok(TypeAlias {
+            public,
             name: name.text,
             name_span: name.span,
             target,
@@ -7745,6 +7848,7 @@ impl<'source> Parser<'source> {
         &mut self,
         target: Token<'source>,
         scope: UseScope,
+        public: bool,
     ) -> Result<UseAlias<'source>, ParseError> {
         let external = match scope {
             UseScope::CoreMemory => Some(ExternalUse::Layout(
@@ -7771,6 +7875,7 @@ impl<'source> Parser<'source> {
             return Err(self.error(ParseErrorKind::UnsupportedUsePath, expected_alias));
         };
         Ok(UseAlias {
+            public,
             target: target.text,
             target_span: target.span,
             name: name.text,
@@ -7784,13 +7889,14 @@ impl<'source> Parser<'source> {
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         scope: UseScope,
         group_depth: usize,
+        public: bool,
     ) -> Result<(), ParseError> {
         if let Some(open) = self.take_text("{")? {
             if group_depth == MAX_DELIMITER_DEPTH {
                 return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(open)));
             }
             while self.take_text("}")?.is_none() {
-                self.use_tree(module, scope, group_depth + 1)?;
+                self.use_tree(module, scope, group_depth + 1, public)?;
                 if self.take_text("}")?.is_some() {
                     break;
                 }
@@ -7804,39 +7910,47 @@ impl<'source> Parser<'source> {
         if scope == UseScope::Root
             && (absolute || !self.peek()?.is_some_and(|token| token.text == "as"))
         {
-            let root_name = target.map(|token| token.identifier().unwrap_or(token).text);
-            let mut scope = match (absolute, root_name) {
-                (_, Some("core")) => UseScope::CoreMemory,
-                (false, Some("self" | "crate")) => UseScope::Local,
-                _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, target)),
+            let root =
+                target.ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, None))?;
+            let root_name = root.identifier().unwrap_or(root).text;
+            let scope = match (absolute, root_name) {
+                (_, "core") => UseScope::Core {
+                    root: root.span,
+                    absolute,
+                },
+                (false, "self" | "crate") => UseScope::Local,
+                _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(root))),
             };
             self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-            if scope == UseScope::CoreMemory {
-                let module_name = self.take()?.and_then(Token::identifier);
-                scope = match module_name.map(|name| name.text) {
-                    Some("mem") => UseScope::CoreMemory,
-                    Some("primitive") => UseScope::CorePrimitive,
-                    Some("marker") => {
-                        UseScope::CoreMarker(target.filter(|_| !absolute).map(|root| root.span))
+            return self.use_tree(module, scope, group_depth, public);
+        }
+
+        if let UseScope::Core { root, absolute } = scope {
+            let relative_root = (!absolute).then_some(root);
+            let scope = match target.and_then(Token::identifier).map(|name| name.text) {
+                Some("mem") => UseScope::CoreMemory,
+                Some("primitive") => UseScope::CorePrimitive,
+                Some("marker") => UseScope::CoreMarker(relative_root),
+                _ => {
+                    return Err(ParseError {
+                        kind: ParseErrorKind::UnsupportedUsePath,
+                        span: root,
+                    });
+                }
+            };
+            self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+            if let Some(span) = relative_root {
+                match scope {
+                    UseScope::CorePrimitive => {
+                        module.relative_core_primitive_import.get_or_insert(span);
                     }
-                    _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, target)),
-                };
-                self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-                if !absolute && let Some(root) = target {
-                    match scope {
-                        UseScope::CorePrimitive => {
-                            module
-                                .relative_core_primitive_import
-                                .get_or_insert(root.span);
-                        }
-                        UseScope::CoreMemory => {
-                            module.relative_core_layout_import.get_or_insert(root.span);
-                        }
-                        _ => {}
+                    UseScope::CoreMemory => {
+                        module.relative_core_layout_import.get_or_insert(span);
                     }
+                    _ => {}
                 }
             }
-            return self.use_tree(module, scope, group_depth);
+            return self.use_tree(module, scope, group_depth, public);
         }
 
         if module.item_count == MAX_ITEMS {
@@ -7851,7 +7965,7 @@ impl<'source> Parser<'source> {
             .and_then(Token::value_identifier)
             .filter(|target| target.text != "_")
             .ok_or_else(|| self.error(kind, target))?;
-        let alias = self.use_alias(target, scope)?;
+        let alias = self.use_alias(target, scope, public)?;
         module.items[module.item_count] = Some(Item::UseAlias(alias));
         module.item_count += 1;
         Ok(())
@@ -7860,8 +7974,9 @@ impl<'source> Parser<'source> {
     fn use_declaration<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         &mut self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        public: bool,
     ) -> Result<(), ParseError> {
-        self.use_tree(module, UseScope::Root, 0)?;
+        self.use_tree(module, UseScope::Root, 0, public)?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
         Ok(())
     }
@@ -7941,10 +8056,10 @@ impl<'source> Parser<'source> {
                 return Err(self.error(ParseErrorKind::ExportNameRequiresFunction, Some(name)));
             }
             if keyword.is_some_and(|token| token.text == "use") {
-                if visibility.is_some() || no_mangle || naked || export_abi.is_some() {
+                if no_mangle || naked || export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
                 }
-                self.use_declaration(module)?;
+                self.use_declaration(module, public)?;
                 continue;
             }
             if let Some(keyword) = keyword
@@ -8125,7 +8240,7 @@ impl<'source> Parser<'source> {
                     }
                 }
                 Some("static") if !no_mangle && !naked => Item::Static(self.const_item(public)?),
-                Some("type") if !no_mangle && !naked => Item::TypeAlias(self.type_alias()?),
+                Some("type") if !no_mangle && !naked => Item::TypeAlias(self.type_alias(public)?),
                 Some("trait") if !no_mangle && !naked => {
                     Item::Trait(self.trait_declaration(public)?)
                 }
@@ -8167,6 +8282,7 @@ impl<'source> Parser<'source> {
             module.item_count += 1;
         }
         module.resolve_import_targets();
+        module.validate_public_imports()?;
         self.validate_named_sized_bounds(module)?;
         Ok(())
     }

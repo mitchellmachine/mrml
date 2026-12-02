@@ -297,6 +297,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedRelaxedTraitBound) => {
                 "only Rust's implicit Sized bound can be relaxed, once"
             }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedPublicUseTarget) => {
+                "public re-exports currently require at least one supported public binding"
+            }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
                 "expected a local alias or a supported `core::primitive`, `core::mem`, or `core::marker::Sized` import"
             }
@@ -1547,6 +1550,141 @@ mod tests {
     }
 
     #[test]
+    fn public_core_type_imports_preserve_primitive_identity() {
+        let source = concat!(
+            "pub use self::Byte as Number; pub use ::core::primitive::u8 as Byte; ",
+            "pub use core::marker::Sized as Bound; trait Rule<T: Bound> {} ",
+            "impl Rule<u8> for u16 {} const VALUE: Number = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE as i32 }",
+        );
+        let private = source.replace("pub use", "use");
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(source, "answer", format).unwrap().bytes(),
+                compile(&private, "answer", format).unwrap().bytes(),
+            );
+        }
+
+        let private_alias = source.replace("pub use ::core", "use ::core");
+        let error = compile(&private_alias, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedPublicUseTarget),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&private_alias[span.start..span.end], "Byte");
+    }
+
+    #[test]
+    fn reexported_constants_and_statics_keep_their_underlying_bindings() {
+        let source = concat!(
+            "pub use crate::{BASE as SEED, BONUS as EXTRA}; ",
+            "pub const BASE: i32 = 40; pub static BONUS: i32 = 2; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { SEED + EXTRA }",
+        );
+        let private = source.replace("pub use", "use");
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(source, "answer", format).unwrap().bytes(),
+                compile(&private, "answer", format).unwrap().bytes(),
+            );
+        }
+
+        let crate_visible = source.replace("pub static BONUS", "pub(crate) static BONUS");
+        let error = compile(&crate_visible, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedPublicUseTarget),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&crate_visible[span.start..span.end], "BONUS");
+    }
+
+    #[test]
+    fn reexports_resolve_through_public_type_aliases() {
+        let source = concat!(
+            "pub type Number = i32; pub use self::Number as Intermediate; ",
+            "pub use self::Intermediate as ResultValue; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> ResultValue { 42 }",
+        );
+        let private = source.replace("pub use", "use");
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(source, "answer", format).unwrap().bytes(),
+                compile(&private, "answer", format).unwrap().bytes(),
+            );
+        }
+
+        let crate_visible = source.replace("pub type Number", "pub(crate) type Number");
+        let error = compile(&crate_visible, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedPublicUseTarget),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&crate_visible[span.start..span.end], "Number");
+    }
+
+    #[test]
+    fn reexports_resolve_through_public_function_aliases() {
+        let source = concat!(
+            "pub use self::forward as select; pub use crate::step as forward; ",
+            "pub fn step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { select(40) }",
+        );
+        let private = source.replace("pub use", "use");
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(source, "answer", format).unwrap().bytes(),
+                compile(&private, "answer", format).unwrap().bytes(),
+            );
+        }
+
+        let private_alias = source.replace("pub use crate::step", "use crate::step");
+        let error = compile(&private_alias, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedPublicUseTarget),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&private_alias[span.start..span.end], "forward");
+    }
+
+    #[test]
+    fn restricted_local_imports_keep_the_existing_alias_bindings() {
+        let restricted = concat!(
+            "pub(crate) use self::add_step as lift; ",
+            "pub(self) use crate::{BASE as seed}; ",
+            "pub(in crate) use self::lift as forward; ",
+            "const BASE: i32 = 40; fn add_step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { forward(seed) }",
+        );
+        let private = restricted
+            .replace("pub(crate) ", "")
+            .replace("pub(self) ", "")
+            .replace("pub(in crate) ", "");
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(restricted, "answer", format).unwrap().bytes(),
+                compile(&private, "answer", format).unwrap().bytes(),
+            );
+            assert_eq!(
+                compile(restricted, "forward", format).unwrap_err().kind,
+                CompileErrorKind::FunctionNotFound,
+            );
+        }
+
+        let public_import = restricted.replace("pub(crate) use", "pub use");
+        let error = compile(&public_import, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedPublicUseTarget),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&public_import[span.start..span.end], "add_step");
+    }
+
+    #[test]
     fn typed_const_evaluation_can_read_imported_module_values() {
         let sources = [
             concat!(
@@ -2543,6 +2681,78 @@ mod tests {
             error.kind,
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedConstantType)
         );
+    }
+
+    #[test]
+    fn public_layout_imports_keep_separate_value_and_macro_bindings() {
+        let source = concat!(
+            "pub use self::query as inspect; ",
+            "pub use core::mem::{size_of as query, offset_of as query}; ",
+            "#[repr(C)] struct Pair { a: u8, b: u32 } ",
+            "const VALUE: i32 = (inspect::<u8>() + inspect!(Pair, b) + 37) as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let private = source.replace("pub use", "use");
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(source, "answer", format).unwrap().bytes(),
+                compile(&private, "answer", format).unwrap().bytes(),
+            );
+        }
+
+        for item in ["size_of", "offset_of"] {
+            let private = [
+                "use core::mem::",
+                item,
+                " as query; pub use self::query as inspect; ",
+                "fn answer() -> i32 { 42 }",
+            ]
+            .concat();
+            let error = compile(&private, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Parse(ParseErrorKind::UnsupportedPublicUseTarget),
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&private[span.start..span.end], "query");
+        }
+    }
+
+    #[test]
+    fn grouped_core_imports_resolve_supported_submodules() {
+        let body = concat!(
+            "trait Rule<T: Fixed> {} impl Rule<u8> for u16 {} ",
+            "const VALUE: Byte = (size_of::<Byte>() + 41) as Byte; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE as i32 }",
+        );
+        let grouped = [
+            "use core::{primitive::{u8 as Byte}, marker::Sized as Fixed, mem::size_of}; ",
+            body,
+        ]
+        .concat();
+        let separate = [
+            "use core::primitive::u8 as Byte; use core::marker::Sized as Fixed; ",
+            "use core::mem::size_of; ",
+            body,
+        ]
+        .concat();
+        let absolute = grouped.replace("use core", "struct core; use ::core");
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            let expected = compile(&separate, "answer", format).unwrap();
+            assert_eq!(
+                compile(&grouped, "answer", format).unwrap().bytes(),
+                expected.bytes(),
+            );
+            assert_eq!(
+                compile(&absolute, "answer", format).unwrap().bytes(),
+                expected.bytes(),
+            );
+        }
+
+        let relative = grouped.replace("use core", "struct core; use core");
+        let error = compile(&relative, "answer", ObjectFormat::Elf64).unwrap_err();
+        let span = error.span.unwrap();
+        assert_eq!(&relative[span.start..span.end], "core");
     }
 
     #[test]
