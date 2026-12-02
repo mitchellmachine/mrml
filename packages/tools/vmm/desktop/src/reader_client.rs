@@ -189,7 +189,8 @@ fn children(walker: &Com, root: &Com) -> Result<Vec<Com>> {
     let mut child = next(4, root.0)?;
     let mut nodes = Vec::new();
     while let Some(c) = child {
-        if nodes.len() == 9 {
+        // The native reader can also expose its title bar and optional scanout child.
+        if nodes.len() == mrml_desktop::semantics::MAX_NODES + 2 {
             return Err("excess reader nodes".into());
         }
         child = next(6, c.0)?;
@@ -361,11 +362,49 @@ fn post(hwnd: Raw, keys: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-pub fn run(image: String, root_key: String) -> Result<()> {
-    let desktop = Desktop::new()?;
-    Fixture::launch(&desktop.name, &image, &root_key, true)?.wait()
+/// Find the guest's STATIC root or its direct, separately titled scanout child.
+fn fixture_window(guest: &Fixture, parent: Option<Raw>) -> Result<Option<Raw>> {
+    guest.check_running()?;
+    let title = if parent.is_some() {
+        "MRML virtual screen"
+    } else {
+        "MRML workspace"
+    };
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+    let mut after = ptr::null_mut();
+    let root = parent.unwrap_or(ptr::null_mut());
+    // SAFETY: this SDK worker is attached to the private desktop. Both strings live
+    // through enumeration. HWNDs are opaque borrowed identifiers. Verify the guest
+    // PID and, for a child, its direct parent and the parent's live owning thread.
+    unsafe {
+        let mut pid = 0;
+        let thread = if parent.is_some() {
+            let thread = GetWindowThreadProcessId(root, &mut pid);
+            if thread == 0 || pid != guest.pid {
+                return Err("retired reader window".into());
+            }
+            Some(thread)
+        } else {
+            None
+        };
+        loop {
+            after = FindWindowExW(root, after, class.as_ptr(), title.as_ptr());
+            if after.is_null() {
+                return Ok(None);
+            }
+            let owner = GetWindowThreadProcessId(after, &mut pid);
+            if owner != 0 && pid == guest.pid && thread.is_none_or(|expected| owner == expected) {
+                return Ok(Some(after));
+            }
+        }
+    }
 }
-pub fn worker(image: String, root_key: String) -> Result<()> {
+pub fn run(image: String, root_key: String, screen: bool) -> Result<()> {
+    let desktop = Desktop::new()?;
+    Fixture::launch(&desktop.name, &image, &root_key, true, screen)?.wait()
+}
+pub fn worker(image: String, root_key: String, screen: bool) -> Result<()> {
     let desktop = Desktop::current_private_name()?;
     // SAFETY: this thread uses UIA only on the private test desktop.
     let api = unsafe {
@@ -376,26 +415,8 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
         (apartment, api)
     };
     let (_apartment, api) = api;
-    let mut guest = Fixture::launch(&desktop, &image, &root_key, false)?;
-    let title: Vec<_> = "MRML workspace\0".encode_utf16().collect();
-    let hwnd = until("WHP reader window", || {
-        guest.check_running()?;
-        let mut after = ptr::null_mut();
-        loop {
-            // SAFETY: enumerate only exact-title fixture windows, checking their PID before use.
-            unsafe {
-                after = FindWindowExW(ptr::null_mut(), after, ptr::null(), title.as_ptr());
-                if after.is_null() {
-                    return Ok(None);
-                }
-                let mut pid = 0;
-                GetWindowThreadProcessId(after, &mut pid);
-                if pid == guest.pid {
-                    return Ok(Some(after));
-                }
-            }
-        }
-    })?;
+    let mut guest = Fixture::launch(&desktop, &image, &root_key, false, screen)?;
+    let hwnd = until("WHP reader window", || fixture_window(&guest, None))?;
     guest.hwnd = hwnd;
     // SAFETY: activate only the PID-verified guest on this worker's unshown test desktop.
     unsafe {
@@ -473,6 +494,19 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
         return Err("semantic client changed the guest workspace".into());
     }
     focused("4.0")?;
+    // The seat fixture samples only the known public tile before any text is entered.
+    // UIA itself receives no pixels or additional control patterns.
+    let check_tile = |label, expected| -> Result<()> {
+        until(label, || {
+            let Some(child) = fixture_window(&guest, Some(hwnd))? else {
+                return Ok(None);
+            };
+            Ok((crate::ui::platform::Screen::tile_sample(child)? == expected).then_some(()))
+        })
+    };
+    if screen {
+        check_tile("initial virtual screen tile", [207, 193, 174])?;
+    }
     // One complete Tab traversal, then Enter on the launcher.
     for id in ["5.0", "9.0", "1.0", "2.0", "3.0", "4.0"] {
         post(hwnd, &[9])?;
@@ -493,7 +527,24 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
     {
         return Err("semantic client modified public terminal history".into());
     }
-    post(hwnd, b"STATUS\r")?;
+    if screen {
+        check_tile("opened terminal virtual screen tile", [48, 36, 25])?;
+    }
+    // Move focus away to fence the preceding key edits through the real guest.
+    // Return by ordinary Tab navigation and finish the corrected command.
+    post(hwnd, b"STATUZ\x08\t")?;
+    focused("8.1")?;
+    if !string(history.0, 4)?.is_empty()
+        || !document(&walker, &terminal)?.is_empty()
+        || !log.lock().unwrap().notice.is_empty()
+    {
+        return Err("unsubmitted edit reached public text or notifications".into());
+    }
+    for id in ["9.0", "1.0", "2.0", "3.0", "4.0", "5.0", "7.1"] {
+        post(hwnd, &[9])?;
+        focused(id)?;
+    }
+    post(hwnd, b"S\r")?;
     until("readable Shell ready", || {
         Ok((string(history.0, 4)? == "Shell ready").then_some(()))
     })?;
@@ -582,7 +633,7 @@ pub fn worker(image: String, root_key: String) -> Result<()> {
         ));
     }
     println!(
-        "PASS WHP UIA client: ordered keyboard focus, selected workspace, read-only history, public and private-marker notifications, Braille focus without activation, retired element unavailable and no readable retained value; {} structure, {} global focus events",
+        "PASS WHP UIA client: virtual screen readback {screen}, corrected edit across a focus change, ordered keyboard focus, selected workspace, read-only history, public and private-marker notifications, Braille focus without activation, retired element unavailable and no readable retained value; {} structure, {} global focus events",
         l.structure,
         l.focus.len()
     );
