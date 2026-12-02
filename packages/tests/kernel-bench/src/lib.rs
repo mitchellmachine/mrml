@@ -126,6 +126,305 @@ mod tests {
         UserContext::new(PhysAddr::new(root).unwrap(), entry, 0x7000_0000).unwrap()
     }
 
+    #[test]
+    #[ignore = "opt-in hosted blocked receive measurement"]
+    fn blocked_echo_stages() {
+        for clients in [1usize, 2] {
+            for records in [1usize, 3] {
+                checked_blocked_echo::<524288>(clients, records, 0);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in hosted sparse receive measurement"]
+    fn sparse_echo_stages() {
+        for gap_ms in [1, 16] {
+            checked_blocked_echo::<1024>(1, 1, gap_ms);
+        }
+    }
+
+    fn checked_blocked_echo<const ROUNDS: usize>(clients: usize, records: usize, gap_ms: u64) {
+        use mrml_kernel::ScheduleOutcome;
+        use std::time::Instant;
+
+        let mut rt = TaskRuntime::<3, 2>::new(1000, 1).unwrap();
+        let server = rt
+            .create(Priority::NORMAL, context(0x200000, 0x400000))
+            .unwrap();
+        rt.start();
+        assert_eq!(
+            rt.receive_or_block_current()
+                .unwrap()
+                .err()
+                .expect("empty inbox must block")
+                .outcome(),
+            ScheduleOutcome::Idle
+        );
+        assert_eq!(rt.current(), None);
+        let mut request = Endpoint::new(ObjectId(1));
+        let mut reply = Endpoint::new(ObjectId(2));
+        let respond = rt
+            .capabilities_mut(server)
+            .unwrap()
+            .insert(ObjectId(2), Rights::SIGNAL)
+            .unwrap();
+        let mut peers = std::vec::Vec::new();
+        for i in 0..clients {
+            let client = rt
+                .create(
+                    Priority::NORMAL,
+                    context(0x300000 + i as u64 * 4096, 0x500000),
+                )
+                .unwrap();
+            let send = rt
+                .capabilities_mut(client)
+                .unwrap()
+                .insert(ObjectId(1), Rights::SIGNAL)
+                .unwrap();
+            peers.push((client, send));
+        }
+        rt.start();
+        let mut samples = [
+            std::vec::Vec::with_capacity(ROUNDS),
+            std::vec::Vec::with_capacity(ROUNDS),
+        ];
+        let mut data = [[0u8; 48]; 2];
+        let mut starts = [Instant::now(); 2];
+        let len = records * 16;
+        let mut request_wakes = 0usize;
+        let mut reply_wakes = 0usize;
+        let mut switches = 0usize;
+        let run = Instant::now();
+        for round in 0..=ROUNDS {
+            for (i, &(client, send)) in peers.iter().enumerate() {
+                assert_eq!(rt.current(), Some(client));
+                if round > 0 {
+                    let result = rt.receive_ipc_envelope_bounded(client, len, 0).unwrap();
+                    assert_eq!((result.sender(), result.endpoint()), (server, ObjectId(2)));
+                    assert_eq!(result.sequence(), ((round - 1) * clients + i + 1) as u64);
+                    assert_eq!(result.message().payload(), &data[i][..len]);
+                    samples[i].push(starts[i].elapsed().as_nanos());
+                }
+                if round < ROUNDS {
+                    for (j, b) in data[i][..len].iter_mut().enumerate() {
+                        *b = (round + i + j) as u8;
+                    }
+                    if gap_ms != 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(gap_ms));
+                    }
+                    starts[i] = Instant::now();
+                    let sent = rt
+                        .deliver_ipc_with_observation(
+                            client,
+                            server,
+                            &mut request,
+                            send,
+                            &data[i][..len],
+                            &[],
+                        )
+                        .unwrap();
+                    assert_eq!(sent.sequence, (round * clients + i + 1) as u64);
+                    request_wakes += usize::from(sent.woke_receiver);
+                }
+                let outcome = rt
+                    .receive_or_block_current()
+                    .unwrap()
+                    .err()
+                    .expect("empty inbox must block")
+                    .outcome();
+                switches += usize::from(matches!(outcome, ScheduleOutcome::Switch { .. }));
+            }
+            if round == ROUNDS {
+                assert_eq!(rt.current(), None);
+                break;
+            }
+            assert_eq!(rt.current(), Some(server));
+            for (i, &(client, _)) in peers.iter().enumerate() {
+                let incoming = rt.receive_ipc_envelope_bounded(server, len, 0).unwrap();
+                assert_eq!(
+                    (incoming.sender(), incoming.endpoint()),
+                    (client, ObjectId(1))
+                );
+                assert_eq!(incoming.sequence(), (round * clients + i + 1) as u64);
+                assert_eq!(incoming.message().payload(), &data[i][..len]);
+                for (b, received) in data[i][..len].iter_mut().zip(incoming.message().payload()) {
+                    *b = received ^ 0x5a;
+                }
+                let ack = rt
+                    .deliver_ipc_with_observation(
+                        server,
+                        client,
+                        &mut reply,
+                        respond,
+                        &data[i][..len],
+                        &[],
+                    )
+                    .unwrap();
+                reply_wakes += usize::from(ack.woke_receiver);
+            }
+            let outcome = rt
+                .receive_or_block_current()
+                .unwrap()
+                .err()
+                .expect("empty inbox must block")
+                .outcome();
+            switches += usize::from(matches!(outcome, ScheduleOutcome::Switch { .. }));
+        }
+        let elapsed = run.elapsed();
+        assert_eq!(request_wakes, ROUNDS);
+        assert_eq!(reply_wakes, ROUNDS * clients);
+        for (i, times) in samples[..clients].iter_mut().enumerate() {
+            assert_eq!(times.len(), ROUNDS);
+            times.sort_unstable();
+            std::println!(
+                "gap_ms={gap_ms} clients={clients} records={records} peer={i} p50_ns={} p99_ns={} exchanges={} elapsed_ns={} request_wakes={request_wakes} reply_wakes={reply_wakes} scheduler_switches={switches}",
+                times[ROUNDS / 2 - 1],
+                times[(99 * ROUNDS).div_ceil(100) - 1],
+                ROUNDS * clients,
+                elapsed.as_nanos()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "hosted authorized enqueue controls"]
+    fn enqueue_controls() {
+        use std::time::Instant;
+        #[cfg(windows)]
+        let _pin = windows_affinity::pin(0, 3);
+        const ROUNDS: usize = 131072;
+        for depth in [1, 2] {
+            for mode in ["transfer", "ready", "blocked"] {
+                let mut rt = TaskRuntime::<3, 2>::new(1000, 1).unwrap();
+                let server = rt
+                    .create(Priority::NORMAL, context(0x200000, 0x400000))
+                    .unwrap();
+                let mut peers = std::vec::Vec::new();
+                for i in 0..depth {
+                    let id = rt
+                        .create(
+                            Priority::NORMAL,
+                            context(0x300000 + i as u64 * 4096, 0x500000),
+                        )
+                        .unwrap();
+                    let cap = rt
+                        .capabilities_mut(id)
+                        .unwrap()
+                        .insert(ObjectId(1), Rights::SIGNAL)
+                        .unwrap();
+                    peers.push((id, cap));
+                }
+                rt.start();
+                let mut endpoint = Endpoint::new(ObjectId(1));
+                let mut samples = [
+                    std::vec::Vec::with_capacity(ROUNDS),
+                    std::vec::Vec::with_capacity(ROUNDS),
+                ];
+                let mut replies = Endpoint::new(ObjectId(2));
+                let respond = rt
+                    .capabilities_mut(server)
+                    .unwrap()
+                    .insert(ObjectId(2), Rights::SIGNAL)
+                    .unwrap();
+                let mut wakes = 0usize;
+                let mut switches = 0usize;
+                let begin = Instant::now();
+                for round in 0..ROUNDS {
+                    if mode == "blocked" {
+                        assert_eq!(rt.current(), Some(server));
+                        assert!(rt.receive_or_block_current().unwrap().is_err());
+                    }
+                    for (i, &(id, cap)) in peers.iter().enumerate() {
+                        let sequence = (round * depth + i + 1) as u64;
+                        let bytes = [sequence as u8; 16];
+                        let start = Instant::now();
+                        if mode == "transfer" {
+                            let (seq, msg) = rt
+                                .send_ipc(id, server, &mut endpoint, cap, &bytes, &[])
+                                .unwrap();
+                            samples[i].push(start.elapsed().as_nanos());
+                            assert_eq!(seq, sequence);
+                            assert_eq!(black_box(&msg).payload(), &bytes);
+                        } else {
+                            let sent = rt
+                                .deliver_ipc_with_observation(
+                                    id,
+                                    server,
+                                    &mut endpoint,
+                                    cap,
+                                    &bytes,
+                                    &[],
+                                )
+                                .unwrap();
+                            samples[i].push(start.elapsed().as_nanos());
+                            assert_eq!(sent.sequence, sequence);
+                            wakes += usize::from(sent.woke_receiver);
+                            if mode == "blocked" {
+                                assert_eq!(rt.current(), Some(id));
+                                if matches!(
+                                    rt.receive_or_block_current()
+                                        .unwrap()
+                                        .err()
+                                        .unwrap()
+                                        .outcome(),
+                                    mrml_kernel::ScheduleOutcome::Switch { .. }
+                                ) {
+                                    switches += 1;
+                                }
+                            }
+                        }
+                    }
+                    if mode != "transfer" {
+                        if depth == 2 && round % 1024 == 0 {
+                            let (id, cap) = peers[0];
+                            assert_eq!(
+                                rt.deliver_ipc_with_observation(
+                                    id,
+                                    server,
+                                    &mut endpoint,
+                                    cap,
+                                    &[],
+                                    &[]
+                                )
+                                .err(),
+                                Some(mrml_kernel::TaskRuntimeError::InboxFull)
+                            );
+                        }
+                        for (i, &(id, _)) in peers.iter().enumerate() {
+                            let msg = rt.receive_ipc_envelope_bounded(server, 16, 0).unwrap();
+                            let seq = (round * depth + i + 1) as u64;
+                            assert_eq!(
+                                (msg.sender(), msg.sequence(), msg.endpoint()),
+                                (id, seq, ObjectId(1))
+                            );
+                            assert_eq!(msg.message().payload(), &[seq as u8; 16]);
+                        }
+                    }
+                    if mode == "blocked" {
+                        assert_eq!(rt.current(), Some(server));
+                        // Replies release each blocked sender before the next burst.
+                        for &(id, _) in &peers {
+                            rt.deliver_ipc(server, id, &mut replies, respond, &[], &[])
+                                .unwrap();
+                            rt.receive_ipc_envelope_bounded(id, 0, 0).unwrap();
+                        }
+                    }
+                }
+                let elapsed = begin.elapsed().as_nanos();
+                assert_eq!(wakes, if mode == "blocked" { ROUNDS } else { 0 });
+                for (i, data) in samples[..depth].iter_mut().enumerate() {
+                    data.sort_unstable();
+                    std::println!(
+                        "mode={mode} depth={depth} slot={i} p50={} p99={} elapsed_ns={elapsed} wakes={wakes} client_switches={switches}",
+                        data[ROUNDS / 2 - 1],
+                        data[(99 * ROUNDS).div_ceil(100) - 1]
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(windows)]
     mod windows_affinity {
         use core::ffi::c_void;
