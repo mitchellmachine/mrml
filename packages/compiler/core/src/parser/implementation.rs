@@ -1960,33 +1960,216 @@ pub(crate) fn reference_type_parts(text: &str) -> Option<(ReferenceType<'_>, Opt
     ))
 }
 
-fn parse_function_pointer_scalar(tokens: &mut Lexer<'_>, token: Token<'_>) -> Option<()> {
-    if token.kind == TokenKind::OpenParen {
-        return (tokens.next_token().ok()??.kind == TokenKind::CloseParen).then_some(());
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FunctionPointerScalar {
+    Unit,
+    Never,
+    Bool,
+    Char,
+    F32,
+    F64,
+    Integer(crate::IntegerType),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FunctionPointerLifetime {
+    Static,
+    Bound(u8),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FunctionPointerIndirection {
+    RawPointer {
+        mutable: bool,
+    },
+    Reference {
+        mutable: bool,
+        lifetime: FunctionPointerLifetime,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FunctionPointerOperand {
+    scalar: FunctionPointerScalar,
+    indirection: Option<FunctionPointerIndirection>,
+}
+
+impl FunctionPointerOperand {
+    const fn direct(scalar: FunctionPointerScalar) -> Self {
+        Self {
+            scalar,
+            indirection: None,
+        }
     }
-    let name = token.identifier()?.text;
-    (matches!(name, "bool" | "char" | "f32" | "f64") || crate::IntegerType::from_name(name).is_some())
-        .then_some(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FunctionPointerAbi {
+    Rust,
+    C,
+    CUnwind,
+    System,
+    SystemUnwind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ScalarFunctionPointerSignature {
+    abi: FunctionPointerAbi,
+    unsafe_function: bool,
+    variadic: bool,
+    result: FunctionPointerOperand,
+}
+
+fn parse_function_pointer_scalar(
+    tokens: &mut Lexer<'_>,
+    token: Token<'_>,
+) -> Option<FunctionPointerScalar> {
+    if token.kind == TokenKind::OpenParen {
+        return (tokens.next_token().ok()??.kind == TokenKind::CloseParen)
+            .then_some(FunctionPointerScalar::Unit);
+    }
+    Some(match token.identifier()?.text {
+        "bool" => FunctionPointerScalar::Bool,
+        "char" => FunctionPointerScalar::Char,
+        "f32" => FunctionPointerScalar::F32,
+        "f64" => FunctionPointerScalar::F64,
+        name => FunctionPointerScalar::Integer(crate::IntegerType::from_name(name)?),
+    })
+}
+
+fn parse_function_pointer_operand<'source>(
+    tokens: &mut Lexer<'source>,
+    mut token: Token<'source>,
+    mut resolve_lifetime: impl FnMut(Option<&'source str>) -> Option<FunctionPointerLifetime>,
+) -> Option<FunctionPointerOperand> {
+    let indirection = match token.text {
+        "*" => {
+            let mutable = match tokens.next_token().ok()??.text {
+                "const" => false,
+                "mut" => true,
+                _ => return None,
+            };
+            token = tokens.next_token().ok()??;
+            Some(FunctionPointerIndirection::RawPointer { mutable })
+        }
+        "&" => {
+            token = tokens.next_token().ok()??;
+            let lifetime_name = if token.kind == TokenKind::Lifetime {
+                let name = token.text;
+                token = tokens.next_token().ok()??;
+                Some(name)
+            } else {
+                None
+            };
+            let lifetime = match lifetime_name {
+                Some("'static") => FunctionPointerLifetime::Static,
+                Some("'_") | None => resolve_lifetime(None)?,
+                Some(name) => resolve_lifetime(Some(name))?,
+            };
+            let mutable = token.text == "mut";
+            if mutable {
+                token = tokens.next_token().ok()??;
+            }
+            Some(FunctionPointerIndirection::Reference { mutable, lifetime })
+        }
+        _ => None,
+    };
+    Some(FunctionPointerOperand {
+        scalar: parse_function_pointer_scalar(tokens, token)?,
+        indirection,
+    })
 }
 
 pub(crate) fn scalar_function_pointer_type(text: &str) -> Option<()> {
+    scalar_function_pointer_signature(text, |_| Some(())).map(|_| ())
+}
+
+const MAX_FUNCTION_POINTER_LIFETIME_BINDERS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct FunctionPointerLifetimeBinding<'source> {
+    name: &'source str,
+    identity: Option<FunctionPointerLifetime>,
+}
+
+fn function_pointer_lifetime_bindings<'source>(
+    tokens: &mut Lexer<'source>,
+) -> Option<[Option<FunctionPointerLifetimeBinding<'source>>; MAX_FUNCTION_POINTER_LIFETIME_BINDERS]>
+{
+    if tokens.next_token().ok()??.text != "<" {
+        return None;
+    }
+    let mut bindings: [Option<FunctionPointerLifetimeBinding<'source>>;
+        MAX_FUNCTION_POINTER_LIFETIME_BINDERS] = [None; MAX_FUNCTION_POINTER_LIFETIME_BINDERS];
+    let mut count = 0;
+    loop {
+        let lifetime = tokens.next_token().ok()??;
+        if lifetime.text == ">" {
+            return Some(bindings);
+        }
+        if lifetime.kind != TokenKind::Lifetime || matches!(lifetime.text, "'static" | "'_") {
+            return None;
+        }
+        if bindings[..count]
+            .iter()
+            .flatten()
+            .any(|binding| binding.name == lifetime.text)
+        {
+            return None;
+        }
+        *bindings.get_mut(count)? = Some(FunctionPointerLifetimeBinding {
+            name: lifetime.text,
+            identity: None,
+        });
+        count += 1;
+        match tokens.next_token().ok()??.text {
+            ">" => return Some(bindings),
+            "," => {}
+            _ => return None,
+        }
+    }
+}
+
+pub(crate) fn scalar_function_pointer_signature(
+    text: &str,
+    mut push_parameter: impl FnMut(FunctionPointerOperand) -> Option<()>,
+) -> Option<ScalarFunctionPointerSignature> {
     let mut tokens = Lexer::new(text);
     let mut token = tokens.next_token().ok()??;
-    if token.text == "unsafe" {
+    let mut lifetime_bindings = if token.text == "for" {
+        let bindings = function_pointer_lifetime_bindings(&mut tokens)?;
+        token = tokens.next_token().ok()??;
+        bindings
+    } else {
+        [None; MAX_FUNCTION_POINTER_LIFETIME_BINDERS]
+    };
+    let unsafe_function = token.text == "unsafe";
+    if unsafe_function {
         token = tokens.next_token().ok()??;
     }
+    let mut abi = FunctionPointerAbi::Rust;
     if token.text == "extern" {
+        abi = FunctionPointerAbi::C;
         token = tokens.next_token().ok()??;
         if token.kind == TokenKind::String {
-            if !matches!(token.text, "\"C\"" | "\"Rust\"") {
-                return None;
-            }
+            abi = match token.text {
+                "\"C\"" => FunctionPointerAbi::C,
+                "\"C-unwind\"" => FunctionPointerAbi::CUnwind,
+                "\"system\"" => FunctionPointerAbi::System,
+                "\"system-unwind\"" => FunctionPointerAbi::SystemUnwind,
+                "\"Rust\"" => FunctionPointerAbi::Rust,
+                _ => return None,
+            };
             token = tokens.next_token().ok()??;
         }
     }
     if token.text != "fn" || tokens.next_token().ok()??.kind != TokenKind::OpenParen {
         return None;
     }
+    let mut bound_lifetime_count = 0u8;
+    let mut saw_reference_parameter = false;
+    let mut elided_result_lifetime = None;
+    let mut variadic = false;
     let mut parameter = tokens.next_token().ok()??;
     while parameter.kind != TokenKind::CloseParen {
         let mut lookahead = tokens.clone();
@@ -1995,26 +2178,94 @@ pub(crate) fn scalar_function_pointer_type(text: &str) -> Option<()> {
             tokens = lookahead;
             parameter = tokens.next_token().ok()??;
         }
-        parse_function_pointer_scalar(&mut tokens, parameter)?;
+        if parameter.kind == TokenKind::Dot {
+            if !matches!(
+                abi,
+                FunctionPointerAbi::C
+                    | FunctionPointerAbi::CUnwind
+                    | FunctionPointerAbi::System
+                    | FunctionPointerAbi::SystemUnwind
+            ) {
+                return None;
+            }
+            for _ in 0..2 {
+                let dot = tokens.next_token().ok()??;
+                if dot.kind != TokenKind::Dot || dot.span.start != parameter.span.end {
+                    return None;
+                }
+                parameter = dot;
+            }
+            let mut close = tokens.next_token().ok()??;
+            if close.kind == TokenKind::Comma {
+                close = tokens.next_token().ok()??;
+            }
+            if close.kind != TokenKind::CloseParen {
+                return None;
+            }
+            variadic = true;
+            break;
+        }
+        let operand = parse_function_pointer_operand(&mut tokens, parameter, |name| {
+            let binding = match name {
+                Some(name) => Some(
+                    lifetime_bindings
+                        .iter_mut()
+                        .flatten()
+                        .find(|binding| binding.name == name)?,
+                ),
+                None => None,
+            };
+            if let Some(lifetime) = binding.as_ref().and_then(|binding| binding.identity) {
+                return Some(lifetime);
+            }
+            let lifetime = FunctionPointerLifetime::Bound(bound_lifetime_count);
+            bound_lifetime_count = bound_lifetime_count.checked_add(1)?;
+            if let Some(binding) = binding {
+                binding.identity = Some(lifetime);
+            }
+            Some(lifetime)
+        })?;
+        if let Some(FunctionPointerIndirection::Reference { lifetime, .. }) = operand.indirection {
+            elided_result_lifetime = (!saw_reference_parameter).then_some(lifetime);
+            saw_reference_parameter = true;
+        }
+        push_parameter(operand)?;
         match tokens.next_token().ok()??.kind {
             TokenKind::CloseParen => break,
             TokenKind::Comma => parameter = tokens.next_token().ok()??,
             _ => return None,
         }
     }
-    if let Some(arrow) = tokens.next_token().ok()? {
+    let result = if let Some(arrow) = tokens.next_token().ok()? {
         if arrow.kind != TokenKind::Arrow {
             return None;
         }
-        let result = tokens.next_token().ok()??;
-        if result.text != "!" {
-            parse_function_pointer_scalar(&mut tokens, result)?;
-        }
+        let token = tokens.next_token().ok()??;
+        let result = if token.text == "!" {
+            FunctionPointerOperand::direct(FunctionPointerScalar::Never)
+        } else {
+            parse_function_pointer_operand(&mut tokens, token, |name| match name {
+                None => elided_result_lifetime,
+                Some(name) => lifetime_bindings
+                    .iter()
+                    .flatten()
+                    .find(|binding| binding.name == name)
+                    .and_then(|binding| binding.identity),
+            })?
+        };
         if tokens.next_token().ok()?.is_some() {
             return None;
         }
-    }
-    Some(())
+        result
+    } else {
+        FunctionPointerOperand::direct(FunctionPointerScalar::Unit)
+    };
+    Some(ScalarFunctionPointerSignature {
+        abi,
+        unsafe_function,
+        variadic,
+        result,
+    })
 }
 
 pub(crate) fn tuple_type_fields(
@@ -2780,6 +3031,7 @@ pub enum ParseErrorKind {
     UnsupportedTraitImplementationBody,
     UnsupportedRelaxedTraitBound,
     UnsupportedTraitPath,
+    UnsupportedHigherRankedWherePredicate,
     UnsupportedAssociatedTypeBound,
     UnknownLoopLabel,
     UnexpectedClosingDelimiter,
@@ -5198,11 +5450,15 @@ impl<'source> Parser<'source> {
             return Ok((arguments, count, false));
         }
         loop {
-            if count == MAX_SOURCE_TRAIT_ARGUMENTS {
-                let token = self.peek()?;
-                return Err(self.error(ParseErrorKind::TooManyGenericArguments, token));
+            let next = self.peek()?;
+            if let Some(close) = next.filter(|token| matches!(token.text, ">" | ">>")) {
+                self.take()?;
+                return Ok((arguments, count, close.text == ">>"));
             }
-            if self.peek()?.is_none() {
+            if count == MAX_SOURCE_TRAIT_ARGUMENTS {
+                return Err(self.error(ParseErrorKind::TooManyGenericArguments, next));
+            }
+            if next.is_none() {
                 return Err(self.error(ParseErrorKind::UnterminatedDelimiter, None));
             }
             let (argument, consumed_generic_close) = self.type_until_comma_or_generic_close()?;
@@ -5766,6 +6022,12 @@ impl<'source> Parser<'source> {
             return Ok((where_predicates, where_predicate_count));
         }
         loop {
+            if let Some(binder) = self.peek()?.filter(|token| token.text == "for") {
+                return Err(self.error(
+                    ParseErrorKind::UnsupportedHigherRankedWherePredicate,
+                    Some(binder),
+                ));
+            }
             let predicate = if let Some(open) = self.take_text("<")? {
                 if where_predicate_count == MAX_FUNCTION_WHERE_PREDICATES {
                     return Err(self.error(ParseErrorKind::TooManyWherePredicates, Some(open)));

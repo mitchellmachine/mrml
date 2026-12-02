@@ -1049,9 +1049,16 @@ enum TraitObjectContext {
 
 type TupleTraitFields = [Option<TraitTypeId>; crate::expression::MAX_TUPLE_ELEMENTS];
 
+const MAX_SCALAR_FUNCTION_POINTER_PARAMETERS: usize = 8;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SourceTraitTypeShape {
     Tuple(TupleTraitFields),
+    ScalarFunctionPointer {
+        signature: crate::parser::ScalarFunctionPointerSignature,
+        parameters:
+            [Option<crate::parser::FunctionPointerOperand>; MAX_SCALAR_FUNCTION_POINTER_PARAMETERS],
+    },
     Array {
         element: TraitTypeId,
         length: u64,
@@ -1088,6 +1095,22 @@ fn source_imported_trait_id(
             SourceTraitImport::Declaration(id) if *alias == name => Some(*id),
             _ => None,
         })
+}
+
+fn source_scalar_function_pointer_shape(name: &str) -> Option<SourceTraitTypeShape> {
+    let mut parameters = [None; MAX_SCALAR_FUNCTION_POINTER_PARAMETERS];
+    let mut slots = parameters.iter_mut();
+    let signature = crate::parser::scalar_function_pointer_signature(
+        crate::parser::ungrouped_type(name),
+        |parameter| {
+            *slots.next()? = Some(parameter);
+            Some(())
+        },
+    )?;
+    Some(SourceTraitTypeShape::ScalarFunctionPointer {
+        signature,
+        parameters,
+    })
 }
 
 fn source_raw_pointer_type(name: &str) -> Option<crate::parser::RawPointerType<'_>> {
@@ -4982,7 +5005,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         pointee: element, ..
                     },
                 ) => embedded[element.get() as usize],
-                None => 0,
+                Some(SourceTraitTypeShape::ScalarFunctionPointer { .. }) | None => 0,
             };
         }
         embedded
@@ -5628,6 +5651,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 mutable: pointer.mutable,
             });
         }
+        if let Some(shape) = source_scalar_function_pointer_shape(canonical.unwrap_or(name)) {
+            return self.type_with_shape(shape);
+        }
         self.interned_type(canonical?)
     }
 
@@ -6271,6 +6297,17 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 },
             );
         }
+        if let Some(shape) =
+            source_scalar_function_pointer_shape(canonical.unwrap_or(source_type.text))
+        {
+            if object_argument_uses_parameter(source_type.text, parameters) {
+                return Err(SourceTraitImplementationError {
+                    kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
+                    span: source_type.span,
+                });
+            }
+            return self.intern_shape(source_type, shape);
+        }
         if crate::parser::flat_type_name(source_type.text)
             .is_some_and(|(name, _)| traits.get(name).is_some())
         {
@@ -6481,7 +6518,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
             Some(
                 SourceTraitTypeShape::Array { .. }
                 | SourceTraitTypeShape::StaticReference { .. }
-                | SourceTraitTypeShape::RawPointer { .. },
+                | SourceTraitTypeShape::RawPointer { .. }
+                | SourceTraitTypeShape::ScalarFunctionPointer { .. },
             ) => true,
             Some(SourceTraitTypeShape::Slice { .. } | SourceTraitTypeShape::TraitObject { .. }) => {
                 false
@@ -7163,6 +7201,7 @@ fn supported_source_trait_type(name: &str) -> bool {
         || crate::parser::slice_type(name).is_some()
         || source_static_reference_type(name).is_some()
         || source_raw_pointer_type(name).is_some()
+        || source_scalar_function_pointer_shape(name).is_some()
         || trait_object_type(name).is_some()
     {
         return true;
