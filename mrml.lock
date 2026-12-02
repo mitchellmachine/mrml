@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 302
+compile_edges = 303
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 248
+package_edges = 249
 system_release_edges = 3
 
 [[package]]
@@ -1122,9 +1122,9 @@ isolation_default = "platform"
 isolation_minimum = "platform"
 isolation_maximum = "platform"
 isolation_supported = ["platform"]
-compile_dependencies = ["org.mrml.service.certificate"]
+compile_dependencies = ["org.mrml.library.http", "org.mrml.service.certificate"]
 
-static_runtime = ["org.mrml.service.certificate"]
+static_runtime = ["org.mrml.library.http", "org.mrml.service.certificate"]
 boot_bound = []
 system_release_bound = []
 
