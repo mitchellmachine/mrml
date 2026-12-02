@@ -22,11 +22,32 @@ const MEDIA: [(&str, u64, &str); 2] = [
     ),
 ];
 
+const PAYLOADS: [(&str, u64, u64, &str); 2] = [
+    (
+        "vmlinuz-linux",
+        41911u64,
+        17445376u64,
+        "071e7c01602601f2b04af4a60fa180b103aedbba6e2c921089390b758f33e941",
+    ),
+    (
+        "initramfs-linux.img",
+        134,
+        85557704,
+        "4c41d5e1871133ba54645a05f3c4e8d144dbd9380c0336c409c2f06eb0f8e0d2",
+    ),
+];
+#[path = "arch_guest_preflight.rs"]
+mod preflight;
 pub fn command(args: &[String]) -> Result<(), String> {
     if let [verb, cache, destination] = args
         && verb == "prepare"
     {
         return prepare(Path::new(cache), Path::new(destination));
+    }
+    if let [verb, cache, prepared] = args
+        && verb == "preflight"
+    {
+        return preflight::command(Path::new(cache), Path::new(prepared));
     }
     let [verb, directory] = args else {
         return Err(USAGE.into());
@@ -55,7 +76,10 @@ pub fn command(args: &[String]) -> Result<(), String> {
 }
 
 fn verify(path: &Path, size: u64, expected: &str) -> Result<(), String> {
-    let mut reader = File::open(path).map_err(|e| e.to_string())?.take(size + 1);
+    verify_reader(File::open(path).map_err(|e| e.to_string())?, size, expected)
+}
+fn verify_reader(input: impl Read, size: u64, expected: &str) -> Result<(), String> {
+    let mut reader = input.take(size + 1);
     let mut hash = sha256::Sha256::new();
     let mut bytes = 0;
     let mut buffer = vec![0; 1024 * 1024];
@@ -161,20 +185,7 @@ fn prepare(cache: &Path, destination: &Path) -> Result<(), String> {
     if !destination.exists() {
         std::fs::create_dir(destination).map_err(|e| e.to_string())?;
     }
-    for (name, sector, size, hash) in [
-        (
-            "vmlinuz-linux",
-            41911u64,
-            17445376u64,
-            "071e7c01602601f2b04af4a60fa180b103aedbba6e2c921089390b758f33e941",
-        ),
-        (
-            "initramfs-linux.img",
-            134,
-            85557704,
-            "4c41d5e1871133ba54645a05f3c4e8d144dbd9380c0336c409c2f06eb0f8e0d2",
-        ),
-    ] {
+    for (name, sector, size, hash) in PAYLOADS {
         let output = destination.join(name);
         match std::fs::symlink_metadata(&output) {
             Ok(meta) if meta.is_file() => verify(&output, size, hash)?,
@@ -195,8 +206,7 @@ fn prepare(cache: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub const USAGE: &str =
-    "mrml arch-guest <fetch|check-cache> CACHE | mrml arch-guest prepare CACHE OUTPUT";
+pub const USAGE: &str = "mrml arch-guest <fetch|check-cache> CACHE | mrml arch-guest <prepare|preflight> CACHE PREPARED";
 
 #[cfg(test)]
 mod tests {
