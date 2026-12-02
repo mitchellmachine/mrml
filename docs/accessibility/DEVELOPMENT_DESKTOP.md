@@ -38,7 +38,7 @@ Try opening CLISHELL, typing `status` and pressing Enter. The reader announces �
 
 ## Use a host screen reader
 
-Launch the semantic window with the same signed guest and independent verification key. The default leaves built-in speech off. The window works without a framebuffer grant. Add `--inspect-only` for inspection and local review with guest keyboard and routing endpoints withheld.
+Launch the semantic window with the same signed guest and independent verification key. The default leaves built-in speech off. The default reader window works without a framebuffer grant. On Windows, a local keyboard user can add `--screen` to show the guest scanout and virtual Braille strip alongside the public controls in one window. Both views follow the same guest seat. The Windows reader test can exercise this mode on its own private desktop. Add `--inspect-only` for inspection and local review with guest keyboard and routing endpoints withheld.
 
 ```text
 mrml-desktop-vmm desktop.signed desktop.public --reader --cells 80
@@ -54,9 +54,35 @@ On Linux, `--reader` opens a GTK 3 window on the session display. GTK's accessib
 
 ```text
 mrml-desktop-vmm.exe --reader-client-check desktop.signed desktop.public
+mrml-desktop-vmm.exe --reader-client-check desktop.signed desktop.public --screen
 ```
 
 The command starts a standard Microsoft UI Automation client and the actual WHP guest on a private, unshown Windows desktop. A kill-on-close job covers both test processes. It leaves the user's desktop selected. It directs Tab, Enter, text, Page Down and F5 to the fixture window only. The client independently checks ordered focus, selected workspace, CLISHELL's role and name, public history and cursor, submitted-text notifications and ValueChanged payloads. It checks that routing focuses Close terminal while CLISHELL remains available, then closes and reopens it and queries the retired ID. The SDK reports element-unavailable for new name and ID queries. A previously acquired value pattern can return an empty string after disconnection.
+
+The screen variant samples the real GDI child before and after opening CLISHELL. Both variants type `statuz`, press Backspace, move focus to Close terminal and check that the draft produced no public text or notification. They return to CLISHELL, finish `status` and check the submitted announcement and independently readable history.
+
+### Repeat the Arch BRLTTY check
+
+Build the launcher and its tests from the repository root. Supply absolute paths to the disposable signed desktop image and its independent public key. Run the test as an unprivileged account with access to `/dev/kvm`.
+
+```sh
+mrml build org.mrml.tool.desktop-vmm --target linux --release
+mrml test org.mrml.tool.desktop-vmm --target linux --release
+export MRML_DESKTOP_TEST_IMAGE=/absolute/path/to/desktop.signed
+export MRML_DESKTOP_TEST_PUBLIC_KEY=/absolute/path/to/desktop.public
+./target/mrml-native/linux/release/mrml-desktop-vmm_bin_tests --ignored --exact brltty_check::public_terminal_edit --nocapture
+```
+
+The test starts GTK Broadway, D-Bus and BRLTTY's `a2` driver in private namespaces. It runs the ordinary KVM launcher with `--reader --check`. This mode asks the private display server to focus its mapped GTK window, drives the edit through the guest seat IPC and allows time for the external client to query the terminal. BRLTTY runs with virtual devices only, speech disabled and diagnostics capped at 128 KiB. The test checks the reader's own focus event, text changes and fresh history read after refocus. [BRLTTY AT-SPI driver](https://github.com/brltty/brltty/blob/master/Drivers/Screen/AtSpi2/screen.c) · [GTK window presentation](https://docs.gtk.org/gtk3/method.Window.present_with_time.html)
+
+### Native calls in the editing fixture
+
+| Operation | Ownership, bounds and authority |
+| --- | --- |
+| Find and sample the WHP scanout | The UIA worker searches its unshown desktop for the live fixture process's `STATIC` root. Each sample looks up the directly parented `STATIC` child again by exact title, PID and owning thread. The worker acquires and releases its client DC for one in-bounds point. Both samples precede typing. UIA receives public controls and events. |
+| Size the Windows reader | The reader's STA creates the root at 540 or 960 pixels wide according to the local screen option. The screen uses that root as its parent and drops before the reader. |
+| Present the Arch fixture | On the first update in check mode, the GTK owner thread presents its own mapped `GtkWindow` using the display server's current time. Broadway delivers focus through its normal event path. GTK owns the event's contents and lifetime. |
+| Serve AT-SPI queries | Both interactive input and fixture review use the same GTK iteration call on the owner thread. The fixture requests nonblocking iterations within a 650 ms review window. GTK callbacks retain their boxed state until widget teardown. Guest edits continue through the existing seat IPC. |
 
 ### Manual reader acceptance
 
@@ -124,6 +150,12 @@ This path is a single signed desktop microVM containing a bounded shell fixture.
 The host-only change started at signed main `76af459d678b2576fac570f4c2f337970a1e91df` and reused the same signed guest. The packaged Windows SDK client on a private desktop received 24 focus events and 11 structure events from WHP, as well as ValueChanged and Notification events. The check validates the affected controls and payloads independently of OS event counts. Attempts to select a workspace and to set terminal history through UIA were rejected. It read the native history text range, saw exactly “Shell ready” and “Private output” as live notifications, and rejected the retired element after opening its replacement. No built-in voice was enabled. The external client exercised UI Automation, not a particular reader's speech rules.
 
 In Arch WSL2, a private D-Bus session with GTK and KVM registered the application in the AT-SPI registry. An independent D-Bus client verified the application PID and walked the workspace, reading the IDs, names and roles of the six initial guest controls. In inspection mode the GTK button accepted AT-SPI DoAction locally. A second tree query verified that CLISHELL remained closed. Both WHP and KVM repeated the existing `--screen --voice --check` demo with window pixel readback and Braille routing. The KVM launcher also passed `--voice --check` with local eSpeak playback. A separate eSpeak-to-PulseAudio playback also completed against WSLg's configured RDP sink. These results cover engine and sink completion; acoustic output was not measured. No Orca executable was available. Narrator, NVDA, a human listener and blind-user usability acceptance remain unverified. No personal assistive settings were changed.
+
+### Reader editing workflow, 2026-12-02
+
+The host changes started from main `f995b60464c8bdc64173fb8c414d98a5f7cbdd56` and reused the signed desktop envelope above. On WHP, the Windows SDK client received “Shell ready” for the corrected command and “Private output” for a private echo. It read the same public history through the document. The two pre-edit GDI samples on the private desktop were BGR [207, 193, 174] and [48, 36, 25]. UIAutomationCore.dll reported version 7.2.26100.1. Narrator 10.0.26100.10075 was present. An isolated interactive user session was unavailable. NVDA was not found.
+
+On Arch KVM, BRLTTY 6.9.1-3 consumed the GTK 3.24.52 terminal through AT-SPI 2.62.2. Its driver reported terminal focus, “Shell ready,” then “Shell ready” followed by “Private output.” It fetched both rows again on refocus. The test rejects the private canary or draft sentinel anywhere in BRLTTY's diagnostic stream. The installed tools included eSpeak NG 1.52.0, Broadway, bubblewrap, dbus-run-session and prlimit. Orca and Speech Dispatcher were unavailable. These runs cover client behavior on private displays. Acoustic speech, physical Braille, Narrator, NVDA, Orca and blind-user acceptance remain unverified.
 
 Complexity impact is medium. TCB impact is low and confined to the opt-in hosted development monitor. The bounded event and device records introduce a parser boundary. The design reuses existing IPC, capabilities, isolation, graphics, signature and compositor objects. It introduces no persistent state or authority model. Local platform window and voice libraries are external host dependencies. Session failure is isolated to the disposable guest.
 

@@ -220,7 +220,13 @@ pub(super) struct Fixture {
     pub(super) hwnd: Raw,
 }
 impl Fixture {
-    pub(super) fn launch(desktop: &[u16], image: &str, key: &str, worker: bool) -> Result<Self> {
+    pub(super) fn launch(
+        desktop: &[u16],
+        image: &str,
+        key: &str,
+        worker: bool,
+        screen: bool,
+    ) -> Result<Self> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut app: Vec<_> = exe.as_os_str().encode_wide().collect();
         app.push(0);
@@ -246,6 +252,9 @@ impl Fixture {
         }
         if !worker {
             cmd.extend("--reader --cells 80".encode_utf16());
+        }
+        if screen {
+            cmd.extend(" --screen".encode_utf16());
         }
         cmd.push(0);
         let mut name = desktop.to_vec();
