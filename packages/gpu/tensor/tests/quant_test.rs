@@ -133,3 +133,130 @@ fn quantized_dot_rejects_encoded_length_overflow() {
         Err(QuantDotError::EncodedLengthOverflow)
     );
 }
+
+#[test]
+fn binary16_special_values() {
+    for (bits, expected) in [
+        (0x0000_0000, 0x0000), // positive zero
+        (0x0000_0001, 0x0000), // smallest f32 subnormal
+        (0x3380_0000, 0x0001), // smallest binary16 subnormal
+        (0x3880_0000, 0x0400), // smallest binary16 normal
+        (0x477f_e000, 0x7bff), // largest finite binary16
+        (0x477f_f000, 0x7c00), // overflow midpoint
+        (0x7f7f_ffff, 0x7c00),
+        (0x7f80_0000, 0x7c00), // infinity
+        (0x7f80_0001, 0x7e00), // signaling NaN with low payload
+        (0x7fff_ffff, 0x7e00), // quiet NaN
+    ] {
+        assert_eq!(f32_to_f16(f32::from_bits(bits)), expected);
+        assert_eq!(
+            f32_to_f16(f32::from_bits(bits | 0x8000_0000)),
+            expected | 0x8000
+        );
+    }
+}
+
+#[test]
+fn binary16_rounds_on_both_sides_of_every_finite_midpoint() {
+    // Compute adjacent dyadic values directly, including the conceptual 65536
+    // above the largest finite value. Every midpoint is exact in binary32.
+    for lower in 0u16..0x7c00 {
+        let exponent = i32::from(lower >> 10);
+        let spacing = 2.0f32.powi(exponent.max(1) - 25);
+        let significand = (lower & 1023) + if exponent == 0 { 0 } else { 1024 };
+        let exact = f32::from(significand) * spacing;
+        let midpoint = (exact + spacing / 2.0).to_bits();
+        for (bits, expected) in [
+            (exact.to_bits(), lower),
+            (midpoint - 1, lower),
+            (midpoint, lower + (lower & 1)),
+            (midpoint + 1, lower + 1),
+        ] {
+            assert_eq!(f32_to_f16(f32::from_bits(bits)), expected, "{bits:08x}");
+            assert_eq!(
+                f32_to_f16(-f32::from_bits(bits)),
+                expected | 0x8000,
+                "-{bits:08x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn q8_scale_rounding_preserves_integer_codes() {
+    for (scale, expected) in [(2.0f32.powi(-24), 0x0001u16), (1.0 + 3.0 / 2048.0, 0x3c02)] {
+        let mut input = [0.0; 32];
+        input[..4].copy_from_slice(&[127.0 * scale, -127.0 * scale, 0.5 * scale, -0.5 * scale]);
+        let mut block = [0xff; 34];
+        quantize_f32_to_q8_0(&input, &mut block);
+        assert_eq!(block[..2], expected.to_le_bytes());
+        assert_eq!(block[2..6], [127, 129, 1, 255]);
+        assert_eq!(block[6..], [0; 28]);
+    }
+}
+
+#[test]
+fn q4_scale_tie_preserves_mrml_nibble_packing() {
+    let scale = 1.0 + 3.0 / 2048.0;
+    let mut input = [0.0; 32];
+    input[0] = 8.0 * scale;
+    input[16] = -8.0 * scale;
+    input[1] = -3.0 * scale;
+    input[17] = 4.0 * scale;
+    let mut block = [0; 18];
+    quantize_f32_to_q4_0(&input, &mut block);
+    assert_eq!(block[..2], 0x3c02u16.to_le_bytes());
+    assert_eq!(block[2..4], [0x0f, 0xc5]);
+    assert_eq!(block[4..], [0x88; 14]);
+}
+
+#[test]
+fn q8_smollm2_activations_match_ggml_reference_bytes() {
+    // Pinned SmolLM2-360M-Instruct Q8_0 GGUF (see SMOLLM2_CPU_LOGITS.md),
+    // token 14297, first 64 outputs of layer 0 input RMSNorm (Transformers 4.57.6).
+    // Expected blocks from quantize_row_q8_0_ref in llama-cpp-python 0.3.9.
+    let input = [
+        0x3c8a75c3, 0xbb1c944e, 0x00000000, 0x3cba2cd9, 0xbd66f08f, 0x3c32d21a, 0x3ca78d3f,
+        0x3bd454bf, 0xbcc7cd3f, 0xbccd82a7, 0x3af641ae, 0x3bb6ad07, 0x3c53db48, 0x3c03faf8,
+        0x3bb9d1bf, 0x3b344daf, 0x3c873a43, 0x3bd454bf, 0xbb6805a7, 0x3d1d7fa7, 0xbbf04bbe,
+        0x3c7f1804, 0x3be01aaa, 0x3af6bb26, 0xbb6383b7, 0xbdd9f72d, 0x3c9f5656, 0x3baed8cf,
+        0xba84daed, 0x3b03136c, 0xbca4c585, 0x3b519a4f, 0xbc232be6, 0x3c015889, 0x3b0983db,
+        0xbd987df0, 0xbba18319, 0xbba69348, 0xb97be24e, 0xbc9bb9c0, 0x3dae9dec, 0x3bd07c2e,
+        0x3c8883e3, 0x394ede45, 0xbbe93499, 0x3c6d4a41, 0xbc0ef611, 0x3bdd55a6, 0xbbf52953,
+        0x3a70fde2, 0xbb4204ce, 0x3c44e97a, 0x3a05c556, 0xbc2c3110, 0x3b72034c, 0xbaadefa6,
+        0x3b30260b, 0xbd1493d9, 0x3b3a4668, 0xb96b8bac, 0xbce19999, 0x3be6d2a1, 0x393f7744,
+        0xbc7dc191,
+    ]
+    .map(f32::from_bits);
+    let expected = [
+        0xdd, 0x12, 0x14, 0xfd, 0x00, 0x1b, 0xbd, 0x0d, 0x18, 0x08, 0xe3, 0xe2, 0x02, 0x07, 0x0f,
+        0x0a, 0x07, 0x03, 0x14, 0x08, 0xfc, 0x2e, 0xf7, 0x13, 0x08, 0x02, 0xfc, 0x81, 0x17, 0x06,
+        0xff, 0x02, 0xe8, 0x04, 0x80, 0x11, 0xf1, 0x0c, 0x03, 0x91, 0xf9, 0xf8, 0x00, 0xe4, 0x7f,
+        0x09, 0x19, 0x00, 0xf5, 0x16, 0xf3, 0x0a, 0xf5, 0x01, 0xfc, 0x12, 0x01, 0xf0, 0x06, 0xfe,
+        0x04, 0xca, 0x04, 0x00, 0xd7, 0x0a, 0x00, 0xe9,
+    ];
+    let mut blocks = [0; 68];
+    quantize_f32_to_q8_0(&input, &mut blocks);
+    assert_eq!(blocks, expected);
+}
+
+#[test]
+fn q8_stored_smollm2_embedding_decodes_exactly() {
+    // First stored token_embd.weight block for token 14297 in the same GGUF.
+    // Expected binary32 bits from the independent gguf 0.17.1 decoder.
+    let stored = [
+        0xad, 0x1a, 0x3a, 0xdf, 0x00, 0x49, 0x59, 0xc4, 0x32, 0xec, 0x37, 0xbe, 0xfa, 0x0e, 0x13,
+        0xd5, 0xe6, 0xfb, 0x0c, 0xec, 0xf4, 0xd1, 0xdb, 0xd2, 0x21, 0xf6, 0x07, 0xe7, 0x1b, 0x0b,
+        0x04, 0x0a, 0x7f, 0xed,
+    ];
+    let expected = [
+        0x3e419900, 0xbddc4d00, 0x00000000, 0x3e73aa80, 0x3e948940, 0xbe484600, 0x3e26e500,
+        0xbd858400, 0x3e379580, 0xbe5c4d00, 0xbca03800, 0x3d3aec00, 0x3d7dae00, 0xbe0f8780,
+        0xbdad9200, 0xbc858400, 0x3d203800, 0xbd858400, 0xbd203800, 0xbe1ce180, 0xbdf70100,
+        0xbe198b00, 0x3ddc4d00, 0xbd058400, 0x3cbaec00, 0xbda6e500, 0x3db43f00, 0x3d12de00,
+        0x3c55a000, 0x3d058400, 0x3ed3f4c0, 0xbd7dae00,
+    ];
+    let mut output = [0.0; 32];
+    dequantize_q8_0(&stored, &mut output);
+    assert_eq!(output.map(f32::to_bits), expected);
+}

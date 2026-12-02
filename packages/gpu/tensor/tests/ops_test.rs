@@ -342,6 +342,13 @@ fn test_cuda_qkv_postprocess_quantized_cache_formats() {
             let mut words = vec![0u16; cache.len()];
             cache.copy_to_host(&mut words).unwrap();
             let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+            if format == 1 {
+                // Quantize the same post-transform activations on the host. These
+                // nonzero fixture blocks have no integer-code rounding ties.
+                let mut host_bytes = vec![0; bytes.len()];
+                mrml_tensor::quant::quantize_f32_to_q8_0(expected, &mut host_bytes);
+                assert_eq!(bytes, host_bytes);
+            }
             for head in 0..n_kv_heads {
                 for block in 0..head_dim / 32 {
                     let offset = (head * (head_dim / 32) + block) * block_bytes;
