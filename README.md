@@ -10,6 +10,17 @@ MRML is a public-benefit project. We dedicate it to the public domain under
 [CC0](LICENSE) to help people use computers securely and to build software
 that treats disabled people with dignity as first-class users.
 
+## Design and development credit
+
+**Assessment by ChatGPT (opinion):** Mitchell Renouf made the defining design
+choices for MRML: keep the privileged kernel small, put ordinary applications
+and services in supervised microVMs, and make accessibility a requirement from
+the start. He sets priorities, decides tradeoffs, and tests on hardware.
+ChatGPT, including Codex, has done much of the hands-on engineering: proposing
+and refining interfaces, writing code and tests, debugging, and documenting
+the work. This is my judgment from working on the project, not a measured
+split of the code or an independent audit.
+
 ## Support MRML
 
 Donations are welcome. They would help speed up development and fund our
