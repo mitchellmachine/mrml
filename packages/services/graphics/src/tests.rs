@@ -54,6 +54,59 @@ fn opaque_rectangles_preserve_padding_and_encode_surface_format() {
 }
 
 #[test]
+fn opaque_fill_matches_previous_raster_at_image_and_pitch_edges() {
+    use mrml_kernel::FramebufferSurface;
+    let color = Color {
+        red: 7,
+        green: 91,
+        blue: 204,
+    };
+    for (format, pixel_format) in [
+        (SurfaceFormat::Rgba8Srgb, PixelFormat::RedGreenBlueReserved),
+        (SurfaceFormat::Bgra8Srgb, PixelFormat::BlueGreenRedReserved),
+    ] {
+        for stride in [3u32, 5] {
+            let bytes = (stride * 2 * 4) as usize;
+            let layout = FramebufferLayout::new(bytes as u64, 3, 2, stride, pixel_format).unwrap();
+            for x in 0..=3 {
+                for y in 0..=2 {
+                    for width in 0..=4 {
+                        for height in 0..=3 {
+                            // Include varying initial alpha, padding and a guard after the image.
+                            let mut expected: [u8; 44] = core::array::from_fn(|i| (i * 17) as u8);
+                            let mut actual = expected;
+                            let previous =
+                                FramebufferSurface::from_layout(layout, &mut expected[..bytes])
+                                    .unwrap()
+                                    .fill_rectangle(x, y, width, height, color);
+                            if previous.is_ok() {
+                                for row in y..y + height {
+                                    for column in x..x + width {
+                                        expected[((row * stride + column) * 4 + 3) as usize] = 255;
+                                    }
+                                }
+                            }
+                            let rect = Rect {
+                                x,
+                                y,
+                                width,
+                                height,
+                            };
+                            let result =
+                                ImageMut::new(&mut actual[..bytes], 3, 2, stride * 4, format)
+                                    .unwrap()
+                                    .replace_opaque(rect, color);
+                            assert_eq!(result, previous.map_err(Error::Raster));
+                            assert_eq!(actual, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_layout_and_rectangles_are_rejected_before_mutation() {
     let rgba = SurfaceFormat::Rgba8Srgb;
     let mut pixels = [19; 16];
@@ -72,25 +125,22 @@ fn invalid_layout_and_rectangles_are_rejected_before_mutation() {
         green: 2,
         blue: 3,
     };
-    for (x, y, width, height) in [
-        (0, 0, 0, 1),
-        (1, 0, 2, 1),
-        (0, 1, 1, 2),
-        (u32::MAX, 0, 2, 1),
+    use FramebufferError::{OutOfBounds, Overflow};
+    for (x, y, width, height, error) in [
+        (0, 0, 0, 1, OutOfBounds),
+        (0, 0, 1, 0, OutOfBounds),
+        (1, 0, 2, 1, OutOfBounds),
+        (0, 1, 1, 2, OutOfBounds),
+        (u32::MAX, 0, 2, 1, Overflow),
+        (0, u32::MAX, 1, 2, Overflow),
     ] {
-        assert!(
-            image
-                .replace_opaque(
-                    Rect {
-                        x,
-                        y,
-                        width,
-                        height
-                    },
-                    color
-                )
-                .is_err()
-        );
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(image.replace_opaque(rect, color), Err(Error::Raster(error)));
     }
     assert_eq!(pixels, [19; 16]);
 }

@@ -216,12 +216,15 @@ fn unsupported_operation_returns_invalid_request_without_writing() {
 #[test]
 fn malformed_or_out_of_bounds_requests_do_not_write() {
     let valid = request().encode().unwrap();
+    let mut alpha_in_rgb = valid;
+    alpha_in_rgb[wire::REQUEST_BYTES - 1] = 0x80;
     let outside = wire::ReplaceOpaqueRequest { x: 3, ..request() }
         .encode()
         .unwrap();
     check_rejected_calls(&[
         (wire::OP_REPLACE_OPAQUE, &valid[..8]),
         (wire::OP_REPLACE_OPAQUE, &outside),
+        (wire::OP_REPLACE_OPAQUE, &alpha_in_rgb),
     ]);
 }
 

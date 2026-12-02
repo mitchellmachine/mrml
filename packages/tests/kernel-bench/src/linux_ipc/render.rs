@@ -1,4 +1,7 @@
 //! Hosted frame-ready timings with the graphics service's opaque CPU rectangle renderer.
+#[path = "render_service.rs"]
+mod service;
+
 use super::{Channel, Counters, marker, read, send};
 use mrml_graphics::{Color, ImageMut, Rect, SurfaceFormat};
 use std::hint::black_box;
@@ -115,6 +118,13 @@ fn cpu_list() -> String {
         .to_owned()
 }
 pub(super) fn run(role: &str, kind: &str, width: usize, gap: u64, cpu: u16) {
+    if kind == "service" {
+        assert_eq!(role, "render");
+        assert!(matches!(width, 1 | 8) && matches!(gap, 0 | 16));
+        assert_eq!(cpu_list(), cpu.to_string());
+        service::run(width, gap, cpu);
+        return;
+    }
     assert!(matches!(kind, "direct" | "socket" | "shm"));
     assert!(matches!(width, 1 | 8) && matches!(gap, 0 | 16));
     let frames = if gap == 0 { 8192 } else { 512 };
@@ -221,11 +231,11 @@ pub(super) fn run(role: &str, kind: &str, width: usize, gap: u64, cpu: u16) {
     }
     let wall = start.elapsed().as_nanos();
     let client = Counters::sample().delta(before);
-    let mut renderer_cpu = 0;
+    let mut renderer = Counters::default();
     if let Some((mut worker, mut chan)) = peer {
         let mut buf = [0; 129];
         let n = read(&mut chan.socket, &mut buf);
-        renderer_cpu = Counters::decode(std::str::from_utf8(&buf[..n]).unwrap()).cpu;
+        renderer = Counters::decode(std::str::from_utf8(&buf[..n]).unwrap());
         for chunk in pixels.chunks_mut(4096) {
             assert_eq!(read(&mut chan.socket, chunk), chunk.len());
         }
@@ -234,9 +244,14 @@ pub(super) fn run(role: &str, kind: &str, width: usize, gap: u64, cpu: u16) {
     check_pixels(WARM + frames - 1, &pixels);
     samples.sort_unstable();
     println!(
-        "kind={kind} width={width} gap_ms={gap} client_cpu={client_cpu} render_cpu={cpu} frames={frames} wall_ns={wall} p50_ns={} p99_ns={} client_runtime_ns={} server_runtime_ns={renderer_cpu}",
+        "kind={kind} width={width} gap_ms={gap} client_cpu={client_cpu} render_cpu={cpu} frames={frames} wall_ns={wall} p50_ns={} p99_ns={} client_runtime_ns={} server_runtime_ns={} client_voluntary={} client_involuntary={} server_voluntary={} server_involuntary={}",
         samples[(frames * 50).div_ceil(100) - 1],
         samples[(frames * 99).div_ceil(100) - 1],
-        client.cpu
+        client.cpu,
+        renderer.cpu,
+        client.voluntary,
+        client.involuntary,
+        renderer.voluntary,
+        renderer.involuntary
     );
 }
