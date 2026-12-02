@@ -190,6 +190,7 @@ packages/system/vmm/whp/src/protected_broker.rs	1	0	0	0	0	0	Baseline-admitted ke
 packages/tests/gitd-certd-fixture/src/measure_native.rs	1	0	0	1	0	0	Test-only Linux x86-64 getrusage into fixed repr(C) storage for one reaped native Git child; no pointers escape or extra process authority is granted.
 packages/tests/usb-guest-probe/src/main.rs	4	0	0	0	0	0	Test-only EFI entry, bounded volatile access within the dedicated projected fixture mailbox, and HLT to serialize transfers and completion. No physical controller or media access.
 packages/tests/kernel-bench/src/lib.rs	5	0	1	1	0	5	Baseline-admitted low-level repository boundary; count growth is blocked pending focused file-level invariant review.
+packages/tests/kernel-bench/src/linux_ipc/os.rs	9	0	0	1	0	0	Linux x86-64 host-only benchmark: fresh owned socketpair and memfd descriptors, irreversible size seals, aligned bounded atomic words and one munmap per mapping.
 packages/tools/git/src/credential_agent_main.rs	6	0	0	1	0	6	Linux Git credential agent process and socket FFI; exact carry-forward baseline authorized to restore regression tracking, not a completed safety review.
 packages/tools/git/src/protected_signer_main.rs	5	0	0	1	0	5	Linux protected signer process and socket FFI; exact carry-forward baseline authorized to restore regression tracking, not a completed safety review.
 packages/tools/host/src/executor.rs	1	2	0	0	0	1	Baseline-admitted host tooling or process ABI boundary; count growth is blocked pending focused file-level invariant review.
