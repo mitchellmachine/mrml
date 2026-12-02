@@ -322,6 +322,9 @@ pub fn analyze_constants<
                         span: alias.target_span,
                     });
                 }
+                if !alias.binds_name() {
+                    continue;
+                }
                 let same_primitive = matches!(
                     targets.type_binding,
                     Some(crate::parser::TypeBinding::Primitive(primitive)) if primitive == alias.name
@@ -936,12 +939,11 @@ pub(crate) fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS:
         resolve_module_scalar_type_name(module, name).ok().and_then(crate::IntegerType::from_name)
     };
     let layout_names = |name: &str| module.layout_names(name);
-    let expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
-        .with_integer_cast_types(&cast_types)
-        .with_layout_names(&layout_names)
+    let mut expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
         .without_block_bindings()
-        .parse()
+        .parse_module_initializer(Some(&cast_types), Some(&layout_names))
         .ok()?;
+    resolve_enum_variant_casts(module, &mut expression, 0).ok()?;
     let resolver = ArrayLengthValues { module, constants, target };
     let mut has_dependencies = false;
     for node in expression.nodes().iter().flatten() {
@@ -2043,7 +2045,7 @@ fn resolve_enum_variant_casts<
 >(
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     tree: &mut ExpressionTree<'source, MAX_EXPRESSION_NODES>,
-    initializer_span: Span,
+    source_start: usize,
 ) -> Result<(), SemanticError> {
     for index in 0..tree.nodes().len() {
         let Some(expression) = tree.nodes()[index] else { continue };
@@ -2058,8 +2060,8 @@ fn resolve_enum_variant_casts<
             continue;
         };
         let span = Span {
-            start: initializer_span.start + source.span.start,
-            end: initializer_span.start + source.span.end,
+            start: source_start + source.span.start,
+            end: source_start + source.span.end,
         };
         if declaration.hosted_data_layout.is_some() {
             return Err(SemanticError {
@@ -2140,7 +2142,7 @@ fn evaluate_module_constant<
                 end: constant.initializer_span.start + error.span.end,
             },
         })?;
-    resolve_enum_variant_casts(module, &mut tree, constant.initializer_span)?;
+    resolve_enum_variant_casts(module, &mut tree, constant.initializer_span.start)?;
     let values = ModuleConstantResolver {
         module,
         table,
@@ -6382,7 +6384,7 @@ fn evaluate_signed_integer<R: ConstantResolver, const MAX_NODES: usize>(
     Ok(value & signed_mask(bits))
 }
 
-fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usize>(
+pub(crate) fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usize>(
     tree: &ExpressionTree<'_, MAX_NODES>,
     id: ExprId,
     constants: &R,
