@@ -42,3 +42,11 @@ source = "packages/tools/zipformer-lab/src/main.rs"
 
 [[host_test]]
 targets = ["LINUX"]
+
+[[build_input]]
+fingerprint = "fnv1a64:7a9af896fb0f79d6"
+id = "external-command.zipformer-final-match"
+kind = "external-command"
+line = 95
+path = "packages/tools/zipformer-lab/src/main.rs"
+reason = "Invoke the selected local matcher in final-stdin mode for the offline speech replay benchmark."

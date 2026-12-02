@@ -119,3 +119,11 @@ kind = "native-link"
 line = 110
 path = "packages/system/vmm/kvm/src/native.rs"
 reason = "Bind the declared native library c for the reviewed native FFI boundary in org.mrml.system.vmm-kvm."
+
+[[build_input]]
+fingerprint = "fnv1a64:9967857c3e5b3b5c"
+id = "external-command.ps2-broker-qemu-fixture"
+kind = "external-command"
+line = 128
+path = "packages/system/vmm/kvm/src/native/launch/tests/ps2_broker.rs"
+reason = "Launch the existing host-side QEMU PS/2 test fixture with its fixed Q35 settings and isolated temporary sockets."
