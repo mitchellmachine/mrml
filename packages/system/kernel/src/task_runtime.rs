@@ -121,6 +121,14 @@ impl PeerDeath {
     }
 }
 
+/// Commit information for a trusted local delivery observer. Contains no message data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IpcDeliveryObservation {
+    pub sequence: u64,
+    /// True only when this delivery committed a blocked receive wake.
+    pub woke_receiver: bool,
+}
+
 pub struct ReceivedMessage {
     endpoint: ObjectId,
     sender: TaskId,
@@ -2158,6 +2166,29 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         payload: &[u8],
         requested: &[(Capability, Rights)],
     ) -> Result<u64, TaskRuntimeError> {
+        self.deliver_ipc_with_observation(
+            sender,
+            receiver,
+            endpoint,
+            endpoint_capability,
+            payload,
+            requested,
+        )
+        .map(|delivery| delivery.sequence)
+    }
+
+    /// Returns the committed wake disposition to the trusted local caller.
+    /// The sender-facing ABI receives only the ordinary sequence number.
+    #[inline(always)]
+    pub fn deliver_ipc_with_observation(
+        &mut self,
+        sender: TaskId,
+        receiver: TaskId,
+        endpoint: &mut Endpoint,
+        endpoint_capability: Capability,
+        payload: &[u8],
+        requested: &[(Capability, Rights)],
+    ) -> Result<IpcDeliveryObservation, TaskRuntimeError> {
         self.ensure_no_device_quiescence()?;
         if !self.scheduler.contains(sender) {
             return Err(TaskRuntimeError::IntegrityFailure);
@@ -2225,14 +2256,20 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         });
         domain.inbox_tail = inbox_plan.next_tail;
         domain.inbox_count = inbox_plan.next_count;
-        if let Some(wake_plan) = wake_plan {
+        let woke_receiver = if let Some(wake_plan) = wake_plan {
             domain
                 .blocked_receive
                 .take()
                 .expect("prepared message wake preserves a compatible receive wait");
             self.scheduler.commit_wake(wake_plan);
-        }
-        Ok(sequence)
+            true
+        } else {
+            false
+        };
+        Ok(IpcDeliveryObservation {
+            sequence,
+            woke_receiver,
+        })
     }
 
     pub fn receive_ipc(&mut self, task: TaskId) -> Result<Message, TaskRuntimeError> {
@@ -4661,7 +4698,7 @@ mod tests {
         ));
         assert_eq!(
             runtime
-                .deliver_ipc(
+                .deliver_ipc_with_observation(
                     sender,
                     receiver,
                     &mut endpoint,
@@ -4670,25 +4707,34 @@ mod tests {
                     &[],
                 )
                 .unwrap(),
-            1
+            IpcDeliveryObservation {
+                sequence: 1,
+                woke_receiver: true,
+            }
         );
         assert_eq!(
             runtime.cancel_blocked_receive(blocked),
             Err(TaskRuntimeError::ReceiveWaitMismatch)
         );
-        runtime
-            .deliver_ipc(
-                sender,
-                receiver,
-                &mut endpoint,
-                endpoint_capability,
-                b"two",
-                &[],
-            )
-            .unwrap();
         assert_eq!(
             runtime
-                .deliver_ipc(
+                .deliver_ipc_with_observation(
+                    sender,
+                    receiver,
+                    &mut endpoint,
+                    endpoint_capability,
+                    b"two",
+                    &[],
+                )
+                .unwrap(),
+            IpcDeliveryObservation {
+                sequence: 2,
+                woke_receiver: false,
+            }
+        );
+        assert_eq!(
+            runtime
+                .deliver_ipc_with_observation(
                     sender,
                     receiver,
                     &mut endpoint,
@@ -4732,6 +4778,21 @@ mod tests {
             }
         );
         assert_eq!(runtime.receive_ipc(receiver).unwrap().payload(), b"two");
+        runtime
+            .revoke_capability(sender, endpoint_capability)
+            .unwrap();
+        assert_eq!(
+            runtime.deliver_ipc_with_observation(
+                sender,
+                receiver,
+                &mut endpoint,
+                endpoint_capability,
+                b"denied",
+                &[],
+            ),
+            Err(TaskRuntimeError::Ipc(IpcError::Unauthorized))
+        );
+        assert_eq!(runtime.current(), Some(sender));
         assert_eq!(
             runtime.receive_ipc(receiver).err(),
             Some(TaskRuntimeError::InboxEmpty)
