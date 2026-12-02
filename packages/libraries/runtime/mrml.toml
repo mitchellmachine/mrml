@@ -127,3 +127,11 @@ kind = "external-command"
 line = 650
 path = "packages/libraries/runtime/src/process.rs"
 reason = "Invoke the declared sh process boundary from piped_child_round_trips_a_utf8_line for org.mrml.library.runtime; arguments remain bounded by that reviewed call site."
+
+[[build_input]]
+fingerprint = "fnv1a64:a7911a4d7fb5a317"
+id = "external-command.closed-anonymous-pipe-ends-a-bounded-stdin-read.current-test-exe"
+kind = "external-command"
+line = 129
+path = "packages/libraries/runtime/src/stdin.rs"
+reason = "Re-enter the same compiled runtime test with an exact selector to verify EOF on its redirected standard input."

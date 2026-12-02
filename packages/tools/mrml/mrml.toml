@@ -241,3 +241,11 @@ kind = "native-link"
 line = 9
 path = "packages/tools/mrml/src/nvidia_firmware_windows.rs"
 reason = "Resolve the Windows system directory, require a local path and atomically publish the verified private directory without replacing another output."
+
+[[build_input]]
+fingerprint = "fnv1a64:1a97355e9534a389"
+id = "external-command.usb-dasharo-qemu-smoke"
+kind = "external-command"
+line = 53
+path = "packages/tools/mrml/src/usb_dasharo.rs"
+reason = "Invoke the explicitly selected QEMU for the pinned Dasharo Q35 smoke probe with disposable firmware and snapshot media."

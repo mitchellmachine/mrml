@@ -1,6 +1,6 @@
 //! Hosted checks of the pinned SmolLM2 model and its first gate projection.
 #![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 use mrml_crypto::Sha256;
 use mrml_graphics::matvec::{

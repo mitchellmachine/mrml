@@ -79,3 +79,139 @@ source = "packages/tools/vmm/desktop/src/main.rs"
 
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
+
+[[build_input]]
+fingerprint = "fnv1a64:31218d0e33c01ee6"
+id = "native-link.reader-client.ole32"
+kind = "native-link"
+line = 74
+path = "packages/tools/vmm/desktop/src/reader_client.rs"
+reason = "Initialize and release COM while the disposable Windows reader client runs."
+
+[[build_input]]
+fingerprint = "fnv1a64:69018154061d5392"
+id = "native-link.reader-client.oleaut32"
+kind = "native-link"
+line = 80
+path = "packages/tools/vmm/desktop/src/reader_client.rs"
+reason = "Read and release SDK-owned BSTRs in the Windows reader client."
+
+[[build_input]]
+fingerprint = "fnv1a64:5156474616477c0d"
+id = "native-link.reader-client.user32"
+kind = "native-link"
+line = 85
+path = "packages/tools/vmm/desktop/src/reader_client.rs"
+reason = "Locate the verified child window and deliver the reader fixture's input to that window."
+
+[[build_input]]
+fingerprint = "fnv1a64:5156474616477c0d"
+id = "native-link.reader-fixture.user32"
+kind = "native-link"
+line = 4
+path = "packages/tools/vmm/desktop/src/reader_fixture.rs"
+reason = "Create and inspect the private desktop used by the disposable Windows reader fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:7da6ecf7805148e3"
+id = "native-link.reader-fixture.kernel32"
+kind = "native-link"
+line = 54
+path = "packages/tools/vmm/desktop/src/reader_fixture.rs"
+reason = "Create and clean up the isolated Windows fixture process and its handle list."
+
+[[build_input]]
+fingerprint = "fnv1a64:a9ee46f920926503"
+id = "native-link.reader-linux.dl"
+kind = "native-link"
+line = 11
+path = "packages/tools/vmm/desktop/src/reader_linux.rs"
+reason = "Resolve the published GTK 3 interfaces for the opt-in Linux accessibility reader."
+
+[[build_input]]
+fingerprint = "fnv1a64:5156474616477c0d"
+id = "native-link.reader-uia.user32"
+kind = "native-link"
+line = 153
+path = "packages/tools/vmm/desktop/src/reader_uia.rs"
+reason = "Use window and message primitives in the Windows UI Automation provider."
+
+[[build_input]]
+fingerprint = "fnv1a64:69018154061d5392"
+id = "native-link.reader-uia.oleaut32"
+kind = "native-link"
+line = 169
+path = "packages/tools/vmm/desktop/src/reader_uia.rs"
+reason = "Allocate and release COM string and array values for Windows UI Automation."
+
+[[build_input]]
+fingerprint = "fnv1a64:bace6af9e5016c7d"
+id = "native-link.reader-uia.uiautomationcore"
+kind = "native-link"
+line = 174
+path = "packages/tools/vmm/desktop/src/reader_uia.rs"
+reason = "Return the desktop window's provider and publish its Windows UI Automation events."
+
+[[build_input]]
+fingerprint = "fnv1a64:e5fa7e4c0a71ef9c"
+id = "native-link.reader-windows.comctl32"
+kind = "native-link"
+line = 10
+path = "packages/tools/vmm/desktop/src/reader_windows.rs"
+reason = "Initialize and use Windows common controls in the native screen reader fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:5156474616477c0d"
+id = "native-link.reader-windows.user32"
+kind = "native-link"
+line = 15
+path = "packages/tools/vmm/desktop/src/reader_windows.rs"
+reason = "Create and manage the Windows accessibility reader's native controls."
+
+[[build_input]]
+fingerprint = "fnv1a64:31218d0e33c01ee6"
+id = "native-link.reader-windows.ole32"
+kind = "native-link"
+line = 42
+path = "packages/tools/vmm/desktop/src/reader_windows.rs"
+reason = "Initialize COM for the Windows reader's provider and client interfaces."
+
+[[build_input]]
+fingerprint = "fnv1a64:fabea29790b546fc"
+id = "native-link.ui.sdl2"
+kind = "native-link"
+line = 23
+path = "packages/tools/vmm/desktop/src/ui.rs"
+reason = "Link SDL2 for the hosted Linux desktop display and input event loop."
+
+[[build_input]]
+fingerprint = "fnv1a64:c3111bc35bc78093"
+id = "external-command.ui.espeak-ng"
+kind = "external-command"
+line = 241
+path = "packages/tools/vmm/desktop/src/ui.rs"
+reason = "Launch the fixed local speech executable with one closed-vocabulary message, without a shell."
+
+[[build_input]]
+fingerprint = "fnv1a64:5156474616477c0d"
+id = "native-link.windows.user32"
+kind = "native-link"
+line = 29
+path = "packages/tools/vmm/desktop/src/windows.rs"
+reason = "Create windows and route messages for the hosted Windows desktop."
+
+[[build_input]]
+fingerprint = "fnv1a64:795c8b55290af742"
+id = "native-link.windows.gdi32"
+kind = "native-link"
+line = 55
+path = "packages/tools/vmm/desktop/src/windows.rs"
+reason = "Present the desktop framebuffer through the native Windows graphics interface."
+
+[[build_input]]
+fingerprint = "fnv1a64:31218d0e33c01ee6"
+id = "native-link.windows.ole32"
+kind = "native-link"
+line = 260
+path = "packages/tools/vmm/desktop/src/windows.rs"
+reason = "Use COM to obtain the Windows text-to-speech interface."
