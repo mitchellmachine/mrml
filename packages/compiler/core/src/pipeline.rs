@@ -243,6 +243,9 @@ pub struct CompileError {
 impl CompileError {
     pub const fn message(&self) -> &'static str {
         match self.kind {
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedHigherRankedWherePredicate) => {
+                "higher-ranked where predicates are outside the supported source subset"
+            }
             CompileErrorKind::Parse(ParseErrorKind::TooManyTraitMethods) => {
                 "too many methods in this trait declaration"
             }
@@ -2661,6 +2664,239 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn function_pointer_traits_preserve_system_abi_identity() {
+        let source = concat!(
+            "type Callback = unsafe extern \"system\" fn(i32, ...); ",
+            "trait Handler {} impl Handler for Callback {} ",
+            "const WIDTH: usize = core::mem::size_of::<Callback>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where unsafe extern \"system\" fn(data: i32, ...) -> (): Handler ",
+            "{ WIDTH as i32 + 34 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        for spelling in [
+            "where unsafe extern \"C\"",
+            "where unsafe extern \"system-unwind\"",
+        ] {
+            let mismatch = source.replace("where unsafe extern \"system\"", spelling);
+            let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+        }
+    }
+
+    #[test]
+    fn function_pointer_trait_identity_retains_variadic_tails() {
+        let source = concat!(
+            "type Callback = extern \"C\" fn(i32, ...); ",
+            "trait Handler {} impl Handler for Callback {} ",
+            "const WIDTH: usize = core::mem::size_of::<Callback>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where extern fn(data: i32, tail: ...,) -> (): Handler { WIDTH as i32 + 34 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let fixed = source.replace("data: i32, tail: ...,", "data: i32,");
+        let error = compile(&fixed, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+
+        let separated = source.replace("tail: ...", "tail: . . .");
+        assert!(compile(&separated, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn function_pointer_trait_identity_distinguishes_the_c_unwind_abi() {
+        let source = concat!(
+            "type Callback = extern \"C-unwind\" fn(u8) -> u16; ",
+            "trait Handler {} impl Handler for Callback {} ",
+            "const WIDTH: usize = core::mem::size_of::<Callback>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where extern \"C-unwind\" fn(data: u8) -> u16: Handler { WIDTH as i32 + 34 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        for abi in ["extern \"C\"", "extern \"Rust\""] {
+            let mismatch = source.replace("where extern \"C-unwind\"", &["where ", abi].concat());
+            let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+        }
+    }
+
+    #[test]
+    fn function_pointer_traits_normalize_multiple_lifetime_binders() {
+        let source = concat!(
+            "trait Case {} ",
+            "impl Case for for<'a, 'b> fn(&'a u8, &'b u16) -> &'a u32 {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where (for<'y, 'x> fn(&'x u8, &'y u16) -> &'x u32): Case { 42 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let wrong_result = source.replace("-> &'x u32): Case", "-> &'y u32): Case");
+        let error = compile(&wrong_result, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+
+        let duplicate = source.replace("for<'a, 'b>", "for<'a, 'a>");
+        assert!(compile(&duplicate, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn function_pointer_traits_normalize_single_named_lifetime_binders() {
+        let source = concat!(
+            "type Callback = for<'region> fn(&'region u8) -> &'region u16; ",
+            "trait Case {} impl Case for Callback {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where fn(&u8) -> &u16: Case { 42 }",
+        );
+        let named = source.replace(
+            "where fn(&u8) -> &u16",
+            "where (for<'item> fn(&'item u8) -> &'item u16)",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let expected = compile(source, "answer", format).unwrap();
+            assert_eq!(
+                compile(&named, "answer", format).unwrap().bytes(),
+                expected.bytes(),
+            );
+        }
+
+        let predicate = named.replace(
+            "(for<'item> fn(&'item u8) -> &'item u16)",
+            "for<'item> fn(&'item u8) -> &'item u16",
+        );
+        let error = compile(&predicate, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedHigherRankedWherePredicate),
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&predicate[span.start..span.end], "for");
+
+        for invalid in [
+            "type Bad = for<'a> fn() -> &'a u16; fn answer() -> i32 { 42 }",
+            "type Bad = for<'a> fn(&'b u8); fn answer() -> i32 { 42 }",
+        ] {
+            assert!(compile(invalid, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
+    fn function_pointer_traits_resolve_elided_reference_lifetimes() {
+        let source = concat!(
+            "trait Case {} impl Case for fn(&u8) -> &u16 {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where fn(input: &'_ u8,) -> &'_ u16: Case { 42 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        for invalid in [
+            "type Bad = fn() -> &u8; fn answer() -> i32 { 42 }",
+            "type Bad = fn(&u8, &u16) -> &u32; fn answer() -> i32 { 42 }",
+            "type Bad = fn(&'static u8, &'static u16) -> &u32; fn answer() -> i32 { 42 }",
+        ] {
+            assert!(compile(invalid, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
+    fn function_pointer_traits_distinguish_static_reference_operands() {
+        let source = concat!(
+            "type Callback = fn(&'static mut ()) -> &'static u8; ",
+            "trait Handle {} impl Handle for Callback {} ",
+            "const WIDTH: usize = core::mem::size_of::<Callback>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where fn(data: &'static mut ()) -> &'static u8: Handle { WIDTH as i32 + 34 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        for invalid in [
+            source.replace("data: &'static mut ()", "data: &'static ()"),
+            source.replace("-> &'static u8: Handle", "-> *const u8: Handle"),
+        ] {
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+        }
+    }
+
+    #[test]
+    fn function_pointer_traits_distinguish_thin_pointer_operands() {
+        let source = concat!(
+            "type Callback = extern \"C\" fn(*mut ()) -> *const u8; ",
+            "trait Handle {} impl Handle for Callback {} ",
+            "const WIDTH: usize = core::mem::size_of::<Callback>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where extern fn(data: *mut ()) -> *const u8: Handle { WIDTH as i32 + 34 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        for invalid in [
+            source.replace("data: *mut ()", "data: *const ()"),
+            source.replace("*const u8: Handle", "*const u16: Handle"),
+        ] {
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+        }
+    }
+
+    #[test]
+    fn scalar_function_pointer_types_use_structural_trait_identity() {
+        let source = concat!(
+            "type Callback = extern \"C\" fn(u8, u16) -> u32; ",
+            "trait Handle {} impl Handle for Callback {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where extern fn(first: u8, second: u16,) -> u32: Handle { 42 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        for invalid in [
+            source.replace("where extern fn", "where fn"),
+            source.replace("where extern fn", "where unsafe extern fn"),
+            source.replace("-> u32: Handle", "-> u16: Handle"),
+        ] {
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+        }
+    }
+
+    #[test]
+    fn trait_argument_lists_accept_empty_and_trailing_comma_forms() {
+        let source = concat!(
+            "trait Rule<T = u8> { type Output; } ",
+            "impl Rule<> for u32 { type Output = u16; } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where u32: Rule::<u8, Output = u16,> { 42 }",
+        );
+        let ordinary = source.replace("Rule<>", "Rule").replace("u16,>", "u16>");
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            assert_eq!(
+                compile(source, "answer", format).unwrap().bytes(),
+                compile(&ordinary, "answer", format).unwrap().bytes(),
+            );
+        }
+
+        let missing = source.replace("T = u8", "T");
+        assert!(compile(&missing, "answer", ObjectFormat::Elf64).is_err());
+        let repeated = source.replace("u16,>", "u16,,>");
+        assert!(compile(&repeated, "answer", ObjectFormat::Elf64).is_err());
     }
 
     #[test]
