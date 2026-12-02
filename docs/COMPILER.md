@@ -252,32 +252,51 @@ It is supported in a method condition, initializer, or return when that
 type matches the context. A single prefix `-` similarly supports signed
 primitive integer and floating-point inputs by value or shared reference.
 Signed integer literal bounds remain checked.
+A single `+`, `-`, `*`, `/`, or `%` can combine two by-value primitive
+numeric inputs of the same type, or one integer input and a matching
+integer or byte-character literal. The result type matches the operand
+type. An integer or byte-character divisor whose literal value is zero
+is rejected. This bounded method check also rejects zero in an arm
+whose reachability would prove the operation cannot run.
 A single `==`, `!=`, `<`, `<=`, `>`, or `>=` between two by-value inputs of
 the same unit, Boolean, character, primitive integer, or floating-point type
 produces a Boolean value. A primitive integer input can also be compared with
 an integer literal on either side. The input type governs the literal's suffix
 and range, including signed minima. Boolean, character, and byte-character
 literals can also appear on either side with a matching input type.
+Boolean, character, byte-character, and integer literals can be compared
+without an input. Boolean and character literals require a peer of the
+same type. A byte-character literal supplies `u8` to a comparison with an integer literal. Two integer
+literals use an explicit suffix if present and default to `i32` otherwise.
+Both operands must match the selected type and fit its range.
 A single `&&` or `||` accepts Boolean input values, Boolean literals, or
 one supported comparison on each side. Comparisons bind before the logical
 operator. Both operands are type-checked and the expression has type `bool`.
 Operands may be parenthesized within the existing parser nesting limit.
 A bare `return` requires a unit result. A terminal `if` uses a supported
-Boolean value as its condition and arms with supported tail values
-or empty bodies. The compiler checks each arm against the method result
-type and lifetime. A unit-valued conditional may omit its `else` arm.
-An omitted `else` or two literal unit or empty arms also permit terminal
-semicolons. Method definitions can use `mut self` or
-`mut` before a named parameter, including a typed `self` binding.
+Boolean value as its condition and arms with supported tail values,
+direct returns, or empty bodies. The compiler checks each arm against the
+method result type and lifetime. A unit-valued conditional may omit its
+`else` arm.
+An omitted `else`, two literal unit or empty arms, or two explicitly
+returning arms also permit terminal semicolons. An `if` without `else`
+can also transfer control out of the method on its true path and leave
+a supported tail value, direct return, or one returned local on its
+false path. Both paths must satisfy the method result type and lifetime.
+Method definitions can use `mut self` or `mut` before a named parameter,
+including a typed `self` binding.
 The parameter and receiver types still determine signature matching.
-A method body can initialize one local with a supported value and
-return it directly. The local can infer its type or use a supported sized
-value type or reference annotation. A value annotation can use the same
+A method body or conditional arm can initialize one local with a
+supported value and return it directly. Each arm has its own local.
+The local can infer its type or use a supported sized value type or
+reference annotation. A value annotation can use the same
 unit, scalar, type parameter, `Self`, or projection types as a by-value
 input. Reference annotations
-may use explicit `'static`, an elided lifetime, `'_`, or a named lifetime
-shared with a borrowed parameter or receiver. An inferred reference
-lifetime follows the borrowed initializer. A named annotation checks
+may use explicit `'static`, an elided lifetime, `'_`, or a named lifetime.
+A named lifetime with no
+matching input requires a static initializer and retains its identity
+when the local is returned. An inferred reference lifetime follows the
+borrowed initializer. A named annotation checks
 the initializer's lifetime and retains the annotation at return. The compiler checks the initializer against the
 annotation and the returned local against the method result, including
 supported reference coercions at both sites.
