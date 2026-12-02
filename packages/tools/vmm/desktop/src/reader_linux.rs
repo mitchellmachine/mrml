@@ -50,6 +50,7 @@ gtk_api! {
     atk_object_set_description(Widget,Text)->(),atk_object_set_accessible_id(Widget,Text)->(),
     gtk_widget_set_can_focus(Widget,i32)->(),gtk_widget_grab_focus(Widget)->(),
     gtk_widget_show_all(Widget)->(),gtk_widget_destroy(Widget)->(),gtk_main_iteration_do(i32)->i32,
+    gtk_window_present_with_time(Widget,u32)->(),
     gdk_event_get_keyval(Widget,*mut u32)->i32,gdk_event_get_state(Widget,*mut u32)->i32,
     g_signal_connect_data(Widget,Text,*const c_void,Widget,Widget,u32)->usize,
 }
@@ -118,9 +119,10 @@ pub struct Window {
     root: Widget,
     layout: Widget,
     children: Vec<Element>,
+    present_on_map: bool,
 }
 impl Window {
-    pub fn new() -> Result<Self> {
+    pub fn new(options: &crate::Options) -> Result<Self> {
         let state = Box::new(State {
             gtk: Gtk::load()?,
             input: Cell::new(None),
@@ -163,6 +165,7 @@ impl Window {
                 root,
                 layout,
                 children: Vec::new(),
+                present_on_map: options.check,
             })
         }
     }
@@ -253,21 +256,39 @@ impl Window {
                 (g.gtk_widget_destroy)(e.widget);
             }
             (g.gtk_widget_show_all)(self.root);
+            if std::mem::take(&mut self.present_on_map) {
+                // Present only this mapped GtkWindow on the GTK owner thread.
+                // The private fixture display dispatches its normal focus event.
+                (g.gtk_window_present_with_time)(self.root, 0); // GDK_CURRENT_TIME
+            }
             if focus_changed {
                 (g.gtk_widget_grab_focus)(focus);
             }
         }
         Ok(())
     }
+    fn dispatch_once(&self, blocking: bool) {
+        // SAFETY: GTK owns this thread's context. The callbacks retain their boxed
+        // state for the window lifetime and have no guest action endpoint.
+        unsafe {
+            (self.state.gtk.gtk_main_iteration_do)(i32::from(blocking));
+        }
+    }
+    /// Give a separate accessibility client time to handle events and issue text
+    /// queries between fixture steps. Client assertions belong to that client.
+    pub fn dispatch_review(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(650);
+        while std::time::Instant::now() < deadline {
+            self.dispatch_once(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     pub fn input(&mut self) -> Result<Input> {
         loop {
             if let Some(input) = self.state.input.take() {
                 return Ok(input);
             }
-            // SAFETY: process one GTK turn on its owning thread. The bridge has no VM callback.
-            unsafe {
-                (self.state.gtk.gtk_main_iteration_do)(1);
-            }
+            self.dispatch_once(true);
             // Native radio actions may inspect controls but cannot select a guest workspace.
             for e in &self.children {
                 if e.node.focused {

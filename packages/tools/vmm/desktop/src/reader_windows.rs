@@ -91,7 +91,12 @@ struct Element {
     node: Node,
 }
 impl Element {
-    fn create(parent: Handle, node: Node, child_focus: Rc<Cell<Handle>>) -> Result<Self> {
+    fn create(
+        parent: Handle,
+        node: Node,
+        child_focus: Rc<Cell<Handle>>,
+        width: i32,
+    ) -> Result<Self> {
         let root = parent.is_null();
         let title = wide(node.name);
         let class = wide("STATIC");
@@ -105,7 +110,7 @@ impl Element {
                 if root { 0x00cf0000 } else { 0x50010000 },
                 if root { i32::MIN } else { 12 },
                 if root { i32::MIN } else { 8 },
-                540,
+                width,
                 if root { 480 } else { 36 },
                 parent,
                 none,
@@ -215,7 +220,7 @@ pub struct Window {
     _apartment: Apartment,
 }
 impl Window {
-    pub fn new() -> Result<Self> {
+    pub fn new(options: &crate::Options) -> Result<Self> {
         // SAFETY: initialize only the local message-pump thread, balanced by Apartment.
         if unsafe { CoInitializeEx(ptr::null_mut(), 2) } < 0 {
             return Err("reader apartment unavailable".into());
@@ -225,6 +230,7 @@ impl Window {
             ptr::null_mut(),
             Node::root(),
             Rc::new(Cell::new(ptr::null_mut())),
+            if options.screen { 960 } else { 540 },
         )?;
         // SAFETY: show our top-level reader window as the interactive seat.
         unsafe {
@@ -257,7 +263,12 @@ impl Window {
                 e.publish(node);
                 e
             } else {
-                Element::create(self.root.hwnd, node, self.root.binding.child_focus.clone())?
+                Element::create(
+                    self.root.hwnd,
+                    node,
+                    self.root.binding.child_focus.clone(),
+                    540,
+                )?
             };
             let height = if e.history.is_null() { 40 } else { 90 };
             if changed {
@@ -301,6 +312,9 @@ impl Window {
             }
         }
         Ok(())
+    }
+    pub(crate) fn screen_parent(&self) -> Handle {
+        self.root.hwnd
     }
     pub fn input(&mut self) -> Result<Input> {
         crate::ui::platform::pump(self.root.hwnd, || Ok(()))

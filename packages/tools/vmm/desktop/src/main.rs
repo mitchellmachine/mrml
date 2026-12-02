@@ -1,5 +1,7 @@
 //! Native hosted development VMM for an owner-selected disposable desktop.
 mod braille;
+#[cfg(all(test, target_os = "linux"))]
+mod brltty_check;
 mod reader;
 #[cfg(windows)]
 mod reader_client;
@@ -59,7 +61,7 @@ fn main() {
 }
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "mrml-desktop-vmm SIGNED_VM INDEPENDENT_PUBLIC_KEY [--screen | --reader] [--voice] [--inspect-only | --agent] [--cells 1..80] [--check]";
+    let usage = "mrml-desktop-vmm SIGNED_VM INDEPENDENT_PUBLIC_KEY [--screen] [--reader] [--voice] [--inspect-only | --agent] [--cells 1..80] [--check]";
     let path = args.next().ok_or(usage)?;
     #[cfg(windows)]
     if matches!(
@@ -68,13 +70,15 @@ fn run() -> Result<()> {
     ) {
         let signed = args.next().ok_or(usage)?;
         let key = args.next().ok_or(usage)?;
-        if args.next().is_some() {
-            return Err(usage.into());
-        }
+        let screen = match args.next().as_deref() {
+            None => false,
+            Some("--screen") if args.next().is_none() => true,
+            _ => return Err(usage.into()),
+        };
         return if path == "--reader-client-check" {
-            reader_client::run(signed, key)
+            reader_client::run(signed, key, screen)
         } else {
-            reader_client::worker(signed, key)
+            reader_client::worker(signed, key, screen)
         };
     }
     let public_path = args.next().ok_or(usage)?;
@@ -104,7 +108,11 @@ fn run() -> Result<()> {
     if (options.inspect_only || options.agent) && (options.screen || options.check) {
         return Err("inspection mode accepts only semantic and local reader options".into());
     }
-    if options.reader && (options.screen || options.check || options.agent) {
+    #[cfg(not(windows))]
+    if options.screen && options.reader {
+        return Err("combined screen and reader mode currently requires Windows".into());
+    }
+    if options.reader && (options.agent || (cfg!(windows) && options.check)) {
         return Err("--reader uses the local keyboard seat or --inspect-only".into());
     }
     if options.images.is_some() && !(options.screen && options.check) {
@@ -216,17 +224,18 @@ fn run() -> Result<()> {
     let mut guest = checked(system.prepare_guest(&image, &handoff[..n], layout))?;
     #[cfg(target_os = "linux")]
     let mut guest = checked(system.prepare_guest::<8>(0, &image, &handoff[..n], layout))?;
+    let video = options.screen || (options.check && !options.reader);
     let mut devices = Devices::new(
         !options.inspect_only,
         !options.inspect_only && !options.agent,
-        options.screen || options.check,
+        video,
     )?;
     let route = pending
         .commit(&mut admission, devices.desktop)
         .map_err(|_| "desktop admission failed")?;
     let mut output_caps = mrml_kernel::CapabilitySpace::<1>::new();
     let display = checked(mrml_kernel::DisplayOutputIdentity::new(ObjectId(0xaf), 1))?;
-    let output = (options.check || options.screen)
+    let output = video
         .then(|| checked(output_caps.insert(display.object(), mrml_kernel::Rights::CONTROL)))
         .transpose()?;
     let geometry = checked(mrml_kernel::FramebufferLayout::new(
@@ -488,11 +497,65 @@ fn snapshot(exchange: &mut Exchange<'_>, revision: u32) -> Result<Snapshot> {
     Snapshot::parse(bytes.try_into().map_err(|_| "invalid semantic length")?)
         .ok_or("invalid semantic snapshot".into())
 }
+/// Run the existing local seat and signed guest while an independent AT-SPI
+/// client dispatches on its own bus. Each review interval pumps the GTK queue.
+#[cfg(target_os = "linux")]
+fn linux_reader_check(c: &mut Console<'_>) -> Result<()> {
+    let review = |c: &mut Console<'_>| {
+        c.reader
+            .as_mut()
+            .expect("reader fixture window")
+            .dispatch_review()
+    };
+    review(c);
+    c.command("enter")?;
+    if c.view.focus() != Control::Terminal {
+        return Err("terminal did not receive focus".into());
+    }
+    review(c);
+    c.command("type statuz")?;
+    c.command("backspace")?;
+    c.command("next")?;
+    if c.view.focus() != Control::CloseTerminal || c.view.history().count() != 0 {
+        return Err("draft edit reached public state".into());
+    }
+    review(c);
+    c.command("previous")?;
+    c.command("type s")?;
+    let lines = c.action([3, 0x28, 0, 0])?;
+    if !lines
+        .iter()
+        .any(|e| matches!(e,Announcement::Line(line) if line.text()=="Shell ready"))
+    {
+        return Err("corrected submission missing".into());
+    }
+    review(c);
+    c.command("type echo cedar")?;
+    c.command("enter")?;
+    let public: Vec<_> = c.view.history().map(|line| line.text()).collect();
+    if public != ["Shell ready", "Private output"] || c.view.output_cursor().is_some() {
+        return Err("redacted public history mismatch".into());
+    }
+    review(c);
+    // Refocus the terminal so a reader can independently fetch its full retained text.
+    c.command("next")?;
+    review(c);
+    c.command("previous")?;
+    review(c);
+    println!(
+        "PASS KVM reader fixture: corrected seat edit across focus, public and redacted output, CLISHELL refocused for text review"
+    );
+    Ok(())
+}
 fn session(
     options: &Options,
     mut exchange: impl FnMut([u8; 4], u32, usize) -> Result<Vec<u8>>,
 ) -> Result<()> {
     let view = snapshot(&mut exchange, 1)?;
+    let reader = options
+        .reader
+        .then(|| reader::Window::new(options))
+        .transpose()?;
     let mut c = Console {
         exchange: &mut exchange,
         revision: 1,
@@ -500,17 +563,21 @@ fn session(
         last_announcement: 0,
         braille: Braille::new(options.cells)?,
         window: if options.screen {
-            Some(ui::Screen::new()?)
+            Some(ui::Screen::new(reader.as_ref())?)
         } else {
             None
         },
-        reader: options.reader.then(reader::Window::new).transpose()?,
+        reader,
         voice: options
             .voice
             .then(|| voice::Voice::new(options.check))
             .transpose()?,
     };
     c.refresh()?;
+    #[cfg(target_os = "linux")]
+    if options.reader && options.check {
+        return linux_reader_check(&mut c);
+    }
     if options.check {
         let first = c.frame()?;
         let sample = |frame: &[u8], window: &Option<ui::Screen>| -> Result<[u8; 3]> {
@@ -592,10 +659,10 @@ fn session(
     );
     if c.window.is_some() || c.reader.is_some() {
         loop {
-            let input = if let Some(window) = &mut c.reader {
+            let input = if let Some(window) = &mut c.window {
                 window.input()?
             } else {
-                c.window.as_mut().unwrap().input()?
+                c.reader.as_mut().unwrap().input()?
             };
             if options.inspect_only && matches!(input, ui::Input::Key(..) | ui::Input::Route) {
                 continue;

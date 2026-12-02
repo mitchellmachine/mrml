@@ -81,6 +81,38 @@ source = "packages/tools/vmm/desktop/src/main.rs"
 targets = ["WINDOWS", "LINUX"]
 
 [[build_input]]
+fingerprint = "fnv1a64:f981a903552ffb28"
+id = "external-command.brltty-check.session"
+kind = "external-command"
+line = 67
+path = "packages/tools/vmm/desktop/src/brltty_check.rs"
+reason = "Run the optional KVM reader check with a private filesystem, display, device table and D-Bus session."
+
+[[build_input]]
+fingerprint = "fnv1a64:3c416acc61fe4ce3"
+id = "external-command.brltty-check.display"
+kind = "external-command"
+line = 156
+path = "packages/tools/vmm/desktop/src/brltty_check.rs"
+reason = "Start GTK Broadway on a private Unix socket for the isolated AT-SPI fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:7c9da7e5dec3fbb6"
+id = "external-command.brltty-check.reader"
+kind = "external-command"
+line = 163
+path = "packages/tools/vmm/desktop/src/brltty_check.rs"
+reason = "Launch the installed BRLTTY AT-SPI driver with bounded diagnostics, isolated devices and speech disabled."
+
+[[build_input]]
+fingerprint = "fnv1a64:715a6ab69593c644"
+id = "external-command.brltty-check.guest"
+kind = "external-command"
+line = 212
+path = "packages/tools/vmm/desktop/src/brltty_check.rs"
+reason = "Launch the sibling MRML desktop monitor for the signed, ordinary KVM accessibility fixture."
+
+[[build_input]]
 fingerprint = "fnv1a64:31218d0e33c01ee6"
 id = "native-link.reader-client.ole32"
 kind = "native-link"
@@ -212,6 +244,6 @@ reason = "Present the desktop framebuffer through the native Windows graphics in
 fingerprint = "fnv1a64:31218d0e33c01ee6"
 id = "native-link.windows.ole32"
 kind = "native-link"
-line = 260
+line = 284
 path = "packages/tools/vmm/desktop/src/windows.rs"
 reason = "Use COM to obtain the Windows text-to-speech interface."

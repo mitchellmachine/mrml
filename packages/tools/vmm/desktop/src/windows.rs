@@ -73,11 +73,30 @@ unsafe extern "system" {
 }
 pub struct Screen {
     window: Handle,
+    input_root: Handle,
     pixels: Vec<u8>,
 }
 impl Screen {
-    pub fn new() -> Result<Self> {
-        let title: Vec<u16> = "MRML desktop\0".encode_utf16().collect();
+    pub fn new(parent: Option<Handle>) -> Result<Self> {
+        let (name, style, x, y, width, height) = match parent {
+            Some(_) => (
+                "MRML virtual screen",
+                0x50000004,
+                524,
+                10,
+                WIDTH as i32,
+                HEIGHT as i32,
+            ),
+            None => (
+                "MRML desktop",
+                0x10cf0000,
+                i32::MIN,
+                i32::MIN,
+                WIDTH as i32 * 2 + 16,
+                HEIGHT as i32 * 2 + 39,
+            ),
+        };
+        let title: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
         let null = std::ptr::null_mut();
         // SAFETY: both UTF-16 strings stay valid through synchronous creation.
@@ -86,12 +105,12 @@ impl Screen {
                 0,
                 class.as_ptr(),
                 title.as_ptr(),
-                0x10cf0000,
-                i32::MIN,
-                i32::MIN,
-                WIDTH as i32 * 2 + 16,
-                HEIGHT as i32 * 2 + 39,
-                null,
+                style,
+                x,
+                y,
+                width,
+                height,
+                parent.unwrap_or(null),
                 null,
                 null,
                 null,
@@ -102,6 +121,7 @@ impl Screen {
         }
         Ok(Self {
             window,
+            input_root: parent.unwrap_or(window),
             pixels: vec![0; FRAME_BYTES],
         })
     }
@@ -166,22 +186,26 @@ impl Screen {
         }
     }
     pub fn sample(&self) -> Result<[u8; 3]> {
+        Self::tile_sample(self.window)
+    }
+    pub(crate) fn tile_sample(window: Handle) -> Result<[u8; 3]> {
         let mut rect = [0; 4];
-        // SAFETY: the owned window DC is read at one in-bounds client point.
+        // SAFETY: sample one point of our window or the PID-checked private fixture child.
+        // Use its client DC only for this call and release it before inspecting the result.
         unsafe {
-            if GetClientRect(self.window, &mut rect) == 0 || rect[2] <= 0 || rect[3] <= 0 {
+            if GetClientRect(window, &mut rect) == 0 || rect[2] <= 0 || rect[3] <= 0 {
                 return Err("Win32 sample geometry invalid".into());
             }
-            let dc = GetDC(self.window);
+            let dc = GetDC(window);
             if dc.is_null() {
                 return Err("Win32 sample unavailable".into());
             }
             let rgb = GetPixel(
                 dc,
-                33 * rect[2] / (2 * WIDTH as i32),
-                141 * rect[3] / (2 * HEIGHT as i32),
+                (33 * i64::from(rect[2]) / (2 * WIDTH as i64)) as i32,
+                (141 * i64::from(rect[3]) / (2 * HEIGHT as i64)) as i32,
             );
-            ReleaseDC(self.window, dc);
+            ReleaseDC(window, dc);
             if rgb == u32::MAX {
                 return Err("Win32 pixel unavailable".into());
             }
@@ -190,7 +214,7 @@ impl Screen {
         }
     }
     pub fn input(&mut self) -> Result<Input> {
-        pump(self.window, || self.draw())
+        pump(self.input_root, || self.draw())
     }
 }
 pub(crate) fn pump(window: Handle, mut repaint: impl FnMut() -> Result<()>) -> Result<Input> {

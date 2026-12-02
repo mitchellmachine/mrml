@@ -281,9 +281,18 @@ pub struct Screen {
     pixels: Vec<u8>,
 }
 impl Screen {
-    pub fn new() -> Result<Self> {
+    pub fn new(reader: Option<&crate::reader::Window>) -> Result<Self> {
+        #[cfg(windows)]
+        let native = platform::Screen::new(reader.map(crate::reader::Window::screen_parent))?;
+        #[cfg(target_os = "linux")]
+        let native = {
+            if reader.is_some() {
+                return Err("combined screen and reader mode currently requires Windows".into());
+            }
+            platform::Screen::new()?
+        };
         Ok(Self {
-            native: platform::Screen::new()?,
+            native,
             pixels: vec![0; FRAME_BYTES],
         })
     }
