@@ -34,6 +34,12 @@ mod recovery_journal;
 mod release_journal;
 mod service_loop;
 mod storage_module;
+#[cfg(not(target_os = "uefi"))]
+mod supervised_mount;
+#[cfg(not(target_os = "uefi"))]
+pub use supervised_mount::{
+    FilesystemInboxMessage, FilesystemMountParent, MountRegistrationError, SupervisedMountEndpoint,
+};
 mod transaction;
 
 pub use read_only_block_image::{ReadOnlyBlockDispatchError, ReadOnlyBlockImage};
