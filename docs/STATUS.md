@@ -8,8 +8,8 @@
 | --- | ---: |
 | Workspace packages | 97 |
 | Package manifests | 97 |
-| Compile edges | 303 |
-| Package edges | 249 |
+| Compile edges | 304 |
+| Package edges | 250 |
 | Runtime-interface edges | 6 |
 | Build-tool edges | 0 |
 | System-release edges | 3 |
@@ -25,9 +25,9 @@
 
 | Measure | Current value |
 | --- | ---: |
-| Rust source files | 972 |
-| Rust source lines | 766957 |
-| Static `#[test]` annotations | 5589 |
+| Rust source files | 973 |
+| Rust source lines | 767097 |
+| Static `#[test]` annotations | 5590 |
 | Largest Rust source | `packages/compiler/core/src/codegen/tests.rs` (999752 bytes) |
 | Files containing admitted unsafe boundaries | 212 |
 | Unsafe blocks | 2810 |
