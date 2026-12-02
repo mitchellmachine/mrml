@@ -1,6 +1,7 @@
 pub mod abi;
 #[path = "../../../libraries/package-format/src/activation.rs"]
 pub mod activation;
+mod arch_guest;
 mod assurance;
 #[cfg(windows)]
 mod nvidia_firmware;
@@ -273,6 +274,9 @@ fn run() -> Result<(), String> {
         print_help();
         return Ok(());
     }
+    if args[0] == "arch-guest" {
+        return arch_guest::command(&args[1..]);
+    }
     if args[0] == "firmware" {
         #[cfg(windows)]
         return nvidia_firmware::command(&args[1..]);
@@ -309,6 +313,7 @@ fn print_help() {
     );
     #[cfg(windows)]
     println!("       {}", nvidia_firmware::USAGE);
+    println!("       {}", arch_guest::USAGE);
     println!("       mrml manifest <check|fmt|lock> [--check]");
     println!("       mrml assurance <check|generate|inspect>");
     println!(
