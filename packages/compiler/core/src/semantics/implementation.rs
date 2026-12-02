@@ -196,6 +196,7 @@ pub enum SemanticErrorKind {
     UnsupportedAlignOfType,
     UnsupportedOffsetOfField,
     UnknownEnumVariant,
+    InvalidEnumVariantConstructor,
     EnumVariantCastRequiresFieldlessEnum,
     ShadowedCoreLayoutPath,
     ShadowedCorePrimitivePath,
@@ -648,13 +649,13 @@ fn resolve_module_type_name_with_options<
             && crate::parser::scalar_function_pointer_signature(
                 name,
                 |operand| {
-                    use crate::parser::FunctionPointerBuiltinType;
+                    use crate::parser::{FunctionPointerBuiltinType, FunctionPointerOperandType};
                     if let Some(builtin) = FunctionPointerBuiltinType::from_name(operand) {
-                        return Some(builtin);
+                        return Some(FunctionPointerOperandType::Builtin(builtin));
                     }
-                    let resolved =
-                        resolve_module_type_name_with_options(module, operand, false).ok()?;
-                    match resolved {
+                    let resolve_type =
+                        |name| resolve_module_type_name_with_options(module, name, false).ok();
+                    let classify_builtin = |resolved| match resolved {
                         ResolvedSourceType::Scalar(name) | ResolvedSourceType::Float(name) => {
                             FunctionPointerBuiltinType::from_name(name)
                         }
@@ -662,6 +663,15 @@ fn resolve_module_type_name_with_options<
                         ResolvedSourceType::Character => Some(FunctionPointerBuiltinType::Char),
                         ResolvedSourceType::Str => Some(FunctionPointerBuiltinType::Str),
                         _ => None,
+                    };
+                    match resolve_type(operand)? {
+                        ResolvedSourceType::Slice { element, .. } => {
+                            let element = classify_builtin(resolve_type(element)?)?;
+                            FunctionPointerOperandType::slice(element)
+                        }
+                        resolved => {
+                            classify_builtin(resolved).map(FunctionPointerOperandType::Builtin)
+                        }
                     }
                 },
                 |_| Some(()),
@@ -2051,7 +2061,9 @@ enum ModuleConstantEvaluation<'source> {
     Awaiting(&'source str),
 }
 
-fn enum_variant_path(text: &str) -> Option<(&str, &str)> {
+fn enum_variant_operand(text: &str) -> Option<(&str, &str, crate::parser::EnumVariantForm)> {
+    use crate::parser::EnumVariantForm;
+
     let mut tokens = crate::Lexer::new(text);
     let first = tokens.next_token().ok()??;
     if tokens.next_token().ok()??.kind != crate::TokenKind::PathSeparator {
@@ -2067,10 +2079,16 @@ fn enum_variant_path(text: &str) -> Option<(&str, &str)> {
         (first.span.end, member)
     };
     let variant = variant.value_identifier()?;
-    if tokens.next_token().ok()?.is_some() {
-        return None;
-    }
-    Some((text.get(first.span.start..type_end)?, variant.text))
+    let form = if let Some(opening) = tokens.next_token().ok()? {
+        let (form, closing) = EnumVariantForm::delimited_by(opening.kind)?;
+        if tokens.next_token().ok()??.kind != closing || tokens.next_token().ok()?.is_some() {
+            return None;
+        }
+        form
+    } else {
+        EnumVariantForm::Unit
+    };
+    Some((text.get(first.span.start..type_end)?, variant.text, form))
 }
 
 fn resolve_enum_variant_casts<
@@ -2090,7 +2108,9 @@ fn resolve_enum_variant_casts<
         };
         let Some(source) = tree.expression(operand).copied() else { continue };
         let ExprKind::Identifier(path) = source.kind else { continue };
-        let Some((name, variant)) = enum_variant_path(path) else { continue };
+        let Some((name, variant, form)) = enum_variant_operand(path) else {
+            continue;
+        };
         let Ok(ResolvedSourceType::Enum(declaration)) = resolve_module_type_name(module, name)
         else {
             continue;
@@ -2099,15 +2119,26 @@ fn resolve_enum_variant_casts<
             start: source_start + source.span.start,
             end: source_start + source.span.end,
         };
-        if declaration.hosted_data_layout.is_some() {
+        let invalid_cast = SemanticError {
+            kind: SemanticErrorKind::EnumVariantCastRequiresFieldlessEnum,
+            span,
+        };
+        if !declaration.allows_numeric_discriminant_cast() {
+            return Err(invalid_cast);
+        }
+        let (integer_type, bits, declared_form) =
+            declaration
+                .variant_discriminant(variant)
+                .ok_or(SemanticError {
+                    kind: SemanticErrorKind::UnknownEnumVariant,
+                    span,
+                })?;
+        if form != crate::parser::EnumVariantForm::Record && form != declared_form {
             return Err(SemanticError {
-                kind: SemanticErrorKind::EnumVariantCastRequiresFieldlessEnum,
+                kind: SemanticErrorKind::InvalidEnumVariantConstructor,
                 span,
             });
         }
-        let (integer_type, bits) = declaration
-            .variant_discriminant(variant)
-            .ok_or(SemanticError { kind: SemanticErrorKind::UnknownEnumVariant, span })?;
         tree.replace_kind(
             operand,
             ExprKind::IntegerAssociatedConstant {
@@ -4730,6 +4761,42 @@ fn expression_contains_call<const MAX_NODES: usize>(
     }
 }
 
+fn character_or_boolean_cast_value<const MAX_NODES: usize>(
+    tree: &ExpressionTree<'_, MAX_NODES>,
+    mut operand: ExprId,
+) -> Option<u128> {
+    for _ in 0..MAX_NODES {
+        match tree.expression(operand)?.kind {
+            ExprKind::Bool(value) => return Some(u128::from(value)),
+            ExprKind::Char(value) => return Some(u128::from(value)),
+            ExprKind::ByteChar(value) => return Some(u128::from(value)),
+            ExprKind::InlineConst { operand: inner } => operand = inner,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn default_integer_cast_source_type<const MAX_NODES: usize>(
+    tree: &ExpressionTree<'_, MAX_NODES>,
+    mut operand: ExprId,
+    target: crate::IntegerType,
+) -> crate::IntegerType {
+    // Unary and inline-const wrappers preserve the literal or computed operand's inference.
+    for _ in 0..MAX_NODES {
+        match tree.expression(operand).map(|expression| expression.kind) {
+            Some(
+                ExprKind::Unary { operand: inner, .. } | ExprKind::InlineConst { operand: inner },
+            ) => {
+                operand = inner;
+            }
+            Some(ExprKind::Binary { .. }) => return crate::IntegerType::I32,
+            _ => break,
+        }
+    }
+    target
+}
+
 pub(crate) fn evaluate_closed_integer<const MAX_EXPRESSION_NODES: usize>(
     expression: &ExpressionTree<'_, MAX_EXPRESSION_NODES>,
     ty: crate::IntegerType,
@@ -4826,8 +4893,11 @@ fn evaluate_call_aware_integer<
             if target != crate::CastType::Integer(ty) {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
-            let source_type =
-                integer_expression_type(context, tree, operand, constants).unwrap_or(ty);
+            if let Some(value) = character_or_boolean_cast_value(tree, operand) {
+                return Ok(value & mask);
+            }
+            let source_type = integer_expression_type(context, tree, operand, constants)
+                .unwrap_or_else(|| default_integer_cast_source_type(tree, operand, ty));
             let source =
                 evaluate_call_aware_integer(context, tree, operand, source_type, constants, depth)?;
             let source = if source_type.is_signed() {
@@ -5997,7 +6067,11 @@ fn evaluate_signed_integer<R: ConstantResolver, const MAX_NODES: usize>(
             if cast != crate::CastType::Integer(ty) {
                 return Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast));
             }
-            let source_type = expression_integer_type(tree, operand, constants).unwrap_or(ty);
+            if let Some(value) = character_or_boolean_cast_value(tree, operand) {
+                return Ok(value & signed_mask(bits));
+            }
+            let source_type = expression_integer_type(tree, operand, constants)
+                .unwrap_or_else(|| default_integer_cast_source_type(tree, operand, ty));
             let value = if source_type.is_signed() {
                 let operand = evaluate_signed_integer(
                     tree,

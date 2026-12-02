@@ -1988,6 +1988,21 @@ impl FunctionPointerBuiltinType {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FunctionPointerOperandType {
+    Builtin(FunctionPointerBuiltinType),
+    Slice(FunctionPointerBuiltinType),
+}
+
+impl FunctionPointerOperandType {
+    pub(crate) fn slice(element: FunctionPointerBuiltinType) -> Option<Self> {
+        match element {
+            FunctionPointerBuiltinType::Str | FunctionPointerBuiltinType::Never => None,
+            _ => Some(Self::Slice(element)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FunctionPointerLifetime {
     Static,
     Bound(u8),
@@ -2005,15 +2020,15 @@ enum FunctionPointerIndirection {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FunctionPointerOperand<Scalar> {
-    scalar: Scalar,
+pub(crate) struct FunctionPointerOperand<OperandType> {
+    ty: OperandType,
     indirection: Option<FunctionPointerIndirection>,
 }
 
-impl<Scalar> FunctionPointerOperand<Scalar> {
-    fn direct(scalar: Scalar) -> Self {
+impl<OperandType> FunctionPointerOperand<OperandType> {
+    fn direct(ty: OperandType) -> Self {
         Self {
-            scalar,
+            ty,
             indirection: None,
         }
     }
@@ -2029,11 +2044,11 @@ enum FunctionPointerAbi {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ScalarFunctionPointerSignature<Scalar> {
+pub(crate) struct ScalarFunctionPointerSignature<OperandType> {
     abi: FunctionPointerAbi,
     unsafe_function: bool,
     variadic: bool,
-    result: FunctionPointerOperand<Scalar>,
+    result: FunctionPointerOperand<OperandType>,
 }
 
 fn function_pointer_scalar_name<'source>(
@@ -2071,54 +2086,66 @@ fn function_pointer_scalar_name<'source>(
     (flat_type_name(name).is_some() || core_primitive_path(name).is_some()).then_some(name)
 }
 
-fn parse_function_pointer_operand<'source, Scalar>(
+fn parse_function_pointer_operand<'source, OperandType>(
     tokens: &mut Lexer<'source>,
     mut token: Token<'source>,
-    resolve_scalar: &impl Fn(&'source str) -> Option<Scalar>,
+    resolve_operand: &impl Fn(&'source str) -> Option<OperandType>,
     mut resolve_lifetime: impl FnMut(Option<&'source str>) -> Option<FunctionPointerLifetime>,
-) -> Option<FunctionPointerOperand<Scalar>> {
-    let indirection = match token.text {
-        "*" => {
-            let mutable = match tokens.next_token().ok()??.text {
-                "const" => false,
-                "mut" => true,
-                _ => return None,
-            };
-            token = tokens.next_token().ok()??;
-            Some(FunctionPointerIndirection::RawPointer { mutable })
-        }
-        "&" => {
-            token = tokens.next_token().ok()??;
-            let lifetime_name = if token.kind == TokenKind::Lifetime {
-                let name = token.text;
+) -> Option<FunctionPointerOperand<OperandType>> {
+    let mut indirection = None;
+    let mut groups = 0;
+    let name = loop {
+        match token.text {
+            "(" => {
                 token = tokens.next_token().ok()??;
-                Some(name)
-            } else {
-                None
-            };
-            let lifetime = match lifetime_name {
-                Some("'static") => FunctionPointerLifetime::Static,
-                Some("'_") | None => resolve_lifetime(None)?,
-                Some(name) => resolve_lifetime(Some(name))?,
-            };
-            let mutable = token.text == "mut";
-            if mutable {
-                token = tokens.next_token().ok()??;
+                if token.kind == TokenKind::CloseParen {
+                    break "()";
+                }
+                groups += 1;
             }
-            Some(FunctionPointerIndirection::Reference { mutable, lifetime })
+            "*" if indirection.is_none() => {
+                let mutable = match tokens.next_token().ok()??.text {
+                    "const" => false,
+                    "mut" => true,
+                    _ => return None,
+                };
+                token = tokens.next_token().ok()??;
+                indirection = Some(FunctionPointerIndirection::RawPointer { mutable });
+            }
+            "&" if indirection.is_none() => {
+                token = tokens.next_token().ok()??;
+                let lifetime_name = if token.kind == TokenKind::Lifetime {
+                    let name = token.text;
+                    token = tokens.next_token().ok()??;
+                    Some(name)
+                } else {
+                    None
+                };
+                let lifetime = match lifetime_name {
+                    Some("'static") => FunctionPointerLifetime::Static,
+                    Some("'_") | None => resolve_lifetime(None)?,
+                    Some(name) => resolve_lifetime(Some(name))?,
+                };
+                let mutable = token.text == "mut";
+                if mutable {
+                    token = tokens.next_token().ok()??;
+                }
+                indirection = Some(FunctionPointerIndirection::Reference { mutable, lifetime });
+            }
+            "[" => {
+                let (_, span) = slice_type_parts(tokens, token)?;
+                break tokens.source_text(span)?;
+            }
+            _ => break function_pointer_scalar_name(tokens, token)?,
         }
-        _ => None,
     };
-    let name = if token.kind == TokenKind::OpenParen {
+    for _ in 0..groups {
         if tokens.next_token().ok()??.kind != TokenKind::CloseParen {
             return None;
         }
-        "()"
-    } else {
-        function_pointer_scalar_name(tokens, token)?
-    };
+    }
     Some(FunctionPointerOperand {
-        scalar: resolve_scalar(name)?,
+        ty: resolve_operand(name)?,
         indirection,
     })
 }
@@ -2173,11 +2200,11 @@ fn function_pointer_lifetime_bindings<'source>(
     }
 }
 
-pub(crate) fn scalar_function_pointer_signature<'source, Scalar>(
+pub(crate) fn scalar_function_pointer_signature<'source, OperandType>(
     text: &'source str,
-    resolve_scalar: impl Fn(&'source str) -> Option<Scalar>,
-    mut push_parameter: impl FnMut(FunctionPointerOperand<Scalar>) -> Option<()>,
-) -> Option<ScalarFunctionPointerSignature<Scalar>> {
+    resolve_operand: impl Fn(&'source str) -> Option<OperandType>,
+    mut push_parameter: impl FnMut(FunctionPointerOperand<OperandType>) -> Option<()>,
+) -> Option<ScalarFunctionPointerSignature<OperandType>> {
     let mut tokens = Lexer::new(text);
     let mut token = tokens.next_token().ok()??;
     let mut lifetime_bindings = if token.text == "for" {
@@ -2272,7 +2299,7 @@ pub(crate) fn scalar_function_pointer_signature<'source, Scalar>(
         let operand = parse_function_pointer_operand(
             &mut tokens,
             parameter,
-            &resolve_scalar,
+            &resolve_operand,
             resolve_input_lifetime,
         )?;
         if let Some(FunctionPointerIndirection::Reference { lifetime, .. }) = operand.indirection {
@@ -2292,7 +2319,7 @@ pub(crate) fn scalar_function_pointer_signature<'source, Scalar>(
         }
         let token = tokens.next_token().ok()??;
         let result = if token.text == "!" {
-            FunctionPointerOperand::direct(resolve_scalar("!")?)
+            FunctionPointerOperand::direct(resolve_operand("!")?)
         } else {
             let resolve_output_lifetime = |name| match name {
                 None => elided_result_lifetime,
@@ -2305,7 +2332,7 @@ pub(crate) fn scalar_function_pointer_signature<'source, Scalar>(
             parse_function_pointer_operand(
                 &mut tokens,
                 token,
-                &resolve_scalar,
+                &resolve_operand,
                 resolve_output_lifetime,
             )?
         };
@@ -2314,7 +2341,7 @@ pub(crate) fn scalar_function_pointer_signature<'source, Scalar>(
         }
         result
     } else {
-        FunctionPointerOperand::direct(resolve_scalar("()")?)
+        FunctionPointerOperand::direct(resolve_operand("()")?)
     };
     Some(ScalarFunctionPointerSignature {
         abi,
@@ -2397,6 +2424,14 @@ impl FixedArrayType<'_> {
 pub(crate) fn slice_type(text: &str) -> Option<&str> {
     let mut tokens = Lexer::new(text);
     let open = tokens.next_token().ok()??;
+    let (element, _) = slice_type_parts(&mut tokens, open)?;
+    tokens.next_token().ok()?.is_none().then_some(element)
+}
+
+fn slice_type_parts<'source>(
+    tokens: &mut Lexer<'source>,
+    open: Token<'source>,
+) -> Option<(&'source str, Span)> {
     if open.kind != TokenKind::OpenBracket {
         return None;
     }
@@ -2418,8 +2453,19 @@ pub(crate) fn slice_type(text: &str) -> Option<&str> {
             _ => {}
         }
     };
-    let element = text.get(open.span.end..close.span.start)?.trim();
-    (!element.is_empty() && tokens.next_token().ok()?.is_none()).then_some(element)
+    let element = tokens
+        .source_text(Span {
+            start: open.span.end,
+            end: close.span.start,
+        })?
+        .trim();
+    (!element.is_empty()).then_some((
+        element,
+        Span {
+            start: open.span.start,
+            end: close.span.end,
+        },
+    ))
 }
 
 pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
@@ -2560,23 +2606,77 @@ enum EnumPayloadLayout {
     Transparent,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum EnumVariantForm {
+    Unit,
+    Tuple,
+    Record,
+}
+
+impl EnumVariantForm {
+    pub(crate) fn delimited_by(opening: TokenKind) -> Option<(Self, TokenKind)> {
+        match opening {
+            TokenKind::OpenParen => Some((Self::Tuple, TokenKind::CloseParen)),
+            TokenKind::OpenBrace => Some((Self::Record, TokenKind::CloseBrace)),
+            _ => None,
+        }
+    }
+}
+
 struct ParsedEnumVariant<'source> {
     name: Token<'source>,
     value: u128,
+    form: EnumVariantForm,
     payload_layout: Option<HostedEnumLayout>,
     explicit_discriminant: Option<Token<'source>>,
 }
 
 fn hosted_enum_payload_layout(text: &str) -> Option<HostedEnumLayout> {
+    let text = ungrouped_type(text);
     if let Some(shape) = fixed_array_type(text) {
-        let element_size = u128::from(hosted_enum_payload_bytes(shape.element)?);
-        let size = shape.byte_size(element_size, 64, |length| {
+        let element = hosted_enum_payload_field_layout(shape.element)?;
+        let size = shape.byte_size(element.size, 64, |length| {
             crate::semantics::resolve_closed_array_length(length, 64)
         })?;
-        return Some(HostedEnumLayout { size, alignment: element_size.max(1) });
+        return Some(HostedEnumLayout {
+            size,
+            alignment: element.alignment,
+        });
+    }
+    hosted_enum_payload_field_layout(text)
+}
+
+fn hosted_enum_payload_field_layout(text: &str) -> Option<HostedEnumLayout> {
+    let text = ungrouped_type(text);
+    if let Some((pointer, _)) = raw_pointer_parts(text) {
+        return hosted_enum_pointer_layout(pointer.pointee);
+    }
+    if let Some(reference) = reference_type(text) {
+        if reference.has_static_lifetime {
+            return hosted_enum_pointer_layout(reference.pointee);
+        }
+        return None;
     }
     let size = u128::from(hosted_enum_payload_bytes(text)?);
     Some(HostedEnumLayout { size, alignment: size.max(1) })
+}
+
+fn hosted_enum_pointer_layout(pointee: &str) -> Option<HostedEnumLayout> {
+    let pointee = ungrouped_type(pointee);
+    let words = if flat_type_name(pointee) == Some(("str", false)) {
+        2
+    } else if let Some(element) = slice_type(pointee) {
+        hosted_enum_payload_bytes(ungrouped_type(element))?;
+        2
+    } else {
+        hosted_enum_payload_bytes(pointee)?;
+        1
+    };
+    let alignment = u128::from(crate::TargetLayout::X86_64.pointer_bits() / 8);
+    Some(HostedEnumLayout {
+        size: words * alignment,
+        alignment,
+    })
 }
 
 fn hosted_enum_payload_bytes(text: &str) -> Option<u8> {
@@ -2603,6 +2703,7 @@ pub struct EnumDeclaration<'source> {
     pub representation: EnumRepresentation,
     pub(crate) repr_align: Option<u32>,
     pub(crate) hosted_data_layout: Option<HostedEnumLayout>,
+    has_explicit_nonunit_discriminant: bool,
     pub(crate) pointer_width_requirement: Option<(u8, Span)>,
     variants: &'source str,
 }
@@ -2612,8 +2713,15 @@ impl EnumDeclaration<'_> {
         u128::from(self.repr_align.unwrap_or(1))
     }
 
-    pub(crate) fn variant_discriminant(&self, name: &str) -> Option<(crate::IntegerType, u128)> {
-        if self.hosted_data_layout.is_some() {
+    pub(crate) fn allows_numeric_discriminant_cast(&self) -> bool {
+        self.hosted_data_layout.is_none() && !self.has_explicit_nonunit_discriminant
+    }
+
+    pub(crate) fn variant_discriminant(
+        &self,
+        name: &str,
+    ) -> Option<(crate::IntegerType, u128, EnumVariantForm)> {
+        if !self.allows_numeric_discriminant_cast() {
             return None;
         }
         let representation = match self.representation {
@@ -2629,10 +2737,20 @@ impl EnumDeclaration<'_> {
         let maximum = u128::MAX >> (128 - bits);
         let mut parser = Parser::new(self.variants);
         let mut previous = None;
-        while parser.peek().ok()?.is_some_and(|token| token.kind != TokenKind::CloseBrace) {
-            let variant = parser.enum_variant(representation, zero, maximum, previous, None).ok()?;
+        while parser
+            .peek()
+            .ok()?
+            .is_some_and(|token| token.kind != TokenKind::CloseBrace)
+        {
+            let variant = parser
+                .enum_variant(representation, zero, maximum, previous, None)
+                .ok()?;
             if variant.name.text == name {
-                return Some((representation, variant.value.wrapping_sub(zero)));
+                return Some((
+                    representation,
+                    variant.value.wrapping_sub(zero),
+                    variant.form,
+                ));
             }
             previous = Some(variant.value);
             if parser.take_text(",").ok()?.is_none() {
@@ -3145,7 +3263,7 @@ impl ParseErrorKind {
                 "the experimental MRML compiler supports non-generic struct declarations with ordinary type names",
             ),
             Self::UnsupportedEnumDeclaration => Some(
-                "the experimental MRML compiler supports non-generic enums with unit variants or primitive scalar fields under an integer, C, or transparent representation. Use the upstream Rust compiler for this source",
+                "the experimental MRML compiler supports non-generic enums with unit variants, empty tuple or record variants, or primitive scalar fields under an integer, C, or transparent representation. Use the upstream Rust compiler for this source",
             ),
             Self::EnumRepresentationRequiresEnum => Some(
                 "an integer representation requires an enum declaration",
@@ -3168,13 +3286,13 @@ impl ParseErrorKind {
                 "expected a comma after an enum variant",
             ),
             Self::UnsupportedEnumPayload => Some(
-                "expected a primitive scalar, unit, or fixed array payload with closed usize lengths",
+                "expected a primitive scalar, unit, pointer or static reference to a supported built-in type, or a fixed array with closed usize lengths",
             ),
             Self::EnumPayloadLayoutOverflow => Some(
                 "enum payload layout exceeds the hosted x86-64 object size limit",
             ),
             Self::ExplicitEnumDiscriminantRequiresIntegerRepresentation => Some(
-                "explicit discriminants in an enum with payloads require an integer representation",
+                "explicit discriminants in an enum with non-unit variants require an integer representation",
             ),
             Self::InvalidEnumDiscriminant => Some(
                 "expected a discriminant literal compatible with the enum's integer representation",
@@ -7759,6 +7877,7 @@ impl<'source> Parser<'source> {
         for node in expression.nodes().iter().flatten() {
             let supported = match node.kind {
                 ExprKind::Integer(literal) => !matches!(literal.suffix, Some("isize" | "usize")),
+                ExprKind::Bool(_) | ExprKind::Char(_) | ExprKind::ByteChar(_) => true,
                 ExprKind::IntegerAssociatedConstant { integer_type, constant } => {
                     !matches!(integer_type, IntegerType::Isize | IntegerType::Usize)
                         && matches!(
@@ -7772,17 +7891,9 @@ impl<'source> Parser<'source> {
                 | ExprKind::Binary { .. }
                 | ExprKind::InlineConst { .. } => true,
                 ExprKind::Cast {
-                    operand,
                     target: CastType::Integer(target),
-                } => {
-                    !matches!(target, IntegerType::Isize | IntegerType::Usize)
-                        && crate::semantics::expression_integer_type(
-                            &expression,
-                            operand,
-                            &crate::NoConstants,
-                        )
-                        .is_some()
-                }
+                    ..
+                } => !matches!(target, IntegerType::Isize | IntegerType::Usize),
                 _ => false,
             };
             if !supported {
@@ -7910,16 +8021,27 @@ impl<'source> Parser<'source> {
         let variant = variant.and_then(Token::value_identifier)
             .filter(|token| token.text != "_")
             .ok_or_else(|| self.error(ParseErrorKind::ExpectedEnumVariantName, variant))?;
-        let payload_layout = if let Some(representation) = payload_representation
-            && let Some(opening) = self.peek()?.filter(|token| {
-                matches!(token.kind, TokenKind::OpenParen | TokenKind::OpenBrace)
-            })
+        let mut form = EnumVariantForm::Unit;
+        let mut payload_layout = None;
+        if let Some(opening) = self.peek()?
+            && let Some((delimited_form, closing)) = EnumVariantForm::delimited_by(opening.kind)
         {
-            self.take()?;
-            Some(self.enum_variant_payload(opening, representation)?)
-        } else {
-            None
-        };
+            let empty = self
+                .lexer
+                .clone()
+                .next_token()
+                .map_err(Self::lexical)?
+                .is_some_and(|token| token.kind == closing);
+            if empty {
+                self.take()?;
+                self.take()?;
+                form = delimited_form;
+            } else if let Some(representation) = payload_representation {
+                self.take()?;
+                payload_layout = Some(self.enum_variant_payload(opening, representation)?);
+                form = delimited_form;
+            }
+        }
         let explicit_discriminant = self.take_text("=")?;
         let value = if explicit_discriminant.is_some() {
             self.enum_discriminant(representation, zero, maximum)?
@@ -7934,6 +8056,7 @@ impl<'source> Parser<'source> {
         Ok(ParsedEnumVariant {
             name: variant,
             value,
+            form,
             payload_layout,
             explicit_discriminant,
         })
@@ -7992,6 +8115,8 @@ impl<'source> Parser<'source> {
         };
         let mut hosted_data_layout = None;
         let mut first_explicit_discriminant = None;
+        let mut has_nonunit_variant = false;
+        let mut has_explicit_nonunit_discriminant = false;
         let mut fits_c_int = true;
         let mut fits_c_uint = true;
         let close = loop {
@@ -8004,6 +8129,7 @@ impl<'source> Parser<'source> {
             let ParsedEnumVariant {
                 name: variant,
                 value,
+                form,
                 payload_layout,
                 explicit_discriminant,
             } = self.enum_variant(
@@ -8021,8 +8147,11 @@ impl<'source> Parser<'source> {
                 union.alignment = union.alignment.max(layout.alignment);
             }
             first_explicit_discriminant = first_explicit_discriminant.or(explicit_discriminant);
-            if (c_only || repr_transparent)
-                && hosted_data_layout.is_some()
+            let nonunit = form != EnumVariantForm::Unit;
+            has_nonunit_variant |= nonunit;
+            has_explicit_nonunit_discriminant |= nonunit && explicit_discriminant.is_some();
+            if (native_repr || c_only)
+                && has_nonunit_variant
                 && let Some(discriminant) = first_explicit_discriminant
             {
                 return Err(self.error(
@@ -8076,7 +8205,7 @@ impl<'source> Parser<'source> {
             }
             self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedEnumVariantSeparator)?;
         };
-        if hosted_data_layout.is_none() && let Some(hint) = combined_repr {
+        if !has_nonunit_variant && let Some(hint) = combined_repr {
             return Err(self.error(ParseErrorKind::ConflictingEnumRepresentation, Some(hint)));
         }
         let hosted_data_layout = if let Some(union) = hosted_data_layout {
@@ -8113,6 +8242,7 @@ impl<'source> Parser<'source> {
             },
             repr_align,
             hosted_data_layout,
+            has_explicit_nonunit_discriminant,
             pointer_width_requirement,
             variants: &self.source[opening.span.end..close.span.end],
         })

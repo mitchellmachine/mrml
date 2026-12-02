@@ -407,8 +407,11 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownEnumVariant) => {
                 "enum variant is not declared"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::InvalidEnumVariantConstructor) => {
+                "use () for an empty tuple variant or {} for a fieldless variant"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::EnumVariantCastRequiresFieldlessEnum) => {
-                "an enum-to-integer cast requires a fieldless enum"
+                "an enum-to-integer cast requires a fieldless enum with explicit discriminants only on unit variants"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedOffsetOfField) => {
                 "unknown field or unsupported struct layout in offset_of"
@@ -2664,6 +2667,200 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn empty_enum_variants_keep_tag_layout_and_unit_casts() {
+        let source = concat!(
+            "enum Native { First(), Second {}, Third } ",
+            "#[repr(C, u16)] enum Combined { First(), Second {}, Third = 8 } ",
+            "#[repr(transparent)] enum Transparent { Only() } ",
+            "const NATIVE: isize = Native::Third as isize; ",
+            "const COMBINED: u16 = Combined::Third as u16; ",
+            "const LAYOUT: usize = core::mem::size_of::<Combined>() ",
+            "+ core::mem::size_of::<Transparent>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "{ NATIVE as i32 + COMBINED as i32 + LAYOUT as i32 + 30 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let explicit_native = source.replace("Second {}, Third }", "Second {}, Third = 2 }");
+        let error = compile(&explicit_native, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            CompileErrorKind::Parse(
+                ParseErrorKind::ExplicitEnumDiscriminantRequiresIntegerRepresentation
+            )
+        ));
+
+        for (invalid, expected) in [
+            (
+                source.replace("Combined { First()", "Combined { First() = 2"),
+                SemanticErrorKind::EnumVariantCastRequiresFieldlessEnum,
+            ),
+            (
+                source.replace("Native::Third", "Native::First"),
+                SemanticErrorKind::InvalidEnumVariantConstructor,
+            ),
+        ] {
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Semantic(expected));
+        }
+    }
+
+    #[test]
+    fn represented_enums_keep_pointer_field_and_array_alignment() {
+        let source = concat!(
+            "#[repr(C)] enum Data { Item(u8, &'static str, u16), Empty } ",
+            "#[repr(transparent)] enum Marker { Only([*const u8; 0]) } ",
+            "const DATA_SIZE: usize = core::mem::size_of::<Data>(); ",
+            "const DATA_ALIGN: usize = core::mem::align_of::<Data>(); ",
+            "const MARKER_ALIGN: usize = core::mem::align_of::<Marker>(); ",
+            "const VALUE: i32 = if DATA_SIZE == 40usize && DATA_ALIGN == 8usize ",
+            "&& MARKER_ALIGN == 8usize { 42 } else { 0 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for invalid in [
+            source.replace("&'static str", "&str"),
+            source.replace("&'static str", "*const [str]"),
+        ] {
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
+            );
+        }
+    }
+
+    #[test]
+    fn constant_character_and_boolean_literals_can_cast_to_integers() {
+        let source = concat!(
+            "#[repr(i8)] enum Marker { Text = '\\u{e9}' as i8, ",
+            "Truth = const { true } as i8, Byte = b'A' as i8 } ",
+            "const MODULE: i8 = b'\\xff' as i8; ",
+            "const VALUE: i32 = (Marker::Text as i8) as i32 + (Marker::Truth as i8) as i32 ",
+            "+ (Marker::Byte as i8) as i32 + MODULE as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for invalid in [
+            source.replace("'\\u{e9}' as i8", "'\\u{e9}'"),
+            source.replace("const { true } as i8", "const { true }"),
+            source.replace("b'A' as i8", "b'A'"),
+        ] {
+            assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
+    fn constant_integer_casts_check_the_source_width_before_truncation() {
+        let source = concat!(
+            "#[repr(u8)] enum Tag { Value = (100 + 156) as u8 } ",
+            "const SHIFT: u8 = (1 << 8) as u8; ",
+            "const SIGNED: i8 = (100 + 200) as i8; ",
+            "const VALUE: i32 = (Tag::Value as u8) as i32 + SHIFT as i32 + SIGNED as i32 - 2; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for invalid in [
+            source.replace("(100 + 156) as u8", "256 as u8"),
+            source.replace(
+                "SHIFT: u8 = (1 << 8) as u8",
+                "SHIFT: u64 = (1 << 32) as u64",
+            ),
+        ] {
+            assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_enum_constructors_cast_in_constant_contexts() {
+        let source = concat!(
+            "enum Route { First(), Second {}, Third } ",
+            "type Bytes = [u8; (Route::Second {} as usize) + 1]; ",
+            "const TAG: i32 = Route::First() as i32 + (Route::Third {}) as i32; ",
+            "const SIZE: usize = core::mem::size_of::<Bytes>(); ",
+            "const ANSWER: i32 = TAG + SIZE as i32 + 38; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ANSWER }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for invalid in [
+            source.replace("Route::First()", "Route::Third()"),
+            source.replace("Route::First()", "Route::Second()"),
+        ] {
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::InvalidEnumVariantConstructor)
+            );
+        }
+    }
+
+    #[test]
+    fn function_pointer_type_operands_preserve_slice_identity() {
+        let source = concat!(
+            "type Word = u16; type Data = [Word]; type Callback = fn(&Data) -> &Data; ",
+            "trait Handler {} impl Handler for Callback {} ",
+            "const WIDTH: usize = core::mem::size_of::<fn(*const [u8]) -> *const [u8]>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where fn(&[u16]) -> &[u16]: Handler { WIDTH as i32 + 34 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let mismatch = source.replace("where fn(&[u16]) -> &[u16]", "where fn(&[u32]) -> &[u32]");
+        let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+        let unsized_element = source.replace("type Data = [Word]", "type Data = [str]");
+        assert!(compile(&unsized_element, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn function_pointer_type_operands_preserve_parenthesized_identity() {
+        let source = concat!(
+            "type Text = str; type Callback = fn((&(Text))) -> (&((Text))); ",
+            "trait Handler {} impl Handler for Callback {} ",
+            "const WIDTH: usize = core::mem::size_of::<fn((*const ((u16)))) -> ((()))>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where fn(&str) -> &str: Handler { WIDTH as i32 + 34 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let tuple = source.replace("((u16))", "((u16,))");
+        assert!(compile(&tuple, "answer", ObjectFormat::Elf64).is_err());
+        let mismatch = source.replace("where fn(&str) -> &str", "where fn((&mut str)) -> &str");
+        let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
     }
 
     #[test]
