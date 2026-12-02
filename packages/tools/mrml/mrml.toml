@@ -37,6 +37,13 @@ package = "org.mrml.service.certificate"
 scope = "compile"
 targets = ["WINDOWS", "LINUX"]
 
+[[dependency]]
+alias = "mrml_http"
+compile_name = "mrml-http"
+package = "org.mrml.library.http"
+scope = "compile"
+targets = ["WINDOWS", "LINUX"]
+
 [[binary]]
 crate_name = "mrml"
 output = "mrml"
