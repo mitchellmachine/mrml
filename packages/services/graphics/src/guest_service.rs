@@ -1,4 +1,4 @@
-//! One-request userspace entry contract for a small pre-bound RGBA8 target.
+//! One-turn userspace entry contract for a small pre-bound RGBA8 target.
 //! All capabilities and the expected sender come from launch, never the frame.
 use crate::{ImageMut, SurfaceFormat};
 use mrml_interface_graphics_render_v1 as wire;
@@ -16,10 +16,10 @@ pub struct Receipt {
 }
 
 pub trait GuestRenderIo {
-    fn receive(&mut self, frame: &mut [u8; wire::REQUEST_BYTES]) -> Option<Receipt>;
+    fn receive(&mut self, frame: &mut [u8]) -> Option<Receipt>;
     fn authorize_target_write(&mut self) -> bool;
     fn write_target(&mut self, offset: usize, bytes: &[u8]) -> bool;
-    fn reply(&mut self, frame: &[u8; wire::RESPONSE_BYTES]) -> bool;
+    fn reply(&mut self, frame: &[u8]) -> bool;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,7 +35,7 @@ pub enum GuestError {
 /// on each row. If publication fails, the target must be discarded by its
 /// owner. No successful completion may escape and no call is replayed.
 pub fn serve_once(io: &mut impl GuestRenderIo, expected: TaskId) -> Result<(), GuestError> {
-    let mut frame = [0; wire::REQUEST_BYTES];
+    let mut frame = [0; wire::ready::MAX_REQUEST];
     let received = io.receive(&mut frame).ok_or(GuestError::Receive)?;
     if expected.token() >> 32 == 0 || received.sender != expected {
         return Err(GuestError::UnexpectedPeer);
@@ -44,13 +44,38 @@ pub fn serve_once(io: &mut impl GuestRenderIo, expected: TaskId) -> Result<(), G
         return Err(GuestError::UnexpectedCapabilities);
     }
 
+    let mut replies = [0; wire::ready::MAX_REPLY];
+    let length = match frame.get(..received.bytes).and_then(wire::ready::records) {
+        Some(calls) => {
+            for (call, reply) in calls
+                .iter()
+                .zip(replies.chunks_exact_mut(wire::RESPONSE_BYTES))
+            {
+                reply.copy_from_slice(&execute(io, call)?);
+            }
+            calls.len() * wire::RESPONSE_BYTES
+        }
+        None => {
+            replies[..wire::RESPONSE_BYTES].copy_from_slice(&wire::encode_response(Err(
+                wire::ReplaceOpaqueError::InvalidRequest,
+            )));
+            wire::RESPONSE_BYTES
+        }
+    };
+    io.reply(&replies[..length])
+        .then_some(())
+        .ok_or(GuestError::ReplyUncertain)
+}
+
+fn execute(
+    io: &mut impl GuestRenderIo,
+    frame: &[u8],
+) -> Result<[u8; wire::RESPONSE_BYTES], GuestError> {
     let mut staging = [0; TARGET_BYTES];
-    let result = if received.bytes != frame.len() {
-        Err(wire::ReplaceOpaqueError::InvalidRequest)
-    } else if !io.authorize_target_write() {
+    let result = if !io.authorize_target_write() {
         Err(wire::ReplaceOpaqueError::PermissionDenied)
     } else {
-        wire::ReplaceOpaqueRequest::decode(&frame).and_then(|request| {
+        wire::ReplaceOpaqueRequest::decode(frame).and_then(|request| {
             let mut image = ImageMut::new(
                 &mut staging,
                 WIDTH,
@@ -78,11 +103,7 @@ pub fn serve_once(io: &mut impl GuestRenderIo, expected: TaskId) -> Result<(), G
         }
         Err(error) => Err(error),
     };
-    if io.reply(&wire::encode_response(response)) {
-        Ok(())
-    } else {
-        Err(GuestError::ReplyUncertain)
-    }
+    Ok(wire::encode_response(response))
 }
 
 #[cfg(test)]
