@@ -345,7 +345,7 @@ impl CompileError {
                 "expected a comma between struct fields"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedStructRepresentation) => {
-                "expected C, transparent, align(N), packed, packed(N), or an integer representation"
+                "expected Rust, C, transparent, align(N), packed, packed(N), or an integer representation"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidRepresentationAlignment) => {
                 "expected an unsuffixed power-of-two alignment from 1 to 2^29"
@@ -357,7 +357,7 @@ impl CompileError {
                 "a struct cannot combine packed and align representation hints"
             }
             CompileErrorKind::Parse(ParseErrorKind::RepresentationRequiresStruct) => {
-                "the supported repr attribute requires a struct declaration"
+                "the representation hint requires a struct or a compatible enum declaration"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateStructField) => {
                 "struct field name already declared"
@@ -2711,6 +2711,43 @@ mod tests {
     }
 
     #[test]
+    fn explicit_rust_representation_preserves_native_layout_and_checks_conflicts() {
+        let source = concat!(
+            "#[repr(Rust)] #[repr(Rust)] enum Choice { A, B } ",
+            "#[repr(Rust, align(8))] struct Marker; ",
+            "#[repr(C)] #[repr(C)] struct Pair(u8, u16); ",
+            "const SIZE: usize = core::mem::size_of::<Choice>() ",
+            "+ core::mem::align_of::<Marker>() + core::mem::size_of::<Pair>(); ",
+            "const VALUE: i32 = SIZE as i32 + 29; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for (invalid, expected) in [
+            (
+                source.replace("repr(Rust, align(8))", "repr(Rust, C)"),
+                ParseErrorKind::ConflictingDefaultRepresentation,
+            ),
+            (
+                source.replace("enum Choice { A, B }", "enum Choice {}"),
+                ParseErrorKind::EmptyRepresentedEnum,
+            ),
+            (
+                source.replace("pub extern", "#[repr(Rust)] pub extern"),
+                ParseErrorKind::RepresentationRequiresStruct,
+            ),
+        ] {
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Parse(expected));
+        }
+    }
+
+    #[test]
     fn represented_enums_keep_pointer_field_and_array_alignment() {
         let source = concat!(
             "#[repr(C)] enum Data { Item(u8, &'static str, u16), Empty } ",
@@ -2738,6 +2775,81 @@ mod tests {
                 error.kind,
                 CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
             );
+        }
+    }
+
+    #[test]
+    fn character_and_byte_constants_keep_their_scalar_types() {
+        let source = concat!(
+            "#[repr(u8)] enum Choice { Glyph = ((const { '\\u{f1}' }) < '\\u{100}') as u8, ",
+            "Octet = b'Q' + 1 } ",
+            "const BYTE: i32 = (b'Q' + 1) as i32; ",
+            "const VALUE: i32 = (Choice::Glyph as u8) as i32 ",
+            "+ (Choice::Octet as u8) as i32 + BYTE - 123; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for invalid in [
+            source.replace("'\\u{100}'", "b'x'"),
+            source.replace("b'Q' + 1", "b'\\xff' + 1"),
+        ] {
+            assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
+    fn computed_boolean_constant_casts_check_short_circuited_operand_types() {
+        let source = concat!(
+            "#[repr(i8)] enum Tag { Comparison = (5u8 < 10u8) as i8, ",
+            "Short = (false && (250u8 + 6 == 0)) as i8 } ",
+            "const FLAG: bool = false; const BOOL: i8 = (!FLAG) as i8; ",
+            "const VALUE: i32 = (Tag::Comparison as i8) as i32 ",
+            "+ (Tag::Short as i8) as i32 + BOOL as i32 + 40; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for invalid in [
+            source.replace("false && (250u8 + 6 == 0)", "false && 0"),
+            source.replace("false && (250u8 + 6 == 0)", "true && (250u8 + 6 == 0)"),
+            source.replace("(!FLAG) as i8", "(false && 0) as i8"),
+        ] {
+            assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
+    fn computed_unsigned_constants_cast_after_checked_source_arithmetic() {
+        let source = concat!(
+            "const BASE: usize = 30; const EXTRA: usize = 12; ",
+            "const SUM: i32 = (BASE + EXTRA) as i32; ",
+            "const fn cast_sum(value: u16) -> i32 { (value + 12) as i32 } ",
+            "const VALUE: i32 = if cast_sum(30) == SUM { SUM } else { 0 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for invalid in [
+            source.replace("(BASE + EXTRA) as i32", "(250u8 + 6) as i32"),
+            source.replace("(value + 12) as i32", "(value - 32) as i32"),
+        ] {
+            assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
         }
     }
 

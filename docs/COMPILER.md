@@ -605,7 +605,12 @@ A direct array type in a module constant layout query accepts the same
 length expressions, including in nested arrays and pointer pointees.
 Local and imported length names can be unqualified or use `crate::` or
 `self::`.
-A fieldless enum without a representation hint uses `isize` discriminant
+`#[repr(Rust)]` explicitly selects native representation for supported
+structs and enums. The parser accepts repeated Rust and C hints.
+Rust representation conflicts with C, integer, and transparent hints.
+An enum without variants cannot have an explicit representation.
+
+A fieldless enum with native representation uses `isize` discriminant
 values. Empty and single-variant enums have size zero and alignment one.
 For multiple variants, the hosted layout uses the smallest integer size
 that fits the range, choosing a signed range when any value is negative.
@@ -659,11 +664,17 @@ closed integer arithmetic, bitwise operations, and the primitive constants
 `MIN`, `MAX`, and `BITS`. An integer cast retains a known operand type.
 An untyped binary integer computation uses i32 before casting.
 An otherwise unsuffixed literal uses the destination type, including
-through unary and inline-const wrappers. Character, byte character,
-and Boolean literals can also be explicitly cast to fixed-width integers.
+through unary and inline-const wrappers. Character and byte character
+literals can be cast to fixed-width integers. Character literals compare by
+Unicode scalar value. Byte characters use `u8` for arithmetic and inference.
+Boolean casts support
+logical operations and checked comparisons in the constant evaluator.
+The compiler checks operand types before evaluating short-circuit logic.
 An inline `const { expression }` block can contain a supported closed
 discriminant expression. The evaluator bounds the expression to 16 nodes
 and checks intermediate arithmetic in the inferred integer types.
+Constant initializers and const helpers can cast a computed unsigned
+integer to a signed type after checked arithmetic in its source width.
 Constant initializers and ordinary native expressions use the same value
 and result type. A type argument can name a local alias of a supported
 integer or Boolean type, or a zero-field struct, including imported names.

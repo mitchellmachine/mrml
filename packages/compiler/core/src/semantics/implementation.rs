@@ -2255,7 +2255,7 @@ fn evaluate_module_constant<
     }
     let Some(integer_type) = integer_type else {
         let value = if expression_contains_call(&tree, tree.root(), 0)
-            || expression_requires_typed_integer_evaluation(&tree)
+            || expression_requires_typed_integer_evaluation(&tree, &values)
         {
             let resolver =
                 ConstCallResolver::from_constants(table, module, target).map_err(|kind| SemanticError {
@@ -2292,7 +2292,7 @@ fn evaluate_module_constant<
         }));
     };
     let requires_typed_evaluation = expression_contains_call(&tree, tree.root(), 0)
-        || expression_requires_typed_integer_evaluation(&tree);
+        || expression_requires_typed_integer_evaluation(&tree, &values);
     let call_value = if requires_typed_evaluation {
         let resolver =
             ConstCallResolver::from_constants(table, module, target).map_err(|kind| SemanticError {
@@ -4166,7 +4166,7 @@ fn evaluate_boolean_const_expression<
         return Err(SemanticErrorKind::UnsupportedConstCall);
     }
     if expression_contains_call(tree, id, 0)
-        || expression_requires_typed_integer_evaluation(tree)
+        || expression_requires_typed_integer_evaluation(tree, constants)
     {
         evaluate_call_aware_boolean(context, tree, id, constants, depth)
     } else {
@@ -4218,7 +4218,7 @@ fn evaluate_integer_const_expression_with_result_check<
     if expression_contains_call(tree, id, 0) {
         return evaluate_call_aware_integer(context, tree, id, ty, constants, depth);
     }
-    if expression_requires_typed_integer_evaluation(tree) {
+    if expression_requires_typed_integer_evaluation(tree, constants) {
         return evaluate_call_aware_integer(context, tree, id, ty, constants, depth);
     }
     if ty.is_signed() {
@@ -4243,10 +4243,31 @@ fn evaluate_integer_const_expression_with_result_check<
     }
 }
 
-fn expression_requires_typed_integer_evaluation<const MAX_NODES: usize>(
+fn expression_requires_typed_integer_evaluation<R: ConstantResolver, const MAX_NODES: usize>(
     tree: &ExpressionTree<'_, MAX_NODES>,
+    constants: &R,
 ) -> bool {
     tree.nodes().iter().flatten().any(|expression| {
+        // Compute unsigned cast operands at their inferred source width.
+        if let ExprKind::Cast {
+            operand,
+            target: crate::CastType::Integer(target),
+        } = expression.kind
+            && target.is_signed()
+            && matches!(
+                tree.expression(operand).map(|operand| operand.kind),
+                Some(
+                    ExprKind::Unary { .. }
+                        | ExprKind::Binary { .. }
+                        | ExprKind::Cast { .. }
+                        | ExprKind::InlineConst { .. }
+                )
+            )
+            && expression_integer_type(tree, operand, constants)
+                .is_some_and(|source| !source.is_signed())
+        {
+            return true;
+        }
         matches!(
             expression.kind,
             ExprKind::Binary {
@@ -4761,20 +4782,38 @@ fn expression_contains_call<const MAX_NODES: usize>(
     }
 }
 
-fn character_or_boolean_cast_value<const MAX_NODES: usize>(
+fn character_literal_value<const MAX_NODES: usize>(
     tree: &ExpressionTree<'_, MAX_NODES>,
     mut operand: ExprId,
-) -> Option<u128> {
+) -> Option<(ScalarConstantType, u128)> {
     for _ in 0..MAX_NODES {
         match tree.expression(operand)?.kind {
-            ExprKind::Bool(value) => return Some(u128::from(value)),
-            ExprKind::Char(value) => return Some(u128::from(value)),
-            ExprKind::ByteChar(value) => return Some(u128::from(value)),
+            ExprKind::Char(value) => return Some((ScalarConstantType::Char, u128::from(value))),
+            ExprKind::ByteChar(value) => {
+                return Some((
+                    ScalarConstantType::Integer(Some(crate::IntegerType::U8)),
+                    u128::from(value),
+                ));
+            }
             ExprKind::InlineConst { operand: inner } => operand = inner,
             _ => return None,
         }
     }
     None
+}
+
+fn character_literal_ordering<const MAX_NODES: usize>(
+    tree: &ExpressionTree<'_, MAX_NODES>,
+    left: ExprId,
+    right: ExprId,
+) -> Option<core::cmp::Ordering> {
+    let (ScalarConstantType::Char, left) = character_literal_value(tree, left)? else {
+        return None;
+    };
+    let (ScalarConstantType::Char, right) = character_literal_value(tree, right)? else {
+        return None;
+    };
+    Some(left.cmp(&right))
 }
 
 fn default_integer_cast_source_type<const MAX_NODES: usize>(
@@ -4803,6 +4842,13 @@ pub(crate) fn evaluate_closed_integer<const MAX_EXPRESSION_NODES: usize>(
 ) -> Result<u128, SemanticErrorKind> {
     let target = TargetLayout::X86_64;
     let module = Module::<0, 0>::empty();
+    check_scalar_constant_types(
+        expression,
+        Some(&module),
+        ScalarConstantType::Integer(Some(ty)),
+        &|_| None,
+    )
+    .map_err(|error| error.kind)?;
     let table = ConstantTable::<0> { constants: [], count: 0 };
     let constants = ConstCallResolver::from_constants(&table, &module, target)?;
     let context = ConstCallContext { module: &module, target };
@@ -4838,6 +4884,7 @@ fn evaluate_call_aware_integer<
     let recurse =
         |operand| evaluate_call_aware_integer(context, tree, operand, ty, constants, depth);
     let value = match expression.kind {
+        ExprKind::ByteChar(value) if ty == crate::IntegerType::U8 => u128::from(value),
         ExprKind::Integer(literal) => {
             if literal.suffix.is_some_and(|suffix| suffix != ty.name())
                 || (!ty.is_signed() && literal.value > maximum)
@@ -4893,8 +4940,12 @@ fn evaluate_call_aware_integer<
             if target != crate::CastType::Integer(ty) {
                 return Err(arithmetic_error(ConstEvalError::InvalidCast));
             }
-            if let Some(value) = character_or_boolean_cast_value(tree, operand) {
+            if let Some((_, value)) = character_literal_value(tree, operand) {
                 return Ok(value & mask);
+            }
+            if tree.is_boolean_expression_with_resolver(operand, 0, constants) {
+                return evaluate_call_aware_boolean(context, tree, operand, constants, depth)
+                    .map(u128::from);
             }
             let source_type = integer_expression_type(context, tree, operand, constants)
                 .unwrap_or_else(|| default_integer_cast_source_type(tree, operand, ty));
@@ -5644,6 +5695,15 @@ fn evaluate_call_aware_boolean<
                 | BinaryOperator::GreaterEqual
         ) =>
         {
+            if tree.is_boolean_expression_with_resolver(left, 0, constants)
+                && tree.is_boolean_expression_with_resolver(right, 0, constants)
+            {
+                let ordering = recurse(left)?.cmp(&recurse(right)?);
+                return Ok(compare_ordering(operator, ordering));
+            }
+            if let Some(ordering) = character_literal_ordering(tree, left, right) {
+                return Ok(compare_ordering(operator, ordering));
+            }
             let left_type = integer_expression_type(context, tree, left, constants);
             let right_type = integer_expression_type(context, tree, right, constants);
             if left_type.is_some() && right_type.is_some() && left_type != right_type {
@@ -5872,6 +5932,9 @@ fn evaluate_boolean_constant<R: ConstantResolver, const MAX_NODES: usize>(
             ) {
                 return Ok(compare_ordering(operator, left.cmp(&right)));
             }
+            if let Some(ordering) = character_literal_ordering(tree, left, right) {
+                return Ok(compare_ordering(operator, ordering));
+            }
             let left_type = expression_integer_type(tree, left, constants);
             let right_type = expression_integer_type(tree, right, constants);
             if left_type.is_some() && right_type.is_some() && left_type != right_type {
@@ -6067,8 +6130,12 @@ fn evaluate_signed_integer<R: ConstantResolver, const MAX_NODES: usize>(
             if cast != crate::CastType::Integer(ty) {
                 return Err(ExecutionError::Arithmetic(ConstEvalError::InvalidCast));
             }
-            if let Some(value) = character_or_boolean_cast_value(tree, operand) {
+            if let Some((_, value)) = character_literal_value(tree, operand) {
                 return Ok(value & signed_mask(bits));
+            }
+            if tree.is_boolean_expression_with_resolver(operand, 0, constants) {
+                return evaluate_boolean_constant(tree, operand, constants, depth + 1)
+                    .map(u128::from);
             }
             let source_type = expression_integer_type(tree, operand, constants)
                 .unwrap_or_else(|| default_integer_cast_source_type(tree, operand, ty));
@@ -6502,6 +6569,7 @@ pub(crate) fn expression_integer_type<R: ConstantResolver, const MAX_NODES: usiz
     match tree.expression(id)?.kind {
         ExprKind::InlineConst { operand } => expression_integer_type(tree, operand, constants),
         ExprKind::Integer(literal) => literal.suffix.and_then(crate::IntegerType::from_name),
+        ExprKind::ByteChar(_) => Some(crate::IntegerType::U8),
         ExprKind::Identifier(name) => constants.resolve_type(name),
         ExprKind::Cast {
             target: crate::CastType::Integer(target),
