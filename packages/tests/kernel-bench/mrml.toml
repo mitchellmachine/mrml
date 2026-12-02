@@ -70,3 +70,19 @@ compile_name = "mrml-interface-graphics-render-v1"
 package = "org.mrml.interface.graphics.render"
 scope = "compile"
 targets = ["LINUX"]
+
+[[build_input]]
+fingerprint = "fnv1a64:558097ce28a13d8b"
+id = "external-command.child.current-executable"
+kind = "external-command"
+line = 181
+path = "packages/tests/kernel-bench/src/linux_ipc/main.rs"
+reason = "Launch the current Linux IPC benchmark executable as the client or server for the selected transport, case and lane."
+
+[[build_input]]
+fingerprint = "fnv1a64:ba4e4e0d5d8da99e"
+id = "external-command.render.taskset"
+kind = "external-command"
+line = 175
+path = "packages/tests/kernel-bench/src/linux_ipc/render.rs"
+reason = "Pin the Linux renderer child to the requested logical CPU with taskset -c and the current benchmark executable."
