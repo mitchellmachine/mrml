@@ -38,6 +38,7 @@ const PAYLOADS: [(&str, u64, u64, &str); 2] = [
 ];
 #[path = "arch_guest_preflight.rs"]
 mod preflight;
+pub use preflight::materialize;
 pub fn command(args: &[String]) -> Result<(), String> {
     if let [verb, cache, destination] = args
         && verb == "prepare"
