@@ -280,7 +280,7 @@ impl CompileError {
                 "use a named method parameter with mut"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedTraitDefaultBody) => {
-                "supported method bodies can return unit, a scalar literal, a named input, or a supported unary, comparison, or logical expression"
+                "supported method bodies can return unit, a scalar literal, a named input, or a supported unary or binary expression"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateDefaultMethodParameter) => {
                 "this parameter name is already bound in the method"
@@ -627,6 +627,14 @@ impl CompileError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitMethodComparisonRequiresBooleanResult,
                 ..
             }) => "this method comparison produces a bool",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::TraitMethodArithmeticRequiresMatchingNumericTypes,
+                ..
+            }) => "this method arithmetic needs a by-value primitive numeric input and operands matching the result type",
+            CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
+                kind: crate::SourceTraitImplementationErrorKind::ZeroMethodArithmeticDivisor,
+                ..
+            }) => "this integer divisor is zero",
             CompileErrorKind::TraitImplementation(SourceTraitImplementationError {
                 kind: crate::SourceTraitImplementationErrorKind::TraitMethodLogicalRequiresBooleanOperands,
                 ..
