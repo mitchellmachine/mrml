@@ -63,3 +63,10 @@ compile_name = "mrml-graphics"
 package = "org.mrml.service.graphics"
 scope = "compile"
 targets = ["LINUX"]
+
+[[dependency]]
+alias = "mrml_interface_graphics_render_v1"
+compile_name = "mrml-interface-graphics-render-v1"
+package = "org.mrml.interface.graphics.render"
+scope = "compile"
+targets = ["LINUX"]
