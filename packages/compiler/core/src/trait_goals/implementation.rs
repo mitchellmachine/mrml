@@ -1,9 +1,10 @@
 use crate::parser::{
-    FunctionPointerBuiltinType, FunctionPointerOperand, MAX_TRAIT_METHOD_PARAMETERS,
-    ScalarFunctionPointerSignature, SizedMarkerPath, SizedMarkerScopes, TraitAssociatedConstant,
-    TraitMethodBinaryExpression, TraitMethodBinaryOperand, TraitMethodBody, TraitMethodBodyInput,
-    TraitMethodBranch, TraitMethodLogicalOperand, TraitMethodReceiver, TraitMethodSignature,
-    TraitMethodUnaryOp, TraitMethodValue, core_primitive_path, reference_type_parts,
+    FunctionPointerBuiltinType, FunctionPointerOperand, FunctionPointerOperandType,
+    MAX_TRAIT_METHOD_PARAMETERS, ScalarFunctionPointerSignature, SizedMarkerPath,
+    SizedMarkerScopes, TraitAssociatedConstant, TraitMethodBinaryExpression,
+    TraitMethodBinaryOperand, TraitMethodBody, TraitMethodBodyInput, TraitMethodBranch,
+    TraitMethodLogicalOperand, TraitMethodReceiver, TraitMethodSignature, TraitMethodUnaryOp,
+    TraitMethodValue, core_primitive_path, reference_type_parts,
     trait_object_pointee_has_ambiguous_bounds, trait_object_type,
 };
 use crate::{
@@ -1056,8 +1057,8 @@ const MAX_SCALAR_FUNCTION_POINTER_PARAMETERS: usize = 8;
 enum SourceTraitTypeShape {
     Tuple(TupleTraitFields),
     ScalarFunctionPointer {
-        signature: ScalarFunctionPointerSignature<FunctionPointerBuiltinType>,
-        parameters: [Option<FunctionPointerOperand<FunctionPointerBuiltinType>>;
+        signature: ScalarFunctionPointerSignature<FunctionPointerOperandType>,
+        parameters: [Option<FunctionPointerOperand<FunctionPointerOperandType>>;
             MAX_SCALAR_FUNCTION_POINTER_PARAMETERS],
     },
     Array {
@@ -1100,13 +1101,13 @@ fn source_imported_trait_id(
 
 fn source_scalar_function_pointer_shape<'source>(
     name: &'source str,
-    resolve_scalar: impl Fn(&'source str) -> Option<FunctionPointerBuiltinType>,
+    resolve_operand: impl Fn(&'source str) -> Option<FunctionPointerOperandType>,
 ) -> Option<SourceTraitTypeShape> {
     let mut parameters = [None; MAX_SCALAR_FUNCTION_POINTER_PARAMETERS];
     let mut slots = parameters.iter_mut();
     let signature = crate::parser::scalar_function_pointer_signature(
         crate::parser::ungrouped_type(name),
-        resolve_scalar,
+        resolve_operand,
         |parameter| {
             *slots.next()? = Some(parameter);
             Some(())
@@ -5527,6 +5528,16 @@ impl<'source> SourceTraitImplementationTable<'source> {
             })
     }
 
+    fn function_pointer_operand_type(&self, name: &str) -> Option<FunctionPointerOperandType> {
+        let name = self.canonical_type_name(name).unwrap_or(name);
+        if let Some(element) = crate::parser::slice_type(name) {
+            let element = self.canonical_type_name(element).unwrap_or(element);
+            let element = FunctionPointerBuiltinType::from_name(element)?;
+            return FunctionPointerOperandType::slice(element);
+        }
+        FunctionPointerBuiltinType::from_name(name).map(FunctionPointerOperandType::Builtin)
+    }
+
     pub fn get_type(&self, name: &str) -> Option<SourceTraitType<'source>> {
         self.get_type_at_depth(name, 0)
     }
@@ -5656,13 +5667,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 mutable: pointer.mutable,
             });
         }
-        let resolve_scalar = |operand| {
-            FunctionPointerBuiltinType::from_name(
-                self.canonical_type_name(operand).unwrap_or(operand),
-            )
-        };
+        let resolve_operand = |operand| self.function_pointer_operand_type(operand);
         if let Some(shape) =
-            source_scalar_function_pointer_shape(canonical.unwrap_or(name), resolve_scalar)
+            source_scalar_function_pointer_shape(canonical.unwrap_or(name), resolve_operand)
         {
             return self.type_with_shape(shape);
         }
@@ -6309,15 +6316,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 },
             );
         }
-        let resolve_scalar = |operand| {
-            FunctionPointerBuiltinType::from_name(
-                self.canonical_type_name(operand).unwrap_or(operand),
-            )
-        };
-        if let Some(shape) = source_scalar_function_pointer_shape(
-            canonical.unwrap_or(source_type.text),
-            resolve_scalar,
-        ) {
+        let resolve_operand = |operand| self.function_pointer_operand_type(operand);
+        if let Some(shape) =
+            source_scalar_function_pointer_shape(canonical.unwrap_or(source_type.text), resolve_operand)
+        {
             if object_argument_uses_parameter(source_type.text, parameters) {
                 return Err(SourceTraitImplementationError {
                     kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,

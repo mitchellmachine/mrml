@@ -2966,18 +2966,38 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             && tokens.next_token().map_err(Self::lexical)?.is_some_and(|token| token.kind == following))
     }
 
-    fn enum_variant_identifier(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
+    fn enum_variant_operand(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
         self.expect_layout_token("::")?;
         let variant = self.take()?;
-        let name = variant.and_then(Token::value_identifier)
+        let name = variant
+            .and_then(Token::value_identifier)
             .filter(|name| name.text != "_")
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, variant))?;
-        let span = Span { start, end: name.span.end };
+        // Keep the constructor spelling for declaration checks in constant evaluation.
+        let mut end = name.span.end;
+        if let Some(opening) = self.peek()?
+            && let Some((_, closing)) = crate::parser::EnumVariantForm::delimited_by(opening.kind)
+        {
+            let mut fields = self.lexer.clone();
+            if let Some(close) = fields
+                .next_token()
+                .map_err(Self::lexical)?
+                .filter(|token| token.kind == closing)
+            {
+                self.lexer = fields;
+                self.lookahead = None;
+                end = close.span.end;
+            }
+        }
+        let span = Span { start, end };
         let text = self.lexer.source_text(span).ok_or(ExpressionError {
             kind: ExpressionErrorKind::InvalidExpressionTree,
             span,
         })?;
-        self.push(Expr { kind: ExprKind::Identifier(text), span })
+        self.push(Expr {
+            kind: ExprKind::Identifier(text),
+            span,
+        })
     }
 
     fn named_layout_query(
@@ -3167,7 +3187,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if self.enum_variant_paths
                     && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
                 {
-                    return self.enum_variant_identifier(root.span.start);
+                    return self.enum_variant_operand(root.span.start);
                 }
                 self.identifier_or_call(name, span, depth)
             }
@@ -3311,7 +3331,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if self.enum_variant_paths
                     && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
                 {
-                    return self.enum_variant_identifier(token.span.start);
+                    return self.enum_variant_operand(token.span.start);
                 }
                 if matches!(token.text, "true" | "false") {
                     return self.push(Expr {
