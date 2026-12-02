@@ -304,7 +304,7 @@ impl CompileError {
                 "public re-exports currently require at least one supported public binding"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
-                "expected a local alias or a supported `core::primitive`, `core::mem`, or `core::marker::Sized` import"
+                "expected a local alias, a supported unit enum variant, or a supported `core` import"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedUseSeparator) => {
                 "expected `,` or `}` after an import alias"
@@ -388,6 +388,12 @@ impl CompileError {
             }
             CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition) => {
                 "name already defined in this namespace"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::UnsupportedInlineConstBindingPattern,
+            )) => "this name resolves to a constant, static, or struct constructor. Use a local binding name",
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedParameterPattern) => {
+                "this parameter name resolves to a constant, static, or struct constructor. Use a binding name"
             }
             CompileErrorKind::Semantic(SemanticErrorKind::UnknownUseTarget) => {
                 "expected a local function, constant, static, type alias, struct, enum, or trait as import target"
@@ -2775,6 +2781,132 @@ mod tests {
                 error.kind,
                 CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
             );
+        }
+    }
+
+    #[test]
+    fn imported_unit_enum_variants_keep_identity_and_namespace() {
+        let source = concat!(
+            "pub enum Mode { High = 40, Low = 2 } ",
+            "use crate::Mode as Other; ",
+            "pub use Other::{High as Start, Low as End}; ",
+            "pub use Start as Begin; ",
+            "const ANSWER: i32 = Begin as i32 + self::End as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ANSWER }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let duplicate = source.replace(
+            "pub use Start as Begin;",
+            "pub use Start as Begin; type End = u8;",
+        );
+        let error = compile(&duplicate, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition)
+        );
+
+        let private = source.replace("pub use Other::", "use Other::");
+        let error = compile(&private, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedPublicUseTarget)
+        );
+    }
+
+    #[test]
+    fn pointer_sized_discriminants_compute_at_the_checked_target_width() {
+        let source = concat!(
+            "#[repr(usize)] enum Mode { Value = ((usize::BITS / 2) as usize) + 10 } ",
+            "const TAG: usize = Mode::Value as usize; ",
+            "const ANSWER: i32 = TAG as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ANSWER }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let module = Parser::new(source).parse_module::<4, 1>().unwrap();
+        let narrow =
+            analyze_constants::<2, 32, 4, 1>(&module, TargetLayout::new(32).unwrap()).unwrap_err();
+        assert_eq!(narrow.kind, SemanticErrorKind::EnumDiscriminantTargetWidth);
+        assert_eq!(&source[narrow.span.start..narrow.span.end], "Value");
+        let overflow = source.replace("((usize::BITS / 2) as usize) + 10", "usize::MAX + 1");
+        assert!(compile(&overflow, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn inline_const_bindings_respect_existing_value_names() {
+        let source = concat!(
+            "const fn Input() -> i32 { 0 } ",
+            "const VALUE: u8 = const { let Input = 20u8; ",
+            "let Input = Input + 22u8; Input }; ",
+            "const ANSWER: i32 = VALUE as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ANSWER }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for declaration in [
+            "struct Input;",
+            "const Seed: u8 = 40; use crate::Seed as Input;",
+            "static Input: u8 = 40;",
+        ] {
+            let invalid = source.replace("const fn Input() -> i32 { 0 }", declaration);
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                    crate::ExpressionErrorKind::UnsupportedInlineConstBindingPattern,
+                ))
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&invalid[span.start..span.end], "Input");
+            assert_eq!(span.start, invalid.find("let Input").unwrap() + "let ".len());
+        }
+    }
+
+    #[test]
+    fn function_parameters_respect_existing_value_names() {
+        let source = concat!(
+            "struct Input { field: u8 } ",
+            "const fn plus(Input: i32) -> i32 { Input + 2 } ",
+            "const VALUE: i32 = plus(40); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for declaration in [
+            "struct Input;",
+            "struct Marker; use self::Marker as Input;",
+            "const Input: i32 = 40;",
+            "static Input: i32 = 40;",
+        ] {
+            let invalid = source.replace("struct Input { field: u8 }", declaration);
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedParameterPattern)
+            );
+            let span = error.span.unwrap();
+            assert_eq!(&invalid[span.start..span.end], "Input: i32");
         }
     }
 

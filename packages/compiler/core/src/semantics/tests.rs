@@ -878,12 +878,24 @@ mod tests {
         assert_eq!(values.resolve("THROUGH_BODY"), Some(22));
 
         let shadowing = Parser::new(
-            "const value: u32 = 99; const fn identity(value: u32) -> u32 { value } const RESULT: u32 = identity(42);",
+            "const fn value() -> u32 { 99 } const fn identity(value: u32) -> u32 { value } const RESULT: u32 = identity(42);",
         )
         .parse_module::<4, 2>()
         .unwrap();
         let values = analyze_constants::<4, 32, 4, 2>(&shadowing, TargetLayout::X86_64).unwrap();
         assert_eq!(values.resolve("RESULT"), Some(42));
+
+        let refutable_parameter = Parser::new(
+            "const value: u32 = 99; const fn identity(value: u32) -> u32 { value } const RESULT: u32 = identity(42);",
+        )
+        .parse_module::<4, 2>()
+        .unwrap();
+        assert_eq!(
+            analyze_constants::<4, 32, 4, 2>(&refutable_parameter, TargetLayout::X86_64)
+                .unwrap_err()
+                .kind,
+            SemanticErrorKind::UnsupportedParameterPattern
+        );
 
         let too_deep = Parser::new(
             "const fn id(value: u8) -> u8 { value } const BAD: u8 = id(id(id(id(id(id(id(id(id(1)))))))));",
