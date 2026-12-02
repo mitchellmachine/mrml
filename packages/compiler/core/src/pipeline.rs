@@ -2667,6 +2667,65 @@ mod tests {
     }
 
     #[test]
+    fn function_pointer_type_operands_preserve_str_identity() {
+        let source = concat!(
+            "type Text = str; type Callback = fn(&Text) -> &Text; ",
+            "trait Handler {} impl Handler for Callback {} ",
+            "const WIDTH: usize = core::mem::size_of::<fn(Text) -> Text>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where fn(&str) -> &str: Handler { WIDTH as i32 + 34 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let mismatch = source.replace("where fn(&str) -> &str", "where fn(&u8) -> &u8");
+        let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+    }
+
+    #[test]
+    fn function_pointer_type_operands_resolve_qualified_scalar_names() {
+        let source = concat!(
+            "struct core; type Word = u16; ",
+            "type Callback = fn(::core::primitive::u8) -> crate::Word; ",
+            "trait Handler {} impl Handler for Callback {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where fn(u8) -> u16: Handler { 42 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let shadowed = source.replace("::core::primitive::u8", "core::primitive::u8");
+        assert!(compile(&shadowed, "answer", ObjectFormat::Elf64).is_err());
+        let missing = source.replace("crate::Word", "self::Missing");
+        assert!(compile(&missing, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn function_pointer_type_operands_resolve_scalar_aliases() {
+        let source = concat!(
+            "type Callback = fn(*const Byte) -> &'static Word; ",
+            "type Byte = u8; type Word = u16; ",
+            "trait Handler {} impl Handler for Callback {} ",
+            "const WIDTH: usize = core::mem::size_of::<fn(Byte) -> Word>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where fn(*const u8) -> &'static u16: Handler { WIDTH as i32 + 34 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(source, "answer", format).unwrap();
+        }
+
+        let mismatch = source.replace("u16: Handler", "u32: Handler");
+        let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+
+        let unresolved = source.replace("size_of::<fn(Byte)", "size_of::<fn(Missing)");
+        assert!(compile(&unresolved, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
     fn function_pointer_traits_preserve_system_abi_identity() {
         let source = concat!(
             "type Callback = unsafe extern \"system\" fn(i32, ...); ",

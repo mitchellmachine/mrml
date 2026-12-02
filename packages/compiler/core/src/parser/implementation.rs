@@ -1961,14 +1961,30 @@ pub(crate) fn reference_type_parts(text: &str) -> Option<(ReferenceType<'_>, Opt
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FunctionPointerScalar {
+pub(crate) enum FunctionPointerBuiltinType {
     Unit,
     Never,
     Bool,
     Char,
+    Str,
     F32,
     F64,
     Integer(crate::IntegerType),
+}
+
+impl FunctionPointerBuiltinType {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "()" => Self::Unit,
+            "!" => Self::Never,
+            "bool" => Self::Bool,
+            "char" => Self::Char,
+            "str" => Self::Str,
+            "f32" => Self::F32,
+            "f64" => Self::F64,
+            name => Self::Integer(crate::IntegerType::from_name(name)?),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1989,13 +2005,13 @@ enum FunctionPointerIndirection {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FunctionPointerOperand {
-    scalar: FunctionPointerScalar,
+pub(crate) struct FunctionPointerOperand<Scalar> {
+    scalar: Scalar,
     indirection: Option<FunctionPointerIndirection>,
 }
 
-impl FunctionPointerOperand {
-    const fn direct(scalar: FunctionPointerScalar) -> Self {
+impl<Scalar> FunctionPointerOperand<Scalar> {
+    fn direct(scalar: Scalar) -> Self {
         Self {
             scalar,
             indirection: None,
@@ -2013,35 +2029,54 @@ enum FunctionPointerAbi {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ScalarFunctionPointerSignature {
+pub(crate) struct ScalarFunctionPointerSignature<Scalar> {
     abi: FunctionPointerAbi,
     unsafe_function: bool,
     variadic: bool,
-    result: FunctionPointerOperand,
+    result: FunctionPointerOperand<Scalar>,
 }
 
-fn parse_function_pointer_scalar(
-    tokens: &mut Lexer<'_>,
-    token: Token<'_>,
-) -> Option<FunctionPointerScalar> {
-    if token.kind == TokenKind::OpenParen {
-        return (tokens.next_token().ok()??.kind == TokenKind::CloseParen)
-            .then_some(FunctionPointerScalar::Unit);
+fn function_pointer_scalar_name<'source>(
+    tokens: &mut Lexer<'source>,
+    first: Token<'source>,
+) -> Option<&'source str> {
+    let absolute = first.kind == TokenKind::PathSeparator;
+    let mut member = if absolute {
+        tokens.next_token().ok()??
+    } else {
+        first
+    };
+    let mut qualified = absolute;
+    // The longest supported operand path is core::primitive::name.
+    for _ in 0..2 {
+        let mut lookahead = tokens.clone();
+        if !lookahead
+            .next_token()
+            .ok()?
+            .is_some_and(|token| token.kind == TokenKind::PathSeparator)
+        {
+            break;
+        }
+        member = lookahead.next_token().ok()??.identifier()?;
+        *tokens = lookahead;
+        qualified = true;
     }
-    Some(match token.identifier()?.text {
-        "bool" => FunctionPointerScalar::Bool,
-        "char" => FunctionPointerScalar::Char,
-        "f32" => FunctionPointerScalar::F32,
-        "f64" => FunctionPointerScalar::F64,
-        name => FunctionPointerScalar::Integer(crate::IntegerType::from_name(name)?),
-    })
+    if !qualified {
+        return member.value_identifier().map(|token| token.text);
+    }
+    let name = tokens.source_text(Span {
+        start: first.span.start,
+        end: member.span.end,
+    })?;
+    (flat_type_name(name).is_some() || core_primitive_path(name).is_some()).then_some(name)
 }
 
-fn parse_function_pointer_operand<'source>(
+fn parse_function_pointer_operand<'source, Scalar>(
     tokens: &mut Lexer<'source>,
     mut token: Token<'source>,
+    resolve_scalar: &impl Fn(&'source str) -> Option<Scalar>,
     mut resolve_lifetime: impl FnMut(Option<&'source str>) -> Option<FunctionPointerLifetime>,
-) -> Option<FunctionPointerOperand> {
+) -> Option<FunctionPointerOperand<Scalar>> {
     let indirection = match token.text {
         "*" => {
             let mutable = match tokens.next_token().ok()??.text {
@@ -2074,14 +2109,22 @@ fn parse_function_pointer_operand<'source>(
         }
         _ => None,
     };
+    let name = if token.kind == TokenKind::OpenParen {
+        if tokens.next_token().ok()??.kind != TokenKind::CloseParen {
+            return None;
+        }
+        "()"
+    } else {
+        function_pointer_scalar_name(tokens, token)?
+    };
     Some(FunctionPointerOperand {
-        scalar: parse_function_pointer_scalar(tokens, token)?,
+        scalar: resolve_scalar(name)?,
         indirection,
     })
 }
 
-pub(crate) fn scalar_function_pointer_type(text: &str) -> Option<()> {
-    scalar_function_pointer_signature(text, |_| Some(())).map(|_| ())
+pub(crate) fn scalar_function_pointer_syntax(text: &str) -> Option<()> {
+    scalar_function_pointer_signature(text, |_| Some(()), |_| Some(())).map(|_| ())
 }
 
 const MAX_FUNCTION_POINTER_LIFETIME_BINDERS: usize = 8;
@@ -2130,10 +2173,11 @@ fn function_pointer_lifetime_bindings<'source>(
     }
 }
 
-pub(crate) fn scalar_function_pointer_signature(
-    text: &str,
-    mut push_parameter: impl FnMut(FunctionPointerOperand) -> Option<()>,
-) -> Option<ScalarFunctionPointerSignature> {
+pub(crate) fn scalar_function_pointer_signature<'source, Scalar>(
+    text: &'source str,
+    resolve_scalar: impl Fn(&'source str) -> Option<Scalar>,
+    mut push_parameter: impl FnMut(FunctionPointerOperand<Scalar>) -> Option<()>,
+) -> Option<ScalarFunctionPointerSignature<Scalar>> {
     let mut tokens = Lexer::new(text);
     let mut token = tokens.next_token().ok()??;
     let mut lifetime_bindings = if token.text == "for" {
@@ -2205,7 +2249,7 @@ pub(crate) fn scalar_function_pointer_signature(
             variadic = true;
             break;
         }
-        let operand = parse_function_pointer_operand(&mut tokens, parameter, |name| {
+        let resolve_input_lifetime = |name| {
             let binding = match name {
                 Some(name) => Some(
                     lifetime_bindings
@@ -2224,7 +2268,13 @@ pub(crate) fn scalar_function_pointer_signature(
                 binding.identity = Some(lifetime);
             }
             Some(lifetime)
-        })?;
+        };
+        let operand = parse_function_pointer_operand(
+            &mut tokens,
+            parameter,
+            &resolve_scalar,
+            resolve_input_lifetime,
+        )?;
         if let Some(FunctionPointerIndirection::Reference { lifetime, .. }) = operand.indirection {
             elided_result_lifetime = (!saw_reference_parameter).then_some(lifetime);
             saw_reference_parameter = true;
@@ -2242,23 +2292,29 @@ pub(crate) fn scalar_function_pointer_signature(
         }
         let token = tokens.next_token().ok()??;
         let result = if token.text == "!" {
-            FunctionPointerOperand::direct(FunctionPointerScalar::Never)
+            FunctionPointerOperand::direct(resolve_scalar("!")?)
         } else {
-            parse_function_pointer_operand(&mut tokens, token, |name| match name {
+            let resolve_output_lifetime = |name| match name {
                 None => elided_result_lifetime,
                 Some(name) => lifetime_bindings
                     .iter()
                     .flatten()
                     .find(|binding| binding.name == name)
                     .and_then(|binding| binding.identity),
-            })?
+            };
+            parse_function_pointer_operand(
+                &mut tokens,
+                token,
+                &resolve_scalar,
+                resolve_output_lifetime,
+            )?
         };
         if tokens.next_token().ok()?.is_some() {
             return None;
         }
         result
     } else {
-        FunctionPointerOperand::direct(FunctionPointerScalar::Unit)
+        FunctionPointerOperand::direct(resolve_scalar("()")?)
     };
     Some(ScalarFunctionPointerSignature {
         abi,
@@ -2434,7 +2490,7 @@ pub(crate) fn fixed_array_type(text: &str) -> Option<FixedArrayType<'_>> {
         && !is_unit_type(element)
         && raw_pointer_type(element).is_none()
         && reference_type(element).is_none()
-        && scalar_function_pointer_type(element).is_none()
+        && scalar_function_pointer_syntax(element).is_none()
     {
         return None;
     }
@@ -5940,7 +5996,7 @@ impl<'source> Parser<'source> {
             && slice_type(target_type).is_none()
             && raw_pointer_type(target_type).is_none()
             && reference_type(target_type).is_none()
-            && scalar_function_pointer_type(target_type).is_none()
+            && scalar_function_pointer_syntax(target_type).is_none()
             && !has_trait_object_type_syntax(target_type)
         {
             return Err(ParseError {
