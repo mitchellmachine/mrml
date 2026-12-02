@@ -23,11 +23,11 @@ fn draw() -> wire::ReplaceOpaqueRequest {
 }
 
 impl GuestRenderIo for DrawIo<'_, '_, '_> {
-    fn receive(&mut self, frame: &mut [u8; wire::REQUEST_BYTES]) -> Option<Receipt> {
-        *frame = draw().encode().unwrap();
+    fn receive(&mut self, frame: &mut [u8]) -> Option<Receipt> {
+        frame[..wire::REQUEST_BYTES].copy_from_slice(&draw().encode().unwrap());
         Some(Receipt {
             sender: self.peer,
-            bytes: frame.len(),
+            bytes: wire::REQUEST_BYTES,
             capabilities: 0,
         })
     }
@@ -41,8 +41,8 @@ impl GuestRenderIo for DrawIo<'_, '_, '_> {
             .write(self.provider, self.write, offset as u64, bytes)
             .is_ok()
     }
-    fn reply(&mut self, frame: &[u8; wire::RESPONSE_BYTES]) -> bool {
-        self.response = Some(*frame);
+    fn reply(&mut self, frame: &[u8]) -> bool {
+        self.response = Some(frame.try_into().unwrap());
         true
     }
 }

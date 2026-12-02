@@ -38,3 +38,51 @@ The MRML frontend regenerated the Rust projection from the canonical LF-encoded 
 The signed GUI probe image enters userspace and exits. Its hosted client library can encode surface commits, but its guest entry has no projected Graphics call endpoint. The Graphics package now includes a separately signed userspace service image with buffered IPC. The runner still needs to install its scoped cross-VM endpoints and target. [Guest package and diagnostic result](GUEST_HANDOFF.md) The KVM and WHP representative application runners exercise specific lifecycle probes. The existing two-VM queue fixtures do not instantiate this ordinary app/service pair from a release or own an admitted image on the compositor's behalf. [GUI guest entry](../../../packages/apps/gui-probe/src/main.rs) · [Graphics manifest](../../../packages/services/graphics/mrml.toml) · [Isolation placement](../../ISOLATION_PLACEMENT.md)
 
 Ordinary release acceptance must launch distinct client and Graphics service identities from an admitted release, issue a write-only image binding and authenticated directional endpoints, then deliver this same request and completion inside the respective guests. Retire or replace one endpoint and verify that the old command cannot affect the replacement. For presentation, separately grant a compositor-only read-for-presentation view, convey render readiness and release, and exercise the existing surface admission. A host reading the private image or treating the count as a present capability would skip this gate. [Desktop contract](DESKTOP.md) · [Compositor transport](../../../packages/services/compositor/src/transport.rs)
+
+## Ready submission
+
+A matching client can pass one to eight already available draws to `ready::exchange`. A singleton uses the original 92-byte request and 16-byte completion. For two through eight valid calls the transport adds an eight-byte version tag to complete v1 records. The largest request is 744 bytes and the largest reply is 128 bytes. The v1 schema and fingerprint continue to identify every nested operation. The ordinary smoke client still draws a single rectangle. The admitted bridge has a separate ready entry for explicitly matched endpoints. Its scalar entry accepts just one canonical call.
+
+Gigakernel publishes the prefix and records into the existing 3,984-byte payload in one stop-and-wait slot. Its private request notification carries the ready count and published length. The response notification binds its length. Collection returns the existing credit. The ready count caps a turn at eight operations. For the ordinary 4×2 bound target that permits at most 64 pixel writes across eight full-target draws. Scheduler accounting and exact per-row kernel writes still apply. There is no timer, polling loop, extra mapping, device grant or transfer. [Kernel queue](../../../packages/system/kernel/src/component_queue.rs) · [Wire grouping and client exchange](../../../packages/interfaces/org.mrml.interface.graphics.render/src/ready.rs)
+
+The peer bridge checks admission, directional signal grants and current generations at every transition, validates each canonical call before publication, and checks the private request and response snapshots. A local encoding failure belongs to its own draw. Target-bounds errors and write denials occupy their original result positions. Each accepted draw rechecks image authority, and partial output or uncertain delivery ends the turn without replay. The owner must retire an uncertain target. [Admitted pair](../../../packages/services/graphics/src/peer_pair.rs) · [Guest renderer](../../../packages/services/graphics/src/guest_service.rs)
+
+### Hosted evidence on 2026-12-02
+
+A routed-pair regression exercises the guest renderer with eight overlapping draws, including a bounds rejection. Eight scalar submissions and one group produced byte-identical images and ordered completion bytes. It also checks the occupied slot, short reply and duplicate collection. Separate tests deny a write check between draws, withdraw the real target grant before a queued group, fail a row after earlier progress, compare exact scalar bytes, validate the whole reply before publication, and reject shortened shared-page extents. These tests execute in a host process.
+
+The timing test uses the implemented kernel queue, CPU render provider and typed client exchange on one pinned Linux thread. The direct mode uses the same CPU rasterizer. Each draw writes four pixels to a 4×2 padded BGRA image. Each mode processes the same colors, overlaps and order and checks its final output against the other modes. Six rotations per group size each measure 4,096 groups after 256 warmup groups. Results below are medians of the six per-run statistics. Throughput uses summed timed dispatch intervals and excludes input generation, sorting and startup. The timer cost matters most for the direct singleton.
+
+| Ready draws | Dispatch | Million draws/s | Group p50 ns | Group p95 ns | Group p99 ns | Completed exchanges/group |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Direct | 52.14 | 19 | 20 | 20 | 0 |
+| 1 | Scalar queue | 6.70 | 139 | 162.5 | 164.5 | 1 |
+| 1 | Ready queue | 7.07 | 139 | 141 | 153 | 1 |
+| 8 | Direct | 125.17 | 63.5 | 64.5 | 65.5 | 0 |
+| 8 | Scalar queue | 7.64 | 1,020 | 1,046.5 | 1,201.5 | 8 |
+| 8 | Ready queue | 23.30 | 340 | 351 | 358 | 1 |
+
+The median paired speedup for eight ready draws was 3.04×, with a 3.01–3.89× range. Ready dispatch reached 18.6% of direct throughput on this tiny workload. Singleton median p50 was identical. The singleton test uses back-to-back arrivals and cannot establish idle CPU or interactive latency. The sequence deltas count consumed exchanges. Neither a thread handoff nor a guest transition is required by this harness. [36 per-run observations](READY_SUBMIT_HOSTED.csv) · [Benchmark source](../../../packages/services/graphics/src/render_queue/tests/ready_bench.rs)
+
+The host was Arch under WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, on an Intel i9-13900KF. Logical CPU 4 was in the allowed 0–31 mask. Base revision was `26a5df8fb638e608ccae8bb8685f53c44f724909`, with the changes accompanying this report. Reproduce from the checkout root using the compiled MRML frontend on PATH and the pinned Oracle 5 toolchain.
+
+```sh
+mrml test org.mrml.interface.graphics.render --target linux --release
+mrml test org.mrml.system.kernel --target linux --release
+mrml test org.mrml.service.graphics --target linux --release
+taskset -c 4 target/mrml-native/linux/release/mrml_graphics_tests --ignored --exact render_queue::tests::ready_bench::direct_scalar_ready --test-threads=1 --nocapture
+mrml build org.mrml.app.graphics-client --target native --release
+mrml build org.mrml.service.graphics --target native --release
+```
+
+The Windows release suites passed 4 interface, 827 kernel and 38 Graphics tests. Arch passed 4, 828 and 38 respectively. Both Graphics suites leave three opt-in cases outside the default run, including this timing test. Both ordinary native images built. No signed guest run or physical test was performed for this change.
+
+### Ordinary two-guest acceptance
+
+Both ordinary package manifests at this revision classify their roles as `unsupported-blocker`. The missing integration is a verified supervisor that installs both release-admitted local peer endpoints and the live owner's target grants, authenticates complementary task delivery across the guests, activates both roles, and retires the pair on revocation. The existing signed two-guest handoff and the archived development supervisor fixture have different authority and evidence scopes. [Documented launcher dependency](GUEST_HANDOFF.md) · [Client manifest](../../../packages/apps/graphics-client/mrml.toml) · [Graphics manifest](../../../packages/services/graphics/mrml.toml)
+
+Once that route exists, run the identical ready workload at counts one and eight, changing only grouping. The ordinary smoke image executes one draw and the service exits after one turn. A timing workload must keep both admitted instances, target and grants live for the same eight draws in both modes. Exclude launch from steady state and report it separately. Use matched core placement, at least 30 seconds idle, sparse interactive arrivals, 60 Hz frame bursts, a saturated renderer and contested placement. Rate-limit both modes identically for switches per second, and also report per-completed-draw counts and busy throughput.
+
+Record guest task switches, hardware VM exits and entries, vCPU sleep-to-runnable transitions, host OS context switches and delivered interrupts separately. Record per-peer and VMM CPU, direct-render cost, p50/p95/p99 arrival-to-ack, frame intervals and missed deadlines. An unavailable counter stays unavailable. For this four-pixel workload propose requiring identical output and statuses, at least 20% higher saturated throughput, at least 25% lower measured host switch rate at matched load, sparse p99 within 5%, idle CPU within 0.1 percentage point of a core and no increase in missed frame deadlines. Physical presentation and realistic large-frame throughput require separate measurements.
+
+Patent review: NOT_TRIGGERED. This change uses bounded fixed-record packing and the existing one-slot queue, notifications and grants. [Review log](../../patents/REVIEW_LOG.md)
