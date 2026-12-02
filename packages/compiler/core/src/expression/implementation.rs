@@ -1131,6 +1131,7 @@ pub enum ExpressionErrorKind {
     ExpectedSemicolon,
     ExpectedInlineConstType,
     UnsupportedInlineConstType,
+    UnsupportedInlineConstBindingPattern,
     ExpectedElse,
     ExpectedMatchPattern,
     UnsupportedIfLetPattern,
@@ -2309,6 +2310,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     allow_block_bindings: bool,
     layout_names: Option<LayoutResolver<'source>>,
     integer_cast_types: Option<&'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync)>,
+    value_binding_conflicts: Option<&'source (dyn Fn(&str) -> bool + Sync)>,
 }
 
 impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
@@ -2325,6 +2327,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             allow_block_bindings: true,
             layout_names: None,
             integer_cast_types: None,
+            value_binding_conflicts: None,
         }
     }
 
@@ -2341,6 +2344,14 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
 
     pub(crate) fn with_layout_names(mut self, layout_names: LayoutResolver<'source>) -> Self {
         self.layout_names = Some(layout_names);
+        self
+    }
+
+    pub(crate) fn with_value_binding_conflicts(
+        mut self,
+        conflicts: &'source (dyn Fn(&str) -> bool + Sync),
+    ) -> Self {
+        self.value_binding_conflicts = Some(conflicts);
         self
     }
 
@@ -3669,6 +3680,15 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let Some(name) = name.and_then(Token::identifier) else {
             return Err(self.error(ExpressionErrorKind::ExpectedIdentifier, name));
         };
+        if self
+            .value_binding_conflicts
+            .is_some_and(|conflicts| conflicts(name.text))
+        {
+            return Err(self.error(
+                ExpressionErrorKind::UnsupportedInlineConstBindingPattern,
+                Some(name),
+            ));
+        }
         let annotation = if self
             .peek()?
             .is_some_and(|token| token.kind == TokenKind::Colon)
