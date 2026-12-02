@@ -164,7 +164,15 @@ be sized. An unsized tuple field may appear only at the end. Implementations
 can use an unsized receiver while providing a sized associated type value.
 Explicitly `'static` references and raw pointers use their resolved target
 type and mutability for identity. Both are sized even when the target
-type is unsized. Trait checking supports objects of local traits. An
+type is unsized. Function pointers in trait positions can have up to eight
+parameters. Parameters and results can use primitive types, unit, str,
+and slices of sized primitive types or unit. Those types can also be
+pointees of raw pointers and references. Operands and pointees accept
+aliases for the supported types, including `self::` and `crate::` paths,
+and supported `core::primitive` paths. This covers signature identity and
+layout queries for the function pointer. Parentheses can group a supported
+parameter or result type and its pointee without changing type identity.
+Trait checking supports objects of local traits. An
 explicit `'static` bound can precede or follow the principal, and the
 principal can be parenthesized. A trailing `+` is accepted. Pointer and
 reference pointees with a top-level `+` require parentheses around the
@@ -604,12 +612,19 @@ that fits the range, choosing a signed range when any value is negative.
 A fieldless enum with a signed or unsigned integer representation has
 that integer's size and native alignment. `isize` and `usize` use the
 selected target's pointer width and check each discriminant against it.
-Up to 256 unit variants can use explicit integer literals or implicit
-successors. The compiler checks signed minima, representation-specific
-suffixes, and successor overflow, and rejects duplicate names or
-discriminants and empty represented enums.
-Module constant and static initializers can explicitly cast unit variants
-of supported fieldless enums to integer types. Cast evaluation preserves
+An enum can contain up to 256 variants. Empty tuple and named-field variants
+use the fieldless layout. Like variants with fields, they require an integer
+representation when the enum contains any explicit discriminant.
+Discriminants can use integer literals or implicit successors. A `repr(u8)`
+discriminant can also use a byte character literal,
+including escaped bytes. The compiler checks signed minima,
+representation-specific suffixes, and successor overflow. It rejects
+duplicate names or discriminants and empty represented enums.
+Module constant and static initializers can explicitly cast variants of
+supported fieldless enums to integer types when only unit variants have
+explicit discriminants. A unit variant can use its path without arguments.
+An empty tuple variant can use an empty argument list. Any fieldless variant
+can use empty braces. Cast evaluation preserves
 the discriminant's signedness and width, including the target width for
 `isize` and `usize`. Variant paths resolve through local type aliases and
 imports and can use `self::` or `crate::`.
@@ -619,10 +634,14 @@ size and alignment when all discriminants fit one C `int` or C
 Wider discriminants require an explicit integer representation, following
 rustc's future-compatibility lint `repr_c_enums_larger_than_int`.
 On hosted x86-64, an enum with an integer or C representation can have
-up to eight fields in each tuple or named-field variant. A field can be a
-primitive scalar, unit, or a fixed array of those types. Lengths can use
-bounded closed integer arithmetic, integer casts, and primitive associated
-constants, with a checked `usize` result.
+up to eight fields in each tuple or named-field variant. Fields can use
+primitive scalars or unit. Raw pointers and `'static` references can point
+to those types, str, or slices of primitive scalars or unit. Fixed arrays
+can contain any of these field types. Pointers and references to str and
+slices occupy 16 bytes, with eight-byte alignment like thin pointers.
+A zero-length array retains the element's alignment. Lengths can use bounded
+closed integer arithmetic, integer casts, and primitive associated constants,
+with a checked `usize` result.
 The layout checks each field's placement and the final size against the hosted
 x86-64 object-size limit.
 An integer representation puts its tag first in each variant. A C
@@ -637,8 +656,14 @@ has one variant. At most one field can contribute nonzero size or alignment
 greater than one. A zero-length array retains its element alignment.
 Explicit discriminants under a fixed-width integer representation can use
 closed integer arithmetic, bitwise operations, and the primitive constants
-`MIN`, `MAX`, and `BITS`. The evaluator bounds the expression to 16 nodes and
-checks intermediate arithmetic in the inferred integer types.
+`MIN`, `MAX`, and `BITS`. An integer cast retains a known operand type.
+An untyped binary integer computation uses i32 before casting.
+An otherwise unsuffixed literal uses the destination type, including
+through unary and inline-const wrappers. Character, byte character,
+and Boolean literals can also be explicitly cast to fixed-width integers.
+An inline `const { expression }` block can contain a supported closed
+discriminant expression. The evaluator bounds the expression to 16 nodes
+and checks intermediate arithmetic in the inferred integer types.
 Constant initializers and ordinary native expressions use the same value
 and result type. A type argument can name a local alias of a supported
 integer or Boolean type, or a zero-field struct, including imported names.
