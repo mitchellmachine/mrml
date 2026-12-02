@@ -45,3 +45,14 @@ kind = "native-link"
 line = 153
 path = "packages/tests/kernel-bench/src/lib.rs"
 reason = "Bind the declared native library kernel32 for the reviewed lib FFI boundary in org.mrml.system.kernel-bench."
+
+[[artifact]]
+kind = "bin"
+name = "mrml-linux-ipc-baseline"
+
+[[binary]]
+crate_name = "mrml_linux_ipc_baseline"
+output = "mrml-linux-ipc-baseline"
+self_extern = false
+source = "packages/tests/kernel-bench/src/linux_ipc/main.rs"
+targets = ["LINUX"]
