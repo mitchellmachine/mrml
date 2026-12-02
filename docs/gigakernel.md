@@ -1083,6 +1083,8 @@ is preserved at the last revision before this rewrite. Use it for prior
 probe commands, exact traces, and earlier measurements. A dated result is
 evidence for its test configuration, not a claim about today's build.
 
+- 2026-12-02: [Portable SHA3 block absorption](platform/SHA3_BLOCK_ABSORPTION.md). On the two pinned WHP fixtures, median paired time to the first authenticated reply fell by 9.120 and 9.229 ms.
+
 - 2026-12-02: [Hosted periodic scheduler balance measurements](platform/PERIODIC_BALANCE_HOSTED.md). The shortcut preserves target selection and tie rotation. Guest timing, wakeups and VM exits were not measured.
 
 ### Native KVM read-only registration control
