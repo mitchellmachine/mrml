@@ -3527,6 +3527,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
         method: &TraitMethodSignature<'source>,
         branch: TraitMethodBranch<'source>,
         result: Option<SourceMethodResult<'source>>,
+        may_execute: bool,
         type_of: impl Fn(
             TypeRef<'source>,
         ) -> Result<
@@ -3534,9 +3535,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
             SourceTraitImplementationError,
         >,
     ) -> Result<(), SourceTraitImplementationError> {
-        match branch {
+        let value = match branch {
             TraitMethodBranch::Value(value) => {
-                self.check_method_value(method, value, result, type_of)
+                self.check_method_value(method, value, result, type_of)?;
+                value
             }
             TraitMethodBranch::TypedLocal {
                 ty,
@@ -3552,9 +3554,13 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         span: return_span,
                     });
                 }
-                Ok(())
+                initializer
             }
+        };
+        if may_execute {
+            Self::check_method_divisor(value)?;
         }
+        Ok(())
     }
 
     fn check_method_body(
@@ -3570,7 +3576,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
     ) -> Result<(), SourceTraitImplementationError> {
         match method.body.unwrap() {
             TraitMethodBody::Branch(branch) => {
-                self.check_method_branch(method, branch, result, type_of)
+                self.check_method_branch(method, branch, result, true, type_of)
             }
             TraitMethodBody::Conditional {
                 if_span,
@@ -3579,14 +3585,32 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 else_branch,
             } => {
                 let boolean = SourceMethodResult::value(SourceMethodBodyType::Concrete("bool"));
-                self.check_method_value(method, condition, Some(boolean), &type_of)
-                    .map_err(|_| SourceTraitImplementationError {
-                        kind: SourceTraitImplementationErrorKind::NonBooleanMethodCondition,
-                        span: condition.span(),
+                let condition_value = self
+                    .check_method_value(method, condition, Some(boolean), &type_of)
+                    .map_err(|error| match condition {
+                        TraitMethodValue::Comparison(_) | TraitMethodValue::Logical { .. } => error,
+                        _ => SourceTraitImplementationError {
+                            kind: SourceTraitImplementationErrorKind::NonBooleanMethodCondition,
+                            span: condition.span(),
+                        },
                     })?;
+                let then_may_execute = condition_value != Some(false);
                 if let Some(else_branch) = else_branch {
-                    self.check_method_branch(method, then_branch, result, &type_of)?;
-                    return self.check_method_branch(method, else_branch, result, type_of);
+                    let else_may_execute = condition_value != Some(true);
+                    self.check_method_branch(
+                        method,
+                        then_branch,
+                        result,
+                        then_may_execute,
+                        &type_of,
+                    )?;
+                    return self.check_method_branch(
+                        method,
+                        else_branch,
+                        result,
+                        else_may_execute,
+                        type_of,
+                    );
                 }
                 let unit = SourceMethodResult::value(SourceMethodBodyType::Concrete("()"));
                 if !result.is_some_and(|result| result.satisfies(unit)) {
@@ -3595,7 +3619,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         span: if_span,
                     });
                 }
-                self.check_method_branch(method, then_branch, Some(unit), type_of)
+                self.check_method_branch(method, then_branch, Some(unit), then_may_execute, type_of)
             }
         }
     }
@@ -3666,10 +3690,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
             .map_err(|_| Self::method_integer_literal_error(span))
     }
 
-    fn check_method_integer_literal_pair(
+    fn compare_method_integer_literals(
         (left_literal, left_span): (&str, Span),
         (right_literal, right_span): (&str, Span),
-    ) -> Result<(), SourceTraitImplementationError> {
+    ) -> Result<core::cmp::Ordering, SourceTraitImplementationError> {
         let left_value = Self::parse_method_integer_literal(left_literal, left_span)?;
         let right_value = Self::parse_method_integer_literal(right_literal, right_span)?;
         let declared_type = |value: &crate::ExpressionTree<'_, 4>| {
@@ -3687,17 +3711,26 @@ impl<'source> SourceTraitImplementationTable<'source> {
         let ty = declared_type(&left_value)
             .or_else(|| declared_type(&right_value))
             .unwrap_or(crate::IntegerType::I32);
-        crate::semantics::evaluate_closed_integer(&left_value, ty)
+        let left = crate::semantics::evaluate_closed_integer(&left_value, ty)
             .map_err(|_| Self::method_integer_literal_error(left_span))?;
-        crate::semantics::evaluate_closed_integer(&right_value, ty)
+        let right = crate::semantics::evaluate_closed_integer(&right_value, ty)
             .map_err(|_| Self::method_integer_literal_error(right_span))?;
-        Ok(())
+        let sign_bit = if ty.is_signed() {
+            let bits = ty
+                .bits(crate::TargetLayout::X86_64.pointer_bits())
+                .ok_or_else(|| Self::method_integer_literal_error(left_span))?;
+            1u128 << (bits - 1)
+        } else {
+            0
+        };
+        // Flipping the sign bit sorts negative values before non-negative values.
+        Ok((left ^ sign_bit).cmp(&(right ^ sign_bit)))
     }
 
     fn parse_method_scalar_literal(
         literal: &str,
         span: Span,
-    ) -> Result<(&'static str, Option<u8>), SourceTraitImplementationError> {
+    ) -> Result<(&'static str, u32), SourceTraitImplementationError> {
         let invalid = || SourceTraitImplementationError {
             kind: SourceTraitImplementationErrorKind::InvalidTraitMethodScalarLiteral,
             span,
@@ -3709,9 +3742,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
             return Err(invalid());
         };
         match expression.kind {
-            crate::ExprKind::Bool(_) => Ok(("bool", None)),
-            crate::ExprKind::Char(_) => Ok(("char", None)),
-            crate::ExprKind::ByteChar(byte) => Ok(("u8", Some(byte))),
+            crate::ExprKind::Bool(value) => Ok(("bool", u32::from(value))),
+            crate::ExprKind::Char(value) => Ok(("char", value)),
+            crate::ExprKind::ByteChar(value) => Ok(("u8", u32::from(value))),
             _ => Err(invalid()),
         }
     }
@@ -3720,34 +3753,32 @@ impl<'source> SourceTraitImplementationTable<'source> {
         literal: &str,
         span: Span,
         expected: Option<&str>,
-    ) -> Result<Option<u8>, SourceTraitImplementationError> {
-        let (ty, byte) = Self::parse_method_scalar_literal(literal, span)?;
+    ) -> Result<u32, SourceTraitImplementationError> {
+        let (ty, value) = Self::parse_method_scalar_literal(literal, span)?;
         if expected != Some(ty) {
             return Err(SourceTraitImplementationError {
                 kind: SourceTraitImplementationErrorKind::TraitMethodScalarLiteralResultMismatch,
                 span,
             });
         }
-        Ok(byte)
+        Ok(value)
     }
 
-    fn check_method_comparison_operands(
+    fn check_method_comparison(
         method: &TraitMethodSignature<'source>,
-        left: TraitMethodBinaryOperand<'source>,
-        right: TraitMethodBinaryOperand<'source>,
-        span: Span,
+        comparison: TraitMethodBinaryExpression<'source>,
         type_of: impl Fn(
             TypeRef<'source>,
         ) -> Result<
             Option<SourceMethodBodyType<'source>>,
             SourceTraitImplementationError,
         >,
-    ) -> Result<(), SourceTraitImplementationError> {
-        let unsupported = SourceTraitImplementationError {
+    ) -> Result<Option<bool>, SourceTraitImplementationError> {
+        let unsupported = |span| SourceTraitImplementationError {
             kind: SourceTraitImplementationErrorKind::UnsupportedTraitMethodComparisonInputs,
             span,
         };
-        let input_name = |source| {
+        let input_name = |source, span| {
             let (ty, _) = Self::check_method_body_input(method, source, span, &type_of)?;
             match ty {
                 SourceMethodType::Value(SourceMethodBodyType::Concrete(name))
@@ -3755,37 +3786,62 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 {
                     Ok(name)
                 }
-                _ => Err(unsupported),
+                _ => Err(unsupported(span)),
             }
         };
-        match (left, right) {
-            (TraitMethodBinaryOperand::Input(left), TraitMethodBinaryOperand::Input(right)) => {
-                if input_name(left)? == input_name(right)? {
-                    Ok(())
-                } else {
-                    Err(unsupported)
+        let ordering = match (comparison.left, comparison.right) {
+            (
+                TraitMethodBinaryOperand::Input {
+                    source: left,
+                    span: left_span,
+                },
+                TraitMethodBinaryOperand::Input {
+                    source: right,
+                    span: right_span,
+                },
+            ) => {
+                if input_name(left, left_span)? != input_name(right, right_span)? {
+                    return Err(unsupported(right_span));
                 }
+                None
             }
             (
-                TraitMethodBinaryOperand::Input(input),
+                TraitMethodBinaryOperand::Input {
+                    source: input,
+                    span: input_span,
+                },
                 TraitMethodBinaryOperand::Integer { literal, span },
             )
             | (
                 TraitMethodBinaryOperand::Integer { literal, span },
-                TraitMethodBinaryOperand::Input(input),
+                TraitMethodBinaryOperand::Input {
+                    source: input,
+                    span: input_span,
+                },
             ) => {
-                let ty = crate::IntegerType::from_name(input_name(input)?).ok_or(unsupported)?;
-                Self::evaluate_method_integer_literal(literal, span, ty).map(|_| ())
+                let ty = crate::IntegerType::from_name(input_name(input, input_span)?)
+                    .ok_or(unsupported(span))?;
+                Self::evaluate_method_integer_literal(literal, span, ty)?;
+                None
             }
             (
-                TraitMethodBinaryOperand::Input(input),
+                TraitMethodBinaryOperand::Input {
+                    source: input,
+                    span: input_span,
+                },
                 TraitMethodBinaryOperand::ScalarLiteral { literal, span },
             )
             | (
                 TraitMethodBinaryOperand::ScalarLiteral { literal, span },
-                TraitMethodBinaryOperand::Input(input),
-            ) => Self::check_method_scalar_literal(literal, span, Some(input_name(input)?))
-                .map(|_| ()),
+                TraitMethodBinaryOperand::Input {
+                    source: input,
+                    span: input_span,
+                },
+            ) => {
+                let expected = input_name(input, input_span)?;
+                Self::check_method_scalar_literal(literal, span, Some(expected))?;
+                None
+            }
             (
                 TraitMethodBinaryOperand::Integer {
                     literal: left,
@@ -3795,7 +3851,10 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     literal: right,
                     span: right_span,
                 },
-            ) => Self::check_method_integer_literal_pair((left, left_span), (right, right_span)),
+            ) => Some(Self::compare_method_integer_literals(
+                (left, left_span),
+                (right, right_span),
+            )?),
             (
                 TraitMethodBinaryOperand::ScalarLiteral {
                     literal: left,
@@ -3806,8 +3865,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     span: right_span,
                 },
             ) => {
-                let (ty, _) = Self::parse_method_scalar_literal(left, left_span)?;
-                Self::check_method_scalar_literal(right, right_span, Some(ty)).map(|_| ())
+                let (ty, left) = Self::parse_method_scalar_literal(left, left_span)?;
+                let right = Self::check_method_scalar_literal(right, right_span, Some(ty))?;
+                Some(left.cmp(&right))
             }
             (
                 TraitMethodBinaryOperand::ScalarLiteral {
@@ -3823,11 +3883,31 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     span: scalar_span,
                 },
             ) => {
-                let (scalar_type, _) = Self::parse_method_scalar_literal(scalar, scalar_span)?;
-                let ty = crate::IntegerType::from_name(scalar_type).ok_or(unsupported)?;
-                Self::evaluate_method_integer_literal(literal, span, ty).map(|_| ())
+                let (scalar_type, scalar) = Self::parse_method_scalar_literal(scalar, scalar_span)?;
+                let ty = crate::IntegerType::from_name(scalar_type).ok_or(unsupported(span))?;
+                let integer = Self::evaluate_method_integer_literal(literal, span, ty)?;
+                let ordering = u128::from(scalar).cmp(&integer);
+                let ordering = if matches!(comparison.left, TraitMethodBinaryOperand::Integer { .. }) {
+                    ordering.reverse()
+                } else {
+                    ordering
+                };
+                Some(ordering)
             }
-        }
+        };
+        let Some(ordering) = ordering else {
+            return Ok(None);
+        };
+        let value = match comparison.operator {
+            crate::BinaryOperator::Equal => ordering.is_eq(),
+            crate::BinaryOperator::NotEqual => !ordering.is_eq(),
+            crate::BinaryOperator::Less => ordering.is_lt(),
+            crate::BinaryOperator::LessEqual => !ordering.is_gt(),
+            crate::BinaryOperator::Greater => ordering.is_gt(),
+            crate::BinaryOperator::GreaterEqual => !ordering.is_lt(),
+            _ => return Err(unsupported(comparison.span)),
+        };
+        Ok(Some(value))
     }
 
     fn check_method_arithmetic(
@@ -3848,46 +3928,69 @@ impl<'source> SourceTraitImplementationTable<'source> {
         let result_type = result_type.ok_or(unsupported)?;
         let integer_type = crate::IntegerType::from_name(result_type);
         if (integer_type.is_none() && !matches!(result_type, "f32" | "f64"))
-            || (!matches!(expression.left, TraitMethodBinaryOperand::Input(_))
-                && !matches!(expression.right, TraitMethodBinaryOperand::Input(_)))
+            || (!matches!(expression.left, TraitMethodBinaryOperand::Input { .. })
+                && !matches!(expression.right, TraitMethodBinaryOperand::Input { .. }))
         {
             return Err(unsupported);
         }
         let required = SourceMethodType::Value(SourceMethodBodyType::Concrete(result_type));
-        let has_divisor = matches!(
-            expression.operator,
-            crate::BinaryOperator::Divide | crate::BinaryOperator::Remainder
-        );
-        let zero_divisor = |span| SourceTraitImplementationError {
-            kind: SourceTraitImplementationErrorKind::ZeroMethodArithmeticDivisor,
-            span,
-        };
-        for (operand, is_divisor) in [(expression.left, false), (expression.right, has_divisor)] {
+        for operand in [expression.left, expression.right] {
             match operand {
-                TraitMethodBinaryOperand::Input(source) => {
-                    let (ty, _) =
-                        Self::check_method_body_input(method, source, expression.span, &type_of)?;
+                TraitMethodBinaryOperand::Input { source, span } => {
+                    let (ty, _) = Self::check_method_body_input(method, source, span, &type_of)?;
                     if ty != required {
                         return Err(unsupported);
                     }
                 }
                 TraitMethodBinaryOperand::Integer { literal, span } => {
-                    let value = Self::evaluate_method_integer_literal(
+                    Self::evaluate_method_integer_literal(
                         literal,
                         span,
                         integer_type.ok_or(unsupported)?,
                     )?;
-                    if is_divisor && value == 0 {
-                        return Err(zero_divisor(span));
-                    }
                 }
                 TraitMethodBinaryOperand::ScalarLiteral { literal, span } => {
-                    let byte = Self::check_method_scalar_literal(literal, span, Some(result_type))?;
-                    if is_divisor && byte == Some(0) {
-                        return Err(zero_divisor(span));
-                    }
+                    Self::check_method_scalar_literal(literal, span, Some(result_type))?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn check_method_divisor(
+        value: TraitMethodValue<'source>,
+    ) -> Result<(), SourceTraitImplementationError> {
+        let TraitMethodValue::Arithmetic(expression) = value else {
+            return Ok(());
+        };
+        if !matches!(
+            expression.operator,
+            crate::BinaryOperator::Divide | crate::BinaryOperator::Remainder
+        ) {
+            return Ok(());
+        }
+        let zero_span = match expression.right {
+            TraitMethodBinaryOperand::Input { .. } => None,
+            TraitMethodBinaryOperand::Integer { literal, span } => {
+                let value = Self::parse_method_integer_literal(literal, span)?;
+                value
+                    .nodes()
+                    .iter()
+                    .flatten()
+                    .find_map(|node| match node.kind {
+                        crate::ExprKind::Integer(integer) if integer.value == 0 => Some(span),
+                        _ => None,
+                    })
+            }
+            TraitMethodBinaryOperand::ScalarLiteral { literal, span } => {
+                (Self::parse_method_scalar_literal(literal, span)?.1 == 0).then_some(span)
+            }
+        };
+        if let Some(span) = zero_span {
+            return Err(SourceTraitImplementationError {
+                kind: SourceTraitImplementationErrorKind::ZeroMethodArithmeticDivisor,
+                span,
+            });
         }
         Ok(())
     }
@@ -3895,42 +3998,38 @@ impl<'source> SourceTraitImplementationTable<'source> {
     fn check_method_logical_operand(
         method: &TraitMethodSignature<'source>,
         operand: TraitMethodLogicalOperand<'source>,
-        operator_span: Span,
         type_of: impl Fn(
             TypeRef<'source>,
         ) -> Result<
             Option<SourceMethodBodyType<'source>>,
             SourceTraitImplementationError,
         >,
-    ) -> Result<(), SourceTraitImplementationError> {
-        match operand {
+    ) -> Result<Option<bool>, SourceTraitImplementationError> {
+        let span = match operand {
             TraitMethodLogicalOperand::Comparison(comparison) => {
-                return Self::check_method_comparison_operands(
-                    method,
-                    comparison.left,
-                    comparison.right,
-                    comparison.span,
-                    type_of,
-                );
+                return Self::check_method_comparison(method, comparison, type_of);
             }
             TraitMethodLogicalOperand::Value(TraitMethodBinaryOperand::ScalarLiteral {
                 literal,
                 span,
             }) => {
-                return Self::check_method_scalar_literal(literal, span, Some("bool")).map(|_| ());
+                let value = Self::check_method_scalar_literal(literal, span, Some("bool"))?;
+                return Ok(Some(value != 0));
             }
-            TraitMethodLogicalOperand::Value(TraitMethodBinaryOperand::Input(source)) => {
-                let (ty, _) =
-                    Self::check_method_body_input(method, source, operator_span, type_of)?;
+            TraitMethodLogicalOperand::Value(TraitMethodBinaryOperand::Input { source, span }) => {
+                let (ty, _) = Self::check_method_body_input(method, source, span, type_of)?;
                 if ty == SourceMethodType::Value(SourceMethodBodyType::Concrete("bool")) {
-                    return Ok(());
+                    return Ok(None);
                 }
+                span
             }
-            TraitMethodLogicalOperand::Value(TraitMethodBinaryOperand::Integer { .. }) => {}
-        }
+            TraitMethodLogicalOperand::Value(TraitMethodBinaryOperand::Integer {
+                span, ..
+            }) => span,
+        };
         Err(SourceTraitImplementationError {
             kind: SourceTraitImplementationErrorKind::TraitMethodLogicalRequiresBooleanOperands,
-            span: operator_span,
+            span,
         })
     }
 
@@ -3945,7 +4044,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
             Option<SourceMethodBodyType<'source>>,
             SourceTraitImplementationError,
         >,
-    ) -> Result<(), SourceTraitImplementationError> {
+    ) -> Result<Option<bool>, SourceTraitImplementationError> {
         let concrete_result = result.and_then(|result| match result.ty {
             SourceMethodType::Value(value) => value.concrete_name(),
             SourceMethodType::Borrowed { .. } => None,
@@ -3970,37 +4069,46 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 Self::evaluate_method_integer_literal(literal, span, ty)?;
             }
             TraitMethodValue::ScalarLiteral { literal, span } => {
-                Self::check_method_scalar_literal(literal, span, concrete_result)?;
+                let value = Self::check_method_scalar_literal(literal, span, concrete_result)?;
+                if concrete_result == Some("bool") {
+                    return Ok(Some(value != 0));
+                }
             }
             TraitMethodValue::Arithmetic(expression) => {
                 Self::check_method_arithmetic(method, expression, concrete_result, type_of)?;
             }
             TraitMethodValue::Comparison(comparison) => {
-                Self::check_method_comparison_operands(
-                    method,
-                    comparison.left,
-                    comparison.right,
-                    comparison.span,
-                    type_of,
-                )?;
+                let value = Self::check_method_comparison(method, comparison, type_of)?;
                 if concrete_result != Some("bool") {
                     return Err(SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::TraitMethodComparisonRequiresBooleanResult,
                         span: comparison.span,
                     });
                 }
+                return Ok(value);
             }
             TraitMethodValue::Logical {
-                left, right, span, ..
+                left,
+                right,
+                span,
+                operator,
             } => {
-                Self::check_method_logical_operand(method, left, span, &type_of)?;
-                Self::check_method_logical_operand(method, right, span, type_of)?;
+                let left = Self::check_method_logical_operand(method, left, &type_of)?;
+                let right = Self::check_method_logical_operand(method, right, type_of)?;
                 if concrete_result != Some("bool") {
                     return Err(SourceTraitImplementationError {
                         kind: SourceTraitImplementationErrorKind::TraitMethodLogicalRequiresBooleanResult,
                         span,
                     });
                 }
+                use crate::BinaryOperator::{LogicalAnd, LogicalOr};
+                return Ok(match (operator, left, right) {
+                    (LogicalAnd, Some(false), _) | (LogicalAnd, _, Some(false)) => Some(false),
+                    (LogicalAnd, Some(true), Some(true)) => Some(true),
+                    (LogicalOr, Some(true), _) | (LogicalOr, _, Some(true)) => Some(true),
+                    (LogicalOr, Some(false), Some(false)) => Some(false),
+                    _ => None,
+                });
             }
             TraitMethodValue::Input { source, span }
             | TraitMethodValue::UnaryInput { source, span, .. } => {
@@ -4045,7 +4153,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn associated_constant_type(

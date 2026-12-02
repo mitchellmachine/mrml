@@ -103,15 +103,32 @@ research.
 The experimental source pipeline supports private `use name as alias;`,
 `use self::name as alias;`, and `use crate::name as alias;` declarations for
 functions, constants, statics, type aliases, structs, enums, and traits in its
-flat module. Each import binds in the namespaces of its target. A type binding
+flat module. These imports can also use `pub(crate)`, `pub(self)`,
+`pub(in crate)`, or `pub(in self)`. The aliases remain
+local name bindings and retain the target's object symbol when applicable.
+Unqualified `pub use` can re-export a public function, constant, static,
+type alias, enum, trait, or struct directly or through a chain of public
+aliases. Re-exports retain target identity and object symbols where
+applicable. When a name has both a type and a value binding, each namespace
+retains its own public visibility. A public unit struct has a public
+constructor. A public tuple struct's constructor is public when every
+field is public. The type remains publicly re-exportable with restricted
+fields. Both bindings remain locally usable. A public re-export requires
+at least one supported public binding. Cross-crate re-export metadata is
+outside this flat-module subset.
+Each import binds in the namespaces of its target. A type binding
 can share a name with a value binding, and duplicate definitions are checked
 within each namespace.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
 Imports from `core::primitive` bind supported primitive types in the type
-namespace, including through groups and local alias chains. Imported names
-retain the primitive's identity in constants, signatures, and trait checks.
-Use `::core::primitive` when a local type name shadows the external crate.
+namespace, including through groups and local alias chains. A public
+re-export can expose these primitive names and `core::marker::Sized`.
+Imported names retain the primitive's identity in constants, signatures,
+and trait checks.
+A group starting at `core::{...}` can mix supported `mem`, `primitive`,
+and `marker` imports. Use `::core` when a local type name shadows the
+external crate.
 Imported traits retain their declaration identity in implementations, bounds,
 and associated type projections. Those positions accept bare local trait names
 and `self::` or `crate::` paths. Trait and associated type names accept
@@ -255,9 +272,12 @@ Signed integer literal bounds remain checked.
 A single `+`, `-`, `*`, `/`, or `%` can combine two by-value primitive
 numeric inputs of the same type, or one integer input and a matching
 integer or byte-character literal. The result type matches the operand
-type. An integer or byte-character divisor whose literal value is zero
-is rejected. This bounded method check also rejects zero in an arm
-whose reachability would prove the operation cannot run.
+type. An integer or byte-character literal with value zero cannot be a
+divisor on an executing path. Boolean literals, closed scalar
+comparisons, and Boolean operators with a determined result select
+the path for that diagnostic. Both arms require valid types and
+literal ranges. A condition whose value remains unknown checks both
+paths for zero divisors.
 A single `==`, `!=`, `<`, `<=`, `>`, or `>=` between two by-value inputs of
 the same unit, Boolean, character, primitive integer, or floating-point type
 produces a Boolean value. A primitive integer input can also be compared with
@@ -273,6 +293,8 @@ A single `&&` or `||` accepts Boolean input values, Boolean literals, or
 one supported comparison on each side. Comparisons bind before the logical
 operator. Both operands are type-checked and the expression has type `bool`.
 Operands may be parenthesized within the existing parser nesting limit.
+Type and range errors in comparisons and Boolean conditions identify
+the invalid operand.
 A bare `return` requires a unit result. A terminal `if` uses a supported
 Boolean value as its condition and arms with supported tail values,
 direct returns, or empty bodies. The compiler checks each arm against the
@@ -428,12 +450,14 @@ Groups can mix and nest supported paths, as in
 `use {self::{BASE as seed, step as advance}, core::mem::size_of as bytes};`.
 Each imported alias counts toward the module item limit. Groups support trailing
 commas and use the source delimiter depth limit.
-Private imports of `size_of`, `align_of`, and `offset_of` from `core::mem`
-can use an absolute or relative path, an optional alias, and groups.
-The functions bind in the value namespace and take explicit type arguments.
-The `offset_of` macro binds in a separate macro namespace. Scalar module
-initializers can call all three imports by their local names or through
-`self::` and `crate::`. Other external imports produce a source error.
+Imports of `size_of`, `align_of`, and `offset_of` from `core::mem` can use an
+absolute or relative path, an optional alias, and groups. Public re-exports
+can expose these names directly or through public aliases. The functions bind
+in the value namespace and take explicit type arguments. The `offset_of`
+macro binds in a separate macro namespace and retains its own visibility.
+Scalar module initializers can call all three imports by their local names
+or through `self::` and `crate::`. Other external imports produce a source
+error.
 Boolean and integer constant initializers, const-helper bodies, and inline
 const blocks can read previously evaluated module constants through their
 aliases. Local bindings keep precedence. Initializers can also call
