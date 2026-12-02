@@ -2,6 +2,7 @@ pub mod abi;
 #[path = "../../../libraries/package-format/src/activation.rs"]
 pub mod activation;
 mod arch_guest;
+pub use arch_guest::provisioning as arch_provisioning;
 pub use arch_guest::materialize as arch_boot_image;
 mod assurance;
 #[cfg(windows)]
