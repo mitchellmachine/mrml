@@ -587,7 +587,20 @@ pub(crate) fn resolve_module_type_name<
     const MAX_PARAMETERS: usize,
 >(
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    name: &'source str,
+) -> Result<ResolvedSourceType<'module, 'source>, SemanticErrorKind> {
+    resolve_module_type_name_with_options(module, name, true)
+}
+
+fn resolve_module_type_name_with_options<
+    'module,
+    'source,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     mut name: &'source str,
+    allow_function_pointers: bool,
 ) -> Result<ResolvedSourceType<'module, 'source>, SemanticErrorKind> {
     let is_primitive =
         |candidate: &str| candidate == "bool" || crate::IntegerType::from_name(candidate).is_some();
@@ -631,7 +644,30 @@ pub(crate) fn resolve_module_type_name<
                 alias_index,
             });
         }
-        if crate::parser::scalar_function_pointer_type(name).is_some() {
+        if allow_function_pointers
+            && crate::parser::scalar_function_pointer_signature(
+                name,
+                |operand| {
+                    use crate::parser::FunctionPointerBuiltinType;
+                    if let Some(builtin) = FunctionPointerBuiltinType::from_name(operand) {
+                        return Some(builtin);
+                    }
+                    let resolved =
+                        resolve_module_type_name_with_options(module, operand, false).ok()?;
+                    match resolved {
+                        ResolvedSourceType::Scalar(name) | ResolvedSourceType::Float(name) => {
+                            FunctionPointerBuiltinType::from_name(name)
+                        }
+                        ResolvedSourceType::Unit => Some(FunctionPointerBuiltinType::Unit),
+                        ResolvedSourceType::Character => Some(FunctionPointerBuiltinType::Char),
+                        ResolvedSourceType::Str => Some(FunctionPointerBuiltinType::Str),
+                        _ => None,
+                    }
+                },
+                |_| Some(()),
+            )
+            .is_some()
+        {
             return Ok(ResolvedSourceType::FunctionPointer(name));
         }
         let (identifier, qualified) = crate::parser::flat_type_name(name)

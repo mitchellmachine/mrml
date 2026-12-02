@@ -2805,7 +2805,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             kind: ExpressionErrorKind::InvalidExpressionTree,
             span,
         })?;
-        crate::parser::scalar_function_pointer_type(text).ok_or(ExpressionError {
+        crate::parser::scalar_function_pointer_syntax(text).ok_or(ExpressionError {
             kind: ExpressionErrorKind::ExpectedExpression,
             span,
         })?;

@@ -187,6 +187,10 @@ requires a sized receiver. A matching implementation can repeat the
 receiver bound on its associated definition. This proves `Sized` for
 that definition without removing unsized receivers from the whole
 implementation. The definition cannot add a new receiver restriction.
+Function-pointer signature identity and layout queries resolve supported scalar
+aliases, including qualified local names and supported `core::primitive` paths.
+This includes `str` in a signature and references to it; it does not imply
+lowering calls that pass an unsized value by value.
 Local traits can declare abstract methods with simple parameter and
 result types. A method may declare its own type parameters with their
 implicit `Sized` bounds. Method-local lifetime parameters may precede
