@@ -1172,17 +1172,22 @@ pub(crate) enum TraitMethodReceiver<'source> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TraitMethodBody<'source> {
+    Branch(TraitMethodBranch<'source>),
+    Conditional {
+        if_span: Span,
+        condition: TraitMethodValue<'source>,
+        then_branch: TraitMethodBranch<'source>,
+        else_branch: Option<TraitMethodBranch<'source>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TraitMethodBranch<'source> {
     Value(TraitMethodValue<'source>),
     TypedLocal {
         ty: TypeRef<'source>,
         initializer: TraitMethodValue<'source>,
         return_span: Span,
-    },
-    Conditional {
-        if_span: Span,
-        condition: TraitMethodValue<'source>,
-        then_value: TraitMethodValue<'source>,
-        else_value: Option<TraitMethodValue<'source>>,
     },
 }
 
@@ -1206,7 +1211,8 @@ pub(crate) enum TraitMethodValue<'source> {
         source: TraitMethodBodyInput,
         span: Span,
     },
-    Comparison(TraitMethodComparison<'source>),
+    Arithmetic(TraitMethodBinaryExpression<'source>),
+    Comparison(TraitMethodBinaryExpression<'source>),
     Logical {
         left: TraitMethodLogicalOperand<'source>,
         right: TraitMethodLogicalOperand<'source>,
@@ -1222,7 +1228,7 @@ pub(crate) enum TraitMethodUnaryOp {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TraitMethodComparison<'source> {
+pub(crate) struct TraitMethodBinaryExpression<'source> {
     pub(crate) left: TraitMethodBinaryOperand<'source>,
     pub(crate) right: TraitMethodBinaryOperand<'source>,
     pub(crate) operator: crate::BinaryOperator,
@@ -1232,7 +1238,7 @@ pub(crate) struct TraitMethodComparison<'source> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TraitMethodLogicalOperand<'source> {
     Value(TraitMethodBinaryOperand<'source>),
-    Comparison(TraitMethodComparison<'source>),
+    Comparison(TraitMethodBinaryExpression<'source>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1271,7 +1277,7 @@ impl<'source> TraitMethodValue<'source> {
             | Self::Input { span, .. }
             | Self::UnaryInput { span, .. }
             | Self::Logical { span, .. } => span,
-            Self::Comparison(comparison) => comparison.span,
+            Self::Arithmetic(expression) | Self::Comparison(expression) => expression.span,
         }
     }
 }
@@ -5983,7 +5989,9 @@ impl<'source> Parser<'source> {
                 continue;
             }
             if self.take_text("let")?.is_some() {
-                return self.method_local_body(has_receiver, parameter_names, lifetime_names);
+                return self
+                    .method_local_body(has_receiver, parameter_names, lifetime_names)
+                    .map(|(branch, _)| TraitMethodBody::Branch(branch));
             }
             let explicit_return = self.take_text("return")?;
             let token = if let Some(keyword) = explicit_return {
@@ -5992,7 +6000,9 @@ impl<'source> Parser<'source> {
                     .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
                 if matches!(value.kind, TokenKind::Semicolon | TokenKind::CloseBrace) {
                     self.close_method_body_tail(true)?;
-                    return Ok(TraitMethodBody::Value(TraitMethodValue::Unit(keyword.span)));
+                    return Ok(TraitMethodBody::Branch(TraitMethodBranch::Value(
+                        TraitMethodValue::Unit(keyword.span),
+                    )));
                 }
                 value
             } else {
@@ -6004,22 +6014,50 @@ impl<'source> Parser<'source> {
                     .peek()?
                     .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
                 let condition = self.method_body_value(condition, has_receiver, parameter_names)?;
-                let then_value = self.method_conditional_arm(has_receiver, parameter_names)?;
-                let else_value = if self.take_text("else")?.is_some() {
-                    Some(self.method_conditional_arm(has_receiver, parameter_names)?)
+                let (then_branch, then_returns) =
+                    self.method_conditional_arm(has_receiver, parameter_names, lifetime_names)?;
+                let (else_branch, else_returns) = if self.take_text("else")?.is_some() {
+                    let (branch, returns) =
+                        self.method_conditional_arm(has_receiver, parameter_names, lifetime_names)?;
+                    (Some(branch), returns)
                 } else {
-                    None
+                    (None, false)
                 };
-                let unit_arms = matches!(then_value, TraitMethodValue::Unit(_))
-                    && matches!(else_value, Some(TraitMethodValue::Unit(_)));
+                if else_branch.is_none() && then_returns && explicit_return.is_none() {
+                    while self.take_text(";")?.is_some() {}
+                    if self
+                        .peek()?
+                        .is_some_and(|token| token.kind != TokenKind::CloseBrace)
+                    {
+                        // Only the false path can reach the remaining method body.
+                        let (continuation, _) =
+                            self.method_branch_tail(has_receiver, parameter_names, lifetime_names)?;
+                        return Ok(TraitMethodBody::Conditional {
+                            if_span: token.span,
+                            condition,
+                            then_branch,
+                            else_branch: Some(continuation),
+                        });
+                    }
+                }
+                let unit_arms = matches!(
+                    then_branch,
+                    TraitMethodBranch::Value(TraitMethodValue::Unit(_))
+                ) && matches!(
+                    else_branch,
+                    Some(TraitMethodBranch::Value(TraitMethodValue::Unit(_)))
+                );
                 self.close_method_body_tail(
-                    explicit_return.is_some() || else_value.is_none() || unit_arms,
+                    explicit_return.is_some()
+                        || else_branch.is_none()
+                        || unit_arms
+                        || (then_returns && else_returns),
                 )?;
                 return Ok(TraitMethodBody::Conditional {
                     if_span: token.span,
                     condition,
-                    then_value,
-                    else_value,
+                    then_branch,
+                    else_branch,
                 });
             }
             let value = self.method_body_value(token, has_receiver, parameter_names)?;
@@ -6030,16 +6068,18 @@ impl<'source> Parser<'source> {
                 break;
             }
             self.close_method_body_tail(explicit_return.is_some())?;
-            return Ok(TraitMethodBody::Value(value));
+            return Ok(TraitMethodBody::Branch(TraitMethodBranch::Value(value)));
         }
         let close = self.expect_kind(
             TokenKind::CloseBrace,
             ParseErrorKind::UnsupportedTraitDefaultBody,
         )?;
-        Ok(TraitMethodBody::Value(TraitMethodValue::Unit(Span {
-            start: open.span.start,
-            end: close.span.end,
-        })))
+        Ok(TraitMethodBody::Branch(TraitMethodBranch::Value(
+            TraitMethodValue::Unit(Span {
+                start: open.span.start,
+                end: close.span.end,
+            }),
+        )))
     }
 
     fn method_local_body(
@@ -6047,7 +6087,7 @@ impl<'source> Parser<'source> {
         has_receiver: bool,
         parameter_names: &[Option<&str>],
         lifetime_names: &[Option<&'source str>],
-    ) -> Result<TraitMethodBody<'source>, ParseError> {
+    ) -> Result<(TraitMethodBranch<'source>, bool), ParseError> {
         let name = self.value_identifier()?;
         if name.text == "_" {
             return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(name)));
@@ -6087,38 +6127,62 @@ impl<'source> Parser<'source> {
             });
         }
         self.close_method_body_tail(explicit_return)?;
-        if let Some(ty) = ty {
-            return Ok(TraitMethodBody::TypedLocal {
+        let branch = if let Some(ty) = ty {
+            TraitMethodBranch::TypedLocal {
                 ty,
                 initializer,
                 return_span: returned.span(),
-            });
-        }
-        // A sole returned use supplies the result expectation to an inferred local.
-        Ok(TraitMethodBody::Value(initializer))
+            }
+        } else {
+            // A sole returned use supplies the result expectation to an inferred local.
+            TraitMethodBranch::Value(initializer)
+        };
+        Ok((branch, explicit_return))
     }
 
     fn method_conditional_arm(
         &mut self,
         has_receiver: bool,
         parameter_names: &[Option<&str>],
-    ) -> Result<TraitMethodValue<'source>, ParseError> {
+        lifetime_names: &[Option<&'source str>],
+    ) -> Result<(TraitMethodBranch<'source>, bool), ParseError> {
         let open = self.expect_kind(
             TokenKind::OpenBrace,
             ParseErrorKind::UnsupportedTraitDefaultBody,
         )?;
         if let Some(close) = self.take_text("}")? {
-            return Ok(TraitMethodValue::Unit(Span {
-                start: open.span.start,
-                end: close.span.end,
-            }));
+            return Ok((
+                TraitMethodBranch::Value(TraitMethodValue::Unit(Span {
+                    start: open.span.start,
+                    end: close.span.end,
+                })),
+                false,
+            ));
         }
+        self.method_branch_tail(has_receiver, parameter_names, lifetime_names)
+    }
+
+    fn method_branch_tail(
+        &mut self,
+        has_receiver: bool,
+        parameter_names: &[Option<&str>],
+        lifetime_names: &[Option<&'source str>],
+    ) -> Result<(TraitMethodBranch<'source>, bool), ParseError> {
+        if self.take_text("let")?.is_some() {
+            return self.method_local_body(has_receiver, parameter_names, lifetime_names);
+        }
+        let explicit_return = self.take_text("return")?;
         let token = self
             .peek()?
             .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
-        let value = self.method_body_value(token, has_receiver, parameter_names)?;
-        self.close_method_body_tail(false)?;
-        Ok(value)
+        let value = match explicit_return {
+            Some(keyword) if matches!(token.kind, TokenKind::Semicolon | TokenKind::CloseBrace) => {
+                TraitMethodValue::Unit(keyword.span)
+            }
+            _ => self.method_body_value(token, has_receiver, parameter_names)?,
+        };
+        self.close_method_body_tail(explicit_return.is_some())?;
+        Ok((TraitMethodBranch::Value(value), explicit_return.is_some()))
     }
 
     fn method_body_input(
@@ -6258,7 +6322,7 @@ impl<'source> Parser<'source> {
         }))
     }
 
-    fn method_body_predicate(
+    fn method_body_binary_value(
         &mut self,
         first: Token<'source>,
         existing_groups: usize,
@@ -6286,6 +6350,11 @@ impl<'source> Parser<'source> {
                     | crate::BinaryOperator::LessEqual
                     | crate::BinaryOperator::Greater
                     | crate::BinaryOperator::GreaterEqual
+                    | crate::BinaryOperator::Add
+                    | crate::BinaryOperator::Subtract
+                    | crate::BinaryOperator::Multiply
+                    | crate::BinaryOperator::Divide
+                    | crate::BinaryOperator::Remainder
             )
         {
             let left = value.binary_operand().ok_or_else(|| {
@@ -6301,16 +6370,8 @@ impl<'source> Parser<'source> {
             let right = right_value.binary_operand().ok_or_else(|| {
                 self.error(ParseErrorKind::UnsupportedTraitDefaultBody, right_token)
             })?;
-            if !matches!(left, TraitMethodBinaryOperand::Input(_))
-                && !matches!(right, TraitMethodBinaryOperand::Input(_))
-            {
-                return Err(self.error(
-                    ParseErrorKind::UnsupportedTraitDefaultBody,
-                    Some(operator_token),
-                ));
-            }
             end = self.close_method_body_groups(right_groups, right_value.span().end)?;
-            value = TraitMethodValue::Comparison(TraitMethodComparison {
+            let expression = TraitMethodBinaryExpression {
                 left,
                 right,
                 operator,
@@ -6318,7 +6379,19 @@ impl<'source> Parser<'source> {
                     start: value.span().start,
                     end,
                 },
-            });
+            };
+            value = if matches!(
+                operator,
+                crate::BinaryOperator::Add
+                    | crate::BinaryOperator::Subtract
+                    | crate::BinaryOperator::Multiply
+                    | crate::BinaryOperator::Divide
+                    | crate::BinaryOperator::Remainder
+            ) {
+                TraitMethodValue::Arithmetic(expression)
+            } else {
+                TraitMethodValue::Comparison(expression)
+            };
             self.take_method_body_group_closings(&mut groups, &mut end)?;
         }
         Ok((value, groups, end))
@@ -6331,7 +6404,7 @@ impl<'source> Parser<'source> {
         parameter_names: &[Option<&str>],
     ) -> Result<TraitMethodValue<'source>, ParseError> {
         let (mut value, groups, mut end) =
-            self.method_body_predicate(first, 0, has_receiver, parameter_names)?;
+            self.method_body_binary_value(first, 0, has_receiver, parameter_names)?;
         if let Some((operator_token, operator)) = self.method_body_operator()?
             && matches!(
                 operator,
@@ -6349,7 +6422,7 @@ impl<'source> Parser<'source> {
                 .peek()?
                 .ok_or_else(|| self.error(ParseErrorKind::UnsupportedTraitDefaultBody, None))?;
             let (right_value, right_groups, right_end) =
-                self.method_body_predicate(first, groups, has_receiver, parameter_names)?;
+                self.method_body_binary_value(first, groups, has_receiver, parameter_names)?;
             let right = right_value.logical_operand().ok_or_else(|| {
                 self.error(ParseErrorKind::UnsupportedTraitDefaultBody, Some(first))
             })?;
