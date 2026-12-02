@@ -152,31 +152,34 @@ pub fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
-/// Fast bitwise conversion from single-precision float (f32) to half-precision float (f16)
+/// Convert binary32 to IEEE binary16, rounding to nearest with ties to even.
+/// NaNs retain their sign and use the canonical quiet payload (0x7e00 before sign).
 #[inline]
 pub fn f32_to_f16(f: f32) -> u16 {
     let bits = f.to_bits();
-    let sign = ((bits >> 31) & 1) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = (bits & 0x7fffff) as u32;
+    let sign = ((bits >> 16) as u16) & 0x8000;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127;
+    let fraction = bits & 0x7f_ffff;
 
-    if exp == 255 {
-        if mant == 0 {
-            (sign << 15) | 0x7c00
-        } else {
-            (sign << 15) | 0x7e00
-        }
-    } else {
-        let exp16 = exp - 127 + 15;
-        if exp16 >= 31 {
-            (sign << 15) | 0x7c00
-        } else if exp16 <= 0 {
-            0
-        } else {
-            let mant16 = (mant >> 13) as u16;
-            (sign << 15) | ((exp16 as u16) << 10) | mant16
-        }
+    if exponent > 15 {
+        return sign | if f.is_nan() { 0x7e00 } else { 0x7c00 };
     }
+    if exponent < -25 {
+        return sign;
+    }
+
+    let (value, shift) = if exponent < -14 {
+        // Subnormals have a fixed unit of 2^-24. Retain the binary32 implicit one.
+        (0x80_0000 | fraction, (-1 - exponent) as u32)
+    } else {
+        (((exponent + 15) as u32) << 23 | fraction, 13)
+    };
+    let retained = value >> shift;
+    let halfway = 1 << (shift - 1);
+    let discarded = value & ((1 << shift) - 1);
+    let round_up = discarded > halfway || (discarded == halfway && retained & 1 != 0);
+    // Adding to the whole magnitude carries into the next exponent, including infinity.
+    sign | (retained + u32::from(round_up)) as u16
 }
 
 /// Fast conversion from bfloat16 (bf16) to f32
