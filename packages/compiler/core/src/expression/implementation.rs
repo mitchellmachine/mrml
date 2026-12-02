@@ -14,6 +14,13 @@ pub(crate) const MAX_TUPLE_ELEMENTS: usize = 4;
 
 type InlineConstBinding<'source> = (&'source str, ExprKind<'source>, bool, Option<ScalarType>);
 
+struct InlineConstAssignment {
+    statement: Option<ExprId>,
+}
+
+type ConstBindingValueTypes<'source> =
+    &'source (dyn for<'value> Fn(&ExprKind<'value>) -> Option<ScalarType> + Sync);
+
 #[derive(Clone, Copy)]
 enum MatchPattern<'source> {
     Wildcard,
@@ -2308,8 +2315,10 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     source_len: usize,
     enum_variant_paths: bool,
     allow_block_bindings: bool,
+    const_binding_value_types: Option<ConstBindingValueTypes<'source>>,
+    inside_inline_const: bool,
     layout_names: Option<LayoutResolver<'source>>,
-    integer_cast_types: Option<&'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync)>,
+    module_scalar_types: Option<&'source (dyn Fn(&'source str) -> Option<ScalarType> + Sync)>,
     value_binding_conflicts: Option<&'source (dyn Fn(&str) -> bool + Sync)>,
 }
 
@@ -2325,20 +2334,22 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             source_len: source.len(),
             enum_variant_paths: false,
             allow_block_bindings: true,
+            const_binding_value_types: None,
+            inside_inline_const: false,
             layout_names: None,
-            integer_cast_types: None,
+            module_scalar_types: None,
             value_binding_conflicts: None,
         }
     }
 
     pub(crate) fn parse_module_initializer(
         mut self,
-        integer_cast_types: Option<&'source (dyn Fn(&'source str) -> Option<IntegerType> + Sync)>,
+        module_scalar_types: Option<&'source (dyn Fn(&'source str) -> Option<ScalarType> + Sync)>,
         layout_names: Option<LayoutResolver<'source>>,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
         self.enum_variant_paths = true;
         self.layout_names = layout_names;
-        self.integer_cast_types = integer_cast_types;
+        self.module_scalar_types = module_scalar_types;
         self.parse()
     }
 
@@ -2352,6 +2363,14 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         conflicts: &'source (dyn Fn(&str) -> bool + Sync),
     ) -> Self {
         self.value_binding_conflicts = Some(conflicts);
+        self
+    }
+
+    pub(crate) fn with_const_binding_statements(
+        mut self,
+        value_types: ConstBindingValueTypes<'source>,
+    ) -> Self {
+        self.const_binding_value_types = Some(value_types);
         self
     }
 
@@ -3555,103 +3574,23 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let Some(open) = open.filter(|token| token.kind == TokenKind::OpenBrace) else {
             return Err(self.error(ExpressionErrorKind::ExpectedOpenBrace, open));
         };
-        let mut bindings: [Option<InlineConstBinding<'source>>; MAX_INLINE_CONST_BINDINGS] =
-            [None; MAX_INLINE_CONST_BINDINGS];
-        let mut binding_count = 0usize;
-        while self.peek()?.is_some_and(|token| token.text == "let") {
-            self.inline_const_binding(&mut bindings, &mut binding_count, depth + 1)?;
-        }
-        if binding_count == 0
-            && self
-                .peek()?
-                .is_some_and(|token| token.kind == TokenKind::CloseBrace)
+        let inner = if self
+            .peek()?
+            .is_some_and(|token| token.kind == TokenKind::CloseBrace)
         {
-            let inner = self.block_expression(open, depth + 1)?;
-            return self.push(Expr {
-                kind: ExprKind::InlineConst { operand: inner },
-                span: Span {
-                    start: const_token.span.start,
-                    end: self.node_span(inner)?.end,
-                },
-            });
-        }
-        let mut assignment_count = 0usize;
-        let mut statements = [None; MAX_INLINE_CONST_EXPRESSION_STATEMENTS];
-        let mut statement_count = 0usize;
-        let tail = loop {
-            if let Some(close) = self
-                .peek()?
-                .filter(|token| token.kind == TokenKind::CloseBrace)
-            {
-                break self.push(Expr {
-                    kind: ExprKind::Unit,
-                    span: Span {
-                        start: close.span.start,
-                        end: close.span.start,
-                    },
-                })?;
-            }
-            if self.peek()?.is_some_and(|token| token.text == "let") {
-                self.inline_const_binding(&mut bindings, &mut binding_count, depth + 1)?;
-                continue;
-            }
-            if self.inline_const_assignment(
-                &mut bindings,
-                binding_count,
-                &mut assignment_count,
-                depth + 1,
-            )? {
-                continue;
-            }
-            let expression = self.expression(0, depth + 1)?;
-            for (name, replacement, _, _) in bindings[..binding_count].iter().flatten().rev() {
-                self.substitute_identifier(expression, name, *replacement, depth + 1)?;
-            }
-            if self
-                .peek()?
-                .is_some_and(|token| token.kind == TokenKind::Semicolon)
-            {
-                let semicolon = self.take()?;
-                if statement_count == MAX_INLINE_CONST_EXPRESSION_STATEMENTS {
-                    return Err(self.error(
-                        ExpressionErrorKind::TooManyInlineConstExpressionStatements,
-                        semicolon,
-                    ));
-                }
-                statements[statement_count] = Some(expression);
-                statement_count += 1;
-            } else {
-                break expression;
-            }
+            self.block_expression(open, depth + 1)?
+        } else {
+            let previous = self.inside_inline_const;
+            self.inside_inline_const = true;
+            let body = self.scalar_branch_block(depth);
+            self.inside_inline_const = previous;
+            body?.0
         };
-        let inner = {
-            let mut inner = tail;
-            let close = self.take()?;
-            if !close.is_some_and(|token| token.kind == TokenKind::CloseBrace) {
-                return Err(self.error(ExpressionErrorKind::ExpectedCloseBrace, close));
-            }
-            for first in statements[..statement_count].iter().flatten().rev() {
-                let first_span = self.node_span(*first)?;
-                let then_span = self.node_span(inner)?;
-                inner = self.push(Expr {
-                    kind: ExprKind::Sequence {
-                        first: *first,
-                        then: inner,
-                    },
-                    span: Span {
-                        start: first_span.start,
-                        end: then_span.end,
-                    },
-                })?;
-            }
-            inner
-        };
-        let inner_span = self.node_span(inner)?;
         self.push(Expr {
             kind: ExprKind::InlineConst { operand: inner },
             span: Span {
                 start: const_token.span.start,
-                end: inner_span.end,
+                end: self.node_span(inner)?.end,
             },
         })
     }
@@ -3661,7 +3600,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         bindings: &mut [Option<InlineConstBinding<'source>>; MAX_INLINE_CONST_BINDINGS],
         binding_count: &mut usize,
         depth: usize,
-    ) -> Result<(), ExpressionError> {
+    ) -> Result<Option<ExprId>, ExpressionError> {
         let let_token = self.take()?;
         if !self.allow_block_bindings {
             // Substitution can discard an unused initializer from the executable tree.
@@ -3680,6 +3619,12 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let Some(name) = name.and_then(Token::identifier) else {
             return Err(self.error(ExpressionErrorKind::ExpectedIdentifier, name));
         };
+        let wildcard = self.const_binding_value_types.is_some()
+            && self.inside_inline_const
+            && name.text == "_";
+        if wildcard && mutable {
+            return Err(self.error(ExpressionErrorKind::ExpectedIdentifier, Some(name)));
+        }
         if self
             .value_binding_conflicts
             .is_some_and(|conflicts| conflicts(name.text))
@@ -3694,14 +3639,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             .is_some_and(|token| token.kind == TokenKind::Colon)
         {
             self.take()?;
-            let ty = self.take()?;
-            let Some(ty) = ty.filter(|token| token.kind == TokenKind::Identifier) else {
-                return Err(self.error(ExpressionErrorKind::ExpectedInlineConstType, ty));
-            };
-            Some(ScalarType::from_name(ty.text).ok_or(ExpressionError {
-                kind: ExpressionErrorKind::UnsupportedInlineConstType,
-                span: ty.span,
-            })?)
+            Some(self.inline_const_annotation()?)
         } else {
             None
         };
@@ -3717,38 +3655,149 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         for (binding_name, replacement, _, _) in bindings[..*binding_count].iter().flatten().rev() {
             self.substitute_identifier(initializer, binding_name, *replacement, depth + 1)?;
         }
-        let mut replacement = self
-            .nodes
-            .get(initializer.index())
-            .and_then(Option::as_ref)
-            .map(|expression| expression.kind)
-            .ok_or(ExpressionError {
-                kind: ExpressionErrorKind::InvalidExpressionTree,
-                span: name.span,
-            })?;
-        if let Some(target) = annotation {
-            let operand = self.push(Expr {
-                kind: replacement,
-                span: self.node_span(initializer)?,
-            })?;
-            let ascribed = self.push(Expr {
-                kind: ExprKind::Ascribe { operand, target },
-                span: Span {
-                    start: name.span.start,
-                    end: self.node_span(initializer)?.end,
-                },
-            })?;
-            replacement = self.nodes[ascribed.index()]
-                .as_ref()
-                .ok_or(ExpressionError {
-                    kind: ExpressionErrorKind::InvalidExpressionTree,
-                    span: name.span,
+        let binding_type = annotation.or_else(|| {
+            if self.const_binding_value_types.is_some() && self.inside_inline_const && !wildcard {
+                self.known_inline_const_binding_type(initializer)
+            } else {
+                None
+            }
+        });
+        let (replacement, statement) =
+            self.inline_const_value(initializer, binding_type, name.span)?;
+        if wildcard {
+            *binding_count += 1;
+            let value = if annotation.is_some() {
+                statement.ok_or_else(|| {
+                    self.error(ExpressionErrorKind::UnsupportedInlineConstType, Some(name))
                 })?
-                .kind;
+            } else {
+                initializer
+            };
+            return Ok(Some(value));
         }
-        bindings[*binding_count] = Some((name.text, replacement, mutable, annotation));
+        bindings[*binding_count] = Some((name.text, replacement, mutable, binding_type));
         *binding_count += 1;
-        Ok(())
+        Ok(statement)
+    }
+
+    fn inline_const_annotation(&mut self) -> Result<ScalarType, ExpressionError> {
+        let first = self.take()?;
+        let Some(mut first) = first else {
+            return Err(self.error(ExpressionErrorKind::ExpectedInlineConstType, None));
+        };
+        let mut groups = 0usize;
+        while first.kind == TokenKind::OpenParen {
+            if groups == crate::parser::MAX_DELIMITER_DEPTH {
+                return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(first)));
+            }
+            groups += 1;
+            let inner = self.take()?;
+            let Some(inner) = inner else {
+                return Err(self.error(ExpressionErrorKind::ExpectedInlineConstType, None));
+            };
+            first = inner;
+        }
+        let (ty, span) = if let Some(resolve_type) = self.module_scalar_types {
+            let path = self.flat_type_ref(first)?;
+            (resolve_type(path.text), path.span)
+        } else {
+            if first.kind != TokenKind::Identifier {
+                return Err(self.error(ExpressionErrorKind::ExpectedInlineConstType, Some(first)));
+            }
+            (ScalarType::from_name(first.text), first.span)
+        };
+        for _ in 0..groups {
+            let close = self.take()?;
+            match close.map(|token| token.kind) {
+                Some(TokenKind::CloseParen) => {}
+                Some(TokenKind::Comma) => {
+                    return Err(self.error(ExpressionErrorKind::UnsupportedInlineConstType, close));
+                }
+                _ => return Err(self.error(ExpressionErrorKind::ExpectedInlineConstType, close)),
+            }
+        }
+        ty.ok_or(ExpressionError {
+            kind: ExpressionErrorKind::UnsupportedInlineConstType,
+            span,
+        })
+    }
+
+    fn known_inline_const_binding_type(&self, value: ExprId) -> Option<ScalarType> {
+        let mut pending = [value; MAX_EXPRESSION_DEPTH];
+        let mut count = 1usize;
+        for _ in 0..MAX_NODES {
+            count = count.checked_sub(1)?;
+            let expression = self.nodes.get(pending[count].index())?.as_ref()?;
+            let mut push = |operand| {
+                *pending.get_mut(count)? = operand;
+                count += 1;
+                Some(())
+            };
+            let known = match expression.kind {
+                ExprKind::Integer(literal) => literal
+                    .suffix
+                    .and_then(IntegerType::from_name)
+                    .map(ScalarType::Integer),
+                ExprKind::Bool(_) => Some(ScalarType::Bool),
+                ExprKind::ByteChar(_) => Some(ScalarType::Integer(IntegerType::U8)),
+                ExprKind::Identifier(_) | ExprKind::Call { .. } => self
+                    .const_binding_value_types
+                    .and_then(|resolve| resolve(&expression.kind)),
+                ExprKind::IntegerAssociatedConstant {
+                    integer_type,
+                    constant,
+                } => Some(ScalarType::Integer(constant.result_type(integer_type))),
+                ExprKind::TypeLayout { .. } => Some(ScalarType::Integer(IntegerType::Usize)),
+                ExprKind::Cast {
+                    target: CastType::Integer(ty),
+                    ..
+                } => Some(ScalarType::Integer(ty)),
+                ExprKind::Ascribe {
+                    target: target @ (ScalarType::Integer(_) | ScalarType::Bool),
+                    ..
+                } => Some(target),
+                ExprKind::Binary {
+                    operator:
+                        BinaryOperator::LogicalAnd
+                        | BinaryOperator::LogicalOr
+                        | BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::Less
+                        | BinaryOperator::LessEqual
+                        | BinaryOperator::Greater
+                        | BinaryOperator::GreaterEqual,
+                    ..
+                } => Some(ScalarType::Bool),
+                ExprKind::Unary {
+                    operator: UnaryOperator::Negate | UnaryOperator::Not,
+                    operand,
+                }
+                | ExprKind::InlineConst { operand }
+                | ExprKind::Binary {
+                    operator: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+                    left: operand,
+                    ..
+                } => {
+                    push(operand)?;
+                    None
+                }
+                ExprKind::Binary { left, right, .. }
+                | ExprKind::If {
+                    then_branch: left,
+                    else_branch: right,
+                    ..
+                } => {
+                    push(right)?;
+                    push(left)?;
+                    None
+                }
+                _ => None,
+            };
+            if known.is_some() {
+                return known;
+            }
+        }
+        None
     }
 
     fn inline_const_assignment(
@@ -3757,13 +3806,13 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         binding_count: usize,
         assignment_count: &mut usize,
         depth: usize,
-    ) -> Result<bool, ExpressionError> {
+    ) -> Result<Option<InlineConstAssignment>, ExpressionError> {
         let saved_lexer = self.lexer.clone();
         let saved_lookahead = self.lookahead;
         let Some(name) = self.take()?.and_then(Token::identifier) else {
             self.lexer = saved_lexer;
             self.lookahead = saved_lookahead;
-            return Ok(false);
+            return Ok(None);
         };
         let Some(binding_index) = bindings[..binding_count]
             .iter()
@@ -3771,7 +3820,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         else {
             self.lexer = saved_lexer;
             self.lookahead = saved_lookahead;
-            return Ok(false);
+            return Ok(None);
         };
         let operator = self.take()?;
         let Some(operator) = operator.filter(|token| {
@@ -3783,7 +3832,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }) else {
             self.lexer = saved_lexer;
             self.lookahead = saved_lookahead;
-            return Ok(false);
+            return Ok(None);
         };
         if *assignment_count == MAX_INLINE_CONST_ASSIGNMENTS {
             return Err(ExpressionError {
@@ -3810,17 +3859,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         for (binding_name, replacement, _, _) in bindings[..binding_count].iter().flatten().rev() {
             self.substitute_identifier(value, binding_name, *replacement, depth + 1)?;
         }
-        let value_kind = self
-            .nodes
-            .get(value.index())
-            .and_then(Option::as_ref)
-            .map(|expression| expression.kind)
-            .ok_or(ExpressionError {
-                kind: ExpressionErrorKind::InvalidExpressionTree,
-                span: name.span,
-            })?;
-        let mut replacement = if operator.text == "=" {
-            value_kind
+        let assigned = if operator.text == "=" {
+            value
         } else {
             let binary_operator = match operator.text {
                 "+=" => BinaryOperator::Add,
@@ -3845,7 +3885,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 span: name.span,
             })?;
             let value_span = self.node_span(value)?;
-            let updated = self.push(Expr {
+            self.push(Expr {
                 kind: ExprKind::Binary {
                     operator: binary_operator,
                     left: previous,
@@ -3855,38 +3895,42 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                     start: name.span.start,
                     end: value_span.end,
                 },
-            })?;
-            self.nodes[updated.index()]
-                .as_ref()
-                .map(|expression| expression.kind)
-                .ok_or(ExpressionError {
-                    kind: ExpressionErrorKind::InvalidExpressionTree,
-                    span: name.span,
-                })?
+            })?
         };
-        if let Some(target) = annotation {
-            let operand = self.push(Expr {
-                kind: replacement,
-                span: self.node_span(value)?,
-            })?;
+        let (replacement, statement) = self.inline_const_value(assigned, annotation, name.span)?;
+        bindings[binding_index] = Some((name.text, replacement, mutable, annotation));
+        *assignment_count += 1;
+        Ok(Some(InlineConstAssignment { statement }))
+    }
+
+    fn inline_const_value(
+        &mut self,
+        value: ExprId,
+        annotation: Option<ScalarType>,
+        name: Span,
+    ) -> Result<(ExprKind<'source>, Option<ExprId>), ExpressionError> {
+        let (value, statement) = if let Some(target) = annotation {
             let ascribed = self.push(Expr {
-                kind: ExprKind::Ascribe { operand, target },
+                kind: ExprKind::Ascribe { operand: value, target },
                 span: Span {
-                    start: name.span.start,
+                    start: name.start,
                     end: self.node_span(value)?.end,
                 },
             })?;
-            replacement = self.nodes[ascribed.index()]
-                .as_ref()
-                .ok_or(ExpressionError {
-                    kind: ExpressionErrorKind::InvalidExpressionTree,
-                    span: name.span,
-                })?
-                .kind;
-        }
-        bindings[binding_index] = Some((name.text, replacement, mutable, annotation));
-        *assignment_count += 1;
-        Ok(true)
+            let retain = self.const_binding_value_types.is_some()
+                && matches!(target, ScalarType::Integer(_) | ScalarType::Bool);
+            (ascribed, retain.then_some(ascribed))
+        } else {
+            (value, None)
+        };
+        let replacement = self.nodes[value.index()]
+            .as_ref()
+            .ok_or(ExpressionError {
+                kind: ExpressionErrorKind::InvalidExpressionTree,
+                span: name,
+            })?
+            .kind;
+        Ok((replacement, statement))
     }
 
     fn substitute_identifier(
@@ -5179,8 +5223,16 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             [None; MAX_INLINE_CONST_BINDINGS];
         let mut binding_count = 0usize;
         let mut assignment_count = 0usize;
-        let mut statements = [None; MAX_INLINE_CONST_EXPRESSION_STATEMENTS];
+        const MAX_STATEMENTS: usize = MAX_INLINE_CONST_BINDINGS
+            + MAX_INLINE_CONST_ASSIGNMENTS
+            + MAX_INLINE_CONST_EXPRESSION_STATEMENTS;
+        let mut statements = [None; MAX_STATEMENTS];
         let mut statement_count = 0usize;
+        let mut expression_statement_count = 0usize;
+        let mut retain = |expression| {
+            statements[statement_count] = Some(expression);
+            statement_count += 1;
+        };
         let tail = loop {
             if let Some(close) = self
                 .peek()?
@@ -5195,15 +5247,22 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 })?;
             }
             if self.peek()?.is_some_and(|token| token.text == "let") {
-                self.inline_const_binding(&mut bindings, &mut binding_count, depth + 1)?;
+                if let Some(statement) =
+                    self.inline_const_binding(&mut bindings, &mut binding_count, depth + 1)?
+                {
+                    retain(statement);
+                }
                 continue;
             }
-            if self.inline_const_assignment(
+            if let Some(assignment) = self.inline_const_assignment(
                 &mut bindings,
                 binding_count,
                 &mut assignment_count,
                 depth + 1,
             )? {
+                if let Some(statement) = assignment.statement {
+                    retain(statement);
+                }
                 continue;
             }
             let expression = self.expression(0, depth + 1)?;
@@ -5215,14 +5274,14 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 .is_some_and(|token| token.kind == TokenKind::Semicolon)
             {
                 let semicolon = self.take()?;
-                if statement_count == MAX_INLINE_CONST_EXPRESSION_STATEMENTS {
+                if expression_statement_count == MAX_INLINE_CONST_EXPRESSION_STATEMENTS {
                     return Err(self.error(
                         ExpressionErrorKind::TooManyInlineConstExpressionStatements,
                         semicolon,
                     ));
                 }
-                statements[statement_count] = Some(expression);
-                statement_count += 1;
+                retain(expression);
+                expression_statement_count += 1;
             } else {
                 break expression;
             }
@@ -7195,17 +7254,21 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             } else if let Some(integer_type) = IntegerType::from_name(first.text) {
                 (CastType::Integer(integer_type), first.span.end)
             } else if first.kind == TokenKind::Identifier
-                || (matches!(first.kind, TokenKind::RawIdentifier | TokenKind::PathSeparator)
-                    && self.integer_cast_types.is_some())
+                || (matches!(
+                    first.kind,
+                    TokenKind::RawIdentifier | TokenKind::PathSeparator
+                ) && self.module_scalar_types.is_some())
             {
-                let Some(resolve_type) = self.integer_cast_types else {
+                let Some(resolve_type) = self.module_scalar_types else {
                     return Err(self.error(ExpressionErrorKind::UnsupportedCastType, Some(first)));
                 };
                 let ty = self.flat_type_ref(first)?;
-                let integer_type = resolve_type(ty.text).ok_or(ExpressionError {
-                    kind: ExpressionErrorKind::UnsupportedCastType,
-                    span: ty.span,
-                })?;
+                let Some(ScalarType::Integer(integer_type)) = resolve_type(ty.text) else {
+                    return Err(ExpressionError {
+                        kind: ExpressionErrorKind::UnsupportedCastType,
+                        span: ty.span,
+                    });
+                };
                 (CastType::Integer(integer_type), ty.span.end)
             } else if first.text == "*" {
                 let qualifier = self.take()?;

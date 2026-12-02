@@ -682,9 +682,12 @@ The compiler checks operand types before evaluating short-circuit logic.
 An inline `const { expression }` block can contain a supported closed
 discriminant expression. The evaluator bounds the expression to 16 nodes
 and checks intermediate arithmetic in the inferred integer types.
-Computed isize and usize discriminants use 64-bit arithmetic and require
-a 64-bit target. This includes the implicit isize type in native and C
-enums. Literal discriminants continue to check the selected pointer width.
+Computed discriminants that use isize or usize as the result or an
+operand type require a 64-bit target. They use checked 64-bit pointer
+width, including the implicit isize result in native and C enums. The
+width requirement also applies to fixed-width results derived from
+pointer-sized primitive constants or casts. Literal discriminants continue
+to check the selected pointer width.
 Constant initializers and const helpers can cast a computed unsigned
 integer to a signed type after checked arithmetic in its source width.
 Constant initializers and ordinary native expressions use the same value
@@ -3295,6 +3298,38 @@ operations on two Boolean operands also retain the type. Negating these
 values produces a Boolean result suitable for conditions, comparisons, and
 integer casts. The expression evaluator uses the existing constant resolver
 to identify Boolean declarations and calls through nested expressions.
+
+Inline const blocks in module constants can evaluate standalone integer
+or Boolean expression statements, unit, and character literals before
+an integer or Boolean result. Each statement runs in order. Discarded
+integer expressions keep their inferred type, with i32 fallback for
+unsuffixed arithmetic. Checked overflow and division by zero reject a
+statement that executes. Literal ranges are checked in their inferred
+integer types even in unexecuted branches. Logical short-circuiting and
+conditional branch selection remain lazy. Inline const bindings with
+explicit integer or Boolean annotations check their initializers in
+the declared type. Assignments and compound assignments check that same
+type. The block evaluates each annotated initializer and assignment in
+order, including values later overwritten or left unused. A wildcard
+pattern evaluates its scalar initializer and introduces no local name.
+Integer and Boolean binding annotations can use local aliases,
+imported primitives and `self::` or `crate::` paths. Explicit
+`core::primitive` paths follow the same namespace checks as other
+module type references. Parentheses around one scalar type preserve its
+type identity. A comma introduces tuple syntax. Unannotated bindings in
+inline const blocks
+retain the known integer or Boolean type of a suffixed literal, byte
+literal, Boolean literal, integer cast, or primitive integer constant.
+That type applies to later assignments, and the evaluator checks each
+initializer and assignment in order. A known scalar type also flows
+through compatible arithmetic operands and conditional arms. Shift
+results follow the left operand. Comparisons and logical expressions
+have Boolean results. Module constants and supported const helper calls
+supply their declared scalar types to local binding inference. This
+includes imported constant names and aliased return types. Discarded or
+overwritten call results still undergo the supported const call checks.
+Supported size, alignment, and field-offset queries give their local
+bindings the target's `usize` type.
 
 ### Const helpers under the public compiler stack budget
 

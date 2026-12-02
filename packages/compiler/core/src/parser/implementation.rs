@@ -2628,7 +2628,7 @@ impl EnumVariantForm {
 struct ParsedEnumVariant<'source> {
     name: Token<'source>,
     value: u128,
-    computed_discriminant: bool,
+    uses_pointer_width: bool,
     form: EnumVariantForm,
     payload_layout: Option<HostedEnumLayout>,
     explicit_discriminant: Option<Token<'source>>,
@@ -2734,7 +2734,7 @@ impl EnumDeclaration<'_> {
             | EnumRepresentation::Transparent
             | EnumRepresentation::Native { .. } => crate::IntegerType::Isize,
         };
-        // Replay the declaration parser's width for target-independent discriminants.
+        // Replay the declaration's evaluation width. Semantic analysis checks the target.
         let bits = representation.bits(64)?;
         let zero = if representation.is_signed() { 1u128 << (bits - 1) } else { 0 };
         let maximum = u128::MAX >> (128 - bits);
@@ -7937,7 +7937,6 @@ impl<'source> Parser<'source> {
         use crate::expression::IntegerAssociatedConstant;
         use crate::{CastType, ExprKind, IntegerType, UnaryOperator};
 
-        let pointer_sized = matches!(representation, IntegerType::Isize | IntegerType::Usize);
         let (text, span) = self.initializer_until(
             &[TokenKind::Comma, TokenKind::CloseBrace],
             ParseErrorKind::ExpectedEnumVariantSeparator,
@@ -7965,37 +7964,33 @@ impl<'source> Parser<'source> {
             .without_block_bindings()
             .parse()
             .map_err(|error| invalid(error.span))?;
+        let mut uses_pointer_width =
+            matches!(representation, IntegerType::Isize | IntegerType::Usize);
         for node in expression.nodes().iter().flatten() {
-            let supported = match node.kind {
-                ExprKind::Integer(literal) => {
-                    pointer_sized || !matches!(literal.suffix, Some("isize" | "usize"))
-                }
-                ExprKind::Bool(_) | ExprKind::Char(_) | ExprKind::ByteChar(_) => true,
+            uses_pointer_width |= match node.kind {
+                ExprKind::Integer(literal) => matches!(literal.suffix, Some("isize" | "usize")),
                 ExprKind::IntegerAssociatedConstant {
                     integer_type,
-                    constant,
-                } => {
-                    (pointer_sized
-                        || !matches!(integer_type, IntegerType::Isize | IntegerType::Usize))
-                        && matches!(
-                            constant,
-                            IntegerAssociatedConstant::Minimum
-                                | IntegerAssociatedConstant::Maximum
-                                | IntegerAssociatedConstant::Bits
-                        )
+                    constant:
+                        IntegerAssociatedConstant::Minimum
+                        | IntegerAssociatedConstant::Maximum
+                        | IntegerAssociatedConstant::Bits,
                 }
-                ExprKind::Unary { operator: UnaryOperator::Negate | UnaryOperator::Not, .. }
-                | ExprKind::Binary { .. }
-                | ExprKind::InlineConst { .. } => true,
-                ExprKind::Cast {
-                    target: CastType::Integer(target),
+                | ExprKind::Cast {
+                    target: CastType::Integer(integer_type),
                     ..
-                } => pointer_sized || !matches!(target, IntegerType::Isize | IntegerType::Usize),
-                _ => false,
+                } => matches!(integer_type, IntegerType::Isize | IntegerType::Usize),
+                ExprKind::Bool(_)
+                | ExprKind::Char(_)
+                | ExprKind::ByteChar(_)
+                | ExprKind::Unary {
+                    operator: UnaryOperator::Negate | UnaryOperator::Not,
+                    ..
+                }
+                | ExprKind::Binary { .. }
+                | ExprKind::InlineConst { .. } => false,
+                _ => return Err(invalid(node.span)),
             };
-            if !supported {
-                return Err(invalid(node.span));
-            }
         }
         let invalid_result = ParseError {
             kind: ParseErrorKind::InvalidEnumDiscriminantExpression,
@@ -8006,7 +8001,7 @@ impl<'source> Parser<'source> {
         // The sign bit maps a signed integer's representation to the ordered discriminant.
         let value = bits ^ zero;
         (value <= maximum)
-            .then_some((value, true))
+            .then_some((value, uses_pointer_width))
             .ok_or(invalid_result)
     }
 
@@ -8142,7 +8137,7 @@ impl<'source> Parser<'source> {
             }
         }
         let explicit_discriminant = self.take_text("=")?;
-        let (value, computed_discriminant) = if explicit_discriminant.is_some() {
+        let (value, uses_pointer_width) = if explicit_discriminant.is_some() {
             self.enum_discriminant(representation, zero, maximum)?
         } else if let Some(previous) = previous {
             let value = previous
@@ -8158,7 +8153,7 @@ impl<'source> Parser<'source> {
         Ok(ParsedEnumVariant {
             name: variant,
             value,
-            computed_discriminant,
+            uses_pointer_width,
             form,
             payload_layout,
             explicit_discriminant,
@@ -8235,7 +8230,7 @@ impl<'source> Parser<'source> {
             let ParsedEnumVariant {
                 name: variant,
                 value,
-                computed_discriminant,
+                uses_pointer_width,
                 form,
                 payload_layout,
                 explicit_discriminant,
@@ -8295,16 +8290,16 @@ impl<'source> Parser<'source> {
             discriminants[count] = value;
             count += 1;
             previous = Some(value);
-            if pointer_sized {
-                // For a negative value, the sign bit supplies one extra negative value.
-                let magnitude = if value < zero {
-                    zero - value - 1
-                } else {
-                    value - zero
-                };
-                let required = if computed_discriminant {
+            if pointer_sized || uses_pointer_width {
+                let required = if uses_pointer_width {
                     crate::TargetLayout::X86_64.pointer_bits()
                 } else {
+                    // For a negative value, the sign bit supplies one extra negative value.
+                    let magnitude = if value < zero {
+                        zero - value - 1
+                    } else {
+                        value - zero
+                    };
                     (u128::BITS - magnitude.leading_zeros()) as u8 + u8::from(signed)
                 };
                 if pointer_width_requirement.is_none_or(|(width, _)| required > width) {
