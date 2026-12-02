@@ -15,7 +15,7 @@ pub mod transfer;
 
 pub use mrml_interface_gui_surface_v1::SurfaceFormat;
 pub use mrml_kernel::Color;
-use mrml_kernel::{FramebufferError, FramebufferLayout, FramebufferSurface, PixelFormat};
+use mrml_kernel::{FramebufferError, FramebufferLayout, PixelFormat};
 
 /// Reference implementation ceilings per operation, independent of caller quotas.
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -120,26 +120,34 @@ impl<'a> ImageMut<'a> {
         Ok(count)
     }
 
-    /// The shared renderer preflights the full rectangle before writing.
-    /// Its private RGBX result becomes opaque sRGB only inside that rectangle.
+    /// Validate the whole rectangle before writing its opaque pixels. The layout
+    /// and exact backing length were checked when the private image was bound.
     pub fn replace_opaque(&mut self, rect: Rect, color: Color) -> Result<(), Error> {
-        FramebufferSurface::from_layout(self.layout, self.bytes)
-            .and_then(|mut surface| {
-                surface.fill_rectangle(rect.x, rect.y, rect.width, rect.height, color)
-            })
-            .map_err(Error::Raster)?;
-        let stride = self.layout.stride() as usize * 4;
-        let start = rect.x as usize * 4;
-        let end = start + rect.width as usize * 4;
-        for row in self
-            .bytes
-            .chunks_exact_mut(stride)
-            .skip(rect.y as usize)
-            .take(rect.height as usize)
+        let right = rect
+            .x
+            .checked_add(rect.width)
+            .ok_or(Error::Raster(FramebufferError::Overflow))?;
+        let bottom = rect
+            .y
+            .checked_add(rect.height)
+            .ok_or(Error::Raster(FramebufferError::Overflow))?;
+        if rect.width == 0
+            || rect.height == 0
+            || right > self.layout.width()
+            || bottom > self.layout.height()
         {
-            for pixel in row[start..end].chunks_exact_mut(4) {
-                pixel[3] = 255;
-            }
+            return Err(Error::Raster(FramebufferError::OutOfBounds));
+        }
+        let pixel = match self.layout.format() {
+            PixelFormat::RedGreenBlueReserved => [color.red, color.green, color.blue, 255],
+            PixelFormat::BlueGreenRedReserved => [color.blue, color.green, color.red, 255],
+        };
+        let stride = self.layout.stride() as usize;
+        let (pixels, _) = self.bytes.as_chunks_mut::<4>();
+        for row in
+            pixels[rect.y as usize * stride..bottom as usize * stride].chunks_exact_mut(stride)
+        {
+            row[rect.x as usize..right as usize].fill(pixel);
         }
         Ok(())
     }
