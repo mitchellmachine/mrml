@@ -834,3 +834,6 @@ mod tests {
         assert!(elapsed / (CROSS_CORE_ITERATIONS as u128) < 1_000_000);
     }
 }
+
+#[cfg(test)]
+mod balance_scan;

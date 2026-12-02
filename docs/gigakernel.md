@@ -1083,6 +1083,8 @@ is preserved at the last revision before this rewrite. Use it for prior
 probe commands, exact traces, and earlier measurements. A dated result is
 evidence for its test configuration, not a claim about today's build.
 
+- 2026-12-02: [Hosted periodic scheduler balance measurements](platform/PERIODIC_BALANCE_HOSTED.md). The shortcut preserves target selection and tie rotation. Guest timing, wakeups and VM exits were not measured.
+
 ### Native KVM read-only registration control
 
 On Arch, run the following with disposable signed inputs and their independently
