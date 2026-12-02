@@ -1,7 +1,4 @@
-use crate::{
-    FILESYSTEM_BLOCK_ASSOCIATION_HANDOFF_BYTES, FilesystemBlockAssociation,
-    FilesystemBlockAssociationHandoff,
-};
+use crate::{FILESYSTEM_BLOCK_ASSOCIATION_HANDOFF_BYTES, FilesystemBlockAssociation};
 use mrml_interface_storage_filesystem_v3::{FilesystemProviderReady, ProtocolError};
 use mrml_kernel::arch::x86_64::TrapDisposition;
 use mrml_kernel::{
@@ -34,43 +31,41 @@ use mrml_kernel::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FilesystemProviderLaunchReceipt<I> {
-    provider_object: ObjectId,
-    filesystem_module_object: ObjectId,
-    block_endpoint_object: ObjectId,
-    association_generation: u64,
-    filesystem_provider_generation: u64,
-    block_provider_generation: u64,
-    system_generation: u64,
+    association: FilesystemBlockAssociation,
     instance: I,
 }
 
 impl<I> FilesystemProviderLaunchReceipt<I> {
     pub const fn provider_object(&self) -> ObjectId {
-        self.provider_object
+        self.association.filesystem_binding.provider_object
     }
 
     pub const fn filesystem_module_object(&self) -> ObjectId {
-        self.filesystem_module_object
+        self.association.filesystem_binding.module_object
     }
 
     pub const fn block_endpoint_object(&self) -> ObjectId {
-        self.block_endpoint_object
+        self.association.block_binding.endpoint_object
     }
 
     pub const fn association_generation(&self) -> u64 {
-        self.association_generation
+        self.association.association_generation
     }
 
     pub const fn filesystem_provider_generation(&self) -> u64 {
-        self.filesystem_provider_generation
+        self.association.filesystem_binding.provider_generation
     }
 
     pub const fn block_provider_generation(&self) -> u64 {
-        self.block_provider_generation
+        self.association.block_binding.provider_generation
     }
 
     pub const fn system_generation(&self) -> u64 {
-        self.system_generation
+        self.association.filesystem_binding.system_generation
+    }
+
+    pub const fn association(&self) -> FilesystemBlockAssociation {
+        self.association
     }
 
     pub const fn instance(&self) -> &I {
@@ -304,7 +299,7 @@ pub fn accept_native_filesystem_provider_ready(
     active: ActiveNativeFilesystemProvider,
     received: ReceivedMessage,
 ) -> Result<ReadyNativeFilesystemProvider, NativeFilesystemProviderReadyFailure> {
-    let result = validate_native_filesystem_provider_ready(
+    let result = validate_filesystem_provider_ready(
         active.receipt(),
         active.task(),
         received.sender(),
@@ -323,7 +318,7 @@ pub fn accept_native_filesystem_provider_ready(
     }
 }
 
-fn validate_native_filesystem_provider_ready<I>(
+pub(crate) fn validate_filesystem_provider_ready<I>(
     receipt: &FilesystemProviderLaunchReceipt<I>,
     expected_task: TaskId,
     sender: TaskId,
@@ -337,22 +332,22 @@ fn validate_native_filesystem_provider_ready<I>(
         .map_err(|_| NativeFilesystemProviderReadyError::TransferredCapabilities)?;
     let ready = FilesystemProviderReady::decode(message.payload())
         .map_err(NativeFilesystemProviderReadyError::Protocol)?;
-    if ready.module_object() != receipt.filesystem_module_object.0 {
+    if ready.module_object() != receipt.filesystem_module_object().0 {
         return Err(NativeFilesystemProviderReadyError::WrongFilesystemModule);
     }
-    if ready.provider_generation() != receipt.filesystem_provider_generation {
+    if ready.provider_generation() != receipt.filesystem_provider_generation() {
         return Err(NativeFilesystemProviderReadyError::WrongFilesystemProviderGeneration);
     }
-    if ready.block_provider_generation() != receipt.block_provider_generation {
+    if ready.block_provider_generation() != receipt.block_provider_generation() {
         return Err(NativeFilesystemProviderReadyError::WrongBlockProviderGeneration);
     }
-    if ready.system_generation() != receipt.system_generation {
+    if ready.system_generation() != receipt.system_generation() {
         return Err(NativeFilesystemProviderReadyError::WrongSystemGeneration);
     }
-    if ready.association_generation() != receipt.association_generation {
+    if ready.association_generation() != receipt.association_generation() {
         return Err(NativeFilesystemProviderReadyError::WrongAssociationGeneration);
     }
-    if ready.block_endpoint_object() != receipt.block_endpoint_object.0 {
+    if ready.block_endpoint_object() != receipt.block_endpoint_object().0 {
         return Err(NativeFilesystemProviderReadyError::WrongBlockEndpoint);
     }
     Ok(())
@@ -429,7 +424,7 @@ pub fn activate_native_filesystem_provider<
     // kernel validates both the pending task and runtime before publication.
     match unsafe {
         supervisor.register_and_activate_constructed(
-            receipt.provider_object,
+            receipt.provider_object(),
             task,
             restart_policy,
             runtime,
@@ -735,6 +730,7 @@ pub enum NativeFilesystemProviderRestartError {
     WrongFilesystemProviderGeneration,
     WrongBlockProviderGeneration,
     WrongSystemGeneration,
+    WrongBackingAssociation,
     Service(ServiceError),
 }
 
@@ -742,20 +738,23 @@ fn validate_native_filesystem_provider_restart_association<I, J>(
     retired: &FilesystemProviderLaunchReceipt<I>,
     candidate: &FilesystemProviderLaunchReceipt<J>,
 ) -> Result<(), NativeFilesystemProviderRestartError> {
-    if candidate.provider_object != retired.provider_object {
+    if candidate.provider_object() != retired.provider_object() {
         return Err(NativeFilesystemProviderRestartError::WrongProviderObject);
     }
-    if candidate.association_generation != retired.association_generation {
+    if candidate.association_generation() != retired.association_generation() {
         return Err(NativeFilesystemProviderRestartError::WrongAssociationGeneration);
     }
-    if candidate.filesystem_provider_generation != retired.filesystem_provider_generation {
+    if candidate.filesystem_provider_generation() != retired.filesystem_provider_generation() {
         return Err(NativeFilesystemProviderRestartError::WrongFilesystemProviderGeneration);
     }
-    if candidate.block_provider_generation != retired.block_provider_generation {
+    if candidate.block_provider_generation() != retired.block_provider_generation() {
         return Err(NativeFilesystemProviderRestartError::WrongBlockProviderGeneration);
     }
-    if candidate.system_generation != retired.system_generation {
+    if candidate.system_generation() != retired.system_generation() {
         return Err(NativeFilesystemProviderRestartError::WrongSystemGeneration);
+    }
+    if candidate.association != retired.association {
+        return Err(NativeFilesystemProviderRestartError::WrongBackingAssociation);
     }
     Ok(())
 }
@@ -836,7 +835,7 @@ pub fn restart_and_activate_native_filesystem_provider<
         let binding = unsafe {
             supervisor.restart_and_activate_constructed(
                 stopped.service,
-                candidate.provider_object,
+                candidate.provider_object(),
                 task,
                 runtime,
                 now,
@@ -1912,8 +1911,7 @@ pub fn launch_native_filesystem_provider<const TASKS: usize, const CAPABILITIES:
     )
     .map_err(NativeFilesystemProviderLaunchError::Construction)?;
     Ok(receipt(
-        association.filesystem_binding.provider_object,
-        association.handoff(),
+        association,
         NativeFilesystemProviderInstance::Active(active),
     ))
 }
@@ -1993,6 +1991,10 @@ impl<I, E> FilesystemProviderTeardownError<I, E> {
 /// must revoke and erase every partial projection and domain. A successful
 /// return must be the exact live instance or cleanup owner for those resources;
 /// the caller retains it in the launch receipt until supervised teardown.
+/// When returning a `SupervisedMountEndpoint`, retain the requesting Storage
+/// coordinator's selected parent, its actual route, the launched provider's
+/// route, and their original registries and task runtime. Install both signal
+/// handles on the same dedicated bidirectional endpoint.
 pub unsafe trait FilesystemProviderLaunchBackend {
     type Error;
     type Instance;
@@ -2062,27 +2064,16 @@ pub fn launch_filesystem_provider<B: FilesystemProviderLaunchBackend, const CAPA
         .map_err(FilesystemProviderLaunchError::Backend);
     encoded.fill(0);
     Ok(receipt(
-        association.filesystem_binding.provider_object,
-        handoff,
+        association,
         launched?,
     ))
 }
 
 fn receipt<I>(
-    provider_object: ObjectId,
-    handoff: FilesystemBlockAssociationHandoff,
+    association: FilesystemBlockAssociation,
     instance: I,
 ) -> FilesystemProviderLaunchReceipt<I> {
-    FilesystemProviderLaunchReceipt {
-        provider_object,
-        filesystem_module_object: ObjectId(handoff.filesystem_module_object()),
-        block_endpoint_object: ObjectId(handoff.block_endpoint_object()),
-        association_generation: handoff.association_generation(),
-        filesystem_provider_generation: handoff.filesystem_provider_generation(),
-        block_provider_generation: handoff.block_provider_generation(),
-        system_generation: handoff.system_generation(),
-        instance,
-    }
+    FilesystemProviderLaunchReceipt { association, instance }
 }
 
 pub fn teardown_filesystem_provider<B: FilesystemProviderTeardownBackend>(
@@ -2151,7 +2142,7 @@ unsafe impl<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{StorageModuleBinding, StorageModuleClass};
+    use crate::{FilesystemBlockAssociationHandoff, StorageModuleBinding, StorageModuleClass};
     use mrml_interface_storage_block_provider_v1::OpaqueHandle as BlockOpaqueHandle;
     use mrml_interface_storage_filesystem_v3::OpaqueHandle as FilesystemOpaqueHandle;
     use mrml_kernel::ObjectId;
@@ -2482,6 +2473,7 @@ mod tests {
             FilesystemBlockAssociationHandoff::decode(&backend.observed),
             Ok(association.handoff())
         );
+        assert_eq!(receipt.association(), association);
         assert_eq!(receipt.association_generation(), 12);
         assert_eq!(receipt.filesystem_module_object(), ObjectId(41));
         assert_eq!(receipt.block_endpoint_object(), ObjectId(21));
@@ -2495,20 +2487,16 @@ mod tests {
     #[test]
     fn native_ready_admission_exact_matches_sender_receipt_and_zero_authority() {
         let association = association();
-        let receipt = receipt(
-            association.filesystem_binding.provider_object,
-            association.handoff(),
-            0_u8,
-        );
+        let receipt = receipt(association, 0_u8);
         let expected = TaskId::from_token((2_u64 << 32) | 3);
         let ready = FilesystemProviderReady::new(41, 5, 7, 9, 12, 21).unwrap();
         let message = mrml_kernel::Message::new(&ready.encode(), &[]).unwrap();
         assert_eq!(
-            validate_native_filesystem_provider_ready(&receipt, expected, expected, &message),
+            validate_filesystem_provider_ready(&receipt, expected, expected, &message),
             Ok(())
         );
         assert_eq!(
-            validate_native_filesystem_provider_ready(
+            validate_filesystem_provider_ready(
                 &receipt,
                 expected,
                 TaskId::from_token((3_u64 << 32) | 3),
@@ -2519,7 +2507,7 @@ mod tests {
         let authority = Capability::from_token((4_u64 << 32) | 5);
         let with_authority = mrml_kernel::Message::new(&ready.encode(), &[authority]).unwrap();
         assert_eq!(
-            validate_native_filesystem_provider_ready(
+            validate_filesystem_provider_ready(
                 &receipt,
                 expected,
                 expected,
@@ -2529,7 +2517,7 @@ mod tests {
         );
         let malformed = mrml_kernel::Message::new(&ready.encode()[..103], &[]).unwrap();
         assert_eq!(
-            validate_native_filesystem_provider_ready(&receipt, expected, expected, &malformed),
+            validate_filesystem_provider_ready(&receipt, expected, expected, &malformed),
             Err(NativeFilesystemProviderReadyError::Protocol(
                 ProtocolError::InvalidResponse
             ))
@@ -2563,7 +2551,7 @@ mod tests {
         for (substituted, expected_error) in substitutions {
             let substituted = mrml_kernel::Message::new(&substituted.encode(), &[]).unwrap();
             assert_eq!(
-                validate_native_filesystem_provider_ready(
+                validate_filesystem_provider_ready(
                     &receipt,
                     expected,
                     expected,
@@ -2613,23 +2601,16 @@ mod tests {
     #[test]
     fn restart_association_rejects_every_identity_and_generation_substitution() {
         let association = association();
-        let retired = receipt(
-            association.filesystem_binding.provider_object,
-            association.handoff(),
-            1_u8,
-        );
-        let exact = receipt(
-            association.filesystem_binding.provider_object,
-            association.handoff(),
-            2_u16,
-        );
+        let retired = receipt(association, 1_u8);
+        let exact = receipt(association, 2_u16);
         assert_eq!(
             validate_native_filesystem_provider_restart_association(&retired, &exact),
             Ok(())
         );
 
-        let candidate = |provider_object, candidate: FilesystemBlockAssociation| {
-            receipt(provider_object, candidate.handoff(), 3_u32)
+        let candidate = |provider_object, mut candidate: FilesystemBlockAssociation| {
+            candidate.filesystem_binding.provider_object = provider_object;
+            receipt(candidate, 3_u32)
         };
         assert_eq!(
             validate_native_filesystem_provider_restart_association(
@@ -2638,6 +2619,18 @@ mod tests {
             ),
             Err(NativeFilesystemProviderRestartError::WrongProviderObject)
         );
+        let mut other_volume = association;
+        other_volume.volume = FilesystemOpaqueHandle::new(2, 7).unwrap();
+        let mut other_session = association;
+        other_session.block_session = BlockOpaqueHandle::new(8, 11).unwrap();
+        let mut other_route = association;
+        other_route.filesystem_binding.endpoint_object = ObjectId(45);
+        for changed in [other_volume, other_session, other_route] {
+            assert_eq!(
+                validate_native_filesystem_provider_restart_association(&retired, &receipt(changed, 3)),
+                Err(NativeFilesystemProviderRestartError::WrongBackingAssociation)
+            );
+        }
         let mut substituted = association;
         substituted.association_generation += 1;
         assert_eq!(
@@ -3699,11 +3692,7 @@ mod tests {
             observed: [0; FILESYSTEM_BLOCK_ASSOCIATION_HANDOFF_BYTES],
         };
         let association = association();
-        let receipt = receipt(
-            association.filesystem_binding.provider_object,
-            association.handoff(),
-            40,
-        );
+        let receipt = receipt(association, 40);
         let failure = teardown_filesystem_provider(receipt, &mut backend).unwrap_err();
         assert_eq!(backend.teardown_calls, 1);
         assert_eq!(*failure.receipt().instance(), 41);

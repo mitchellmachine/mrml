@@ -14,12 +14,12 @@ pub const FILESYSTEM_BLOCK_ASSOCIATION_HANDOFF_BYTES: usize =
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FilesystemBlockAssociation {
-    pub filesystem_binding: StorageModuleBinding,
-    pub block_binding: StorageModuleBinding,
-    pub volume: FilesystemOpaqueHandle,
-    pub block_session: BlockOpaqueHandle,
-    pub logical_block_bytes: u32,
-    pub association_generation: u64,
+    pub(crate) filesystem_binding: StorageModuleBinding,
+    pub(crate) block_binding: StorageModuleBinding,
+    pub(crate) volume: FilesystemOpaqueHandle,
+    pub(crate) block_session: BlockOpaqueHandle,
+    pub(crate) logical_block_bytes: u32,
+    pub(crate) association_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,6 +40,30 @@ pub enum FilesystemBlockAssociationHandoffError {
 }
 
 impl FilesystemBlockAssociation {
+    pub const fn filesystem_binding(self) -> StorageModuleBinding {
+        self.filesystem_binding
+    }
+
+    pub const fn block_binding(self) -> StorageModuleBinding {
+        self.block_binding
+    }
+
+    pub const fn volume(self) -> FilesystemOpaqueHandle {
+        self.volume
+    }
+
+    pub const fn block_session(self) -> BlockOpaqueHandle {
+        self.block_session
+    }
+
+    pub const fn logical_block_bytes(self) -> u32 {
+        self.logical_block_bytes
+    }
+
+    pub const fn association_generation(self) -> u64 {
+        self.association_generation
+    }
+
     pub fn handoff(self) -> FilesystemBlockAssociationHandoff {
         let dependency = BlockProviderDependencyHandoff::new(
             self.association_generation,
@@ -249,6 +273,15 @@ impl<const N: usize> StorageModuleRegistry<N> {
             .flatten()
             .copied()
             .find(|state| state.module_object() == module_object)
+    }
+
+    #[cfg(any(test, not(target_os = "uefi")))]
+    pub(crate) fn association_is_active(&self, association: FilesystemBlockAssociation) -> bool {
+        [association.filesystem_binding, association.block_binding]
+            .iter()
+            .all(|binding| {
+                self.state(binding.module_object) == Some(StorageModuleState::Active(*binding))
+            })
     }
 
     #[cfg(test)]
@@ -1366,7 +1399,7 @@ mod tests {
 
     #[test]
     fn exact_active_modules_create_one_generation_bound_filesystem_block_association() {
-        let (registry, capabilities, handles) = association_fixture(9);
+        let (mut registry, capabilities, handles) = association_fixture(9);
         let volume = FilesystemOpaqueHandle::new(2, 6).unwrap();
         let session = BlockOpaqueHandle::new(8, 10).unwrap();
         let association = unsafe {
@@ -1402,6 +1435,32 @@ mod tests {
         assert_eq!(handoff.filesystem_provider_generation(), 5);
         assert_eq!(handoff.block_provider_generation(), 7);
         assert_eq!(handoff.system_generation(), 9);
+        assert!(registry.association_is_active(association));
+
+        let old = association.filesystem_binding();
+        let successor = StorageModuleBinding {
+            binding_generation: old.binding_generation + 1,
+            provider_generation: old.provider_generation + 1,
+            ..old
+        };
+        let mut backend = Backend {
+            cleanup: true,
+            launch: true,
+            calls: [0; 2],
+        };
+        registry
+            .replace(
+                &capabilities,
+                handles[0],
+                handles[1],
+                handles[2],
+                handles[3],
+                old.binding_generation,
+                successor,
+                &mut backend,
+            )
+            .unwrap();
+        assert!(!registry.association_is_active(association));
     }
 
     #[test]
