@@ -3158,6 +3158,7 @@ pub enum ParseErrorKind {
     ExpectedEnumBody,
     EnumRepresentationRequiresEnum,
     ConflictingEnumRepresentation,
+    ConflictingDefaultRepresentation,
     EmptyRepresentedEnum,
     TransparentEnumRequiresOneVariant,
     TooManyTransparentEnumFields,
@@ -3269,6 +3270,9 @@ impl ParseErrorKind {
                 "an integer representation requires an enum declaration",
             ),
             Self::ConflictingEnumRepresentation => Some("conflicting enum representation hints"),
+            Self::ConflictingDefaultRepresentation => {
+                Some("the Rust representation cannot be combined with C or integer representation")
+            }
             Self::ConflictingTransparentRepresentation => Some(
                 "transparent representation requires a single hint and excludes other representation hints",
             ),
@@ -3329,6 +3333,7 @@ struct ItemAttributes<'source> {
     inline_hint: Option<Token<'source>>,
     representation: Option<Token<'source>>,
     c_repr: bool,
+    repr_rust: bool,
     repr_transparent: bool,
     repr_align: Option<u32>,
     repr_pack: Option<u32>,
@@ -5904,7 +5909,8 @@ impl<'source> Parser<'source> {
         loop {
             let hint = self.take()?;
             match hint.and_then(Token::identifier).map(|hint| hint.text) {
-                Some("C") if !attributes.c_repr => attributes.c_repr = true,
+                Some("C") => attributes.c_repr = true,
+                Some("Rust") => attributes.repr_rust = true,
                 Some("transparent") => {
                     if attributes.repr_transparent {
                         return Err(self.error(
@@ -5950,11 +5956,15 @@ impl<'source> Parser<'source> {
             }
             if attributes.repr_transparent
                 && (attributes.c_repr
+                    || attributes.repr_rust
                     || attributes.repr_align.is_some()
                     || attributes.repr_pack.is_some()
                     || attributes.enum_repr.is_some())
             {
                 return Err(self.error(ParseErrorKind::ConflictingTransparentRepresentation, hint));
+            }
+            if attributes.repr_rust && (attributes.c_repr || attributes.enum_repr.is_some()) {
+                return Err(self.error(ParseErrorKind::ConflictingDefaultRepresentation, hint));
             }
             if attributes.enum_repr.is_some() {
                 if attributes.repr_pack.is_some() {
@@ -8073,6 +8083,7 @@ impl<'source> Parser<'source> {
             c_repr,
             combined_enum_repr: combined_repr,
             repr_align,
+            repr_rust,
             repr_transparent,
             ..
         } = *attributes;
@@ -8121,7 +8132,9 @@ impl<'source> Parser<'source> {
         let mut fits_c_uint = true;
         let close = loop {
             if let Some(close) = self.take_text("}")? {
-                if count == 0 && (!native_repr || repr_align.is_some() || repr_transparent) {
+                if count == 0
+                    && (!native_repr || repr_rust || repr_align.is_some() || repr_transparent)
+                {
                     return Err(self.error(ParseErrorKind::EmptyRepresentedEnum, Some(close)));
                 }
                 break close;
@@ -8503,6 +8516,7 @@ impl<'source> Parser<'source> {
                 inline_hint,
                 representation,
                 c_repr,
+                repr_rust,
                 repr_transparent,
                 repr_align,
                 repr_pack,
@@ -8524,7 +8538,9 @@ impl<'source> Parser<'source> {
                     (enum_item, ParseErrorKind::EnumRepresentationRequiresEnum)
                 } else {
                     let valid = keyword.is_some_and(|token| token.text == "struct")
-                        || (enum_item && (repr_align.is_some() || repr_transparent));
+                        || (enum_item
+                            && repr_pack.is_none()
+                            && (repr_rust || repr_align.is_some() || repr_transparent));
                     (valid, ParseErrorKind::RepresentationRequiresStruct)
                 };
                 if !valid {
