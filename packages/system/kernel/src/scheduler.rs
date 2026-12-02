@@ -174,11 +174,20 @@ impl<const CPUS: usize> PeriodicBalancer<CPUS> {
             .ok_or(BalancePolicyError::TickExhausted)?;
 
         let local = loads[local_cpu];
+        if local.runnable() < 2 {
+            return Ok(None);
+        }
+        // A two-CPU domain has just one remote peer and no tie to rotate.
+        let (start, count) = if CPUS == 2 {
+            (local_cpu ^ 1, 1)
+        } else {
+            (self.cursor, CPUS)
+        };
         let mut selected = None;
-        for offset in 0..CPUS {
-            let cpu = (self.cursor + offset) % CPUS;
+        for offset in 0..count {
+            let cpu = (start + offset) % CPUS;
             let candidate = loads[cpu];
-            if cpu == local_cpu
+            if (CPUS != 2 && cpu == local_cpu)
                 || candidate.occupied() == candidate.capacity()
                 || local.runnable() < candidate.runnable().saturating_add(2)
             {
@@ -188,6 +197,11 @@ impl<const CPUS: usize> PeriodicBalancer<CPUS> {
                 (candidate.runnable(), candidate.occupied()) < (load.runnable(), load.occupied())
             }) {
                 selected = Some((cpu, candidate));
+                // No load ranks below an eligible empty CPU. The cursor already
+                // gives this peer precedence over every remaining equal peer.
+                if candidate.occupied() == 0 {
+                    break;
+                }
             }
         }
         let Some((cpu, load)) = selected else {
@@ -1296,6 +1310,67 @@ mod tests {
             SchedulerLoad::new(1, 1, 4).unwrap(),
         ];
         assert_eq!(policy.poll(3, 0, &full).unwrap().unwrap().cpu(), 2);
+    }
+
+    #[test]
+    fn periodic_scan_matches_rank_and_rotating_ties() {
+        let states = [
+            (0, 0, 0),
+            (0, 0, 4),
+            (1, 0, 4),
+            (1, 1, 4),
+            (3, 2, 4),
+            (4, 4, 4),
+        ];
+        fn check<const N: usize>(states: [(usize, usize, usize); N]) {
+            let loads = states.map(|(o, r, cap)| SchedulerLoad::new(o, r, cap).unwrap());
+            for local in 0..N {
+                let mut policy = PeriodicBalancer::<N>::new(0, 2).unwrap();
+                let mut cursor = 0;
+                for tick in 1..=12 {
+                    let expected = (0..N)
+                        .filter(|&i| {
+                            tick % 2 == 0
+                                && i != local
+                                && loads[i].occupied() < loads[i].capacity()
+                                && loads[local].runnable() >= loads[i].runnable() + 2
+                        })
+                        .min_by_key(|&i| {
+                            (
+                                loads[i].runnable(),
+                                loads[i].occupied(),
+                                (i + N - cursor) % N,
+                            )
+                        });
+                    let target = policy.poll(tick, local, &loads).unwrap();
+                    assert_eq!(
+                        target.map(|t| (t.cpu(), t.load())),
+                        expected.map(|i| (i, loads[i]))
+                    );
+                    if let Some(i) = expected {
+                        cursor = (i + 1) % N;
+                    }
+                }
+            }
+        }
+        for a in states {
+            for b in states {
+                check([a, b]);
+                for c in states {
+                    check([a, b, c]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_due_tick_still_checks_deadline_overflow() {
+        let mut policy = PeriodicBalancer::<2>::new(0, 2).unwrap();
+        let loads = [SchedulerLoad::new(0, 0, 1).unwrap(); 2];
+        assert_eq!(
+            policy.poll(u64::MAX, 0, &loads),
+            Err(BalancePolicyError::TickExhausted)
+        );
     }
 
     #[test]
