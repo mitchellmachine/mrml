@@ -168,7 +168,27 @@ treats microphone access as a separate permission.
 Pegasus targeting members of journalist Jamal Khashoggi’s family before and
 after his murder. That finding does not establish what role, if any, Pegasus
 played in the killing. It does show how commercial surveillance can reach
-even the families of people facing repression. To me,
+even the families of people facing repression.
+
+A hardware serial number, a phone’s IMEI, an installation ID, or an account ID
+can distinguish one device, installation, or account from another. If an update
+service receives or can look up a persistent identifier, it can recognize the
+same recipient across requests. That does not mean every updater collects all
+of these identifiers. For example, [Apple uses a unique chip identifier to
+authorize an OS update for a specific device](https://support.apple.com/en-gb/guide/security/secf683e0b36/web).
+App stores can also offer different versions to different groups. [Google Play
+supports staged app updates](https://support.google.com/googleplay/android-developer/answer/6346149),
+which can reach a randomly selected share of users and can be limited by the
+countries associated with their Play accounts.
+
+These are legitimate uses. The trust risk is that if someone with control of a
+trusted release process misuses it, a harmful OS or app update could be validly
+signed and delivered only to selected recipients. They might have no easy way
+to tell that others received a different build. That’s why I want MRML updates
+to be publicly auditable, independently verifiable, and subject to the owner’s
+policy.
+
+To me,
 [Babylon the Great in Revelation 18](https://www.vatican.va/archive/ENG0839/_P131.HTM)
 is a metaphor for the moral danger of profiting from power while looking
 past the people it harms.
