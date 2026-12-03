@@ -433,7 +433,7 @@ must not become Secure Boot or release-signing authority.
 
 ## Store and transport
 
-[Tor-only update metadata](network/UPDATE_METADATA_PRIVACY.md) is the design requirement for all online release, Store-update, and recovery metadata. There is no direct fallback when the Tor route is unavailable. Offline recovery can still consume independently verified owner-controlled media.
+[Tor-only update metadata](network/UPDATE_METADATA_PRIVACY.md) is the design requirement for all online release, Store-update, and recovery metadata. Use HTTPS to `mrml.ca` through a Tor exit with no direct fallback. Every signed online artifact record carries both SHA-512 and SHA3-512, and both must match. Offline recovery can still consume independently verified owner-controlled media.
 
 GitHub Pages and releases can remain public publication and payload locations. An online updater must not fetch update metadata directly from them. Transport is not the root of trust. Signed catalog records
 bind identity, version, size, digest, architecture, publisher/signature, and one
