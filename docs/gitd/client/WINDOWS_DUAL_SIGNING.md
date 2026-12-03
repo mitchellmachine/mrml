@@ -49,8 +49,12 @@ commit from its selected repository index, HEAD, fixed fixture identity and
 main branch. A successful response contains `SIGNED COMMIT PROOF KEYPAIR`.
 COMMIT and PROOF are Git object IDs. Public keys remain in
 `.git/KEYPAIR/allowed-signers` and `.git/KEYPAIR/ml-dsa.pub`.
-The two objects are available for independent verification and subsequent
-ref publication. The broker leaves branch and notes refs to the publisher.
+The broker records each verified proof in a flat Git notes tree, commits that
+tree with the previous notes tip as parent, and updates the local notes ref
+under its Git lock. A stale tip or an existing lock rejects the update. The
+fixture supports up to 4096 proofs in one fresh repository. Packed fixture
+refs require a separate writer. The signed commit remains detached for the
+publisher to send together with the notes tip in one remote transaction.
 
 The owner can also approve an independently launched client with
 `attach PID N`. Start that process after the broker pins the approved image.
@@ -94,11 +98,12 @@ a different executable, factor mismatch, revocation, lock, explicit deletion,
 and independent verification. The alternate logon runs a local pipe test
 without contacting a remote or ending the desktop session.
 
-The fixture invokes stock Git by absolute path for two operations. It checks
-Ed25519 independently with `verify-commit` and installs the broker-produced
-proof blob in the disposable notes ref with `notes add -C`. MRML then runs
-`verify-dual` against that commit. The notes write prepares the fixture.
-Native notes publication and transport require separate acceptance tests.
+The fixture invokes stock Git by absolute path for read-only checks.
+`verify-commit` independently checks Ed25519. `notes list` resolves each
+annotated commit in the current native notes tree and must return the exact proof
+blob from the broker receipt. MRML then runs `verify-dual` against that
+commit. Atomic publication to a remote and a fresh receiver fetch remain
+separate transport acceptance tests.
 
 ## Production acceptance checks
 

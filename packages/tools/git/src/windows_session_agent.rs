@@ -3,7 +3,7 @@ use mrml_crypto::{
     ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SECRET_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES,
     ed25519_public, ml_dsa_65_keygen, ml_dsa_65_keygen_random, ml_dsa_65_sign_randomized,
 };
-use mrml_git::{ObjectKind, Repository};
+use mrml_git::{ObjectId, ObjectKind, Repository};
 use mrml_ssh::{AllowedSigningKey, ed25519_git_public_line, sign_ed25519_git};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -77,6 +77,8 @@ fn retain_directory(path: &Path) -> Result<File> {
 
 struct Agent {
     repo: Repository,
+    proof_notes: std::collections::BTreeMap<ObjectId, ObjectId>,
+    notes_tip: Option<ObjectId>,
     root: PathBuf,
     client: PathBuf,
     _directories: Vec<File>,
@@ -109,6 +111,11 @@ impl Agent {
         let repo = Repository::init(root.to_str().ok_or("invalid fixture path")?)
             .map_err(|_| "repository initialization failed")?;
         directories.push(retain_directory(&root.join(".git"))?);
+        let refs = root.join(".git/refs");
+        directories.push(retain_directory(&refs)?);
+        let notes = refs.join("notes");
+        fs::create_dir(&notes).map_err(|_| "cannot create fixture notes directory")?;
+        directories.push(retain_directory(&notes)?);
         for ancestor in client.ancestors().skip(1) {
             directories.push(retain_directory(ancestor)?);
         }
@@ -120,6 +127,8 @@ impl Agent {
             .map_err(|_| "audit unavailable")?;
         Ok(Self {
             repo,
+            proof_notes: Default::default(),
+            notes_tip: None,
             root,
             client,
             _directories: directories,
@@ -296,12 +305,108 @@ impl Agent {
             .repo
             .write_object(ObjectKind::Blob, &note)
             .map_err(|_| "proof storage failed")?;
+        let pair = keys.identifier();
+        self.record_proof(id, proof, time)?;
         writeln!(self.audit, "git-commit dual completed")
             .and_then(|_| self.audit.sync_data())
             .map_err(|_| "audit unavailable")?;
-        Ok(format!("SIGNED {id} {proof} {}", keys.identifier()))
+        Ok(format!("SIGNED {id} {proof} {pair}"))
     }
 
+    /// Maintain the Git notes history of this newly created fixture. Reject any
+    /// concurrent writer's history instead of silently replacing its notes.
+    fn record_proof(&mut self, commit: ObjectId, proof: ObjectId, time: u64) -> Result<()> {
+        if self.proof_notes.len() >= 4096 || self.proof_notes.contains_key(&commit) {
+            return Err("duplicate proof or fixture notes limit");
+        }
+        let git = self.root.join(".git");
+        let dest = git.join("refs/notes/mrml-ml-dsa-65-v1");
+        let lock = dest.with_extension("lock");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&lock)
+            .map_err(|_| "proof ref locked")?;
+        let updated = (|| {
+            if git
+                .join("packed-refs")
+                .try_exists()
+                .map_err(|_| "cannot inspect packed refs")?
+            {
+                return Err("packed fixture refs are unsupported");
+            }
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(0x00200000)
+                .open(&dest)
+            {
+                Ok(current) => {
+                    use std::os::windows::fs::MetadataExt;
+                    let meta = current.metadata().map_err(|_| "cannot read proof ref")?;
+                    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+                        return Err("invalid proof ref");
+                    }
+                    let expected = self.notes_tip.ok_or("unexpected proof ref")?;
+                    let mut bytes = Vec::new();
+                    current
+                        .take(66)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| "cannot read proof ref")?;
+                    if bytes != format!("{expected}\n").as_bytes() {
+                        return Err("stale proof ref");
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound && self.notes_tip.is_none() => {}
+                Err(_) => return Err("missing or unreadable proof ref"),
+            }
+            let mut entries = self.proof_notes.clone();
+            entries.insert(commit, proof);
+            let mut tree = Vec::new();
+            for (target, note) in &entries {
+                tree.extend_from_slice(format!("100644 {target}\0").as_bytes());
+                tree.extend_from_slice(note.as_bytes());
+            }
+            let tree = self
+                .repo
+                .write_object(ObjectKind::Tree, &tree)
+                .map_err(|_| "notes tree storage failed")?;
+            let mut contents = format!("tree {tree}\n");
+            if let Some(parent) = self.notes_tip {
+                contents.push_str(&format!("parent {parent}\n"));
+            }
+            for role in ["author", "committer"] {
+                contents.push_str(&format!(
+                    "{role} MRML Fixture <fixture@example.invalid> {time} +0000\n"
+                ));
+            }
+            contents.push_str("\nRecord dual commit proof\n");
+            let tip = self
+                .repo
+                .write_object(ObjectKind::Commit, contents.as_bytes())
+                .map_err(|_| "notes commit storage failed")?;
+            writeln!(file, "{tip}")
+                .and_then(|_| file.sync_all())
+                .map_err(|_| "notes ref write failed")?;
+            Ok(tip)
+        })();
+        drop(file);
+        let updated = updated.and_then(|tip| {
+            fs::rename(&lock, &dest).map_err(|_| "notes ref activation failed")?;
+            Ok(tip)
+        });
+        match updated {
+            Ok(tip) => {
+                self.notes_tip = Some(tip);
+                self.proof_notes.insert(commit, proof);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(lock);
+                Err(e)
+            }
+        }
+    }
     fn revoke(&mut self, lock: bool) -> Result<()> {
         self.generation = self
             .generation
@@ -701,6 +806,22 @@ mod tests {
                     .map_err(|_| mrml_git::RepositoryError::Signing)
             })
             .unwrap();
+        let pq = &agent.keys.as_ref().unwrap().public;
+        agent.repo.verify_dual_commit(id, &pubkey, pq).unwrap();
+        let notes = root.join(".git/refs/notes/mrml-ml-dsa-65-v1");
+        let first_tip = fs::read(&notes).unwrap();
+        let lock = notes.with_extension("lock");
+        fs::write(&lock, b"another writer").unwrap();
+        assert_eq!(agent.sign("contended"), Err("proof ref locked"));
+        assert_eq!(fs::read(&notes).unwrap(), first_tip);
+        assert_eq!(fs::read(&lock).unwrap(), b"another writer");
+        fs::remove_file(&lock).unwrap();
+        let foreign = format!("{id}\n");
+        fs::write(&notes, &foreign).unwrap();
+        assert_eq!(agent.sign("stale history"), Err("stale proof ref"));
+        assert_eq!(fs::read(&notes).unwrap(), foreign.as_bytes());
+        assert!(!lock.exists());
+        assert!(agent.repo.head().unwrap().is_none());
         std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
         assert!(agent.sign("wrong branch").is_err());
         let generation = agent.generation;

@@ -132,6 +132,7 @@ try {$null=FileText 'ready4';$p.StandardInput.WriteLine("attach $altPid 2");$ans
 }catch{throw "Alternate logon check incomplete: $_"}
 $b=Peer $wrong 3
 try{ $null=FileText 'ready3';$p.StandardInput.WriteLine("attach $($b.Id) 2");if((Line) -ne 'DENIED client image mismatch'){throw 'wrong image'} }finally{if(!$b.HasExited){$b.Kill()}}
+$signedProofs=@{}
 foreach($n in 1..2){
 $b=Peer $client $n
 try{
@@ -142,8 +143,11 @@ if($r -notmatch '^SIGNED ([a-f0-9]{40}) ([a-f0-9]{40}) ([a-f0-9]{64})$' -or $Mat
 $commit=$Matches[1];$proof=$Matches[2];$repo=Join-Path $base 'repo 2';$pub=Join-Path $repo ".git/$id";$ssh=Join-Path $pub allowed-signers
 & $oracle -C $repo -c "gpg.ssh.allowedSignersFile=$ssh" verify-commit $commit
 if($LASTEXITCODE){throw 'ssh oracle'}
-& $oracle -C $repo -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false notes --ref=mrml-ml-dsa-65-v1 add -C $proof $commit
-if($LASTEXITCODE){throw 'notes'}
+$signedProofs[$commit]=$proof
+foreach($target in $signedProofs.Keys){
+    $noteBlob=& $oracle -C $repo notes --ref=mrml-ml-dsa-65-v1 list $target
+    if($LASTEXITCODE -or $noteBlob -ne $signedProofs[$target]){throw 'proof note oracle mismatch'}
+}
 & $native -C $repo verify-dual $commit $ssh (Join-Path $pub ml-dsa.pub)
 if($LASTEXITCODE){throw 'dual'}
 if($n -eq 1){Cmd revoke}else{Cmd lock;if((ProtectedCmd "unlock-fixture $id" $f) -ne "IDENTITY $id" -or (Line) -ne 'OK'){throw 'reload'}}
