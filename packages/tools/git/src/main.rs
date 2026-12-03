@@ -41,6 +41,31 @@ struct StandardInputBearerProvider {
 }
 
 impl StandardInputBearerProvider {
+    fn read_pair() -> Result<[Self; 2]> {
+        let input = read_stdin_secret_bounded(132)
+            .map_err(|_| anyhow!("cannot read two mirror credentials"))?;
+        let input = Self { token: input };
+        let mut lines = input.token.split(|b| *b == b'\n');
+        let credential = |line: Option<&[u8]>| -> Result<Self> {
+            let raw =
+                line.ok_or_else(|| anyhow!("expected two independently scoped credentials"))?;
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if raw.len() != 64 || !raw.iter().all(u8::is_ascii_hexdigit) {
+                return Err(anyhow!("invalid mirror credential"));
+            }
+            let mut token = Vector::new();
+            token
+                .try_extend_from_slice(raw)
+                .map_err(|_| anyhow!("credential allocation failed"))?;
+            Ok(Self { token })
+        };
+        let pair = [credential(lines.next())?, credential(lines.next())?];
+        if lines.next().is_some_and(|line| !line.is_empty()) || lines.next().is_some() {
+            return Err(anyhow!("unexpected additional credential"));
+        }
+        Ok(pair)
+    }
+
     fn read() -> Result<Self> {
         let mut token = read_stdin_secret_bounded(66)
             .map_err(|_| anyhow!("cannot read bounded HTTPS credential from standard input"))?;
@@ -71,6 +96,152 @@ impl Drop for StandardInputBearerProvider {
     fn drop(&mut self) {
         erase_secret(&mut self.token);
     }
+}
+
+/// Mirror inputs are explicit. Only the disposable profile permits loopback endpoints.
+fn verify_mrml(tail: &[Text]) -> Result<()> {
+    use mrml_git::{ObjectId, mailbox};
+    require_experimental_ssh()?;
+    if tail.len() != 10 && tail.len() != 12 {
+        return Err(anyhow!(
+            "expected --mirrors or --fixture-mirrors BASE TIP BRANCH MAILBOX SSH_KEY COMMIT_PQ_KEY LOG_PQ_KEY NEW_STORE_A NEW_STORE_B [URL_A URL_B]"
+        ));
+    }
+    checked_positionals(&tail[1..])?;
+    let urls = match (tail[0].as_str(), tail.len()) {
+        ("--mirrors", 10) => [
+            "https://github.com/mitchellmachine/mrml.git",
+            "https://git.mrml.ca/mrml/mrml.git",
+        ],
+        ("--fixture-mirrors", 12) => [tail[10].as_str(), tail[11].as_str()],
+        _ => return Err(anyhow!("invalid mirror selection")),
+    };
+    let format = match tail[2].len() {
+        40 => ObjectFormat::Sha1,
+        64 => ObjectFormat::Sha256,
+        _ => return Err(anyhow!("invalid exact tip")),
+    };
+    let parse =
+        |v: &str| ObjectId::parse_for(format, v).ok_or_else(|| anyhow!("invalid exact selection"));
+    let tip = parse(&tail[2])?;
+    let ssh = mrml_ssh::AllowedSigningKey::parse(
+        &read_file_text_bounded(&tail[5], 65536).map_err(|_| anyhow!("missing SSH pin"))?,
+    )
+    .map_err(|_| anyhow!("invalid SSH pin"))?;
+    let key = |p: &str| -> Result<mailbox::Public> {
+        let raw = read_file_bounded(p, mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
+            .map_err(|_| anyhow!("missing ML-DSA pin"))?;
+        raw[..]
+            .try_into()
+            .map_err(|_| anyhow!("invalid ML-DSA pin"))
+    };
+    let pq = key(&tail[6])?;
+    let mail = read_file_text_bounded(&tail[4], mailbox::LIMIT)
+        .map_err(|_| anyhow!("cannot read mailbox"))?;
+    let verified = mailbox::verify(
+        &mail,
+        parse(&tail[1])?,
+        tip,
+        None,
+        &ssh,
+        &pq,
+        &key(&tail[7])?,
+    )
+    .map_err(|e| anyhow!("{}", e))?;
+    let endpoint = |url: &str| {
+        let r = HttpsRemote::parse(url, HttpsTransport::Http2).map_err(|e| anyhow!("{}", e))?;
+        if tail.len() == 12 && !matches!(r.host.as_str(), "localhost" | "127.0.0.1") {
+            return Err(anyhow!("fixture endpoints require loopback"));
+        }
+        Ok(r)
+    };
+    let remotes = [endpoint(urls[0])?, endpoint(urls[1])?];
+    if remotes[0].host == remotes[1].host
+        && remotes[0].port == remotes[1].port
+        && remotes[0].repository_path == remotes[1].repository_path
+    {
+        return Err(anyhow!("distinct mirror endpoints required"));
+    }
+    let mut providers = StandardInputBearerProvider::read_pair()?;
+    let mut lengths = [0; 2];
+    for i in 0..2 {
+        let path = &tail[8 + i];
+        if mrml_runtime::path_exists(path) {
+            return Err(anyhow!("new mirror store required"));
+        }
+        let repo = Repository::init_with_format(path, format).map_err(|e| anyhow!("{}", e))?;
+        match mrml_git::fetch_mirror_objects(&repo, &remotes[i], &tail[3], &mut providers[i]) {
+            Ok(tips) => match verified.mirror_prefix(&repo, tips, &ssh, &pq) {
+                Ok(count) => {
+                    lengths[i] = count;
+                    for id in &verified.ids[..count] {
+                        println!(
+                            "mirror {} original {} log and both signatures verified",
+                            i + 1,
+                            id
+                        );
+                    }
+                }
+                Err((id, reason)) => println!("mirror {} commit {}: {}", i + 1, id, reason),
+            },
+            Err(e) => println!("mirror {}: {}", i + 1, e),
+        }
+    }
+    println!("freshness unknown: no independently anchored publication window");
+    if lengths == [verified.ids.len(); 2] {
+        println!("mirrors agree at {}", tip);
+        Ok(())
+    } else if lengths.contains(&0) {
+        Err(anyhow!("mirror comparison incomplete"))
+    } else if lengths[0] != lengths[1] {
+        Err(anyhow!("mirror lag: verified prefixes differ"))
+    } else {
+        Err(anyhow!("both mirrors behind selected tip"))
+    }
+}
+
+fn mailbox_command(command:&str, tail:&[Text], location:Option<&str>)->Result<()>{
+    use mrml_git::mailbox;
+    require_experimental_ssh()?;
+    let export=command=="format-patch";let apply=command=="am";
+    let disposable=apply && tail.first().is_some_and(|v|v=="--disposable-unsigned");
+    if tail.len()!=8 || (!disposable && tail[0]!="--verified") { return Err(anyhow!("expected --verified BASE TIP SELECTOR MAILBOX SSH_KEY COMMIT_PQ_KEY LOG_PQ_KEY (export selector is a seal file; import selector is a new branch)")); }
+    checked_positionals(&tail[1..])?;
+    let format=match tail[2].len(){40=>ObjectFormat::Sha1,64=>ObjectFormat::Sha256,_=>return Err(anyhow!("exact tip required"))};
+    let parse=|text:&str|mrml_git::ObjectId::parse_for(format,text).ok_or_else(||anyhow!("exact object ID required"));
+    let base=parse(&tail[1])?;let tip=parse(&tail[2])?;
+    let ssh=mrml_ssh::AllowedSigningKey::parse(&read_file_text_bounded(&tail[5],65536).map_err(|_|anyhow!("missing trusted SSH key"))?).map_err(|_|anyhow!("invalid trusted SSH key"))?;
+    let key=|path:&str|->Result<mailbox::Public>{
+        let bytes=read_file_bounded(path,mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES).map_err(|_|anyhow!("missing trusted ML-DSA key"))?;
+        bytes[..].try_into().map_err(|_|anyhow!("invalid ML-DSA key size"))
+    };
+    let pq=key(&tail[6])?;let authority=key(&tail[7])?;
+    if export{
+        let repo=native_repository(location)?;
+        let body=mailbox::prepare(&repo,base,tip,&ssh,&pq).map_err(|e|anyhow!("{}",e))?;
+        let sig=read_file_bounded(&tail[3],mrml_crypto::ML_DSA_65_SIGNATURE_BYTES).map_err(|_|anyhow!("missing separately authorized mailbox attestation"))?;
+        let mail=mailbox::seal(&body,&sig,&authority).map_err(|e|anyhow!("{}",e))?;
+        let mut dest=File::create_new(&tail[4]).map_err(|_|anyhow!("new output file required"))?;
+        dest.write_all(mail.as_bytes()).and_then(|_|dest.sync()).map_err(|_|anyhow!("mailbox output incomplete"))?;
+        return Ok(());
+    }
+    let mail=read_file_text_bounded(&tail[4],mailbox::LIMIT).map_err(|_|anyhow!("missing or oversized mailbox"))?;
+    let selected=if apply||tail[3]=="all"{None}else{Some(parse(&tail[3])?)};
+    let verified=mailbox::verify(&mail,base,tip,selected,&ssh,&pq,&authority).map_err(|e|anyhow!("{}",e))?;
+    for id in &verified.ids{if selected.is_none()||selected==Some(*id){println!("original {} Ed25519 verified; ML-DSA-65 verified; authenticated mailbox log and patch verified",id);}}
+    if apply {
+        if !disposable {
+            return Err(anyhow!("originals verified; import requires fresh authorized dual signatures; destination untouched"));
+        }
+        let path=location.ok_or_else(||anyhow!("disposable import requires -C NEW_DIRECTORY"))?;
+        if mrml_runtime::path_exists(path) || !base.is_zero() {
+            return Err(anyhow!("disposable unsigned import requires a new directory and a root series"));
+        }
+        let repo=Repository::init_with_format(path,format).map_err(|e|anyhow!("{}",e))?;
+        let new=verified.import(&repo,&tail[3]).map_err(|e|anyhow!("{}",e))?;
+        println!("DISPOSABLE INTEROPERABILITY ONLY: reconstructed commits are unsigned; tip {} on {}",new,tail[3]);
+    }
+    Ok(())
 }
 
 fn native_repository(repository: Option<&str>) -> Result<Repository> {
@@ -129,6 +300,7 @@ fn help() {
         "[-C PATH] doctor",
         "[-C PATH] publish-dual <remote> <branch> <commit> <expected-branch> <expected-notes> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "[-C PATH] fetch-dual <remote> <branch> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
+        "verify-mrml --mirrors BASE TIP BRANCH MAILBOX SSH_KEY COMMIT_PQ_KEY LOG_PQ_KEY NEW_STORE_A NEW_STORE_B",
         "[-C PATH] verify-dual <revision> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "[-C PATH] init [--object-format=sha1|--object-format=sha256] [path]",
         "[-C PATH] clone <url> [path]",
@@ -152,6 +324,8 @@ fn help() {
         "[-C PATH] unstage <path>...",
         "[-C PATH] restore <path>...",
         "[-C PATH] commit [--sign] <message>",
+        #[cfg(windows)]
+        "[-C PATH] commit --verified-dual <branch> <signed-commit> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "[-C PATH] fetch [remote]",
         "[-C PATH] pull [remote] [branch]",
         "[-C PATH] push [remote] [branch]",
@@ -1724,6 +1898,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "stage" | "add" => {
             checked_positionals(require_arguments("stage", tail)?)?;
+            #[cfg(windows)]
+            Repository::stage_at(repository.unwrap_or("."), tail).map_err(|error| anyhow!("{}", error))?;
+            #[cfg(not(windows))]
             native_repository(repository)?
                 .stage(tail)
                 .map_err(|error| anyhow!("{}", error))?;
@@ -1769,6 +1946,32 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 .restore(tail)
                 .map_err(|error| anyhow!("{}", error))?;
             native_dashboard(repository)
+        }
+        #[cfg(windows)]
+        "commit"
+            if tail.first().map(Text::as_str) == Some("--verified-dual") && tail.len() == 5 =>
+        {
+            require_experimental_ssh()?;
+            checked_positionals(&tail[1..])?;
+            let allowed = read_file_text_bounded(&tail[3], 65536)
+                .map_err(|_| anyhow!("cannot read trusted SSH signer"))?;
+            let ssh = mrml_ssh::AllowedSigningKey::parse(&allowed)
+                .map_err(|_| anyhow!("invalid trusted SSH signer"))?;
+            let pq = read_file_bounded(&tail[4], mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
+                .map_err(|_| anyhow!("cannot read trusted ML-DSA key"))?;
+            let pq = pq[..]
+                .try_into()
+                .map_err(|_| anyhow!("invalid trusted ML-DSA public key length"))?;
+            let id = Repository::commit_linked_dual(
+                repository.unwrap_or("."),
+                &tail[1],
+                &tail[2],
+                &ssh,
+                pq,
+            )
+            .map_err(|e| anyhow!("{}", e))?;
+            println!("committed verified dual signature {}", id);
+            Ok(())
         }
         "commit" => {
             let mut sign = false;
@@ -2147,6 +2350,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
             println!("dual commit {} notes {}", tips[0], tips[1]);
             Ok(())
         }
+        "verify-mrml" => verify_mrml(tail),
+        "format-patch" | "am" | "verify-mailbox" => mailbox_command(cli.command.as_str(), tail, repository),
         "verify-dual" if tail.len() == 3 => {
             require_experimental_ssh()?;
             checked_positionals(tail)?;

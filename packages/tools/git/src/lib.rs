@@ -236,9 +236,10 @@ pub use ref_state::{
 pub use ref_state_file::ActiveRefFile;
 pub use remote::{
     FetchError, FetchResult, PushError, PushResult, RemoteInfo, check_ssh, fetch_https,
-    fetch_https_authenticated, fetch_dual_https, publish_dual_https, fetch_ssh, inspect_ssh, push_https_authenticated,
+    fetch_https_authenticated, fetch_dual_https, fetch_mirror_objects, publish_dual_https, fetch_ssh, inspect_ssh, push_https_authenticated,
     push_https_protected_authenticated, push_ssh,
 };
+pub use repository::mailbox;
 pub use repository::{DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, dual_commit_binding,
     BlameLine, FetchPackLimits, GitSignatureFormat, MergeOutcome, NativeChange, NativeChangeKind,
     RebaseOutcome, Repository, RepositoryError,

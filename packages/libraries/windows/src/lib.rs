@@ -1919,25 +1919,39 @@ impl NativeFile {
     }
 
     pub fn open_regular_read(path: &[u16]) -> Option<Self> {
+        Self::open_pinned(path, false)
+    }
+
+    pub fn open_pinned_directory(path: &[u16]) -> Option<Self> {
+        Self::open_pinned(path, true)
+    }
+
+    fn open_pinned(path: &[u16], directory: bool) -> Option<Self> {
         const GENERIC_READ: u32 = 0x8000_0000;
         const FILE_SHARE_READ: u32 = 1;
         const OPEN_EXISTING: u32 = 3;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        if path.last().copied() != Some(0) { return None; }
         let handle = unsafe {
             CreateFileW(
                 path.as_ptr(),
                 GENERIC_READ,
-                FILE_SHARE_READ,
+                if directory { FILE_SHARE_READ | 2 } else { FILE_SHARE_READ },
                 core::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_FLAG_OPEN_REPARSE_POINT | if directory { 0x0200_0000 } else { 0 },
                 core::ptr::null_mut(),
             )
         };
         if handle as isize == -1 {
             return None;
         }
-        if !Self::handle_is_regular_file(handle) {
+        let valid = if directory {
+            Self::handle_disk_attributes(handle).is_some_and(|attr| attr & 0x410 == 0x10)
+        } else {
+            Self::handle_is_regular_file(handle)
+        };
+        if !valid {
             let _ = unsafe { CloseHandle(handle) };
             return None;
         }
