@@ -17,6 +17,9 @@ mod thread;
 mod time;
 mod vector;
 
+#[cfg(windows)]
+pub use mrml_windows::{LockedPages, same_logon_child, submit_git_key_notice};
+
 pub use args::command_arguments;
 pub use channel::{
     Receiver, RecvError, SendError, Sender, TryRecvError, TrySendError, blocking_channel,

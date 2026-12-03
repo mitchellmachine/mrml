@@ -1,6 +1,10 @@
 #![no_std]
 
 mod enclave_image;
+#[cfg(windows)]
+mod git_session;
+#[cfg(windows)]
+pub use git_session::{LockedPages, same_logon_child, submit_git_key_notice};
 pub use enclave_image::{VbsEnclaveImageError, VbsEnclaveRoutineRva, vbs_enclave_export_rva};
 
 #[cfg(windows)]

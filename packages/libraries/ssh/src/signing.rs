@@ -85,6 +85,49 @@ fn validate_namespace(value: &str) -> Result<(), ProtocolError> {
     }
 }
 
+/// Encode an OpenSSH version-one Git signature with an Ed25519 seed.
+pub fn sign_ed25519_git(seed: &[u8; 32], payload: &[u8]) -> Result<Text, ProtocolError> {
+    let mut public = BinaryWriter::new();
+    public.string(b"ssh-ed25519")?;
+    public.string(&mrml_crypto::ed25519_public(seed))?;
+    let mut transcript = BinaryWriter::new();
+    transcript.string(b"git")?;
+    transcript.string(b"")?;
+    transcript.string(b"sha512")?;
+    transcript.string(&mrml_crypto::Sha512::digest(payload))?;
+    let mut signed = Vector::from(*b"SSHSIG");
+    signed.extend(transcript.finish());
+    let mut sig = BinaryWriter::new();
+    sig.string(b"ssh-ed25519")?;
+    sig.string(&mrml_crypto::ed25519_sign(seed, &signed))?;
+    let mut fields = BinaryWriter::new();
+    fields.u32(1);
+    fields.string(&public.finish())?;
+    fields.string(b"git")?;
+    fields.string(b"")?;
+    fields.string(b"sha512")?;
+    fields.string(&sig.finish())?;
+    let mut envelope = Vector::from(*b"SSHSIG");
+    envelope.extend(fields.finish());
+    let encoded = base64_encode(&envelope);
+    let mut armor = Text::from("-----BEGIN SSH SIGNATURE-----\n");
+    for line in encoded.as_bytes().chunks(70) {
+        armor.push_str(core::str::from_utf8(line).map_err(|_| ProtocolError::InvalidUtf8)?);
+        armor.push('\n');
+    }
+    armor.push_str("-----END SSH SIGNATURE-----\n");
+    Ok(armor)
+}
+
+pub fn ed25519_git_public_line(public: &[u8; 32]) -> Result<Text, ProtocolError> {
+    let mut blob = BinaryWriter::new();
+    blob.string(b"ssh-ed25519")?;
+    blob.string(public)?;
+    Ok(mrml_runtime::mrml_format!(
+        "ssh-ed25519 {}",
+        base64_encode(&blob.finish())
+    ))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
