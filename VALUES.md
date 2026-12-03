@@ -181,6 +181,22 @@ supports staged app updates](https://support.google.com/googleplay/android-devel
 which can reach a randomly selected share of users and can be limited by the
 countries associated with their Play accounts.
 
+An IP address can also be used to group or select requests. It identifies
+a network connection at a point in time, not necessarily a person: addresses
+can change or be shared. Switching networks changes the address a service
+sees, and a [VPN can show the service the VPN server’s address instead](https://protonvpn.com/blog/can-be-tracked-using-vpn).
+Neither prevents an update service from recognizing the same signed-in account
+or an installation ID it already receives.
+
+In Canada, the Supreme Court held in [R. v. Bykovets](https://decisions.scc-csc.ca/scc-csc/scc-csc/en/20302/1/document.do#page=18)
+that a police request to a third party for an IP address is a search under
+the Charter. Even when someone uses a VPN or a different network, investigators
+may obtain account or connection records a provider holds under an applicable
+[court-issued production order](https://laws-lois.justice.gc.ca/eng/acts/c-46/section-487.014.html)
+and use them to link activity. That depends on what records exist and what the
+order covers. An order for records does not itself authorize delivery of a
+modified update.
+
 These uses can be legitimate, but they still deserve scrutiny.
 The trust risk is that if someone with control of a
 trusted release process misuses it, a harmful OS or app update could be validly
