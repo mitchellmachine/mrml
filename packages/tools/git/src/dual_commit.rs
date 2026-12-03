@@ -8,7 +8,7 @@ use mrml_crypto::{
 };
 use mrml_ssh::AllowedSigningKey;
 
-const NOTES: &str = "refs/notes/mrml-ml-dsa-65-v1";
+pub(crate) const NOTES: &str = "refs/notes/mrml-ml-dsa-65-v1";
 pub const DUAL_COMMIT_DOMAIN: &[u8] = b"mrml.git.ssh-signed-commit.v1";
 pub const DUAL_NOTE_HEADER: &[u8] = b"MRML-GIT-ML-DSA-65-V1\n";
 
@@ -48,6 +48,16 @@ impl Repository {
         ssh: &AllowedSigningKey,
         pq: &[u8; ML_DSA_65_PUBLIC_KEY_BYTES],
     ) -> Result<(), RepositoryError> {
+        self.verify_dual_at(id, self.resolve_revision(NOTES)?, ssh, pq)
+    }
+
+    pub fn verify_dual_at(
+        &self,
+        id: ObjectId,
+        tip: ObjectId,
+        ssh: &AllowedSigningKey,
+        pq: &[u8; ML_DSA_65_PUBLIC_KEY_BYTES],
+    ) -> Result<(), RepositoryError> {
         let object = self.read_object(id)?;
         if object.kind != ObjectKind::Commit || !matches!(ssh, AllowedSigningKey::Ed25519(_)) {
             return Err(RepositoryError::Signing);
@@ -61,7 +71,6 @@ impl Repository {
         )?;
         ssh.verify_git(&payload, &armor)
             .map_err(|_| RepositoryError::Signing)?;
-        let tip = self.resolve_revision(NOTES)?;
         let mut tree = self.read_commit(tip)?.tree;
         let hex = id.to_hex();
         let mut remaining = hex.as_str();

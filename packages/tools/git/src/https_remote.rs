@@ -182,6 +182,11 @@ impl HttpsRemote {
         &self,
         authorization: &str,
     ) -> Result<ProtectedReceiveDiscovery, HttpsRemoteError> {
+        let body = self.receive_discovery_bytes(authorization)?;
+        parse_protected_receive_discovery(&body)
+    }
+
+    fn receive_discovery_bytes(&self, authorization: &str) -> Result<Vector<u8>, HttpsRemoteError> {
         let target = self.discovery_target(SmartGitService::ReceivePack);
         let authority = self.authority();
         let headers = request_headers(
@@ -213,7 +218,7 @@ impl HttpsRemote {
             &body,
             "application/x-git-receive-pack-advertisement",
         )?;
-        parse_protected_receive_discovery(&body)
+        Ok(body)
     }
 
     pub fn discover_receive_pack_authenticated<P: crate::HttpsCredentialProvider + ?Sized>(
@@ -293,7 +298,7 @@ impl HttpsRemote {
     }
 
     pub fn list_refs(&self) -> Result<HttpsRefAdvertisement, HttpsRemoteError> {
-        self.list_refs_with_authorization(None)
+        self.list_refs_with_authorization(None, false)
     }
 
     pub fn list_refs_authenticated<P: crate::HttpsCredentialProvider + ?Sized>(
@@ -307,18 +312,32 @@ impl HttpsRemote {
         let authorization = credential
             .authorization_for(&scope)
             .map_err(|_| HttpsRemoteError::Credential)?;
-        self.list_refs_with_authorization(Some(authorization))
+        self.list_refs_with_authorization(Some(authorization), false)
     }
 
+    pub(crate) fn list_dual_refs(
+        &self,
+        provider: &mut dyn crate::HttpsCredentialProvider,
+    ) -> Result<HttpsRefAdvertisement, HttpsRemoteError> {
+        let scope = self.credential_scope(crate::HttpsCredentialAction::Read)?;
+        let credential = provider
+            .credential(&scope)
+            .map_err(|_| HttpsRemoteError::Credential)?;
+        let auth = credential
+            .authorization_for(&scope)
+            .map_err(|_| HttpsRemoteError::Credential)?;
+        self.list_refs_with_authorization(Some(auth), true)
+    }
     fn list_refs_with_authorization(
         &self,
         authorization: Option<&str>,
+        dual: bool,
     ) -> Result<HttpsRefAdvertisement, HttpsRemoteError> {
         let discovery = self.discover_upload_pack_with_authorization(authorization)?;
         if !discovery.ls_refs_unborn {
             return Err(HttpsRemoteError::Protocol);
         }
-        let body = ls_refs_request(discovery.object_format)?;
+        let body = ls_refs_request(discovery.object_format, dual)?;
         let target = self.service_target(SmartGitService::UploadPack);
         let authority = self.authority();
         let headers = request_headers(
@@ -350,7 +369,7 @@ impl HttpsRemote {
             &response_body,
             "application/x-git-upload-pack-result",
         )?;
-        parse_ls_refs(discovery.object_format, &response_body)
+        parse_ls_refs(discovery.object_format, &response_body, dual)
     }
 
     pub fn fetch_pack_to_file(
@@ -509,6 +528,66 @@ impl HttpsRemote {
             .and_then(|receipt| receipt.ok_or(HttpsRemoteError::Protocol))
     }
 
+    pub(crate) fn publish_dual_pack(
+        &self,
+        branch: &str,
+        old: [crate::ObjectId; 2],
+        new: [crate::ObjectId; 2],
+        pack_path: &str,
+        provider: &mut dyn crate::HttpsCredentialProvider,
+    ) -> Result<(), HttpsRemoteError> {
+        let scope = self.credential_scope(crate::HttpsCredentialAction::Write)?;
+        let credential = provider
+            .credential(&scope)
+            .map_err(|_| HttpsRemoteError::Credential)?;
+        let auth = credential
+            .authorization_for(&scope)
+            .map_err(|_| HttpsRemoteError::Credential)?;
+        let body = self.receive_discovery_bytes(auth)?;
+        let raw = body
+            .strip_prefix(b"001f# service=git-receive-pack\n0000")
+            .ok_or(HttpsRemoteError::Protocol)?;
+        let adv = crate::parse_advertisement(raw).map_err(|_| HttpsRemoteError::Protocol)?;
+        if adv.object_format != new[0].format()
+            || !["atomic", "report-status"]
+                .iter()
+                .all(|c| adv.capabilities.iter().any(|v| v.as_str() == *c))
+        {
+            return Err(HttpsRemoteError::Protocol);
+        }
+        let mut prefix = Vector::new();
+        for (i, name) in [branch, crate::repository::NOTES].iter().enumerate() {
+            let mut refs = adv.refs.iter().filter(|r| r.name.as_str() == *name);
+            if refs
+                .next()
+                .map(|r| r.id)
+                .unwrap_or(crate::ObjectId::zero(adv.object_format))
+                != old[i]
+                || refs.next().is_some()
+            {
+                return Err(HttpsRemoteError::Protocol);
+            }
+            let caps = if i == 0 { "\0report-status atomic" } else { "" };
+            let line = mrml_runtime::mrml_format!("{} {} {name}{caps}\n", old[i], new[i]);
+            crate::encode_packet(line.as_bytes(), &mut prefix)
+                .map_err(|_| HttpsRemoteError::Protocol)?;
+        }
+        crate::encode_flush(&mut prefix);
+        let report = self.send_pack_file(pack_path, auth, prefix)?;
+        let packets = crate::decode_packets(&report).map_err(|_| HttpsRemoteError::Protocol)?;
+        let branch_ok = mrml_runtime::mrml_format!("ok {branch}\n");
+        let note_ok = mrml_runtime::mrml_format!("ok {}\n", crate::repository::NOTES);
+        if packets.len() != 4
+            || packets[0].as_deref() != Some(b"unpack ok\n")
+            || packets[3].is_some()
+            || ![branch_ok.as_bytes(), note_ok.as_bytes()]
+                .iter()
+                .all(|v| packets[1..3].iter().any(|p| p.as_deref() == Some(*v)))
+        {
+            return Err(HttpsRemoteError::Protocol);
+        }
+        Ok(())
+    }
     fn push_pack_file_with_authorization(
         &self,
         reference: &str,
@@ -517,6 +596,24 @@ impl HttpsRemote {
         prefix: Vector<u8>,
         protected: bool,
     ) -> Result<Option<Vector<u8>>, HttpsRemoteError> {
+        let report = self.send_pack_file(pack_path, authorization, prefix)?;
+        if protected {
+            crate::parse_protected_push_response_mode(&report, reference, true)
+                .map(Some)
+                .map_err(|_| HttpsRemoteError::Protocol)
+        } else {
+            crate::parse_push_response_mode(&report, reference, true)
+                .map(|()| None)
+                .map_err(|_| HttpsRemoteError::Protocol)
+        }
+    }
+
+    fn send_pack_file(
+        &self,
+        pack_path: &str,
+        authorization: &str,
+        prefix: Vector<u8>,
+    ) -> Result<Vector<u8>, HttpsRemoteError> {
         let file = File::open_regular(pack_path).map_err(|_| HttpsRemoteError::Storage)?;
         let pack_bytes = file.len().map_err(|_| HttpsRemoteError::Storage)?;
         if pack_bytes == 0 || pack_bytes > MAX_PUSH_PACK_BYTES {
@@ -569,15 +666,7 @@ impl HttpsRemote {
             &report.bytes,
             "application/x-git-receive-pack-result",
         )?;
-        if protected {
-            crate::parse_protected_push_response_mode(&report.bytes, reference, true)
-                .map(Some)
-                .map_err(|_| HttpsRemoteError::Protocol)
-        } else {
-            crate::parse_push_response_mode(&report.bytes, reference, true)
-                .map(|()| None)
-                .map_err(|_| HttpsRemoteError::Protocol)
-        }
+        Ok(report.bytes)
     }
 
     fn credential_scope(
@@ -734,7 +823,10 @@ fn fetch_request(
     Ok(body)
 }
 
-fn ls_refs_request(format: crate::ObjectFormat) -> Result<Vector<u8>, HttpsRemoteError> {
+fn ls_refs_request(
+    format: crate::ObjectFormat,
+    dual: bool,
+) -> Result<Vector<u8>, HttpsRemoteError> {
     let mut body = Vector::new();
     let capability = mrml_runtime::mrml_format!("object-format={}\n", format.name());
     for line in [b"command=ls-refs\n".as_slice(), capability.as_bytes()] {
@@ -751,6 +843,10 @@ fn ls_refs_request(format: crate::ObjectFormat) -> Result<Vector<u8>, HttpsRemot
         b"ref-prefix refs/tags/\n",
     ] {
         crate::encode_packet(line, &mut body).map_err(|_| HttpsRemoteError::Protocol)?;
+    }
+    if dual {
+        crate::encode_packet(b"ref-prefix refs/notes/mrml-ml-dsa-65-v1\n", &mut body)
+            .map_err(|_| HttpsRemoteError::Protocol)?;
     }
     crate::encode_flush(&mut body);
     Ok(body)
@@ -779,6 +875,7 @@ fn validate_service_response(
 fn parse_ls_refs(
     format: crate::ObjectFormat,
     body: &[u8],
+    dual: bool,
 ) -> Result<HttpsRefAdvertisement, HttpsRemoteError> {
     if body.len() > MAX_LS_REFS_BYTES {
         return Err(HttpsRemoteError::TooLarge);
@@ -827,7 +924,10 @@ fn parse_ls_refs(
         }
         let parsed_name =
             crate::FullRefName::parse(name).map_err(|_| HttpsRemoteError::Protocol)?;
-        if !name.starts_with("refs/heads/") && !name.starts_with("refs/tags/") {
+        if !name.starts_with("refs/heads/")
+            && !name.starts_with("refs/tags/")
+            && !(dual && name == crate::repository::NOTES)
+        {
             return Err(HttpsRemoteError::Protocol);
         }
         if previous
@@ -888,7 +988,7 @@ fn parse_v2_discovery(body: &[u8]) -> Result<HttpsDiscovery, HttpsRemoteError> {
         return Err(HttpsRemoteError::TooLarge);
     }
     let packets = crate::decode_packets(body).map_err(|_| HttpsRemoteError::Protocol)?;
-    if packets.len() != 5 || packets.last() != Some(&None) {
+    if !(5..=7).contains(&packets.len()) || packets.last() != Some(&None) {
         return Err(HttpsRemoteError::Protocol);
     }
     let mut lines = Vector::new();
@@ -900,9 +1000,21 @@ fn parse_v2_discovery(body: &[u8]) -> Result<HttpsDiscovery, HttpsRemoteError> {
             .try_push(line)
             .map_err(|_| HttpsRemoteError::TooLarge)?;
     }
+    // Git protocol v2 includes ofs-delta in the base fetch command.
+    // Stock Git advertises its optional fetch extensions separately.
+    let stock_fetch = lines.contains(&"fetch=shallow wait-for-done");
+    let fetch = stock_fetch || lines.contains(&"fetch=ofs-delta");
+    let mut names = Vector::new();
+    for line in &lines[1..] {
+        let name = line.split('=').next().ok_or(HttpsRemoteError::Protocol)?;
+        if names.contains(&name) || !matches!(name, "ls-refs" | "fetch" | "object-format" | "agent" | "server-option") {
+            return Err(HttpsRemoteError::Protocol);
+        }
+        names.try_push(name).map_err(|_| HttpsRemoteError::TooLarge)?;
+    }
     if lines.first() != Some(&"version 2")
         || !lines.contains(&"ls-refs=unborn")
-        || !lines.contains(&"fetch=ofs-delta")
+        || !fetch
     {
         return Err(HttpsRemoteError::Protocol);
     }
@@ -919,7 +1031,7 @@ fn parse_v2_discovery(body: &[u8]) -> Result<HttpsDiscovery, HttpsRemoteError> {
     Ok(HttpsDiscovery {
         object_format,
         ls_refs_unborn: lines.contains(&"ls-refs=unborn"),
-        fetch_ofs_delta: lines.contains(&"fetch=ofs-delta"),
+        fetch_ofs_delta: fetch,
     })
 }
 
@@ -1112,11 +1224,11 @@ mod tests {
         let format = discovery.object_format;
         assert_eq!(format, crate::ObjectFormat::Sha1);
         let line = mrml_runtime::mrml_format!("{} refs/heads/main\n", "11".repeat(20));
-        let refs = parse_ls_refs(format, &discovery_body(&[line.as_str()])).unwrap();
+        let refs = parse_ls_refs(format, &discovery_body(&[line.as_str()]), false).unwrap();
         let want = refs.refs[0].id;
         let other = crate::ObjectFormat::Sha256.hash_bytes(b"foreign");
         for body in [
-            ls_refs_request(format).unwrap(),
+            ls_refs_request(format, false).unwrap(),
             fetch_request(format, &[want], &[]).unwrap(),
         ] {
             assert!(body.windows(19).any(|part| part == b"object-format=sha1\n"));
@@ -1124,7 +1236,8 @@ mod tests {
         assert!(
             parse_ls_refs(
                 crate::ObjectFormat::Sha256,
-                &discovery_body(&[line.as_str()])
+                &discovery_body(&[line.as_str()]),
+                false
             )
             .is_err()
         );
@@ -1213,7 +1326,7 @@ mod tests {
 
     #[test]
     fn ls_refs_request_and_sha256_response_are_exact() {
-        let request = ls_refs_request(crate::ObjectFormat::Sha256).unwrap();
+        let request = ls_refs_request(crate::ObjectFormat::Sha256, false).unwrap();
         assert!(
             request
                 .windows(b"command=ls-refs\n".len())
@@ -1233,7 +1346,7 @@ mod tests {
             &mrml_runtime::mrml_format!("{main} refs/heads/main\n"),
             &mrml_runtime::mrml_format!("{tag} refs/tags/v1 peeled:{peeled}\n"),
         ]);
-        let parsed = parse_ls_refs(crate::ObjectFormat::Sha256, &response).unwrap();
+        let parsed = parse_ls_refs(crate::ObjectFormat::Sha256, &response, false).unwrap();
         assert_eq!(parsed.default_branch.as_deref(), Some("refs/heads/main"));
         assert!(!parsed.unborn);
         assert_eq!(parsed.refs.len(), 2);
@@ -1261,7 +1374,11 @@ mod tests {
         ] {
             let borrowed: Vector<&str> = lines.iter().map(Text::as_str).collect();
             assert_eq!(
-                parse_ls_refs(crate::ObjectFormat::Sha256, &discovery_body(&borrowed)),
+                parse_ls_refs(
+                    crate::ObjectFormat::Sha256,
+                    &discovery_body(&borrowed),
+                    false
+                ),
                 Err(HttpsRemoteError::Protocol)
             );
         }

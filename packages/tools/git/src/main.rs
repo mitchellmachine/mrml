@@ -127,6 +127,8 @@ fn help() {
     for usage in [
         "[-C PATH] [status]",
         "[-C PATH] doctor",
+        "[-C PATH] publish-dual <remote> <branch> <commit> <expected-branch> <expected-notes> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
+        "[-C PATH] fetch-dual <remote> <branch> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "[-C PATH] verify-dual <revision> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "[-C PATH] init [--object-format=sha1|--object-format=sha256] [path]",
         "[-C PATH] clone <url> [path]",
@@ -2092,6 +2094,57 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 format!("valid {} signature", format).green().bold(),
                 &id.to_hex()[..12]
             );
+            Ok(())
+        }
+        "publish-dual" | "fetch-dual"
+            if (cli.command.as_str() == "publish-dual" && tail.len() == 7)
+                || (cli.command.as_str() == "fetch-dual" && tail.len() == 4) =>
+        {
+            require_experimental_ssh()?;
+            checked_positionals(tail)?;
+            let repo = native_repository(repository)?;
+            let url = remote_url(&repo, &tail[0])?;
+            let remote = HttpsRemote::parse(&url, repository_https_transport(&repo)?)
+                .map_err(|e| anyhow!("{}", e))?;
+            if repository_https_provider(&repo)?.as_deref() != Some("standard-input") {
+                return Err(anyhow!(
+                    "dual HTTPS transport requires an explicit standard-input provider"
+                ));
+            }
+            let allowed = read_file_text_bounded(&tail[tail.len() - 2], 65536)
+                .map_err(|_| anyhow!("cannot read trusted SSH signer"))?;
+            let ssh = mrml_ssh::AllowedSigningKey::parse(&allowed)
+                .map_err(|_| anyhow!("invalid trusted SSH signer"))?;
+            let pq = read_file_bounded(
+                &tail[tail.len() - 1],
+                mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES,
+            )
+            .map_err(|_| anyhow!("cannot read trusted ML-DSA key"))?;
+            let pq = pq[..]
+                .try_into()
+                .map_err(|_| anyhow!("invalid ML-DSA public key length"))?;
+            let mut provider = StandardInputBearerProvider::read()?;
+            let tips = if cli.command.as_str() == "publish-dual" {
+                let oid = |s: &str| {
+                    mrml_git::ObjectId::parse_for(repo.object_format(), s)
+                        .ok_or_else(|| anyhow!("exact object ID required"))
+                };
+                mrml_git::publish_dual_https(
+                    &repo,
+                    &remote,
+                    &tail[1],
+                    oid(&tail[2])?,
+                    [oid(&tail[3])?, oid(&tail[4])?],
+                    &ssh,
+                    pq,
+                    &mut provider,
+                )
+                .map_err(|e| anyhow!("{}", e))?
+            } else {
+                mrml_git::fetch_dual_https(&repo, &remote, &tail[1], &ssh, pq, &mut provider)
+                    .map_err(|e| anyhow!("{}", e))?
+            };
+            println!("dual commit {} notes {}", tips[0], tips[1]);
             Ok(())
         }
         "verify-dual" if tail.len() == 3 => {
