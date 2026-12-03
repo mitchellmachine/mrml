@@ -28,7 +28,12 @@ compile_name = "mrml-crypto"
 package = "org.mrml.library.crypto"
 provider_profile = "core"
 scope = "compile"
-test_only = true
+
+[[dependency]]
+alias = "mrml_config"
+compile_name = "mrml-config"
+package = "org.mrml.service.config"
+scope = "compile"
 
 [[dependency]]
 alias = "mrml_kernel"

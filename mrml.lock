@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 305
+compile_edges = 306
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 250
+package_edges = 252
 system_release_edges = 3
 
 [[package]]
@@ -1044,9 +1044,9 @@ isolation_default = "platform"
 isolation_minimum = "platform"
 isolation_maximum = "platform"
 isolation_supported = ["platform"]
-compile_dependencies = ["org.mrml.interface.graphics.render", "org.mrml.interface.storage.block-provider", "org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.library.storage.usb", "org.mrml.service.compositor", "org.mrml.service.desktop", "org.mrml.service.hardware-supervisor", "org.mrml.service.input-ps2-broker", "org.mrml.service.input-usb-keyboard", "org.mrml.service.storage", "org.mrml.system.kernel", "org.mrml.test.usb-fat32-qtest"]
+compile_dependencies = ["org.mrml.interface.graphics.render", "org.mrml.interface.storage.block-provider", "org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.library.storage.usb", "org.mrml.service.compositor", "org.mrml.service.config", "org.mrml.service.desktop", "org.mrml.service.hardware-supervisor", "org.mrml.service.input-ps2-broker", "org.mrml.service.input-usb-keyboard", "org.mrml.service.storage", "org.mrml.system.kernel", "org.mrml.test.usb-fat32-qtest"]
 
-static_runtime = ["org.mrml.library.runtime", "org.mrml.system.kernel"]
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.service.config", "org.mrml.system.kernel"]
 boot_bound = []
 system_release_bound = []
 

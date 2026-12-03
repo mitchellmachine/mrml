@@ -14,6 +14,21 @@ include!("config/implementation.rs");
 #[path = "config/mixed_pair.rs"]
 mod mixed_pair;
 pub use mixed_pair::{MixedPairError, MixedPairSelection, PreparedMixedPair, PrivateImageStage};
+#[path = "config/service_pair.rs"]
+mod service_pair;
+pub use service_pair::{ServicePairMember, ServicePairPool, ServicePairError, ReservedServiceImage};
+#[path = "config/service_guest_pair.rs"]
+mod service_guest_pair;
+pub use service_guest_pair::{
+    ReservedServiceGuest, ServiceDomainResources, ServiceGuestCpuBudget, ServiceGuestPair,
+    ServiceGuestPairError, ServicePairCapacity, ServicePairProvisionRequest, StoppedServiceRegistrations,
+};
+#[path = "config/installed_pair_budget.rs"]
+mod installed_pair_budget;
+pub use installed_pair_budget::InstalledPairBudgetSetting;
+#[path = "config/installed_service_images.rs"]
+mod installed_service_images;
+pub use installed_service_images::{InstalledServiceImages, InstalledServiceRead};
 include!("config/tests.rs");
 
 #[cfg(test)]

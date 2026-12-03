@@ -1065,12 +1065,13 @@ pub unsafe fn recover_total_control_plane<const DOMAINS: usize>(
     RecoveredDeploymentTotalControlPlane<1, 4, 2, 1, DOMAINS>,
     HostedRecoveryProbeBuildError<()>,
 > {
-    recover_total_control_plane_with_domain_policy::<DOMAINS>(
+    recover_total_control_plane_with_domain_policy::<DOMAINS, 4>(
         handoff,
         release_bytes,
         expected_release_key,
         release_output,
         false,
+        None,
         None,
         None,
     )
@@ -1093,12 +1094,13 @@ pub unsafe fn recover_distinct_total_control_plane(
     release_output: &mut [u8],
 ) -> Result<RecoveredDeploymentTotalControlPlane<1, 4, 2, 1, 2>, HostedRecoveryProbeBuildError<()>>
 {
-    recover_total_control_plane_with_domain_policy::<2>(
+    recover_total_control_plane_with_domain_policy::<2, 4>(
         handoff,
         release_bytes,
         expected_release_key,
         release_output,
         true,
+        None,
         None,
         None,
     )
@@ -1155,7 +1157,7 @@ pub unsafe fn recover_distinct_total_control_plane_with_installed_services<'out>
     ),
     HostedRecoveryProbeBuildError<()>,
 > {
-    let (owner, executables) = recover_total_control_plane_with_domain_policy::<2>(
+    let (owner, executables) = recover_total_control_plane_with_domain_policy::<2, 4>(
         handoff,
         release_bytes,
         expected_release_key,
@@ -1163,14 +1165,15 @@ pub unsafe fn recover_distinct_total_control_plane_with_installed_services<'out>
         true,
         Some(services),
         Some(image),
+        None,
     )?;
     Ok((
         owner,
-        executables.ok_or(HostedRecoveryProbeError::ServiceExecutable)?,
+        executables.ok_or(HostedRecoveryProbeError::ServiceExecutable)?.into_executables(),
     ))
 }
 
-fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize>(
+fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize, const SETTINGS: usize>(
     handoff: &BootHandoff,
     release_bytes: &[u8],
     expected_release_key: &[u8; 64],
@@ -1178,10 +1181,11 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize>(
     distinct_domains: bool,
     services: Option<[HostedInstalledService<'_, 'out>; 2]>,
     image: Option<HostedRecoveryDisk<'_>>,
+    budget: Option<[crate::ServiceDomainResources; 2]>,
 ) -> Result<
     (
-        RecoveredDeploymentTotalControlPlane<1, 4, 2, 1, DOMAINS>,
-        Option<[VerifiedExecutable<'out>; 2]>,
+        RecoveredDeploymentTotalControlPlane<1, SETTINGS, 2, 1, DOMAINS>,
+        Option<super::InstalledServiceImages<'out>>,
     ),
     HostedRecoveryProbeBuildError<()>,
 > {
@@ -1288,7 +1292,7 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize>(
         mrml_kernel::IsolationPlacement::NativeService,
     )
     .map_err(|_| HostedRecoveryProbeError::Configuration)?;
-    let mut configuration = ConfigurationService::<4, 2>::new(
+    let mut configuration = ConfigurationService::<SETTINGS, 2>::new(
         root_object,
         &[
             restart_schema,
@@ -1298,7 +1302,7 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize>(
         ],
     )
     .map_err(|_| HostedRecoveryProbeError::Configuration)?;
-    let mut capabilities = CapabilitySpace::<10>::new();
+    let mut capabilities = CapabilitySpace::<11>::new();
     let root_control = capabilities
         .insert(root_object, Rights::CONTROL)
         .map_err(|_| HostedRecoveryProbeError::Configuration)?;
@@ -1333,7 +1337,17 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize>(
         .map_err(|_| HostedRecoveryProbeError::Configuration)?;
     let mut encoded_restart = [0; PERSISTED_RESTART_POLICY_BYTES];
     restart.encode(&mut encoded_restart);
-    let mut update = ConfigTransaction::<4>::new(0);
+    let mut update = ConfigTransaction::<5>::new(0);
+    if let Some(domains) = budget {
+        let setting = crate::InstalledPairBudgetSetting(SettingId::new(5).unwrap());
+        let write = capabilities.insert(crate::InstalledPairBudgetSetting::OBJECT, Rights::WRITE)
+            .map_err(|_| HostedRecoveryProbeError::Configuration)?;
+        let schema = setting.schema().map_err(|_| HostedRecoveryProbeError::Configuration)?;
+        configuration.admit_schema(&capabilities, root_control, schema)
+            .map_err(|_| HostedRecoveryProbeError::Configuration)?;
+        setting.stage(&mut update, write, active_release, domains)
+            .map_err(|_| HostedRecoveryProbeError::Configuration)?;
+    }
     update
         .push(ConfigUpdate::new(
             restart_setting,
@@ -1445,35 +1459,22 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize>(
             (object(13), CONFIGURATION_GENERATION),
             (object(14), CONFIGURATION_GENERATION),
         ];
-        reachable
-            .select_service_files(requests)
-            .map_err(|_| HostedRecoveryProbeError::ServiceExecutable)?;
         let mut reads = StorageAuthorityTable::<2>::new();
-        let mut recover_service =
-            |request: (StorageObjectId, u64), service: HostedInstalledService<'_, 'out>| {
-                let handle = reads
-                    .insert(
-                        request.0,
-                        StorageObjectKind::File,
-                        StorageRights::READ,
-                        principal(),
-                    )
-                    .map_err(|_| HostedRecoveryProbeError::ServiceExecutable)?;
-                reachable
-                    .read_verified_service_executable(
-                        request,
-                        &reads,
-                        handle,
-                        principal(),
-                        service.root,
-                        service.output,
-                    )
-                    .map_err(|_| HostedRecoveryProbeError::ServiceExecutable)
-            };
-        Some([
-            recover_service(requests[0], first)?,
-            recover_service(requests[1], second)?,
-        ])
+        let mut handle = |file: (StorageObjectId, u64)| {
+            reads.insert(file.0, StorageObjectKind::File, StorageRights::READ, principal())
+                .map_err(|_| HostedRecoveryProbeError::ServiceExecutable)
+        };
+        let inputs = [(requests[0], first), (requests[1], second)].map(|(file, service)| {
+            handle(file).map(|handle| super::InstalledServiceRead {
+                file, handle, root: service.root, output: service.output,
+            })
+        });
+        let [first, second] = inputs;
+        Some(
+            reachable
+                .read_verified_service_pair([first?, second?], &reads, principal())
+                .map_err(|_| HostedRecoveryProbeError::ServiceExecutable)?,
+        )
     } else {
         None
     };
@@ -1518,7 +1519,7 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize>(
     let mut configuration_reader = SharedCheckpointReader(&shared_volume);
     let mut authority_reader = SharedCheckpointReader(&shared_volume);
     let configuration_validator =
-        StableConfigurationRecoveryValidator::<4, 2, _, _, _>::new_selected(
+        StableConfigurationRecoveryValidator::<SETTINGS, 2, _, _, _>::new_selected(
             selected.configuration(),
             0,
             principal(),
@@ -1646,6 +1647,16 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize>(
             return Err(HostedRecoveryProbeError::Admission.into());
         }
     }
+    let executables = if let Some(images) = executables {
+        let [first, second] = bindings.as_slice() else {
+            return Err(HostedRecoveryProbeError::Admission.into());
+        };
+        let roles = [(first.domain(), first.package_id), (second.domain(), second.package_id)];
+        Some(images.in_release_order(total.installed_admission(), roles)
+            .map_err(|_| HostedRecoveryProbeError::ServiceExecutable)?)
+    } else {
+        None
+    };
     Ok((total, executables))
 }
 
@@ -1732,6 +1743,52 @@ pub(crate) mod tests {
         (signed, root)
     }
 
+    struct ImagePath(std::path::PathBuf);
+    impl Drop for ImagePath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    fn temporary_recovery_file() -> (File, ImagePath) {
+        (0..100)
+            .find_map(|serial| {
+                let path = std::env::temp_dir().join(std::format!(
+                    "mrml-config-blocks-{}-{serial}.img",
+                    std::process::id()
+                ));
+                match File::options()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(image) => Some((image, ImagePath(path))),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(error) => panic!("could not create probe image: {error}"),
+                }
+            })
+            .expect("no unused probe image path")
+    }
+
+    pub(crate) fn recover_pair_images<'out, const SETTINGS: usize>(
+        handoff: &BootHandoff,
+        release: &[u8],
+        key: &[u8; 64],
+        services: [HostedInstalledService<'_, 'out>; 2],
+        budget: Option<[crate::ServiceDomainResources; 2]>,
+    ) -> Result<
+        (RecoveredDeploymentTotalControlPlane<1, SETTINGS, 2, 1, 2>, crate::InstalledServiceImages<'out>),
+        HostedRecoveryProbeBuildError<()>,
+    > {
+        let mut output = std::vec![0; MAX_SYSTEM_RELEASE_BYTES];
+        let (mut image, _path) = temporary_recovery_file();
+        let (owner, images) = recover_total_control_plane_with_domain_policy::<2, SETTINGS>(
+            handoff, release, key, &mut output, true, Some(services),
+            Some(HostedRecoveryDisk::WriteFixture(&mut image)), budget,
+        )?;
+        Ok((owner, images.ok_or(HostedRecoveryProbeError::ServiceExecutable)?))
+    }
+
     impl HostedRecoveryImageFile for File {
         fn regular_file_len(&self) -> Result<u64, ()> {
             let metadata = self.metadata().map_err(|_| ())?;
@@ -1757,30 +1814,7 @@ pub(crate) mod tests {
     fn installed_disk_reads_fail_closed_when_service_blocks_change_or_disappear() {
         // Keep the original file object selected, even when another handle
         // changes or truncates it. Never recover from the pristine seed bytes.
-        struct ImagePath(std::path::PathBuf);
-        impl Drop for ImagePath {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let (mut image, _path) = (0..100)
-            .find_map(|serial| {
-                let path = std::env::temp_dir().join(std::format!(
-                    "mrml-config-blocks-{}-{serial}.img",
-                    std::process::id()
-                ));
-                match File::options()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                {
-                    Ok(image) => Some((image, ImagePath(path))),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(error) => panic!("could not create probe image: {error}"),
-                }
-            })
-            .expect("no unused probe image path");
+        let (mut image, _path) = temporary_recovery_file();
         let mut other = image.try_clone().unwrap();
         let data = [0x42; BLOCK_BYTES];
         let mut backend = build_reachable_device(14, 1, &data, 1, &data, None).unwrap();
