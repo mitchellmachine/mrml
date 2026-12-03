@@ -1,7 +1,7 @@
 //! Foreground, ephemeral Git signer for a newly created Windows fixture.
 use mrml_crypto::{
     ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SECRET_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES,
-    ed25519_public, ml_dsa_65_keygen_random, ml_dsa_65_sign_randomized,
+    ed25519_public, ml_dsa_65_keygen, ml_dsa_65_keygen_random, ml_dsa_65_sign_randomized,
 };
 use mrml_git::{ObjectKind, Repository};
 use mrml_ssh::{AllowedSigningKey, ed25519_git_public_line, sign_ed25519_git};
@@ -10,6 +10,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -28,6 +29,23 @@ impl Keys {
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    fn from_seeds(seeds: &mrml_runtime::LockedPages<64>) -> Result<Box<Self>> {
+        let mut keys = Box::new(Self {
+            seed: mrml_runtime::LockedPages::new().ok_or("cannot lock key pages")?,
+            secret: mrml_runtime::LockedPages::new().ok_or("cannot lock key pages")?,
+            public: [0; ML_DSA_65_PUBLIC_KEY_BYTES],
+        });
+        keys.seed.bytes_mut().copy_from_slice(&seeds.bytes()[..32]);
+        ml_dsa_65_keygen(
+            seeds.bytes()[32..]
+                .try_into()
+                .map_err(|_| "invalid seeds")?,
+            &mut keys.public,
+            keys.secret.bytes_mut(),
+        )
+        .map_err(|_| "key generation failed")?;
+        Ok(keys)
+    }
     fn generate() -> Result<Box<Self>> {
         let mut keys = Box::new(Self {
             seed: mrml_runtime::LockedPages::new().ok_or("cannot lock key pages")?,
@@ -63,9 +81,12 @@ struct Agent {
     client: PathBuf,
     _directories: Vec<File>,
     _client_image: File,
+    image_pinned_at: u64,
     audit: File,
     notify: bool,
     keys: Option<Box<Keys>>,
+    generation: u64,
+    readers: Arc<()>,
 }
 
 impl Agent {
@@ -103,9 +124,20 @@ impl Agent {
             client,
             _directories: directories,
             _client_image: client_image,
+            image_pinned_at: u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| "invalid clock")?
+                    .as_nanos()
+                    / 100
+                    + 116444736000000000,
+            )
+            .map_err(|_| "invalid clock")?,
             audit,
             notify,
             keys: None,
+            generation: 0,
+            readers: Arc::new(()),
         })
     }
 
@@ -113,11 +145,25 @@ impl Agent {
         if self.keys.is_some() {
             return Err("already unlocked");
         }
-        let keys = Keys::generate()?;
+        self.activate(Keys::generate()?)
+    }
+
+    fn activate(&mut self, keys: Box<Keys>) -> Result<()> {
         let line = ed25519_git_public_line(&ed25519_public(keys.seed.bytes()))
             .map_err(|_| "invalid public key")?;
         let pair = keys.identifier();
         let path = self.root.join(".git").join(pair);
+        if path.exists() {
+            let _dir = retain_directory(&path)?;
+            if fs::read(path.join("allowed-signers")).ok().as_deref()
+                != Some(format!("fixture@example.invalid {line}\n").as_bytes())
+                || fs::read(path.join("ml-dsa.pub")).ok().as_deref() != Some(&keys.public[..])
+            {
+                return Err("public identity mismatch");
+            }
+            self.keys = Some(keys);
+            return Ok(());
+        }
         fs::create_dir(&path).map_err(|_| "cannot create public identity directory")?;
         fs::write(
             path.join("allowed-signers"),
@@ -129,6 +175,39 @@ impl Agent {
         Ok(())
     }
 
+    fn protected(
+        &mut self,
+        existing: Option<&str>,
+        factor: &mrml_runtime::LockedPages<32>,
+    ) -> Result<String> {
+        if self.keys.is_some() {
+            return Err("already unlocked");
+        }
+        let mut seeds = mrml_runtime::LockedPages::new().ok_or("cannot lock key pages")?;
+        if let Some(id) = existing {
+            mrml_runtime::unlock_git_fixture(id, factor, &mut seeds)
+                .ok_or("identity unavailable")?;
+        } else {
+            mrml_runtime::fill_random(seeds.bytes_mut()).map_err(|_| "entropy unavailable")?;
+        }
+        let keys = Keys::from_seeds(&seeds)?;
+        let id = keys.identifier();
+        if let Some(expected) = existing {
+            if id != expected {
+                return Err("public identity mismatch");
+            }
+        } else {
+            mrml_runtime::seal_git_fixture(&id, &seeds, factor)
+                .ok_or("identity enrollment failed")?;
+        }
+        if let Err(e) = self.activate(keys) {
+            if existing.is_none() {
+                let _ = mrml_runtime::forget_git_fixture(&id);
+            }
+            return Err(e);
+        }
+        Ok(id)
+    }
     fn use_event(&mut self, algorithm: &str) -> Result<()> {
         writeln!(self.audit, "git-commit {algorithm} use-start")
             .and_then(|_| self.audit.sync_data())
@@ -223,18 +302,156 @@ impl Agent {
         Ok(format!("SIGNED {id} {proof} {}", keys.identifier()))
     }
 
-    fn grant(&mut self, uses: u8) -> Result<()> {
-        if self.keys.is_none() {
+    fn revoke(&mut self, lock: bool) -> Result<()> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or("grant generation exhausted")?;
+        if lock {
+            self.keys = None;
+        }
+        writeln!(
+            self.audit,
+            "git-commit grants {}",
+            if lock { "locked" } else { "revoked" }
+        )
+        .and_then(|_| self.audit.sync_data())
+        .map_err(|_| "audit unavailable")
+    }
+
+    fn sign_granted(&mut self, generation: u64, message: &str) -> Result<String> {
+        if generation != self.generation {
+            return Err("grant revoked");
+        }
+        self.sign(message)
+    }
+
+    fn attach(agent: &Arc<Mutex<Self>>, pid: u32, uses: u8) -> Result<()> {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        let state = agent.lock().map_err(|_| "agent unavailable")?;
+        if state.keys.is_none() || !(1..=16).contains(&uses) {
+            return Err("locked or invalid use limit");
+        }
+        // The owner selects the exact PID. SQOS anonymous prevents a pipe server
+        // from impersonating the broker even during an unsuccessful attachment.
+        let pipe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(0x100000)
+            .open(format!(r"\\.\pipe\mrml-git-fixture-{pid}"))
+            .map_err(|_| "local client unavailable")?;
+        let mut image = vec![0u16; 32768];
+        let n = mrml_runtime::approved_git_pipe_image(
+            pipe.as_raw_handle() as usize,
+            pid,
+            &mut image,
+            state.image_pinned_at,
+        )
+        .ok_or("client logon identity mismatch")?;
+        let image = PathBuf::from(std::ffi::OsString::from_wide(&image[..n]));
+        if image
+            .canonicalize()
+            .map_err(|_| "client image unavailable")?
+            != state.client
+        {
+            return Err("client image mismatch");
+        }
+        if Arc::strong_count(&state.readers) >= 9 {
+            return Err("client limit reached");
+        }
+        let permit = Arc::clone(&state.readers);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let generation = state.generation;
+        drop(state);
+        let read = pipe.try_clone().map_err(|_| "missing client pipe")?;
+        let agent = Arc::clone(agent);
+        std::thread::Builder::new()
+            .spawn(move || Self::serve(agent, generation, uses, read, pipe, permit, deadline))
+            .map_err(|_| "cannot start grant")?;
+        Ok(())
+    }
+
+    fn serve(
+        agent: Arc<Mutex<Self>>,
+        generation: u64,
+        uses: u8,
+        read: impl Read + Send + 'static,
+        mut response: impl Write,
+        permit: Arc<()>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut requests = BufReader::new(read);
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let (answered, next_request) = std::sync::mpsc::sync_channel(0);
+        let reader_permit = Arc::clone(&permit);
+        std::thread::spawn(move || {
+            let _reader_permit = reader_permit;
+            loop {
+                let mut line = String::new();
+                let result = requests.by_ref().take(1100).read_line(&mut line);
+                match result {
+                    Ok(0) => break,
+                    Ok(n) if n < 1100 && line.ends_with('\n') => {
+                        if send.send(Ok(line)).is_err() || next_request.recv().is_err() {
+                            break;
+                        }
+                    }
+                    _ => {
+                        let _ = send.send(Err("invalid client frame"));
+                        break;
+                    }
+                }
+            }
+        });
+        let mut left = uses;
+        for _ in 0..32 {
+            let line =
+                match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(line) => line?,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        return Err("grant expired");
+                    }
+                };
+            let reply = match line.trim_end_matches(['\r', '\n']).strip_prefix("commit ") {
+                Some(message) if left > 0 && Instant::now() < deadline => {
+                    left -= 1;
+                    let mut state = agent.lock().map_err(|_| "agent unavailable")?;
+                    if Instant::now() >= deadline {
+                        return Err("grant expired");
+                    }
+                    state
+                        .sign_granted(generation, message)
+                        .unwrap_or_else(|e| format!("DENIED {e}"))
+                }
+                _ => "DENIED outside grant".into(),
+            };
+            writeln!(response, "{reply}")
+                .and_then(|_| response.flush())
+                .map_err(|_| "client disconnected")?;
+            answered.send(()).map_err(|_| "client disconnected")?;
+        }
+        Ok(())
+    }
+    fn grant(agent: &Arc<Mutex<Self>>, uses: u8) -> Result<()> {
+        let state = agent.lock().map_err(|_| "agent unavailable")?;
+        if state.keys.is_none() {
             return Err("locked");
         }
         if !(1..=16).contains(&uses) {
             return Err("invalid use limit");
         }
+        if Arc::strong_count(&state.readers) >= 9 {
+            return Err("client limit reached");
+        }
+        let permit = Arc::clone(&state.readers);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let generation = state.generation;
         // Only the broker-launched executable receives these fresh pipe ends.
         // No public listener, token on disk, or transferable command-line secret.
-        let mut child = Command::new(&self.client)
+        let mut child = Command::new(&state.client)
             .arg("agent-request")
-            .current_dir(&self.root)
+            .current_dir(&state.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -245,54 +462,24 @@ impl Agent {
             let _ = child.wait();
             return Err("client logon identity mismatch");
         }
-        let result = (|| {
-            let mut response = child.stdin.take().ok_or("missing client pipe")?;
-            let mut requests = BufReader::new(child.stdout.take().ok_or("missing client pipe")?);
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                loop {
-                    let mut line = String::new();
-                    let result = requests.by_ref().take(1100).read_line(&mut line);
-                    match result {
-                        Ok(0) => break,
-                        Ok(n) if n < 1100 && line.ends_with('\n') => {
-                            if send.send(Ok(line)).is_err() {
-                                break;
-                            }
-                        }
-                        _ => {
-                            let _ = send.send(Err("invalid client frame"));
-                            break;
-                        }
-                    }
-                }
-            });
-            let mut left = uses;
-            for _ in 0..32 {
-                let line = match receive
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                {
-                    Ok(line) => line?,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err("grant expired"),
-                };
-                let reply = match line.trim_end_matches(['\r', '\n']).strip_prefix("commit ") {
-                    Some(message) if left > 0 && Instant::now() < deadline => {
-                        left -= 1;
-                        self.sign(message).unwrap_or_else(|e| format!("DENIED {e}"))
-                    }
-                    _ => "DENIED outside grant".into(),
-                };
-                writeln!(response, "{reply}")
-                    .and_then(|_| response.flush())
-                    .map_err(|_| "client disconnected")?;
-            }
-            Ok(())
-        })();
-        let _ = child.kill();
-        let _ = child.wait();
-        result
+        drop(state);
+        let agent = Arc::clone(agent);
+        let serve = move || {
+            let result = (|| {
+                let response = child.stdin.take().ok_or("missing client pipe")?;
+                let requests = child.stdout.take().ok_or("missing client pipe")?;
+                Self::serve(
+                    agent, generation, uses, requests, response, permit, deadline,
+                )
+            })();
+            let _ = child.kill();
+            let _ = child.wait();
+            result
+        };
+        std::thread::Builder::new()
+            .spawn(serve)
+            .map_err(|_| "cannot start grant")?;
+        Ok(())
     }
 }
 
@@ -306,21 +493,82 @@ fn run() -> Result<()> {
             "usage: mrml-git-session-agent fixture-session NEW-DIRECTORY APPROVED-CLIENT --notify|--headless-fixture",
         );
     }
-    let mut agent = Agent::create(
+    let agent = Arc::new(Mutex::new(Agent::create(
         Path::new(&args[1]),
         Path::new(&args[2]),
         args[3] == "--notify",
-    )?;
+    )?));
     println!("READY locked");
     let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|_| "owner channel closed")?;
-        let result = match line.as_str() {
-            "add" => agent.add(),
+    use std::os::windows::io::AsRawHandle;
+    let owner_pipe = mrml_runtime::is_git_owner_pipe(stdin.as_raw_handle() as usize);
+    use std::os::windows::io::AsHandle;
+    // Reading one command byte at a time avoids buffering the following binary
+    // unlock factor in an ordinary stdin buffer. Only locked pages receive it.
+    let mut owner = File::from(
+        stdin
+            .as_handle()
+            .try_clone_to_owned()
+            .map_err(|_| "owner channel unavailable")?,
+    );
+    loop {
+        let mut command = Vec::with_capacity(96);
+        loop {
+            let mut byte = [0u8];
+            if owner.read(&mut byte).map_err(|_| "owner channel closed")? == 0 {
+                agent
+                    .lock()
+                    .map_err(|_| "agent unavailable")?
+                    .revoke(true)?;
+                return if command.is_empty() {
+                    Ok(())
+                } else {
+                    Err("incomplete owner command")
+                };
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+            if command.len() == 128 || !byte[0].is_ascii() {
+                return Err("invalid owner command");
+            }
+            command.push(byte[0]);
+        }
+        let line = std::str::from_utf8(&command)
+            .map_err(|_| "invalid owner command")?
+            .trim_end_matches('\r');
+        let result = match line {
+            cmd if cmd == "enroll-fixture" || cmd.starts_with("unlock-fixture ") => {
+                if !owner_pipe {
+                    return Err("protected owner pipe required");
+                }
+                let mut factor =
+                    mrml_runtime::LockedPages::<32>::new().ok_or("cannot lock owner factor")?;
+                owner
+                    .read_exact(factor.bytes_mut())
+                    .map_err(|_| "incomplete owner factor")?;
+                let id = cmd.strip_prefix("unlock-fixture ");
+                agent
+                    .lock()
+                    .map_err(|_| "agent unavailable")?
+                    .protected(id, &factor)
+                    .map(|id| println!("IDENTITY {id}"))
+            }
+            cmd if cmd.starts_with("forget-fixture ") => {
+                let mut state = agent.lock().map_err(|_| "agent unavailable")?;
+                state.revoke(true)?;
+                mrml_runtime::forget_git_fixture(&cmd[15..]).ok_or("identity unavailable")
+            }
+            "add" => agent.lock().map_err(|_| "agent unavailable")?.add(),
             "list" => {
                 println!(
                     "{}",
-                    if agent.keys.is_some() {
+                    if agent
+                        .lock()
+                        .map_err(|_| "agent unavailable")?
+                        .keys
+                        .is_some()
+                    {
                         "loaded"
                     } else {
                         "empty"
@@ -328,15 +576,34 @@ fn run() -> Result<()> {
                 );
                 Ok(())
             }
-            "lock" | "remove" => {
-                agent.keys = None;
-                Ok(())
+            "lock" | "remove" => agent.lock().map_err(|_| "agent unavailable")?.revoke(true),
+            "revoke" => agent.lock().map_err(|_| "agent unavailable")?.revoke(false),
+            cmd if cmd.starts_with("attach ") => {
+                let mut fields = cmd[7..].split_ascii_whitespace();
+                match (
+                    fields.next().and_then(|v| v.parse().ok()),
+                    fields.next().and_then(|v| v.parse().ok()),
+                    fields.next(),
+                ) {
+                    (Some(pid), Some(uses), None) => Agent::attach(&agent, pid, uses),
+                    _ => Err("invalid attachment"),
+                }
             }
-            "quit" => break,
+            "quit" => {
+                agent
+                    .lock()
+                    .map_err(|_| "agent unavailable")?
+                    .revoke(true)?;
+                break;
+            }
+            cmd if cmd.starts_with("grant-active ") => cmd[13..]
+                .parse::<u8>()
+                .map_err(|_| "invalid use limit")
+                .and_then(|n| Agent::grant(&agent, n)),
             cmd if cmd.starts_with("grant ") => cmd[6..]
                 .parse::<u8>()
                 .map_err(|_| "invalid use limit")
-                .and_then(|n| agent.grant(n)),
+                .and_then(|n| Agent::grant(&agent, n)),
             _ => Err("unknown owner command"),
         };
         match result {
@@ -357,6 +624,49 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn established_fixture_requires_owner_factor_after_restart() {
+        struct Enrollment(String);
+        impl Drop for Enrollment {
+            fn drop(&mut self) {
+                let _ = mrml_runtime::forget_git_fixture(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "mrml-established-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let client = std::env::current_exe().unwrap();
+        let mut factor = mrml_runtime::LockedPages::new().unwrap();
+        mrml_runtime::fill_random(factor.bytes_mut()).unwrap();
+        let mut first = Agent::create(&root.join("first"), &client, false).unwrap();
+        let id = Enrollment(first.protected(None, &factor).unwrap());
+        let pubkey = ed25519_public(first.keys.as_ref().unwrap().seed.bytes());
+        first.revoke(true).unwrap();
+        drop(first);
+        let mut second = Agent::create(&root.join("second"), &client, false).unwrap();
+        let wrong = mrml_runtime::LockedPages::new().unwrap();
+        assert!(second.protected(Some(&id.0), &wrong).is_err());
+        assert!(second.keys.is_none());
+        assert_eq!(second.protected(Some(&id.0), &factor).unwrap(), id.0);
+        assert_eq!(
+            ed25519_public(second.keys.as_ref().unwrap().seed.bytes()),
+            pubkey
+        );
+        assert!(
+            second
+                .sign("established identity")
+                .unwrap()
+                .starts_with("SIGNED ")
+        );
+        drop(second);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn native_logon_query_rejects_missing_peer() {
         assert!(mrml_runtime::same_logon_child(std::process::id()));
@@ -393,8 +703,19 @@ mod tests {
             .unwrap();
         std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
         assert!(agent.sign("wrong branch").is_err());
-        agent.keys = None;
-        assert!(agent.sign("after lock").is_err());
+        let generation = agent.generation;
+        agent.revoke(false).unwrap();
+        assert_eq!(
+            agent.sign_granted(generation, "revoked"),
+            Err("grant revoked")
+        );
+        let generation = agent.generation;
+        agent.revoke(true).unwrap();
+        agent.add().unwrap();
+        assert_eq!(
+            agent.sign_granted(generation, "reloaded"),
+            Err("grant revoked")
+        );
         drop(agent);
         std::fs::remove_dir_all(root).unwrap();
     }
