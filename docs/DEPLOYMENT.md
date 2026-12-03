@@ -616,6 +616,8 @@ each capability explicitly.
 
 ## Activation, recovery, and rollback
 
+Before activating a normal update, [rebuild the changed artifacts locally](build/REPRODUCIBLE_UPDATE_VERIFICATION.md#local-verification-before-activation) and compare the complete output. Only format-defined certificate/signing material is excluded from the comparison and verified separately. A mismatch or missing verification leaves the current generation active.
+
 Online servicing resolves a requested change into a staged candidate generation;
 active immutable packages are never patched in place. Offline servicing exposes
 a capability-scoped package/configuration object view of an image and commits or
