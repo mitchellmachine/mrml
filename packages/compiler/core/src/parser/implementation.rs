@@ -2649,6 +2649,7 @@ impl HostedEnumLayout {
 enum EnumPayloadLayout {
     Fields { tag_size: u16 },
     Transparent,
+    Fieldless,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2868,9 +2869,16 @@ pub struct EnumDeclaration<'source> {
     pub(crate) pointer_width_requirement: Option<(u8, Span)>,
     pending_payload_offset: Option<usize>,
     variants: &'source str,
+    target_pointer_width: Option<&'static str>,
 }
 
 impl<'source> EnumDeclaration<'source> {
+    fn variant_parser(&self) -> Parser<'source> {
+        let mut parser = Parser::new(self.variants);
+        parser.target_pointer_width = self.target_pointer_width;
+        parser
+    }
+
     pub(crate) fn minimum_alignment(&self) -> u128 {
         u128::from(self.repr_align.unwrap_or(1))
     }
@@ -2989,7 +2997,7 @@ impl<'source> EnumDeclaration<'source> {
             error.span.end += source_start;
             error
         };
-        let mut parser = Parser::new(self.variants);
+        let mut parser = self.variant_parser();
         let mut previous = None;
         let mut union = None;
         while parser
@@ -3010,12 +3018,14 @@ impl<'source> EnumDeclaration<'source> {
                 }
                 result => result.map_err(&rebase)?,
             };
-            if let Some(payload) = variant.payload_layout {
-                union
-                    .get_or_insert(payload.layout)
-                    .include_variant(payload.layout);
+            if let Some(variant) = variant {
+                if let Some(payload) = variant.payload_layout {
+                    union
+                        .get_or_insert(payload.layout)
+                        .include_variant(payload.layout);
+                }
+                previous = Some(variant.value);
             }
-            previous = Some(variant.value);
             if parser.take_text(",").map_err(&rebase)?.is_none() {
                 break;
             }
@@ -3042,24 +3052,33 @@ impl<'source> EnumDeclaration<'source> {
         let bits = representation.bits(64)?;
         let zero = if representation.is_signed() { 1u128 << (bits - 1) } else { 0 };
         let maximum = u128::MAX >> (128 - bits);
-        let mut parser = Parser::new(self.variants);
+        let mut parser = self.variant_parser();
         let mut previous = None;
         while parser
             .peek()
             .ok()?
             .is_some_and(|token| token.kind != TokenKind::CloseBrace)
         {
-            let variant = parser
-                .enum_variant(representation, zero, maximum, previous, None, None)
-                .ok()?;
-            if variant.name.text == name {
-                return Some((
+            if let Some(variant) = parser
+                .enum_variant(
                     representation,
-                    variant.value.wrapping_sub(zero),
-                    variant.form,
-                ));
+                    zero,
+                    maximum,
+                    previous,
+                    Some(EnumPayloadLayout::Fieldless),
+                    None,
+                )
+                .ok()?
+            {
+                if variant.name.text == name {
+                    return Some((
+                        representation,
+                        variant.value.wrapping_sub(zero),
+                        variant.form,
+                    ));
+                }
+                previous = Some(variant.value);
             }
-            previous = Some(variant.value);
             if parser.take_text(",").ok()?.is_none() {
                 break;
             }
@@ -6405,15 +6424,27 @@ impl<'source> Parser<'source> {
                 ParseErrorKind::ExpectedAttributeDelimiter,
             )?;
             let attribute = self.named_identifier()?;
-            if !matches!(attribute.text, "no_std" | "no_main") {
-                return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(attribute)));
-            }
+            self.freestanding_crate_attribute(attribute, 0)?;
             self.expect_kind(
                 TokenKind::CloseBracket,
                 ParseErrorKind::ExpectedAttributeDelimiter,
             )?;
         }
         Ok(())
+    }
+
+    fn freestanding_crate_attribute(
+        &mut self,
+        attribute: Token<'source>,
+        depth: usize,
+    ) -> Result<(), ParseError> {
+        match attribute.text {
+            "no_std" | "no_main" => Ok(()),
+            "cfg_attr" => self.conditional_attributes(attribute, depth, |parser, selected| {
+                parser.freestanding_crate_attribute(selected, depth + 1)
+            }),
+            _ => Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(attribute))),
+        }
     }
 
     fn representation_alignment(&mut self) -> Result<u32, ParseError> {
@@ -6621,6 +6652,15 @@ impl<'source> Parser<'source> {
         }
     }
 
+    fn cfg_attribute_condition(&mut self) -> Result<bool, ParseError> {
+        let invalid = ParseErrorKind::InvalidConfigurationPredicate;
+        self.expect_kind(TokenKind::OpenParen, invalid)?;
+        let enabled = self.configuration_predicate(0)?;
+        self.take_text(",")?;
+        self.expect_kind(TokenKind::CloseParen, invalid)?;
+        Ok(enabled)
+    }
+
     fn configurable_item_attribute(
         &mut self,
         namespace: Token<'source>,
@@ -6628,18 +6668,16 @@ impl<'source> Parser<'source> {
         depth: usize,
     ) -> Result<bool, ParseError> {
         match namespace.text {
-            "cfg" => {
-                let invalid = ParseErrorKind::InvalidConfigurationPredicate;
-                self.expect_kind(TokenKind::OpenParen, invalid)?;
-                attributes.disabled |= !self.configuration_predicate(0)?;
-                self.take_text(",")?;
-                self.expect_kind(TokenKind::CloseParen, invalid)?;
-            }
+            "cfg" => attributes.disabled |= !self.cfg_attribute_condition()?,
             "cfg_attr" => {
-                if depth == MAX_DELIMITER_DEPTH {
-                    return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(namespace)));
-                }
-                self.conditional_item_attributes(attributes, depth + 1)?;
+                self.conditional_attributes(namespace, depth, |parser, attribute| {
+                    if !parser.configurable_item_attribute(attribute, attributes, depth + 1)? {
+                        return Err(
+                            parser.error(ParseErrorKind::UnsupportedAttribute, Some(attribute))
+                        );
+                    }
+                    Ok(())
+                })?;
             }
             "repr" => self.item_representation(namespace, attributes)?,
             _ => {
@@ -6656,11 +6694,15 @@ impl<'source> Parser<'source> {
         Ok(true)
     }
 
-    fn conditional_item_attributes(
+    fn conditional_attributes(
         &mut self,
-        attributes: &mut ItemAttributes<'source>,
+        attribute: Token<'source>,
         depth: usize,
+        mut apply: impl FnMut(&mut Self, Token<'source>) -> Result<(), ParseError>,
     ) -> Result<(), ParseError> {
+        if depth == MAX_DELIMITER_DEPTH {
+            return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(attribute)));
+        }
         let invalid = ParseErrorKind::InvalidConditionalAttribute;
         self.expect_kind(TokenKind::OpenParen, invalid)?;
         let active = self.configuration_predicate(0)?;
@@ -6671,9 +6713,7 @@ impl<'source> Parser<'source> {
                 .and_then(Token::identifier)
                 .ok_or_else(|| self.error(invalid, token))?;
             if active {
-                if !self.configurable_item_attribute(namespace, attributes, depth)? {
-                    return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(namespace)));
-                }
+                apply(self, namespace)?;
             } else {
                 self.skip_inactive_attribute_input()?;
             }
@@ -8542,6 +8582,42 @@ impl<'source> Parser<'source> {
         Ok(Some(false))
     }
 
+    fn member_cfg_condition(
+        &mut self,
+        attribute: Token<'source>,
+        depth: usize,
+    ) -> Result<bool, ParseError> {
+        match attribute.text {
+            "cfg" => self.cfg_attribute_condition(),
+            "cfg_attr" => {
+                let mut enabled = true;
+                self.conditional_attributes(attribute, depth, |parser, child| {
+                    enabled &= parser.member_cfg_condition(child, depth + 1)?;
+                    Ok(())
+                })?;
+                Ok(enabled)
+            }
+            _ => Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(attribute))),
+        }
+    }
+
+    fn cfg_attributes_enabled(&mut self) -> Result<bool, ParseError> {
+        let mut enabled = true;
+        while self.take_text("#")?.is_some() {
+            self.expect_kind(
+                TokenKind::OpenBracket,
+                ParseErrorKind::ExpectedAttributeDelimiter,
+            )?;
+            let attribute = self.identifier()?;
+            enabled &= self.member_cfg_condition(attribute, 0)?;
+            self.expect_kind(
+                TokenKind::CloseBracket,
+                ParseErrorKind::ExpectedAttributeDelimiter,
+            )?;
+        }
+        Ok(enabled)
+    }
+
     fn struct_fields(
         &mut self,
         declaration: &mut StructDeclaration<'source>,
@@ -8553,8 +8629,9 @@ impl<'source> Parser<'source> {
             (TokenKind::CloseParen, ")")
         };
         while self.take_text(closing_text)?.is_none() {
-            if declaration.field_count == MAX_STRUCT_FIELDS {
-                let field = self.peek()?;
+            let field = self.peek()?;
+            let enabled = self.cfg_attributes_enabled()?;
+            if enabled && declaration.field_count == MAX_STRUCT_FIELDS {
                 return Err(self.error(ParseErrorKind::TooManyStructFields, field));
             }
             let public = self.visibility()?.unwrap_or(false);
@@ -8564,11 +8641,12 @@ impl<'source> Parser<'source> {
                     return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(name)));
                 }
                 self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedStructFieldColon)?;
-                if declaration
-                    .fields()
-                    .iter()
-                    .flatten()
-                    .any(|prior| prior.name == Some(name.text))
+                if enabled
+                    && declaration
+                        .fields()
+                        .iter()
+                        .flatten()
+                        .any(|prior| prior.name == Some(name.text))
                 {
                     return Err(self.error(ParseErrorKind::DuplicateStructField, Some(name)));
                 }
@@ -8577,13 +8655,15 @@ impl<'source> Parser<'source> {
                 None
             };
             let ty = self.type_until(&[TokenKind::Comma, closing_kind])?;
-            declaration.fields[declaration.field_count] = Some(StructField {
-                public,
-                name: name.map(|name| name.text),
-                name_span: name.map(|name| name.span),
-                ty,
-            });
-            declaration.field_count += 1;
+            if enabled {
+                declaration.fields[declaration.field_count] = Some(StructField {
+                    public,
+                    name: name.map(|name| name.text),
+                    name_span: name.map(|name| name.span),
+                    ty,
+                });
+                declaration.field_count += 1;
+            }
             if self.take_text(closing_text)?.is_some() {
                 return Ok(());
             }
@@ -8713,10 +8793,10 @@ impl<'source> Parser<'source> {
         opening: Token<'source>,
         representation: EnumPayloadLayout,
         resolve_layout: Option<&dyn Fn(&'source str) -> Option<HostedEnumLayout>>,
-    ) -> Result<ParsedEnumPayload, ParseError> {
+    ) -> Result<Option<ParsedEnumPayload>, ParseError> {
         let tag_size = match representation {
             EnumPayloadLayout::Fields { tag_size } => u128::from(tag_size),
-            EnumPayloadLayout::Transparent => 0,
+            EnumPayloadLayout::Transparent | EnumPayloadLayout::Fieldless => 0,
         };
         let named = opening.kind == TokenKind::OpenBrace;
         let (closing_kind, closing_text) = if named {
@@ -8733,62 +8813,118 @@ impl<'source> Parser<'source> {
             needs_type_resolution: false,
         };
         let mut names = [None; MAX_STRUCT_FIELDS];
-        for index in 0..MAX_STRUCT_FIELDS {
+        let mut count = 0;
+        while self.take_text(closing_text)?.is_none() {
+            let field = self.peek()?;
+            let enabled = self.cfg_attributes_enabled()?;
+            if enabled && count == MAX_STRUCT_FIELDS {
+                return Err(self.error(ParseErrorKind::TooManyStructFields, field));
+            }
             if named {
                 let name = self.value_identifier()?;
                 if name.text == "_" {
                     return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(name)));
                 }
                 self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedStructFieldColon)?;
-                if names[..index].contains(&Some(name.text)) {
-                    return Err(self.error(ParseErrorKind::DuplicateStructField, Some(name)));
+                if enabled {
+                    if names[..count].contains(&Some(name.text)) {
+                        return Err(self.error(ParseErrorKind::DuplicateStructField, Some(name)));
+                    }
+                    names[count] = Some(name.text);
                 }
-                names[index] = Some(name.text);
             }
             let ty = self.type_until(&[TokenKind::Comma, closing_kind])?;
-            let field = hosted_enum_payload_layout(ty.text)
-                .or_else(|| {
-                    if let Some(resolve_layout) = resolve_layout {
-                        return resolve_layout(ty.text);
-                    }
-                    if enum_payload_type_needs_resolution(ty.text) {
-                        payload.needs_type_resolution = true;
-                        // Module parsing completes deferred layouts before returning.
-                        Some(HostedEnumLayout {
-                            size: 0,
-                            alignment: 1,
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .ok_or(ParseError {
-                    kind: ParseErrorKind::UnsupportedEnumPayload,
+            if enabled {
+                if matches!(representation, EnumPayloadLayout::Fieldless) {
+                    return Err(ParseError {
+                        kind: ParseErrorKind::UnsupportedEnumDeclaration,
+                        span: ty.span,
+                    });
+                }
+                let field = hosted_enum_payload_layout(ty.text)
+                    .or_else(|| {
+                        if let Some(resolve_layout) = resolve_layout {
+                            return resolve_layout(ty.text);
+                        }
+                        if enum_payload_type_needs_resolution(ty.text) {
+                            payload.needs_type_resolution = true;
+                            // Module parsing completes deferred layouts before returning.
+                            Some(HostedEnumLayout {
+                                size: 0,
+                                alignment: 1,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or(ParseError {
+                        kind: ParseErrorKind::UnsupportedEnumPayload,
+                        span: ty.span,
+                    })?;
+                if matches!(representation, EnumPayloadLayout::Transparent)
+                    && payload.layout.contributes_layout()
+                    && field.contributes_layout()
+                {
+                    return Err(ParseError {
+                        kind: ParseErrorKind::TooManyTransparentEnumFields,
+                        span: ty.span,
+                    });
+                }
+                payload.layout.append(field).ok_or(ParseError {
+                    kind: ParseErrorKind::EnumPayloadLayoutOverflow,
                     span: ty.span,
                 })?;
-            if matches!(representation, EnumPayloadLayout::Transparent)
-                && payload.layout.contributes_layout()
-                && field.contributes_layout()
-            {
-                return Err(ParseError {
-                    kind: ParseErrorKind::TooManyTransparentEnumFields,
-                    span: ty.span,
-                });
+                count += 1;
             }
-            payload.layout.append(field).ok_or(ParseError {
-                kind: ParseErrorKind::EnumPayloadLayoutOverflow,
-                span: ty.span,
-            })?;
             if self.take_text(closing_text)?.is_some() {
-                return Ok(payload);
+                break;
             }
-            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedStructFieldSeparator)?;
-            if self.take_text(closing_text)?.is_some() {
-                return Ok(payload);
-            }
+            self.expect_kind(
+                TokenKind::Comma,
+                ParseErrorKind::ExpectedStructFieldSeparator,
+            )?;
         }
-        let field = self.peek()?;
-        Err(self.error(ParseErrorKind::TooManyStructFields, field))
+        Ok((count != 0).then_some(payload))
+    }
+
+    fn disabled_enum_variant(&mut self) -> Result<(), ParseError> {
+        if let Some(open) = self
+            .peek()?
+            .filter(|token| EnumVariantForm::delimited_by(token.kind).is_some())
+        {
+            self.take()?;
+            self.delimited_group(open)?;
+        }
+        if self.take_text("=")?.is_some() {
+            let (text, span) = self.initializer_until(
+                &[TokenKind::Comma, TokenKind::CloseBrace],
+                ParseErrorKind::ExpectedEnumVariantSeparator,
+            )?;
+            ExpressionParser::<MAX_ENUM_DISCRIMINANT_NODES>::new(text)
+                .without_block_bindings()
+                .parse()
+                .map_err(|error| ParseError {
+                    kind: ParseErrorKind::InvalidEnumDiscriminantExpression,
+                    span: Span {
+                        start: span.start + error.span.start,
+                        end: span.start + error.span.end,
+                    },
+                })?;
+        }
+        Ok(())
+    }
+
+    fn enum_variant_separator(&mut self) -> Result<(), ParseError> {
+        if !self
+            .peek()?
+            .is_some_and(|token| token.kind == TokenKind::CloseBrace)
+        {
+            self.expect_kind(
+                TokenKind::Comma,
+                ParseErrorKind::ExpectedEnumVariantSeparator,
+            )?;
+        }
+        Ok(())
     }
 
     fn enum_variant(
@@ -8799,30 +8935,35 @@ impl<'source> Parser<'source> {
         previous: Option<u128>,
         payload_representation: Option<EnumPayloadLayout>,
         resolve_layout: Option<&dyn Fn(&'source str) -> Option<HostedEnumLayout>>,
-    ) -> Result<ParsedEnumVariant<'source>, ParseError> {
+    ) -> Result<Option<ParsedEnumVariant<'source>>, ParseError> {
+        let enabled = self.cfg_attributes_enabled()?;
         let variant = self.take()?;
-        let variant = variant.and_then(Token::value_identifier)
+        let variant = variant
+            .and_then(Token::value_identifier)
             .filter(|token| token.text != "_")
             .ok_or_else(|| self.error(ParseErrorKind::ExpectedEnumVariantName, variant))?;
+        if !enabled {
+            self.disabled_enum_variant()?;
+            return Ok(None);
+        }
         let mut form = EnumVariantForm::Unit;
         let mut payload_layout = None;
         if let Some(opening) = self.peek()?
             && let Some((delimited_form, closing)) = EnumVariantForm::delimited_by(opening.kind)
         {
-            let empty = self
-                .lexer
-                .clone()
-                .next_token()
-                .map_err(Self::lexical)?
-                .is_some_and(|token| token.kind == closing);
-            if empty {
+            let first = self.lexer.clone().next_token().map_err(Self::lexical)?;
+            let representation = payload_representation.or_else(|| {
+                first
+                    .is_some_and(|token| token.kind == TokenKind::Pound)
+                    .then_some(EnumPayloadLayout::Fieldless)
+            });
+            if first.is_some_and(|token| token.kind == closing) {
                 self.take()?;
                 self.take()?;
                 form = delimited_form;
-            } else if let Some(representation) = payload_representation {
+            } else if let Some(representation) = representation {
                 self.take()?;
-                payload_layout =
-                    Some(self.enum_variant_payload(opening, representation, resolve_layout)?);
+                payload_layout = self.enum_variant_payload(opening, representation, resolve_layout)?;
                 form = delimited_form;
             }
         }
@@ -8840,14 +8981,14 @@ impl<'source> Parser<'source> {
         } else {
             (zero, false)
         };
-        Ok(ParsedEnumVariant {
+        Ok(Some(ParsedEnumVariant {
             name: variant,
             value,
             uses_pointer_width,
             form,
             payload_layout,
             explicit_discriminant,
-        })
+        }))
     }
 
     fn enum_declaration(
@@ -8918,21 +9059,25 @@ impl<'source> Parser<'source> {
                 }
                 break close;
             }
-            let ParsedEnumVariant {
+            let Some(ParsedEnumVariant {
                 name: variant,
                 value,
                 uses_pointer_width,
                 form,
                 payload_layout,
                 explicit_discriminant,
-            } = self.enum_variant(
+            }) = self.enum_variant(
                 representation,
                 zero,
                 maximum,
                 previous,
                 payload_representation,
                 None,
-            )?;
+            )?
+            else {
+                self.enum_variant_separator()?;
+                continue;
+            };
             if repr_transparent && count != 0 {
                 return Err(self.error(
                     ParseErrorKind::TransparentEnumRequiresOneVariant,
@@ -9003,10 +9148,7 @@ impl<'source> Parser<'source> {
                     pointer_width_requirement = Some((required, variant.span));
                 }
             }
-            if let Some(close) = self.take_text("}")? {
-                break close;
-            }
-            self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedEnumVariantSeparator)?;
+            self.enum_variant_separator()?;
         };
         if !has_nonunit_variant && let Some(hint) = combined_repr {
             return Err(self.error(ParseErrorKind::ConflictingEnumRepresentation, Some(hint)));
@@ -9047,6 +9189,7 @@ impl<'source> Parser<'source> {
             pointer_width_requirement,
             pending_payload_offset: needs_type_resolution.then_some(opening.span.end),
             variants: &self.source[opening.span.end..close.span.end],
+            target_pointer_width: self.target_pointer_width,
         })
     }
 

@@ -1315,6 +1315,170 @@ mod tests {
     }
 
     #[test]
+    fn source_cfg_selects_enum_payload_fields_before_layout() {
+        const WIDTH: &str = concat!(
+            "const WIDTH: usize = core::mem::size_of::<Choice>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { WIDTH as i32 + 38 }",
+        );
+        const VALUE: &str = concat!(
+            "const ANSWER: i32 = Choice::Next() as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { ANSWER }",
+        );
+        let cases = [
+            (
+                [
+                    "#[repr(C, u8)] enum Choice { Kept { x: Word } } type Word = u16; ",
+                    WIDTH,
+                ]
+                .concat(),
+                [
+                    "#[repr(C, u8)] enum Choice { Kept { ",
+                    "#[cfg(target_pointer_width = \"32\")] x: Absent, ",
+                    "#[cfg_attr(true, cfg(target_pointer_width = \"64\"))] x: Word } } ",
+                    "type Word = u16; ",
+                    WIDTH,
+                ]
+                .concat(),
+            ),
+            (
+                ["#[repr(u8)] enum Choice { Start = 41, Next() } ", VALUE].concat(),
+                [
+                    "#[repr(u8)] enum Choice { Start = 41, Next(#[cfg(false)] u64) } ",
+                    VALUE,
+                ]
+                .concat(),
+            ),
+        ];
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            for (ordinary, configured) in &cases {
+                let direct = compile(ordinary, "probe", format).unwrap();
+                let selected = compile(configured, "probe", format).unwrap();
+                assert_eq!(direct.bytes(), selected.bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn source_cfg_allows_native_empty_enum_payloads() {
+        const ENTRY: &str = concat!(
+            "const VALUE: i32 = Choice::Next() as i32; ",
+            "const WIDTH: usize = core::mem::size_of::<Choice>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE + WIDTH as i32 + 40 }",
+        );
+        let ordinary = ["enum Choice { Start {}, Next() } ", ENTRY].concat();
+        let configured = [
+            "enum Choice { Start { #[cfg(test)] absent: Missing }, ",
+            "Next(#[cfg_attr(target_pointer_width = \"64\", cfg(false))] Missing) } ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let selected = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+
+        let populated = Parser::new("enum Choice { Next(#[cfg(true)] u8) }")
+            .parse_module::<1, 0>()
+            .unwrap_err();
+        assert_eq!(populated.kind, ParseErrorKind::UnsupportedEnumDeclaration);
+
+        let explicit = Parser::new("enum Choice { Start = 41, Next(#[cfg(false)] u8) }")
+            .parse_module::<1, 0>()
+            .unwrap_err();
+        assert_eq!(
+            explicit.kind,
+            ParseErrorKind::ExplicitEnumDiscriminantRequiresIntegerRepresentation
+        );
+    }
+
+    #[test]
+    fn member_cfg_attr_expands_configuration_guards() {
+        const PROBE: &str = concat!(
+            "const OFFSET: usize = core::mem::offset_of!(Packet, retained); ",
+            "const VALUE: i32 = Choice::Next as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE + OFFSET as i32 }",
+        );
+        let ordinary = [
+            "#[repr(C)] struct Packet { retained: u16 } ",
+            "#[repr(u8)] enum Choice { Start = 41, Next } ",
+            PROBE,
+        ]
+        .concat();
+        let configured = [
+            "#[repr(C)] struct Packet { ",
+            "#[cfg_attr(true, cfg_attr(not(test), cfg(false)))] omitted: u64, ",
+            "#[cfg_attr(false, ignored_attribute{ data })] retained: u16 } ",
+            "#[repr(u8)] enum Choice { ",
+            "#[cfg_attr(target_pointer_width = \"64\", cfg(false))] Removed = 255, ",
+            "Start = 41, #[cfg_attr(test, cfg(false))] Next } ",
+            PROBE,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let generated = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), generated.bytes());
+        }
+    }
+
+    #[test]
+    fn source_cfg_selects_enum_variants_consistently() {
+        const ENTRY: &str = concat!(
+            "const VALUE: i32 = Choice::Next as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE }",
+        );
+        let ordinary = ["#[repr(u8)] enum Choice { Start = 41, Next } ", ENTRY].concat();
+        let configured = [
+            "#[repr(u8)] enum Choice { ",
+            "#[cfg(target_pointer_width = \"32\")] Start = 256, ",
+            "#[cfg(false)] Missing(Unknown), ",
+            "#[cfg(target_pointer_width = \"64\")] Start = 41, ",
+            "#[cfg(test)] Omitted = 100, Next } ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let control = compile(&ordinary, "probe", format).unwrap();
+            let conditional = compile(&configured, "probe", format).unwrap();
+            assert_eq!(control.bytes(), conditional.bytes());
+        }
+        let empty = Parser::new("#[repr(u8)] enum Choice { #[cfg(false)] Removed }")
+            .parse_module::<1, 0>()
+            .unwrap_err();
+        assert_eq!(empty.kind, ParseErrorKind::EmptyRepresentedEnum);
+    }
+
+    #[test]
+    fn source_cfg_selects_struct_fields_before_layout() {
+        const ENTRY: &str = concat!(
+            "const SIZE: usize = core::mem::size_of::<Packet>(); ",
+            "const OFFSET: usize = core::mem::offset_of!(Packet, amount); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { (SIZE + OFFSET + 36) as i32 }",
+        );
+        let ordinary = ["#[repr(C)] struct Packet { tag: u8, amount: u16 } ", ENTRY].concat();
+        let configured = [
+            "#[repr(C)] struct Packet { tag: u8, ",
+            "#[cfg(test)] amount: Absent, ",
+            "#[cfg(true)] #[cfg(false)] other: u64, ",
+            "#[cfg(target_pointer_width = \"64\")] amount: u16 } ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let control = compile(&ordinary, "probe", format).unwrap();
+            let conditional = compile(&configured, "probe", format).unwrap();
+            assert_eq!(control.bytes(), conditional.bytes());
+        }
+
+        let duplicate =
+            Parser::new("struct Packet { #[cfg(true)] same: u8, #[cfg(not(test))] same: u16 }")
+                .parse_module::<1, 0>()
+                .unwrap_err();
+        assert_eq!(duplicate.kind, ParseErrorKind::DuplicateStructField);
+    }
+
+    #[test]
     fn source_cfg_accepts_boolean_literals() {
         const ENTRY: &str = concat!(
             "const SIZE: usize = core::mem::size_of::<Chosen>(); ",
@@ -1474,6 +1638,37 @@ mod tests {
                 let error = compile(&source, "answer", format).unwrap_err();
                 assert_eq!(error.kind, CompileErrorKind::Parse(kind));
             }
+        }
+    }
+
+    #[test]
+    fn conditional_freestanding_crate_attributes_preserve_explicit_entry() {
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        let ordinary = ["#![no_std]\n#![no_main]\n", ENTRY].concat();
+        let configured = [
+            "#![cfg_attr(test, allow(dead_code))]\n",
+            "#![cfg_attr(not(test), no_std, cfg_attr(true, r#no_main))]\n",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "answer", format).unwrap();
+            let selected = compile(&configured, "answer", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+        for (header, kind) in [
+            (
+                "#![cfg_attr(true, no_main(extra))]\n",
+                ParseErrorKind::InvalidConditionalAttribute,
+            ),
+            (
+                "#![cfg_attr(not(test), unsupported)]\n",
+                ParseErrorKind::UnsupportedAttribute,
+            ),
+        ] {
+            let source = [header, ENTRY].concat();
+            let error = compile(&source, "answer", ObjectFormat::Coff).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Parse(kind));
         }
     }
 
