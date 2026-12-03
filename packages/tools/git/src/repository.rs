@@ -222,6 +222,7 @@ pub enum RepositoryError {
     FileTooLarge,
     InvalidWorktreePath,
     ConflictedIndex,
+    CheckpointChanged,
     DetachedHead,
     InvalidIdentity,
     ReferenceExists,
@@ -3277,16 +3278,34 @@ impl Repository {
         email: &str,
         time: u64,
     ) -> Result<Option<ObjectId>, RepositoryError> {
+        self.capture_checkpoint(message, name, email, time, || ())
+    }
+
+    fn capture_checkpoint(&self, message: &str, name: &str, email: &str, time: u64,
+                          between_passes: impl FnOnce()) -> Result<Option<ObjectId>, RepositoryError> {
+        let admin = self.worktree_admin();
+        let head_path = join_path(admin, "HEAD");
+        let index_path = join_path(admin, "index");
+        let read_head = || read_open_file_bounded(File::open_regular(&head_path)?, 4096);
+        let read_index = || read_open_file_bounded(File::open_regular(&index_path)?, MAX_INDEX_BYTES);
+        let head_bytes = read_head()?;
         let head = self.head()?.ok_or(RepositoryError::ReferenceMissing)?;
         let base_tree = self.read_commit(head)?.tree;
-        let index = self.index()?;
+        let digest = |data: &[u8]| crate::pack::hash_object(ObjectFormat::Sha256, ObjectKind::Blob, data);
+        let image = read_index()?;
+        let index_id = digest(&image);
+        let index = Index::parse_with_format(&image, self.object_format)?;
+        drop(image);
+        let mut observed = Vector::new();
         let mut work = index.clone();
         let clean = self.autocrlf_mode()?.0;
         for e in &index.entries {
             if e.stage != 0 || !matches!(e.mode, 0o100644 | 0o100755) {
                 return Err(RepositoryError::UnsupportedFileType);
             }
-            match self.read_tracked_worktree_file(&e.path, MAX_WORKTREE_FILE)? {
+            let data = self.read_tracked_worktree_file(&e.path, MAX_WORKTREE_FILE)?;
+            observed.push(data.as_ref().map(|bytes| digest(bytes)));
+            match data {
                 Some(data) => {
                     let staged = self.read_blob(e.id)?;
                     if data == staged || (clean && clean_worktree_bytes(&data, true) == staged) {
@@ -3303,6 +3322,16 @@ impl Repository {
         }
         let staged_tree = self.write_tree_from_index(&index)?;
         let work_tree = self.write_tree_from_index(&work)?;
+        between_passes();
+        for (entry, expected) in index.entries.iter().zip(observed.iter()) {
+            let data = self.read_tracked_worktree_file(&entry.path, MAX_WORKTREE_FILE)?;
+            if data.as_ref().map(|bytes| digest(bytes)) != *expected {
+                return Err(RepositoryError::CheckpointChanged);
+            }
+        }
+        if digest(&read_index()?) != index_id || read_head()? != head_bytes || self.head()? != Some(head) {
+            return Err(RepositoryError::CheckpointChanged);
+        }
         if staged_tree == base_tree && work_tree == base_tree {
             return Ok(None);
         }
@@ -4377,6 +4406,7 @@ impl fmt::Display for RepositoryError {
             Self::Index(error) => write!(formatter, "{error}"),
             Self::Object(error) => write!(formatter, "{error}"),
             Self::Pack(error) => write!(formatter, "{error}"),
+            Self::CheckpointChanged => formatter.write_str("checkpoint inputs changed during capture"),
             Self::WorktreeDirty => formatter.write_str("working tree is not clean"),
             Self::NoChanges => formatter.write_str("no staged changes to commit"),
             Self::MergeRequired => {
@@ -4449,6 +4479,40 @@ mod tests {
             &temporary_directory(),
             &mrml_runtime::mrml_format!("mrml-git-{name}-{}", process_id()),
         )
+    }
+
+    #[test]
+    fn checkpoint_refuses_changes_between_capture_passes() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            for change in ["work", "index", "symbolic-head", "branch-tip"] {
+                let path = root(change);
+                let repo = Repository::init_with_format(&path, format).unwrap();
+                let file = join_path(&path, "tracked");
+                let names = Vector::from([Text::from("tracked")]);
+                write_file(&file, b"base").unwrap();
+                repo.stage(&names).unwrap();
+                let first = repo.commit("first", "fixture", "f@example.invalid", 1).unwrap();
+                write_file(&file, b"staged").unwrap();
+                repo.stage(&names).unwrap();
+                let second = repo.commit("second", "fixture", "f@example.invalid", 2).unwrap();
+                let admin = repo.worktree_admin();
+                let result = repo.capture_checkpoint("save", "fixture", "f@example.invalid", 3, || {
+                    match change {
+                        "work" => write_file(&file, b"new bytes").unwrap(),
+                        "index" => {
+                            write_file(&file, b"new stage").unwrap();
+                            repo.stage(&names).unwrap();
+                            write_file(&file, b"staged").unwrap();
+                        }
+                        "symbolic-head" => write_file(&join_path(admin, "HEAD"), second.to_hex().as_bytes()).unwrap(),
+                        _ => write_file(&join_path(admin, "refs/heads/main"), first.to_hex().as_bytes()).unwrap(),
+                    }
+                });
+                assert!(matches!(result, Err(RepositoryError::CheckpointChanged)), "{change}: {result:?}");
+                assert!(!path_exists(&join_path(admin, "refs/stash")));
+                remove_dir_all(&path).unwrap();
+            }
+        }
     }
 
     #[cfg(windows)]
