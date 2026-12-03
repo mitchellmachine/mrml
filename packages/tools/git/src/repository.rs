@@ -1,3 +1,8 @@
+#[cfg(windows)]
+#[path = "linked_write.rs"]
+mod linked_write;
+#[path = "mailbox.rs"]
+pub mod mailbox;
 #[path = "dual_commit.rs"]
 mod dual_commit;
 pub(crate) use dual_commit::NOTES;
@@ -119,7 +124,7 @@ impl Eq for RetainedGitDirectory {}
 pub struct Repository {
     pub worktree: Text,
     pub git_dir: Text,
-    status_admin: Option<Text>,
+    linked_admin: Option<Text>,
     object_format: ObjectFormat,
     pack_cache: RefCell<Vector<PackObject>>,
     #[cfg(target_os = "linux")]
@@ -243,7 +248,7 @@ impl Repository {
     pub fn status_snapshot(start: &str) -> Result<StatusSnapshot, RepositoryError> {
         let repo = Self::discover_layout(start, true)?;
         let branch = repo.current_branch()?;
-        let upstream = if repo.status_admin.is_some() && branch.is_none() {
+        let upstream = if repo.linked_admin.is_some() && branch.is_none() {
             None
         } else {
             repo.upstream_status()?
@@ -273,7 +278,7 @@ impl Repository {
                 return Ok(Self {
                     worktree: current,
                     git_dir: marker,
-                    status_admin: None,
+                    linked_admin: None,
                     object_format,
                     pack_cache: RefCell::new(Vector::new()),
                     #[cfg(target_os = "linux")]
@@ -288,7 +293,7 @@ impl Repository {
                         object_format: repository_object_format(&common)?,
                         worktree: current,
                         git_dir: common,
-                        status_admin: Some(admin),
+                        linked_admin: Some(admin),
                         pack_cache: RefCell::new(Vector::new()),
                     });
                 }
@@ -338,7 +343,7 @@ impl Repository {
         Ok(Self {
             worktree,
             git_dir,
-            status_admin: None,
+            linked_admin: None,
             object_format,
             pack_cache: RefCell::new(Vector::new()),
             #[cfg(target_os = "linux")]
@@ -407,7 +412,7 @@ impl Repository {
         Ok(Self {
             worktree: Text::new(),
             git_dir: Text::new(),
-            status_admin: None,
+            linked_admin: None,
             object_format,
             pack_cache: RefCell::new(Vector::new()),
             retained_git: Some(RetainedGitDirectory {
@@ -423,7 +428,7 @@ impl Repository {
     }
 
     fn worktree_admin(&self) -> &str {
-        self.status_admin.as_deref().unwrap_or(&self.git_dir)
+        self.linked_admin.as_deref().unwrap_or(&self.git_dir)
     }
 
     pub fn current_branch(&self) -> Result<Option<Text>, RepositoryError> {
@@ -491,7 +496,11 @@ impl Repository {
         }
         let directory = join_path(&join_path(&self.git_dir, "objects"), &hex[..2]);
         let path = join_path(&directory, &hex[2..]);
-        if !path_is_file(&path) {
+        #[cfg(windows)]
+        if self.linked_admin.is_some() {
+            linked_write::store_object(&directory, &path, &encoded)?;
+        }
+        if self.linked_admin.is_none() && !path_is_file(&path) {
             create_dir_all(&directory)?;
             write_file(&path, &encoded)?;
         }
@@ -2821,14 +2830,7 @@ impl Repository {
                 }
             })?;
             let contents = clean_worktree_bytes(&contents, clean_crlf);
-            let id = self.write_object(ObjectKind::Blob, &contents)?;
-            index.upsert(crate::IndexEntry {
-                path: relative.clone(),
-                id,
-                mode: 0o100644,
-                size: contents.len() as u32,
-                stage: 0,
-            });
+            self.stage_blob(&mut index, relative, &contents, 0o100644)?;
         }
         let encoded = index.encode()?;
         let temporary = join_path(&self.git_dir, "index.lock");
@@ -2837,6 +2839,18 @@ impl Repository {
         }
         write_file(&temporary, &encoded)?;
         mrml_runtime::rename_file(&temporary, &join_path(&self.git_dir, "index"))?;
+        Ok(())
+    }
+
+    fn stage_blob(&self, index: &mut Index, relative: &str, contents: &[u8], mode: u32) -> Result<(), RepositoryError> {
+        let id = self.write_object(ObjectKind::Blob, contents)?;
+        index.upsert(crate::IndexEntry {
+            path: relative.into(),
+            id,
+            mode,
+            size: contents.len() as u32,
+            stage: 0,
+        });
         Ok(())
     }
 
@@ -3558,8 +3572,8 @@ fn decode_retained_object(
     Ok(object)
 }
 
-// Linked layouts are exposed only through status_snapshot. Writing requires
-// cross-worktree branch ownership checks and shared/per-worktree lock routing.
+// Linked mutations use this reciprocal layout check plus the ownership and lock
+// checks in linked_write. General writable discovery remains restricted.
 #[cfg(windows)]
 fn linked_status_directories(marker: &str) -> Result<(Text, Text), RepositoryError> {
     fn line(path: &str) -> Result<Text, RepositoryError> {

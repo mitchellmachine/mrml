@@ -59,18 +59,22 @@ impl Repository {
         pq: &[u8; ML_DSA_65_PUBLIC_KEY_BYTES],
     ) -> Result<(), RepositoryError> {
         let object = self.read_object(id)?;
-        if object.kind != ObjectKind::Commit || !matches!(ssh, AllowedSigningKey::Ed25519(_)) {
+        if object.kind != ObjectKind::Commit {
             return Err(RepositoryError::Signing);
         }
-        // Both verifiers consume the same immutable buffer, including the SSH
-        // signature in the post-quantum binding.
-        let (payload, armor) = split_commit_signature(
-            &object.contents,
+        verify_original(
             self.object_format(),
-            GitSignatureFormat::Ssh,
-        )?;
-        ssh.verify_git(&payload, &armor)
-            .map_err(|_| RepositoryError::Signing)?;
+            &object.contents,
+            &self.commit_proof_at(id, tip)?,
+            ssh,
+            pq,
+        )
+    }
+    pub(super) fn commit_proof_at(
+        &self,
+        id: ObjectId,
+        tip: ObjectId,
+    ) -> Result<mrml_runtime::Vector<u8>, RepositoryError> {
         let mut tree = self.read_commit(tip)?.tree;
         let hex = id.to_hex();
         let mut remaining = hex.as_str();
@@ -98,16 +102,33 @@ impl Repository {
                     if note.kind != ObjectKind::Blob {
                         return Err(RepositoryError::Signing);
                     }
-                    return verify_note(&object.contents, pq, &note.contents);
+                    return Ok(note.contents);
                 }
                 (None, Some(next)) => {
                     tree = next;
                     remaining = &remaining[2..];
                 }
+                (None, None) => return Err(RepositoryError::ReferenceMissing),
                 _ => return Err(RepositoryError::Signing),
             }
         }
     }
+}
+
+pub(super) fn verify_original(
+    format: crate::ObjectFormat,
+    raw: &[u8],
+    proof: &[u8],
+    ssh: &AllowedSigningKey,
+    pq: &[u8; ML_DSA_65_PUBLIC_KEY_BYTES],
+) -> Result<(), RepositoryError> {
+    if !matches!(ssh, AllowedSigningKey::Ed25519(_)) {
+        return Err(RepositoryError::Signing);
+    }
+    let (payload, armor) = split_commit_signature(raw, format, GitSignatureFormat::Ssh)?;
+    ssh.verify_git(&payload, &armor)
+        .map_err(|_| RepositoryError::Signing)?;
+    verify_note(raw, pq, proof)
 }
 
 #[cfg(test)]

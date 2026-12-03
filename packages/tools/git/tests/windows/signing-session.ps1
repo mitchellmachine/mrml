@@ -1,7 +1,9 @@
 # Run from the repository root after building the native Windows Git package.
 # Every key, process, and Git repository in this check belongs to a disposable fixture.
-param([switch]$SingleProof,[switch]$PublicationChain,[ValidateSet('sha1','sha256')][string]$Format='sha1')
+param([switch]$Mailbox,[switch]$SingleProof,[switch]$LinkedWorktree,[switch]$PublicationChain,[ValidateSet('sha1','sha256')][string]$Format='sha1')
 $ErrorActionPreference='Stop'
+if($LinkedWorktree){. (Join-Path $PSScriptRoot linked-write.ps1)}
+if($Mailbox){$PublicationChain=$true}
 $base=Join-Path $env:TEMP ('MRML established '+[guid]::NewGuid())
 New-Item -ItemType Directory $base|Out-Null
 $client=Join-Path $base 'approved client.exe'
@@ -88,7 +90,8 @@ $psi=[Diagnostics.ProcessStartInfo]::new($agent)
 $psi.UseShellExecute=$false
 $psi.RedirectStandardInput=$true
 $psi.RedirectStandardOutput=$true
-foreach($a in @('fixture-session',(Join-Path $base "repo $n"),$client,'--headless-fixture',"--object-format=$Format")){$psi.ArgumentList.Add($a)}
+$mode=if($LinkedWorktree){'fixture-linked-session'}else{'fixture-session'}
+foreach($a in @($mode,(Join-Path $base "repo $n"),$client,'--headless-fixture',"--object-format=$Format")){$psi.ArgumentList.Add($a)}
 $psi.Environment['PATH']="$env:SystemRoot\System32"
 [Diagnostics.Process]::Start($psi)
 }
@@ -133,9 +136,13 @@ try {$null=FileText 'ready4';$p.StandardInput.WriteLine("attach $altPid 2");$ans
 }catch{throw "Alternate logon check incomplete: $_"}
 $b=Peer $wrong 3
 try{ $null=FileText 'ready3';$p.StandardInput.WriteLine("attach $($b.Id) 2");if((Line) -ne 'DENIED client image mismatch'){throw 'wrong image'} }finally{if(!$b.HasExited){$b.Kill()}}
+$primary=Join-Path $base 'repo 2'
+$linked=$primary+'.linked'
+if($LinkedWorktree){SetupLinked;$initial=PrimarySnapshot;$baseCommit=Oracle $primary @('rev-parse','HEAD');$admin=Oracle $linked @('rev-parse','--absolute-git-dir');$initialHead=Digest "$admin/HEAD";StageLinked}
 $signedProofs=@{}
-$count=if($SingleProof){1}else{2}
+$count=if($SingleProof -or $LinkedWorktree){1}else{2}
 foreach($n in 1..$count){
+if($Mailbox){$repo=Join-Path $base "repo 2";$content=if($n -eq 1){"first fixture line"}else{"second fixture line"};[IO.File]::WriteAllText((Join-Path $repo change.txt),$content+[char]10);& $native -C $repo stage change.txt | Out-Null;if($LASTEXITCODE){throw "native fixture stage"}}
 $b=Peer $client $n
 try{
 $null=FileText "ready$n"
@@ -153,7 +160,9 @@ foreach($target in $signedProofs.Keys){
 }
 & $native -C $repo verify-dual $commit $ssh (Join-Path $pub ml-dsa.pub)
 if($LASTEXITCODE){throw 'dual'}
+if($LinkedWorktree){ActivateLinked $commit $ssh (Join-Path $pub ml-dsa.pub)}
 if($PublicationChain -and $n -eq 1){
+    $first=$commit
     $stream=[IO.File]::Open((Join-Path $repo '.git/refs/heads/main'),[IO.FileMode]::CreateNew)
     try{$stream.Write([Text.Encoding]::ASCII.GetBytes($commit+[char]10))}finally{$stream.Dispose()}
 }
@@ -162,10 +171,16 @@ if($n -eq 1){Cmd revoke}else{Cmd lock;if((ProtectedCmd "unlock-fixture $id" $f) 
 if((FileText "reply$n-2") -ne 'DENIED grant revoked'){throw 'revocation'}
 }finally{if(!$b.HasExited){$b.Kill()}}
 }
+if($Mailbox){
+    $zero="0"*$width
+    Cmd "attest-mailbox $zero $commit"
+    node (Join-Path $PSScriptRoot verified-mailbox.cjs) $repo $Format $first $commit $ssh (Join-Path $pub ml-dsa.pub)
+    if($LASTEXITCODE){throw "mailbox fixture failed"}
+}
 Cmd "forget-fixture $id"
 if((ProtectedCmd "unlock-fixture $id" $f) -ne 'DENIED identity unavailable'){throw 'forgotten identity usable'}
 $a=@(Get-Content (Join-Path $base 'repo 2/.git/agent-audit'))
-if(@($a -match 'use-start$').Count -ne (2*$count)){throw 'audit count'}
+if(@($a -match 'use-start$').Count -ne (2*$count+[int]$Mailbox.IsPresent)){throw 'audit count'}
 if($SingleProof -or $PublicationChain){"PUBLICATION_FIXTURE $base"}
 "PASS protected restart, wrong factor/image, active revoke and lock/unlock, forgotten identity, verified audit count, $base"
 }finally{

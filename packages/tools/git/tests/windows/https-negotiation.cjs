@@ -104,13 +104,14 @@ async function main(){
         const bad=await run(['clone',url+'sha1.git',denied],crypto.randomBytes(32).toString('hex'));
         if(bad.code===0 || !unauthorized || fs.existsSync(denied)) throw Error('credential rejection failed');
         console.log('PASS incorrect bearer rejected before repository initialization');
-        if(process.argv.includes('--dual')) for(const format of ['sha1','sha256']){
-            const setup=spawnSync('pwsh',['-NoProfile','-File',path.join(__dirname,'signing-session.ps1'),'-PublicationChain','-Format',format],{encoding:'utf8',windowsHide:true});
+        const mirrors=process.argv.includes('--mirrors');
+        if(mirrors || process.argv.includes('--dual')) for(const format of ['sha1','sha256']){
+            const setup=spawnSync('pwsh',['-NoProfile','-File',path.join(__dirname,'signing-session.ps1'),mirrors?'-Mailbox':'-PublicationChain','-Format',format],{encoding:'utf8',windowsHide:true});
             if(setup.status!==0) throw Error('Disposable signing setup failed: '+setup.stderr);
             const receipt=setup.stdout.match(/^PUBLICATION_FIXTURE (.+)$/m);
             if(!receipt) throw Error('Missing disposable sender path');
             const tls={key:fs.readFileSync(path.join(root,'server.key')),cert:Buffer.concat([fs.readFileSync(path.join(root,'server.pem')),fs.readFileSync(path.join(root,'ca.pem'))])};
-            await require('./dual-publication.cjs')({root,git,run,token,fixture:receipt[1].trim(),format,tls});
+            await require(mirrors?'./verify-mirrors.cjs':'./dual-publication.cjs')({root,git,run,token,fixture:receipt[1].trim(),format,tls});
         }
     }finally{server.close();}
 }
