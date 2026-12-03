@@ -1863,8 +1863,13 @@ mod tests {
         supervisor
             .complete_cleanup(retirement.cleanup, &mut Eraser)
             .unwrap();
-        let mut management = CapabilitySpace::<1>::new();
+        let mut management = CapabilitySpace::<2>::new();
         let control = management.insert(object, Rights::CONTROL).unwrap();
+        let read = management.insert(object, Rights::READ).unwrap();
+        assert_eq!(
+            supervisor.state_authorized(retired_service, &management, read),
+            Ok(ServiceState::Exited)
+        );
         let request = SupervisionRequest {
             operation: SupervisionOperation::Restart,
             request_id: 31,
@@ -1902,6 +1907,18 @@ mod tests {
             runtime.context(supervisor.task(response.service).unwrap().unwrap()),
             Ok(&fresh)
         );
+
+        // Delayed reads of the retired incarnation cannot report on the replacement.
+        for _ in 0..2 {
+            assert_eq!(
+                supervisor.state_authorized(retired_service, &management, read),
+                Err(mrml_kernel::ServiceError::InvalidService)
+            );
+            assert_eq!(
+                supervisor.state_authorized(response.service, &management, read),
+                Ok(ServiceState::Running)
+            );
+        }
 
         let forged = Message::new(&request_wire, &[]).unwrap();
         assert_eq!(
@@ -1965,6 +1982,7 @@ mod tests {
             dispatch_supervision_query_envelope(&authorizer, &wire, &[], &mut response),
             Err(ConfigError::InvalidAuthorityEnvelope)
         );
+        assert_eq!(SupervisionResponse::decode(&response), Err(ConfigError::NonCanonical));
         assert_eq!(
             dispatch_supervision_query_envelope(
                 &authorizer,
