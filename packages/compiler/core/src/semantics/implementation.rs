@@ -1296,21 +1296,13 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             Some(CStructLayout { size, alignment })
         }
         ResolvedSourceType::Enum(declaration) => {
-            if let Some(layout) = declaration.hosted_data_layout {
-                return Some(CStructLayout { size: layout.size, alignment: layout.alignment });
-            }
-            let size = match declaration.representation {
-                crate::EnumRepresentation::Integer(integer)
-                | crate::EnumRepresentation::CWithInteger(integer) => {
-                    scalar_byte_size(integer.name(), TargetLayout::X86_64.pointer_bits())?
-                }
-                crate::EnumRepresentation::C => 4,
-                crate::EnumRepresentation::Transparent => 0,
-                crate::EnumRepresentation::Native { bytes } => u128::from(bytes),
-            };
-            let alignment = size.max(1).max(declaration.minimum_alignment());
-            let size = align_c_struct_size(size, alignment)?;
-            Some(CStructLayout { size, alignment })
+            let layout = declaration
+                .hosted_data_layout
+                .or_else(|| declaration.hosted_fieldless_layout())?;
+            Some(CStructLayout {
+                size: layout.size,
+                alignment: layout.alignment,
+            })
         }
         ResolvedSourceType::Array { shape, alias_index, .. } => {
             if let Some(index) = alias_index {
@@ -1395,22 +1387,49 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         states[index] = CLayoutState::Complete(layout);
         return Some(layout);
     }
+    let layout = x86_64_struct_field_placement(declaration, |field| {
+        x86_64_c_field_layout(module, field, states, constants)
+    })?;
+    states[index] = CLayoutState::Complete(layout);
+    Some(layout)
+}
+
+pub(crate) fn hosted_enum_payload_c_struct_layout<'source>(
+    declaration: &crate::StructDeclaration<'source>,
+    mut field_layout: impl FnMut(&'source str) -> Option<crate::parser::HostedEnumLayout>,
+) -> Option<crate::parser::HostedEnumLayout> {
+    if !declaration.c_repr {
+        return None;
+    }
+    let layout = x86_64_struct_field_placement(declaration, |field| {
+        let layout = field_layout(field)?;
+        Some(CStructLayout {
+            size: layout.size,
+            alignment: layout.alignment,
+        })
+    })?;
+    Some(crate::parser::HostedEnumLayout {
+        size: layout.size,
+        alignment: layout.alignment,
+    })
+}
+
+fn x86_64_struct_field_placement<'source>(
+    declaration: &crate::StructDeclaration<'source>,
+    mut field_layout: impl FnMut(&'source str) -> Option<CStructLayout>,
+) -> Option<CStructLayout> {
     let mut layout = CStructLayout {
         size: 0,
         alignment: declaration.minimum_alignment(),
     };
     for field in declaration.fields().iter().flatten() {
-        let field = x86_64_c_field_layout(module, field.ty.text, states, constants)?;
+        let field = field_layout(field.ty.text)?;
         let alignment = declaration.field_alignment(field.alignment);
         layout.size = align_c_struct_size(layout.size, alignment)?.checked_add(field.size)?;
         layout.alignment = layout.alignment.max(alignment);
     }
     layout.size = align_c_struct_size(layout.size, layout.alignment)?;
-    if layout.size > i64::MAX as u128 {
-        return None;
-    }
-    states[index] = CLayoutState::Complete(layout);
-    Some(layout)
+    (layout.size <= i64::MAX as u128).then_some(layout)
 }
 
 fn scalar_dependency_shape(kind: ExprKind<'_>) -> bool {
