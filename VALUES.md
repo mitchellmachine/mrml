@@ -178,4 +178,18 @@ silence easier. I take the warning in
 > “Now the Lord is the Spirit, and where the Spirit of the Lord is, there is
 > freedom.” ([2 Corinthians 3:17](https://bible.usccb.org/bible/2corinthians/3))
 
+> **16** Sidrach, Misach, and Abdenago answered and said to king
+> Nabuchodonosor: We have no occasion to answer thee concerning this matter.
+>
+> **17** For behold our God, whom we worship, is able to save us from the
+> furnace of burning fire, and to deliver us out of thy hands, O king.
+>
+> **18** But if he will not, be it known to thee, O king, that we will not
+> worship thy gods, nor adore the golden statue which thou hast set up.
+>
+> ([Daniel 3:16–18, Douay-Rheims](https://douayrheims.org/daniel/3/))
+
+I will not build a backdoor into MRML or use it to carry out a targeted
+attack against anyone. So help me God.
+
 Mitchell Renouf
