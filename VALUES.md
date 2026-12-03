@@ -218,11 +218,11 @@ policy.
 A public security bulletin doesn't mean the fix has reached every device.
 [Google says](https://source.android.com/docs/security/bulletin/2026/2026-10-01)
 it notifies Android partners at least a month before publishing a bulletin.
-[GrapheneOS's Security Preview](https://discuss.grapheneos.org/d/27068-grapheneos-security-preview-releases/83)
+[GrapheneOS's Security Preview](https://discuss.grapheneos.org/d/27076-questions-about-updates-and-open-source/24)
 ships some Android Open Source Project fixes early, but it doesn't provide
 early access to the driver and firmware fixes covered by those bulletins.
 For example, GrapheneOS says its
-[November 30, 2026 preview](https://grapheneos.org/releases#2026113001)
+[November 30, 2026 preview](https://grapheneos.org/releases#2026113000)
 included Android 17 fixes slated for the May 2027 bulletin, roughly five to
 six months ahead of that bulletin month. I'd like more transparency about
 who gets advance access, including whether any government agencies do, and
