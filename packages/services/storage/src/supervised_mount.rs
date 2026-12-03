@@ -1,4 +1,8 @@
 //! Storage's receiver for a single supervised filesystem mount.
+#[path = "supervised_child.rs"]
+mod child;
+pub use child::SupervisedFileOpen;
+use child::{ChildPhase, SelectedChild};
 #[cfg(test)]
 #[path = "supervised_mount_tests.rs"]
 mod tests;
@@ -25,6 +29,8 @@ pub enum MountRegistrationError {
     Protocol(fs::ProtocolError),
     Mount(fs::MountError),
     Unmount(fs::UnmountError),
+    Lookup(fs::LookupError),
+    Open(fs::OpenError),
 }
 
 /// The dispatcher retains the original runtime and recipient alongside its message.
@@ -235,10 +241,26 @@ impl<const N: usize, const C: usize> MountIpc<'_, N, C> {
 enum MountState {
     AwaitingReady,
     Idle(u64),
-    Pending { sequence: u64, previous: u64 },
+    Pending {
+        sequence: u64,
+        previous: u64,
+    },
     Mounted(fs::MountResponse),
+    Child {
+        root: fs::MountResponse,
+        selected: SelectedChild,
+        phase: ChildPhase,
+    },
+    Draining {
+        generation: u64,
+        sequence: u64,
+        lookup: bool,
+    },
     Withdrawn(u64),
-    Withdrawing { sequence: u64, generation: u64 },
+    Withdrawing {
+        sequence: u64,
+        generation: u64,
+    },
     Uncertain,
 }
 
@@ -246,6 +268,18 @@ impl MountState {
     fn withdraw(state: &Cell<Self>) -> Result<u64, MountRegistrationError> {
         let generation = match state.get() {
             Self::Mounted(root) => root.generation,
+            Self::Child { root, phase, .. } => match phase {
+                ChildPhase::Bound { .. } => root.generation,
+                ChildPhase::Lookup(sequence) | ChildPhase::Open { sequence, .. } => {
+                    state.set(Self::Draining {
+                        generation: root.generation,
+                        sequence,
+                        lookup: matches!(phase, ChildPhase::Lookup(_)),
+                    });
+                    return Err(MountRegistrationError::Busy);
+                }
+            },
+            Self::Draining { .. } => return Err(MountRegistrationError::Busy),
             Self::Withdrawn(generation) => generation,
             _ => return Err(MountRegistrationError::ProviderUnavailable),
         };
@@ -507,7 +541,9 @@ impl<
         let route = self.instance();
         route.check_route(self.association())?;
         match route.state.get() {
-            MountState::Mounted(root) => Ok((route.parent.object, root)),
+            MountState::Mounted(root) | MountState::Child { root, .. } => {
+                Ok((route.parent.object, root))
+            }
             _ => Err(MountRegistrationError::ProviderUnavailable),
         }
     }

@@ -79,10 +79,19 @@ package = "org.mrml.interface.storage.filesystem"
 scope = "compile"
 
 [[dependency]]
+alias = "mrml_storage_usb"
+compile_name = "mrml-storage-usb"
+package = "org.mrml.library.storage.usb"
+scope = "compile"
+test_only = true
+
+[[dependency]]
 alias = "mrml_storage_fat32"
 compile_name = "mrml-storage-fat32"
 package = "org.mrml.library.storage.fat32"
+provider_profile = "hosted_volume_fixture"
 scope = "compile"
+targets = ["WINDOWS", "LINUX"]
 test_only = true
 
 [[dependency]]

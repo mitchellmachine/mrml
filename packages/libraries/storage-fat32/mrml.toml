@@ -35,6 +35,18 @@ environment = "windows"
 arch = "x86_64"
 environment = "linux"
 
+[[feature]]
+name = "hosted_volume_fixture"
+
+[[feature_set]]
+features = []
+targets = ["MRML_NATIVE", "WINDOWS", "LINUX"]
+
+[[feature_profile]]
+features = ["hosted_volume_fixture"]
+name = "hosted_volume_fixture"
+targets = ["WINDOWS", "LINUX"]
+
 [[artifact]]
 kind = "lib"
 name = "mrml_storage_fat32"
@@ -76,6 +88,13 @@ alias = "mrml_kernel"
 compile_name = "mrml-kernel"
 package = "org.mrml.system.kernel"
 scope = "compile"
+
+[[dependency]]
+alias = "mrml_storage_usb"
+compile_name = "mrml-storage-usb"
+package = "org.mrml.library.storage.usb"
+scope = "compile"
+test_only = true
 
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]

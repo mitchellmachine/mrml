@@ -38,7 +38,7 @@ mod storage_module;
 mod supervised_mount;
 #[cfg(not(target_os = "uefi"))]
 pub use supervised_mount::{
-    FilesystemInboxMessage, FilesystemMountParent, MountRegistrationError, SupervisedMountEndpoint,
+    FilesystemInboxMessage, FilesystemMountParent, MountRegistrationError, SupervisedFileOpen, SupervisedMountEndpoint,
 };
 mod transaction;
 

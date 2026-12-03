@@ -9,6 +9,7 @@ enum Inject {
     ReadbackMismatch,
     PhaseError,
     Residue,
+    ReplaceAtStatus(u8),
 }
 
 struct EmulatedDisk {
@@ -103,6 +104,14 @@ impl BulkTransport for EmulatedDisk {
         }
         assert_eq!(self.stage, 2);
         assert_eq!(bytes.len(), CSW_BYTES);
+        if self.inject == Inject::ReplaceAtStatus(self.opcode)
+            && self.commands[..self.count].contains(&0x2a)
+        {
+            // The pinned transport rejects the old connection. The successor has
+            // the same capacity and a different sector that must never be written.
+            self.sector.fill(0xee);
+            return Err(());
+        }
         bytes[..4].copy_from_slice(b"USBS");
         bytes[4..8].copy_from_slice(&self.tag);
         bytes[8..].fill(0);
@@ -133,6 +142,98 @@ fn writes_syncs_and_verifies_exact_sector() {
         &[0x25, 0x2a, 0x35, 0x28]
     );
     assert_eq!(disk.endpoint.sector, [0x5a; SECTOR_BYTES]);
+}
+
+#[test]
+fn controller_writer_binds_origin_range_and_ordered_completions() {
+    use block_provider::{ControllerWriteMedium, SectorWriteError};
+    use mrml_interface_storage_block_provider_v1::OpaqueHandle;
+    let session = OpaqueHandle::new(5, 3).unwrap();
+    let generation = core::num::NonZeroU64::new(19).unwrap();
+    let mut endpoint = EmulatedDisk::new();
+    endpoint.sector.fill(0x5a);
+    let mut medium =
+        ControllerWriteMedium::new(UsbDisk::probe(endpoint).unwrap(), session, generation);
+    assert!(
+        medium
+            .sector_writer(OpaqueHandle::new(5, 4).unwrap(), generation, 3, 4..7)
+            .is_none()
+    );
+    assert!(
+        medium
+            .sector_writer(session, generation.checked_add(1).unwrap(), 3, 4..7)
+            .is_none()
+    );
+    assert!(
+        medium
+            .sector_writer(session, generation, 16, 4..7)
+            .is_none()
+    );
+    for invalid in [4..4, 511..513] {
+        assert!(
+            medium
+                .sector_writer(session, generation, 3, invalid)
+                .is_none()
+        );
+    }
+    assert!(matches!(
+        medium
+            .sector_writer(session, generation, 3, 4..7)
+            .unwrap()
+            .replace(b"ZZZ", b"long"),
+        Err(SectorWriteError::Length)
+    ));
+    assert!(matches!(
+        medium
+            .sector_writer(session, generation, 3, 4..7)
+            .unwrap()
+            .replace(b"old", b"new"),
+        Err(SectorWriteError::Changed)
+    ));
+    let done = medium
+        .sector_writer(session, generation, 3, 4..7)
+        .unwrap()
+        .replace(b"ZZZ", b"new")
+        .unwrap();
+    assert_eq!((done.session(), done.media_generation()), (session, 19));
+    assert_eq!((done.sector(), done.bytes()), (3, 4..7));
+    assert_eq!(done.command_tags(), [4, 5, 6]);
+    medium.retire();
+    assert!(medium.sector_writer(session, generation, 3, 4..7).is_none());
+    let mut disk = medium.into_read_provider().into_disk();
+    assert_eq!(
+        disk.write_sector_verified(3, &[9; SECTOR_BYTES]),
+        Err(Error::Faulted)
+    );
+    let mut expected = [0x5a; SECTOR_BYTES];
+    expected[4..7].copy_from_slice(b"new");
+    assert_eq!(disk.endpoint.sector, expected);
+    assert_eq!(
+        &disk.endpoint.commands[..disk.endpoint.count],
+        &[0x25, 0x28, 0x28, 0x2a, 0x35, 0x28]
+    );
+}
+
+#[test]
+fn replacement_at_write_flush_or_readback_withholds_completion_and_retires_disk() {
+    use block_provider::{ControllerWriteMedium, SectorWriteError};
+    let session = mrml_interface_storage_block_provider_v1::OpaqueHandle::new(5, 3).unwrap();
+    let generation = core::num::NonZeroU64::new(19).unwrap();
+    for (opcode, count) in [(0x2a, 3), (0x35, 4), (0x28, 5)] {
+        let mut endpoint = EmulatedDisk::new();
+        endpoint.inject = Inject::ReplaceAtStatus(opcode);
+        let mut medium =
+            ControllerWriteMedium::new(UsbDisk::probe(endpoint).unwrap(), session, generation);
+        let writer = medium.sector_writer(session, generation, 3, 4..7).unwrap();
+        assert!(matches!(
+            writer.replace(&[0; 3], b"new"),
+            Err(SectorWriteError::Device(Error::Transport(())))
+        ));
+        assert!(medium.sector_writer(session, generation, 3, 4..7).is_none());
+        let disk = medium.into_read_provider().into_disk();
+        assert_eq!(disk.endpoint.count, count);
+        assert_eq!(disk.endpoint.sector, [0xee; SECTOR_BYTES]);
+    }
 }
 
 #[test]
