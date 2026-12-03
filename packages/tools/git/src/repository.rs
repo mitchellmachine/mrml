@@ -3249,7 +3249,7 @@ impl Repository {
         Ok(())
     }
 
-    fn read_tracked_worktree_file(&self, relative: &str, limit: usize) -> Result<Option<Vector<u8>>, RepositoryError> {
+    pub fn read_tracked_worktree_file(&self, relative: &str, limit: usize) -> Result<Option<Vector<u8>>, RepositoryError> {
         validate_worktree_path(relative)?;
         if relative.split('/').any(|name| name.eq_ignore_ascii_case(".git")) {
             return Err(RepositoryError::InvalidWorktreePath);

@@ -99,6 +99,7 @@ impl Drop for StandardInputBearerProvider {
 }
 
 mod cadence;
+mod eol;
 
 fn discover_public_mirrors(tail: &[Text]) -> Result<()> {
     let urls = match (tail[0].as_str(), tail.len()) {
@@ -2736,6 +2737,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             println!("{}", id);
             Ok(())
         }
+        "ls-files" => eol::list(native_repository(repository)?, tail),
         "ls-tree" if tail.len() == 1 => {
             checked_positionals(tail)?;
             let repo = native_repository(repository)?;
