@@ -41,7 +41,7 @@ impl Drop for Lock {
     }
 }
 
-fn ordinary_name(name: &str) -> bool {
+pub(super) fn ordinary_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("");
     !name.is_empty()
         && name.is_ascii()
@@ -56,7 +56,7 @@ fn ordinary_name(name: &str) -> bool {
             && stem.as_bytes()[3].is_ascii_digit())
 }
 
-fn pin(path: &str, handles: &mut Vector<File>) -> Result<(), RepositoryError> {
+pub(super) fn pin(path: &str, handles: &mut Vector<File>) -> Result<(), RepositoryError> {
     let absolute = Text::from(path).replace("\\", "/");
     if absolute.len() < 3
         || !absolute.as_bytes()[0].is_ascii_alphabetic()

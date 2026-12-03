@@ -2841,6 +2841,26 @@ fn dispatch(cli: &Cli) -> Result<()> {
             "{} accepts no options or positional arguments",
             cli.command
         )),
+        "stash" if tail.len() == 2 && tail[0] == "create" => {
+            let repo = native_repository(repository)?;
+            let (name, email) = repository_identity(&repo)?;
+            let time = mrml_runtime::unix_time_seconds()
+                .ok_or_else(|| anyhow!("system time unavailable"))?;
+            if let Some(id) = repo
+                .checkpoint_stash(&tail[1], &name, &email, time)
+                .map_err(|e| anyhow!("{}", e))?
+            {
+                println!("{}", id);
+            }
+            Ok(())
+        }
+        "stash" if tail.len() == 4 && tail[0] == "store" && tail[1] == "-m" => {
+            let repo = native_repository(repository)?;
+            let id = mrml_git::ObjectId::parse_for(repo.object_format(), &tail[3])
+                .ok_or_else(|| anyhow!("invalid stash ID"))?;
+            repo.store_checkpoint_stash(id)
+                .map_err(|e| anyhow!("{}", e))
+        }
         "stash" if tail.is_empty() || (tail.len() == 1 && tail[0] == "list") => {
             for (index, (id, commit)) in native_repository(repository)?
                 .stash_list(256)
