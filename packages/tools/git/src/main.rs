@@ -2854,6 +2854,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        "stash" if tail.len() == 2 && tail[0] == "inspect-checkpoint" => {
+            let repo = native_repository(repository)?;
+            let id = mrml_git::ObjectId::parse_for(repo.object_format(), &tail[1])
+                .ok_or_else(|| anyhow!("expected full checkpoint object ID"))?;
+            let (base, staged, work) = repo.inspect_checkpoint(id).map_err(|e| anyhow!("{}", e))?;
+            println!("checkpoint {id}\nbase {base}\nstaged-tree {staged}\nworktree-tree {work}");
+            Ok(())
+        }
         "stash" if tail.len() == 4 && tail[0] == "store" && tail[1] == "-m" => {
             let repo = native_repository(repository)?;
             let id = mrml_git::ObjectId::parse_for(repo.object_format(), &tail[3])

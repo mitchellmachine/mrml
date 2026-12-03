@@ -3341,19 +3341,51 @@ impl Repository {
             .map(Some)
     }
 
-    /// Retain previously published host checkpoints by exact ID. Refuse to
-    /// displace a foreign stash when it lacks that independent retention ref.
-    pub fn store_checkpoint_stash(&self, id: ObjectId) -> Result<(), RepositoryError> {
+    /// Return the base commit and the two saved root tree IDs.
+    fn checkpoint_roots(&self, id: ObjectId) -> Result<(ObjectId, ObjectId, ObjectId), RepositoryError> {
         let commit = self.read_commit(id)?;
         let [base, index] = &commit.parents[..] else {
             return Err(RepositoryError::InvalidReference);
         };
-        if &self.read_commit(*index)?.parents[..] != &[*base] {
+        let staged = self.read_commit(*index)?;
+        if &staged.parents[..] != &[*base] {
             return Err(RepositoryError::InvalidReference);
         }
         self.read_commit(*base)?;
-        self.tree_index(commit.tree)?;
-        self.tree_index(self.read_commit(*index)?.tree)?;
+        Ok((*base, staged.tree, commit.tree))
+    }
+
+    /// Inspect the retained source objects only. This grants no restore authority.
+    pub fn inspect_checkpoint(&self, id: ObjectId) -> Result<(ObjectId, ObjectId, ObjectId), RepositoryError> {
+        let name = mrml_runtime::mrml_format!("refs/mrml-checkpoint-{id}");
+        #[cfg(windows)]
+        let mut pins = Vector::new();
+        #[cfg(windows)]
+        let marker = {
+            linked_write::pin(&join_path(&self.git_dir, "refs"), &mut pins)?;
+            File::open_regular(&join_path(&self.git_dir, &name))?
+        };
+        #[cfg(target_os = "linux")]
+        let marker = DirectoryCapability::open_root(&self.git_dir)?.open_regular(&name)?;
+        if &read_open_file_bounded(marker, 128)?[..] != mrml_runtime::mrml_format!("{id}\n").as_bytes() {
+            return Err(RepositoryError::InvalidReference);
+        }
+        let roots = self.checkpoint_roots(id)?;
+        for tree in [roots.1, roots.2] {
+            let object = self.read_object(tree)?;
+            if object.kind != ObjectKind::Tree {
+                return Err(RepositoryError::InvalidReference);
+            }
+            parse_tree_with_format(&object.contents, self.object_format)?;
+        }
+        Ok(roots)
+    }
+
+    /// Retain previously published host checkpoints by exact ID.
+    pub fn store_checkpoint_stash(&self, id: ObjectId) -> Result<(), RepositoryError> {
+        let (_, staged_tree, work_tree) = self.checkpoint_roots(id)?;
+        self.tree_index(work_tree)?;
+        self.tree_index(staged_tree)?;
         let target = join_path(&self.git_dir, "refs/stash");
         let lock = mrml_runtime::mrml_format!("{target}.lock");
         #[cfg(windows)]
