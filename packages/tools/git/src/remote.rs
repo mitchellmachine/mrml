@@ -424,6 +424,8 @@ pub struct PushResult {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PushError {
+    PublicationUnknown,
+    PublicationUnchanged,
     Ssh,
     Https,
     Protocol,
@@ -544,7 +546,11 @@ pub fn publish_dual_https(
         drop(output);
         remote
             .publish_dual_pack(&reference, old, tips, &pack, provider)
-            .map_err(|_| PushError::Https)?;
+            .map_err(|error| match error {
+                crate::HttpsRemoteError::PublicationUnknown => PushError::PublicationUnknown,
+                crate::HttpsRemoteError::PublicationUnchanged => PushError::PublicationUnchanged,
+                _ => PushError::Https,
+            })?;
         Ok(tips)
     })();
     let _ = mrml_runtime::remove_file(&pack);
@@ -975,6 +981,8 @@ impl fmt::Display for PushError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Ssh => "native SSH transport failed",
+            Self::PublicationUnknown => return crate::HttpsRemoteError::PublicationUnknown.fmt(f),
+            Self::PublicationUnchanged => return crate::HttpsRemoteError::PublicationUnchanged.fmt(f),
             Self::Https => "native HTTPS transport failed or push result is uncertain",
             Self::Protocol => "remote receive-pack protocol is unsupported or invalid",
             Self::Remote => "remote rejected the pushed reference",

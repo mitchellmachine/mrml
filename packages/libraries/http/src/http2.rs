@@ -1215,6 +1215,7 @@ impl Http2ClientConnection {
                     .map_err(|_| HttpError::Allocation)?;
                 Ok(true)
             }
+            Http2FrameKind::RstStream if frame.stream_id == stream_id => Err(HttpError::Io),
             Http2FrameKind::GoAway => Err(HttpError::Io),
             _ => Ok(false),
         }
@@ -1325,6 +1326,7 @@ impl Http2ClientConnection {
                         break;
                     }
                 }
+                Http2FrameKind::RstStream if frame.stream_id == stream_id => return Err(HttpError::Io),
                 Http2FrameKind::GoAway => return Err(HttpError::Io),
                 _ => {}
             }
