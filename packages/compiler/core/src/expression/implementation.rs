@@ -931,6 +931,15 @@ pub enum IntegerAssociatedConstant {
 }
 
 impl IntegerAssociatedConstant {
+    fn from_value_name(name: &str) -> Option<Self> {
+        match name {
+            "MIN" => Some(Self::Minimum),
+            "MAX" => Some(Self::Maximum),
+            "BITS" => Some(Self::Bits),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn result_type(self, integer_type: IntegerType) -> IntegerType {
         match self {
             Self::EnumDiscriminant { .. } | Self::Minimum | Self::Maximum => integer_type,
@@ -2303,6 +2312,7 @@ impl LayoutNames {
 }
 
 pub(crate) type LayoutResolver<'source> = &'source (dyn Fn(&str) -> LayoutNames + Sync);
+type ModuleScalarTypeResolver<'source> = &'source (dyn Fn(&str) -> Option<ScalarType> + Sync);
 
 #[derive(Clone)]
 pub struct ExpressionParser<'source, const MAX_NODES: usize> {
@@ -2318,7 +2328,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     const_binding_value_types: Option<ConstBindingValueTypes<'source>>,
     inside_inline_const: bool,
     layout_names: Option<LayoutResolver<'source>>,
-    module_scalar_types: Option<&'source (dyn Fn(&'source str) -> Option<ScalarType> + Sync)>,
+    module_scalar_types: Option<ModuleScalarTypeResolver<'source>>,
     value_binding_conflicts: Option<&'source (dyn Fn(&str) -> bool + Sync)>,
 }
 
@@ -2344,13 +2354,21 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
 
     pub(crate) fn parse_module_initializer(
         mut self,
-        module_scalar_types: Option<&'source (dyn Fn(&'source str) -> Option<ScalarType> + Sync)>,
+        module_scalar_types: Option<ModuleScalarTypeResolver<'source>>,
         layout_names: Option<LayoutResolver<'source>>,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
         self.enum_variant_paths = true;
         self.layout_names = layout_names;
         self.module_scalar_types = module_scalar_types;
         self.parse()
+    }
+
+    pub(crate) fn with_module_scalar_types(
+        mut self,
+        resolve: ModuleScalarTypeResolver<'source>,
+    ) -> Self {
+        self.module_scalar_types = Some(resolve);
+        self
     }
 
     pub(crate) fn with_layout_names(mut self, layout_names: LayoutResolver<'source>) -> Self {
@@ -2902,7 +2920,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         })
     }
 
-    fn layout_query(
+    fn core_value(
         &mut self,
         start: usize,
         relative_core: Option<Span>,
@@ -2910,9 +2928,15 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         if relative_core.is_none() {
             self.expect_layout_token("core")?;
         }
-        for text in ["::", "mem", "::"] {
-            self.expect_layout_token(text)?;
+        self.expect_layout_token("::")?;
+        let namespace = self.take()?;
+        if namespace.is_some_and(|token| token.text == "primitive") {
+            return self.core_primitive_value(start);
         }
+        if !namespace.is_some_and(|token| token.text == "mem") {
+            return Err(self.error(ExpressionErrorKind::ExpectedExpression, namespace));
+        }
+        self.expect_layout_token("::")?;
         let function = self.take()?;
         let name = function.and_then(Token::identifier).map(|token| token.text);
         if name == Some("offset_of") {
@@ -2921,6 +2945,85 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         let layout = name.and_then(LayoutFunction::from_name)
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, function))?;
         self.layout_function(start, relative_core, layout.kind())
+    }
+
+    fn core_primitive_value(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
+        self.expect_layout_token("::")?;
+        let token = self.take()?;
+        let primitive = token
+            .and_then(Token::identifier)
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))?;
+        let span = Span {
+            start,
+            end: primitive.span.end,
+        };
+        let name = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        let integer_type = self
+            .resolve_integer_type_path(name)
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, Some(primitive)))?;
+        self.integer_associated_value(start, integer_type)?
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, self.lookahead))
+    }
+
+    fn resolve_integer_type_path(&self, name: &str) -> Option<IntegerType> {
+        if let Some(resolve) = self.module_scalar_types {
+            return match resolve(name) {
+                Some(ScalarType::Integer(ty)) => Some(ty),
+                _ => None,
+            };
+        }
+        if let Some(path) = crate::parser::core_primitive_path(name) {
+            return IntegerType::from_name(path.resolve(false)?);
+        }
+        IntegerType::from_name(name)
+    }
+
+    fn qualified_integer_associated_value(
+        &mut self,
+        opening: Token<'source>,
+    ) -> Result<ExprId, ExpressionError> {
+        let mut span = Span {
+            start: opening.span.end,
+            end: opening.span.end,
+        };
+        loop {
+            let token = self.take()?;
+            let Some(part) = token else {
+                return Err(self.error(ExpressionErrorKind::ExpectedExpression, token));
+            };
+            if part.text == ">" {
+                break;
+            }
+            if part.identifier().is_none()
+                && !matches!(part.text, "self" | "crate")
+                && !matches!(
+                    part.kind,
+                    TokenKind::PathSeparator | TokenKind::OpenParen | TokenKind::CloseParen
+                )
+            {
+                return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(part)));
+            }
+            if span.start == span.end {
+                span.start = part.span.start;
+            }
+            span.end = part.span.end;
+        }
+        let name = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        let name = crate::parser::ungrouped_type(name.trim());
+        let integer_type = self
+            .resolve_integer_type_path(name)
+            .ok_or(ExpressionError {
+                kind: ExpressionErrorKind::ExpectedExpression,
+                span,
+            })?;
+        self.integer_associated_value(opening.span.start, integer_type)?
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, self.lookahead))
     }
 
     fn layout_function(
@@ -3030,6 +3133,57 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         })
     }
 
+    fn aliased_integer_associated_value(
+        &mut self,
+        start: usize,
+        name: &'source str,
+    ) -> Result<Option<ExprId>, ExpressionError> {
+        if !self
+            .peek()?
+            .is_some_and(|token| token.kind == TokenKind::PathSeparator)
+        {
+            return Ok(None);
+        }
+        let Some(ScalarType::Integer(integer_type)) =
+            self.module_scalar_types.and_then(|resolve| resolve(name))
+        else {
+            return Ok(None);
+        };
+        self.integer_associated_value(start, integer_type)
+    }
+
+    fn integer_associated_value(
+        &mut self,
+        start: usize,
+        integer_type: IntegerType,
+    ) -> Result<Option<ExprId>, ExpressionError> {
+        if !self
+            .peek()?
+            .is_some_and(|token| token.kind == TokenKind::PathSeparator)
+        {
+            return Ok(None);
+        }
+        let Some(member) = self.lexer.clone().next_token().map_err(Self::lexical)? else {
+            return Ok(None);
+        };
+        let Some(constant) = IntegerAssociatedConstant::from_value_name(member.text) else {
+            return Ok(None);
+        };
+        self.take()?;
+        self.take()?;
+        self.push(Expr {
+            kind: ExprKind::IntegerAssociatedConstant {
+                integer_type,
+                constant,
+            },
+            span: Span {
+                start,
+                end: member.span.end,
+            },
+        })
+        .map(Some)
+    }
+
     fn named_layout_query(
         &mut self,
         start: usize,
@@ -3060,16 +3214,18 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }
         let token = self.take()?;
         match token {
+            Some(token) if token.text == "<" => self.qualified_integer_associated_value(token),
             Some(token) if token.kind == TokenKind::PathSeparator => {
-                self.layout_query(token.span.start, None)
+                self.core_value(token.span.start, None)
             }
             Some(token)
                 if token.identifier().is_some_and(|token| token.text == "core")
                     && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
                     && (!self.enum_variant_paths
-                        || self.path_member_followed_by("mem", TokenKind::PathSeparator)?) =>
+                        || self.path_member_followed_by("mem", TokenKind::PathSeparator)?
+                        || self.path_member_followed_by("primitive", TokenKind::PathSeparator)?) =>
             {
-                self.layout_query(token.span.start, Some(token.span))
+                self.core_value(token.span.start, Some(token.span))
             }
             Some(token) if token.text == "break" => {
                 if self
@@ -3214,6 +3370,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if let Some(query) = self.named_layout_query(span.start, name)? {
                     return Ok(query);
                 }
+                if let Some(value) = self.aliased_integer_associated_value(span.start, name)? {
+                    return Ok(value);
+                }
                 if self.enum_variant_paths
                     && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
                 {
@@ -3226,6 +3385,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if let Some(query) = self.named_layout_query(token.span.start, name)? {
                     return Ok(query);
                 }
+                if let Some(value) =
+                    self.aliased_integer_associated_value(token.span.start, name)?
+                {
+                    return Ok(value);
+                }
                 if let Some(integer_type) = IntegerType::from_name(name)
                     && self
                         .peek()?
@@ -3236,13 +3400,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                     let Some(member) = member else {
                         return Err(self.error(ExpressionErrorKind::ExpectedExpression, member));
                     };
-                    let constant = match member.text {
-                        "MIN" => Some(IntegerAssociatedConstant::Minimum),
-                        "MAX" => Some(IntegerAssociatedConstant::Maximum),
-                        "BITS" => Some(IntegerAssociatedConstant::Bits),
-                        _ => None,
-                    };
-                    if let Some(constant) = constant {
+                    if let Some(constant) = IntegerAssociatedConstant::from_value_name(member.text)
+                    {
                         return self.push(Expr {
                             kind: ExprKind::IntegerAssociatedConstant {
                                 integer_type,

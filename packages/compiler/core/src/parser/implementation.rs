@@ -2754,14 +2754,19 @@ fn hosted_enum_layout_with_indirection<'module, 'source: 'module>(
         ResolvedSourceType::FunctionPointer(_) => return Some(hosted_enum_pointer_layout(1)),
         ty => return sized_layout(ty),
     };
+    // The module must validate every enum's fields. Pointer metadata only
+    // needs to know that a resolved enum is sized, even for a recursive type.
+    let check_sized = |ty| {
+        (matches!(ty, ResolvedSourceType::Enum(_)) || sized_layout(ty).is_some()).then_some(())
+    };
     let words = match resolve_type(pointee)? {
         ResolvedSourceType::Str => 2,
         ResolvedSourceType::Slice { element, .. } => {
-            sized_layout(resolve_type(element)?)?;
+            check_sized(resolve_type(element)?)?;
             2
         }
         ty => {
-            sized_layout(ty)?;
+            check_sized(ty)?;
             1
         }
     };
@@ -2945,14 +2950,25 @@ impl<'source> EnumDeclaration<'source> {
             ty => fieldless_layout(ty),
         };
         let pending_dependency = core::cell::Cell::new(false);
+        let enum_value_layout = |declaration: &EnumDeclaration<'source>| {
+            if declaration.pending_payload_offset.is_some() {
+                pending_dependency.set(true);
+                return None;
+            }
+            declaration
+                .hosted_data_layout
+                .or_else(|| declaration.hosted_fieldless_layout())
+        };
+        let struct_field_layout = |ty| match ty {
+            ResolvedSourceType::Enum(declaration) => enum_value_layout(declaration),
+            ty => leaf_field_layout(ty),
+        };
         let field_layout = |ty| match ty {
-            ResolvedSourceType::Enum(declaration) if declaration.hosted_data_layout.is_some() => {
-                if declaration.pending_payload_offset.is_some() {
-                    pending_dependency.set(true);
-                    None
-                } else {
-                    declaration.hosted_data_layout
-                }
+            ResolvedSourceType::Enum(declaration) => enum_value_layout(declaration),
+            ResolvedSourceType::Struct { declaration, .. } if !declaration.fields().is_empty() => {
+                crate::semantics::hosted_enum_payload_struct_layout(declaration, |field| {
+                    hosted_enum_layout_with_arrays(field, &resolve_type, &struct_field_layout)
+                })
             }
             ty => hosted_enum_layout_with_indirection(ty, &resolve_type, &sized_leaf_layout),
         };
@@ -3687,7 +3703,7 @@ impl ParseErrorKind {
                 "expected a supported scalar, unit, fieldless or represented enum, zero-field or single-field struct, C or transparent struct with supported fields, pointer, static reference, function pointer, fixed array with closed usize lengths, or a type alias",
             ),
             Self::CyclicEnumPayloadLayout => {
-                Some("this field leads to a cycle of enum types stored by value")
+                Some("this field leads to a by-value cycle through enum layouts")
             }
             Self::EnumPayloadLayoutOverflow => Some(
                 "enum payload layout exceeds the hosted x86-64 object size limit",
