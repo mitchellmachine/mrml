@@ -282,6 +282,36 @@ impl BootRecoveryAdmission {
         })
     }
 
+    /// Consume this boot admission for the selected checkpoint transaction.
+    /// The caller supplies the owner-issued proof issuer, file access and
+    /// independent rollback store. Storage compares the handoff with that store
+    /// before publishing validated authorities and preserves uncertain outcomes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_selected<
+        const GRANTS: usize,
+        const EXTENTS: usize,
+        const BOOTSTRAP_AUTHORITIES: usize,
+        B: FileReadBackend,
+        S: AuthorityRecoveryStateStore,
+        V: AuthorityRecoveryValidator<GRANTS>,
+    >(
+        self,
+        selection: ReachableFileSelection<'_, EXTENTS>,
+        bootstrap_authority: &StorageAuthorityTable<BOOTSTRAP_AUTHORITIES>,
+        file: StorageHandle,
+        principal: StoragePrincipal,
+        issuer: &mut AuthorityCheckpointProofIssuer,
+        input: &mut [u8],
+        backend: &mut B,
+        store: &mut S,
+        validator: &mut V,
+    ) -> AuthorityRecoveryValidationResult<GRANTS, V::Output, B::Error, BootRecoveryStateError<S::Error>, V::Error> {
+        recover_selected_validate_and_commit_stable_authorities(
+            selection, bootstrap_authority, file, principal, issuer,
+            input, backend, &mut self.bind(store), validator,
+        )
+    }
+
     pub fn bind<S: AuthorityRecoveryStateStore>(
         self,
         store: &mut S,

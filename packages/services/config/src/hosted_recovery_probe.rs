@@ -42,7 +42,6 @@ use mrml_storage::{
     SUPERBLOCK_BYTES, StorageAuthorityTable, StorageName, StorageObjectId, StorageObjectKind,
     StoragePrincipal, StorageRecoveryGrant, StorageRights, Superblock, VolumeHeader, VolumeId,
     authority_checkpoint_digest, encode_authority_checkpoint,
-    recover_selected_validate_and_commit_stable_authorities,
 };
 
 const BLOCK_BYTES: usize = 4096;
@@ -1496,9 +1495,8 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize, co
         volume(),
         ROOT_GENERATION,
     );
-    let mut boot_store = BootRecoveryAdmission::new(recovery)
-        .map_err(|_| HostedRecoveryProbeError::Recovery)?
-        .bind(&mut state_store);
+    let boot_admission = BootRecoveryAdmission::new(recovery)
+        .map_err(|_| HostedRecoveryProbeError::Recovery)?;
 
     let mut runtime = TaskRuntime::<1, 1>::new(1_000, 1)
         .map_err(|_| HostedRecoveryProbeError::ServicePublication)?;
@@ -1535,7 +1533,7 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize, co
         StableServiceRecoveryValidator::new(configuration_validator, &supervisor, task);
     let mut authority_scratch = [0; 128];
     let (authorities, prepared_service) =
-        recover_selected_validate_and_commit_stable_authorities::<1, 1, 1, _, _, _>(
+        boot_admission.recover_selected::<1, 1, 1, _, _, _>(
             selected.authority_checkpoint(),
             &bootstrap,
             bootstrap_file,
@@ -1543,12 +1541,11 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize, co
             &mut issuer,
             &mut authority_scratch,
             &mut authority_reader,
-            &mut boot_store,
+            &mut state_store,
             &mut validator,
         )
         .map_err(|_| HostedRecoveryProbeError::Recovery)?;
     let mut block_volume = shared_volume.into_inner();
-    drop(boot_store);
     let recovered = prepared_service
         .commit(authorities, &capabilities, &mut supervisor, &runtime)
         .map_err(|_| HostedRecoveryProbeError::ServicePublication)?;
