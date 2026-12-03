@@ -1,3 +1,4 @@
+#![cfg_attr(all(test, target_os = "linux"), feature(peer_credentials_unix_socket, linux_pidfd))]
 #![no_std]
 
 //! Fixed-capacity policy/configuration service foundation.
