@@ -3,7 +3,7 @@ use mrml_crypto::{
     ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SECRET_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES,
     ed25519_public, ml_dsa_65_keygen, ml_dsa_65_keygen_random, ml_dsa_65_sign_randomized,
 };
-use mrml_git::{ObjectId, ObjectKind, Repository};
+use mrml_git::{ObjectFormat, ObjectId, ObjectKind, Repository};
 use mrml_ssh::{AllowedSigningKey, ed25519_git_public_line, sign_ed25519_git};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -92,7 +92,7 @@ struct Agent {
 }
 
 impl Agent {
-    fn create(root: &Path, client: &Path, notify: bool) -> Result<Self> {
+    fn create(root: &Path, client: &Path, notify: bool, format: ObjectFormat) -> Result<Self> {
         let client = client
             .canonicalize()
             .map_err(|_| "approved executable missing")?;
@@ -108,8 +108,9 @@ impl Agent {
         for part in root.ancestors().collect::<Vec<_>>().into_iter().rev() {
             directories.push(retain_directory(part)?);
         }
-        let repo = Repository::init(root.to_str().ok_or("invalid fixture path")?)
-            .map_err(|_| "repository initialization failed")?;
+        let repo =
+            Repository::init_with_format(root.to_str().ok_or("invalid fixture path")?, format)
+                .map_err(|_| "repository initialization failed")?;
         directories.push(retain_directory(&root.join(".git"))?);
         let refs = root.join(".git/refs");
         directories.push(retain_directory(&refs)?);
@@ -278,7 +279,10 @@ impl Agent {
             .verify_git(payload.as_bytes(), &armor)
             .map_err(|_| "SSH verification failed")?;
         let mut commit = headers;
-        commit.push_str("gpgsig ");
+        commit.push_str(match self.repo.object_format() {
+            ObjectFormat::Sha1 => "gpgsig ",
+            ObjectFormat::Sha256 => "gpgsig-sha256 ",
+        });
         commit.push_str(&armor.trim_end().replace('\n', "\n "));
         commit.push_str(&format!("\n\n{message}\n"));
         self.use_event("ML-DSA-65")?;
@@ -590,7 +594,7 @@ impl Agent {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 4
+    if !(4..=5).contains(&args.len())
         || args[0] != "fixture-session"
         || !(args[3] == "--notify" || args[3] == "--headless-fixture")
     {
@@ -598,10 +602,17 @@ fn run() -> Result<()> {
             "usage: mrml-git-session-agent fixture-session NEW-DIRECTORY APPROVED-CLIENT --notify|--headless-fixture",
         );
     }
+    let format = match args.get(4).and_then(|arg| arg.to_str()) {
+        None if args.len() == 4 => ObjectFormat::Sha1,
+        Some("--object-format=sha1") => ObjectFormat::Sha1,
+        Some("--object-format=sha256") => ObjectFormat::Sha256,
+        _ => return Err("invalid fixture object format"),
+    };
     let agent = Arc::new(Mutex::new(Agent::create(
         Path::new(&args[1]),
         Path::new(&args[2]),
         args[3] == "--notify",
+        format,
     )?));
     println!("READY locked");
     let stdin = io::stdin();
@@ -749,12 +760,14 @@ mod tests {
         let client = std::env::current_exe().unwrap();
         let mut factor = mrml_runtime::LockedPages::new().unwrap();
         mrml_runtime::fill_random(factor.bytes_mut()).unwrap();
-        let mut first = Agent::create(&root.join("first"), &client, false).unwrap();
+        let mut first =
+            Agent::create(&root.join("first"), &client, false, ObjectFormat::Sha1).unwrap();
         let id = Enrollment(first.protected(None, &factor).unwrap());
         let pubkey = ed25519_public(first.keys.as_ref().unwrap().seed.bytes());
         first.revoke(true).unwrap();
         drop(first);
-        let mut second = Agent::create(&root.join("second"), &client, false).unwrap();
+        let mut second =
+            Agent::create(&root.join("second"), &client, false, ObjectFormat::Sha1).unwrap();
         let wrong = mrml_runtime::LockedPages::new().unwrap();
         assert!(second.protected(Some(&id.0), &wrong).is_err());
         assert!(second.keys.is_none());
@@ -789,7 +802,7 @@ mod tests {
                 .as_nanos()
         ));
         let client = std::env::current_exe().unwrap();
-        let mut agent = Agent::create(&root, &client, false).unwrap();
+        let mut agent = Agent::create(&root, &client, false, ObjectFormat::Sha1).unwrap();
         assert!(agent.sign("locked").is_err());
         agent.add().unwrap();
         assert!(agent.sign("header\ninjection").is_err());

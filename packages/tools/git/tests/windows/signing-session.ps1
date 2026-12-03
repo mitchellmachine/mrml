@@ -1,6 +1,6 @@
 # Run from the repository root after building the native Windows Git package.
 # Every key, process, and Git repository in this check belongs to a disposable fixture.
-param([switch]$SingleProof)
+param([switch]$SingleProof,[switch]$PublicationChain,[ValidateSet('sha1','sha256')][string]$Format='sha1')
 $ErrorActionPreference='Stop'
 $base=Join-Path $env:TEMP ('MRML established '+[guid]::NewGuid())
 New-Item -ItemType Directory $base|Out-Null
@@ -88,7 +88,7 @@ $psi=[Diagnostics.ProcessStartInfo]::new($agent)
 $psi.UseShellExecute=$false
 $psi.RedirectStandardInput=$true
 $psi.RedirectStandardOutput=$true
-foreach($a in @('fixture-session',(Join-Path $base "repo $n"),$client,'--headless-fixture')){$psi.ArgumentList.Add($a)}
+foreach($a in @('fixture-session',(Join-Path $base "repo $n"),$client,'--headless-fixture',"--object-format=$Format")){$psi.ArgumentList.Add($a)}
 $psi.Environment['PATH']="$env:SystemRoot\System32"
 [Diagnostics.Process]::Start($psi)
 }
@@ -141,7 +141,8 @@ try{
 $null=FileText "ready$n"
 Cmd "attach $($b.Id) 2"
 $r=FileText "reply$n-1"
-if($r -notmatch '^SIGNED ([a-f0-9]{40}) ([a-f0-9]{40}) ([a-f0-9]{64})$' -or $Matches[3] -ne $id){throw 'bad signature receipt'}
+$width=if($Format -eq "sha256"){64}else{40}
+if($r -notmatch "^SIGNED ([a-f0-9]{$width}) ([a-f0-9]{$width}) ([a-f0-9]{64})$" -or $Matches[3] -ne $id){throw 'bad signature receipt'}
 $commit=$Matches[1];$proof=$Matches[2];$repo=Join-Path $base 'repo 2';$pub=Join-Path $repo ".git/$id";$ssh=Join-Path $pub allowed-signers
 & $oracle -C $repo -c "gpg.ssh.allowedSignersFile=$ssh" verify-commit $commit
 if($LASTEXITCODE){throw 'ssh oracle'}
@@ -152,6 +153,10 @@ foreach($target in $signedProofs.Keys){
 }
 & $native -C $repo verify-dual $commit $ssh (Join-Path $pub ml-dsa.pub)
 if($LASTEXITCODE){throw 'dual'}
+if($PublicationChain -and $n -eq 1){
+    $stream=[IO.File]::Open((Join-Path $repo '.git/refs/heads/main'),[IO.FileMode]::CreateNew)
+    try{$stream.Write([Text.Encoding]::ASCII.GetBytes($commit+[char]10))}finally{$stream.Dispose()}
+}
 if($n -eq 1){Cmd revoke}else{Cmd lock;if((ProtectedCmd "unlock-fixture $id" $f) -ne "IDENTITY $id" -or (Line) -ne 'OK'){throw 'reload'}}
 [IO.File]::WriteAllText((Join-Path $base "go$n"),'go')
 if((FileText "reply$n-2") -ne 'DENIED grant revoked'){throw 'revocation'}
@@ -161,7 +166,7 @@ Cmd "forget-fixture $id"
 if((ProtectedCmd "unlock-fixture $id" $f) -ne 'DENIED identity unavailable'){throw 'forgotten identity usable'}
 $a=@(Get-Content (Join-Path $base 'repo 2/.git/agent-audit'))
 if(@($a -match 'use-start$').Count -ne (2*$count)){throw 'audit count'}
-if($SingleProof){"PUBLICATION_FIXTURE $base"}
+if($SingleProof -or $PublicationChain){"PUBLICATION_FIXTURE $base"}
 "PASS protected restart, wrong factor/image, active revoke and lock/unlock, forgotten identity, verified audit count, $base"
 }finally{
 if(!$p.HasExited){if($id){$p.StandardInput.WriteLine("forget-fixture $id")};$p.StandardInput.WriteLine('quit');if(!$p.WaitForExit(2000)){$p.Kill()}}
