@@ -328,16 +328,28 @@ impl HttpsRemote {
             .map_err(|_| HttpsRemoteError::Credential)?;
         self.list_refs_with_authorization(Some(auth), true)
     }
-    fn list_refs_with_authorization(
+    pub fn list_loopback_mirror_refs(&self, branch:&str) -> Result<HttpsRefAdvertisement,HttpsRemoteError> {
+        if !matches!(self.host.as_str(), "localhost" | "127.0.0.1") {
+            return Err(HttpsRemoteError::Protocol);
+        }
+        let reference=mrml_runtime::mrml_format!("refs/heads/{branch}");
+        crate::FullRefName::parse(&reference).map_err(|_|HttpsRemoteError::Protocol)?;
+        self.list_refs_scoped(None,true,Some(&reference))
+    }
+    fn list_refs_with_authorization(&self, authorization:Option<&str>,dual:bool)->Result<HttpsRefAdvertisement,HttpsRemoteError>{
+        self.list_refs_scoped(authorization,dual,None)
+    }
+    fn list_refs_scoped(
         &self,
         authorization: Option<&str>,
         dual: bool,
+        reference: Option<&str>,
     ) -> Result<HttpsRefAdvertisement, HttpsRemoteError> {
         let discovery = self.discover_upload_pack_with_authorization(authorization)?;
         if !discovery.ls_refs_unborn {
             return Err(HttpsRemoteError::Protocol);
         }
-        let body = ls_refs_request(discovery.object_format, dual)?;
+        let body = scoped_ls_refs_request(discovery.object_format, dual, reference)?;
         let target = self.service_target(SmartGitService::UploadPack);
         let authority = self.authority();
         let headers = request_headers(
@@ -843,9 +855,12 @@ fn fetch_request(
     Ok(body)
 }
 
-fn ls_refs_request(
+#[cfg(test)]
+fn ls_refs_request(format:crate::ObjectFormat,dual:bool)->Result<Vector<u8>,HttpsRemoteError>{scoped_ls_refs_request(format,dual,None)}
+fn scoped_ls_refs_request(
     format: crate::ObjectFormat,
     dual: bool,
+    reference: Option<&str>,
 ) -> Result<Vector<u8>, HttpsRemoteError> {
     let mut body = Vector::new();
     let capability = mrml_runtime::mrml_format!("object-format={}\n", format.name());
@@ -854,6 +869,10 @@ fn ls_refs_request(
     }
     body.try_extend_from_slice(b"0001")
         .map_err(|_| HttpsRemoteError::TooLarge)?;
+    if let Some(reference)=reference {
+        let line=mrml_runtime::mrml_format!("ref-prefix {reference}\n");
+        crate::encode_packet(line.as_bytes(),&mut body).map_err(|_|HttpsRemoteError::Protocol)?;
+    } else {
     for line in [
         b"peel\n".as_slice(),
         b"symrefs\n",
@@ -863,6 +882,7 @@ fn ls_refs_request(
         b"ref-prefix refs/tags/\n",
     ] {
         crate::encode_packet(line, &mut body).map_err(|_| HttpsRemoteError::Protocol)?;
+    }
     }
     if dual {
         crate::encode_packet(b"ref-prefix refs/notes/mrml-ml-dsa-65-v1\n", &mut body)
@@ -1007,6 +1027,7 @@ fn parse_v2_discovery(body: &[u8]) -> Result<HttpsDiscovery, HttpsRemoteError> {
     if body.len() > MAX_DISCOVERY_BYTES {
         return Err(HttpsRemoteError::TooLarge);
     }
+    let body=body.strip_prefix(b"001e# service=git-upload-pack\n0000").unwrap_or(body);
     let packets = crate::decode_packets(body).map_err(|_| HttpsRemoteError::Protocol)?;
     if !(5..=7).contains(&packets.len()) || packets.last() != Some(&None) {
         return Err(HttpsRemoteError::Protocol);
@@ -1022,7 +1043,7 @@ fn parse_v2_discovery(body: &[u8]) -> Result<HttpsDiscovery, HttpsRemoteError> {
     }
     // Git protocol v2 includes ofs-delta in the base fetch command.
     // Stock Git advertises its optional fetch extensions separately.
-    let stock_fetch = lines.contains(&"fetch=shallow wait-for-done");
+    let stock_fetch = lines.contains(&"fetch=shallow wait-for-done") || lines.contains(&"fetch=shallow wait-for-done filter");
     let fetch = stock_fetch || lines.contains(&"fetch=ofs-delta");
     let mut names = Vector::new();
     for line in &lines[1..] {

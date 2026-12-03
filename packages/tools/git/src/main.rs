@@ -100,9 +100,49 @@ impl Drop for StandardInputBearerProvider {
 
 mod cadence;
 
+fn discover_public_mirrors(tail: &[Text]) -> Result<()> {
+    let urls = match (tail[0].as_str(), tail.len()) {
+        ("--discover-public", 1) => return Err(anyhow!("public discovery requires an authorized fresh Tor stream per connection")),
+        ("--discover-fixture-public", 3) => [tail[1].as_str(), tail[2].as_str()],
+        _ => return Err(anyhow!("invalid discovery arguments")),
+    };
+    let parse = |url: &str| -> Result<HttpsRemote> {
+        let remote = HttpsRemote::parse(url, HttpsTransport::Http2).map_err(|e| anyhow!("{}", e))?;
+        if !matches!(remote.host.as_str(), "localhost" | "127.0.0.1") {
+            return Err(anyhow!("fixture endpoints require loopback"));
+        }
+        Ok(remote)
+    };
+    let remotes = [parse(urls[0])?, parse(urls[1])?];
+    if remotes[0] == remotes[1] { return Err(anyhow!("distinct mirror endpoints required")); }
+    let mut tips = [None, None];
+    for (i, remote) in remotes.iter().enumerate() {
+        match remote.list_loopback_mirror_refs("main") {
+            Ok(advertisement) => {
+                for name in ["refs/heads/main", "refs/notes/mrml-ml-dsa-65-v1"] {
+                    if let Some(r) = advertisement.refs.iter().find(|r| r.name == name) {
+                        println!("mirror {} {} {}", i+1, name, r.id);
+                        if name == "refs/heads/main" { tips[i] = Some(r.id); }
+                    } else { println!("mirror {} {} not advertised", i+1, name); }
+                }
+            }
+            Err(e) => println!("mirror {} discovery failed: {}", i+1, e),
+        }
+    }
+    println!("discovery only; signatures unchecked; freshness unknown");
+    match tips {
+        [Some(a), Some(b)] if a == b => { println!("advertised main tips agree"); Ok(()) }
+        [Some(_), Some(_)] => Err(anyhow!("advertised main tips differ")),
+        _ => Err(anyhow!("main unavailable")),
+    }
+}
+
 /// Mirror inputs are explicit. Only the disposable profile permits loopback endpoints.
 fn verify_mrml(tail: &[Text]) -> Result<()> {
     use mrml_git::{ObjectId, mailbox};
+    if tail.first().is_some_and(|arg| arg == "--discover-public" || arg == "--discover-fixture-public") {
+        return discover_public_mirrors(tail);
+    }
     require_experimental_ssh()?;
     let (options, tail) = if tail.first().is_some_and(|arg| arg == "--cadence") {
         if tail.len() < 5 {
