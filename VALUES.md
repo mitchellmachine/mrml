@@ -169,4 +169,11 @@ past the people it harms.
 > by which they lie in wait to deceive.”
 > ([Ephesians 4:14, Douay-Rheims](https://www.gutenberg.org/ebooks/8356))
 
+Have no fear.
+
+[Gloria: Glory to God in the Highest](https://youtu.be/3PzfhHR7fG8)
+
+> “Now the Lord is the Spirit, and where the Spirit of the Lord is, there is
+> freedom.” ([2 Corinthians 3:17](https://bible.usccb.org/bible/2corinthians/3))
+
 Mitchell Renouf
