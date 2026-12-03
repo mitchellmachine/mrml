@@ -543,50 +543,70 @@ impl HttpsRemote {
         let auth = credential
             .authorization_for(&scope)
             .map_err(|_| HttpsRemoteError::Credential)?;
-        let body = self.receive_discovery_bytes(auth)?;
-        let raw = body
-            .strip_prefix(b"001f# service=git-receive-pack\n0000")
-            .ok_or(HttpsRemoteError::Protocol)?;
-        let adv = crate::parse_advertisement(raw).map_err(|_| HttpsRemoteError::Protocol)?;
-        if adv.object_format != new[0].format()
-            || !["atomic", "report-status"]
+        let inspect = || {
+            let body = self.receive_discovery_bytes(auth)?;
+            let raw = body
+                .strip_prefix(b"001f# service=git-receive-pack\n0000")
+                .ok_or(HttpsRemoteError::Protocol)?;
+            let adv = crate::parse_advertisement(raw).map_err(|_| HttpsRemoteError::Protocol)?;
+            if adv.object_format != new[0].format() {
+                return Err(HttpsRemoteError::Protocol);
+            }
+            let atomic = ["atomic", "report-status"]
                 .iter()
-                .all(|c| adv.capabilities.iter().any(|v| v.as_str() == *c))
-        {
+                .all(|c| adv.capabilities.iter().any(|v| v.as_str() == *c));
+            let mut pair = [crate::ObjectId::zero(adv.object_format); 2];
+            for (i, name) in [branch, crate::repository::NOTES].iter().enumerate() {
+                let mut refs = adv.refs.iter().filter(|r| r.name.as_str() == *name);
+                if let Some(r) = refs.next() {
+                    pair[i] = r.id;
+                }
+                if refs.next().is_some() {
+                    return Err(HttpsRemoteError::Protocol);
+                }
+            }
+            Ok((pair, atomic))
+        };
+        if inspect()? != (old, true) {
             return Err(HttpsRemoteError::Protocol);
         }
         let mut prefix = Vector::new();
         for (i, name) in [branch, crate::repository::NOTES].iter().enumerate() {
-            let mut refs = adv.refs.iter().filter(|r| r.name.as_str() == *name);
-            if refs
-                .next()
-                .map(|r| r.id)
-                .unwrap_or(crate::ObjectId::zero(adv.object_format))
-                != old[i]
-                || refs.next().is_some()
-            {
-                return Err(HttpsRemoteError::Protocol);
-            }
-            let caps = if i == 0 { "\0report-status atomic" } else { "" };
+            let caps = match (i, new[0].format()) {
+                (0, crate::ObjectFormat::Sha256) => "\0report-status atomic object-format=sha256",
+                (0, _) => "\0report-status atomic",
+                _ => "",
+            };
             let line = mrml_runtime::mrml_format!("{} {} {name}{caps}\n", old[i], new[i]);
             crate::encode_packet(line.as_bytes(), &mut prefix)
                 .map_err(|_| HttpsRemoteError::Protocol)?;
         }
         crate::encode_flush(&mut prefix);
-        let report = self.send_pack_file(pack_path, auth, prefix)?;
-        let packets = crate::decode_packets(&report).map_err(|_| HttpsRemoteError::Protocol)?;
-        let branch_ok = mrml_runtime::mrml_format!("ok {branch}\n");
-        let note_ok = mrml_runtime::mrml_format!("ok {}\n", crate::repository::NOTES);
-        if packets.len() != 4
-            || packets[0].as_deref() != Some(b"unpack ok\n")
-            || packets[3].is_some()
-            || ![branch_ok.as_bytes(), note_ok.as_bytes()]
-                .iter()
-                .all(|v| packets[1..3].iter().any(|p| p.as_deref() == Some(*v)))
-        {
-            return Err(HttpsRemoteError::Protocol);
+        let status = || {
+            let report = self.send_pack_file(pack_path, auth, prefix)?;
+            let packets = crate::decode_packets(&report).map_err(|_| HttpsRemoteError::Protocol)?;
+            let branch_ok = mrml_runtime::mrml_format!("ok {branch}\n");
+            let note_ok = mrml_runtime::mrml_format!("ok {}\n", crate::repository::NOTES);
+            if packets.len() != 4
+                || packets[0].as_deref() != Some(b"unpack ok\n")
+                || packets[3].is_some()
+                || ![branch_ok.as_bytes(), note_ok.as_bytes()]
+                    .iter()
+                    .all(|v| packets[1..3].iter().any(|p| p.as_deref() == Some(*v)))
+            {
+                return Err(HttpsRemoteError::Protocol);
+            }
+            Ok(())
+        };
+        if status().is_ok() {
+            return Ok(());
         }
-        Ok(())
+        // A lost reply can follow a committed transaction. Read both refs once, without replay.
+        match inspect() {
+            Ok((pair, true)) if pair == new => Ok(()),
+            Ok((pair, true)) if pair == old => Err(HttpsRemoteError::PublicationUnchanged),
+            _ => Err(HttpsRemoteError::PublicationUnknown),
+        }
     }
     fn push_pack_file_with_authorization(
         &self,
@@ -1007,15 +1027,19 @@ fn parse_v2_discovery(body: &[u8]) -> Result<HttpsDiscovery, HttpsRemoteError> {
     let mut names = Vector::new();
     for line in &lines[1..] {
         let name = line.split('=').next().ok_or(HttpsRemoteError::Protocol)?;
-        if names.contains(&name) || !matches!(name, "ls-refs" | "fetch" | "object-format" | "agent" | "server-option") {
+        if names.contains(&name)
+            || !matches!(
+                name,
+                "ls-refs" | "fetch" | "object-format" | "agent" | "server-option"
+            )
+        {
             return Err(HttpsRemoteError::Protocol);
         }
-        names.try_push(name).map_err(|_| HttpsRemoteError::TooLarge)?;
+        names
+            .try_push(name)
+            .map_err(|_| HttpsRemoteError::TooLarge)?;
     }
-    if lines.first() != Some(&"version 2")
-        || !lines.contains(&"ls-refs=unborn")
-        || !fetch
-    {
+    if lines.first() != Some(&"version 2") || !lines.contains(&"ls-refs=unborn") || !fetch {
         return Err(HttpsRemoteError::Protocol);
     }
     // This transport profile requires exactly one explicit format. Never infer
@@ -1106,6 +1130,8 @@ fn valid_identity_component(value: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HttpsRemoteError {
+    PublicationUnchanged,
+    PublicationUnknown,
     InvalidUrl,
     InvalidRepositoryPath,
     Transport(HttpError),
@@ -1120,6 +1146,8 @@ pub enum HttpsRemoteError {
 impl fmt::Display for HttpsRemoteError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::PublicationUnchanged => "authenticated readback observed both expected old refs",
+            Self::PublicationUnknown => "publication outcome unknown; do not retry",
             Self::InvalidUrl => "invalid HTTPS remote URL",
             Self::InvalidRepositoryPath => "invalid HTTPS repository path",
             Self::Transport(error) => return write!(formatter, "HTTPS transport failed: {error}"),
