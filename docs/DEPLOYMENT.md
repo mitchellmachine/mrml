@@ -433,8 +433,9 @@ must not become Secure Boot or release-signing authority.
 
 ## Store and transport
 
-The initial catalog may use GitHub Pages and package artifacts may use GitHub
-Releases, but GitHub is transport, not the root of trust. Signed catalog records
+[Tor-only update metadata](network/UPDATE_METADATA_PRIVACY.md) is the design requirement for all online release, Store-update, and recovery metadata. There is no direct fallback when the Tor route is unavailable. Offline recovery can still consume independently verified owner-controlled media.
+
+GitHub Pages and releases can remain public publication and payload locations. An online updater must not fetch update metadata directly from them. Transport is not the root of trust. Signed catalog records
 bind identity, version, size, digest, architecture, publisher/signature, and one
 or more neutral sources such as mirrors, local media, local/enterprise stores,
 or GitHub. Artifact identity survives transport changes.

@@ -75,6 +75,20 @@ passphrase, SSH agent, or GnuPG keyring. Success means each audited commit has
 a valid signature from the pinned key. It does not establish that the code is
 safe, that every change was authorized, or that GitHub exposed all history.
 
+## Mirror verification and freshness
+
+The SSH audit above checks authenticity of reachable GitHub commits. A valid history can still be stale. The separate [MRML mirror and cadence verifier](../gitd/client/WINDOWS_READINESS.md#checking-the-daily-publication-window) has two-mirror fixture coverage, including a signed 24-hour publication expectation and bounded exceptions. Freshness is unknown without an independently maintained anchor and trusted time. A missed window describes repository evidence only, never the author's safety or availability. The feature does not establish a live production cadence or a complete Windows Git replacement.
+
+## Object formats and migration
+
+Public MRML history remains SHA-1. The GitHub-compatible Ed25519 commit signature,
+experimental detached post-quantum proof, and Git object format are separate.
+An offline SHA-256 migration must produce a distinct repository and verify the
+mapping from original objects to new objects. Original signatures cover the
+original bytes and cannot authenticate rewritten commit objects. Do not treat
+fixture conversion, GitHub's signature badge, or matching bare refs as proof of
+a complete production migration or both signatures.
+
 ## Older history and MRML's in-tree verifier
 
 The GitHub migration rewrote and re-signed the published history, changing

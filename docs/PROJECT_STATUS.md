@@ -33,6 +33,13 @@ and the [Engineering Constitution](ENGINEERING_CONSTITUTION.md).
 | Git and Gitd | Hosted protected SHA-256 Git, Gitd, a separate authority, and offline releases and recovery tooling. Base Compose publishes TCP 443 to Gitd; its accepted transport is TLS 1.3 with HTTP/2. | Dated hardened Docker tests cover protected pushes, verified offline images, backup and clean restore, and recreation. HTTP/3 is not enabled in that baseline. This project’s GitHub source history is SHA-1 and separately SSH-signed; it is not served by Gitd. [Git checkpoint](gitd/operations/CURRENT_COMPLETION.md), [source verification](human/VERIFY_COMMITS.md) |
 | Certificate service and ACME | Bounded ACME library, Linux certificate and ACME worker binaries, Compose artifacts, CA enrollment and identity handoff paths. | Controlled local-CA enrollment and hosted Gitd/certd integration are recorded. Those results do not prove public-CA issuance with owner production credentials or authorize public activation. [ACME](ACME.md), [Compose guide](../deploy/compose/README.md) |
 
+## Recent evidence and open gates
+
+- **Compiler:** the signed [December 3 tranche](https://github.com/mitchellmachine/mrml/commit/e196ef5b31dbde51160a479948f7112fa44eae8f) covers raw loop labels, raw lifetime names, and optimization hints. Windows and Arch WSL each passed 1,833 core and 22 driver tests with [Oracle 5](compiler/oracles/ORACLE-0005.md). A full native Gigakernel build with the experimental compiler remains unverified.
+- **Trusted launcher:** disposable Arch WSL2 recovery exercised journal restart and rejection of a restored stale volume. A separate Windows host regression exercised revocable, activation-bound Config READ handles. Neither test placed a running service pair or verified live IPC, graphics, or alert delivery. The paired stopped-placement path still needs a runner-owned CPU reservation per service domain.
+- **Git:** the signed [cadence checkpoint](https://github.com/mitchellmachine/mrml/commit/3ffa4d8877b46180bd028dfef6b3f0bd10b53e41) passed 38 cases per host using disposable mirrors. Production publication freshness and safe automatic recovery of interrupted native worktree rollback are not verified. Keep official Git available. See [Windows readiness](gitd/client/WINDOWS_READINESS.md).
+- **Deployment:** [Tor-only online update metadata](network/UPDATE_METADATA_PRIVACY.md) is a design requirement. The native Tor transport and production online update flow remain unavailable. Offline recovery follows its separate owner-authorized path.
+
 ## Windows testing
 
 Use **native Windows** with the pinned `x86_64-pc-windows-gnullvm` toolchain
