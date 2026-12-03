@@ -21,7 +21,10 @@ remain independently attributable.
 
 x86-64 remains the primary MRML OS bring-up target. macOS host support and
 ARM64 support are planned separately from this work. Strict Total MicroVM
-remains the only MRML OS mode.
+remains the required OS isolation model. Strict boot qualification is a separate gate:
+use non-strict disposable development fixtures where needed to advance service
+wiring and collect evidence. Those results do not qualify strict boot or
+authorize weaker production defaults.
 
 The current USB gate is native controller qualification. Signed KVM guests
 have already written, flushed, and independently verified the exact fixture
@@ -32,6 +35,8 @@ handoff refusal have software-model coverage. Next, verify firmware handoff,
 isolated VMX/VT-d assignment, and teardown on hardware. Keep the physical
 write target separate and expendable. See the
 [storage design and evidence](storage/STORAGE_AND_OPTICAL.md).
+
+The online update-metadata lane can advance independently while the installed launcher is being qualified. Keep native online updates unavailable until the [Tor transport and release verification gates](network/UPDATE_METADATA_PRIVACY.md#required-evidence) pass; preserve offline recovery.
 
 ## Earlier storage and supervisor gates
 

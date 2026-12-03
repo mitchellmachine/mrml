@@ -5,6 +5,8 @@ Bluetooth, persistent profiles, GUI settings, installer/recovery networking, or
 physical-device support. Existing virtual-device and service evidence remains
 separately labeled.
 
+Online update metadata has a separate [Tor-only transport policy](UPDATE_METADATA_PRIVACY.md). Ordinary network administration does not override that policy.
+
 ## Objects, frontends, and authority
 
 Typed service objects include `NetworkAdapter`, `EthernetAdapter`, `WifiAdapter`,
