@@ -220,6 +220,20 @@ pub trait BlockProviderReadTransport {
     ) -> Result<[u8; READ_RESPONSE_BYTES], ProtocolError>;
 }
 
+/// Owner-local, exclusive partition transaction. The same retained transport
+/// serves inspection reads and the single authorized update. Success includes
+/// same-medium flush and full logical sector readback. Implementing this Rust
+/// trait adds no wire operation or endpoint permission.
+pub trait ExclusivePartitionUpdate: BlockProviderTransport + BlockProviderReadTransport {
+    type Error;
+    type Completion<'a> where Self: 'a;
+
+    fn replace_once(
+        &mut self, sector: u32, bytes: core::ops::Range<usize>,
+        expected: &[u8], replacement: &[u8],
+    ) -> Result<Self::Completion<'_>, Self::Error>;
+}
+
 pub trait BlockProviderWriteTransport {
     fn write(
         &mut self,

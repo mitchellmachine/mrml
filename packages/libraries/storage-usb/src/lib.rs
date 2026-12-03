@@ -189,7 +189,7 @@ impl<T: BulkTransport> UsbDisk<T> {
         let mut capacity = [0; 8];
         const READ_CAPACITY: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         match disk.command(READ_CAPACITY, Data::In(&mut capacity)) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(Error::CommandFailed) => {
                 // An exact CSW reported a SCSI failure during read-only probe.
                 // Clear only a reset/power-on unit attention, never a write
@@ -226,9 +226,18 @@ impl<T: BulkTransport> UsbDisk<T> {
         sector: u64,
         output: &mut [u8; SECTOR_BYTES],
     ) -> Result<(), Error<T::Error>> {
+        self.read_sector_while(sector, output, &|| true)
+    }
+
+    fn read_sector_while(
+        &mut self,
+        sector: u64,
+        output: &mut [u8; SECTOR_BYTES],
+        live: &impl Fn() -> bool,
+    ) -> Result<(), Error<T::Error>> {
         let lba = self.lba(sector)?;
         let mut staged = [0; SECTOR_BYTES];
-        self.command(block_cdb(0x28, lba), Data::In(&mut staged))?;
+        self.command_while(block_cdb(0x28, lba), Data::In(&mut staged), live)?;
         *output = staged;
         Ok(())
     }
@@ -241,18 +250,35 @@ impl<T: BulkTransport> UsbDisk<T> {
         sector: u64,
         input: &[u8; SECTOR_BYTES],
     ) -> Result<(), Error<T::Error>> {
+        self.write_sector_completion(sector, input).map(|_| ())
+    }
+
+    fn write_sector_completion(
+        &mut self,
+        sector: u64,
+        input: &[u8; SECTOR_BYTES],
+    ) -> Result<[u32; 3], Error<T::Error>> {
+        self.write_sector_completion_while(sector, input, &|| true)
+    }
+
+    fn write_sector_completion_while(
+        &mut self,
+        sector: u64,
+        input: &[u8; SECTOR_BYTES],
+        live: &impl Fn() -> bool,
+    ) -> Result<[u32; 3], Error<T::Error>> {
         let lba = self.lba(sector)?;
-        self.command(block_cdb(0x2a, lba), Data::Out(input))?;
+        let write = self.command_while(block_cdb(0x2a, lba), Data::Out(input), live)?;
         // IMMED is clear. A successful completion reports synchronization
         // before the independent READ(10), not just acceptance of WRITE(10).
-        self.command([0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], Data::None)?;
+        let flush = self.command_while([0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], Data::None, live)?;
         let mut observed = [0; SECTOR_BYTES];
-        self.read_sector(sector, &mut observed)?;
+        let readback = self.command_while(block_cdb(0x28, lba), Data::In(&mut observed), live)?;
         if &observed != input {
             self.faulted = true;
             return Err(Error::ReadbackMismatch);
         }
-        Ok(())
+        Ok([write, flush, readback])
     }
 
     fn lba(&self, sector: u64) -> Result<u32, Error<T::Error>> {
@@ -265,8 +291,17 @@ impl<T: BulkTransport> UsbDisk<T> {
         u32::try_from(sector).map_err(|_| Error::OutOfRange)
     }
 
-    fn command(&mut self, cdb: [u8; 10], data: Data<'_>) -> Result<(), Error<T::Error>> {
-        if self.faulted {
+    fn command(&mut self, cdb: [u8; 10], data: Data<'_>) -> Result<u32, Error<T::Error>> {
+        self.command_while(cdb, data, &|| true)
+    }
+
+    fn command_while(
+        &mut self,
+        cdb: [u8; 10],
+        data: Data<'_>,
+        live: &impl Fn() -> bool,
+    ) -> Result<u32, Error<T::Error>> {
+        if self.faulted || !live() {
             return Err(Error::Faulted);
         }
         self.faulted = true;
@@ -285,13 +320,22 @@ impl<T: BulkTransport> UsbDisk<T> {
         cbw[14] = if cdb[0] == 3 { 6 } else { 10 };
         cbw[15..25].copy_from_slice(&cdb);
         exact(self.endpoint.bulk_out(&cbw), CBW_BYTES)?;
+        if !live() {
+            return Err(Error::Faulted);
+        }
         match data {
             Data::None => {}
             Data::In(bytes) => exact(self.endpoint.bulk_in(bytes), length)?,
             Data::Out(bytes) => exact(self.endpoint.bulk_out(bytes), length)?,
         }
+        if !live() {
+            return Err(Error::Faulted);
+        }
         let mut csw = [0; CSW_BYTES];
         exact(self.endpoint.bulk_in(&mut csw), CSW_BYTES)?;
+        if !live() {
+            return Err(Error::Faulted);
+        }
         if csw[..4] != CSW_SIGNATURE || csw[4..8] != tag.to_le_bytes() {
             return Err(Error::InvalidStatus);
         }
@@ -304,7 +348,7 @@ impl<T: BulkTransport> UsbDisk<T> {
             _ => return Err(Error::InvalidStatus),
         }
         self.faulted = false;
-        Ok(())
+        Ok(tag)
     }
 }
 

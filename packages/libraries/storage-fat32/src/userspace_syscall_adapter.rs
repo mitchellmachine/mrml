@@ -47,6 +47,7 @@ pub unsafe trait Fat32RawSyscall {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fat32UserspaceSyscallError {
     InvalidLaunchBinding,
+    UnexpectedSender,
     Kernel(u64),
     Range,
 }
@@ -57,10 +58,42 @@ pub struct Fat32UserspaceSyscalls<R> {
     reply_task: u64,
 }
 
+// A transferred leaf can only address the direction and subrange encoded
+// by the authenticated request. The kernel independently resolves the live
+// mapping and checks its actual size on every shared-buffer syscall.
+struct DispatchView {
+    operation: u64,
+    bytes: core::ops::Range<u64>,
+}
+
+impl DispatchView {
+    fn from_wire(wire: &[u8]) -> Option<Self> {
+        use mrml_interface_storage_filesystem_v3 as fs;
+        let (operation, offset, length) = match fs::decode_request_operation(wire).ok()? {
+            fs::FilesystemOperation::Read => {
+                let view = fs::decode_read_request(wire.try_into().ok()?, u64::MAX).ok()?.output;
+                (WRITE_SHARED_BUFFER, view.offset(), view.length())
+            }
+            op => {
+                let view = match op {
+                    fs::FilesystemOperation::Probe => fs::decode_probe_request(wire.try_into().ok()?, u64::MAX).ok()?.header,
+                    fs::FilesystemOperation::Lookup => fs::decode_lookup_request(wire.try_into().ok()?, u64::MAX).ok()?.name,
+                    fs::FilesystemOperation::Write => fs::decode_write_request(wire.try_into().ok()?, u64::MAX).ok()?.input,
+                    _ => return None,
+                };
+                (READ_SHARED_BUFFER, view.offset(), view.length())
+            }
+        };
+        Some(Self { operation, bytes: offset..offset.checked_add(length)? })
+    }
+}
+
 pub struct Fat32DispatchUserspaceSyscalls<R> {
     raw: R,
     reply_endpoint: u64,
     reply_task: u64,
+    received: Option<(Capability, Option<DispatchView>)>,
+    reply_pending: bool,
 }
 
 impl<R> Fat32DispatchUserspaceSyscalls<R> {
@@ -76,6 +109,8 @@ impl<R> Fat32DispatchUserspaceSyscalls<R> {
             raw,
             reply_endpoint,
             reply_task,
+            received: None,
+            reply_pending: false,
         })
     }
 
@@ -453,6 +488,10 @@ unsafe impl<R: Fat32RawSyscall> Fat32DispatchSyscalls for Fat32DispatchUserspace
         request: &mut [u8; crate::FAT32_DISPATCH_REQUEST_BYTES],
         capability_tokens: &mut [u64; 1],
     ) -> Result<ReceivedFat32DispatchEnvelope, Self::Error> {
+        if self.received.is_some() {
+            return Err(Fat32UserspaceSyscallError::Range);
+        }
+        self.reply_pending = false;
         let mut frame = Fat32SyscallFrame {
             rax: RECEIVE_BUFFER,
             rdi: request.as_mut_ptr() as u64,
@@ -471,6 +510,25 @@ unsafe impl<R: Fat32RawSyscall> Fat32DispatchSyscalls for Fat32DispatchUserspace
             request.len(),
             capability_tokens.len(),
         )?;
+        if capability_count == 1 {
+            let token = capability_tokens[0];
+            if token >> 32 == 0 {
+                return Err(Fat32UserspaceSyscallError::Range);
+            }
+            self.received = Some((Capability::from_token(token), None));
+        }
+        if frame.r8 != self.reply_task {
+            request.fill(0);
+            let token = core::mem::take(&mut capability_tokens[0]);
+            if capability_count == 1 {
+                self.release_received(Capability::from_token(token))?;
+            }
+            return Err(Fat32UserspaceSyscallError::UnexpectedSender);
+        }
+        if let Some((_, view)) = &mut self.received {
+            *view = DispatchView::from_wire(&request[..payload_length]);
+        }
+        self.reply_pending = true;
         Ok(ReceivedFat32DispatchEnvelope {
             payload_length,
             capability_count,
@@ -508,6 +566,11 @@ unsafe impl<R: Fat32RawSyscall> Fat32DispatchSyscalls for Fat32DispatchUserspace
     }
 
     fn release_received(&mut self, capability: Capability) -> Result<(), Self::Error> {
+        let (leaf, view) = self.received.as_mut().ok_or(Fat32UserspaceSyscallError::Range)?;
+        if *leaf != capability {
+            return Err(Fat32UserspaceSyscallError::Range);
+        }
+        *view = None; // Only release may be retried after an uncertain result.
         let mut frame = Fat32SyscallFrame {
             rax: RELEASE_CAPABILITY,
             rdi: capability.token(),
@@ -517,11 +580,13 @@ unsafe impl<R: Fat32RawSyscall> Fat32DispatchSyscalls for Fat32DispatchUserspace
             r8: 0,
             r9: 0,
         };
-        self.invoke(&mut frame)
+        self.invoke(&mut frame)?;
+        self.received = None;
+        Ok(())
     }
 
     fn send_dispatch_response(&mut self, response: &[u8]) -> Result<(), Self::Error> {
-        if response.is_empty() || response.len() > crate::FAT32_DISPATCH_RESPONSE_BYTES {
+        if !self.reply_pending || self.received.is_some() || response.is_empty() || response.len() > crate::FAT32_DISPATCH_RESPONSE_BYTES {
             return Err(Fat32UserspaceSyscallError::Range);
         }
         let mut frame = Fat32SyscallFrame {
@@ -533,6 +598,7 @@ unsafe impl<R: Fat32RawSyscall> Fat32DispatchSyscalls for Fat32DispatchUserspace
             r8: 0,
             r9: 0,
         };
+        self.reply_pending = false;
         self.invoke(&mut frame)
     }
 }
@@ -555,6 +621,15 @@ impl<R: Fat32RawSyscall> Fat32DispatchUserspaceSyscalls<R> {
         pointer: u64,
         length: usize,
     ) -> Result<(), Fat32UserspaceSyscallError> {
+        let Some((leaf, Some(view))) = &self.received else {
+            return Err(Fat32UserspaceSyscallError::Range);
+        };
+        if *leaf != capability || operation != view.operation || length == 0
+            || offset < view.bytes.start
+            || !offset.checked_add(length as u64).is_some_and(|end| end <= view.bytes.end)
+        {
+            return Err(Fat32UserspaceSyscallError::Range);
+        }
         let mut frame = Fat32SyscallFrame {
             rax: operation,
             rdi: capability.token(),
@@ -980,7 +1055,7 @@ unsafe impl<R: Fat32RawSyscall> Fat32LookupServiceSyscalls for Fat32LookupUsersp
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Fat32ServiceLoop;
     use mrml_interface_storage_filesystem_v3::{
@@ -1649,6 +1724,9 @@ mod tests {
     }
 
     struct DispatchRaw {
+        sender: u64,
+        payload_length: usize,
+        fail_release: bool,
         request: [u8; crate::FAT32_DISPATCH_REQUEST_BYTES],
         response: [u8; crate::FAT32_DISPATCH_RESPONSE_BYTES],
         operations: [u64; 5],
@@ -1667,14 +1745,22 @@ mod tests {
                         self.request.len(),
                     );
                     (frame.rdx as *mut u64).write(TOKEN);
-                    frame.rdx = OPEN_REQUEST_BYTES as u64;
+                    frame.rdx = self.payload_length as u64;
                     frame.r10 = 1;
+                    frame.r8 = self.sender;
                 },
                 READ_SHARED_BUFFER => unsafe {
+                    assert_eq!((frame.rsi, frame.r10), (2, 4));
                     core::ptr::write_bytes(frame.rdx as *mut u8, 0x5a, frame.r10 as usize);
                 },
-                WRITE_SHARED_BUFFER => assert_eq!(frame.r10, 4),
-                RELEASE_CAPABILITY => assert_eq!(frame.rdi, TOKEN),
+                WRITE_SHARED_BUFFER => assert_eq!((frame.rsi, frame.r10), (2, 4)),
+                RELEASE_CAPABILITY => {
+                    assert_eq!(frame.rdi, TOKEN);
+                    if core::mem::take(&mut self.fail_release) {
+                        frame.rax = 1;
+                        return;
+                    }
+                }
                 SEND_BUFFER => unsafe {
                     core::ptr::copy_nonoverlapping(
                         frame.rdx as *const u8,
@@ -1688,49 +1774,119 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dispatch_adapter_uses_one_maximum_envelope_and_bounded_variable_reply() {
-        let raw = DispatchRaw {
-            request: [0x33; crate::FAT32_DISPATCH_REQUEST_BYTES],
-            response: [0; crate::FAT32_DISPATCH_RESPONSE_BYTES],
-            operations: [0; 5],
-            count: 0,
+    pub(crate) fn expect_registered_write_refusal<T: BlockProviderReadTransport>(
+        service: &mut crate::Fat32DispatchService<'_, '_, '_, T, 1, 2, 1>,
+        request: mrml_interface_storage_filesystem_v3::WriteRequest,
+        expected: mrml_interface_storage_filesystem_v3::WriteError,
+    ) {
+        use mrml_interface_storage_filesystem_v3 as fs;
+        let wire = fs::encode_write_request(request.volume, request.generation,
+            request.file, request.offset, request.input).unwrap();
+        let caller = (3 << 32) | 13;
+        let mut raw = DispatchRaw {
+            sender: caller, payload_length: wire.len(), fail_release: false,
+            request: [0; crate::FAT32_DISPATCH_REQUEST_BYTES],
+            response: [0; crate::FAT32_DISPATCH_RESPONSE_BYTES], operations: [0; 5], count: 0,
         };
-        let mut adapter = Fat32DispatchUserspaceSyscalls::new(raw, 12, 13).unwrap();
-        let mut request = [0; crate::FAT32_DISPATCH_REQUEST_BYTES];
-        let mut tokens = [0; 1];
-        assert_eq!(
-            adapter.receive_dispatch(&mut request, &mut tokens),
-            Ok(ReceivedFat32DispatchEnvelope {
-                payload_length: OPEN_REQUEST_BYTES,
-                capability_count: 1,
-            })
-        );
-        assert_eq!(tokens, [TOKEN]);
-        let capability = Capability::from_token(TOKEN);
-        let mut shared = [0; 4];
-        adapter.read_shared(capability, 2, &mut shared).unwrap();
-        assert_eq!(shared, [0x5a; 4]);
-        adapter.write_shared(capability, 3, &shared).unwrap();
-        adapter.release_received(capability).unwrap();
-        adapter
-            .send_dispatch_response(&[7; OPEN_RESPONSE_BYTES])
-            .unwrap();
+        raw.request[..wire.len()].copy_from_slice(&wire);
+        let mut adapter = Fat32DispatchUserspaceSyscalls::new(raw, 12, caller).unwrap();
+        service.serve_one(&mut adapter, &mut [0; crate::FAT32_DISPATCH_REQUEST_BYTES],
+            &mut [0; 1], &mut [], &mut [0; crate::FAT32_DISPATCH_RESPONSE_BYTES]).unwrap();
         let raw = adapter.into_raw();
-        assert_eq!(
-            raw.operations,
-            [
-                RECEIVE_BUFFER,
-                READ_SHARED_BUFFER,
-                WRITE_SHARED_BUFFER,
-                RELEASE_CAPABILITY,
-                SEND_BUFFER,
-            ]
-        );
-        assert_eq!(
-            &raw.response[..OPEN_RESPONSE_BYTES],
-            &[7; OPEN_RESPONSE_BYTES]
-        );
+        let reply = raw.response[..fs::WRITE_RESPONSE_BYTES].try_into().unwrap();
+        assert_eq!(fs::decode_write_response(reply, request.input.length()), Ok(Err(expected)));
+        assert_eq!(&raw.operations[..raw.count], &[RECEIVE_BUFFER, RELEASE_CAPABILITY, SEND_BUFFER]);
+    }
+
+    #[test]
+    fn dispatch_adapter_uses_only_the_received_leaf_range_until_release() {
+        use mrml_interface_storage_filesystem_v3 as fs;
+        let volume = OpaqueHandle::new(0, 7).unwrap();
+        let file = OpaqueHandle::new(1, 8).unwrap();
+        let read = fs::encode_read_request(volume, 3, file, 17,
+            fs::BorrowedWriteView::within(2, 4, 10).unwrap()).unwrap();
+        let write = fs::encode_write_request(volume, 3, file, 17,
+            BorrowedReadView::within(2, 4, 10).unwrap()).unwrap();
+        let caller = (3 << 32) | 13;
+        for (wire, shared_operation) in [
+            (read.as_slice(), WRITE_SHARED_BUFFER), (write.as_slice(), READ_SHARED_BUFFER),
+        ] {
+            let mut raw = DispatchRaw {
+                sender: caller, payload_length: wire.len(), fail_release: true,
+                request: [0; crate::FAT32_DISPATCH_REQUEST_BYTES],
+                response: [0; crate::FAT32_DISPATCH_RESPONSE_BYTES],
+                operations: [0; 5], count: 0,
+            };
+            raw.request[..wire.len()].copy_from_slice(wire);
+            let mut adapter = Fat32DispatchUserspaceSyscalls::new(raw, 12, caller).unwrap();
+            let mut request = [0; crate::FAT32_DISPATCH_REQUEST_BYTES];
+            let mut tokens = [0; 1];
+            let envelope = adapter.receive_dispatch(&mut request, &mut tokens).unwrap();
+            assert_eq!((envelope.payload_length, envelope.capability_count), (wire.len(), 1));
+            assert_eq!(&request[..wire.len()], wire);
+            let leaf = Capability::from_token(tokens[0]);
+            let other = Capability::from_token(TOKEN + (1 << 32));
+            let denied = Err(Fat32UserspaceSyscallError::Range);
+            let access = |adapter: &mut Fat32DispatchUserspaceSyscalls<DispatchRaw>, cap, offset| {
+                if shared_operation == READ_SHARED_BUFFER {
+                    let mut bytes = [0; 4];
+                    adapter.read_shared(cap, offset, &mut bytes)?;
+                    assert_eq!(bytes, [0x5a; 4]);
+                    Ok(())
+                } else {
+                    adapter.write_shared(cap, offset, &[7; 4])
+                }
+            };
+            assert_eq!(access(&mut adapter, other, 2), denied);
+            for offset in [1, 3, u64::MAX] {
+                assert_eq!(access(&mut adapter, leaf, offset), denied);
+            }
+            if shared_operation == READ_SHARED_BUFFER {
+                assert_eq!(adapter.write_shared(leaf, 2, &[7; 4]), denied);
+            } else {
+                assert_eq!(adapter.read_shared(leaf, 2, &mut [0; 4]), denied);
+            }
+            assert_eq!(adapter.send_dispatch_response(&[1]), denied);
+            assert_eq!(adapter.receive_dispatch(&mut request, &mut tokens), Err(Fat32UserspaceSyscallError::Range));
+            access(&mut adapter, leaf, 2).unwrap();
+            assert_eq!(adapter.release_received(other), denied);
+            assert_eq!(adapter.release_received(leaf), Err(Fat32UserspaceSyscallError::Kernel(1)));
+            assert_eq!(access(&mut adapter, leaf, 2), denied);
+            assert_eq!(adapter.send_dispatch_response(&[1]), denied);
+            adapter.release_received(leaf).unwrap();
+            assert_eq!(access(&mut adapter, leaf, 2), denied);
+            assert_eq!(adapter.release_received(leaf), denied);
+            adapter.send_dispatch_response(&[7; OPEN_RESPONSE_BYTES]).unwrap();
+            assert_eq!(adapter.send_dispatch_response(&[1]), denied);
+            let raw = adapter.into_raw();
+            assert_eq!(raw.operations, [RECEIVE_BUFFER, shared_operation, RELEASE_CAPABILITY, RELEASE_CAPABILITY, SEND_BUFFER]);
+            assert_eq!(&raw.response[..OPEN_RESPONSE_BYTES], &[7; OPEN_RESPONSE_BYTES]);
+        }
+    }
+
+    #[test]
+    fn dispatch_discards_wrong_sender_before_reading_or_replying() {
+        let caller = (3_u64 << 32) | 13;
+        for sender in [0, (2_u64 << 32) | 13, caller + 1] {
+            let raw = DispatchRaw {
+                sender,
+                payload_length: OPEN_REQUEST_BYTES,
+                fail_release: false,
+                request: [0x33; crate::FAT32_DISPATCH_REQUEST_BYTES],
+                response: [0; crate::FAT32_DISPATCH_RESPONSE_BYTES],
+                operations: [0; 5],
+                count: 0,
+            };
+            let mut adapter = Fat32DispatchUserspaceSyscalls::new(raw, 12, caller).unwrap();
+            let mut request = [0; crate::FAT32_DISPATCH_REQUEST_BYTES];
+            let mut tokens = [0; 1];
+            assert_eq!(adapter.receive_dispatch(&mut request, &mut tokens),
+                Err(Fat32UserspaceSyscallError::UnexpectedSender));
+            assert_eq!(tokens, [0]);
+            assert_eq!(request, [0; crate::FAT32_DISPATCH_REQUEST_BYTES]);
+            let raw = adapter.into_raw();
+            assert_eq!(&raw.operations[..raw.count], &[RECEIVE_BUFFER, RELEASE_CAPABILITY]);
+        }
     }
 
     struct BlockReadRaw {

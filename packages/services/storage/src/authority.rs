@@ -364,6 +364,15 @@ impl<const N: usize> StorageAuthorityTable<N> {
         }
         entry.object.ok_or(StorageAuthorityError::InvalidHandle)
     }
+    pub(crate) fn authorize_file_child(
+        &self, parent: StorageHandle, child: StorageHandle, owner: StoragePrincipal,
+    ) -> Result<StorageObjectId, StorageAuthorityError> {
+        if self.entry(child)?.parent != Some(parent) {
+            return Err(StorageAuthorityError::Denied);
+        }
+        self.authorize(child, owner, StorageObjectKind::File, StorageRights::READ)
+    }
+
     pub fn derive(
         &mut self,
         handle: StorageHandle,

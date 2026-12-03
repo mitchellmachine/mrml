@@ -2898,6 +2898,137 @@ authenticated association between the stable child and the provider open,
 a controller-issued exclusive sector grant for that medium and open, and
 a flush completion from the same medium.
 
+The installed FAT32 dispatcher handles generation-three WRITE and FLUSH on
+the ordinary reply route. With its current block-read launch binding, WRITE
+returns ReadOnly for a live open and StaleObject for a retired open. It
+releases the received input capability before replying and never copies the
+input. FLUSH returns PermissionDenied for a live mount and StaleObject for
+a retired mount. Neither response carries a completion. A subsequent READ
+can proceed on the same service incarnation.
+
+The supervised Storage receiver can correlate one root file. Storage resolves
+the child's exact directory entry and checks a live READ grant derived from
+the selected parent. The v1 supervisor frame (`MRFSLK01`) carries the v3
+Lookup and a copied uppercase 8.3 name in one kernel message without borrowed
+memory. The installed receiver checks the kernel's sender token against its
+launch caller before dispatch, releases any foreign input and resumes receiving.
+The bounded spelling accepts letters, digits, underscore and hyphen.
+FAT32 confirms a regular file with that exact primary short name and no long
+name. Storage accepts only the tagged reply at the next dedicated endpoint
+sequence. It submits the ordinary v3 Open for that returned object. Both steps
+and the resulting identity query recheck the original directory, grant,
+provider association, task routes and signal capabilities. The completion
+records identities for read-side correlation. The ordinary borrowed-name
+Lookup remains available. A legacy reply cannot complete this exchange.
+
+Unmount withdraws the child immediately. If Lookup or Open is outstanding,
+the owner drains its exact reply through `accept_child_reply` before retrying
+unmount. An ambiguous send or malformed correlated reply requires channel
+teardown. The hosted receiver test uses kernel inboxes with no block device.
+
+Live placement must still supply the supervised channel. An existing-file
+write also requires an authorized writable open and an allocation owner that
+keeps its exact-medium sector extent exclusive through write and flush.
+The installed FAT32 block-read transport carries neither write grant.
+
+Storage's `prepare_child_write` rechecks the original child grant, its
+principal and WRITE right, the canonical directory entry, and the live route.
+It encodes the existing v3 request for that exact provider open. Those bytes
+can be copied and convey no permission to submit a write.
+
+For an allocation owner with an existing dedicated block endpoint,
+`mount_for_extent_inspection` samples its single registered block session,
+medium generation and capacity around boot-sector admission. Ordinary mounts
+have no allocation registration. For an active open on a registered mount,
+`inspect_open_extent` rereads the boot sector, root and both FATs through
+the original block transport. The supported partition has one short-name
+regular root file of 1–512 bytes, one sector per cluster and at most 1,024
+sectors per FAT. Both copies must agree, with only the root and file clusters
+allocated. The result borrows the provider and identifies the exact open,
+partition-relative sector and requested byte range. A backend replacement,
+stale catalog, changed directory entry, cross-link or out-of-file range
+prevents successful inspection.
+
+The controller can register one partition against its probed disk, original
+capability space, and partition capability with READ and WRITE rights.
+`RegisteredPartition::begin_while` takes exclusive custody and checks the
+actual MBR, capacity, session and medium generation. A competing acquisition
+or cleanup returns Busy. `with_child_write` supplies Storage's request and a
+continuing check of the same child grant and supervised route. The local
+reservation checks cancellation around each Bulk-Only Transport transfer.
+
+`replace_inspected_open` derives the partition sector and byte range from
+the still-mounted FAT32 provider and uses the same retained transaction.
+It selects the replacement bytes from the bounded v3 input view. The
+controller translates the sector to the disk, checks the original bytes,
+and spends the transaction on the attempted update. Success includes
+synchronous cache flush and comparison of every byte in the sector.
+Withdrawal suppresses further transfers and the completion receipt. The
+disk stays with the controller until the borrow returns and cleanup retires
+its session. A write accepted before withdrawal may already have taken effect.
+
+The Windows and Linux hosted Storage test starts at the post-READY receiver,
+sends Mount, canonical Lookup and Open through its kernel IPC fixture, and
+derives the write request from the original writable child grant. It updates
+bytes 31 through 36 of LOGBOOK.BIN on a disposable RAM-backed USB partition
+and independently compares all 512 persisted bytes. Revoking the file grant
+during WRITE completion stops further transfers while the partition grant
+remains live. FAT32 tests also withdraw the partition grant at WRITE, cache
+synchronization and readback completion. Cleanup can retire the original
+session only after the transaction returns.
+
+The installed FAT32 dispatcher authenticates the Storage task from the
+kernel's receive result. For each transferred leaf it retains the exact token,
+direction and checked byte range decoded from the same v3 envelope. The
+kernel resolves the actual mapping on each shared-buffer access. Release
+must succeed before reply or another delivery. On release failure the leaf
+can only be released again. The dispatcher resolves the file handle against
+its retained open and mount incarnation. A registered mount supplies the
+partition session and medium generation recorded at admission. An ordinary
+read mount has no such registration. A registered file with a valid range
+still receives PermissionDenied until the exclusive writer exists. These
+refusals release the leaf without reading it or issuing block I/O.
+
+Storage still needs an authenticated write sender that binds its live child
+grant, bounded input projection and dedicated request identity to the same
+controller reservation. The installed block client supplies Read only. The
+medium generation must come from the controller's registration and be
+rechecked while that owner holds the partition. A provider generation in
+the launch handoff cannot substitute for the medium generation.
+
+For file or mount withdrawal, the controller owner must stop submissions
+on that reservation, suppress a pending completion, and retain custody until
+the active transaction and its input projection have drained. A completed
+write might already have changed the medium. For controller retirement,
+the owner must also retire the partition session, confirm halt through
+`Controller::stop`, and finish `Halted::revoke` for that same assignment.
+The managed VT-d path checks PCI bus-master disable, invalidates the DMA
+aperture, and releases the bound resources. A stop or revocation failure
+retains the original owner for retry. The supervisor can accept a cleanup
+acknowledgment only from the assigned controller incarnation for the pending
+request, partition session and medium generation after the applicable steps
+succeed. A FAT32 leaf release or a WRITE/flush reply cannot clear this
+pending state. That acknowledgment channel has no installed issuer yet.
+Hosted tests cover receiver correlation and leaf lifetime.
+
+The USB controller can narrow its exclusively held, probed disk with
+`ControllerWriteMedium`. It registers the disk with the controller's block
+session and medium generation. A one-use writer borrows that same disk for
+one sector and byte range, checks the expected original bytes and preserves
+the rest of the sector. It returns the three successful BOT status tags in
+order after WRITE(10), non-immediate SYNCHRONIZE CACHE(10) and a full-sector
+READ(10) comparison. A transport failure or readback mismatch faults the disk.
+Retirement permanently withdraws the writer. This interface is local to the
+controller. Selecting a file extent still requires the exclusive allocation
+and authenticated provider open described above.
+
+The Arch qtest `controller_writer_confirms_one_file_range_and_rejects_unplug`
+uses a freshly created FAT32 image and QEMU's emulated xHCI with the guest
+CPUs stopped. It replaces the fixture's three file bytes through the controller
+writer, unplugs the emulated disk with a second writer outstanding and checks
+the entire backing image after controller withdrawal. Installed service IPC and
+filesystem mount or remount are outside this diagnostic.
+
 The polled xHCI controller engine validates MMIO and DMA ranges, initializes
 command/event rings, and addresses one direct USB 2 High-Speed or USB 3
 SuperSpeed device. It reads descriptors on endpoint zero, binds one

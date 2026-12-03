@@ -4,7 +4,12 @@
 //!
 //! Native MRML storage does not inherit FAT authority or namespace semantics.
 
+#[cfg(any(test, all(feature = "hosted_volume_fixture", any(target_os = "windows", target_os = "linux"))))]
+pub mod hosted_volume_fixture;
+
 mod fixed_write;
+mod open_extent;
+pub use open_extent::{ExtentInspectionError, OpenFileExtent, OpenUpdateError};
 pub mod provisioned_probe;
 pub use fixed_write::{FixedFileWriteError, VerifiedSectorDevice, overwrite_fixed_file};
 
@@ -143,6 +148,7 @@ pub struct Fat32Unmounted {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Fat32Mount {
+    registered_medium: Option<mrml_interface_storage_block_provider_v1::BlockProviderDevice>,
     volume: OpaqueHandle,
     generation: u64,
     root: OpaqueHandle,
@@ -175,6 +181,15 @@ impl<const N: usize> Fat32MountTable<N> {
         volume: OpaqueHandle,
         geometry: Fat32Geometry,
     ) -> Result<MountResponse, Fat32MountError> {
+        self.mount_with_medium(volume, geometry, None)
+    }
+
+    fn mount_with_medium(
+        &mut self,
+        volume: OpaqueHandle,
+        geometry: Fat32Geometry,
+        registered_medium: Option<mrml_interface_storage_block_provider_v1::BlockProviderDevice>,
+    ) -> Result<MountResponse, Fat32MountError> {
         if self
             .mounts
             .iter()
@@ -204,6 +219,7 @@ impl<const N: usize> Fat32MountTable<N> {
             .checked_add(1)
             .filter(|value| *value <= self.root_limit);
         self.mounts[slot] = Some(Fat32Mount {
+            registered_medium,
             volume,
             generation,
             root,
@@ -218,13 +234,48 @@ impl<const N: usize> Fat32MountTable<N> {
         generation: u64,
         root: OpaqueHandle,
     ) -> Result<Fat32Geometry, Fat32MountError> {
+        self.mounted(volume, generation, root).map(|mount| mount.geometry)
+    }
+
+    fn mounted(&self, volume: OpaqueHandle, generation: u64, root: OpaqueHandle)
+        -> Result<&Fat32Mount, Fat32MountError>
+    {
+        self.mounts.get(root.index() as usize)
+            .and_then(Option::as_ref)
+            .filter(|mount| mount.volume == volume && mount.generation == generation && mount.root == root)
+            .ok_or(Fat32MountError::StaleMount)
+    }
+
+    fn mounted_open(
+        &self,
+        slots: &[Fat32OpenSlot],
+        volume: OpaqueHandle,
+        generation: u64,
+        handle: OpaqueHandle,
+    ) -> Result<(Fat32OpenRecord, &Fat32Mount), Fat32OpenError> {
+        let slot = usize::try_from(handle.index()).map_err(|_| Fat32OpenError::StaleHandle)?;
+        let state = slots.get(slot).ok_or(Fat32OpenError::StaleHandle)?;
+        let record = state
+            .record
+            .filter(|record| {
+                state.generation == handle.generation()
+                    && !state.reserved
+                    && !state.retired
+                    && record.volume == volume
+                    && record.mount_generation == generation
+            })
+            .ok_or(Fat32OpenError::StaleHandle)?;
+        let mount = self.mounted(record.volume, record.mount_generation, record.root)
+            .map_err(|error| Fat32OpenError::Identity(Fat32ObjectIdentityError::Lifecycle(error)))?;
+        Ok((record, mount))
+    }
+
+    fn mount_slot(&self, volume: OpaqueHandle, generation: u64) -> Result<usize, Fat32MountError> {
         self.mounts
             .iter()
-            .flatten()
-            .find(|mount| {
-                mount.volume == volume && mount.generation == generation && mount.root == root
+            .position(|mount| {
+                mount.is_some_and(|mount| mount.volume == volume && mount.generation == generation)
             })
-            .map(|mount| mount.geometry)
             .ok_or(Fat32MountError::StaleMount)
     }
 
@@ -233,15 +284,7 @@ impl<const N: usize> Fat32MountTable<N> {
         volume: OpaqueHandle,
         generation: u64,
     ) -> Result<Fat32Unmounted, Fat32MountError> {
-        let slot = self
-            .mounts
-            .iter()
-            .position(|mount| {
-                mount.is_some_and(|mount| {
-                    mount.volume == volume && mount.generation == generation
-                })
-            })
-            .ok_or(Fat32MountError::StaleMount)?;
+        let slot = self.mount_slot(volume, generation)?;
         let serial = self
             .next_completion_serial
             .ok_or(Fat32MountError::CompletionExhausted)?;
@@ -673,6 +716,11 @@ impl<B, const N: usize, const O: usize> Fat32MountedProvider<B, N, O> {
     }
 
     pub fn backend_mut(&mut self) -> &mut B {
+        // A caller can replace the entire backend through this borrow. Any
+        // allocation inspection must first establish a new registered mount.
+        for mount in self.mounts.mounts.iter_mut().flatten() {
+            mount.registered_medium = None;
+        }
         &mut self.backend
     }
 
@@ -893,24 +941,8 @@ impl<B, const N: usize, const O: usize> Fat32MountedProvider<B, N, O> {
         generation: u64,
         handle: OpaqueHandle,
     ) -> Result<Fat32OpenRecord, Fat32OpenError> {
-        let slot = usize::try_from(handle.index()).map_err(|_| Fat32OpenError::StaleHandle)?;
-        let state = self.open.get(slot).ok_or(Fat32OpenError::StaleHandle)?;
-        let record = state
-            .record
-            .filter(|record| {
-                state.generation == handle.generation()
-                    && !state.reserved
-                    && !state.retired
-                    && record.volume == volume
-                    && record.mount_generation == generation
-            })
-            .ok_or(Fat32OpenError::StaleHandle)?;
-        self.mounts
-            .geometry(record.volume, record.mount_generation, record.root)
-            .map_err(|error| {
-                Fat32OpenError::Identity(Fat32ObjectIdentityError::Lifecycle(error))
-            })?;
-        Ok(record)
+        self.mounts.mounted_open(&self.open, volume, generation, handle)
+            .map(|(record, _)| record)
     }
 
     #[cfg(test)]
@@ -929,6 +961,16 @@ impl<B: Fat32MountBackend, const N: usize, const O: usize> Fat32MountedProvider<
         &mut self,
         volume: OpaqueHandle,
     ) -> Result<MountResponse, Fat32MountAdmissionError<B::Error>> {
+        let geometry = self.read_mount_geometry(volume)?;
+        self.mounts
+            .mount(volume, geometry)
+            .map_err(Fat32MountAdmissionError::Lifecycle)
+    }
+
+    fn read_mount_geometry(
+        &mut self,
+        volume: OpaqueHandle,
+    ) -> Result<Fat32Geometry, Fat32MountAdmissionError<B::Error>> {
         let mut sector = [0; FAT32_BOOT_SECTOR_BYTES];
         if let Err(error) = self.backend.read_boot_sector(volume, &mut sector) {
             sector.fill(0);
@@ -936,10 +978,7 @@ impl<B: Fat32MountBackend, const N: usize, const O: usize> Fat32MountedProvider<
         }
         let parsed = parse_fat32_boot_sector(&sector);
         sector.fill(0);
-        let geometry = parsed.map_err(Fat32MountAdmissionError::InvalidFilesystem)?;
-        self.mounts
-            .mount(volume, geometry)
-            .map_err(Fat32MountAdmissionError::Lifecycle)
+        parsed.map_err(Fat32MountAdmissionError::InvalidFilesystem)
     }
 }
 

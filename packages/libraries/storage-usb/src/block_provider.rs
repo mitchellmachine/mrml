@@ -11,6 +11,17 @@ use mrml_interface_storage_block_provider_v1::{
 };
 
 use crate::{BulkTransport, Error, SECTOR_BYTES, UsbDisk};
+use core::num::NonZeroU64;
+
+#[path = "partition_transaction.rs"]
+mod partition_transaction;
+pub use partition_transaction::{PartitionRegistration, PartitionTransaction, PartitionTransactionError, RegisteredPartition};
+
+#[path = "controller_write.rs"]
+mod controller_write;
+pub use controller_write::{
+    ControllerWriteMedium, SectorWriteCompletion, SectorWriteError, SectorWriter,
+};
 
 /// One USB disk bound to one non-reusable block session. The caller selects the
 /// handle from the service's generational session allocator, not from a request.
@@ -22,28 +33,29 @@ pub struct UsbReadProvider<T: BulkTransport> {
 
 impl<T: BulkTransport> UsbReadProvider<T> {
     pub fn new(disk: UsbDisk<T>, session: OpaqueHandle, media_generation: u64) -> Option<Self> {
-        if media_generation == 0 {
-            return None;
-        }
+        Some(Self::registered(
+            disk,
+            session,
+            NonZeroU64::new(media_generation)?,
+        ))
+    }
+
+    fn registered(disk: UsbDisk<T>, session: OpaqueHandle, generation: NonZeroU64) -> Self {
         let device = BlockProviderDevice {
             session,
             flags: BLOCK_DEVICE_FLAG_READ_ONLY,
             logical_block_bytes: SECTOR_BYTES as u32,
             logical_block_count: disk.sectors(),
-            media_generation,
+            media_generation: generation.get(),
         };
-        Some(Self {
+        Self {
             disk,
             device,
             available: true,
-        })
+        }
     }
 
-    pub(crate) fn diagnostic_session_is_live(
-        &self,
-        session: OpaqueHandle,
-        media_generation: u64,
-    ) -> bool {
+    pub(crate) fn session_is_live(&self, session: OpaqueHandle, media_generation: u64) -> bool {
         self.available
             && session == self.device.session
             && media_generation == self.device.media_generation

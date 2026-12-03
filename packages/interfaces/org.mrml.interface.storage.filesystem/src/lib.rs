@@ -4,6 +4,7 @@
 mod generated;
 
 pub use generated::*;
+pub mod supervised_lookup;
 
 pub const MAX_FILESYSTEM_TRANSFER_BYTES: u64 = 1024 * 1024;
 pub const MAX_FILESYSTEM_REPORT_BYTES: u64 = 64 * 1024;

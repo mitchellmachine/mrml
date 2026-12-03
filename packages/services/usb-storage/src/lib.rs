@@ -3,7 +3,13 @@
 //! Service-facing USB block provider contract. Hosted tests do not launch an
 //! installed controller-bound guest or grant access to physical devices.
 
-pub use mrml_storage_usb::{SECTOR_BYTES, UsbDisk, block_provider::UsbReadProvider};
+pub use mrml_storage_usb::{
+    SECTOR_BYTES, UsbDisk,
+    block_provider::{
+        ControllerWriteMedium, SectorWriteCompletion, SectorWriteError, SectorWriter,
+        UsbReadProvider,
+    },
+};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
