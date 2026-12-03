@@ -70,6 +70,8 @@ to the Pokémon theme). The [hardware test record](docs/platform/UEFI_BOOT_MANAG
 shows desktop scanout with synthetic input. Physical keyboard input and
 GPU acceleration were not verified by this test.
 
+Optional gag: [NSA (Team Rocket parody)](https://www.youtube.com/watch?v=ZBVrPWwSlRM).
+
 A project milestone is a general-purpose MRML desktop with
 [GPU acceleration on bare metal](docs/gpu/DRIVER_BRINGUP.md). That milestone
 has not yet been demonstrated end to end. Soundtrack for the push:
