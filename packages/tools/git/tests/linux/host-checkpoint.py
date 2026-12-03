@@ -58,6 +58,27 @@ for fmt in ['sha1','sha256']:
         return read(read(tid).split(b'\0',1)[1].hex())
     assert content(oid)==b'working\n' and content(read(oid).splitlines()[2].split()[1].decode())==b'staged\n'
     assert ix.read_bytes()==original and f.read_bytes()==b'working\n'
+    staged_id=read(oid).splitlines()[2].split()[1].decode()
+    staged=read(staged_id).splitlines()[0].split()[1].decode()
+    work=read(oid).splitlines()[0].split()[1].decode()
+    foreign=repo/'.git/index.lock';foreign.write_bytes(b'foreign')
+    def inventory():
+        return [(p.relative_to(repo),hashlib.sha256(p.read_bytes()).digest() if p.is_file() else None)
+                for p in sorted(repo.rglob('*'))]
+    before=inventory()
+    assert run(git,'stash','inspect-checkpoint',oid).decode().splitlines()==[
+        'checkpoint '+oid,'base '+head,'staged-tree '+staged,'worktree-tree '+work]
+    assert inventory()==before
+    keep=repo/('.git/refs/mrml-checkpoint-'+oid);keep.write_text(head+'\n')
+    before=inventory()
+    r=sp.run([git,'stash','inspect-checkpoint',oid],cwd=repo,env=env,capture_output=True)
+    assert r.returncode and not r.stdout and inventory()==before
+    keep.write_text(oid+'\n')
+    tree_path=repo/'.git/objects'/work[:2]/work[2:];image=tree_path.read_bytes();tree_path.unlink()
+    before=inventory()
+    r=sp.run([git,'stash','inspect-checkpoint',oid],cwd=repo,env=env,capture_output=True)
+    assert r.returncode and not r.stdout and inventory()==before
+    tree_path.write_bytes(image);foreign.unlink()
     f.unlink(); output=run(host,repo); oid=ref.read_text().strip(); assert oid.encode() in output
     assert read(read(oid).splitlines()[0].split()[1].decode())==b'' and ix.read_bytes()==original
     print('PASS',fmt,'clean/dirty/mode-000/lock/deletion/index and snapshot bytes')

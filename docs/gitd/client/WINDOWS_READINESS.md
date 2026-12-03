@@ -158,3 +158,7 @@ Run `node packages/tools/git/tests/windows/migration.cjs` after the native Windo
 Native stash creation reads the existing regular index, HEAD spelling and resolved commit, and records a SHA-256 digest or confirmed absence for each tracked regular file. After constructing the candidate trees it rereads the tracked files, index and HEAD. Any observed difference or failed read aborts capture before returning a clean result or a stash ID. Intermediate objects may remain unreachable. A missing index is refused.
 
 These are sequential observations. Edits reverted between observations, edits after a path's final read, and changes between native stash creation and the host's subsequent HEAD lookup or stash store can escape detection. A successful save identifies the captured Git content. It cannot certify that all files simultaneously had that content or that the checkout still matches it.
+
+## Inspecting the source of a checkpoint
+
+Run `mrml-git -C REPO stash inspect-checkpoint FULL_ID` for a retained dirty host checkpoint. The command checks the exact local retention ref, two-parent checkpoint and saved-index ancestry, and the types and encoding of the two saved root trees. It prints the checkpoint, original base commit, staged tree and working tree IDs. Inspection reads no tracked files and leaves any interrupted operation and locks in place. It does not validate descendant blobs, classify a recovery journal or assess the destination. Native restore remains disabled.

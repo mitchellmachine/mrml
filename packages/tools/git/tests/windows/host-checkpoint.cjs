@@ -62,6 +62,30 @@ for (const fmt of ['sha1','sha256']){
  assert.equal(ok(git,['-C',repo,'show',id+'^2:tracked.txt']),'index');
  assert.equal(ok(git,['-C',repo,'rev-parse',id+'^1']),head);
  assert.deepEqual(fs.readFileSync(index),original);assert.equal(fs.readFileSync(file,'utf8'),'work\n');
+ const inspect=['-C',repo,'stash','inspect-checkpoint'];
+ const indexLock=path.join(repo,'.git/index.lock'), keep=path.join(repo,'.git/refs/mrml-checkpoint-'+id);
+ fs.writeFileSync(indexLock,'foreign');
+ const stagedTree=ok(git,['-C',repo,'rev-parse',id+'^2^{tree}']);
+ const workingTree=ok(git,['-C',repo,'rev-parse',id+'^{tree}']);
+ function inventory(dir) {
+   return fs.readdirSync(dir).sort().map(name=>{
+     const p=path.join(dir,name);
+     return [name,fs.statSync(p).isDirectory()?inventory(p):crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')];
+   });
+ }
+ const beforeInspect=inventory(repo);
+ assert.equal(ok(native,[...inspect,id]),['checkpoint '+id,'base '+head,'staged-tree '+stagedTree,'worktree-tree '+workingTree].join('\n'));
+ assert.deepEqual(inventory(repo),beforeInspect);
+ fs.writeFileSync(keep,head+'\n');
+ const beforeRefusal=inventory(repo);
+ const invalid=invoke(native,[...inspect,id],tmp,fixtureEnv);assert.notEqual(invalid.status,0);assert.equal(invalid.stdout,'');
+ assert.deepEqual(inventory(repo),beforeRefusal);
+ fs.writeFileSync(keep,id+'\n');
+ const treePath=path.join(repo,'.git/objects',workingTree.slice(0,2),workingTree.slice(2));
+ const treeImage=fs.readFileSync(treePath);fs.unlinkSync(treePath);
+ const missingInventory=inventory(repo), missing=invoke(native,[...inspect,id],tmp,fixtureEnv);
+ assert.notEqual(missing.status,0);assert.equal(missing.stdout,'');assert.deepEqual(inventory(repo),missingInventory);
+ fs.writeFileSync(treePath,treeImage);fs.unlinkSync(indexLock);
  // Restore the exact snapshot in a separate disposable copy using Git as an interoperability oracle.
  const copy=repo+' restoration';fs.cpSync(repo,copy,{recursive:true});
  ok(git,['-C',copy,'reset','--hard',head]);ok(git,['-C',copy,'stash','apply','--index',id]);
