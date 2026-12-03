@@ -43,7 +43,7 @@ function objects(format) {
 }
 function run(args, credential) {
     return new Promise((resolve,reject)=>{
-        const env={...process.env,PATH:path.join(process.env.SystemRoot,'System32'),MRML_CA_BUNDLE:path.join(root,'ca.pem'),MRML_GIT_CREDENTIAL_PROVIDER:'standard-input',MRML_GIT_HTTPS_TRANSPORT:'h2'};
+        const env={...process.env,PATH:path.join(process.env.SystemRoot,'System32'),MRML_GIT_EXPERIMENTAL_SSH:'1',MRML_CA_BUNDLE:path.join(root,'ca.pem'),MRML_GIT_CREDENTIAL_PROVIDER:'standard-input',MRML_GIT_HTTPS_TRANSPORT:'h2'};
         const p=spawn(client,args,{cwd:root,env,windowsHide:true,stdio:['pipe','pipe','pipe']});
         let msg='';
         for (const stream of [p.stdout,p.stderr]) stream.on('data',b=>{msg+=b.toString();});
@@ -102,6 +102,14 @@ async function main(){
         const bad=await run(['clone',url+'sha1.git',denied],crypto.randomBytes(32).toString('hex'));
         if(bad.code===0 || !unauthorized || fs.existsSync(denied)) throw Error('credential rejection failed');
         console.log('PASS incorrect bearer rejected before repository initialization');
+        if(process.argv.includes('--dual')){
+            const setup=spawnSync('pwsh',['-NoProfile','-File',path.join(__dirname,'signing-session.ps1'),'-SingleProof'],{encoding:'utf8',windowsHide:true});
+            if(setup.status!==0) throw Error('Disposable signing setup failed: '+setup.stderr);
+            const receipt=setup.stdout.match(/^PUBLICATION_FIXTURE (.+)$/m);
+            if(!receipt) throw Error('Missing disposable sender path');
+            const tls={key:fs.readFileSync(path.join(root,'server.key')),cert:Buffer.concat([fs.readFileSync(path.join(root,'server.pem')),fs.readFileSync(path.join(root,'ca.pem'))])};
+            await require('./dual-publication.cjs')({root,git,run,token,fixture:receipt[1].trim(),tls});
+        }
     }finally{server.close();}
 }
 main().catch(e=>{console.error(e.message);process.exitCode=1;}).finally(()=>{

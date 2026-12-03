@@ -65,3 +65,17 @@ launched. Compare status, both indexes, refs, signatures and integrity. If a
 check fails, stop writes, preserve the fixture and logs, restore the recorded
 per-tool selection and recheck the same repository with the original executable.
 Obtain owner approval before changing a production consumer.
+
+### Authenticated SHA-1 dual publication fixture
+
+Build the Windows Git release package, then run the following from the checkout root.
+
+```powershell
+node packages/tools/git/tests/windows/https-negotiation.cjs --dual
+```
+
+The fixture creates an ephemeral HTTPS bearer, a loopback TLS endpoint, a disposable SHA-1 bare repository and an independently enrolled fixture signing identity. The native client runs with only Windows System32 on its process PATH. Stock Git serves receive-pack and upload-pack as the independent endpoint, reads the resulting refs, runs fsck and verifies the Ed25519 commit signature. Node crypto separately verifies the ML-DSA-65 signature over the binding reconstructed from the received commit bytes. The test requires Node with ML-DSA context support.
+
+With the experimental SSH gate enabled and the repository's HTTP credential provider set to standard-input, `publish-dual` takes the remote name, short branch name, exact signed commit, expected old branch and notes IDs, and trusted SSH and ML-DSA public key files. Use all-zero IDs for absent refs. It sends one atomic receive-pack transaction for a single child commit and its corresponding new flat proof note. Both old IDs must match. A rejected note, stale lease or missing atomic capability must leave both remote refs intact. After an interrupted response, inspect both remote refs before attempting another publication.
+
+`fetch-dual` takes the remote name, short branch name and the two trusted public key files. It imports the advertised pair into the object database and prints both verified IDs. Local branch and worktree activation remain separate operations. This fixture covers a headless broker identity, one authenticated endpoint, initial publication and a fresh receiver. Production signers, arbitrary server capability profiles, multi-commit updates and working-tree cutover require separate evidence.

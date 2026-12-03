@@ -1,5 +1,6 @@
 # Run from the repository root after building the native Windows Git package.
 # Every key, process, and Git repository in this check belongs to a disposable fixture.
+param([switch]$SingleProof)
 $ErrorActionPreference='Stop'
 $base=Join-Path $env:TEMP ('MRML established '+[guid]::NewGuid())
 New-Item -ItemType Directory $base|Out-Null
@@ -133,7 +134,8 @@ try {$null=FileText 'ready4';$p.StandardInput.WriteLine("attach $altPid 2");$ans
 $b=Peer $wrong 3
 try{ $null=FileText 'ready3';$p.StandardInput.WriteLine("attach $($b.Id) 2");if((Line) -ne 'DENIED client image mismatch'){throw 'wrong image'} }finally{if(!$b.HasExited){$b.Kill()}}
 $signedProofs=@{}
-foreach($n in 1..2){
+$count=if($SingleProof){1}else{2}
+foreach($n in 1..$count){
 $b=Peer $client $n
 try{
 $null=FileText "ready$n"
@@ -158,8 +160,9 @@ if((FileText "reply$n-2") -ne 'DENIED grant revoked'){throw 'revocation'}
 Cmd "forget-fixture $id"
 if((ProtectedCmd "unlock-fixture $id" $f) -ne 'DENIED identity unavailable'){throw 'forgotten identity usable'}
 $a=@(Get-Content (Join-Path $base 'repo 2/.git/agent-audit'))
-if(@($a -match 'use-start$').Count -ne 4){throw 'audit count'}
-"PASS protected restart, wrong factor/image, active revoke and lock/unlock, forgotten identity, four audited uses, $base"
+if(@($a -match 'use-start$').Count -ne (2*$count)){throw 'audit count'}
+if($SingleProof){"PUBLICATION_FIXTURE $base"}
+"PASS protected restart, wrong factor/image, active revoke and lock/unlock, forgotten identity, verified audit count, $base"
 }finally{
 if(!$p.HasExited){if($id){$p.StandardInput.WriteLine("forget-fixture $id")};$p.StandardInput.WriteLine('quit');if(!$p.WaitForExit(2000)){$p.Kill()}}
 [Array]::Clear($f);[Array]::Clear($badfactor)

@@ -69,7 +69,9 @@ fn fetch_https_with_provider(
         None => remote.list_refs(),
     }
     .map_err(FetchError::Https)?;
-    if advertisement.object_format != repository.object_format() { return Err(FetchError::Protocol); }
+    if advertisement.object_format != repository.object_format() {
+        return Err(FetchError::Protocol);
+    }
     let mut branches: Vector<(Text, ObjectId)> = advertisement
         .refs
         .into_iter()
@@ -466,6 +468,130 @@ impl crate::PackStreamOutput for PushPackFile {
     }
 }
 
+/// Publish exactly one new signed commit and its matching append-only notes update.
+pub fn publish_dual_https(
+    repo: &Repository,
+    remote: &HttpsRemote,
+    branch: &str,
+    commit: ObjectId,
+    old: [ObjectId; 2],
+    ssh: &mrml_ssh::AllowedSigningKey,
+    pq: &[u8; mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES],
+    provider: &mut dyn crate::HttpsCredentialProvider,
+) -> Result<[ObjectId; 2], PushError> {
+    let reference = mrml_runtime::mrml_format!("refs/heads/{branch}");
+    crate::FullRefName::parse(&reference).map_err(|_| PushError::Protocol)?;
+    if old
+        .iter()
+        .chain(core::iter::once(&commit))
+        .any(|id| id.format() != repo.object_format())
+    {
+        return Err(PushError::Protocol);
+    }
+    let notes = repo
+        .resolve_revision(crate::repository::NOTES)
+        .map_err(|_| PushError::Repository)?;
+    let tips = [commit, notes];
+    for (tip, parent) in tips.iter().zip(old.iter()) {
+        let item = repo.read_commit(*tip).map_err(|_| PushError::Repository)?;
+        let valid = if parent.is_zero() {
+            item.parents.is_empty()
+        } else {
+            &item.parents[..] == core::slice::from_ref(parent)
+        };
+        if !valid {
+            return Err(PushError::NonFastForward);
+        }
+    }
+    repo.verify_dual_at(commit, notes, ssh, pq)
+        .map_err(|_| PushError::Protocol)?;
+    let entries = |tip| {
+        let root = repo
+            .read_commit(tip)
+            .map_err(|_| PushError::Repository)?
+            .tree;
+        let obj = repo.read_object(root).map_err(|_| PushError::Repository)?;
+        if obj.kind != crate::ObjectKind::Tree {
+            return Err(PushError::Protocol);
+        }
+        crate::parse_tree_with_format(&obj.contents, repo.object_format())
+            .map_err(|_| PushError::Protocol)
+    };
+    let before = if old[1].is_zero() {
+        Vector::new()
+    } else {
+        entries(old[1])?
+    };
+    let after = entries(notes)?;
+    let key = commit.to_hex();
+    if before.iter().any(|e| e.name == key)
+        || after.len() != before.len() + 1
+        || !after.iter().any(|e| e.name == key && e.mode == 0o100644)
+        || !after.iter().filter(|e| e.name != key).eq(before.iter())
+    {
+        return Err(PushError::Protocol);
+    }
+    let pack = mrml_runtime::join_path(
+        &repo.git_dir,
+        &mrml_runtime::mrml_format!("mrml-dual-{}.pack", mrml_runtime::process_id()),
+    );
+    let mut output = PushPackFile::create_new(&pack)?;
+    let result = (|| {
+        let haves: Vector<ObjectId> = old.iter().copied().filter(|id| !id.is_zero()).collect();
+        repo.write_negotiated_pack(&tips, &haves, &mut output)
+            .map_err(|_| PushError::Repository)?;
+        output.finish()?;
+        drop(output);
+        remote
+            .publish_dual_pack(&reference, old, tips, &pack, provider)
+            .map_err(|_| PushError::Https)?;
+        Ok(tips)
+    })();
+    let _ = mrml_runtime::remove_file(&pack);
+    result
+}
+
+/// Fetch and verify the advertised immutable pair before returning either ID.
+/// Local branches and the worktree are never activated by this operation.
+pub fn fetch_dual_https(
+    repo: &Repository,
+    remote: &HttpsRemote,
+    branch: &str,
+    ssh: &mrml_ssh::AllowedSigningKey,
+    pq: &[u8; mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES],
+    provider: &mut dyn crate::HttpsCredentialProvider,
+) -> Result<[ObjectId; 2], FetchError> {
+    let reference = mrml_runtime::mrml_format!("refs/heads/{branch}");
+    crate::FullRefName::parse(&reference).map_err(|_| FetchError::Protocol)?;
+    let adv = remote.list_dual_refs(provider).map_err(FetchError::Https)?;
+    if adv.object_format != repo.object_format() {
+        return Err(FetchError::Protocol);
+    }
+    let lookup = |name: &str| {
+        adv.refs
+            .iter()
+            .find(|entry| entry.name.as_str() == name)
+            .map(|entry| entry.id)
+            .filter(|id| !id.is_zero())
+            .ok_or(FetchError::NoReferences)
+    };
+    let tips = [lookup(&reference)?, lookup(crate::repository::NOTES)?];
+    let pack = mrml_runtime::join_path(
+        &repo.git_dir,
+        &mrml_runtime::mrml_format!("mrml-fetch-dual-{}.pack", mrml_runtime::process_id()),
+    );
+    let scratch = mrml_runtime::mrml_format!("{pack}.objects");
+    let limits = FetchPackLimits::production(MAX_WIRE as u64).map_err(|_| FetchError::TooLarge)?;
+    remote
+        .fetch_pack_to_file_authenticated(&tips, &[], &pack, limits.max_pack_bytes, provider)
+        .map_err(FetchError::Https)?;
+    let result = repo.import_pack_file_validated_commit_tips(&pack, &scratch, &tips, limits);
+    let _ = mrml_runtime::remove_file(&pack);
+    result.map_err(|_| FetchError::Pack)?;
+    repo.verify_dual_at(tips[0], tips[1], ssh, pq)
+        .map_err(|_| FetchError::Protocol)?;
+    Ok(tips)
+}
 pub fn push_https_authenticated(
     repository: &Repository,
     remote_name: &str,
@@ -899,22 +1025,22 @@ mod tests {
             previous_fetch_haves(&repository, "origin").unwrap(),
             &[first, second][..]
         );
-        assert!(remote_refs_are_current(
-            &repository,
-            "origin",
-            &[
-                (Text::from("first"), first),
-                (Text::from("same"), duplicate),
-                (Text::from("second"), second),
-            ]
-        )
-        .unwrap());
-        assert!(!remote_refs_are_current(
-            &repository,
-            "origin",
-            &[(Text::from("first"), first)]
-        )
-        .unwrap());
+        assert!(
+            remote_refs_are_current(
+                &repository,
+                "origin",
+                &[
+                    (Text::from("first"), first),
+                    (Text::from("same"), duplicate),
+                    (Text::from("second"), second),
+                ]
+            )
+            .unwrap()
+        );
+        assert!(
+            !remote_refs_are_current(&repository, "origin", &[(Text::from("first"), first)])
+                .unwrap()
+        );
         assert!(previous_fetch_haves(&repository, "new").unwrap().is_empty());
         mrml_runtime::remove_dir_all(&path).unwrap();
     }

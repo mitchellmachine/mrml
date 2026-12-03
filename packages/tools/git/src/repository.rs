@@ -1,5 +1,6 @@
 #[path = "dual_commit.rs"]
 mod dual_commit;
+pub(crate) use dual_commit::NOTES;
 pub use dual_commit::{DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, dual_commit_binding};
 
 use core::{cell::RefCell, fmt};
