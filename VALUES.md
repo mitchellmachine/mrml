@@ -27,6 +27,12 @@ recovery authentication, but the owner retains a documented path to understand,
 change, recover, and authorize their own system without silently weakening
 rollback protection.
 
+The Snowden revelations are one reason MRML is skeptical of treating
+institutional trust as a security guarantee. A valid certificate can
+[authenticate a service](https://www.rfc-editor.org/rfc/rfc9525.html), but
+treating it as proof of privacy or safety gives a false sense of security.
+Trust should be visible, limited, and under the owner's control.
+
 > **Intelligence does not imply authority.**
 
 AI is a capability-constrained principal. Intelligence, autonomy, model size,
@@ -116,5 +122,8 @@ His example reminds me that technology is a tool for serving people. For
 MRML, that means making accessibility a design requirement from the start.
 I hope his example guides MRML, and I ask for his intercession as the
 project grows.
+
+> “I am the way and the truth and the life. No one comes to the Father except
+> through me.” ([John 14:6](https://bible.usccb.org/bible/john/14))
 
 Mitchell Renouf
