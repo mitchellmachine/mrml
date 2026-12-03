@@ -64,6 +64,12 @@ the full OS or its runtime memory use. MRML keeps the privileged core small
 by running ordinary services outside it. See the
 [recorded build measurements](https://github.com/mitchellmachine/mrml/blob/283f4535d341cabbc68f3f4c7cd38323f9964080/docs/gigakernel.md#L995-L998).
 
+A signed Gigakernel diagnostic image booted on a bare-metal HP Chromebook
+x360 14c ([Dragonair](https://www.youtube.com/watch?v=lrHJhKEtQEI), linked
+to the Pokémon theme). The [hardware test record](docs/platform/UEFI_BOOT_MANAGEMENT.md#dragonair-desktop-scanout-check)
+shows desktop scanout with synthetic input. Physical keyboard input and
+GPU acceleration were not verified by this test.
+
 A project milestone is a general-purpose MRML desktop with
 [GPU acceleration on bare metal](docs/gpu/DRIVER_BRINGUP.md). That milestone
 has not yet been demonstrated end to end. Soundtrack for the push:
