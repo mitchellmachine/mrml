@@ -137,4 +137,17 @@ demand unquestioning trust.
 > roaring lion looking for [someone] to devour.”
 > ([1 Peter 5:8](https://bible.usccb.org/bible/1peter/5))
 
+Researchers have documented government use of commercial spyware such as
+[Pegasus](https://citizenlab.ca/research/new-pegasus-spyware-abuses-identified-in-mexico/)
+and [Graphite](https://citizenlab.ca/research/a-first-look-at-paragons-proliferating-spyware-operations/).
+Separately, law enforcement can use mobile-forensics tools such as
+[Cellebrite UFED](https://cellebrite.com/en/products/ufed/) to extract data
+from devices in its possession. These are different risks: remote compromise
+and physical access. Both are reasons to limit what any one component can access.
+
+> “That henceforth we be no more children tossed to and fro and carried about
+> with every wind of doctrine, by the wickedness of men, by cunning craftiness
+> by which they lie in wait to deceive.”
+> ([Ephesians 4:14, Douay-Rheims](https://www.gutenberg.org/ebooks/8356))
+
 Mitchell Renouf
