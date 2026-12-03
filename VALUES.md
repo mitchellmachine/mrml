@@ -169,7 +169,9 @@ past the people it harms.
 > by which they lie in wait to deceive.”
 > ([Ephesians 4:14, Douay-Rheims](https://www.gutenberg.org/ebooks/8356))
 
-Have no fear.
+Have no fear. My faith calls me to courage and truth, even when fear makes
+silence easier. I take the warning in
+[Revelation 21:8](https://bible.usccb.org/bible/revelation/21) seriously.
 
 [Gloria: Glory to God in the Highest](https://youtu.be/3PzfhHR7fG8)
 
