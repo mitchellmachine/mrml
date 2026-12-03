@@ -76,12 +76,6 @@ fn check(pcm: &Period, seed: i16) {
         );
     }
 }
-fn output_request(seq: u64, pcm: &Period) -> [u8; HEADER_BYTES + PERIOD_BYTES] {
-    let mut request = [0; HEADER_BYTES + PERIOD_BYTES];
-    request[..HEADER_BYTES].copy_from_slice(&header(Direction::Output, seq));
-    request[HEADER_BYTES..].copy_from_slice(pcm);
-    request
-}
 struct Sink<'a>(&'a Cell<Option<Period>>);
 impl IsochronousOut for Sink<'_> {
     type Error = ();
@@ -338,4 +332,57 @@ fn withdrawn_output_never_acknowledges_or_replays_an_accepted_period() {
         );
         assert!(observed.get().is_none());
     }
+}
+
+#[test]
+fn warning_periods_require_the_bound_output_even_after_mute_changes() {
+    let mut edge = Edge::new(7, 12, Direction::Output, 11);
+    let endpoint = edge.permission.endpoint;
+    let mut tone = crate::warning_tone::WarningTone::default();
+    let observed = Cell::new(None);
+    let mut usb = Playback::from_bound_pipe(Sink(&observed));
+    for (sequence, muted) in [(1, false), (2, true), (3, false)] {
+        let period = tone.next_period(25, muted).unwrap();
+        let request = output_request(sequence, &period);
+        assert_eq!(
+            edge.port.playback(
+                &mut edge.directory,
+                8,
+                &request,
+                &edge.permission,
+                |_, _| panic!("unexpected delivery to sibling")
+            ),
+            Err(Error::Denied)
+        );
+        edge.port
+            .playback(
+                &mut edge.directory,
+                7,
+                &request,
+                &edge.permission,
+                |dest, pcm| {
+                    assert_eq!(dest, endpoint);
+                    usb.submit(pcm)
+                        .then_some(())
+                        .ok_or(Error::DriverUnavailable)
+                },
+            )
+            .unwrap();
+        let delivered = observed.take().unwrap();
+        assert_eq!(delivered, period);
+        assert_eq!(delivered == [0; PERIOD_BYTES], muted);
+    }
+    edge.permission.live.set(false);
+    let request = output_request(4, &tone.next_period(25, false).unwrap());
+    assert_eq!(
+        edge.port.playback(
+            &mut edge.directory,
+            7,
+            &request,
+            &edge.permission,
+            |_, _| panic!("withdrawn output received a warning")
+        ),
+        Err(Error::Denied)
+    );
+    assert!(observed.take().is_none());
 }
