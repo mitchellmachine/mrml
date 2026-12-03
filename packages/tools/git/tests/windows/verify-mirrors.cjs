@@ -49,6 +49,7 @@ module.exports = async function verifyMirrors({root, git, run, fixture, format, 
             console.log('PASS native mirror '+format+' '+label);
         }
         await check('agreement',true,/mirrors agree/);
+        await require('./cadence.cjs')({run,root,format,tip,parent,mail,keys,urls,creds,update});
         update(1,'refs/heads/main',parent);await check('lag',false,/mirror lag/);
         update(0,'refs/heads/main',parent);await check('both stale',false,/both mirrors behind/);
         update(0,'refs/heads/main',tip);update(1,'refs/heads/main',tip);

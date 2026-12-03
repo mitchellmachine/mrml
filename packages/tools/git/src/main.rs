@@ -98,10 +98,22 @@ impl Drop for StandardInputBearerProvider {
     }
 }
 
+mod cadence;
+
 /// Mirror inputs are explicit. Only the disposable profile permits loopback endpoints.
 fn verify_mrml(tail: &[Text]) -> Result<()> {
     use mrml_git::{ObjectId, mailbox};
     require_experimental_ssh()?;
+    let (options, tail) = if tail.first().is_some_and(|arg| arg == "--cadence") {
+        if tail.len() < 5 {
+            return Err(anyhow!(
+                "expected --cadence OWNER_RAW_PUBLIC_KEY EXTERNAL_ANCHOR CLOCK followed by mirror arguments"
+            ));
+        }
+        (Some(&tail[1..4]), &tail[4..])
+    } else {
+        (None, tail)
+    };
     if tail.len() != 10 && tail.len() != 12 {
         return Err(anyhow!(
             "expected --mirrors or --fixture-mirrors BASE TIP BRANCH MAILBOX SSH_KEY COMMIT_PQ_KEY LOG_PQ_KEY NEW_STORE_A NEW_STORE_B [URL_A URL_B]"
@@ -124,10 +136,10 @@ fn verify_mrml(tail: &[Text]) -> Result<()> {
     let parse =
         |v: &str| ObjectId::parse_for(format, v).ok_or_else(|| anyhow!("invalid exact selection"));
     let tip = parse(&tail[2])?;
-    let ssh = mrml_ssh::AllowedSigningKey::parse(
-        &read_file_text_bounded(&tail[5], 65536).map_err(|_| anyhow!("missing SSH pin"))?,
-    )
-    .map_err(|_| anyhow!("invalid SSH pin"))?;
+    let ssh_pin =
+        read_file_text_bounded(&tail[5], 65536).map_err(|_| anyhow!("missing SSH pin"))?;
+    let ssh =
+        mrml_ssh::AllowedSigningKey::parse(&ssh_pin).map_err(|_| anyhow!("invalid SSH pin"))?;
     let key = |p: &str| -> Result<mailbox::Public> {
         let raw = read_file_bounded(p, mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
             .map_err(|_| anyhow!("missing ML-DSA pin"))?;
@@ -138,16 +150,10 @@ fn verify_mrml(tail: &[Text]) -> Result<()> {
     let pq = key(&tail[6])?;
     let mail = read_file_text_bounded(&tail[4], mailbox::LIMIT)
         .map_err(|_| anyhow!("cannot read mailbox"))?;
-    let verified = mailbox::verify(
-        &mail,
-        parse(&tail[1])?,
-        tip,
-        None,
-        &ssh,
-        &pq,
-        &key(&tail[7])?,
-    )
-    .map_err(|e| anyhow!("{}", e))?;
+    let log_key = key(&tail[7])?;
+    let (mail, record) = cadence::split(&mail).map_err(|e| anyhow!("{}", e))?;
+    let verified = mailbox::verify(&mail, parse(&tail[1])?, tip, None, &ssh, &pq, &log_key)
+        .map_err(|e| anyhow!("{}", e))?;
     let endpoint = |url: &str| {
         let r = HttpsRemote::parse(url, HttpsTransport::Http2).map_err(|e| anyhow!("{}", e))?;
         if tail.len() == 12 && !matches!(r.host.as_str(), "localhost" | "127.0.0.1") {
@@ -187,9 +193,56 @@ fn verify_mrml(tail: &[Text]) -> Result<()> {
             Err(e) => println!("mirror {}: {}", i + 1, e),
         }
     }
-    println!("freshness unknown: no independently anchored publication window");
+    if lengths != [verified.ids.len(); 2] {
+        println!("freshness unknown: incomplete mirror agreement");
+    }
     if lengths == [verified.ids.len(); 2] {
         println!("mirrors agree at {}", tip);
+        if let Some(options) = options {
+            if let Some(record) = record {
+                let raw = read_file_bounded(&options[0], 32)
+                    .map_err(|_| anyhow!("cannot read cadence owner pin"))?;
+                let owner = raw[..]
+                    .try_into()
+                    .map_err(|_| anyhow!("invalid cadence owner pin"))?;
+                let anchor =
+                    if options[1] == "none" {
+                        None
+                    } else {
+                        Some(read_file_text_bounded(&options[1], 2048).map_err(|_| {
+                            anyhow!("freshness unknown: external anchor unavailable")
+                        })?)
+                    };
+                let now = if options[2] == "system" {
+                    mrml_runtime::unix_time_seconds()
+                } else if tail[0] == "--fixture-mirrors" {
+                    options[2].parse::<u64>().ok()
+                } else {
+                    return Err(anyhow!(
+                        "production verification requires the system UTC clock"
+                    ));
+                };
+                let status = cadence::evaluate(
+                    record,
+                    anchor.as_deref(),
+                    owner,
+                    &mail,
+                    urls,
+                    &tail[3],
+                    &verified.ids,
+                    now,
+                    [ssh_pin.as_bytes(), &pq, &log_key],
+                )
+                .map_err(|e| anyhow!("cadence verification failed: {}", e))?;
+                println!("{}", status);
+            } else if options[1] != "none" {
+                return Err(anyhow!("cadence verification failed: pinned signed publication absent"));
+            } else {
+                println!("freshness unknown: signed publication absent");
+            }
+        } else {
+            println!("freshness unknown: no independently anchored publication window");
+        }
         Ok(())
     } else if lengths.contains(&0) {
         Err(anyhow!("mirror comparison incomplete"))
