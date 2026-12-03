@@ -181,7 +181,8 @@ supports staged app updates](https://support.google.com/googleplay/android-devel
 which can reach a randomly selected share of users and can be limited by the
 countries associated with their Play accounts.
 
-These are legitimate uses. The trust risk is that if someone with control of a
+These uses can be legitimate, but they still deserve scrutiny.
+The trust risk is that if someone with control of a
 trusted release process misuses it, a harmful OS or app update could be validly
 signed and delivered only to selected recipients. They might have no easy way
 to tell that others received a different build. That’s why I want MRML updates
