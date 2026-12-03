@@ -1902,11 +1902,14 @@ pub(crate) fn raw_pointer_parts(text: &str) -> Option<(RawPointerType<'_>, Token
 }
 
 pub(crate) fn raw_pointer_type(text: &str) -> Option<RawPointerType<'_>> {
-    let (pointer, first) = raw_pointer_parts(text)?;
+    let (pointer, _) = raw_pointer_parts(text)?;
+    let pointee = ungrouped_type(pointer.pointee);
+    let first = Lexer::new(pointee).next_token().ok()??;
     (matches!(first.text, "*" | "&" | "&&")
         || first.kind == TokenKind::OpenBracket
-        || flat_type_name(pointer.pointee).is_some()
-        || is_unit_type(pointer.pointee))
+        || flat_type_name(pointee).is_some()
+        || core_primitive_path(pointee).is_some()
+        || is_unit_type(pointee))
     .then_some(pointer)
 }
 
@@ -2783,6 +2786,25 @@ impl<'source> EnumDeclaration<'source> {
         u128::from(self.repr_align.unwrap_or(1))
     }
 
+    pub(crate) fn hosted_fieldless_layout(&self) -> Option<HostedEnumLayout> {
+        if self.hosted_data_layout.is_some() {
+            return None;
+        }
+        let size = match self.representation {
+            EnumRepresentation::Integer(integer) | EnumRepresentation::CWithInteger(integer) => {
+                u128::from(integer.bits(crate::TargetLayout::X86_64.pointer_bits())? / 8)
+            }
+            EnumRepresentation::C => 4,
+            EnumRepresentation::Transparent => 0,
+            EnumRepresentation::Native { bytes } => u128::from(bytes),
+        };
+        HostedEnumLayout {
+            size,
+            alignment: size.max(1),
+        }
+        .padded_to(self.minimum_alignment())
+    }
+
     pub(crate) fn allows_numeric_discriminant_cast(&self) -> bool {
         self.hosted_data_layout.is_none() && !self.has_explicit_nonunit_discriminant
     }
@@ -2824,22 +2846,37 @@ impl<'source> EnumDeclaration<'source> {
             },
         };
         let resolve_type = |name| crate::semantics::resolve_module_type_name(module, name).ok();
-        let scalar_layout = |ty: ResolvedSourceType<'_, 'source>| match ty {
+        let fieldless_layout = |ty: ResolvedSourceType<'_, 'source>| match ty {
             ResolvedSourceType::Scalar(_)
             | ResolvedSourceType::Float(_)
             | ResolvedSourceType::Character
             | ResolvedSourceType::Unit => hosted_enum_payload_field_layout(ty.name()),
+            ResolvedSourceType::Struct { declaration, .. } if declaration.fields().is_empty() => {
+                Some(HostedEnumLayout {
+                    size: 0,
+                    alignment: declaration.minimum_alignment(),
+                })
+            }
+            ResolvedSourceType::Enum(declaration) => declaration.hosted_fieldless_layout(),
             _ => None,
+        };
+        let sized_leaf_layout = |ty| match ty {
+            ResolvedSourceType::Struct { declaration, .. } if !declaration.fields().is_empty() => {
+                crate::semantics::hosted_enum_payload_c_struct_layout(declaration, |field| {
+                    fieldless_layout(resolve_type(field)?)
+                })
+            }
+            ty => fieldless_layout(ty),
         };
         let indirection_layout = |pointee| {
             let words = match resolve_type(pointee)? {
                 ResolvedSourceType::Str => 2,
                 ResolvedSourceType::Slice { element, .. } => {
-                    scalar_layout(resolve_type(element)?)?;
+                    sized_leaf_layout(resolve_type(element)?)?;
                     2
                 }
                 ty => {
-                    scalar_layout(ty)?;
+                    sized_leaf_layout(ty)?;
                     1
                 }
             };
@@ -2853,7 +2890,7 @@ impl<'source> EnumDeclaration<'source> {
                 ..
             } => indirection_layout(pointee),
             ResolvedSourceType::FunctionPointer(_) => Some(hosted_enum_pointer_layout(1)),
-            ty => scalar_layout(ty),
+            ty => sized_leaf_layout(ty),
         };
         let resolve_layout = |name| {
             let ty = resolve_type(name)?;
@@ -3565,7 +3602,7 @@ impl ParseErrorKind {
                 "expected a comma after an enum variant",
             ),
             Self::UnsupportedEnumPayload => Some(
-                "expected a supported scalar, unit, pointer, static reference, function pointer, fixed array with closed usize lengths, or an alias of one of these types",
+                "expected a supported scalar, unit, zero-field struct, fieldless enum, C struct with supported leaf fields, pointer, static reference, function pointer, fixed array with closed usize lengths, or a type alias",
             ),
             Self::EnumPayloadLayoutOverflow => Some(
                 "enum payload layout exceeds the hosted x86-64 object size limit",
