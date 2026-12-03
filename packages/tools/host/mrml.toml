@@ -195,6 +195,14 @@ path = "packages/tools/host/src/editor.rs"
 reason = "Invoke the declared sh process boundary from execute for org.mrml.tool.host; arguments remain bounded by that reviewed call site."
 
 [[build_input]]
+fingerprint = "fnv1a64:68747fd3085c289a"
+id = "external-command.verify-checkpoint-commit.git"
+kind = "external-command"
+line = 17
+path = "packages/tools/host/src/git.rs"
+reason = "Read the type of an exact validated local checkpoint object before reporting or storing it."
+
+[[build_input]]
 fingerprint = "fnv1a64:dd5e14203e9083d1"
 id = "external-command.execute.git"
 kind = "external-command"
