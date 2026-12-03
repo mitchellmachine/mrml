@@ -34,6 +34,14 @@ version for each run. Keep fixture secrets out of command lines and logs.
   before including LFS in that repository's acceptance run. Observe executable
   selection in an actual disposable desktop worktree and Handoff.
 
+## Planned network default: Tor
+
+Native MRML Git uses Tor by default for clone, fetch, push, remote discovery, and mirror checks. Every new connection or retry opens a fresh Tor stream on a separate circuit. Do not share circuits or pooled connections with other operations, identities, or the updater. Local Git operations do not need Tor.
+
+If Tor is unavailable or cannot reach the endpoint, fail without silently using a direct socket, local destination DNS, another proxy, or another transport. Preserve HTTPS hostname and SSH host-key verification. If an ordinary Git remote requires authentication, use only its owner-selected credential; Tor does not hide the account from that remote. Git preferences cannot weaken the [updater's separate Tor-only, no-identifiers policy](../../network/UPDATE_METADATA_PRIVACY.md).
+
+This is a design requirement. Require fixture evidence for fresh isolated streams and no direct fallback, then separately qualify supported remotes before declaring readiness.
+
 ## Verified scope
 
 The Windows CLI can verify the published Ed25519 commit
