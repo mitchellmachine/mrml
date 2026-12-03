@@ -325,6 +325,18 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedVisibilityDelimiter) => {
                 "expected `)` after the root visibility scope"
             }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidConfigurationPredicate) => {
+                "expected one configuration predicate with valid operands"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedConfigurationPredicate) => {
+                "supported configuration predicates use Boolean literals, `test`, `target_pointer_width`, `all`, `any`, or `not`"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ConfigurationTargetRequired) => {
+                "this configuration predicate requires a target layout"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidConditionalAttribute) => {
+                "expected `cfg_attr(predicate, attributes...)`"
+            }
             CompileErrorKind::Parse(ParseErrorKind::InvalidInlineMode) => {
                 "expected one inline mode, `always` or `never`"
             }
@@ -1005,6 +1017,7 @@ pub fn compile_source_function_with_symbol<
 ) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
     let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
     Parser::new(source)
+        .with_target_layout(target)
         .parse_empty_module_into(&mut module)
         .map_err(|error| CompileError {
             kind: CompileErrorKind::Parse(error.kind),
@@ -1298,6 +1311,203 @@ mod tests {
                 let actual = compile(source, "answer", format).unwrap();
                 assert_eq!(actual.bytes(), expected.bytes());
             }
+        }
+    }
+
+    #[test]
+    fn source_cfg_accepts_boolean_literals() {
+        const ENTRY: &str = concat!(
+            "const SIZE: usize = core::mem::size_of::<Chosen>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { SIZE as i32 + 41 }",
+        );
+        let control = ["#[repr(u8)] enum Chosen { One } ", ENTRY].concat();
+        let configured = [
+            "#[cfg(false)] mod disabled; ",
+            "#[cfg(all(true, not(false)))] #[cfg_attr(any(false, true), repr(u8))] ",
+            "#[cfg_attr(false, repr(u16))] enum Chosen { One } ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&control, "probe", format).unwrap();
+            let conditional = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), conditional.bytes());
+        }
+
+        let invalid = Parser::new("#[cfg(true())] fn rejected() {}")
+            .parse_module::<1, 0>()
+            .unwrap_err();
+        assert_eq!(invalid.kind, ParseErrorKind::InvalidConfigurationPredicate);
+        let raw = Parser::new("#[cfg(r#true)] fn named() {}")
+            .parse_module::<1, 0>()
+            .unwrap_err();
+        assert_eq!(raw.kind, ParseErrorKind::UnsupportedConfigurationPredicate);
+    }
+
+    #[test]
+    fn source_cfg_uses_explicit_target_pointer_width() {
+        const WIDTHS: &str = concat!(
+            "#[cfg(target_pointer_width = \"16\")] fn narrow() {} ",
+            "#[cfg(target_pointer_width = \"32\")] fn usual() {} ",
+            "#[cfg(all(target_pointer_width = r\"64\", not(target_pointer_width = \"064\")))] ",
+            "fn wide() {}",
+        );
+        let absent = Parser::new(WIDTHS).parse_module::<1, 0>().unwrap_err();
+        assert_eq!(absent.kind, ParseErrorKind::ConfigurationTargetRequired);
+        for (bits, name) in [(16, "narrow"), (32, "usual"), (64, "wide")] {
+            let module = Parser::new(WIDTHS)
+                .with_target_layout(TargetLayout::new(bits).unwrap())
+                .parse_module::<1, 0>()
+                .unwrap();
+            assert_eq!(module.item_count(), 1);
+            let Some(Item::Function(function)) = module.items()[0] else {
+                panic!("expected the selected function");
+            };
+            assert_eq!(function.name, name);
+        }
+
+        const PROBE: &str = concat!(
+            "#[cfg(target_pointer_width = \"32\")] const VALUE: i32 = 13; ",
+            "#[cfg(target_pointer_width = r\"64\")] const VALUE: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(PROBE, "probe", format).unwrap();
+        }
+    }
+
+    #[test]
+    fn conditional_item_attributes_apply_only_when_selected() {
+        const ENTRY: &str = concat!(
+            "const WIDTH: usize = core::mem::size_of::<Choice>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { WIDTH as i32 + 41 }",
+        );
+        let control = ["#[repr(u8)] enum Choice { Value = 7 } ", ENTRY].concat();
+        let conditional = [
+            "#[cfg_attr(all(), cfg_attr(not(test), repr(u8)))] ",
+            "#[cfg_attr(test, repr(u16), cold(), inactive_note = \"test only\")] ",
+            "enum Choice { Value = 7 } ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let control_object = compile(&control, "probe", format).unwrap();
+            let conditional_object = compile(&conditional, "probe", format).unwrap();
+            assert_eq!(control_object.bytes(), conditional_object.bytes());
+            for (attribute, error) in [
+                (
+                    "#[cfg_attr(test, cold() extra)]",
+                    ParseErrorKind::InvalidConditionalAttribute,
+                ),
+                (
+                    "#[cfg_attr(not(test), cold())]",
+                    ParseErrorKind::InvalidColdHint,
+                ),
+            ] {
+                let source = [attribute, " ", &control].concat();
+                let actual = compile(&source, "probe", format).unwrap_err();
+                assert_eq!(actual.kind, CompileErrorKind::Parse(error));
+            }
+        }
+    }
+
+    #[test]
+    fn source_configuration_only_admits_enabled_items() {
+        const CONTROL: &str = concat!(
+            "const VALUE: i32 = 40; fn extra() -> i32 { 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE + extra() }",
+        );
+        const CONFIGURED: &str = concat!(
+            "#[cfg(test)] mod test_only; ",
+            "#[cfg(any())] mod skipped { #[test] fn unknown() { let _: Unavailable = (); } } ",
+            "#[cfg(test)] use self::UNDECLARED as VALUE; ",
+            "#[cfg(all())] #[cfg(test)] const VALUE: i32 = UNDECLARED; ",
+            "#[cfg(not(test,))] const VALUE: i32 = 40; ",
+            "#[cfg(test)] fn extra() -> i32 { unknown() } ",
+            "#[cfg(all(any(test, all()), not(any()),))] fn extra() -> i32 { 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE + extra() }",
+        );
+        let one_item = concat!(
+            "fn selected() {} ",
+            "#[cfg(test)] use self::{Missing as first, Absent as second}; ",
+            "#[cfg(any())] mod missing;",
+        );
+        let module = crate::Parser::new(one_item).parse_module::<1, 0>().unwrap();
+        assert_eq!(module.item_count(), 1);
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let control = compile(CONTROL, "probe", format).unwrap();
+            let configured = compile(CONFIGURED, "probe", format).unwrap();
+            assert_eq!(control.bytes(), configured.bytes());
+            for source in [
+                "#[cfg(not())] const VALUE: i32 = 42;",
+                "#[cfg(not(test, all()))] const VALUE: i32 = 42;",
+                "#[cfg(test, all())] const VALUE: i32 = 42;",
+                "#[cfg(test)] const VALUE: i32 = 42; #[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE }",
+            ] {
+                assert!(compile(source, "probe", format).is_err(), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn freestanding_crate_attributes_preserve_explicit_entry() {
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let unannotated = compile(ENTRY, "answer", format).unwrap();
+            for header in [
+                "#![no_main]\n",
+                "#![no_std]\n#![no_main]\n",
+                "#! /* crate header */ [r#no_main]\n#![r#no_std]\n",
+            ] {
+                let source = [header, ENTRY].concat();
+                let annotated = compile(&source, "answer", format).unwrap();
+                assert_eq!(annotated.bytes(), unannotated.bytes());
+            }
+            for (header, kind) in [
+                (
+                    "#![no_main(extra)]\n",
+                    ParseErrorKind::ExpectedAttributeDelimiter,
+                ),
+                ("#[no_main]\n", ParseErrorKind::UnsupportedAttribute),
+            ] {
+                let source = [header, ENTRY].concat();
+                let error = compile(&source, "answer", format).unwrap_err();
+                assert_eq!(error.kind, CompileErrorKind::Parse(kind));
+            }
+        }
+    }
+
+    #[test]
+    fn safe_external_definitions_resolve_supported_abi_names() {
+        const CONTROL: &str = concat!(
+            "const fn seed() -> i32 { 40 } const START: i32 = seed(); ",
+            "fn step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { step(START) }",
+        );
+        const EXPLICIT: &str = concat!(
+            "const extern \"Rust\" fn seed() -> i32 { 40 } const START: i32 = seed(); ",
+            "extern r\"Rust\" fn step(value: i32) -> i32 { value + 2 } ",
+            "#[unsafe(no_mangle)] pub extern r\"C\" fn answer() -> i32 { step(START) }",
+        );
+        const ABI_MIX: &str = concat!(
+            "#[mrml_abi::export(version = 1)] ",
+            "pub extern \"Rust\" fn answer() -> i32 { 42 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let implicit = compile(CONTROL, "answer", format).unwrap();
+            let explicit = compile(EXPLICIT, "answer", format).unwrap();
+            assert_eq!(implicit.bytes(), explicit.bytes());
+            let mismatched = compile(ABI_MIX, "answer", format).unwrap_err();
+            assert_eq!(
+                mismatched.kind,
+                CompileErrorKind::Parse(ParseErrorKind::UnsupportedAttribute)
+            );
+            let invalid = EXPLICIT.replace("r\"Rust\"", "\"rust\"");
+            let error = compile(&invalid, "answer", format).unwrap_err();
+            assert_eq!(
+                error.kind,
+                CompileErrorKind::Parse(ParseErrorKind::UnsupportedAbi)
+            );
         }
     }
 

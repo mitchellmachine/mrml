@@ -577,6 +577,32 @@ Function, constant, static, and parameter names use the reserved keyword
 check shared with value imports. Raw identifiers keep their normalized
 spelling for lookup, and supported parameters can use a wildcard.
 
+Supported safe function definitions, including `const fn`, accept explicit
+`extern "Rust"` and `extern "C"`. The ABI names can also use raw strings.
+An explicit Rust ABI uses the same internal calling path as an ordinary
+Rust function. MRML ABI exports require a definition without an explicit
+`extern` ABI.
+
+Freestanding sources accept leading, argument-free `#![no_std]` and
+`#![no_main]` attributes, including raw identifier spellings. The driver's
+`--function` option selects the entry declaration explicitly.
+
+Item-level `#[cfg(...)]` supports `true` and `false` literals and can
+combine predicates with `all`, `any`, and `not`. Raw identifier spellings
+refer to named predicates. The `test` predicate is false in the non-test
+artifact frontend. The `target_pointer_width` predicate matches a raw or unescaped
+string against the explicit target layout. Multiple attributes combine as
+a conjunction. Disabled items
+within the supported item syntax are omitted before name resolution.
+Disabled inline and external module declarations are accepted, with
+balanced delimiters required for inline bodies. Platform and feature
+predicates, enabled module loading, and test artifact compilation remain
+outside this source subset.
+Item-level `#[cfg_attr(...)]` uses the same predicates to apply supported
+`cfg`, `repr`, `inline`, and `cold` attributes. Lists can be nested and
+accept trailing commas. Inactive attributes are read as delimited source
+without applying them. Selected attributes follow the ordinary item checks.
+
 For supported C ABI functions, `#[unsafe(export_name = "answer_symbol")]`
 sets the emitted PE/COFF or ELF symbol. The public frontend's `--function`
 argument selects the Rust declaration name. The selected symbol becomes the
