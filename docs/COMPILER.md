@@ -649,13 +649,21 @@ Wider discriminants require an explicit integer representation, following
 rustc's future-compatibility lint `repr_c_enums_larger_than_int`.
 On hosted x86-64, an enum with an integer or C representation can have
 up to eight fields in each tuple or named-field variant. Fields can use
-primitive scalars or unit. Raw pointers and `'static` references can point
-to those types, str, or slices of primitive scalars or unit. Fixed arrays
-can contain any of these field types. Pointers and references to str and
-slices occupy 16 bytes, with eight-byte alignment like thin pointers.
-A zero-length array retains the element's alignment. Lengths can use bounded
-closed integer arithmetic, integer casts, and primitive associated constants,
-with a checked `usize` result.
+primitive scalars or unit. A field can name an alias of one of these
+types, including a forward local alias or imported primitive. Qualified
+primitive paths follow the module's type namespace. Raw pointers and
+`'static` references can point to those types, str, or slices of primitive
+scalars or unit. Aliases can name the pointee or the element of such a
+slice. Fixed arrays can contain any of these field types. Pointers and
+references to str and slices occupy 16 bytes. Thin and wide pointers
+both have eight-byte alignment. Supported function pointer signatures use
+one pointer word. Aliases can name supported pointer, reference, function
+pointer, and array types. A fixed array can contain another array through
+an alias, with at most 64 separately resolved array shapes. The innermost
+element can be a supported scalar, unit, pointer, reference, or function
+pointer type. A zero-length array retains the element's alignment. Array
+lengths use bounded closed integer arithmetic, integer casts, and primitive
+associated constants, with a checked `usize` result.
 The layout checks each field's placement and the final size against the hosted
 x86-64 object-size limit.
 An integer representation puts its tag first in each variant. A C

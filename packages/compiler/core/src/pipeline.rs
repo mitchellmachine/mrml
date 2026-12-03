@@ -2795,6 +2795,165 @@ mod tests {
     }
 
     #[test]
+    fn enum_payloads_resolve_nested_array_aliases() {
+        let source = concat!(
+            "type Row = [[u32; 2]; 0]; type Rows = [Row; 3]; ",
+            "#[repr(transparent)] enum Packet { Rows(Rows) } ",
+            "const SIZE: usize = core::mem::size_of::<Packet>(); ",
+            "const ALIGN: usize = core::mem::align_of::<Packet>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { (SIZE + ALIGN) as i32 + 38 }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let cyclic = source.replace("type Row = [[u32; 2]; 0]", "type Row = [Rows; 0]");
+        let error = compile(&cyclic, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&cyclic[span.start..span.end], "Rows");
+    }
+
+    #[test]
+    fn enum_payloads_accept_checked_function_pointer_types() {
+        let source = concat!(
+            "type Word = u16; type Callback = fn(Word) -> Word; ",
+            "#[repr(transparent)] enum Packet { Call([Callback; 2]) } ",
+            "const SIZE: usize = core::mem::size_of::<Packet>(); ",
+            "const ALIGN: usize = core::mem::align_of::<Packet>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { (SIZE + ALIGN) as i32 + 18 }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("[Callback; 2]", "fn(Missing) -> Word");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&invalid[span.start..span.end], "fn(Missing) -> Word");
+    }
+
+    #[test]
+    fn enum_pointer_fields_resolve_supported_pointee_aliases() {
+        let source = concat!(
+            "type Word = u16; type Words = [Word]; type Handle = *const Words; ",
+            "#[repr(transparent)] enum Packet { Word(Handle) } ",
+            "const SIZE: usize = core::mem::size_of::<Packet>(); ",
+            "const ALIGN: usize = core::mem::align_of::<Packet>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { (SIZE + ALIGN) as i32 + 18 }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("type Word = u16", "type Word = str");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&invalid[span.start..span.end], "Handle");
+    }
+
+    #[test]
+    fn enum_arrays_resolve_supported_element_aliases() {
+        let source = concat!(
+            "type Word = u16; use self::{Word as Element}; ",
+            "type Row = [[Element; 1 + 2]; 2]; ",
+            "#[repr(u8)] enum Packet { Word(Row), Empty } ",
+            "const SIZE: usize = core::mem::size_of::<Packet>(); ",
+            "const ALIGN: usize = core::mem::align_of::<Packet>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { (SIZE + ALIGN) as i32 + 26 }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let unsized_element = source
+            .replace("type Word = u16", "type Word = [u16]")
+            .replace("Word(Row)", "Word([Element; 0])");
+        let error = compile(&unsized_element, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&unsized_element[span.start..span.end], "[Element; 0]");
+    }
+
+    #[test]
+    fn enum_composite_aliases_preserve_payload_layout_and_alignment() {
+        let source = concat!(
+            "type Reserved = [&'static str; 0]; ",
+            "#[repr(transparent)] enum Token { Data(Reserved) } ",
+            "const SIZE: usize = core::mem::size_of::<Token>(); ",
+            "const ALIGN: usize = core::mem::align_of::<Token>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { (SIZE + ALIGN) as i32 + 34 }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let multiple = source.replace("Data(Reserved)", "Data(Reserved, u8)");
+        let error = compile(&multiple, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::TooManyTransparentEnumFields)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&multiple[span.start..span.end], "u8");
+    }
+
+    #[test]
+    fn represented_enum_payloads_resolve_local_scalar_aliases() {
+        let source = concat!(
+            "#[repr(C, u8)] enum Token { Data { bits: Field }, Empty } ",
+            "use core::primitive::u16 as Field; ",
+            "const SIZE: usize = core::mem::size_of::<Token>(); ",
+            "const ALIGN: usize = core::mem::align_of::<Token>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { (SIZE + ALIGN) as i32 + 36 }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("bits: Field", "bits: Missing");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&invalid[span.start..span.end], "Missing");
+    }
+
+    #[test]
     fn parenthesized_scalar_const_annotations_preserve_type_identity() {
         let source = concat!(
             "type Byte = u8; ",
