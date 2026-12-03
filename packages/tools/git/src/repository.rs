@@ -1,3 +1,7 @@
+#[path = "dual_commit.rs"]
+mod dual_commit;
+pub use dual_commit::{DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, dual_commit_binding};
+
 use core::{cell::RefCell, fmt};
 #[cfg(target_os = "linux")]
 use mrml_runtime::{DirectoryCapability, Shared};
@@ -114,6 +118,7 @@ impl Eq for RetainedGitDirectory {}
 pub struct Repository {
     pub worktree: Text,
     pub git_dir: Text,
+    status_admin: Option<Text>,
     object_format: ObjectFormat,
     pack_cache: RefCell<Vector<PackObject>>,
     #[cfg(target_os = "linux")]
@@ -231,6 +236,27 @@ impl Repository {
     }
 
     pub fn discover(start: &str) -> Result<Self, RepositoryError> {
+        Self::discover_layout(start, false)
+    }
+
+    pub fn status_snapshot(start: &str) -> Result<StatusSnapshot, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let branch = repo.current_branch()?;
+        let upstream = if repo.status_admin.is_some() && branch.is_none() {
+            None
+        } else {
+            repo.upstream_status()?
+        };
+        Ok(StatusSnapshot {
+            head: repo.head()?,
+            changes: repo.changes()?,
+            worktree: repo.worktree,
+            branch,
+            upstream,
+        })
+    }
+
+    fn discover_layout(start: &str, _allow_linked_status: bool) -> Result<Self, RepositoryError> {
         let resolved = canonical_path(start)?;
         let mut current = if path_is_directory(&resolved) {
             resolved
@@ -246,6 +272,7 @@ impl Repository {
                 return Ok(Self {
                     worktree: current,
                     git_dir: marker,
+                    status_admin: None,
                     object_format,
                     pack_cache: RefCell::new(Vector::new()),
                     #[cfg(target_os = "linux")]
@@ -253,6 +280,17 @@ impl Repository {
                 });
             }
             if path_exists(&marker) {
+                #[cfg(windows)]
+                if _allow_linked_status {
+                    let (common, admin) = linked_status_directories(&marker)?;
+                    return Ok(Self {
+                        object_format: repository_object_format(&common)?,
+                        worktree: current,
+                        git_dir: common,
+                        status_admin: Some(admin),
+                        pack_cache: RefCell::new(Vector::new()),
+                    });
+                }
                 return Err(RepositoryError::UnsupportedLayout);
             }
             let Some(parent) = parent_path(&current) else {
@@ -299,6 +337,7 @@ impl Repository {
         Ok(Self {
             worktree,
             git_dir,
+            status_admin: None,
             object_format,
             pack_cache: RefCell::new(Vector::new()),
             #[cfg(target_os = "linux")]
@@ -367,6 +406,7 @@ impl Repository {
         Ok(Self {
             worktree: Text::new(),
             git_dir: Text::new(),
+            status_admin: None,
             object_format,
             pack_cache: RefCell::new(Vector::new()),
             retained_git: Some(RetainedGitDirectory {
@@ -381,8 +421,12 @@ impl Repository {
         self.object_format
     }
 
+    fn worktree_admin(&self) -> &str {
+        self.status_admin.as_deref().unwrap_or(&self.git_dir)
+    }
+
     pub fn current_branch(&self) -> Result<Option<Text>, RepositoryError> {
-        let head = read_file_text_bounded(&join_path(&self.git_dir, "HEAD"), 4096)?;
+        let head = read_file_text_bounded(&join_path(self.worktree_admin(), "HEAD"), 4096)?;
         let head = head.trim();
         if let Some(reference) = head.strip_prefix("ref: ") {
             validate_reference(reference)?;
@@ -394,7 +438,7 @@ impl Repository {
     }
 
     pub fn head(&self) -> Result<Option<ObjectId>, RepositoryError> {
-        let head = read_file_text_bounded(&join_path(&self.git_dir, "HEAD"), 4096)?;
+        let head = read_file_text_bounded(&join_path(self.worktree_admin(), "HEAD"), 4096)?;
         let head = head.trim();
         if let Some(reference) = head.strip_prefix("ref: ") {
             validate_reference(reference)?;
@@ -406,7 +450,7 @@ impl Repository {
     }
 
     pub fn index(&self) -> Result<Index, RepositoryError> {
-        let path = join_path(&self.git_dir, "index");
+        let path = join_path(self.worktree_admin(), "index");
         if !path_is_file(&path) {
             return Ok(Index::empty_with_format(self.object_format));
         }
@@ -3476,7 +3520,6 @@ fn write_capability_file(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn read_open_file_bounded(mut file: File, maximum: usize) -> Result<Vector<u8>, RepositoryError> {
     let length = usize::try_from(file.len()?).map_err(|_| RepositoryError::FileTooLarge)?;
     if length > maximum {
@@ -3512,6 +3555,67 @@ fn decode_retained_object(
         return Err(RepositoryError::InvalidHead);
     }
     Ok(object)
+}
+
+// Linked layouts are exposed only through status_snapshot. Writing requires
+// cross-worktree branch ownership checks and shared/per-worktree lock routing.
+#[cfg(windows)]
+fn linked_status_directories(marker: &str) -> Result<(Text, Text), RepositoryError> {
+    fn line(path: &str) -> Result<Text, RepositoryError> {
+        let data = read_open_file_bounded(File::open_regular(path)?, 32_768)?;
+        let raw = core::str::from_utf8(&data).map_err(|_| RepositoryError::UnsupportedLayout)?;
+        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if raw.is_empty() || raw.chars().any(char::is_control) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(raw.into())
+    }
+
+    // Accept only ordinary local drive paths recorded by Git. Walk from the
+    // drive so junctions and directory symlinks are rejected at every level.
+    fn directory(path: &str) -> Result<Text, RepositoryError> {
+        let path = Text::from(path).replace("\\", "/");
+        let bytes = path.as_bytes();
+        if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":/" {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let mut current = Text::from(&path[..3]);
+        for part in path[3..].split('/') {
+            if part.is_empty() || part.ends_with(['.', ' ']) || part.contains([':', '*', '?']) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            let entries = read_directory(&current)?;
+            if !entries.iter().any(|e| e.name == part && e.is_directory && !e.is_symlink) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            current = join_path(&current, part);
+        }
+        canonical_path(&current).map_err(Into::into)
+    }
+
+    let pointer = line(marker)?;
+    let admin = directory(pointer.strip_prefix("gitdir: ").ok_or(RepositoryError::UnsupportedLayout)?)?;
+    let registry = parent_path(&admin).ok_or(RepositoryError::UnsupportedLayout)?;
+    let common = parent_path(registry).ok_or(RepositoryError::UnsupportedLayout)?;
+    if !registry.ends_with("\\worktrees") || !common.ends_with("\\.git")
+        || line(&join_path(&admin, "commondir"))? != "../.." {
+        return Err(RepositoryError::UnsupportedLayout);
+    }
+    let back = line(&join_path(&admin, "gitdir"))?.replace("\\", "/");
+    let worktree = back.strip_suffix("/.git").ok_or(RepositoryError::UnsupportedLayout)?;
+    if join_path(&directory(worktree)?, ".git") != marker {
+        return Err(RepositoryError::UnsupportedLayout);
+    }
+    Ok((common.into(), admin))
+}
+
+pub struct StatusSnapshot {
+    pub worktree: Text,
+    pub branch: Option<Text>,
+    pub head: Option<ObjectId>,
+    pub upstream: Option<(Text, usize, usize)>,
+    pub changes: Vector<NativeChange>,
 }
 
 fn parse_repository_object_format(config: &str) -> Result<ObjectFormat, RepositoryError> {
@@ -4099,7 +4203,7 @@ impl fmt::Display for RepositoryError {
             Self::NotRepository => formatter.write_str("not an MRML Git repository"),
             Self::AlreadyExists => formatter.write_str("repository metadata already exists"),
             Self::UnsupportedLayout => {
-                formatter.write_str("linked worktrees and gitdir files are not supported yet")
+                formatter.write_str("repository layout is unsupported for this operation")
             }
             Self::InvalidHead => formatter.write_str("invalid HEAD"),
             Self::InvalidReference => formatter.write_str("unsafe or invalid reference"),
@@ -4159,6 +4263,29 @@ mod tests {
             &temporary_directory(),
             &mrml_runtime::mrml_format!("mrml-git-{name}-{}", process_id()),
         )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linked_status_reads_private_head_and_requires_a_reciprocal_registration() {
+        let path = root("linked-status");
+        let primary = join_path(&path, "primary");
+        let linked = join_path(&path, "linked checkout");
+        let repo = Repository::init(&primary).unwrap();
+        let admin = join_path(&repo.git_dir, "worktrees/secondary");
+        let marker = join_path(&linked, ".git");
+        create_dir_all(&admin).unwrap();
+        create_dir_all(&linked).unwrap();
+        write_file(&marker, mrml_runtime::mrml_format!("gitdir: {admin}\n").as_bytes()).unwrap();
+        write_file(&join_path(&admin, "commondir"), b"../..\n").unwrap();
+        write_file(&join_path(&admin, "HEAD"), b"ref: refs/heads/secondary\n").unwrap();
+        let backlink = join_path(&admin, "gitdir");
+        write_file(&backlink, marker.as_bytes()).unwrap();
+        assert_eq!(Repository::status_snapshot(&linked).unwrap().branch.as_deref(), Some("secondary"));
+        assert!(Repository::discover(&linked).is_err());
+        write_file(&backlink, join_path(&primary, ".git").as_bytes()).unwrap();
+        assert!(Repository::status_snapshot(&linked).is_err());
+        remove_dir_all(&path).unwrap();
     }
 
     #[test]
