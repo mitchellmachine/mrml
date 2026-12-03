@@ -7,8 +7,7 @@ use std::{sync::mpsc, thread};
 
 use super::Scratch;
 
-#[path = "../../../libraries/crypto/src/sha256.rs"]
-mod sha256;
+use crate::sha256::Sha256;
 
 const SERIAL_LIMIT: usize = 64 * 1024;
 const ROM_SIZE: usize = 8 * 1024 * 1024;
@@ -37,7 +36,7 @@ pub(super) fn run(image: &Path, rom: &Path, qemu: &str) -> Result<(), String> {
         .take((ROM_SIZE + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("read Dasharo ROM: {e}"))?;
-    if bytes.len() != ROM_SIZE || sha256::Sha256::digest(&bytes) != ROM_SHA256 {
+    if bytes.len() != ROM_SIZE || Sha256::digest(&bytes) != ROM_SHA256 {
         return Err("Dasharo ROM must match the pinned Q35 v0.2.1 release SHA-256".into());
     }
 
