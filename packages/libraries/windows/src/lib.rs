@@ -4,7 +4,7 @@ mod enclave_image;
 #[cfg(windows)]
 mod git_session;
 #[cfg(windows)]
-pub use git_session::{LockedPages, same_logon_child, submit_git_key_notice};
+pub use git_session::{LockedPages, is_git_owner_pipe, seal_git_fixture, unlock_git_fixture, forget_git_fixture, approved_git_pipe_image, same_logon_child, submit_git_key_notice};
 pub use enclave_image::{VbsEnclaveImageError, VbsEnclaveRoutineRva, vbs_enclave_export_rva};
 
 #[cfg(windows)]

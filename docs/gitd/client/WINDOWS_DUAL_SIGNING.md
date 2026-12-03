@@ -52,24 +52,55 @@ COMMIT and PROOF are Git object IDs. Public keys remain in
 The two objects are available for independent verification and subsequent
 ref publication. The broker leaves branch and notes refs to the publisher.
 
-`list` reports loaded or empty. `lock` and `remove` wipe the fixture keys.
-Owner commands are processed between grants. `quit` destroys the process.
-Each primitive use records a fixed audit event in `.git/agent-audit`.
-The explicit `--headless-fixture` mode records that notifications were
-disabled. With `--notify`, Windows submission failures deny the operation.
-A successful submission does not prove a notification reached the screen.
+The owner can also approve an independently launched client with
+`attach PID N`. Start that process after the broker pins the approved image.
+The client hosts the local duplex pipe `\\.\pipe\mrml-git-fixture-PID` with
+first-instance and reject-remote flags. The broker connects with anonymous
+impersonation level and checks the kernel-reported server PID, creation time,
+executable path, user SID, authentication LUID, and terminal session.
+The owner must identify the specific trusted process and its dependencies.
+Each accepted grant consumes a bounded number of commit operations.
 
-This executable covers ephemeral fixture identities and broker-launched
-automation. Import of existing protected identities, attachment by separately
-started processes, immediate revocation during an active grant, transactional
-publication, real sign-out and independently observed notification delivery
-remain production acceptance items.
+Both attachment and launch return after admission. The owner can issue
+`revoke` while the client remains connected. An acknowledgement invalidates
+every older grant and waits for an in-progress signing transaction to finish.
+`lock` and `remove` also release the loaded keys. Reopening the same identity
+requires a fresh grant. `list` reports loaded or empty.
 
-## Proposed Windows agent
+For an established disposable identity, the trusted owner passes
+`enroll-fixture` followed by LF and exactly 32 cryptographically random
+factor bytes over the broker's private redirected standard input. Keep that
+factor with the owner. The broker returns the public pair identifier.
+Current-user DPAPI protects both independent seeds with the factor as
+additional entropy. A fixture-prefixed generic Windows credential holds
+the ciphertext with logon-session persistence. The broker starts locked.
+A new broker in the same logon can use `unlock-fixture ID` followed by LF
+and the same 32-byte factor. `forget-fixture ID` locks the broker and
+deletes that encrypted enrollment. These commands are owner-only. Factor
+input through a terminal is rejected. A human-facing secure prompt and
+enrollment spanning Windows logons remain open. This software provider
+requires trust in the owner and broker process.
 
-The full Windows agent needs a protected provider for existing identities. The current Windows client
-implements verification. The following agent lifecycle and IPC contract are
-design requirements awaiting implementation and native testing.
+Each primitive use and owner revocation records a fixed, flushed audit event
+in `.git/agent-audit`. The explicit `--headless-fixture` mode records disabled
+notifications. With `--notify`, failed Windows submission denies signing.
+Actual rendering, suppression, and real interactive sign-out need a disposable
+interactive desktop. Transactional branch and proof publication also remains open.
+
+Run `packages/tools/git/tests/windows/signing-session.ps1` from the repository
+root after a native Windows release build. It exercises two broker processes,
+a new Windows network-only logon using fictitious local fixture credentials,
+a different executable, factor mismatch, revocation, lock, explicit deletion,
+and independent verification. The alternate logon runs a local pipe test
+without contacting a remote or ending the desktop session.
+
+The fixture invokes stock Git by absolute path for two operations. It checks
+Ed25519 independently with `verify-commit` and installs the broker-produced
+proof blob in the disposable notes ref with `notes add -C`. MRML then runs
+`verify-dual` against that commit. The notes write prepares the fixture.
+Native notes publication and transport require separate acceptance tests.
+
+## Production acceptance checks
 
 - Start an ordinary interactive process in the user's logon session with an
   empty key table. The owner manually adds or unlocks a signing pair through

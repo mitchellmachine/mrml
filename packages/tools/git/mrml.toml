@@ -413,9 +413,9 @@ path = "packages/tools/git/src/release_main.rs"
 reason = "Load only archives from the authenticated staged release after tag preflight, then verify resulting image identities."
 
 [[build_input]]
-fingerprint = "fnv1a64:6adc0c68a6645646"
+fingerprint = "fnv1a64:6780d33ab4d515e5"
 id = "external-command.session-agent.approved-client"
 kind = "external-command"
-line = 235
+line = 452
 path = "packages/tools/git/src/windows_session_agent.rs"
 reason = "Launch the explicitly selected retained Windows fixture client with fresh inherited pipes for a bounded Git commit grant."
