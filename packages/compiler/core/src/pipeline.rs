@@ -2795,6 +2795,145 @@ mod tests {
     }
 
     #[test]
+    fn const_expressions_resolve_angle_bracketed_integer_types() {
+        let source = concat!(
+            "type Width = u16; ",
+            "const RESULT: i32 = if <(self::Width)>::BITS == 16 { 42 } else { 1 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("== 16", "== 16u16");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::Semantic(_)));
+    }
+
+    #[test]
+    fn const_helpers_use_module_integer_associated_values() {
+        let source = concat!(
+            "type Width = u16; ",
+            "const fn result() -> i32 { let mut n: u32 = Width::BITS; ",
+            "n += self::Width::BITS; n as i32 + 10 } ",
+            "const RESULT: i32 = result(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("n: u32", "n: u16");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::Semantic(_)));
+    }
+
+    #[test]
+    fn constants_accept_qualified_primitive_associated_values() {
+        let source = concat!(
+            "#[repr(u32)] enum Tag { Value = ::core::primitive::u16::BITS } ",
+            "const RESULT: i32 = Tag::Value as i32 + 26; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("repr(u32)", "repr(u16)");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::InvalidEnumDiscriminantExpression)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(
+            &invalid[span.start..span.end],
+            "::core::primitive::u16::BITS"
+        );
+    }
+
+    #[test]
+    fn module_constants_resolve_integer_associated_items_through_aliases() {
+        let source = concat!(
+            "type Width = u16; ",
+            "const RESULT: i32 = if self::Width::BITS == 16 { 42 } else { 1 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("== 16", "== 16u16");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::Semantic(_)));
+    }
+
+    #[test]
+    fn enum_struct_payloads_resolve_by_value_enum_fields() {
+        let source = concat!(
+            "#[repr(transparent)] enum Packet { Data(Header) } ",
+            "#[repr(C)] struct Header { tag: u8, kind: Inner } ",
+            "#[repr(u8)] enum Inner { Value(Word), Empty } type Word = u32; ",
+            "const RESULT: i32 = if ::core::mem::size_of::<Packet>() == 12 ",
+            "&& ::core::mem::align_of::<Packet>() == 4 { 42 } else { 1 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let recursive = source.replace("kind: Inner", "kind: Packet");
+        let error = compile(&recursive, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::CyclicEnumPayloadLayout)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&recursive[span.start..span.end], "Header");
+    }
+
+    #[test]
+    fn enum_payloads_accept_supported_recursive_pointees() {
+        let source = concat!(
+            "#[repr(C)] struct Header { next: *const Packet } ",
+            "#[repr(transparent)] enum Packet { Data(Header) } ",
+            "const RESULT: i32 = if ::core::mem::size_of::<Packet>() == 8 ",
+            "&& ::core::mem::align_of::<Packet>() == 8 { 42 } else { 1 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let recursive = source.replace("Data(Header)", "Data(Packet)");
+        let error = compile(&recursive, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::CyclicEnumPayloadLayout)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&recursive[span.start..span.end], "Packet");
+    }
+
+    #[test]
     fn enum_payloads_resolve_forward_nested_enum_layouts() {
         let source = concat!(
             "#[repr(transparent)] enum Packet { Data(Middle) } ",
@@ -2841,7 +2980,7 @@ mod tests {
         let error = compile(&recursive, "answer", ObjectFormat::Elf64).unwrap_err();
         assert_eq!(
             error.kind,
-            CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
+            CompileErrorKind::Parse(ParseErrorKind::CyclicEnumPayloadLayout)
         );
         let span = error.span.unwrap();
         assert_eq!(&recursive[span.start..span.end], "Wrapper");
@@ -2973,7 +3112,7 @@ mod tests {
         let error = compile(&recursive, "answer", ObjectFormat::Elf64).unwrap_err();
         assert_eq!(
             error.kind,
-            CompileErrorKind::Parse(ParseErrorKind::UnsupportedEnumPayload)
+            CompileErrorKind::Parse(ParseErrorKind::CyclicEnumPayloadLayout)
         );
         let span = error.span.unwrap();
         assert_eq!(&recursive[span.start..span.end], "Header");
