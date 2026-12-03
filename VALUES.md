@@ -126,4 +126,11 @@ project grows.
 > “I am the way and the truth and the life. No one comes to the Father except
 > through me.” ([John 14:6](https://bible.usccb.org/bible/john/14))
 
+[The Catechism of the Catholic Church, §2113](https://www.vatican.va/content/catechism/en/part_three/section_two/chapter_one/article_1/iii_you_shall_have_no_other_gods_before_me.html)
+says, “Idolatry consists in divinizing what is not God.” It names power, the
+state, and money among the things people can put in God's place, and recalls
+the martyrs who refused to worship the Beast. For me, that teaching is a
+reminder that technology should serve people. No institution or tool should
+demand unquestioning trust.
+
 Mitchell Renouf
