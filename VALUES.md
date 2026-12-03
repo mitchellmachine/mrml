@@ -106,3 +106,15 @@ or sources of training data. Technology serves people and preserves dignity.
 - **Simplicity without lost protection:** reduce duplication through shared
   semantics, never by removing necessary isolation, validation, accessibility,
   or correctness.
+
+## A personal note from the maintainer
+
+St. Carlo Acutis is a personal inspiration to me. Catholics look to him as
+a patron of the [web](https://press.vatican.va/content/leo-xiv/en/speeches/2026/march/documents/20260328-principato-dimonaco-giovani.html)
+and of [computer programmers](https://archive.holyspiritcathedral.com/about-us/relics-in-chs-saint-carlo-acutis/).
+His example reminds me that technology is a tool for serving people. For
+MRML, that means making accessibility a design requirement from the start.
+I hope his example guides MRML, and I ask for his intercession as the
+project grows.
+
+Mitchell Renouf
