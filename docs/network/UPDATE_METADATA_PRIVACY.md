@@ -9,9 +9,17 @@
 - If Tor, the HTTPS origin, or verification is unavailable, return an explicit unavailable or verification error. Do not retry over direct HTTPS, public DNS, another proxy, or a redirect. Do not activate anything because an online freshness check failed.
 - Independently verified owner-controlled offline media remains a supported recovery route. Import and activation retain their existing authority checks. Artifact payload delivery is separate from the online metadata rule; payloads must match their signed artifact IDs, byte lengths, and both signed digests.
 
-## Release verification
+## Permanent rule: no client identifiers
 
-Use the same public metadata for all clients of a release channel. Do not put device or installation IDs, account tokens, persistent cookies, or personalized rollout hints in metadata requests. The public HTTPS route can use the mrml.ca edge cache and DDoS protection. The edge should serve identical metadata without interactive challenges or personalized responses; retain ordinary abuse controls and check Tor-exit accessibility and fetch latency before rollout. Performance is not yet measured. The origin or its edge sees the exit IP rather than the original client IP in normal use. Tor does not guarantee the publisher serves the same signed metadata to everyone.
+No online update-metadata request may ever send information that identifies or lets a server persistently distinguish a person, account, device, or installation. This rule applies to every version of the protocol, including first contact, retries, refreshes, and online recovery. There are no exceptions for diagnostics, rollout, CDN routing, or anti-abuse.
+
+Use a fixed public request shared by clients on the same public release channel. Do not send logins, bearer tokens, client certificates, cookies, device or installation IDs, serial numbers, local or forwarded client IPs, installed versions or inventory, hardware or locale fingerprints, telemetry, or per-client cache tags. Ignore server cookies and personalized validators. Do not add caller-supplied headers or a per-client URL. Test the client-visible request with different device, account, and installation states and on retry; the public request must not change because of those states.
+
+This rule governs what the client sends. The HTTPS edge still sees a Tor exit IP, request timing, and ordinary transport properties. Those residual signals do not relax the rule.
+
+The public HTTPS route can use the mrml.ca edge cache and DDoS protection. The edge should serve identical metadata without interactive challenges or personalized responses; retain ordinary abuse controls and check Tor-exit accessibility and fetch latency before rollout. Performance is not yet measured. The origin or its edge sees the exit IP rather than the original client IP in normal use. Tor does not guarantee the publisher serves the same signed metadata to everyone.
+
+## Release verification
 
 1. Verify release signatures against the owner-selected trust root. Verify the metadata purpose, release or catalog identity, channel, and bound artifact identifiers.
 2. Check expiry against trusted time and verify monotonically persisted version or generation floors. An old valid signature is insufficient. The updater cannot invent trustworthy time or reset the accepted floor on ordinary retry.
