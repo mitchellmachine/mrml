@@ -58,6 +58,17 @@ architectural priority or formal verification. See the
 [architecture comparison](docs/gigakernel.md#how-the-gigakernel-compares)
 and [placement rules](docs/ISOLATION_PLACEMENT.md).
 
+The measured x86-64 `normal_boot` kernel binary at `b25c1846` was
+**48 KiB (49,152 bytes) on disk**. This measures the kernel's PE file, not
+the full OS or its runtime memory use. MRML keeps the privileged core small
+by running ordinary services outside it. See the
+[recorded build measurements](https://github.com/mitchellmachine/mrml/blob/283f4535d341cabbc68f3f4c7cd38323f9964080/docs/gigakernel.md#L995-L998).
+
+A project milestone is a general-purpose MRML desktop with
+[GPU acceleration on bare metal](docs/gpu/DRIVER_BRINGUP.md). That milestone
+has not yet been demonstrated end to end. Soundtrack for the push:
+[Europe's “The Final Countdown”](https://www.youtube.com/watch?v=9jK-NcRmVcw).
+
 ### Architecture snapshot
 
 ![MRML Gigakernel architecture: owner-selected boot, a small privileged core, separate microVM service roles, and evidence grouped by test environment](docs/images/gigakernel-2026-12-03.svg)
