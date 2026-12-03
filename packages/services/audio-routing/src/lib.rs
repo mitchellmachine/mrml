@@ -7,6 +7,7 @@ pub mod pcm;
 pub mod protocol;
 pub mod release;
 pub mod startup;
+pub mod warning_tone;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Direction {
