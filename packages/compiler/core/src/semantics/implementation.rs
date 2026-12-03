@@ -283,8 +283,10 @@ pub fn analyze_constants<
         >(module, constant, table, target, allow_deferral)?
         {
             ModuleConstantEvaluation::Value(value) => {
-                table.constants[table.count] = Some(value);
-                table.count += 1;
+                if value.name != "_" {
+                    table.constants[table.count] = Some(value);
+                    table.count += 1;
+                }
                 Ok(None)
             }
             ModuleConstantEvaluation::Awaiting(dependency) => Ok(Some(dependency)),
@@ -297,6 +299,7 @@ pub fn analyze_constants<
         };
         let (name, name_span, namespaces) = match item {
             Item::Function(function) => (function.name, function.name_span, VALUE_NAMESPACE),
+            Item::Const(constant) if constant.name == "_" => (constant.name, constant.name_span, 0),
             Item::Const(constant) | Item::Static(constant) => {
                 (constant.name, constant.name_span, VALUE_NAMESPACE)
             }
@@ -889,7 +892,9 @@ fn declared_module_constant<'module, 'source, const MAX_ITEMS: usize, const MAX_
     name: &str,
 ) -> Option<&'module crate::ConstItem<'source>> {
     module.items().iter().flatten().find_map(|item| match item {
-        Item::Const(constant) | Item::Static(constant) if constant.name == name => Some(constant),
+        Item::Const(constant) | Item::Static(constant) if name != "_" && constant.name == name => {
+            Some(constant)
+        }
         _ => None,
     })
 }
