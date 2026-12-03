@@ -3158,6 +3158,9 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     pub(crate) fn value_item(&self, name: &str) -> Option<&Item<'source, MAX_PARAMETERS>> {
+        if name == "_" {
+            return None;
+        }
         self.items().iter().flatten().find(|item| match item {
             Item::Function(function) => function.name == name,
             Item::Const(constant) | Item::Static(constant) => constant.name == name,
@@ -9218,7 +9221,16 @@ impl<'source> Parser<'source> {
                         _ => return Err(self.error(ParseErrorKind::ExpectedItem, qualifier)),
                     }
                 }
-                Some("static") if !no_mangle && !naked => Item::Static(self.const_item(public)?),
+                Some("static") if !no_mangle && !naked => {
+                    let declaration = self.const_item(public)?;
+                    if declaration.name == "_" {
+                        return Err(ParseError {
+                            kind: ParseErrorKind::ExpectedIdentifier,
+                            span: declaration.name_span,
+                        });
+                    }
+                    Item::Static(declaration)
+                }
                 Some("type") if !no_mangle && !naked => Item::TypeAlias(self.type_alias(public)?),
                 Some("trait") if !no_mangle && !naked => {
                     Item::Trait(self.trait_declaration(public)?)

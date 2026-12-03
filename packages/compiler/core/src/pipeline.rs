@@ -2814,6 +2814,124 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_scalar_constants_evaluate_without_binding_a_name() {
+        let source = concat!(
+            "const _: i32 = RESULT; const _: bool = true; const RESULT: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let control = source.replace("const _: i32 = RESULT; const _: bool = true; ", "");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for invalid in [
+            source.replace("bool = true", "bool = 42"),
+            source.replace("const RESULT: i32 = 42", "const RESULT: i32 = _"),
+            source.replace("const _: bool = true", "static _: bool = true"),
+        ] {
+            assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
+    fn primitive_associated_values_can_be_scalar_patterns() {
+        let source = concat!(
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+            "let input: u8 = 255; ",
+            "match input { <u8>::MAX => 42, _ => 1 } }",
+        );
+        let literal = source.replace("<u8>::MAX", "255u8");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&literal, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for pattern in ["<u16>::MAX", "u8::MAX..=u8::MIN"] {
+            let invalid = source.replace("<u8>::MAX", pattern);
+            assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+        }
+    }
+
+    #[test]
+    fn open_ended_match_ranges_survive_grouping_and_guards() {
+        let source = concat!(
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+            "let input: i32 = 42; ",
+            "match input { ((40..)) if input > 50 => 1, _ => 42 } }",
+        );
+        let ungrouped = source.replace("((40..))", "40..");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&ungrouped, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("40..", "40..=");
+        assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn grouped_if_and_while_let_patterns_keep_scalar_semantics() {
+        let source = concat!(
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+            "let mut counter: i32 = 0; ",
+            "while let ((0)) = counter { counter += 42; } ",
+            "if let (42) = counter && counter > 0 { counter } else { 1 } }",
+        );
+        let ungrouped = source.replace("((0))", "0").replace("let (42)", "let 42");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&ungrouped, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("let (42)", "let (42,)");
+        assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn const_primitive_paths_normalize_raw_identifiers() {
+        let source = concat!(
+            "type Width = u16; ",
+            "const RESULT: i32 = if <r#Width>::r#BITS == 16 ",
+            "&& ::r#core::r#mem::r#size_of::<u16>() == 2 { 42 } else { 1 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("r#BITS", "r#UNKNOWN");
+        assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn const_character_associated_values_preserve_character_type() {
+        let source = concat!(
+            "type Letter = char; ",
+            "const RESULT: i32 = if Letter::MAX == '\\u{10ffff}' ",
+            "&& <(self::Letter)>::REPLACEMENT_CHARACTER == '\\u{fffd}' { 42 } else { 1 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("'\\u{10ffff}'", "0x10ffffu32");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::Semantic(_)));
+    }
+
+    #[test]
     fn const_helpers_use_module_integer_associated_values() {
         let source = concat!(
             "type Width = u16; ",
