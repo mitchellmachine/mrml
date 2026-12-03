@@ -1193,6 +1193,7 @@ pub enum ExpressionErrorKind {
     NestingLimitExceeded,
     InvalidExpressionTree,
     InvalidLoopBreakTarget,
+    InvalidLoopLabel,
     UnknownLoopLabel,
 }
 
@@ -3565,7 +3566,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             Some(token) if token.text == "loop" => {
                 self.loop_break_expression(token, None, depth + 1)
             }
-            Some(label) if label.kind == TokenKind::Lifetime => {
+            Some(label) if label.is_lifetime() => {
+                if label.lifetime_identifier().is_none() {
+                    return Err(self.error(ExpressionErrorKind::InvalidLoopLabel, Some(label)));
+                }
                 let colon = self.take()?;
                 if !colon.is_some_and(|token| token.kind == TokenKind::Colon) {
                     return Err(self.error(ExpressionErrorKind::ExpectedColon, colon));
@@ -5735,10 +5739,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         if !open.is_some_and(|token| token.kind == TokenKind::OpenBrace) {
             return Err(self.error(ExpressionErrorKind::ExpectedOpenBrace, open));
         }
-        if self
-            .peek()?
-            .is_some_and(|token| token.kind == TokenKind::Lifetime)
-        {
+        if self.peek()?.is_some_and(Token::is_lifetime) {
             return self.cross_nested_loop_break_expression(loop_token, label, depth + 1);
         }
         if self.peek()?.is_some_and(|token| token.text == "while") {
@@ -5874,9 +5875,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         if depth == MAX_EXPRESSION_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(outer_loop)));
         }
-        let inner_label = self
-            .take()?
-            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, self.lookahead))?;
+        let inner_label = self.take()?;
+        let inner_label = inner_label
+            .filter(|token| token.lifetime_identifier().is_some())
+            .ok_or_else(|| self.error(ExpressionErrorKind::InvalidLoopLabel, inner_label))?;
         let colon = self.take()?;
         if !colon.is_some_and(|token| token.kind == TokenKind::Colon) {
             return Err(self.error(ExpressionErrorKind::ExpectedColon, colon));
@@ -6191,16 +6193,16 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         current: Option<Token<'source>>,
         enclosing: Option<Token<'source>>,
     ) -> Result<ValueLoopControlTarget, ExpressionError> {
-        let Some(actual) = self
-            .peek()?
-            .filter(|token| token.kind == TokenKind::Lifetime)
-        else {
+        let Some(actual) = self.peek()?.filter(|token| token.is_lifetime()) else {
             return Ok(ValueLoopControlTarget::Current);
         };
         self.take()?;
-        if current.is_some_and(|expected| expected.text == actual.text) {
+        let name = actual
+            .lifetime_identifier()
+            .ok_or_else(|| self.error(ExpressionErrorKind::InvalidLoopLabel, Some(actual)))?;
+        if current.and_then(Token::lifetime_identifier) == Some(name) {
             Ok(ValueLoopControlTarget::Current)
-        } else if enclosing.is_some_and(|expected| expected.text == actual.text) {
+        } else if enclosing.and_then(Token::lifetime_identifier) == Some(name) {
             Ok(ValueLoopControlTarget::Enclosing)
         } else {
             Err(self.error(ExpressionErrorKind::UnknownLoopLabel, Some(actual)))
