@@ -4,6 +4,20 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 unsafe extern "system" {
+    fn GetProcessTimes(
+        process: *mut c_void,
+        creation: *mut u64,
+        exit: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: *mut c_void, pid: *mut u32) -> i32;
+    fn QueryFullProcessImageNameW(
+        process: *mut c_void,
+        flags: u32,
+        path: *mut u16,
+        len: *mut u32,
+    ) -> i32;
     fn VirtualAlloc(address: *mut c_void, size: usize, typ: u32, protect: u32) -> *mut c_void;
     fn VirtualFree(address: *mut c_void, size: usize, typ: u32) -> i32;
     fn VirtualLock(address: *mut c_void, size: usize) -> i32;
@@ -14,6 +28,8 @@ unsafe extern "system" {
 
 /// Separate committed pages. A failed lock never exposes a usable buffer.
 pub struct LockedPages<const N: usize>(NonNull<[u8; N]>);
+// SAFETY: The mapping is process-wide, uniquely owned, and has no thread-affine operations.
+unsafe impl<const N: usize> Send for LockedPages<N> {}
 impl<const N: usize> LockedPages<N> {
     pub fn new() -> Option<Self> {
         if N == 0 {
@@ -198,4 +214,245 @@ pub fn submit_git_key_notice(post_quantum: bool) -> bool {
             0,
         ) != 0
     }
+}
+
+/// Resolve the connected local pipe server against a retained process and the current logon.
+pub fn approved_git_pipe_image(
+    pipe: usize,
+    pid: u32,
+    path: &mut [u16],
+    pinned_at: u64,
+) -> Option<usize> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: OpenProcess validates the supplied PID and returns an owned query-only handle.
+    let raw = unsafe { OpenProcess(0x1000, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    let process = Handle(raw);
+    let (mut created, mut ended, mut kernel, mut user) = (0, 0, 0, 0);
+    // SAFETY: Each output owns eight aligned writable bytes, matching one FILETIME.
+    if unsafe { GetProcessTimes(process.0, &mut created, &mut ended, &mut kernel, &mut user) } == 0
+        || created <= pinned_at
+        || ended != 0
+    {
+        return None;
+    }
+    let mut actual = 0;
+    // SAFETY: The kernel validates the opaque handle and actual is writable for one DWORD.
+    if unsafe { GetNamedPipeServerProcessId(pipe as *mut c_void, &mut actual) } == 0
+        || actual != pid
+        || !same_logon_child(pid)
+    {
+        return None;
+    }
+    let mut len = u32::try_from(path.len()).ok()?;
+    // SAFETY: The process handle stays retained and the buffer contains len writable UTF-16 units.
+    if unsafe { QueryFullProcessImageNameW(process.0, 0, path.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    Some(len as usize)
+}
+
+// Only the broker can request these fixed-size fixture seed envelopes. No client
+// command accepts an envelope, a password, or a request to retrieve seed bytes.
+#[repr(C)]
+struct Blob {
+    size: u32,
+    data: *mut u8,
+}
+#[repr(C)]
+struct Credential {
+    flags: u32,
+    kind: u32,
+    target: *mut u16,
+    comment: *mut u16,
+    last_written: [u32; 2],
+    size: u32,
+    data: *mut u8,
+    persist: u32,
+    attributes: u32,
+    attribute_array: *mut c_void,
+    alias: *mut u16,
+    user: *mut u16,
+}
+type Protect = unsafe extern "system" fn(
+    *const Blob,
+    *const u16,
+    *const Blob,
+    *mut c_void,
+    *mut c_void,
+    u32,
+    *mut Blob,
+) -> i32;
+type Unprotect = unsafe extern "system" fn(
+    *const Blob,
+    *mut *mut u16,
+    *const Blob,
+    *mut c_void,
+    *mut c_void,
+    u32,
+    *mut Blob,
+) -> i32;
+type Store = unsafe extern "system" fn(*const Credential, u32) -> i32;
+type Load = unsafe extern "system" fn(*const u16, u32, u32, *mut *mut Credential) -> i32;
+type Release = unsafe extern "system" fn(*mut c_void);
+type Delete = unsafe extern "system" fn(*const u16, u32, u32) -> i32;
+unsafe extern "system" {
+    fn LocalFree(p: *mut c_void) -> *mut c_void;
+}
+
+macro_rules! fixture_api {
+    ($module:expr, $name:expr, $ty:ty) => {{
+        // SAFETY: The module is retained throughout the operation and the name is NUL terminated.
+        let p = unsafe { GetProcAddress($module.0, $name.as_ptr()) };
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: Each call names the exact declared ABI of the Windows system export.
+        unsafe { core::mem::transmute::<*mut c_void, $ty>(p) }
+    }};
+}
+fn target_name(id: &str) -> Option<[u16; 96]> {
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return None;
+    }
+    let mut name = [0; 96];
+    for (out, byte) in name
+        .iter_mut()
+        .zip(b"MRML/Git/Disposable/v1/".iter().copied().chain(id.bytes()))
+    {
+        *out = byte as u16;
+    }
+    Some(name)
+}
+fn blob(bytes: &[u8]) -> Blob {
+    Blob {
+        size: bytes.len() as u32,
+        data: bytes.as_ptr().cast_mut(),
+    }
+}
+
+/// Store only DPAPI ciphertext in a fresh, session-persistent disposable credential.
+pub fn seal_git_fixture(id: &str, seeds: &LockedPages<64>, factor: &LockedPages<32>) -> Option<()> {
+    let mut name = target_name(id)?;
+    let crypto = Module::system(c"crypt32.dll")?;
+    let adv = Module::system(c"advapi32.dll")?;
+    let protect = fixture_api!(crypto, c"CryptProtectData", Protect);
+    let write = fixture_api!(adv, c"CredWriteW", Store);
+    let mut out = Blob {
+        size: 0,
+        data: core::ptr::null_mut(),
+    };
+    // SAFETY: All input buffers remain live and output points to a writable DATA_BLOB.
+    if unsafe {
+        protect(
+            &blob(seeds.bytes()),
+            core::ptr::null(),
+            &blob(factor.bytes()),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            1,
+            &mut out,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let null = core::ptr::null_mut();
+    let cred = Credential {
+        flags: 0,
+        kind: 1,
+        target: name.as_mut_ptr(),
+        comment: null,
+        last_written: [0; 2],
+        size: out.size,
+        data: out.data,
+        persist: 1,
+        attributes: 0,
+        attribute_array: core::ptr::null_mut(),
+        alias: null,
+        user: null,
+    };
+    // SAFETY: CredWrite copies a live generic credential structure and the ciphertext before returning.
+    let ok = unsafe { write(&cred, 0) } != 0;
+    // SAFETY: CryptProtectData allocated this output with LocalAlloc.
+    unsafe { LocalFree(out.data.cast()) };
+    ok.then_some(())
+}
+
+/// Unseal one existing disposable identity into caller-owned locked pages.
+pub fn unlock_git_fixture(
+    id: &str,
+    factor: &LockedPages<32>,
+    seeds: &mut LockedPages<64>,
+) -> Option<()> {
+    let name = target_name(id)?;
+    let crypto = Module::system(c"crypt32.dll")?;
+    let adv = Module::system(c"advapi32.dll")?;
+    let load = fixture_api!(adv, c"CredReadW", Load);
+    let free = fixture_api!(adv, c"CredFree", Release);
+    let open = fixture_api!(crypto, c"CryptUnprotectData", Unprotect);
+    let mut cred = core::ptr::null_mut();
+    // SAFETY: The target is terminated and cred receives one credential allocation on success.
+    if unsafe { load(name.as_ptr(), 1, 0, &mut cred) } == 0 {
+        return None;
+    }
+    let mut out = Blob {
+        size: 0,
+        data: core::ptr::null_mut(),
+    };
+    // SAFETY: CredRead owns this validated input until CredFree and DPAPI owns its output.
+    let ok = unsafe {
+        let c = &*cred;
+        let bounded = c.size > 0 && c.size <= 2560 && !c.data.is_null();
+        let opened = bounded
+            && open(
+                &Blob {
+                    size: c.size,
+                    data: c.data,
+                },
+                core::ptr::null_mut(),
+                &blob(factor.bytes()),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                1,
+                &mut out,
+            ) != 0;
+        free(cred.cast());
+        opened
+    };
+    if !ok {
+        return None;
+    }
+    // SAFETY: DPAPI returns out.size initialized bytes in one owned allocation. Erase before freeing.
+    unsafe {
+        if out.size == 64 {
+            core::ptr::copy_nonoverlapping(out.data, seeds.bytes_mut().as_mut_ptr(), 64);
+        }
+        for i in 0..out.size as usize {
+            out.data.add(i).write_volatile(0);
+        }
+        LocalFree(out.data.cast());
+    }
+    (out.size == 64).then_some(())
+}
+pub fn forget_git_fixture(id: &str) -> Option<()> {
+    let name = target_name(id)?;
+    let adv = Module::system(c"advapi32.dll")?;
+    let delete = fixture_api!(adv, c"CredDeleteW", Delete);
+    // SAFETY: Only an exact validated, fixture-prefixed generic credential name can reach this call.
+    (unsafe { delete(name.as_ptr(), 1, 0) } != 0).then_some(())
+}
+
+/// Require a pipe before consuming a binary owner factor.
+pub fn is_git_owner_pipe(handle: usize) -> bool {
+    // SAFETY: GetFileType validates the opaque Windows handle and writes no caller memory.
+    unsafe { super::GetFileType(handle as *mut c_void) == 3 }
 }
