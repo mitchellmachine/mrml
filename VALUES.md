@@ -123,8 +123,12 @@ MRML, that means making accessibility a design requirement from the start.
 I hope his example guides MRML, and I ask for his intercession as the
 project grows.
 
-> “I am the way and the truth and the life. No one comes to the Father except
-> through me.” ([John 14:6](https://bible.usccb.org/bible/john/14))
+Bible quotations below use the Douay-Rheims translation (Challoner revision).
+The verse links open the corresponding chapters in the Vatican’s English Bible,
+which uses a different translation.
+
+> Jesus saith to him: I am the way, and the truth, and the life. No man
+> cometh to the Father, but by me. ([John 14:6](https://www.vatican.va/archive/ENG0839/_PXM.HTM))
 
 [The Catechism of the Catholic Church, §2113](https://www.vatican.va/content/catechism/en/part_three/section_two/chapter_one/article_1/iii_you_shall_have_no_other_gods_before_me.html)
 says, “Idolatry consists in divinizing what is not God.” It names power, the
@@ -133,16 +137,16 @@ the martyrs who refused to worship the Beast. For me, that teaching is a
 reminder that technology should serve people. No institution or tool should
 demand unquestioning trust.
 
-> “Be sober and vigilant. Your opponent the devil is prowling around like a
-> roaring lion looking for [someone] to devour.”
-> ([1 Peter 5:8](https://bible.usccb.org/bible/1peter/5))
+> Be sober and watch: because your adversary the devil, as a roaring lion,
+> goeth about seeking whom he may devour.
+> ([1 Peter 5:8](https://www.vatican.va/archive/ENG0839/_P125.HTM))
 
 **Put on the full Armor of God**
 
 > For our wrestling is not against flesh and blood; but against principalities
 > and powers, against the rulers of the world of this darkness, against the
 > spirits of wickedness in the high places.
-> ([Ephesians 6:12, Douay-Rheims](https://douayrheims.org/ephesians/6/))
+> ([Ephesians 6:12](https://www.vatican.va/archive/ENG0839/_P10D.HTM))
 
 Researchers have documented government use of commercial spyware such as
 [Pegasus](https://citizenlab.ca/research/new-pegasus-spyware-abuses-identified-in-mexico/)
@@ -165,25 +169,25 @@ Pegasus targeting members of journalist Jamal Khashoggi’s family before and
 after his murder. That finding does not establish what role, if any, Pegasus
 played in the killing. It does show how commercial surveillance can reach
 even the families of people facing repression. To me,
-[Babylon the Great in Revelation 18](https://bible.usccb.org/bible/revelation/18)
+[Babylon the Great in Revelation 18](https://www.vatican.va/archive/ENG0839/_P131.HTM)
 is a metaphor for the moral danger of profiting from power while looking
 past the people it harms.
 
-> “Come out of her, my people” ([Revelation 18:4, KJV](https://www.biblegateway.com/passage/?search=Revelation+18%3A4&version=KJV))
+> “Go out from her, my people” ([Revelation 18:4](https://www.vatican.va/archive/ENG0839/_P131.HTM))
 
-> “That henceforth we be no more children tossed to and fro and carried about
-> with every wind of doctrine, by the wickedness of men, by cunning craftiness
-> by which they lie in wait to deceive.”
-> ([Ephesians 4:14, Douay-Rheims](https://www.gutenberg.org/ebooks/8356))
+> That henceforth we be no more children tossed to and fro, and carried about
+> with every wind of doctrine by the wickedness of men, by cunning craftiness,
+> by which they lie in wait to deceive.
+> ([Ephesians 4:14](https://www.vatican.va/archive/ENG0839/_P10B.HTM))
 
 Have no fear. My faith calls me to courage and truth, even when fear makes
 silence easier. I take the warning in
-[Revelation 21:8](https://bible.usccb.org/bible/revelation/21) seriously.
+[Revelation 21:8](https://www.vatican.va/archive/ENG0839/_P134.HTM) seriously.
 
 [Gloria: Glory to God in the Highest](https://youtu.be/3PzfhHR7fG8)
 
-> “Now the Lord is the Spirit, and where the Spirit of the Lord is, there is
-> freedom.” ([2 Corinthians 3:17](https://bible.usccb.org/bible/2corinthians/3))
+> Now the Lord is a Spirit. And where the Spirit of the Lord is, there is
+> liberty. ([2 Corinthians 3:17](https://www.vatican.va/archive/ENG0839/_PZP.HTM))
 
 > **16** Sidrach, Misach, and Abdenago answered and said to king
 > Nabuchodonosor: We have no occasion to answer thee concerning this matter.
@@ -194,16 +198,16 @@ silence easier. I take the warning in
 > **18** But if he will not, be it known to thee, O king, that we will not
 > worship thy gods, nor adore the golden statue which thou hast set up.
 >
-> ([Daniel 3:16–18, Douay-Rheims](https://douayrheims.org/daniel/3/))
+> ([Daniel 3:16–18](https://www.vatican.va/archive/ENG0839/_PSO.HTM))
 
 I will not build a backdoor into MRML or use it to carry out a targeted
 attack against anyone. So help me God.
 
-I take [Revelation 21:8](https://bible.usccb.org/bible/revelation/21) as a
+I take [Revelation 21:8](https://www.vatican.va/archive/ENG0839/_P134.HTM) as a
 warning to be truthful. I will not bow to pressure to deceive or harm anyone.
 
 > And whosoever doth not carry his cross and come after me, cannot be my
-> disciple. ([Luke 14:27, Douay-Rheims](https://douayrheims.org/luke/14/))
+> disciple. ([Luke 14:27](https://www.vatican.va/archive/ENG0839/_PWX.HTM))
 
 **Moral conscience: Catechism of the Catholic Church, §§1795–1802**
 
@@ -216,6 +220,6 @@ warning to be truthful. I will not bow to pressure to deceive or harm anyone.
 > Who shew the work of the law written in their hearts, their conscience bearing
 > witness to them, and their thoughts between themselves accusing, or also
 > defending one another,
-> ([Romans 2:15, Douay-Rheims](https://douayrheims.org/romans/2/))
+> ([Romans 2:15](https://www.vatican.va/archive/ENG0839/_PYQ.HTM))
 
 Mitchell Renouf
