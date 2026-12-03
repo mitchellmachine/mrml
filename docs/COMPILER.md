@@ -674,9 +674,12 @@ element's alignment. Lengths use bounded closed integer arithmetic,
 integer casts, and primitive associated constants with a checked
 `usize` result.
 A represented enum can contain another supported enum by value or as the
-element of a fixed array, including through aliases. Layout resolution
-waits for dependent enum layouts regardless of declaration order and
-reports by-value cycles at the unresolved field. The layout checks field
+element of a fixed array, including through aliases. A struct stored by
+value can also contain those enums directly or in a fixed array.
+Layout resolution waits for dependent enums regardless of declaration order and
+reports by-value cycles at the unresolved field. Raw pointers and
+`'static` references can name represented enums or slices of them.
+A field can refer to the enum that contains it. The layout checks field
 placement and final size against the hosted x86-64 object-size limit.
 An integer representation puts its tag first in each variant. A C
 representation puts a tag before the aligned union of the variant payloads.
@@ -715,16 +718,26 @@ and result type. A type argument can name a local alias of a supported
 integer or Boolean type, or a zero-field struct, including imported names.
 Names resolve in the type namespace even when a value shares the spelling.
 Module initializers validate these type arguments in all branches.
+Module constant initializers and module-resolved array lengths can use
+`MIN`, `MAX`, and `BITS` through local integer aliases and imports,
+including `self::` and `crate::` paths. They can use `core::primitive`
+paths when the root resolves to external core, or absolute
+`::core::primitive` paths. Closed enum discriminants also accept the
+absolute paths. The same constants accept `<Type>::MIN`, `<Type>::MAX`,
+and `<Type>::BITS` paths with supported integer type names, including
+grouped or qualified names. `BITS` has type `u32`.
 Scalar module initializers can use the Rust prelude functions
 `size_of::<T>()` and `align_of::<T>()`. Module declarations and imports in
 the value namespace take precedence. Layout queries keep their `usize`
 type when used directly in comparisons inside integer constant conditions.
 Scalar const helpers use the same layout names in local initializers, scalar
 assignment operands, expression statements, tails, and straight-line explicit
-returns. Parameters and earlier local values can shadow functions. A new
-binding enters scope after its initializer. Assignment operands use the
-destination scalar type, with an independently typed integer count for a
-compound shift. Expression statements evaluate each expression before
+returns. Const helper expressions also resolve integer associated constants
+through module type paths. Parameters and earlier local values can shadow
+functions. A binding enters scope after its initializer. Assignment
+operands use the destination scalar type, with an independently typed
+integer count for a compound shift. Expression statements evaluate each
+expression before
 discarding its result. Layout queries can wait for later module constants
 that determine array lengths. Scalar branch types are checked before
 evaluation. Conditional returns and `else if`/`else` return chains resolve
