@@ -2,6 +2,7 @@
 
 use mrml_runtime::Text;
 
+mod allowed_signer;
 mod auth;
 mod channel;
 mod client;
@@ -10,6 +11,7 @@ mod protocol;
 mod session;
 mod signing;
 
+pub use allowed_signer::AllowedSigningKey;
 pub use auth::{
     RsaPrivateKey, RsaPublicKey, build_publickey_auth, encode_rsa_public_key, parse_rsa_public_key,
     sign_rsa_sha2_256, verify_rsa_sha2_256,
@@ -27,7 +29,7 @@ pub use protocol::{
     encode_plain_packet, negotiate, parse_identification,
 };
 pub use session::{KexAlgorithms, NegotiatedAlgorithms, build_kex_init, negotiate_kex_init};
-pub use signing::{sign_sshsig, verify_sshsig};
+pub use signing::{ed25519_git_public_line, sign_ed25519_git, sign_sshsig, verify_sshsig};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SshRemote {

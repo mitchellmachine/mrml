@@ -78,25 +78,20 @@ fn native_repository(repository: Option<&str>) -> Result<Repository> {
 }
 
 fn native_dashboard(repository: Option<&str>) -> Result<()> {
-    let repository = native_repository(repository)?;
-    let branch = repository
-        .current_branch()
-        .map_err(|error| anyhow!("{}", error))?
-        .unwrap_or_else(|| "detached HEAD".into());
-    let head = repository.head().map_err(|error| anyhow!("{}", error))?;
-    let changes = repository.changes().map_err(|error| anyhow!("{}", error))?;
+    let status = Repository::status_snapshot(repository.unwrap_or("."))
+        .map_err(|error| anyhow!("{}", error))?;
+    let branch = status.branch.unwrap_or_else(|| "detached HEAD".into());
+    let head = status.head;
+    let changes = status.changes;
     println!("{}", "MRML GIT · NATIVE STATUS".bright_cyan().bold());
-    println!("  {}   {}", "root".dimmed(), repository.worktree);
+    println!("  {}   {}", "root".dimmed(), status.worktree);
     println!("  {} {}", "branch".dimmed(), branch.magenta().bold());
     if let Some(id) = head {
         println!("  {}   {}", "head".dimmed(), id);
     } else {
         println!("  {}   no commits yet", "head".dimmed());
     }
-    if let Some((upstream, ahead, behind)) = repository
-        .upstream_status()
-        .map_err(|error| anyhow!("{}", error))?
-    {
+    if let Some((upstream, ahead, behind)) = status.upstream {
         println!(
             "  {} {}  {} ahead  {} behind",
             "track".dimmed(),
@@ -132,7 +127,8 @@ fn help() {
     for usage in [
         "[-C PATH] [status]",
         "[-C PATH] doctor",
-        "[-C PATH] init [path]",
+        "[-C PATH] verify-dual <revision> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
+        "[-C PATH] init [--object-format=sha1|--object-format=sha256] [path]",
         "[-C PATH] clone <url> [path]",
         "[-C PATH] log [count]",
         "[-C PATH] diff [--staged] [path]...",
@@ -555,15 +551,16 @@ fn repository_ssh_signing_key(repository: &Repository) -> Result<RsaPrivateKey> 
         .ok_or_else(|| anyhow!("development SSH signer is incomplete"))?;
     load_development_rsa_key(&path)
 }
-fn repository_ssh_verification_key(repository: &Repository) -> Result<mrml_ssh::RsaPublicKey> {
+fn repository_ssh_verification_key(repository: &Repository) -> Result<mrml_ssh::AllowedSigningKey> {
     require_experimental_ssh()?;
     let path = repository
         .config_value("gpg.ssh", "allowedSignersFile")
         .map_err(|error| anyhow!("{}", error))?
         .ok_or_else(|| anyhow!("signing verification requires an allowed signer file"))?;
+    let path = join_path(&repository.worktree, &path);
     let text = read_file_text_bounded(&path, 64 * 1024)
         .map_err(|_| anyhow!("cannot read allowed signer"))?;
-    parse_rsa_public_line(&text).map_err(|error| anyhow!("invalid allowed signer: {}", error))
+    mrml_ssh::AllowedSigningKey::parse(&text).map_err(|error| anyhow!("invalid allowed signer: {}", error))
 }
 
 fn repository_signature_format(repository: &Repository) -> Result<GitSignatureFormat> {
@@ -943,7 +940,9 @@ fn repository_verify_commit(repository: &Repository, id: mrml_git::ObjectId) -> 
         GitSignatureFormat::Ssh => {
             let key = repository_ssh_verification_key(repository)?;
             repository
-                .verify_commit_signature(id, &key)
+                .verify_commit_signature_with(id, GitSignatureFormat::Ssh, |payload, armor| {
+                    key.verify_git(payload, armor).map_err(|_| mrml_git::RepositoryError::Signing)
+                })
                 .map_err(|error| anyhow!("{}", error))?;
             Ok("SSH".into())
         }
@@ -971,7 +970,9 @@ fn repository_verify_tag(repository: &Repository, id: mrml_git::ObjectId) -> Res
         GitSignatureFormat::Ssh => {
             let key = repository_ssh_verification_key(repository)?;
             repository
-                .verify_tag_signature(id, &key)
+                .verify_tag_signature_with(id, GitSignatureFormat::Ssh, |payload, armor| {
+                    key.verify_git(payload, armor).map_err(|_| mrml_git::RepositoryError::Signing)
+                })
                 .map_err(|error| anyhow!("{}", error))?;
             Ok("SSH".into())
         }
@@ -1349,11 +1350,27 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        "init" if tail.len() <= 1 => {
-            checked_positionals(tail)?;
-            let path = tail.first().map(Text::as_str).or(repository).unwrap_or(".");
-            let initialized = Repository::init_with_format(path, ObjectFormat::Sha256)
-                .map_err(|error| anyhow!("{}", error))?;
+        "init" => {
+            let (format, paths) = match tail.split_first() {
+                Some((option, paths)) if option == "--object-format=sha1" => {
+                    (ObjectFormat::Sha1, paths)
+                }
+                Some((option, paths)) if option == "--object-format=sha256" => {
+                    (ObjectFormat::Sha256, paths)
+                }
+                _ => (ObjectFormat::Sha256, tail),
+            };
+            if paths.len() > 1 {
+                return Err(anyhow!("init accepts one directory"));
+            }
+            checked_positionals(paths)?;
+            let path = paths
+                .first()
+                .map(Text::as_str)
+                .or(repository)
+                .unwrap_or(".");
+            let initialized =
+                Repository::init_with_format(path, format).map_err(|error| anyhow!("{}", error))?;
             println!(
                 "Initialized empty MRML Git repository in {}",
                 initialized.git_dir
@@ -2036,6 +2053,22 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 format!("valid {} signature", format).green().bold(),
                 &id.to_hex()[..12]
             );
+            Ok(())
+        }
+        "verify-dual" if tail.len() == 3 => {
+            require_experimental_ssh()?;
+            checked_positionals(tail)?;
+            let repo = native_repository(repository)?;
+            let id = repo.resolve_revision(&tail[0]).map_err(|err| anyhow!("{}", err))?;
+            let allowed = read_file_text_bounded(&tail[1], 65536)
+                .map_err(|_| anyhow!("cannot read trusted SSH signer"))?;
+            let ssh = mrml_ssh::AllowedSigningKey::parse(&allowed)
+                .map_err(|_| anyhow!("invalid trusted SSH signer"))?;
+            let pq = read_file_bounded(&tail[2], mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
+                .map_err(|_| anyhow!("cannot read trusted ML-DSA public key"))?;
+            let pq = pq[..].try_into().map_err(|_| anyhow!("invalid ML-DSA public key length"))?;
+            repo.verify_dual_commit(id, &ssh, pq).map_err(|err| anyhow!("{}", err))?;
+            println!("valid Ed25519 and ML-DSA-65 signatures for commit {}", id);
             Ok(())
         }
         "verify-commit" if tail.len() == 1 => {
