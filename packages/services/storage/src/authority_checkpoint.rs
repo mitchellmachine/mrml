@@ -469,6 +469,7 @@ impl AuthorityCheckpointProofIssuer {
             || admission.handle_generation == 0
             || admission.epoch <= guard.accepted_epoch
             || admission.handle_generation <= guard.accepted_handle_generation
+            || !guard.accepts_root(admission.volume, admission.root_generation)
         {
             return Err(AuthorityCheckpointError::AuthenticationMismatch);
         }
@@ -722,6 +723,13 @@ impl AuthorityRecoveryGuard {
         self.accepted_root_generation
     }
 
+    fn accepts_root(&self, volume: VolumeId, generation: u64) -> bool {
+        generation != 0
+            && self.accepted_volume.is_none_or(|accepted| {
+                accepted == volume && generation >= self.accepted_root_generation
+            })
+    }
+
     pub fn recover<const N: usize>(
         &mut self,
         input: &[u8],
@@ -729,7 +737,6 @@ impl AuthorityRecoveryGuard {
     ) -> Result<RecoveredStorageAuthorities<N>, AuthorityCheckpointError> {
         let decoded = decode::<N>(input)?;
         if decoded.epoch == 0
-            || decoded.root_generation == 0
             || decoded.epoch <= self.accepted_epoch
             || decoded.handle_generation == 0
             || decoded.handle_generation <= self.accepted_handle_generation
@@ -738,11 +745,7 @@ impl AuthorityRecoveryGuard {
             || decoded.root_generation != proof.root_generation
             || decoded.handle_generation != proof.handle_generation
             || decoded.digest != proof.digest
-            || self
-                .accepted_volume
-                .is_some_and(|volume| volume != decoded.volume)
-            || (self.accepted_volume.is_some()
-                && decoded.root_generation < self.accepted_root_generation)
+            || !self.accepts_root(decoded.volume, decoded.root_generation)
         {
             return Err(AuthorityCheckpointError::AuthenticationMismatch);
         }
@@ -2095,6 +2098,42 @@ mod tests {
         };
         let mut issuer = AuthorityCheckpointProofIssuer::new(admission);
         let mut recovery_state = RecoveryStateBackend::new(8, 1);
+        let prior = recovery_state.state;
+        let reads_before = backend.reads;
+        for (accepted_volume, accepted_root_generation) in
+            [(VolumeId::new([0x42; 16]).unwrap(), 14), (volume(), 15)]
+        {
+            let bound = AuthenticatedAuthorityRecoveryState {
+                accepted_epoch: 8,
+                accepted_handle_generation: 1,
+                accepted_volume: Some(accepted_volume),
+                accepted_root_generation,
+            }
+            .encode();
+            recovery_state.state = bound;
+            assert!(matches!(
+                recover_stable_authorities_and_commit::<2, _, _, _, _>(
+                    stable.file(),
+                    &authority,
+                    file,
+                    principal(7),
+                    2,
+                    &mut issuer,
+                    &mut recovered_bytes,
+                    &mut backend,
+                    &mut recovery_state,
+                ),
+                Err(AuthorityRecoveryCommitFailure::BeforeCommit(
+                    AuthorityRecoveryCommitError::Storage(AuthorityStorageError::Checkpoint(
+                        AuthorityCheckpointError::AuthenticationMismatch
+                    ))
+                ))
+            ));
+            assert_eq!(backend.reads, reads_before);
+            assert_eq!(recovery_state.state, bound);
+        }
+        // A matching transaction below must still be able to consume this issuer.
+        recovery_state.state = prior;
         recovery_state.force_conflict = true;
         let pending = match recover_stable_authorities_and_commit::<2, _, _, _, _>(
             stable.file(),
