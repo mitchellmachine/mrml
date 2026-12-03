@@ -128,6 +128,9 @@ checks. Later local bindings can shadow earlier ones in the block.
 Ordinary `let` statements and supported inline const bindings accept
 parentheses around a single name, a `mut` binding, or a wildcard.
 Grouping preserves the binding's type, initialization, and scope.
+Supported loop statements and value-producing loops accept raw labels such as
+`'r#type`. Raw and ordinary spellings of the same valid label resolve to the
+same loop. Keyword label names require the raw spelling.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
 Imports from `core::primitive` bind supported primitive types in the type
@@ -181,9 +184,13 @@ aliases for the supported types, including `self::` and `crate::` paths,
 and supported `core::primitive` paths. This covers signature identity and
 layout queries for the function pointer. Parentheses can group a supported
 parameter or result type and its pointee without changing type identity.
-Trait checking supports objects of local traits. An
-explicit `'static` bound can precede or follow the principal, and the
-principal can be parenthesized. A trailing `+` is accepted. Pointer and
+Equivalent function pointer signatures share lifetime identity across renamed
+binders, raw lifetime spellings, and elision. A binder can use a raw keyword
+name such as `'r#type`. References treat `'r#static` as `'static`.
+Trait checking supports objects of local traits. An explicit `'static` bound
+can precede or follow the principal. The raw spelling `'r#static` has the same
+identity in either position. The principal can be parenthesized. A trailing
+`+` is accepted. Pointer and
 reference pointees with a top-level `+` require parentheses around the
 whole object type. A trait object can bind associated
 types declared by its principal or an unambiguous inherited trait with
@@ -246,8 +253,11 @@ or wildcard can be parenthesized in a method with a body. A concrete method may 
 requires a sized receiver at a call site. A method body that takes
 `self` by value requires a sized receiver. Abstract method
 declarations can name a by-value receiver without a `Sized` bound.
-Other method-specific where clauses remain pending. Borrowed receivers can use explicit or elided
-lifetimes. A method implementation may accept a receiver with an
+Other method-specific where clauses remain pending. Borrowed receivers can use
+explicit or elided lifetimes. Supported method lifetime binders, receiver and
+parameter types, results, and returned-local annotations resolve raw and
+ordinary lifetime spellings to the same name. References treat `'r#static` as
+`'static`. A method implementation may accept a receiver with an
 arbitrary lifetime when the declaration requires `'static`. Receiver
 kind and mutability, value parameter types, and result type must match
 after resolving the trait arguments, their defaults, and `Self`.
@@ -554,7 +564,14 @@ and visible imports are outside the current source subset.
 
 Supported functions, including `const fn`, accept `#[inline]`, `#[inline(always)]`,
 and `#[inline(never)]`. The parenthesized modes accept a trailing comma.
-The backend emits the same object bytes with these hints.
+Supported functions also accept the argument-free `#[cold]` optimization hint.
+The backend emits the same object bytes with these hints. MRML rejects
+`#[cold]` on other items, matching Oracle 5 with `unused_attributes` denied.
+Oracle 5's default warning for those placements announces a future error.
+Supported default and implemented trait methods accept the same hints and
+check each body under the trait-method rules. Applying a hint to a required
+signature without a body is rejected, as in Oracle 5 with `unused_attributes`
+denied.
 
 Function, constant, static, and parameter names use the reserved keyword
 check shared with value imports. Raw identifiers keep their normalized

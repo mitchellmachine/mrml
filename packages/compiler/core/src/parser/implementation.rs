@@ -1,3 +1,4 @@
+use crate::lexer::canonical_lifetime_name;
 use crate::{
     ExpressionError, ExpressionParser, ExpressionTree, LexError, Lexer, Span, Token, TokenKind,
 };
@@ -1789,8 +1790,10 @@ pub(crate) fn trait_object_type(text: &str) -> Option<TraitObjectType<'_>> {
     let text = ungrouped_type(text);
     let mut parser = Parser::new(text);
     parser.take_text("dyn").ok()??;
-    let lifetime_first = parser.take_text("'static").ok()?.is_some();
+    let lifetime_first =
+        parser.peek().ok()?.and_then(Token::reference_lifetime_name) == Some("static");
     if lifetime_first {
+        parser.take().ok()??;
         parser.take_text("+").ok()??;
     }
     let grouped = parser
@@ -1829,10 +1832,9 @@ pub(crate) fn trait_object_type(text: &str) -> Option<TraitObjectType<'_>> {
     }
     let separator_after_principal = parser.take_text("+").ok()?.is_some();
     if separator_after_principal && parser.peek().ok()?.is_some() {
-        if lifetime_first {
+        if lifetime_first || parser.take().ok()??.reference_lifetime_name() != Some("static") {
             return None;
         }
-        parser.take_text("'static").ok()??;
         parser.take_text("+").ok()?;
     }
     if parser.take().ok()?.is_some() {
@@ -1926,7 +1928,9 @@ pub(crate) struct ReferenceType<'source> {
 
 pub(crate) fn reference_type(text: &str) -> Option<ReferenceType<'_>> {
     let (reference, lifetime) = reference_type_parts(text)?;
-    if lifetime.is_some_and(|token| !matches!(token.text, "'static" | "'_")) {
+    if lifetime
+        .is_some_and(|token| !matches!(token.reference_lifetime_name(), Some("static" | "_")))
+    {
         return None;
     }
     Some(reference)
@@ -1949,7 +1953,7 @@ pub(crate) fn reference_type_parts(text: &str) -> Option<(ReferenceType<'_>, Opt
         return None;
     }
     let mut first = tokens.next_token().ok()??;
-    let lifetime = if first.kind == TokenKind::Lifetime {
+    let lifetime = if first.is_lifetime() {
         let lifetime = first;
         first = tokens.next_token().ok()??;
         Some(lifetime)
@@ -1963,7 +1967,8 @@ pub(crate) fn reference_type_parts(text: &str) -> Option<(ReferenceType<'_>, Opt
     Some((
         ReferenceType {
             pointee: text.get(first.span.start..)?,
-            has_static_lifetime: lifetime.is_some_and(|token| token.text == "'static"),
+            has_static_lifetime: lifetime.and_then(Token::reference_lifetime_name)
+                == Some("static"),
             mutable,
         },
         lifetime,
@@ -2124,16 +2129,16 @@ fn parse_function_pointer_operand<'source, OperandType>(
             }
             "&" if indirection.is_none() => {
                 token = tokens.next_token().ok()??;
-                let lifetime_name = if token.kind == TokenKind::Lifetime {
-                    let name = token.text;
+                let name = if token.is_lifetime() {
+                    let name = token.reference_lifetime_name()?;
                     token = tokens.next_token().ok()??;
                     Some(name)
                 } else {
                     None
                 };
-                let lifetime = match lifetime_name {
-                    Some("'static") => FunctionPointerLifetime::Static,
-                    Some("'_") | None => resolve_lifetime(None)?,
+                let lifetime = match name {
+                    Some("static") => FunctionPointerLifetime::Static,
+                    Some("_") | None => resolve_lifetime(None)?,
                     Some(name) => resolve_lifetime(Some(name))?,
                 };
                 let mutable = token.text == "mut";
@@ -2187,18 +2192,18 @@ fn function_pointer_lifetime_bindings<'source>(
         if lifetime.text == ">" {
             return Some(bindings);
         }
-        if lifetime.kind != TokenKind::Lifetime || matches!(lifetime.text, "'static" | "'_") {
-            return None;
-        }
+        let name = lifetime
+            .lifetime_identifier()
+            .filter(|name| *name != "static")?;
         if bindings[..count]
             .iter()
             .flatten()
-            .any(|binding| binding.name == lifetime.text)
+            .any(|binding| binding.name == name)
         {
             return None;
         }
         *bindings.get_mut(count)? = Some(FunctionPointerLifetimeBinding {
-            name: lifetime.text,
+            name,
             identity: None,
         });
         count += 1;
@@ -3623,6 +3628,9 @@ pub enum ParseErrorKind {
     InvalidInlineMode,
     InlineRequiresFunction,
     InlineOnNakedFunction,
+    InvalidColdHint,
+    ColdRequiresFunction,
+    OptimizationHintRequiresMethodBody,
     InvalidExportName,
     ExportNameRequiresFunction,
     ConflictingExportName,
@@ -3645,6 +3653,7 @@ pub enum ParseErrorKind {
     UnsupportedTraitPath,
     UnsupportedHigherRankedWherePredicate,
     UnsupportedAssociatedTypeBound,
+    InvalidLoopLabel,
     UnknownLoopLabel,
     UnexpectedClosingDelimiter,
     UnterminatedDelimiter,
@@ -3772,6 +3781,7 @@ struct ItemAttributes<'source> {
     export_abi: Option<FunctionAbi>,
     export_name: Option<Token<'source>>,
     inline_hint: Option<Token<'source>>,
+    cold_hint: Option<Token<'source>>,
     representation: Option<Token<'source>>,
     c_repr: bool,
     repr_rust: bool,
@@ -4302,18 +4312,25 @@ impl<'source> BodyParser<'source> {
         }))
     }
 
+    fn take_loop_label(&mut self) -> Result<Token<'source>, ParseError> {
+        let label = self.take()?;
+        label
+            .filter(|token| token.lifetime_identifier().is_some())
+            .ok_or_else(|| self.error(ParseErrorKind::InvalidLoopLabel, label))
+    }
+
     fn matching_loop_control_label(
         &mut self,
         loop_label: Option<&'source str>,
     ) -> Result<(), ParseError> {
-        let Some(label) = self
-            .peek()?
-            .filter(|token| token.kind == TokenKind::Lifetime)
-        else {
+        let Some(label) = self.peek()?.filter(|token| token.is_lifetime()) else {
             return Ok(());
         };
         self.take()?;
-        if loop_label != Some(label.text) {
+        let name = label
+            .lifetime_identifier()
+            .ok_or_else(|| self.error(ParseErrorKind::InvalidLoopLabel, Some(label)))?;
+        if loop_label.map(canonical_lifetime_name) != Some(name) {
             return Err(self.error(ParseErrorKind::UnknownLoopLabel, Some(label)));
         }
         Ok(())
@@ -4324,16 +4341,16 @@ impl<'source> BodyParser<'source> {
         inner_label: Option<&'source str>,
         outer_label: Option<&'source str>,
     ) -> Result<NestedLoopControlTarget, ParseError> {
-        let Some(label) = self
-            .peek()?
-            .filter(|token| token.kind == TokenKind::Lifetime)
-        else {
+        let Some(label) = self.peek()?.filter(|token| token.is_lifetime()) else {
             return Ok(NestedLoopControlTarget::Inner);
         };
         self.take()?;
-        if inner_label == Some(label.text) {
+        let name = label
+            .lifetime_identifier()
+            .ok_or_else(|| self.error(ParseErrorKind::InvalidLoopLabel, Some(label)))?;
+        if inner_label.map(canonical_lifetime_name) == Some(name) {
             Ok(NestedLoopControlTarget::Inner)
-        } else if outer_label == Some(label.text) {
+        } else if outer_label.map(canonical_lifetime_name) == Some(name) {
             Ok(NestedLoopControlTarget::Outer)
         } else {
             Err(self.error(ParseErrorKind::UnknownLoopLabel, Some(label)))
@@ -4912,12 +4929,12 @@ impl<'source> BodyParser<'source> {
         let tail = loop {
             self.parse_non_loop_statements(&mut body)?;
             let tail = self.peek()?;
-            let Some(header) = tail.filter(|token| {
-                matches!(token.text, "while" | "loop") || token.kind == TokenKind::Lifetime
-            }) else {
+            let Some(header) =
+                tail.filter(|token| matches!(token.text, "while" | "loop") || token.is_lifetime())
+            else {
                 break tail;
             };
-            if header.text == "loop" || header.kind == TokenKind::Lifetime {
+            if header.text == "loop" || header.is_lifetime() {
                 let tail_end = self.source.trim_end().len();
                 let candidate = &self.source[header.span.start..tail_end];
                 if ExpressionParser::<MAX_EXPRESSION_NODES>::new(candidate)
@@ -4933,13 +4950,8 @@ impl<'source> BodyParser<'source> {
                 }
             }
             let mut probe = self.clone();
-            let label = if probe
-                .peek()?
-                .is_some_and(|token| token.kind == TokenKind::Lifetime)
-            {
-                let label = probe.take()?.ok_or_else(|| {
-                    probe.error(ParseErrorKind::ExpectedIdentifier, probe.lookahead)
-                })?;
+            let label = if probe.peek()?.is_some_and(Token::is_lifetime) {
+                let label = probe.take_loop_label()?;
                 let colon = probe.take()?;
                 if !colon.is_some_and(|token| token.kind == TokenKind::Colon) {
                     return Err(probe.error(ParseErrorKind::ExpectedColon, colon));
@@ -4985,15 +4997,10 @@ impl<'source> BodyParser<'source> {
                     return Err(probe.error(ParseErrorKind::TooManyLoopOperations, next));
                 }
                 if next.is_some_and(|token| {
-                    matches!(token.text, "loop" | "while") || token.kind == TokenKind::Lifetime
+                    matches!(token.text, "loop" | "while") || token.is_lifetime()
                 }) {
-                    let inner_label = if probe
-                        .peek()?
-                        .is_some_and(|token| token.kind == TokenKind::Lifetime)
-                    {
-                        let label = probe.take()?.ok_or_else(|| {
-                            probe.error(ParseErrorKind::ExpectedIdentifier, probe.lookahead)
-                        })?;
+                    let inner_label = if probe.peek()?.is_some_and(Token::is_lifetime) {
+                        let label = probe.take_loop_label()?;
                         let colon = probe.take()?;
                         if !colon.is_some_and(|token| token.kind == TokenKind::Colon) {
                             return Err(probe.error(ParseErrorKind::ExpectedColon, colon));
@@ -6474,6 +6481,32 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    fn parse_optimization_hint(&mut self, name: Token<'source>) -> Result<bool, ParseError> {
+        match name.text {
+            "inline" => {
+                if self.take_text("(")?.is_some() {
+                    let mode = self.take()?;
+                    if !mode
+                        .and_then(Token::identifier)
+                        .is_some_and(|mode| matches!(mode.text, "always" | "never"))
+                    {
+                        return Err(self.error(ParseErrorKind::InvalidInlineMode, mode));
+                    }
+                    self.take_text(",")?;
+                    self.expect_kind(TokenKind::CloseParen, ParseErrorKind::InvalidInlineMode)?;
+                }
+            }
+            "cold" => {
+                let next = self.peek()?;
+                if !next.is_some_and(|token| token.kind == TokenKind::CloseBracket) {
+                    return Err(self.error(ParseErrorKind::InvalidColdHint, next));
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     fn item_attributes(&mut self) -> Result<ItemAttributes<'source>, ParseError> {
         let mut attributes = ItemAttributes::default();
         while self.take_text("#")?.is_some() {
@@ -6514,19 +6547,12 @@ impl<'source> Parser<'source> {
                 attributes.export_abi = Some(FunctionAbi::MrmlV1);
             } else if namespace.text == "repr" {
                 self.item_representation(namespace, &mut attributes)?;
-            } else if namespace.text == "inline" {
-                if self.take_text("(")?.is_some() {
-                    let mode = self.take()?;
-                    if !mode
-                        .and_then(Token::identifier)
-                        .is_some_and(|mode| matches!(mode.text, "always" | "never"))
-                    {
-                        return Err(self.error(ParseErrorKind::InvalidInlineMode, mode));
-                    }
-                    self.take_text(",")?;
-                    self.expect_kind(TokenKind::CloseParen, ParseErrorKind::InvalidInlineMode)?;
+            } else if self.parse_optimization_hint(namespace)? {
+                if namespace.text == "inline" {
+                    attributes.inline_hint = Some(namespace);
+                } else {
+                    attributes.cold_hint = Some(namespace);
                 }
-                attributes.inline_hint = Some(namespace);
             } else {
                 if namespace.text != "unsafe" {
                     return Err(
@@ -6973,7 +6999,10 @@ impl<'source> Parser<'source> {
         lifetime: Token<'source>,
         names: &[Option<&'source str>],
     ) -> Result<(), ParseError> {
-        if matches!(lifetime.text, "'static" | "'_") || names.contains(&Some(lifetime.text)) {
+        if lifetime
+            .reference_lifetime_name()
+            .is_some_and(|name| matches!(name, "static" | "_") || names.contains(&Some(name)))
+        {
             return Ok(());
         }
         Err(self.error(ParseErrorKind::UnknownMethodLifetime, Some(lifetime)))
@@ -7012,7 +7041,7 @@ impl<'source> Parser<'source> {
         let mut lexer = Lexer::new(ty.text);
         let mut nested = false;
         while let Ok(Some(token)) = lexer.next_token() {
-            if token.kind == TokenKind::Lifetime || matches!(token.text, "&" | "&&") {
+            if token.is_lifetime() || matches!(token.text, "&" | "&&") {
                 nested = true;
                 break;
             }
@@ -7516,10 +7545,7 @@ impl<'source> Parser<'source> {
                     let token = self.peek()?;
                     return Err(self.error(ParseErrorKind::TooManyGenericArguments, token));
                 }
-                if self
-                    .peek()?
-                    .is_some_and(|token| token.kind == TokenKind::Lifetime)
-                {
+                if self.peek()?.is_some_and(Token::is_lifetime) {
                     let lifetime = self.take()?.unwrap();
                     if generic_parameter_count != 0 {
                         return Err(self.error(
@@ -7527,21 +7553,22 @@ impl<'source> Parser<'source> {
                             Some(lifetime),
                         ));
                     }
-                    if matches!(lifetime.text, "'static" | "'_") {
+                    let Some(name) = lifetime
+                        .lifetime_identifier()
+                        .filter(|name| *name != "static")
+                    else {
                         return Err(self.error(
                             ParseErrorKind::InvalidMethodLifetimeParameter,
                             Some(lifetime),
                         ));
-                    }
-                    if lifetime_parameters[..lifetime_parameter_count]
-                        .contains(&Some(lifetime.text))
-                    {
+                    };
+                    if lifetime_parameters[..lifetime_parameter_count].contains(&Some(name)) {
                         return Err(self.error(
                             ParseErrorKind::DuplicateMethodGenericParameter,
                             Some(lifetime),
                         ));
                     }
-                    lifetime_parameters[lifetime_parameter_count] = Some(lifetime.text);
+                    lifetime_parameters[lifetime_parameter_count] = Some(name);
                     lifetime_parameter_count += 1;
                 } else {
                     let parameter = self.named_identifier()?;
@@ -7575,10 +7602,7 @@ impl<'source> Parser<'source> {
         let mut receiver_lifetime = None;
         let lifetime_names = &lifetime_parameters[..lifetime_parameter_count];
         if borrowed {
-            if self
-                .peek()?
-                .is_some_and(|token| token.kind == TokenKind::Lifetime)
-            {
+            if self.peek()?.is_some_and(Token::is_lifetime) {
                 let lifetime = self.take()?.unwrap();
                 self.check_method_lifetime(lifetime, lifetime_names)?;
                 receiver_lifetime = Some(lifetime.text);
@@ -7830,7 +7854,31 @@ impl<'source> Parser<'source> {
         parameters: &[Option<&'source str>],
         requires_body: bool,
     ) -> Result<(), ParseError> {
+        let mut hint = None;
+        while self.take_text("#")?.is_some() {
+            self.expect_kind(
+                TokenKind::OpenBracket,
+                ParseErrorKind::ExpectedAttributeDelimiter,
+            )?;
+            let name = self.identifier()?;
+            if !self.parse_optimization_hint(name)? {
+                return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(name)));
+            }
+            hint.get_or_insert(name);
+            self.expect_kind(
+                TokenKind::CloseBracket,
+                ParseErrorKind::ExpectedAttributeDelimiter,
+            )?;
+        }
+        let keyword = self.take()?;
+        if !keyword.is_some_and(|token| token.text == "fn") {
+            return Err(self.error(ParseErrorKind::OptimizationHintRequiresMethodBody, hint));
+        }
+
         let method = self.trait_method_signature(parameters)?;
+        if method.body.is_none() && hint.is_some() {
+            return Err(self.error(ParseErrorKind::OptimizationHintRequiresMethodBody, hint));
+        }
         let error = |kind| ParseError {
             kind,
             span: method.name_span,
@@ -8009,7 +8057,10 @@ impl<'source> Parser<'source> {
             {
                 break self.take()?.unwrap();
             }
-            if self.take_text("fn")?.is_some() {
+            if self
+                .peek()?
+                .is_some_and(|token| token.text == "fn" || token.kind == TokenKind::Pound)
+            {
                 self.trait_method_item(
                     &mut methods,
                     &mut method_count,
@@ -8195,7 +8246,10 @@ impl<'source> Parser<'source> {
             {
                 break self.take()?.unwrap();
             }
-            if self.take_text("fn")?.is_some() {
+            if self
+                .peek()?
+                .is_some_and(|token| token.text == "fn" || token.kind == TokenKind::Pound)
+            {
                 self.trait_method_item(
                     &mut methods,
                     &mut method_count,
@@ -9083,6 +9137,7 @@ impl<'source> Parser<'source> {
                 export_abi,
                 export_name,
                 inline_hint,
+                cold_hint,
                 representation,
                 c_repr,
                 repr_rust,
@@ -9116,12 +9171,15 @@ impl<'source> Parser<'source> {
                     return Err(self.error(error, Some(representation)));
                 }
             }
-            if let Some(hint) = inline_hint
+            let function_hint = inline_hint
+                .map(|hint| (hint, ParseErrorKind::InlineRequiresFunction))
+                .or_else(|| cold_hint.map(|hint| (hint, ParseErrorKind::ColdRequiresFunction)));
+            if let Some((hint, error)) = function_hint
                 && keyword.is_some_and(|token| {
                     !matches!(token.text, "fn" | "const" | "extern" | "unsafe")
                 })
             {
-                return Err(self.error(ParseErrorKind::InlineRequiresFunction, Some(hint)));
+                return Err(self.error(error, Some(hint)));
             }
             if let Some(name) = export_name
                 && keyword.is_some_and(|token| {
@@ -9266,10 +9324,8 @@ impl<'source> Parser<'source> {
                         }
                     }
                     _ if !no_mangle && !naked => {
-                        if let Some(hint) = inline_hint {
-                            return Err(
-                                self.error(ParseErrorKind::InlineRequiresFunction, Some(hint))
-                            );
+                        if let Some((hint, error)) = function_hint {
+                            return Err(self.error(error, Some(hint)));
                         }
                         Item::Const(self.const_item(public)?)
                     }

@@ -1,3 +1,4 @@
+use crate::lexer::canonical_lifetime_name;
 use crate::parser::{
     FunctionPointerBuiltinType, FunctionPointerOperand, FunctionPointerOperandType,
     MAX_TRAIT_METHOD_PARAMETERS, ScalarFunctionPointerSignature, SizedMarkerPath,
@@ -3176,8 +3177,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
                     }),
                 ) => {
                     expected_mutable == actual_mutable
-                        && (expected_lifetime == Some("'static")
-                            || actual_lifetime != Some("'static"))
+                        && (expected_lifetime.map(canonical_lifetime_name) == Some("static")
+                            || actual_lifetime.map(canonical_lifetime_name) != Some("static"))
                 }
                 (expected, actual) => expected == actual,
             };
@@ -3301,14 +3302,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
         let mut inputs = 0;
         if matches!(
             method.receiver,
-            Some(TraitMethodReceiver::Borrowed { lifetime: Some(lifetime), .. }) if lifetime == name
+            Some(TraitMethodReceiver::Borrowed { lifetime: Some(lifetime), .. })
+                if canonical_lifetime_name(lifetime) == name
         ) {
             inputs |= METHOD_RECEIVER_LIFETIME_BIT;
         }
         for (index, input) in method.parameter_types().iter().enumerate() {
             if let Some((_, Some(lifetime))) =
                 input.as_ref().and_then(|ty| reference_type_parts(ty.text))
-                && lifetime.text == name
+                && lifetime.reference_lifetime_name() == Some(name)
             {
                 inputs |= 1 << index;
             }
@@ -3345,11 +3347,11 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 _ => (false, None),
             };
             let named_result_lifetime = lifetime
-                .map(|token| token.text)
-                .filter(|name| *name != "'_")
-                .or(receiver_lifetime);
+                .and_then(|token| token.reference_lifetime_name())
+                .filter(|name| *name != "_")
+                .or(receiver_lifetime.map(canonical_lifetime_name));
             if let Some(lifetime) = named_result_lifetime {
-                reference.has_static_lifetime = lifetime == "'static";
+                reference.has_static_lifetime = lifetime == "static";
                 if !reference.has_static_lifetime {
                     lifetime_inputs = Self::named_method_lifetime_inputs(method, lifetime);
                     if lifetime_inputs == 0 {
@@ -3512,9 +3514,9 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 return Err(mismatch);
             };
             let (static_lifetime, lifetime_inputs, output_only_lifetime) =
-                match lifetime.map(|token| token.text) {
-                    None | Some("'_") => (static_lifetime, origin, None),
-                    Some("'static") => (true, 0, None),
+                match lifetime.and_then(|token| token.reference_lifetime_name()) {
+                    None | Some("_") => (static_lifetime, origin, None),
+                    Some("static") => (true, 0, None),
                     Some(name) => {
                         let inputs = Self::named_method_lifetime_inputs(method, name);
                         (false, inputs, (inputs == 0).then_some(name))
@@ -3681,7 +3683,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                         Self::check_method_borrowed_type(
                             ty,
                             mutable,
-                            lifetime == Some("'static"),
+                            lifetime.map(canonical_lifetime_name) == Some("static"),
                             type_of,
                         )
                     }

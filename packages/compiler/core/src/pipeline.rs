@@ -243,6 +243,13 @@ pub struct CompileError {
 impl CompileError {
     pub const fn message(&self) -> &'static str {
         match self.kind {
+            CompileErrorKind::Parse(ParseErrorKind::InvalidLoopLabel)
+            | CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidLoopLabel,
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidLoopLabel,
+            )) => "use a valid identifier or raw identifier for this loop label",
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedHigherRankedWherePredicate) => {
                 "higher-ranked where predicates are outside the supported source subset"
             }
@@ -326,6 +333,15 @@ impl CompileError {
             }
             CompileErrorKind::Parse(ParseErrorKind::InlineOnNakedFunction) => {
                 "`#[inline]` is incompatible with `#[unsafe(naked)]`"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidColdHint) => {
+                "use `#[cold]` without arguments"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ColdRequiresFunction) => {
+                "`#[cold]` requires a function declaration"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::OptimizationHintRequiresMethodBody) => {
+                "apply this optimization hint to a method with a body"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidExportName) => {
                 "expected `export_name = \"name\"` with a nonempty raw or unescaped string"
@@ -1281,6 +1297,106 @@ mod tests {
             for source in [BARE, MODES] {
                 let actual = compile(source, "answer", format).unwrap();
                 assert_eq!(actual.bytes(), expected.bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn trait_methods_resolve_raw_lifetime_names() {
+        let positive = [
+            concat!(
+                "trait Picker { fn pick<'r#type>(&self, value: &'r#type i32) -> &'r#type i32 ",
+                "{ let selected: &'r#type i32 = value; selected } }",
+            ),
+            "trait Picker { fn pick<'r#src>(&'src self) -> &'r#src Self { self } }",
+            "trait Picker { fn pick(&self, x: &'r#static i32) -> &'static i32 { x } }",
+        ];
+        let negative = [
+            concat!(
+                "trait Picker { fn pick<'a, 'r#a>(&self, value: &'a i32) ",
+                "-> &'a i32 { value } }",
+            ),
+            concat!(
+                "trait Picker { fn pick<'r#a, 'b>(&self, a: &'a i32, b: &'b i32) ",
+                "-> &'r#a i32 { b } }",
+            ),
+            "trait Picker { fn pick<'type>(&self, x: &'type i32) -> &'type i32 { x } }",
+        ];
+        let entry = "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            for body in positive {
+                let source = [body, " ", entry].concat();
+                assert!(compile(&source, "probe", format).is_ok(), "{source}");
+            }
+            for body in negative {
+                let source = [body, " ", entry].concat();
+                assert!(compile(&source, "probe", format).is_err(), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn optimization_hints_preserve_trait_method_checks() {
+        const PROBE: &str = concat!(
+            "struct Marker; ",
+            "trait Pick { #[inline(always)] fn choose(&self, value: i32) -> i32 { value } } ",
+            "impl Pick for Marker { #[cold] #[inline(never,)] ",
+            "fn choose(&self, value: i32) -> i32 { value } } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { 42 }",
+        );
+        let invalid = [
+            (
+                "trait Pick { #[inline] fn choose(&self) -> i32; }",
+                ParseErrorKind::OptimizationHintRequiresMethodBody,
+            ),
+            (
+                "trait Pick { #[cold] const ITEM: i32 = 42; }",
+                ParseErrorKind::OptimizationHintRequiresMethodBody,
+            ),
+            (
+                "trait Pick { #[cold()] fn choose(&self) {} }",
+                ParseErrorKind::InvalidColdHint,
+            ),
+        ];
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(PROBE, "probe", format).unwrap();
+            for (source, kind) in invalid {
+                let error = compile(source, "probe", format).unwrap_err();
+                assert_eq!(error.kind, CompileErrorKind::Parse(kind));
+            }
+        }
+    }
+
+    #[test]
+    fn cold_function_hint_preserves_object_bytes() {
+        const ORDINARY: &str = concat!(
+            "#[inline(never)] fn shift(value: i32) -> i32 { value + 1 } ",
+            "const fn initial() -> i32 { 41 } const INITIAL: i32 = initial(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { shift(INITIAL) }",
+        );
+        const COLD: &str = concat!(
+            "#[cold] #[inline(never)] fn shift(value: i32) -> i32 { value + 1 } ",
+            "#[cold] const fn initial() -> i32 { 41 } const INITIAL: i32 = initial(); ",
+            "#[cold] #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { shift(INITIAL) }",
+        );
+        let invalid = [
+            ("#[cold()] fn item() {}", ParseErrorKind::InvalidColdHint),
+            (
+                "#[cold] const VALUE: i32 = 7;",
+                ParseErrorKind::ColdRequiresFunction,
+            ),
+            (
+                "#[cold] struct Marker;",
+                ParseErrorKind::ColdRequiresFunction,
+            ),
+        ];
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let ordinary = compile(ORDINARY, "answer", format).unwrap();
+            let cold = compile(COLD, "answer", format).unwrap();
+            assert_eq!(ordinary.bytes(), cold.bytes());
+            for (source, kind) in invalid {
+                let error = compile(source, "answer", format).unwrap_err();
+                assert_eq!(error.kind, CompileErrorKind::Parse(kind));
             }
         }
     }
@@ -2849,6 +2965,47 @@ mod tests {
         let invalid = source.replace("== 16", "== 16u16");
         let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
         assert!(matches!(error.kind, CompileErrorKind::Semantic(_)));
+    }
+
+    #[test]
+    fn raw_loop_labels_keep_identity_across_spelling() {
+        let positive = [
+            concat!(
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+                "'r#type: loop { break 'r#type 42 } }",
+            ),
+            concat!(
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+                "'label: loop { break 'r#label 42 } }",
+            ),
+            concat!(
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+                "let mut n: i32 = 0; 'r#count: while n < 42 { n += 1; ",
+                "if n < 42 { continue 'count; } break 'r#count; } n }",
+            ),
+        ];
+        let negative = [
+            concat!(
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+                "'label: loop { break 'r#other 42 } }",
+            ),
+            concat!(
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+                "'type: loop { break 'type 42 } }",
+            ),
+            concat!(
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+                "'r#_: loop { break 'r#_ 42 } }",
+            ),
+        ];
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            for source in positive {
+                assert!(compile(source, "answer", format).is_ok(), "{source}");
+            }
+            for source in negative {
+                assert!(compile(source, "answer", format).is_err(), "{source}");
+            }
+        }
     }
 
     #[test]
@@ -4547,6 +4704,76 @@ mod tests {
             let mismatch = source.replace("where extern \"C-unwind\"", &["where ", abi].concat());
             let error = compile(&mismatch, "answer", ObjectFormat::Elf64).unwrap_err();
             assert!(matches!(error.kind, CompileErrorKind::TraitObligation(_)));
+        }
+    }
+
+    #[test]
+    fn trait_objects_resolve_raw_static_bounds() {
+        let positive = [
+            concat!(
+                "trait Payload<T> {} trait Group {} ",
+                "impl Group for dyn 'r#static + Payload<u32> {} ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 ",
+                "where (dyn Payload<u32> + 'static): Group { 42 }",
+            ),
+            concat!(
+                "trait Payload {} trait Group {} ",
+                "impl Group for dyn Payload + 'r#static {} ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 ",
+                "where (dyn Payload): Group { 42 }",
+            ),
+        ];
+        let invalid_bounds = [
+            "dyn 'r#static + Payload + 'static",
+            "dyn Payload + 'r#not_declared",
+        ];
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            for source in positive {
+                assert!(compile(source, "probe", format).is_ok(), "{source}");
+            }
+            for bound in invalid_bounds {
+                let source = [
+                    "trait Payload {} trait Group {} impl Group for ",
+                    bound,
+                    " {} #[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { 42 }",
+                ]
+                .concat();
+                assert!(compile(&source, "probe", format).is_err(), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn function_pointer_traits_resolve_raw_lifetime_identifiers() {
+        const ALIAS: &str = concat!(
+            "type Transform = for<'r#type> fn(&'r#type i32) -> &'r#type i32; ",
+            "const WIDTH: usize = core::mem::size_of::<Transform>(); ",
+            "trait Case {} impl Case for Transform {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where (for<'arg> fn(&'r#arg i32) -> &'arg i32): Case { WIDTH as i32 + 34 }",
+        );
+        const STATIC: &str = concat!(
+            "trait Case {} impl Case for fn(&'r#static i32) -> &'static i32 {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "where (fn(&'static i32) -> &'r#static i32): Case { 42 }",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            compile(ALIAS, "answer", format).unwrap();
+            compile(STATIC, "answer", format).unwrap();
+            for pointer in [
+                "for<'word, 'r#word> fn(&'word i32)",
+                "for<'word> fn(&'r#unknown i32)",
+                "for<'r#static> fn(&'static i32)",
+                "for<'type> fn(&'type i32)",
+            ] {
+                let source = [
+                    "trait Case {} impl Case for ",
+                    pointer,
+                    " {} #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+                ]
+                .concat();
+                assert!(compile(&source, "answer", format).is_err(), "{source}");
+            }
         }
     }
 
