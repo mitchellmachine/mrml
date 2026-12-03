@@ -253,6 +253,176 @@ fn verify_mrml(tail: &[Text]) -> Result<()> {
     }
 }
 
+fn migration_command(args: &[Text]) -> Result<()> {
+    use mrml_git::migration::Plan;
+    use mrml_runtime::{
+        canonical_path, create_new_directory, parent_path, path_exists, rename_file, write_new_file,
+    };
+    let mode = args.first().map(Text::as_str);
+    if !matches!(
+        (mode, args.len()),
+        (Some("plan"), 4) | (Some("fixture"), 8) | (Some("verify"), 5) | (Some("verify-log"), 9)
+    ) {
+        return Err(anyhow!(
+            "expected migrate-sha256 plan SOURCE SSH PQ | fixture SOURCE NEW_BUNDLE MAP SIGNATURE ATTESTOR SSH PQ | verify BUNDLE ATTESTOR SSH PQ | verify-log BUNDLE ATTESTOR BASE TIP MAIL LOG_KEY SSH PQ"
+        ));
+    }
+    checked_positionals(&args[1..])?;
+    let ssh = mrml_ssh::AllowedSigningKey::parse(
+        &read_file_text_bounded(&args[args.len() - 2], 65536)
+            .map_err(|_| anyhow!("missing SSH pin"))?,
+    )
+    .map_err(|_| anyhow!("invalid SSH pin"))?;
+    let pq = read_file_bounded(
+        &args[args.len() - 1],
+        mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES,
+    )
+    .map_err(|_| anyhow!("missing ML-DSA pin"))?;
+    let pq = pq[..]
+        .try_into()
+        .map_err(|_| anyhow!("invalid ML-DSA pin"))?;
+    let open = |path: &str| -> Result<Repository> {
+        let repo = Repository::discover(path).map_err(|e| anyhow!("{}", e))?;
+        if canonical_path(path).map_err(|_| anyhow!("missing exact repository"))? != repo.worktree {
+            return Err(anyhow!("exact repository root required"));
+        }
+        Ok(repo)
+    };
+    let verify = matches!(mode, Some("verify" | "verify-log"));
+    let published = join_path(&args[1], "verified");
+    let source = if verify {
+        join_path(&published, "original")
+    } else {
+        args[1].clone()
+    };
+    let repo = open(&source)?;
+    let plan = Plan::read(&repo, &ssh, pq).map_err(|e| anyhow!("{}", e))?;
+    let manifest = plan.manifest().map_err(|e| anyhow!("{}", e))?;
+    if mode == Some("plan") {
+        println!("{}", manifest.trim_end_matches('\n'));
+        return Ok(());
+    }
+    let (map, sig, key) = if verify {
+        (
+            join_path(&published, "mapping"),
+            join_path(&published, "signature"),
+            &args[2],
+        )
+    } else {
+        (args[3].clone(), args[4].clone(), &args[5])
+    };
+    let supplied =
+        read_file_bounded(&map, 2 * 1024 * 1024).map_err(|_| anyhow!("missing bounded mapping"))?;
+    if supplied[..] != *manifest.as_bytes() {
+        return Err(anyhow!("mapping differs from complete recomputed graph"));
+    }
+    let raw = read_file_bounded(key, 32)
+        .map_err(|_| anyhow!("missing independent migration attestor pin"))?;
+    if matches!(&ssh,mrml_ssh::AllowedSigningKey::Ed25519(original) if original[..]==raw[..]) {
+        return Err(anyhow!(
+            "migration attestor must be separate from original signer"
+        ));
+    }
+    let signature =
+        read_file_bounded(&sig, 64).map_err(|_| anyhow!("missing migration attestation"))?;
+    if !mrml_crypto::ed25519_verify(
+        raw[..]
+            .try_into()
+            .map_err(|_| anyhow!("invalid attestor key"))?,
+        manifest.as_bytes(),
+        signature[..]
+            .try_into()
+            .map_err(|_| anyhow!("invalid attestation encoding"))?,
+    ) {
+        return Err(anyhow!("migration attestation invalid"));
+    }
+    if verify {
+        plan.check_target(&open(&join_path(&published, "converted"))?)
+            .map_err(|e| anyhow!("{}", e))?;
+    } else {
+        let dest = &args[2];
+        let parent =
+            parent_path(dest).ok_or_else(|| anyhow!("explicit destination parent required"))?;
+        let parent = canonical_path(parent)
+            .map_err(|_| anyhow!("existing owner-controlled parent required"))?;
+        let leaf = dest.rsplit(['/', '\\']).next().unwrap_or("");
+        if !mrml_runtime::path_is_absolute(dest)
+            || leaf.is_empty()
+            || !leaf
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
+            || path_exists(dest)
+            || !matches!(
+                Repository::discover(&parent),
+                Err(mrml_git::RepositoryError::NotRepository)
+            )
+        {
+            return Err(anyhow!(
+                "new absolute destination outside a repository required"
+            ));
+        }
+        let dest = join_path(&parent, leaf);
+        create_new_directory(&dest).map_err(|_| anyhow!("destination reservation failed"))?;
+        let pending = join_path(&dest, "pending");
+        create_new_directory(&pending).map_err(|_| anyhow!("cannot reserve staging directory"))?;
+        let original = plan
+            .materialize(&join_path(&pending, "original"), true)
+            .map_err(|e| anyhow!("{}", e))?;
+        let target = plan
+            .materialize(&join_path(&pending, "converted"), false)
+            .map_err(|e| anyhow!("{}", e))?;
+        let check = Plan::read(&original, &ssh, pq).map_err(|e| anyhow!("{}", e))?;
+        if check.manifest().map_err(|e| anyhow!("{}", e))? != manifest {
+            return Err(anyhow!("original evidence archive mismatch"));
+        }
+        check.check_target(&target).map_err(|e| anyhow!("{}", e))?;
+        write_new_file(&join_path(&pending, "mapping"), manifest.as_bytes())
+            .and_then(|_| write_new_file(&join_path(&pending, "signature"), &signature))
+            .map_err(|_| anyhow!("cannot store signed mapping"))?;
+        drop(original);
+        drop(target);
+        rename_file(&pending, &join_path(&dest, "verified"))
+            .map_err(|_| anyhow!("bundle publication failed"))?;
+    }
+    if mode == Some("verify-log") {
+        let parse = |s: &str| {
+            mrml_git::ObjectId::parse(s).ok_or_else(|| anyhow!("exact original SHA-1 ID required"))
+        };
+        let tip = parse(&args[4])?;
+        let mail = read_file_text_bounded(&args[5], mrml_git::mailbox::LIMIT)
+            .map_err(|_| anyhow!("missing signed mailbox"))?;
+        let log = read_file_bounded(&args[6], mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
+            .map_err(|_| anyhow!("missing log key"))?;
+        let checked = mrml_git::mailbox::verify(
+            &mail,
+            parse(&args[3])?,
+            tip,
+            None,
+            &ssh,
+            pq,
+            log[..].try_into().map_err(|_| anyhow!("invalid log key"))?,
+        )
+        .map_err(|e| anyhow!("{}", e))?;
+        let notes = repo
+            .resolve_revision("refs/notes/mrml-ml-dsa-65-v1")
+            .map_err(|_| anyhow!("archive missing proof ref"))?;
+        checked
+            .mirror_prefix(&repo, [tip, notes], &ssh, pq)
+            .map_err(|(id, e)| anyhow!("{} {}", id, e))?;
+        for id in &checked.ids {
+            println!(
+                "original {} signatures and signed log verified; mapped unsigned {}",
+                id,
+                plan.rewritten_commit(*id).map_err(|e| anyhow!("{}", e))?
+            );
+        }
+    }
+    println!(
+        "verified fixture migration attestation and original archive; rewritten SHA-256 commits unsigned"
+    );
+    Ok(())
+}
+
 fn mailbox_command(command:&str, tail:&[Text], location:Option<&str>)->Result<()>{
     use mrml_git::mailbox;
     require_experimental_ssh()?;
@@ -2403,6 +2573,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             println!("dual commit {} notes {}", tips[0], tips[1]);
             Ok(())
         }
+        "migrate-sha256" => migration_command(tail),
         "verify-mrml" => verify_mrml(tail),
         "format-patch" | "am" | "verify-mailbox" => mailbox_command(cli.command.as_str(), tail, repository),
         "verify-dual" if tail.len() == 3 => {

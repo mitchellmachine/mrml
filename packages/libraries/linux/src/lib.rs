@@ -1247,8 +1247,18 @@ pub fn canonical_path<'a>(path: &CStr, output: &'a mut [u8; 4096]) -> Option<&'a
 }
 
 #[cfg(unix)]
+pub fn create_new_directory(path: &CStr) -> bool {
+    mkdir_with_mode(path,0o700)
+}
+
+#[cfg(unix)]
+fn mkdir_with_mode(path:&CStr,mode:u32)->bool {
+    (unsafe { mkdir(path.as_ptr(), mode) }) == 0
+}
+
+#[cfg(unix)]
 pub fn create_directory(path: &CStr) -> bool {
-    (unsafe { mkdir(path.as_ptr(), 0o777) }) == 0 || path_is_directory(path)
+    mkdir_with_mode(path,0o777) || path_is_directory(path)
 }
 
 #[cfg(unix)]

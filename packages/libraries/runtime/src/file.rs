@@ -585,6 +585,15 @@ pub fn canonical_path(path: &str) -> Result<Text, FileError> {
     }
 }
 
+/// Creates one directory, refusing an existing entry.
+pub fn create_new_directory(path: &str) -> Result<(), FileError> {
+    #[cfg(windows)]
+    let created=encode_windows_path(path).is_some_and(|p|mrml_windows::create_new_directory_wide(&p));
+    #[cfg(unix)]
+    let created=encode_unix_path(path).is_some_and(|p|core::ffi::CStr::from_bytes_with_nul(&p).is_ok_and(mrml_linux::create_new_directory));
+    created.then_some(()).ok_or(FileError::DirectoryFailed)
+}
+
 pub fn create_dir_all(path: &str) -> Result<(), FileError> {
     let path = path.trim_end_matches(['/', '\\']);
     if path.is_empty() || path == "/" || path.ends_with(':') || path_is_directory(path) {
