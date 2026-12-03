@@ -205,4 +205,17 @@ warning to be truthful. I will not bow to pressure to deceive or harm anyone.
 > And whosoever doth not carry his cross and come after me, cannot be my
 > disciple. ([Luke 14:27, Douay-Rheims](https://douayrheims.org/luke/14/))
 
+**Moral conscience: Catechism of the Catholic Church, §§1795–1802**
+
+> A human being must always obey the certain judgment of his conscience. (§1800)
+>
+> The Word of God is a light for our path. (§1802)
+
+[Read the full “In Brief” section, §§1795–1802](https://www.vatican.va/content/catechism/en/part_three/section_one/chapter_one/article_6/in_brief.html)
+
+> Who shew the work of the law written in their hearts, their conscience bearing
+> witness to them, and their thoughts between themselves accusing, or also
+> defending one another,
+> ([Romans 2:15, Douay-Rheims](https://douayrheims.org/romans/2/))
+
 Mitchell Renouf
