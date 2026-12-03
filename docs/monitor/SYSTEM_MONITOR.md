@@ -159,6 +159,12 @@ destructive actions bind an exact preview and owner policy or trusted consent.
 The monitor cannot patch executable pages, erase evidence, conceal a gap, or
 grant itself recommended authority.
 
+### Containment and accessible alerts
+
+For an owner-policy-confirmed integrity anomaly, the proposed containment action applies only to the exact affected service incarnation. Keep the service stopped or quarantined without automatic relaunch until an explicit owner-authorized recovery decision. An ordinary exit, approved restart, update, stale observation, or missing report does not by itself establish an integrity anomaly. Containment does not give the monitor remediation authority.
+
+Deliver the warning on an authenticated semantic surface for visual and assistive clients. An urgent tone can accompany it on owner-authorized output routes, respecting current volume and mute. A persistent warning must remain understandable without sound or flashing. Hosted publisher/receiver tests are not a live warning: the installed launcher must admit the presenter and bind it to the exact supervisor observation and output rights.
+
 ## Privacy, scoped anti-cheat, and remote claims
 
 A game or application may request owner-visible integrity over its own admitted
