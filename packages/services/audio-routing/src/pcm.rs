@@ -18,6 +18,15 @@ pub fn header(direction: Direction, sequence: u64) -> [u8; HEADER_BYTES] {
     bytes[2..].copy_from_slice(&sequence.to_le_bytes());
     bytes
 }
+/// Encode one output period for an already-bound receiver. The receiver checks
+/// the client, sequence, and current grant independently of these bytes.
+pub fn output_request(seq: u64, pcm: &Period) -> [u8; HEADER_BYTES + PERIOD_BYTES] {
+    let mut request = [0; HEADER_BYTES + PERIOD_BYTES];
+    request[..HEADER_BYTES].copy_from_slice(&header(Direction::Output, seq));
+    request[HEADER_BYTES..].copy_from_slice(pcm);
+    request
+}
+
 pub struct StreamPort {
     client: u64,
     stream: u64,
