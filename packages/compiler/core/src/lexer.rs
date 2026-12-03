@@ -10,6 +10,7 @@ pub enum TokenKind {
     RawIdentifier,
     ReservedKeyword,
     Lifetime,
+    RawLifetime,
     Integer,
     String,
     ByteString,
@@ -117,6 +118,33 @@ impl<'source> Token<'source> {
         self.identifier()
     }
 
+    pub(crate) fn is_lifetime(self) -> bool {
+        matches!(self.kind, TokenKind::Lifetime | TokenKind::RawLifetime)
+    }
+
+    pub(crate) fn lifetime_identifier(self) -> Option<&'source str> {
+        let name = canonical_lifetime_name(self.text);
+        match self.kind {
+            TokenKind::RawLifetime => Some(name),
+            TokenKind::Lifetime if name != "_" => Self {
+                kind: TokenKind::Identifier,
+                text: name,
+                span: self.span,
+            }
+            .value_identifier()
+            .map(|token| token.text),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn reference_lifetime_name(self) -> Option<&'source str> {
+        match (self.kind, self.text) {
+            (TokenKind::Lifetime, "'static") => Some("static"),
+            (TokenKind::Lifetime, "'_") => Some("_"),
+            _ => self.lifetime_identifier(),
+        }
+    }
+
     /// Reads the canonical decimal spelling of a tuple field, such as `0` or `12`.
     pub(crate) fn tuple_field_index(self) -> Option<usize> {
         if self.kind != TokenKind::Integer || (self.text.len() > 1 && self.text.starts_with('0')) {
@@ -126,6 +154,13 @@ impl<'source> Token<'source> {
     }
 }
 
+pub(crate) fn canonical_lifetime_name(spelling: &str) -> &str {
+    spelling
+        .strip_prefix("'r#")
+        .or_else(|| spelling.strip_prefix('\''))
+        .unwrap_or(spelling)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LexErrorKind {
     UnterminatedBlockComment,
@@ -133,6 +168,7 @@ pub enum LexErrorKind {
     UnterminatedString,
     RawStringDelimiterTooLong,
     InvalidRawIdentifier,
+    InvalidRawLifetime,
     UnexpectedByte,
 }
 
@@ -467,28 +503,46 @@ impl<'source> Lexer<'source> {
             }
             return Ok(Some(self.finish(start, TokenKind::Integer)));
         }
-        if byte == b'\''
-            && self
-                .bytes()
-                .get(start + 1)
-                .is_some_and(|value| value.is_ascii_alphabetic() || *value == b'_')
-            && self.bytes().get(start + 2) != Some(&b'\'')
-        {
-            self.position += 2;
-            while self
-                .bytes()
-                .get(self.position)
-                .is_some_and(|value| value.is_ascii_alphanumeric() || *value == b'_')
-            {
-                self.position += 1;
-            }
-            return Ok(Some(self.finish(start, TokenKind::Lifetime)));
-        }
         if byte == b'"' {
             return self.quoted(start, byte, TokenKind::String).map(Some);
         }
         if byte == b'\'' {
-            return self.quoted(start, byte, TokenKind::Character).map(Some);
+            let raw = self.bytes().get(start..start + 3) == Some(b"'r#");
+            let name_start = start + if raw { 3 } else { 1 };
+            let valid_start = self
+                .bytes()
+                .get(name_start)
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_');
+            if !raw && (!valid_start || self.bytes().get(name_start + 1) == Some(&b'\'')) {
+                return self.quoted(start, byte, TokenKind::Character).map(Some);
+            }
+            self.position = name_start;
+            if valid_start {
+                self.position += 1;
+                while self
+                    .bytes()
+                    .get(self.position)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                {
+                    self.position += 1;
+                }
+            }
+            let name = &self.source[name_start..self.position];
+            if raw && (!valid_start || matches!(name, "_" | "self" | "Self" | "super" | "crate")) {
+                return Err(LexError {
+                    kind: LexErrorKind::InvalidRawLifetime,
+                    span: Span {
+                        start,
+                        end: self.position,
+                    },
+                });
+            }
+            let kind = if raw {
+                TokenKind::RawLifetime
+            } else {
+                TokenKind::Lifetime
+            };
+            return Ok(Some(self.finish(start, kind)));
         }
 
         if matches!(self.bytes().get(start..start + 3), Some(b"<<=" | b">>=")) {
