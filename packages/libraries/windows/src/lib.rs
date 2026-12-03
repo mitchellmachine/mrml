@@ -1807,7 +1807,7 @@ unsafe impl Send for NativeFile {}
 
 #[cfg(windows)]
 impl NativeFile {
-    fn handle_disk_attributes(handle: *mut c_void) -> Option<u32> {
+    fn disk_information(handle: *mut c_void) -> Option<ByHandleFileInformation> {
         const FILE_TYPE_DISK: u32 = 1;
         let mut information = core::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
         if (unsafe { GetFileType(handle) }) != FILE_TYPE_DISK
@@ -1816,7 +1816,15 @@ impl NativeFile {
             return None;
         }
         // SAFETY: a successful call fills the complete information record.
-        Some(unsafe { information.assume_init() }.attributes)
+        Some(unsafe { information.assume_init() })
+    }
+
+    fn handle_disk_attributes(handle: *mut c_void) -> Option<u32> {
+        Self::disk_information(handle).map(|info| info.attributes)
+    }
+
+    pub fn has_single_link(&self) -> bool {
+        Self::disk_information(self.0).is_some_and(|info| info.number_of_links == 1)
     }
 
     fn handle_is_regular_file(handle: *mut c_void) -> bool {
@@ -1932,13 +1940,17 @@ impl NativeFile {
     }
 
     fn open_pinned(path: &[u16], directory: bool) -> Option<Self> {
+        Self::try_open_pinned(path, directory).ok().flatten()
+    }
+
+    pub fn try_open_pinned(path: &[u16], directory: bool) -> Result<Option<Self>, ()> {
         const GENERIC_READ: u32 = 0x8000_0000;
         const FILE_SHARE_READ: u32 = 1;
         const OPEN_EXISTING: u32 = 3;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        if path.last().copied() != Some(0) { return None; }
+        if path.last().copied() != Some(0) { return Err(()); }
         let handle = unsafe {
-            CreateFileW(
+            let handle = CreateFileW(
                 path.as_ptr(),
                 GENERIC_READ,
                 if directory { FILE_SHARE_READ | 2 } else { FILE_SHARE_READ },
@@ -1946,11 +1958,12 @@ impl NativeFile {
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT | if directory { 0x0200_0000 } else { 0 },
                 core::ptr::null_mut(),
-            )
+            );
+            if handle as isize == -1 {
+                return if GetLastError() == 2 { Ok(None) } else { Err(()) };
+            }
+            handle
         };
-        if handle as isize == -1 {
-            return None;
-        }
         let valid = if directory {
             Self::handle_disk_attributes(handle).is_some_and(|attr| attr & 0x410 == 0x10)
         } else {
@@ -1958,9 +1971,9 @@ impl NativeFile {
         };
         if !valid {
             let _ = unsafe { CloseHandle(handle) };
-            return None;
+            return Err(());
         }
-        Some(Self(handle, core::cell::Cell::new(false)))
+        Ok(Some(Self(handle, core::cell::Cell::new(false))))
     }
 
     pub fn create_secret(path: &[u16]) -> Option<Self> {

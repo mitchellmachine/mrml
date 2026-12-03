@@ -3248,6 +3248,164 @@ impl Repository {
         Ok(())
     }
 
+    fn read_tracked_worktree_file(&self, relative: &str, limit: usize) -> Result<Option<Vector<u8>>, RepositoryError> {
+        validate_worktree_path(relative)?;
+        if relative.split('/').any(|name| name.eq_ignore_ascii_case(".git")) {
+            return Err(RepositoryError::InvalidWorktreePath);
+        }
+        #[cfg(windows)]
+        let mut pins = Vector::new();
+        #[cfg(windows)]
+        let file = {
+            if !relative.split('/').all(linked_write::ordinary_name) {
+                return Err(RepositoryError::InvalidWorktreePath);
+            }
+            let path = join_path(&self.worktree, relative);
+            linked_write::pin(parent_path(&path).ok_or(RepositoryError::InvalidWorktreePath)?, &mut pins)?;
+            File::try_open_regular(&path)?
+        };
+        #[cfg(target_os="linux")]
+        let file = DirectoryCapability::open_root(&self.worktree)?.try_open_regular(relative)?;
+        file.map(|file| read_open_file_bounded(file, limit)).transpose()
+    }
+
+    /// Create the two unsigned stash objects without updating the index, HEAD or refs.
+    pub fn checkpoint_stash(
+        &self,
+        message: &str,
+        name: &str,
+        email: &str,
+        time: u64,
+    ) -> Result<Option<ObjectId>, RepositoryError> {
+        let head = self.head()?.ok_or(RepositoryError::ReferenceMissing)?;
+        let base_tree = self.read_commit(head)?.tree;
+        let index = self.index()?;
+        let mut work = index.clone();
+        let clean = self.autocrlf_mode()?.0;
+        for e in &index.entries {
+            if e.stage != 0 || !matches!(e.mode, 0o100644 | 0o100755) {
+                return Err(RepositoryError::UnsupportedFileType);
+            }
+            match self.read_tracked_worktree_file(&e.path, MAX_WORKTREE_FILE)? {
+                Some(data) => {
+                    let staged = self.read_blob(e.id)?;
+                    if data == staged || (clean && clean_worktree_bytes(&data, true) == staged) {
+                        continue;
+                    }
+                    let mut entry = e.clone();
+                    entry.id = self.write_object(ObjectKind::Blob, &data)?;
+                    work.upsert(entry);
+                }
+                None => {
+                    work.remove(&e.path);
+                }
+            }
+        }
+        let staged_tree = self.write_tree_from_index(&index)?;
+        let work_tree = self.write_tree_from_index(&work)?;
+        if staged_tree == base_tree && work_tree == base_tree {
+            return Ok(None);
+        }
+        let staged =
+            self.create_commit_object(staged_tree, &[head], "checkpoint index", name, email, time)?;
+        self.create_commit_object(work_tree, &[head, staged], message, name, email, time)
+            .map(Some)
+    }
+
+    /// Retain previously published host checkpoints by exact ID. Refuse to
+    /// displace a foreign stash when it lacks that independent retention ref.
+    pub fn store_checkpoint_stash(&self, id: ObjectId) -> Result<(), RepositoryError> {
+        let commit = self.read_commit(id)?;
+        let [base, index] = &commit.parents[..] else {
+            return Err(RepositoryError::InvalidReference);
+        };
+        if &self.read_commit(*index)?.parents[..] != &[*base] {
+            return Err(RepositoryError::InvalidReference);
+        }
+        self.read_commit(*base)?;
+        self.tree_index(commit.tree)?;
+        self.tree_index(self.read_commit(*index)?.tree)?;
+        let target = join_path(&self.git_dir, "refs/stash");
+        let lock = mrml_runtime::mrml_format!("{target}.lock");
+        #[cfg(windows)]
+        let mut pins = Vector::new();
+        #[cfg(windows)]
+        linked_write::pin(
+            parent_path(&target).ok_or(RepositoryError::InvalidReference)?,
+            &mut pins,
+        )?;
+        let mut file = File::create_new(&lock)?;
+        let result = (|| {
+            if path_exists(&join_path(&self.git_dir, "packed-refs")) {
+                let packed = read_file_text_bounded(
+                    &join_path(&self.git_dir, "packed-refs"),
+                    MAX_REMOTE_REFS_BYTES,
+                )?;
+                if packed.lines().any(|l| l.ends_with(" refs/stash")) {
+                    return Err(RepositoryError::AlreadyExists);
+                }
+            }
+            if path_exists(&target) {
+                let bytes = read_open_file_bounded(File::open_regular(&target)?, 128)?;
+                if &bytes[..] == mrml_runtime::mrml_format!("{id}\n").as_bytes() {
+                    return Ok(false);
+                }
+                let previous = core::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|s| ObjectId::parse_for(self.object_format, s.trim()))
+                    .ok_or(RepositoryError::InvalidReference)?;
+                let keep = join_path(
+                    &self.git_dir,
+                    &mrml_runtime::mrml_format!("refs/mrml-checkpoint-{previous}"),
+                );
+                if !path_exists(&keep)
+                    || read_open_file_bounded(File::open_regular(&keep)?, 128)? != bytes
+                {
+                    return Err(RepositoryError::AlreadyExists);
+                }
+            }
+            // Install the immutable GC root first. A failed tip replacement can
+            // leave this valid snapshot reachable, but never loses an earlier one.
+            let keep = join_path(
+                &self.git_dir,
+                &mrml_runtime::mrml_format!("refs/mrml-checkpoint-{id}"),
+            );
+            let value = mrml_runtime::mrml_format!("{id}\n");
+            if path_exists(&keep) {
+                if &read_open_file_bounded(File::open_regular(&keep)?, 128)?[..] != value.as_bytes()
+                {
+                    return Err(RepositoryError::InvalidReference);
+                }
+            } else {
+                let pending = mrml_runtime::mrml_format!("{keep}.lock");
+                let mut writer = File::create_new(&pending)?;
+                let written = writer
+                    .write_all(value.as_bytes())
+                    .and_then(|_| writer.sync());
+                drop(writer);
+                if let Err(e) = written.and_then(|_| rename_file(&pending, &keep)) {
+                    let _ = remove_file(&pending);
+                    return Err(e.into());
+                }
+            }
+            file.write_all(value.as_bytes())?;
+            file.sync()?;
+            Ok(true)
+        })();
+        drop(file);
+        if matches!(result, Ok(true)) {
+            match rename_file(&lock, &target) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let _ = remove_file(&lock);
+                    return Err(error.into());
+                }
+            }
+        }
+        remove_file(&lock)?;
+        result.map(|_| ())
+    }
+
     pub fn stash_push(
         &self,
         message: &str,
@@ -3316,6 +3474,16 @@ impl Repository {
         let value = read_file_text_bounded(&path, 4096)?;
         let id = ObjectId::parse_for(self.object_format, value.trim())
             .ok_or(RepositoryError::InvalidReference)?;
+        // A standard two-parent stash points to HEAD and the saved index.
+        // Those parents are not previous stashes.
+        if limit > 0 {
+            let commit = self.read_commit(id)?;
+            if commit.parents.len() == 2 {
+                let mut latest = Vector::new();
+                latest.push((id, commit));
+                return Ok(latest);
+            }
+        }
         self.history(id, limit)
     }
 
@@ -3331,6 +3499,7 @@ impl Repository {
         let id = ObjectId::parse_for(self.object_format, value.trim())
             .ok_or(RepositoryError::InvalidReference)?;
         let commit = self.read_commit(id)?;
+        if commit.parents.len() == 2 { return Err(RepositoryError::UnsupportedLayout); }
         let snapshot = self.tree_index(commit.tree)?;
         self.materialize_index(&snapshot)?;
         if let Some(previous) = commit.parents.first() {

@@ -4,6 +4,38 @@ use mrml_runtime::{Command, Text};
 use mrml_runtime::{Text as String, mrml_format as format};
 use serde_json::json;
 
+fn checkpoint_oid(output: &[u8]) -> Result<&str> {
+    let line = core::str::from_utf8(output).map_err(|_| anyhow!("invalid checkpoint object ID"))?;
+    let id = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    if !matches!(id.len(), 40 | 64)
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || id.bytes().all(|b| b == b'0')
+    {
+        return Err(anyhow!("invalid checkpoint object ID"));
+    }
+    Ok(id)
+}
+
+fn verify_checkpoint_commit(root: &str, id: &str) -> Result<()> {
+    let kind = Command::new("git")
+        .args(["cat-file", "-t", id])
+        .current_dir(root)
+        .output()?;
+    if !kind.status.success()
+        || !(&kind.stdout[..] == b"commit\n" || &kind.stdout[..] == b"commit\r\n")
+    {
+        return Err(anyhow!(
+            "checkpoint object is unavailable or is not a commit"
+        ));
+    }
+    Ok(())
+}
+
 pub struct GitCheckpointTool;
 impl Tool for GitCheckpointTool {
     fn name(&self) -> &'static str {
@@ -34,33 +66,37 @@ impl Tool for GitCheckpointTool {
             .current_dir(workspace_root)
             .output()?;
 
-        let commit_hash = Text::from(Text::from_utf8_lossy(&stash_output.stdout).trim());
+        if !stash_output.status.success() {
+            return Err(anyhow!("stash create failed"));
+        }
 
-        if commit_hash.is_empty() {
+        if stash_output.stdout.is_empty() {
             // No changes to stash, save HEAD hash
             let head_output = Command::new("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(workspace_root)
                 .output()?;
-            let head_hash = Text::from(Text::from_utf8_lossy(&head_output.stdout).trim());
+            if !head_output.status.success() {
+                return Err(anyhow!("checkpoint HEAD lookup failed"));
+            }
+            let head_hash = checkpoint_oid(&head_output.stdout)?;
+            verify_checkpoint_commit(workspace_root, head_hash)?;
             Ok(format!("Checkpoint created at HEAD: {}", head_hash))
         } else {
-            // Save stash reference
+            let commit_hash = checkpoint_oid(&stash_output.stdout)?;
+            verify_checkpoint_commit(workspace_root, commit_hash)?;
             let store_output = Command::new("git")
-                .args(["stash", "store", "-m", msg, &commit_hash])
+                .args(["stash", "store", "-m", msg, commit_hash])
                 .current_dir(workspace_root)
                 .output()?;
 
             if store_output.status.success() {
                 Ok(format!(
-                    "Successfully created Git Checkpoint [{}] ('{}'). Use git_rollback to revert if needed.",
+                    "Stored Git checkpoint [{}] ('{}').",
                     commit_hash, msg
                 ))
             } else {
-                Ok(format!(
-                    "Checkpoint hash generated: {}. Uncommitted changes snapshotted.",
-                    commit_hash
-                ))
+                Err(anyhow!("stash store failed"))
             }
         }
     }

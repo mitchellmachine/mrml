@@ -88,6 +88,18 @@ impl DirectoryCapability {
         Ok(File { inner, position: 0 })
     }
 
+    pub fn try_open_regular(&self, relative: &str) -> Result<Option<File>, FileError> {
+        validate_relative_capability_path(relative)?;
+        let encoded = encode_unix_path(relative).ok_or(FileError::InvalidPath)?;
+        let relative = core::ffi::CStr::from_bytes_with_nul(&encoded).map_err(|_| FileError::InvalidPath)?;
+        self.inner.try_open_regular_beneath(relative)
+            .and_then(|file| match file {
+                Some(ref file) if !file.metadata().is_some_and(|meta| meta.links == 1) => Err(()),
+                file => Ok(file),
+            })
+            .map(|file| file.map(|inner| File { inner, position: 0 })).map_err(|_| FileError::OpenFailed)
+    }
+
     pub fn create_new_file(&self, name: &str, mode: u32) -> Result<File, FileError> {
         validate_capability_child_name(name)?;
         let encoded = encode_unix_path(name).ok_or(FileError::InvalidPath)?;
@@ -796,6 +808,17 @@ impl File {
     }
 
     /// Opens an existing regular file without following a final path link.
+    #[cfg(windows)]
+    pub fn try_open_regular(path: &str) -> Result<Option<Self>, FileError> {
+        let encoded = encode_windows_path(path).ok_or(FileError::InvalidPath)?;
+        mrml_windows::NativeFile::try_open_pinned(&encoded, false)
+            .and_then(|file| match file {
+                Some(ref file) if !file.has_single_link() => Err(()),
+                file => Ok(file),
+            })
+            .map(|file| file.map(|inner| Self { inner, position: 0 })).map_err(|_| FileError::OpenFailed)
+    }
+
     pub fn open_regular(path: &str) -> Result<Self, FileError> {
         #[cfg(windows)]
         let inner = {

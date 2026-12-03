@@ -189,6 +189,7 @@ unsafe extern "C" {
     fn pthread_attr_destroy(attributes: *mut PthreadAttr) -> c_int;
     fn sysconf(name: c_int) -> c_long;
     fn sched_yield() -> c_int;
+    fn __errno_location() -> *mut c_int;
     fn syscall(number: c_long, ...) -> c_long;
     fn getrandom(buffer: *mut c_void, length: usize, flags: u32) -> isize;
     fn getaddrinfo(
@@ -1304,21 +1305,24 @@ struct OpenHow {
 
 #[cfg(unix)]
 fn openat2_descriptor(parent: c_int, path: &CStr, how: &OpenHow) -> Option<c_int> {
+    openat2_checked(parent, path, how).ok()
+}
+
+#[cfg(unix)]
+fn openat2_checked(parent: c_int, path: &CStr, how: &OpenHow) -> Result<c_int, c_int> {
     const SYS_OPENAT2_X86_64: c_long = 437;
     // SAFETY: the NUL-terminated path and fixed-layout OpenHow remain live
     // and readable during the call. Callers retain the parent directory and
     // give the returned descriptor an owner before exposing it.
-    let result = unsafe {
-        syscall(
-            SYS_OPENAT2_X86_64,
-            parent,
-            path.as_ptr(),
-            how as *const OpenHow,
+    unsafe {
+        let result = syscall(
+            SYS_OPENAT2_X86_64, parent, path.as_ptr(), how as *const OpenHow,
             core::mem::size_of::<OpenHow>(),
-        )
-    };
-    let descriptor = c_int::try_from(result).ok()?;
-    (descriptor >= 0).then_some(descriptor)
+        );
+        // Capture libc's thread-local errno at the failing syscall.
+        if result < 0 { return Err(*__errno_location()); }
+        c_int::try_from(result).map_err(|_| 75)
+    }
 }
 
 #[cfg(unix)]
@@ -1405,6 +1409,10 @@ impl NativeDirectory {
     /// Opens an existing regular file beneath this retained directory without
     /// following links or crossing into a descendant mount.
     pub fn open_regular_beneath(&self, path: &CStr) -> Option<NativeFile> {
+        self.try_open_regular_beneath(path).ok().flatten()
+    }
+
+    pub fn try_open_regular_beneath(&self, path: &CStr) -> Result<Option<NativeFile>, ()> {
         const O_RDONLY: u64 = 0;
         const O_NOFOLLOW: u64 = 0x2_0000;
         const O_CLOEXEC: u64 = 0x8_0000;
@@ -1413,10 +1421,10 @@ impl NativeDirectory {
         const RESOLVE_NO_SYMLINKS: u64 = 0x04;
         const RESOLVE_BENEATH: u64 = 0x08;
         if path.to_bytes().is_empty() || path.to_bytes().first() == Some(&b'/') {
-            return None;
+            return Err(());
         }
         let how = OpenHow {
-            flags: O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+            flags: O_RDONLY | O_NOFOLLOW | O_CLOEXEC | 0x800, // O_NONBLOCK avoids blocking on a FIFO.
             mode: 0,
             resolve: RESOLVE_NO_XDEV
                 | RESOLVE_NO_MAGICLINKS
@@ -1425,11 +1433,16 @@ impl NativeDirectory {
         };
         let parent = self.descriptor();
         if parent < 0 {
-            return None;
+            return Err(());
         }
-        let descriptor = openat2_descriptor(parent, path, &how)?;
+        let descriptor = match openat2_checked(parent, path, &how) {
+            Ok(fd) => fd,
+            // ENOENT from this constrained lookup is the only accepted absence.
+            Err(2) => return Ok(None),
+            Err(_) => return Err(()),
+        };
         let file = NativeFile(descriptor);
-        file.is_regular().then_some(file)
+        file.is_regular().then_some(Some(file)).ok_or(())
     }
 
     pub fn create_file(&self, name: &CStr, mode: u32) -> Option<NativeFile> {
