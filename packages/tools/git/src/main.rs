@@ -276,12 +276,16 @@ fn repository_https_provider(repository: &Repository) -> Result<Option<Text>> {
 
 #[cfg(target_os = "linux")]
 fn credential_agent(repository: &Repository) -> Result<UnixHttpsCredentialProvider> {
-    let required = |name: &str| {
+    credential_agent_with(|name| {
         repository
             .config_value("http", name)
             .map_err(|error| anyhow!("{}", error))?
             .ok_or_else(|| anyhow!("HTTPS credential agent configuration is incomplete"))
-    };
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn credential_agent_with(required: impl Fn(&str) -> Result<Text>) -> Result<UnixHttpsCredentialProvider> {
     let socket = required("credentialSocket")?;
     let capability_path = required("credentialCapabilityFile")?;
     let uid = required("credentialUid")?
@@ -1059,6 +1063,66 @@ fn finish_clone(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+const CLONE_AGENT_CONFIG: [(&str, &str); 5] = [
+    ("credentialSocket", "MRML_GIT_CREDENTIAL_SOCKET"),
+    (
+        "credentialCapabilityFile",
+        "MRML_GIT_CREDENTIAL_CAPABILITY_FILE",
+    ),
+    ("credentialUid", "MRML_GIT_CREDENTIAL_UID"),
+    ("credentialGid", "MRML_GIT_CREDENTIAL_GID"),
+    ("credentialGeneration", "MRML_GIT_CREDENTIAL_GENERATION"),
+];
+
+fn clone_https(
+    url: &str,
+    target: &str,
+    remote: &HttpsRemote,
+    provider_name: Option<&str>,
+    mut provider: Option<&mut dyn HttpsCredentialProvider>,
+) -> Result<()> {
+    let discovery = match provider.as_deref_mut() {
+        Some(auth) => remote.discover_upload_pack_authenticated(auth),
+        None => remote.discover_upload_pack(),
+    }
+    .map_err(|error| anyhow!("{}", error))?;
+    let repo = Repository::init_with_format(target, discovery.object_format)
+        .map_err(|error| anyhow!("{}", error))?;
+    repo.set_remote("origin", url, false)
+        .map_err(|error| anyhow!("{}", error))?;
+    repo.set_config_value(
+        "http",
+        "transport",
+        match remote.transport {
+            HttpsTransport::Http2 => "h2",
+            HttpsTransport::Http3V2 => "h3-v2",
+        },
+    )
+    .map_err(|error| anyhow!("{}", error))?;
+    #[cfg(target_os = "linux")]
+    if provider_name == Some("unix-v1") {
+        for (key, environment) in CLONE_AGENT_CONFIG {
+            let value = mrml_runtime::environment_variable(environment)
+                .ok_or_else(|| anyhow!("HTTPS credential agent configuration is incomplete"))?;
+            repo.set_config_value("http", key, &value)
+                .map_err(|error| anyhow!("{}", error))?;
+        }
+    }
+    if let Some(name) = provider_name {
+        repo.set_config_value("http", "credentialProvider", name)
+            .map_err(|error| anyhow!("{}", error))?;
+    }
+    let result = match provider {
+        Some(auth) => {
+            fetch_https_authenticated(&repo, "origin", remote, MAX_HTTPS_PACK_BYTES, auth)
+        }
+        None => fetch_https(&repo, "origin", remote, MAX_HTTPS_PACK_BYTES),
+    }
+    .map_err(|error| anyhow!("{}", error))?;
+    finish_clone(&repo, url, target, &result)
+}
+
 fn native_clone(url: &str, explicit_target: Option<&str>) -> Result<()> {
     if url.starts_with("https://") {
         let transport_setting = mrml_runtime::environment_variable("MRML_GIT_HTTPS_TRANSPORT");
@@ -1074,51 +1138,26 @@ fn native_clone(url: &str, explicit_target: Option<&str>) -> Result<()> {
                 .trim_end_matches(".git")
                 .into()
         });
-        let provider = mrml_runtime::environment_variable("MRML_GIT_CREDENTIAL_PROVIDER");
-        if provider.as_deref().is_some_and(|value| {
-            value != "standard-input" && value != "unix-v1"
-        })
-        {
-            return Err(anyhow!("HTTPS credential provider is unavailable"));
-        }
-        let repo = Repository::init_with_format(&target, ObjectFormat::Sha256)
-            .map_err(|error| anyhow!("{}", error))?;
-        repo.set_remote("origin", url, false)
-            .map_err(|error| anyhow!("{}", error))?;
-        repo.set_config_value(
-            "http",
-            "transport",
-            match transport {
-                HttpsTransport::Http2 => "h2",
-                HttpsTransport::Http3V2 => "h3-v2",
-            },
-        )
-        .map_err(|error| anyhow!("{}", error))?;
-        if provider.as_deref() == Some("standard-input") {
-            repo.set_config_value("http", "credentialProvider", "standard-input")
-                .map_err(|error| anyhow!("{}", error))?;
-        }
-        #[cfg(target_os = "linux")]
-        if provider.as_deref() == Some("unix-v1") {
-            for (key, environment) in [
-                ("credentialSocket", "MRML_GIT_CREDENTIAL_SOCKET"),
-                ("credentialCapabilityFile", "MRML_GIT_CREDENTIAL_CAPABILITY_FILE"),
-                ("credentialUid", "MRML_GIT_CREDENTIAL_UID"),
-                ("credentialGid", "MRML_GIT_CREDENTIAL_GID"),
-                ("credentialGeneration", "MRML_GIT_CREDENTIAL_GENERATION"),
-            ] {
-                let value = mrml_runtime::environment_variable(environment)
-                    .ok_or_else(|| anyhow!("HTTPS credential agent configuration is incomplete"))?;
-                repo.set_config_value("http", key, &value)
-                    .map_err(|error| anyhow!("{}", error))?;
+        let setting = mrml_runtime::environment_variable("MRML_GIT_CREDENTIAL_PROVIDER");
+        return match setting.as_deref() {
+            None => clone_https(url, &target, &remote, None, None),
+            Some("standard-input") => {
+                let mut credential = StandardInputBearerProvider::read()?;
+                clone_https(url, &target, &remote, Some("standard-input"), Some(&mut credential))
             }
-            repo.set_config_value("http", "credentialProvider", "unix-v1")
-                .map_err(|error| anyhow!("{}", error))?;
-        }
-        let result = fetch_configured_https(&repo, "origin", &remote)?;
-        return finish_clone(&repo, url, &target, &result);
+            #[cfg(target_os = "linux")]
+            Some("unix-v1") => {
+                let mut credential = credential_agent_with(|name| {
+                    let (_, environment) = CLONE_AGENT_CONFIG.iter().find(|(key, _)| *key == name)
+                        .ok_or_else(|| anyhow!("invalid credential agent setting"))?;
+                    mrml_runtime::environment_variable(environment)
+                        .ok_or_else(|| anyhow!("HTTPS credential agent configuration is incomplete"))
+                })?;
+                clone_https(url, &target, &remote, Some("unix-v1"), Some(&mut credential))
+            }
+            _ => Err(anyhow!("HTTPS credential provider is unavailable")),
+        };
     }
-
     require_experimental_ssh()?;
     let remote = SshRemote::parse(url).map_err(|error| anyhow!("invalid SSH remote: {}", error))?;
     let target: Text = explicit_target.map(Into::into).unwrap_or_else(|| {
