@@ -614,6 +614,8 @@ text.
 
 ## Reproducibility and supply chain
 
+Every MRML build must produce reproducible declared artifacts. This is a design requirement, not a claim that all existing targets already pass it. The [reproducible update verification contract](REPRODUCIBLE_UPDATE_VERIFICATION.md) defines pinned inputs, independent clean comparisons, and the certificate exception.
+
 Release inputs record source revision, lockfile, compiler, target, profile,
 environment inputs, linker, and tool version. Package ID/version, build ID, and
 content digest remain distinct. Claim reproducibility only after independent clean

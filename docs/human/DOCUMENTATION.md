@@ -37,7 +37,7 @@ reading every technical document in order.
 | Kernel implementation or boot evidence | [Gigakernel](../gigakernel.md) and [UEFI boot management](../platform/UEFI_BOOT_MANAGEMENT.md) |
 | Windows/Linux host software or planned platforms | [Host software](../../README.md#software-for-windows-and-linux), [Project status](../PROJECT_STATUS.md#current-direction), and [Platform tests](../PLATFORM_TESTS.md) |
 | Build tools, packages, releases, or installation | [Build system](../build/BUILD_SYSTEM.md), [Deployment](../DEPLOYMENT.md), and [Artifact extensions](../packages/ARTIFACT_EXTENSIONS.md) |
-| Online updates and privacy | [Tor-only update metadata](../network/UPDATE_METADATA_PRIVACY.md) and [Deployment](../DEPLOYMENT.md#store-and-transport) |
+| Online updates and privacy | [Tor-only update metadata](../network/UPDATE_METADATA_PRIVACY.md), [Local reproducible verification](../build/REPRODUCIBLE_UPDATE_VERIFICATION.md), and [Deployment](../DEPLOYMENT.md#store-and-transport) |
 | Service monitoring and response | [System monitor](../monitor/SYSTEM_MONITOR.md#policy-and-response) |
 | Git client, Gitd, and protected Git deployments | [Windows Git readiness](../gitd/client/WINDOWS_READINESS.md), [Current Git checkpoint](../gitd/operations/CURRENT_COMPLETION.md), [Linux deployment adapter](../gitd/edge/LINUX_DEPLOYMENT.md), and [Compose guide](../../deploy/compose/README.md) |
 | Certificates and ACME | [ACME and certificate service](../ACME.md) and [Compose guide](../../deploy/compose/README.md) |
