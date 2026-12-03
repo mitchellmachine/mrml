@@ -279,6 +279,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::MutableMethodBindingRequiresBody) => {
                 "a mutable method binding requires a method body"
             }
+            CompileErrorKind::Parse(ParseErrorKind::GroupedMethodBindingRequiresBody) => {
+                "a parenthesized method parameter binding requires a method body"
+            }
             CompileErrorKind::Parse(ParseErrorKind::MutableWildcardMethodParameter) => {
                 "use a named method parameter with mut"
             }
@@ -375,6 +378,35 @@ impl CompileError {
             | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
                 crate::ExpressionErrorKind::InvalidIntegerRadixPrefix,
             )) => "use a lowercase integer base prefix: `0x`, `0o`, or `0b`",
+            CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidRangeBounds,
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidRangeBounds,
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::InvalidRangeBounds)
+            | CompileErrorKind::Semantic(SemanticErrorKind::Execution(
+                crate::ExecutionError::Arithmetic(crate::ConstEvalError::InvalidRangeBounds),
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::Execution(
+                crate::ExecutionError::Arithmetic(crate::ConstEvalError::InvalidRangeBounds),
+            )) => "range pattern bounds are reversed or the exclusive range is empty",
+            CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidRangeType,
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidRangeType,
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::InvalidRangeType)
+            | CompileErrorKind::Semantic(SemanticErrorKind::Execution(
+                crate::ExecutionError::Arithmetic(crate::ConstEvalError::InvalidRangeType),
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::Execution(
+                crate::ExecutionError::Arithmetic(crate::ConstEvalError::InvalidRangeType),
+            )) => "range pattern bounds require the same integer or character type",
+            CompileErrorKind::Codegen(CodegenErrorKind::RangeEndpointOutOfRange) => {
+                "range pattern endpoint is outside the matched value's type"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::Execution(
                 crate::ExecutionError::BooleanOperandTypeMismatch,
             ))
@@ -2817,6 +2849,133 @@ mod tests {
         let invalid = source.replace("== 16", "== 16u16");
         let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
         assert!(matches!(error.kind, CompileErrorKind::Semantic(_)));
+    }
+
+    #[test]
+    fn range_errors_report_bounds_and_types() {
+        let cases = [
+            (
+                concat!(
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+                    "let input: u8 = b'Q'; match input { b'Z'..=b'A' => 1, _ => 42 } }",
+                ),
+                "range pattern bounds are reversed or the exclusive range is empty",
+                "b'Z'..=b'A'",
+            ),
+            (
+                concat!(
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+                    "match false { false..=true => 1, _ => 42 } }",
+                ),
+                "range pattern bounds require the same integer or character type",
+                "false..=true",
+            ),
+        ];
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            for (source, message, range) in cases {
+                let error = compile(source, "answer", format).unwrap_err();
+                assert_eq!(error.message(), message);
+                let span = error.span.unwrap();
+                assert_eq!(&source[span.start..span.end], range);
+            }
+        }
+    }
+
+    #[test]
+    fn byte_pattern_ranges_check_endpoint_order() {
+        let source = concat!(
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+            "let input: u8 = b'G'; match input { b'A'..=b'Z' => 42, _ => 1 } }",
+        );
+        let numeric = source.replace("b'A'..=b'Z'", "65u8..=90u8");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&numeric, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        for range in ["b'Z'..=b'A'", "b'A'..b'A'"] {
+            let invalid = source.replace("b'A'..=b'Z'", range);
+            let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+            let span = error.span.unwrap();
+            assert_eq!(&invalid[span.start..span.end], range);
+        }
+    }
+
+    #[test]
+    fn grouped_mutable_method_parameters_preserve_binding_rules() {
+        let source = concat!(
+            "trait Value { fn value(&self, ((mut input)): i32) -> i32 { input } } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let ungrouped = source.replace("((mut input))", "mut input");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&ungrouped, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let wildcard = source.replace("((mut input))", "(mut _)");
+        let error = compile(&wildcard, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::MutableWildcardMethodParameter)
+        );
+    }
+
+    #[test]
+    fn grouped_method_parameters_require_checked_bodies() {
+        let source = concat!(
+            "trait Value { fn value(&self, ((input)): i32) -> i32 { input } } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let ungrouped = source.replace("((input))", "input");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&ungrouped, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let abstract_method = source.replace(" -> i32 { input }", " -> i32;");
+        let error = compile(&abstract_method, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::GroupedMethodBindingRequiresBody)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&abstract_method[span.start..span.end], "(");
+    }
+
+    #[test]
+    fn grouped_function_parameters_preserve_types_and_abi() {
+        let source =
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer(((value)): i32) -> i32 { value + 2 }";
+        let ungrouped = source.replace("((value))", "value");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&ungrouped, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("((value))", "(value,)");
+        assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn inline_const_parenthesized_bindings_preserve_scope_and_type() {
+        let source = concat!(
+            "const RESULT: i32 = const { let ((mut value)): i32 = 40; value += 2; value }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { RESULT }",
+        );
+        let ungrouped = source.replace("((mut value))", "mut value");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&ungrouped, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let immutable = source.replace("((mut value))", "(value)");
+        assert!(compile(&immutable, "answer", ObjectFormat::Elf64).is_err());
     }
 
     #[test]

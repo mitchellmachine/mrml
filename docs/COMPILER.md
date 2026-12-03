@@ -121,11 +121,13 @@ can share a name with a value binding, and duplicate definitions are checked
 within each namespace. Ordinary function parameters diagnose names that
 resolve to a constant, static, or struct constructor, including imports.
 A type-only name or a function name can be reused as a parameter binding.
+A supported immutable name or wildcard in a free-function parameter can
+be parenthesized before its type annotation.
 Inline const bindings in module initializers apply the same value namespace
 checks. Later local bindings can shadow earlier ones in the block.
-Ordinary `let` statements accept parentheses around a single name, a
-`mut` binding, or a wildcard. Such grouping preserves the binding's type,
-initialization, and scope.
+Ordinary `let` statements and supported inline const bindings accept
+parentheses around a single name, a `mut` binding, or a wildcard.
+Grouping preserves the binding's type, initialization, and scope.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
 Imports from `core::primitive` bind supported primitive types in the type
@@ -237,7 +239,8 @@ Generic implementations can use their bare type parameters and
 parameters have separate identities. Method type parameters match
 the declaration by position.
 Supported signatures use unit, primitive scalar values and type aliases,
-or bare method type parameters. A concrete method may state
+or bare method type parameters. A supported parameter name, `mut` binding,
+or wildcard can be parenthesized in a method with a body. A concrete method may state
 `where Self: Sized` when its receiver type satisfies the resolved
 `Sized` marker. The trait declaration governs whether a method
 requires a sized receiver at a call site. A method body that takes
@@ -857,7 +860,7 @@ language as a whole.
 | Modern const features | **PARTIAL** | Bounded deterministic scalar evaluation supports typed constants, const functions, conditionals, loops, locals, assignments, arrays, and many integer operations. General aggregate evaluation, ownership, traits, const safety, statics/layout queries, and contemporary const-trait behavior remain absent. |
 | Modern integer APIs | **IMPLEMENTED** for a broad bounded subset | Checked, strict, wrapping, saturating, mixed-sign, endian, bit, logarithm, square-root, midpoint, next-multiple/power, and newer nightly bit-manipulation APIs have original tests and native evidence. This does not imply complete library compatibility. |
 | Never-type improvements | **PARTIAL** | Structurally diverging inlined helpers and bounded never-to-supported-result coercion exist. General `!` inference, never parameters, public never ABI, and arbitrary divergence analysis do not. |
-| Modern patterns and match | **PARTIAL** | Bounded scalar constant/range/wildcard patterns and limited matches exist. Open-ended lower-bounded scalar ranges can be grouped or followed by a supported guard. Scalar patterns and range bounds accept supported associated constants on direct or angle-bracketed primitive type paths. Destructuring, match ergonomics, guards and ownership-sensitive patterns are incomplete. |
+| Modern patterns and match | **PARTIAL** | Bounded scalar constant/range/wildcard patterns and limited matches exist. Open-ended lower-bounded scalar ranges can be grouped or followed by a supported guard. Scalar patterns and range bounds accept supported associated constants on direct or angle-bracketed primitive type paths. Byte literal endpoints use unsigned byte order. Source diagnostics identify invalid bound order, range types, and endpoints outside the matched type. Destructuring, match ergonomics, guards and ownership-sensitive patterns are incomplete. |
 | Modern unsafe rules | **PARTIAL** | Unsafe functions gate a bounded unchecked integer/raw-pointer subset and unsupported operations fail closed. General unsafe blocks, unsafe traits/impls, extern rules, assembly, provenance, and complete `unsafe_op_in_unsafe_fn` semantics are absent. |
 | Modern unsafe-block delta | **PARTIAL** | A typed bounded `UnsafeBlock` expression now scopes the supported unchecked integer operations, unchecked casts/option extraction, and dangerous scalar raw-pointer dereference, reference conversion, read/write/fill/copy/swap/drop, non-wrapping offset, and pointer-difference operations. Nested blocks and bounded scalar locals are retained through constant, IR, semantic, type, and native-emission consumers. Lexically adjacent operations outside the block fail closed. Unsafe blocks around ordinary assembly statements, general statements, unsupported operations, unsafe traits/implementations, extern rules, complete provenance, and complete `unsafe_op_in_unsafe_fn` semantics remain absent; this row supersedes the general-unsafe-block wording above. |
 | Unsafe inline-assembly statement delta | **PARTIAL** | A bounded `ExpressionStatement` now carries an explicit unsafe-context property when the parser recognizes one `unsafe { asm!(...); }` statement, with an optional semicolon after the block. Both read preanalysis and native emission require that property or an unsafe function. Adjacent assembly after an unrelated unsafe block remains unauthorized. Multiple statements in the same unsafe block, nested unsafe assembly blocks, general macro statements, other unsupported assembly, and general statement-block lowering remain absent; this row narrows the assembly limitation in the unsafe-block delta above. |

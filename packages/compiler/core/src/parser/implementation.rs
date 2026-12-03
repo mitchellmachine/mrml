@@ -3665,6 +3665,7 @@ pub enum ParseErrorKind {
     MethodResultLifetimeRequired,
     UnsupportedTraitDefaultBody,
     MutableMethodBindingRequiresBody,
+    GroupedMethodBindingRequiresBody,
     MutableWildcardMethodParameter,
     MethodLocalMustBeReturned,
     DuplicateDefaultMethodParameter,
@@ -6223,8 +6224,27 @@ impl<'source> Parser<'source> {
         Err(self.error(ParseErrorKind::UnterminatedDelimiter, None))
     }
 
-    fn function_parameter(&mut self) -> Result<Parameter<'source>, ParseError> {
-        let name = self.value_identifier()?;
+    fn parameter_groups(&mut self) -> Result<(usize, Option<Token<'source>>), ParseError> {
+        let mut groups = 0;
+        let mut first = None;
+        while let Some(opening) = self.take_text("(")? {
+            if groups == MAX_DELIMITER_DEPTH {
+                return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(opening)));
+            }
+            first.get_or_insert(opening);
+            groups += 1;
+        }
+        Ok((groups, first))
+    }
+
+    fn parameter_after_name(
+        &mut self,
+        name: Token<'source>,
+        groups: usize,
+    ) -> Result<Parameter<'source>, ParseError> {
+        for _ in 0..groups {
+            self.expect_kind(TokenKind::CloseParen, ParseErrorKind::UnterminatedDelimiter)?;
+        }
         self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedParameterSeparator)?;
         let ty = self.type_until(&[TokenKind::Comma, TokenKind::CloseParen])?;
         Ok(Parameter {
@@ -6262,7 +6282,9 @@ impl<'source> Parser<'source> {
                     let token = self.peek()?;
                     return Err(self.error(ParseErrorKind::TooManyParameters, token));
                 }
-                parameters[parameter_count] = Some(self.function_parameter()?);
+                let (groups, _) = self.parameter_groups()?;
+                let name = self.value_identifier()?;
+                parameters[parameter_count] = Some(self.parameter_after_name(name, groups)?);
                 parameter_count += 1;
                 if self.take_text(",")?.is_some() {
                     if self
@@ -7599,6 +7621,7 @@ impl<'source> Parser<'source> {
         let mut parameters: [Option<TypeRef<'source>>; MAX_TRAIT_METHOD_PARAMETERS] =
             [None; MAX_TRAIT_METHOD_PARAMETERS];
         let mut parameter_names = [None; MAX_TRAIT_METHOD_PARAMETERS];
+        let mut first_grouped_binding = None;
         let mut duplicate_parameter = None;
         let mut parameter_count = 0;
         while parameter_mut.is_some()
@@ -7610,11 +7633,21 @@ impl<'source> Parser<'source> {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyParameters, token));
             }
-            let binding = match parameter_mut.take() {
+            let mut binding = match parameter_mut.take() {
                 Some(binding) => Some(binding),
                 None => self.take_text("mut")?,
             };
-            let parameter = self.function_parameter()?;
+            let (groups, opening) = if binding.is_none() {
+                self.parameter_groups()?
+            } else {
+                (0, None)
+            };
+            first_grouped_binding = first_grouped_binding.or(opening);
+            if groups != 0 {
+                binding = self.take_text("mut")?;
+            }
+            let name = self.value_identifier()?;
+            let parameter = self.parameter_after_name(name, groups)?;
             if let Some(binding) = binding {
                 if parameter.name == "_" {
                     return Err(self.error(
@@ -7666,6 +7699,12 @@ impl<'source> Parser<'source> {
                 lifetime_names,
             )?)
         } else {
+            if let Some(binding) = first_grouped_binding {
+                return Err(self.error(
+                    ParseErrorKind::GroupedMethodBindingRequiresBody,
+                    Some(binding),
+                ));
+            }
             if let Some(binding) = first_mutable_binding {
                 return Err(self.error(
                     ParseErrorKind::MutableMethodBindingRequiresBody,

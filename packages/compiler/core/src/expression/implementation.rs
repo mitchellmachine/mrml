@@ -1580,6 +1580,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 .map(Some)
                 .ok_or(ConstEvalError::InvalidCast)
             }
+            ExprKind::ByteChar(value) => Ok(Some(PatternOrderValue::Unsigned(u128::from(value)))),
             ExprKind::Char(value) => Ok(Some(PatternOrderValue::Character(value))),
             ExprKind::Bool(_) => Err(ConstEvalError::InvalidRangeType),
             ExprKind::Identifier(name) if resolver.resolves_bool(name) => {
@@ -2732,6 +2733,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 };
                 Some(PatternOrderValue::Signed(value))
             }
+            ExprKind::ByteChar(value) => Some(PatternOrderValue::Unsigned(u128::from(value))),
             ExprKind::Char(value) => Some(PatternOrderValue::Character(value)),
             _ => None,
         }
@@ -3985,6 +3987,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         if *binding_count == MAX_INLINE_CONST_BINDINGS {
             return Err(self.error(ExpressionErrorKind::TooManyInlineConstBindings, let_token));
         }
+        let groups = self.open_pattern_groups(depth + 1)?;
         let mutable = if self.peek()?.is_some_and(|token| token.text == "mut") {
             self.take()?;
             true
@@ -3992,15 +3995,14 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             false
         };
         let name = self.take()?;
-        let Some(name) = name.and_then(Token::identifier) else {
-            return Err(self.error(ExpressionErrorKind::ExpectedIdentifier, name));
-        };
+        let name = name
+            .and_then(Token::value_identifier)
+            .filter(|name| !mutable || name.text != "_")
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedIdentifier, name))?;
+        self.close_pattern_groups(groups)?;
         let wildcard = self.const_binding_value_types.is_some()
             && self.inside_inline_const
             && name.text == "_";
-        if wildcard && mutable {
-            return Err(self.error(ExpressionErrorKind::ExpectedIdentifier, Some(name)));
-        }
         if self
             .value_binding_conflicts
             .is_some_and(|conflicts| conflicts(name.text))
@@ -4851,26 +4853,35 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
     }
 
     fn scalar_let_pattern(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
-        let mut inner_depth = depth;
+        let groups = self.open_pattern_groups(depth)?;
+        let pattern = self.match_pattern_bound(depth + groups)?;
+        self.close_pattern_groups(groups)?;
+        Ok(pattern)
+    }
+
+    fn open_pattern_groups(&mut self, depth: usize) -> Result<usize, ExpressionError> {
+        let mut groups = 0;
         while let Some(opening) = self
             .peek()?
             .filter(|token| token.kind == TokenKind::OpenParen)
         {
-            if inner_depth == MAX_EXPRESSION_DEPTH {
+            if depth + groups >= MAX_EXPRESSION_DEPTH {
                 return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(opening)));
             }
             self.take()?;
-            inner_depth += 1;
+            groups += 1;
         }
+        Ok(groups)
+    }
 
-        let pattern = self.match_pattern_bound(inner_depth)?;
-        for _ in depth..inner_depth {
+    fn close_pattern_groups(&mut self, groups: usize) -> Result<(), ExpressionError> {
+        for _ in 0..groups {
             let closing = self.take()?;
             if !closing.is_some_and(|token| token.kind == TokenKind::CloseParen) {
                 return Err(self.error(ExpressionErrorKind::ExpectedCloseParen, closing));
             }
         }
-        Ok(pattern)
+        Ok(())
     }
 
     fn match_pattern_bound(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
