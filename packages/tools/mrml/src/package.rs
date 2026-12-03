@@ -627,24 +627,40 @@ pub fn parse(bytes: &[u8], require_signature: bool) -> Result<Package<'_>, Error
 }
 
 impl Payload<'_> {
+    pub(super) fn verify(&self) -> Result<(), Error> {
+        if self.compression == "none" {
+            return self.check_digest(self.uncompressed_bytes()?);
+        }
+        self.decode(&mut vec![0; self.raw_len]).map(|_| ())
+    }
+
+    fn uncompressed_bytes(&self) -> Result<&[u8], Error> {
+        if self.bytes.len() != self.raw_len {
+            return Err(Error::Compression);
+        }
+        Ok(self.bytes)
+    }
+
+    fn check_digest(&self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() != self.raw_len || Sha3_512::digest(bytes) != self.digest {
+            return Err(Error::Digest);
+        }
+        Ok(())
+    }
+
     pub fn decode(&self, output: &mut [u8]) -> Result<usize, Error> {
         if output.len() < self.raw_len {
             return Err(Error::Output);
         }
         let written = match self.compression {
             "none" => {
-                if self.bytes.len() != self.raw_len {
-                    return Err(Error::Compression);
-                }
-                output[..self.raw_len].copy_from_slice(self.bytes);
+                output[..self.raw_len].copy_from_slice(self.uncompressed_bytes()?);
                 self.raw_len
             }
             ZSTD => zstd_raw_decode(self.bytes, &mut output[..self.raw_len])?,
             _ => return Err(Error::Compression),
         };
-        if written != self.raw_len || Sha3_512::digest(&output[..written]) != self.digest {
-            return Err(Error::Digest);
-        }
+        self.check_digest(&output[..written])?;
         Ok(written)
     }
 }
@@ -837,6 +853,40 @@ mod tests {
         (0..LAMPORT_PRIVATE_KEY_BYTES)
             .map(|i| (i as u64 * 131 + 17) as u8)
             .collect()
+    }
+
+    #[test]
+    fn verification_only_matches_decode_for_stored_and_compressed_payloads() {
+        for compress in [false, true] {
+            let source = b"payload verification";
+            let encoded = build(
+                "org.mrml.example",
+                "library",
+                1,
+                &[BuildPayload {
+                    name: "sample",
+                    purpose: "data",
+                    architecture: "x86_64",
+                    compress,
+                    bytes: source,
+                }],
+                Some(&private_key()),
+            )
+            .unwrap();
+            let parsed = parse(&encoded, true).unwrap();
+            let mut payload = parsed.payloads[0].clone();
+            let mut out = vec![0; source.len()];
+            assert_eq!(payload.verify(), Ok(()));
+            assert_eq!(payload.decode(&mut out), Ok(source.len()));
+            assert_eq!(out, source);
+            payload.digest[0] ^= 1;
+            assert_eq!(payload.verify(), Err(Error::Digest));
+            assert_eq!(payload.decode(&mut out), Err(Error::Digest));
+            payload.raw_len += 1;
+            out.push(0);
+            assert_eq!(payload.verify(), payload.decode(&mut out).map(|_| ()));
+            assert!(payload.verify().is_err());
+        }
     }
 
     #[test]

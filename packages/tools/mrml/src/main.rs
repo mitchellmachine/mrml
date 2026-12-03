@@ -1636,8 +1636,7 @@ fn package_command(workspace: &Workspace, args: &[String]) -> Result<(), String>
             let parse_signature_us = verification_started.elapsed().as_micros();
             let decode_started = Instant::now();
             for payload in &parsed.payloads {
-                let mut decoded = vec![0_u8; payload.raw_len];
-                payload.decode(&mut decoded).map_err(|error| {
+                payload.verify().map_err(|error| {
                     format!(
                         "PackagePayloadVerifyError {{ name: {}, detail: {error:?} }}",
                         payload.name
