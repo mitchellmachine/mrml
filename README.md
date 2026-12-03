@@ -60,15 +60,22 @@ and [placement rules](docs/ISOLATION_PLACEMENT.md).
 
 ### Architecture snapshot
 
-![MRML Gigakernel architecture: signed desktop microVM scanout verified in QEMU, separate controller and input service routes, and pending Chromebook checks](docs/images/gigakernel-2026-11-28-desktop.svg)
+![MRML Gigakernel architecture: owner-selected boot, a small privileged core, separate microVM service roles, and evidence grouped by test environment](docs/images/gigakernel-2026-12-03.svg)
 
-**2026-11-28 UTC · source commit [ec1bd7c71f3b5f2d749ba0af17e4d404da5e7ca7](https://github.com/mitchellmachine/mrml/commit/ec1bd7c71f3b5f2d749ba0af17e4d404da5e7ca7).** QEMU verified a signed desktop microVM's terminal echo on emulated VGA, including a separate test with emulated keyboard events. The [Chromebook candidate](docs/platform/UEFI_BOOT_MANAGEMENT.md#dragonair-desktop-scanout-check) uses synthetic input and has not run on the Chromebook. The two xHCI admission routes, five input decoders, and emulated USB write are separate checks; none proves physical input or storage.
+**2026-12-03 UTC. Source commit: [`f01a41eba4847076bec958715390a074a26b1414`](https://github.com/mitchellmachine/mrml/commit/f01a41eba4847076bec958715390a074a26b1414).**
+The diagram shows the placement rule and each service's role. Evidence is scoped to the environment in which it was collected:
+
+- **Display and input:** [QEMU verified signed desktop echo and emulated keyboard input](docs/platform/UEFI_BOOT_MANAGEMENT.md#dragonair-desktop-scanout-check). The Dragonair displayed both unscaled and scaled diagnostic previews using synthetic input. Physical keyboard and mouse routes remain unverified. QEMU produced two separate xHCI admission routes without starting those driver guests.
+- **Accessibility and storage:** [Windows UI Automation and Arch BRLTTY via AT-SPI](docs/accessibility/DEVELOPMENT_DESKTOP.md) were tested with private displays, not physical Braille. [USB write/readback and supervised FAT32 mount registration](docs/storage/STORAGE_AND_OPTICAL.md#native-usb-mass-storage-bring-up) have separate emulated and component evidence, not a physical USB write.
+- **Graphics and IPC:** [CPU rendering](docs/gpu/graphics-api/CPU_REFERENCE.md) has focused tests. The [authenticated live service handoff](docs/gpu/graphics-api/GUEST_HANDOFF.md) and matched two-microVM IPC measurement remain open. Hosted results do not establish live guest performance.
+
+[Previous architecture snapshot (2026-11-28 UTC)](docs/images/gigakernel-2026-11-28-desktop.svg).
 
 ### Security snapshot
 
 ![Gigakernel security layers: owner-controlled boot, signed microVM admission, memory protections, control-flow hardening, affected-CPU mitigations, and the remaining DMA ownership gate](docs/images/gigakernel-security-2026-11-29.svg)
 
-**2026-11-29 UTC · GitHub baseline [fe55ba651ad6a1f92191e47956ebd861595b2442](https://github.com/mitchellmachine/mrml/commit/fe55ba651ad6a1f92191e47956ebd861595b2442).** The architecture image above remains a historical snapshot. This companion diagram also labels results from separate development fixtures, not features shipped by that baseline:
+**2026-11-29 UTC · GitHub baseline [fe55ba651ad6a1f92191e47956ebd861595b2442](https://github.com/mitchellmachine/mrml/commit/fe55ba651ad6a1f92191e47956ebd861595b2442).** This separate security snapshot keeps its original baseline and includes development fixture results. Those results do not establish features shipped by that baseline:
 
 - **Memory and isolation:** Cold QEMU boots placed the same signed kernel at different virtual bases. The same signed service ran at two selected bases on Windows WHP and Linux KVM, with write/execute separation, an unmapped stack guard, and clean retirement. Service relocation is not production ASLR; trusted seed transfer and normal supervisor admission are still pending.
 - **Control flow and CPU mitigations:** IBT landing-target checks and an experimental PE32+ KCFI fixture are not production kernel CET or KCFI enforcement. Hosted Intel and AMD checks cover selected affected CPU cases. Live eIBRS and IBPB enforcement across trust domains is still pending.

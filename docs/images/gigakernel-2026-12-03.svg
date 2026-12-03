@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1000" viewBox="0 0 1120 1000" role="img" aria-labelledby="snapshot-title snapshot-description">
+  <title id="snapshot-title">MRML Gigakernel architecture, 2026-12-03 UTC</title>
+  <desc id="snapshot-description">Owner-selected boot policy hands off to a small privileged core. A supervisor admits ordinary applications and services into microVMs with no native fallback. Input, storage, desktop, graphics, audio, and inference have separate roles. The dated evidence distinguishes physical display scanout, QEMU and hosted fixtures, tested components, and the unverified installed two-microVM IPC path.</desc>
+  <defs>
+    <style>
+      text { font-family: system-ui, sans-serif; fill: #f4f7ff; }
+      .title { font-size: 39px; font-weight: 750; }
+      .label { font-size: 19px; font-weight: 700; }
+      .body { font-size: 16px; fill: #d9e6f4; }
+      .small { font-size: 14px; fill: #d9e6f4; }
+      .mono { font-family: monospace; font-size: 14px; fill: #bdcfe5; }
+      .accent,.physical,.fixture,.tested,.pending { font-size: 12px; font-weight: 750; letter-spacing: 1px; }
+      .accent,.fixture { fill: #91ddff; }
+      .physical { fill: #9fe8bf; }
+      .tested { fill: #c5b8ff; }
+      .pending { fill: #ffd291; }
+      .panel { fill: #17273b; stroke: #415e7a; }
+      .core { fill: #16374a; stroke: #74c5e7; }
+      .frame { fill: #101e2f; stroke: #5b7b9b; stroke-dasharray: 5 5; }
+      .link { stroke: #83b8d5; stroke-width: 1.5; fill: none; }
+    </style>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1 1 L7 4 L1 7" fill="none" stroke="#83b8d5" stroke-width="1.5"/>
+    </marker>
+  </defs>
+  <rect width="1120" height="1000" rx="20" fill="#0c1624"/>
+  <text x="35" y="40" class="accent">ARCHITECTURE SNAPSHOT  /  2026-12-03 UTC</text>
+  <text x="33" y="82" class="title">MRML Gigakernel</text>
+  <text x="35" y="107" class="mono">SOURCE COMMIT  f01a41eba4847076bec958715390a074a26b1414</text>
+  <rect x="34" y="127" width="1052" height="70" rx="12" class="panel"/>
+  <text x="53" y="155" class="label">Owner policy, firmware and authenticated loader</text>
+  <text x="53" y="179" class="body">Select the boot policy and release, then hand off to the privileged core.</text>
+  <path d="M560 198 v18" class="link" marker-end="url(#arrow)"/>
+  <rect x="34" y="220" width="1052" height="98" rx="12" class="core"/>
+  <text x="53" y="248" class="accent">PRIVILEGED CORE</text>
+  <text x="53" y="275" class="label">Gigakernel + hardware virtualization</text>
+  <text x="53" y="299" class="body">CPU scheduling, memory protection, capability-checked IPC and microVM mechanisms.</text>
+  <path d="M560 319 v17" class="link" marker-end="url(#arrow)"/>
+  <rect x="34" y="340" width="1052" height="273" rx="12" class="frame"/>
+  <text x="53" y="371" class="label">Total MicroVM isolation: placement rule</text>
+  <text x="53" y="399" class="body">The supervisor admits ordinary apps and services into microVMs. Failed admission means no native fallback.</text>
+  <path d="M560 408 v13 H213 v14 M560 421 v14 M560 421 H907 v14" class="link"/>
+  <rect x="48" y="439" width="330" height="149" rx="12" class="panel"/>
+  <text x="64" y="465" class="accent">01  /  DEVICE INPUT</text>
+  <text x="64" y="496" class="label">Controller and decoder roles</text>
+  <text x="64" y="522" class="small">Hardware supervisor: one xHCI role per</text>
+  <text x="64" y="543" class="small">controller. USB keyboard, mouse and tablet</text>
+  <text x="64" y="564" class="small">are separate from the PS/2 input services.</text>
+  <rect x="395" y="439" width="330" height="149" rx="12" class="panel"/>
+  <text x="411" y="465" class="accent">02  /  STORAGE</text>
+  <text x="411" y="496" class="label">Storage, FAT32 and USB</text>
+  <text x="411" y="522" class="small">Storage binds the filesystem route.</text>
+  <text x="411" y="543" class="small">FAT32 and USB storage have separate</text>
+  <text x="411" y="564" class="small">filesystem and block-device roles.</text>
+  <rect x="742" y="439" width="330" height="149" rx="12" class="panel"/>
+  <text x="758" y="465" class="accent">03  /  DESKTOP &amp; COMPUTE</text>
+  <text x="758" y="496" class="label">Desktop and service roles</text>
+  <text x="758" y="522" class="small">Semantic Scene Graph for accessible UI.</text>
+  <text x="758" y="543" class="small">Graphics has a CPU reference backend.</text>
+  <text x="758" y="564" class="small">Audio and inference have separate roles.</text>
+  <text x="35" y="647" class="accent">EVIDENCE AT THE SOURCE REVISION</text>
+  <rect x="48" y="666" width="330" height="126" rx="12" class="panel"/>
+  <text x="64" y="690" class="physical">PHYSICAL DISPLAY</text>
+  <text x="64" y="715" class="label">Dragonair scanout</text>
+  <text x="64" y="739" class="small">Unscaled and scaled previews observed.</text>
+  <text x="64" y="758" class="small">Synthetic keys; physical input unverified.</text>
+  <rect x="395" y="666" width="330" height="126" rx="12" class="panel"/>
+  <text x="411" y="690" class="fixture">QEMU FIXTURES</text>
+  <text x="411" y="715" class="label">Input routing and scanout</text>
+  <text x="411" y="739" class="small">Two separate xHCI admission routes.</text>
+  <text x="411" y="758" class="small">Signed desktop echo verified on VGA.</text>
+  <text x="411" y="777" class="small">Controller guest launch not shown.</text>
+  <rect x="742" y="666" width="330" height="126" rx="12" class="panel"/>
+  <text x="758" y="690" class="fixture">HOSTED / EMULATED</text>
+  <text x="758" y="715" class="label">Accessible desktop</text>
+  <text x="758" y="739" class="small">Windows UI Automation and Arch</text>
+  <text x="758" y="758" class="small">BRLTTY via AT-SPI verified. Physical</text>
+  <text x="758" y="777" class="small">Braille remains unverified.</text>
+  <rect x="48" y="806" width="330" height="126" rx="12" class="panel"/>
+  <text x="64" y="830" class="fixture">HOSTED / EMULATED</text>
+  <text x="64" y="855" class="label">USB write and readback</text>
+  <text x="64" y="879" class="small">Fixed record on emulated USB 2 and 3.</text>
+  <text x="64" y="898" class="small">No physical USB write verified.</text>
+  <rect x="395" y="806" width="330" height="126" rx="12" class="panel"/>
+  <text x="411" y="830" class="tested">COMPONENT TESTS</text>
+  <text x="411" y="855" class="label">Graphics and storage</text>
+  <text x="411" y="879" class="small">CPU rendering and supervised FAT32</text>
+  <text x="411" y="898" class="small">mount registration have focused tests.</text>
+  <text x="411" y="917" class="small">Full service placement is unverified.</text>
+  <rect x="742" y="806" width="330" height="126" rx="12" class="panel"/>
+  <text x="758" y="830" class="pending">OPEN END-TO-END TEST</text>
+  <text x="758" y="855" class="label">Installed pair IPC</text>
+  <text x="758" y="879" class="small">Authenticated live service handoff and</text>
+  <text x="758" y="898" class="small">matched two-microVM IPC measurement</text>
+  <text x="758" y="917" class="small">remain unverified.</text>
+  <text x="35" y="968" class="small">The topology shows intended roles. The evidence cards state what actually ran and where.</text>
+</svg>
