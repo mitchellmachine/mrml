@@ -95,6 +95,131 @@ pub fn inspect<const N: usize>(
     Ok(())
 }
 
+/// Read-only advisory about incomplete cleanup, bound to one exact incarnation.
+/// Its presence is evidence for owner review, never an instruction to restart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CleanupAdvisory {
+    instance: Instance,
+}
+
+impl CleanupAdvisory {
+    pub fn instance(self) -> Instance {
+        self.instance
+    }
+
+    pub fn accessible_text(self) -> &'static str {
+        "Warning: service cleanup is unconfirmed. Review the service before recovery."
+    }
+}
+
+/// Presentation state for one exact service. A missing route leaves the
+/// advisory readable. Pumping the UI never repeats its live announcement.
+pub struct CleanupNotice {
+    pub advisory: CleanupAdvisory,
+    announcement_pending: bool,
+    sound_pending: bool,
+}
+
+/// Shared by the alert presenter across notices. Ticks are monotonic seconds.
+#[derive(Default)]
+pub struct AudibleCooldown {
+    last: Option<u64>,
+}
+
+impl CleanupNotice {
+    pub fn new(advisory: CleanupAdvisory) -> Self {
+        Self {
+            advisory,
+            announcement_pending: true,
+            sound_pending: true,
+        }
+    }
+
+    pub fn take_announcement(&mut self) -> Option<&'static str> {
+        core::mem::take(&mut self.announcement_pending).then(|| self.advisory.accessible_text())
+    }
+
+    pub fn silence(&mut self) {
+        self.sound_pending = false;
+    }
+
+    /// Claim one tone only once a usable owner-enabled output is ready.
+    pub fn take_sound(&mut self, cooldown: &mut AudibleCooldown, seconds: u64) -> bool {
+        if !self.sound_pending {
+            return false;
+        }
+        self.sound_pending = false;
+        if cooldown
+            .last
+            .is_some_and(|last| seconds.saturating_sub(last) < 30)
+        {
+            return false;
+        }
+        cooldown.last = Some(seconds);
+        true
+    }
+}
+
+/// Presents one incarnation through an already-authorized local view. Each read
+/// rechecks inspection and current state before exposing text. Repeated reads
+/// retain announcement and silence state while the same advisory is active.
+pub struct CleanupPresenter {
+    expected: Instance,
+    notice: Option<CleanupNotice>,
+}
+
+impl CleanupPresenter {
+    pub fn new(expected: Instance) -> Self {
+        Self {
+            expected,
+            notice: None,
+        }
+    }
+
+    pub fn refresh<'a, const N: usize>(
+        &'a mut self,
+        supervisor: &impl Supervisor,
+        caps: &CapabilitySpace<N>,
+        inspector: Capability,
+    ) -> Result<Option<&'a mut CleanupNotice>, Error> {
+        match cleanup_advisory(supervisor, caps, inspector, self.expected) {
+            Ok(Some(advisory)) => Ok(Some(
+                self.notice
+                    .get_or_insert_with(|| CleanupNotice::new(advisory)),
+            )),
+            Ok(None) => {
+                self.notice = None;
+                Ok(None)
+            }
+            Err(error) => {
+                self.notice = None;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Query a trusted supervisor afresh. A stale UI row or self-reported state
+/// cannot supply the status used to construct the advisory.
+pub fn cleanup_advisory<const N: usize>(
+    supervisor: &impl Supervisor,
+    caps: &CapabilitySpace<N>,
+    inspector: Capability,
+    expected: Instance,
+) -> Result<Option<CleanupAdvisory>, Error> {
+    authorize(
+        caps,
+        inspector,
+        Rights::INSPECT,
+        supervisor.registry_object(),
+    )?;
+    let row = supervisor
+        .current(expected.domain)
+        .filter(|row| row.instance == expected)
+        .ok_or(Error::Stale)?;
+    Ok((row.status == Status::Quarantined).then_some(CleanupAdvisory { instance: expected }))
+}
+
 pub fn request<const N: usize>(
     supervisor: &mut impl Supervisor,
     caps: &CapabilitySpace<N>,
@@ -171,6 +296,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn presentation_refresh_keeps_one_notice_and_rechecks_inspection() {
+        let mut supervisor = fixture();
+        let original = supervisor.row.instance;
+        let mut caps = CapabilitySpace::<1>::new();
+        let view = caps
+            .insert(supervisor.registry_object(), Rights::INSPECT)
+            .unwrap();
+        let mut presenter = CleanupPresenter::new(original);
+        let mut cooldown = AudibleCooldown::default();
+        supervisor.row.status = Status::Quarantined;
+        let notice = presenter
+            .refresh(&supervisor, &caps, view)
+            .unwrap()
+            .unwrap();
+        assert!(notice.take_announcement().is_some());
+        notice.silence();
+        let again = presenter
+            .refresh(&supervisor, &caps, view)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.advisory.instance(), original);
+        assert!(again.take_announcement().is_none());
+        assert!(!again.take_sound(&mut cooldown, 90));
+        supervisor.row.status = Status::Stopped;
+        assert!(
+            presenter
+                .refresh(&supervisor, &caps, view)
+                .unwrap()
+                .is_none()
+        );
+        supervisor.row.status = Status::Quarantined;
+        assert!(
+            presenter
+                .refresh(&supervisor, &caps, view)
+                .unwrap()
+                .unwrap()
+                .take_announcement()
+                .is_some()
+        );
+        supervisor.row.instance.generation = NonZeroU64::new(2).unwrap();
+        assert!(matches!(
+            presenter.refresh(&supervisor, &caps, view),
+            Err(Error::Stale)
+        ));
+        caps.revoke(view).unwrap();
+        assert!(matches!(
+            presenter.refresh(&supervisor, &caps, view),
+            Err(Error::Denied)
+        ));
+        assert_eq!((supervisor.starts, supervisor.stops), (0, 0));
+    }
+
     fn fixture() -> Fixture {
         Fixture {
             row: Row {
@@ -185,6 +363,54 @@ mod tests {
             stops: 0,
             starts: 0,
         }
+    }
+
+    #[test]
+    fn cleanup_advisory_requires_exact_inspection_and_current_generation() {
+        let mut supervisor = fixture();
+        let original = supervisor.row.instance;
+        let mut caps = CapabilitySpace::<2>::new();
+        let view = caps
+            .insert(supervisor.registry_object(), Rights::INSPECT)
+            .unwrap();
+        let wrong = caps.insert(original.domain, Rights::INSPECT).unwrap();
+        assert_eq!(
+            cleanup_advisory(&supervisor, &caps, view, original),
+            Ok(None)
+        );
+        supervisor.row.status = Status::Quarantined;
+        assert_eq!(
+            cleanup_advisory(&supervisor, &caps, wrong, original),
+            Err(Error::Denied)
+        );
+        let alert = cleanup_advisory(&supervisor, &caps, view, original)
+            .unwrap()
+            .unwrap();
+        let mut cooldown = AudibleCooldown::default();
+        let mut notice = CleanupNotice::new(alert);
+        assert_eq!(notice.take_announcement(), Some(alert.accessible_text()));
+        assert_eq!(notice.take_announcement(), None);
+        assert!(notice.take_sound(&mut cooldown, 1));
+        assert!(!notice.take_sound(&mut cooldown, 40));
+        let mut second = CleanupNotice::new(alert);
+        assert!(!second.take_sound(&mut cooldown, 30));
+        let mut silent = CleanupNotice::new(alert);
+        silent.silence();
+        assert!(!silent.take_sound(&mut cooldown, 40));
+        assert_eq!(silent.advisory, alert);
+        assert_eq!(alert.instance(), original);
+        assert!(alert.accessible_text().contains("cleanup is unconfirmed"));
+        supervisor.row.instance.generation = NonZeroU64::new(2).unwrap();
+        assert_eq!(
+            cleanup_advisory(&supervisor, &caps, view, original),
+            Err(Error::Stale)
+        );
+        caps.revoke(view).unwrap();
+        assert_eq!(
+            cleanup_advisory(&supervisor, &caps, view, original),
+            Err(Error::Denied)
+        );
+        assert_eq!((supervisor.starts, supervisor.stops), (0, 0));
     }
 
     #[test]
