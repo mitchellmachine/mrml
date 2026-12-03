@@ -137,6 +137,13 @@ demand unquestioning trust.
 > roaring lion looking for [someone] to devour.”
 > ([1 Peter 5:8](https://bible.usccb.org/bible/1peter/5))
 
+**Put on the full Armor of God**
+
+> For our wrestling is not against flesh and blood; but against principalities
+> and powers, against the rulers of the world of this darkness, against the
+> spirits of wickedness in the high places.
+> ([Ephesians 6:12, Douay-Rheims](https://douayrheims.org/ephesians/6/))
+
 Researchers have documented government use of commercial spyware such as
 [Pegasus](https://citizenlab.ca/research/new-pegasus-spyware-abuses-identified-in-mexico/)
 and [Graphite](https://citizenlab.ca/research/a-first-look-at-paragons-proliferating-spyware-operations/).
