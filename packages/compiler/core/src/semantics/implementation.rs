@@ -201,6 +201,7 @@ pub enum SemanticErrorKind {
     EnumVariantCastRequiresFieldlessEnum,
     ShadowedCoreLayoutPath,
     ShadowedCorePrimitivePath,
+    ShadowedCoreAssertionImport,
     RecursiveStructFieldType,
     PackedStructContainsAlignedStruct,
     EnumDiscriminantTargetWidth,
@@ -221,6 +222,7 @@ pub enum SemanticErrorKind {
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,
     UnsupportedConstantType,
+    ConstantAssertionFailed,
     ConstantOutOfRange,
     Expression(ExpressionErrorKind),
     Lowering(IrErrorKind),
@@ -258,6 +260,14 @@ pub fn analyze_constants<
     {
         return Err(SemanticError {
             kind: SemanticErrorKind::ShadowedCorePrimitivePath,
+            span,
+        });
+    }
+    if !module.resolves_external_core()
+        && let Some(span) = module.relative_assertion_core_import()
+    {
+        return Err(SemanticError {
+            kind: SemanticErrorKind::ShadowedCoreAssertionImport,
             span,
         });
     }
@@ -317,12 +327,12 @@ pub fn analyze_constants<
             Item::UseAlias(alias) => {
                 let targets = module.import_targets(item_index);
                 let has_value = targets.value.is_some()
-                    || targets.layout.function.is_some()
+                    || targets.builtins.function.is_some()
                     || matches!(
                         targets.type_binding,
                         Some(crate::parser::TypeBinding::EnumVariant { .. })
                     );
-                let has_macro = targets.layout.offset_of;
+                let has_macro = targets.builtins.macro_binding.is_some();
                 if !has_value && !has_macro && targets.type_binding.is_none() {
                     let kind = if module.value_name(alias.target).is_none() {
                         SemanticErrorKind::CyclicImport
@@ -1017,10 +1027,14 @@ pub(crate) fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS:
             .ok()
             .and_then(crate::ScalarType::from_name)
     };
-    let layout_names = |name: &str| module.layout_names(name);
+    let builtin_names = |name: &str| module.builtin_names(name);
     let mut expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
         .without_block_bindings()
-        .parse_module_initializer(Some(&scalar_types), Some(&layout_names))
+        .parse_module_initializer(
+            Some(&scalar_types),
+            Some(&builtin_names),
+            crate::expression::ModuleInitializerMode::Scalar,
+        )
         .ok()?;
     resolve_enum_variant_casts(module, &mut expression, 0).ok()?;
     let resolver = ArrayLengthValues { module, constants, target };
@@ -1644,12 +1658,12 @@ fn scan_scalar_const_references<
     None
 }
 
-fn scoped_layout_names<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+fn scoped_builtin_names<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     path: &str,
     is_local: impl Fn(&str) -> bool,
-) -> crate::expression::LayoutNames {
-    let mut names = module.layout_names(path);
+) -> crate::expression::BuiltinNames {
+    let mut names = module.builtin_names(path);
     if let Some((name, false)) = crate::parser::flat_type_name(path)
         && is_local(name)
     {
@@ -1727,10 +1741,10 @@ fn unavailable_scalar_const_helper_dependency<
         for statement in body.statements().iter().flatten() {
             let mut scan = |source: &str, condition: bool, inner: &ConstLexicalBinding<'_>| {
                 let is_visible = |name: &str| is_local(visible, name) || inner(name);
-                let layout_names = |path: &str| scoped_layout_names(module, path, is_visible);
+                let builtin_names = |path: &str| scoped_builtin_names(module, path, is_visible);
                 let parser =
                     crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(source)
-                        .with_layout_names(&layout_names)
+                        .with_builtin_names(&builtin_names)
                         .with_module_scalar_types(&scalar_types);
                 let expression = if condition { parser.parse_condition() } else { parser.parse() }
                     .ok()?;
@@ -1825,14 +1839,14 @@ fn unavailable_scalar_const_helper_dependency<
                 continue 'helpers;
             }
         }
-        let layout_names = |path: &str| {
-            scoped_layout_names(module, path, |name| is_local(locals.len(), name))
-        };
-        if let Ok(tail) =
-            crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(body.tail_expression)
-                .with_layout_names(&layout_names)
-                .with_module_scalar_types(&scalar_types)
-                .parse()
+        let builtin_names =
+            |path: &str| scoped_builtin_names(module, path, |name| is_local(locals.len(), name));
+        if let Ok(tail) = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(
+            body.tail_expression,
+        )
+        .with_builtin_names(&builtin_names)
+        .with_module_scalar_types(&scalar_types)
+        .parse()
             && let Some(dependency) = scan_scalar_const_references(
                 &tail,
                 values,
@@ -2479,19 +2493,40 @@ fn evaluate_module_constant<
     target: TargetLayout,
     allow_deferral: bool,
 ) -> Result<ModuleConstantEvaluation<'source>, SemanticError> {
-    let ty = resolve_module_scalar_type_name(module, constant.ty.text).map_err(|kind| {
-        SemanticError {
+    let (ty, anonymous_unit) = resolve_module_type_name(module, constant.ty.text)
+        .and_then(|ty| match ty {
+            ResolvedSourceType::Scalar(name) => Ok((name, false)),
+            ResolvedSourceType::Unit if constant.name == "_" => Ok(("bool", true)),
+            _ => Err(SemanticErrorKind::UnknownScalarTypeAliasTarget),
+        })
+        .map_err(|kind| SemanticError {
             kind: if kind == SemanticErrorKind::UnknownScalarTypeAliasTarget {
                 SemanticErrorKind::UnsupportedConstantType
             } else {
                 kind
             },
             span: constant.ty.span,
-        }
-    })?;
+        })?;
+    let result = |ty, value| {
+        ModuleConstantEvaluation::Value(Constant {
+            name: constant.name,
+            ty,
+            value,
+            span: Span {
+                start: constant.name_span.start,
+                end: constant.initializer_span.end,
+            },
+        })
+    };
+    if anonymous_unit
+        && crate::parser::is_unit_type(crate::parser::ungrouped_type(constant.initializer))
+    {
+        return Ok(result("()", 0));
+    }
+
     let integer_type = crate::IntegerType::from_name(ty);
     let scalar_types = |name: &str| resolve_expression_scalar_type(module, name);
-    let layout_names = |name: &str| module.layout_names(name);
+    let builtin_names = |name: &str| module.builtin_names(name);
     let binding_conflicts = |name: &str| module.binding_conflicts_with_value(name);
     let value_types = |expression: &ExprKind<'_>| {
         let ty = match *expression {
@@ -2513,10 +2548,17 @@ fn evaluate_module_constant<
             matches!(ty, crate::ScalarType::Integer(_) | crate::ScalarType::Bool)
         })
     };
+    let mode = if anonymous_unit {
+        crate::expression::ModuleInitializerMode::AnonymousUnit {
+            external_core: module.resolves_external_core(),
+        }
+    } else {
+        crate::expression::ModuleInitializerMode::Scalar
+    };
     let mut tree = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(constant.initializer)
         .with_value_binding_conflicts(&binding_conflicts)
         .with_const_binding_statements(&value_types)
-        .parse_module_initializer(Some(&scalar_types), Some(&layout_names))
+        .parse_module_initializer(Some(&scalar_types), Some(&builtin_names), mode)
         .map_err(|error| SemanticError {
             kind: SemanticErrorKind::Expression(error.kind),
             span: Span {
@@ -2596,15 +2638,16 @@ fn evaluate_module_constant<
                 }
             })?
         };
-        return Ok(ModuleConstantEvaluation::Value(Constant {
-            name: constant.name,
-            ty,
-            value: u128::from(value),
-            span: Span {
-                start: constant.name_span.start,
-                end: constant.initializer_span.end,
-            },
-        }));
+        if anonymous_unit {
+            if !value {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::ConstantAssertionFailed,
+                    span: constant.initializer_span,
+                });
+            }
+            return Ok(result("()", 0));
+        }
+        return Ok(result(ty, u128::from(value)));
     };
     let requires_typed_evaluation = expression_contains_call(&tree, tree.root(), 0)
         || expression_requires_typed_integer_evaluation(&tree, &values);
@@ -2688,15 +2731,7 @@ fn evaluate_module_constant<
             span: constant.initializer_span,
         });
     }
-    Ok(ModuleConstantEvaluation::Value(Constant {
-        name: constant.name,
-        ty,
-        value,
-        span: Span {
-            start: constant.name_span.start,
-            end: constant.initializer_span.end,
-        },
-    }))
+    Ok(result(ty, value))
 }
 
 #[derive(Clone, Copy)]
@@ -3361,9 +3396,9 @@ fn evaluate_const_function_result<
 ) -> Result<u128, SemanticErrorKind> {
     let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
     let scalar_types = |name: &str| resolve_expression_scalar_type(context.module, name);
-    let layout_names = |path: &str| const_layout_names(context.module, bindings, path);
+    let builtin_names = |path: &str| const_builtin_names(context.module, bindings, path);
     let value = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(source)
-        .with_layout_names(&layout_names)
+        .with_builtin_names(&builtin_names)
         .with_module_scalar_types(&scalar_types)
         .parse()
         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
@@ -3385,10 +3420,10 @@ fn evaluate_const_conditional_returns<
 ) -> Result<Option<u128>, SemanticErrorKind> {
     let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
     let scalar_types = |name: &str| resolve_expression_scalar_type(context.module, name);
-    let layout_names = |path: &str| const_layout_names(context.module, bindings, path);
+    let builtin_names = |path: &str| const_builtin_names(context.module, bindings, path);
     let parse_value = |source| {
         let value = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(source)
-            .with_layout_names(&layout_names)
+            .with_builtin_names(&builtin_names)
             .with_module_scalar_types(&scalar_types)
             .parse()
             .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
@@ -3399,7 +3434,7 @@ fn evaluate_const_conditional_returns<
     for branch in branches.iter().flatten() {
         let condition =
             crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(branch.condition)
-                .with_layout_names(&layout_names)
+                .with_builtin_names(&builtin_names)
                 .with_module_scalar_types(&scalar_types)
                 .parse_condition()
                 .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
@@ -3441,12 +3476,12 @@ fn evaluate_const_result_value<
     }
 }
 
-fn const_layout_names<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+fn const_builtin_names<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     bindings: &[Option<ConstCallArgument<'_>>],
     path: &str,
-) -> crate::expression::LayoutNames {
-    scoped_layout_names(module, path, |name| {
+) -> crate::expression::BuiltinNames {
+    scoped_builtin_names(module, path, |name| {
         bindings.iter().flatten().any(|binding| binding.name == name)
     })
 }
@@ -3618,14 +3653,15 @@ fn evaluate_const_body_statements<'source, const MAX_ITEMS: usize, const MAX_PAR
                 let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
                 let scalar_types =
                     |name: &str| resolve_expression_scalar_type(context.module, name);
-                let layout_names = |path: &str| const_layout_names(context.module, bindings, path);
+                let builtin_names =
+                    |path: &str| const_builtin_names(context.module, bindings, path);
                 let mut selected = None;
                 for branch in conditional.branches().iter().flatten() {
                     let condition =
                         crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(
                             branch.condition,
                         )
-                        .with_layout_names(&layout_names)
+                        .with_builtin_names(&builtin_names)
                         .with_module_scalar_types(&scalar_types)
                         .parse_condition()
                         .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
@@ -3706,10 +3742,10 @@ fn evaluate_const_expression_statement<
     }
     let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
     let scalar_types = |name: &str| resolve_expression_scalar_type(context.module, name);
-    let layout_names = |path: &str| const_layout_names(context.module, bindings, path);
+    let builtin_names = |path: &str| const_builtin_names(context.module, bindings, path);
     let tree =
         crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(statement.expression)
-            .with_layout_names(&layout_names)
+            .with_builtin_names(&builtin_names)
             .with_module_scalar_types(&scalar_types)
             .parse()
             .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
@@ -3776,10 +3812,10 @@ fn evaluate_const_local<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
 ) -> Result<(), SemanticErrorKind> {
     let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
     let scalar_types = |name: &str| resolve_expression_scalar_type(context.module, name);
-    let layout_names = |path: &str| const_layout_names(context.module, bindings, path);
+    let builtin_names = |path: &str| const_builtin_names(context.module, bindings, path);
     let tree =
         crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(local.initializer)
-            .with_layout_names(&layout_names)
+            .with_builtin_names(&builtin_names)
             .with_module_scalar_types(&scalar_types)
             .parse()
             .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
@@ -3854,12 +3890,13 @@ fn evaluate_const_assignment<'source, const MAX_ITEMS: usize, const MAX_PARAMETE
     }
     let bindings = &resolver.arguments[resolver.constant_count..resolver.count];
     let scalar_types = |name: &str| resolve_expression_scalar_type(context.module, name);
-    let layout_names = |path: &str| const_layout_names(context.module, bindings, path);
-    let tree = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(assignment.value)
-        .with_layout_names(&layout_names)
-        .with_module_scalar_types(&scalar_types)
-        .parse()
-        .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
+    let builtin_names = |path: &str| const_builtin_names(context.module, bindings, path);
+    let tree =
+        crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(assignment.value)
+            .with_builtin_names(&builtin_names)
+            .with_module_scalar_types(&scalar_types)
+            .parse()
+            .map_err(|error| SemanticErrorKind::Expression(error.kind))?;
     if assignment.binding_name() == "_" {
         if assignment.operator != crate::AssignmentOperator::Assign {
             return Err(SemanticErrorKind::UnsupportedConstCall);
@@ -3951,8 +3988,8 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
             *name = Some(binding.name);
         }
     }
-    let layout_names = |path: &str| {
-        scoped_layout_names(context.module, path, |name| {
+    let builtin_names = |path: &str| {
+        scoped_builtin_names(context.module, path, |name| {
             lexical_names.iter().flatten().any(|local| *local == name)
         })
     };
@@ -3961,7 +3998,7 @@ fn evaluate_const_loop<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: us
         .condition
         .map(|source| -> Result<_, SemanticErrorKind> {
             let tree = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(source)
-                .with_layout_names(&layout_names)
+                .with_builtin_names(&builtin_names)
                 .with_module_scalar_types(&scalar_types)
                 .parse_condition()
                 .map_err(|error| SemanticErrorKind::Expression(error.kind))?;

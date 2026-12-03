@@ -454,6 +454,12 @@ impl CompileError {
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedConstantType) => {
                 "constant type is outside the supported scalar subset"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::ConstantAssertionFailed) => {
+                "compile-time assertion failed"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::ShadowedCoreAssertionImport) => {
+                "relative core assertion import is shadowed by a module declaration"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::CyclicTypeAlias) => {
                 "cycle in local type aliases"
             }
@@ -2811,6 +2817,136 @@ mod tests {
         let invalid = source.replace("== 16", "== 16u16");
         let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
         assert!(matches!(error.kind, CompileErrorKind::Semantic(_)));
+    }
+
+    #[test]
+    fn parenthesized_local_bindings_preserve_type_and_mutability() {
+        let source = concat!(
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+            "let ((mut value)): i32 = 40; value += 2; value }",
+        );
+        let ungrouped = source.replace("((mut value))", "mut value");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&ungrouped, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("((mut value))", "mut (value)");
+        assert!(compile(&invalid, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn qualified_assertion_imports_require_a_macro_binding() {
+        let source = concat!(
+            "use core::assert as check; const VALUE: i32 = 42; ",
+            "const _: () = { self::check!(true); crate::check!(VALUE == 42); }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let direct = source
+            .replace("self::check!", "check!")
+            .replace("crate::check!", "check!");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&direct, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let missing_import = source.replace("self::check!", "self::assert!");
+        assert!(compile(&missing_import, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn assertion_macro_imports_preserve_macro_namespace() {
+        let source = concat!(
+            "use core::assert as VALUE; const VALUE: i32 = 42; ",
+            "const _: () = VALUE!(VALUE == 42); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let direct = source
+            .replace("use core::assert as VALUE; ", "")
+            .replace("VALUE!", "assert!");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&direct, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let duplicate = source.replace(
+            "use core::assert as VALUE;",
+            "use core::mem::offset_of as VALUE; use core::assert as VALUE;",
+        );
+        let error = compile(&duplicate, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition)
+        );
+    }
+
+    #[test]
+    fn anonymous_assertions_resolve_qualified_core_macro_paths() {
+        let source = concat!(
+            "struct LocalCore; use self::LocalCore as core; ",
+            "const _: () = ::r#core::r#assert!(42 == 42); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        let control = source.replace("::r#core::r#assert!", "assert!");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let shadowed = source.replace("::r#core::r#assert!", "core::assert!");
+        assert!(compile(&shadowed, "answer", ObjectFormat::Elf64).is_err());
+    }
+
+    #[test]
+    fn anonymous_unit_assertion_blocks_preserve_statement_order() {
+        let source = concat!(
+            "const _: () = { assert!(true); assert!(VALUE == 42); () }; ",
+            "const VALUE: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let direct = source.replace(
+            "{ assert!(true); assert!(VALUE == 42); () }",
+            "assert!(VALUE == 42)",
+        );
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&direct, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("VALUE == 42", "VALUE == 43");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::ConstantAssertionFailed)
+        );
+    }
+
+    #[test]
+    fn anonymous_unit_assertions_are_checked_before_object_emission() {
+        let source = concat!(
+            "const _: () = assert!(VALUE == 42); const VALUE: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { VALUE }",
+        );
+        let control = source.replace("const _: () = assert!(VALUE == 42); ", "");
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(source, "answer", format).unwrap();
+            let expected = compile(&control, "answer", format).unwrap();
+            assert_eq!(object.bytes(), expected.bytes());
+        }
+
+        let invalid = source.replace("VALUE == 42", "VALUE == 43");
+        let error = compile(&invalid, "answer", ObjectFormat::Elf64).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::ConstantAssertionFailed)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&invalid[span.start..span.end], "assert!(VALUE == 43)");
     }
 
     #[test]
