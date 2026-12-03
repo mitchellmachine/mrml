@@ -584,8 +584,10 @@ Rust function. MRML ABI exports require a definition without an explicit
 `extern` ABI.
 
 Freestanding sources accept leading, argument-free `#![no_std]` and
-`#![no_main]` attributes, including raw identifier spellings. The driver's
-`--function` option selects the entry declaration explicitly.
+`#![no_main]` attributes, including raw identifier spellings. A leading
+`#![cfg_attr(...)]` can select these attributes using the same predicates
+and nesting rules as item attributes. The driver's `--function` option
+selects the entry declaration explicitly.
 
 Item-level `#[cfg(...)]` supports `true` and `false` literals and can
 combine predicates with `all`, `any`, and `not`. Raw identifier spellings
@@ -598,6 +600,14 @@ Disabled inline and external module declarations are accepted, with
 balanced delimiters required for inline bodies. Platform and feature
 predicates, enabled module loading, and test artifact compilation remain
 outside this source subset.
+Named and tuple struct fields and enum variants accept `#[cfg(...)]` and
+`#[cfg_attr(...)]` that generates `cfg` guards. The selected fields determine
+names, tuple indices, and layout. The selected variants determine names,
+implicit discriminants, and payload layout. The supported integer, C, and
+transparent payload layouts use the same predicates on their fields.
+A payload with no selected fields keeps its tuple or record constructor form,
+including in enums with the default Rust representation.
+Layout and discriminant lookups replay the declaration's configuration.
 Item-level `#[cfg_attr(...)]` uses the same predicates to apply supported
 `cfg`, `repr`, `inline`, and `cold` attributes. Lists can be nested and
 accept trailing commas. Inactive attributes are read as delimited source
