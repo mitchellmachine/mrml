@@ -60,6 +60,34 @@ async function main(){
     fs.writeFileSync(path.join(root,'server.ext'),'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n');
     oracle(openssl,['x509','-req','-days','1','-in','server.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-extfile','server.ext','-out','server.pem']);
     const server=h2.createSecureServer({key:fs.readFileSync(path.join(root,'server.key')),cert:Buffer.concat([fs.readFileSync(path.join(root,'server.pem')),fs.readFileSync(path.join(root,'ca.pem'))]),minVersion:'TLSv1.3',maxVersion:'TLSv1.3'});
+    if (process.argv.includes('--public-discovery')) {
+        let gets = 0, posts = 0, invalid = false;
+        server.on('stream', (stream, headers) => {
+            const chunks = [];
+            stream.on('data', chunk => chunks.push(chunk));
+            stream.on('end', () => {
+                const body = Buffer.concat(chunks).toString('ascii');
+                const route = headers[':path'];
+                const get = headers[':method'] === 'GET' && /^\/fixture\/(?:a|b)\.git\/info\/refs\?service=git-upload-pack$/.test(route);
+                const post = headers[':method'] === 'POST' && /^\/fixture\/(?:a|b)\.git\/git-upload-pack$/.test(route);
+                const prefixes = body.match(/ref-prefix /g) || [];
+                if (headers.authorization || !(get || post) || (post && (!body.includes('command=ls-refs\n') || body.includes('command=fetch') || prefixes.length !== 2 || !body.includes('ref-prefix refs/heads/main\n') || !body.includes('ref-prefix refs/notes/mrml-ml-dsa-65-v1\n')))) {
+                    invalid = true; stream.respond({':status':403}); stream.end(); return;
+                }
+                if (get) gets++; else posts++;
+                stream.respond({':status':200,'content-type':'application/x-git-upload-pack-'+(get?'advertisement':'result')});
+                stream.end(get ? Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), packets(['version 2\n','ls-refs=unborn\n','fetch=shallow wait-for-done filter\n','object-format=sha1\n'])]) : packets(['a'.repeat(40)+' refs/heads/main\n']));
+            });
+        });
+        try {
+            await new Promise((res,rej)=>server.once('error',rej).listen(0,'127.0.0.1',res));
+            const url = 'https://localhost:'+server.address().port;
+            const r = await run(['verify-mrml','--discover-fixture-public',url+'/fixture/a.git',url+'/fixture/b.git'],'');
+            if (invalid || gets !== 2 || posts !== 2 || r.code || !r.msg.includes('advertised main tips agree') || !r.msg.includes('refs/notes/mrml-ml-dsa-65-v1 not advertised') || !r.msg.includes('freshness unknown')) throw Error('discovery fixture failed '+r.msg+' requests '+gets+'/'+posts);
+            console.log('anonymous discovery passed on two loopback mirrors, 2 GET and 2 ls-refs');
+        } finally { server.close(); }
+        return;
+    }
     const fixtures={sha1:objects('sha1'),sha256:objects('sha256')};
     const used=new Set(); let unauthorized=0;
     server.on('stream',(stream,headers)=>{
