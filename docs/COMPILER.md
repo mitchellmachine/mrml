@@ -123,6 +123,9 @@ resolve to a constant, static, or struct constructor, including imports.
 A type-only name or a function name can be reused as a parameter binding.
 Inline const bindings in module initializers apply the same value namespace
 checks. Later local bindings can shadow earlier ones in the block.
+Ordinary `let` statements accept parentheses around a single name, a
+`mut` binding, or a wildcard. Such grouping preserves the binding's type,
+initialization, and scope.
 Functions and constants use the original declaration through either name.
 Imported structs and type aliases retain their underlying type identity.
 Imports from `core::primitive` bind supported primitive types in the type
@@ -721,6 +724,20 @@ Module initializers validate these type arguments in all branches.
 Anonymous integer and Boolean constants (`const _: Type = expression;`)
 evaluate their initializers, including forward dependencies, without
 binding a module name. Several anonymous constants can appear in one module.
+An anonymous unit constant accepts a unit literal or the prelude
+`assert!(condition)` with one Boolean constant expression and an optional
+trailing comma. A false assertion fails compilation at the initializer.
+Aliases of the unit type and forward constant dependencies are supported.
+A unit block can contain supported assertions in source order and an
+optional unit literal tail.
+The same assertion form supports `core::assert!` when the external
+crate is visible at that path and `::core::assert!` through the
+absolute external path.
+The core assertion macro can be imported and renamed in the macro
+namespace. Local aliases and reexports retain the macro identity, and
+a value can use the same spelling.
+A module-bound assertion macro accepts bare, `self::`, and `crate::`
+paths. The qualified paths require an imported macro binding.
 Module constant initializers and module-resolved array lengths can use
 `MIN`, `MAX`, and `BITS` through local integer aliases and imports,
 including `self::` and `crate::` paths. They can use `core::primitive`

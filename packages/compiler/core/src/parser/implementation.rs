@@ -1554,8 +1554,11 @@ impl<'source> ConstItem<'source> {
     pub fn parse_initializer<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.initializer)
-            .parse_module_initializer(None, None)
+        ExpressionParser::new(self.initializer).parse_module_initializer(
+            None,
+            None,
+            crate::expression::ModuleInitializerMode::Scalar,
+        )
     }
 }
 
@@ -1568,13 +1571,15 @@ enum UseScope<'source> {
     CoreMemory,
     CorePrimitive,
     CoreMarker(Option<Span>),
+    CoreAssertion(Option<Span>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExternalUse {
-    Layout(crate::expression::LayoutNames),
+    Layout(crate::expression::BuiltinNames),
     Primitive,
     SizedMarker { relative_root: Option<Span> },
+    Assertion { relative_root: Option<Span> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3117,7 +3122,7 @@ pub(crate) enum TypeBinding<'source> {
 pub(crate) struct ImportTargets<'source> {
     pub(crate) value: Option<&'source str>,
     pub(crate) type_binding: Option<TypeBinding<'source>>,
-    pub(crate) layout: crate::expression::LayoutNames,
+    pub(crate) builtins: crate::expression::BuiltinNames,
     pub(crate) public_value: bool,
     pub(crate) public_type: bool,
     pub(crate) public_macro: bool,
@@ -3278,20 +3283,18 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         .is_some()
     }
 
-    fn imported_layout_names(&self, name: &str) -> crate::expression::LayoutNames {
-        crate::expression::LayoutNames {
-            function: self.imported_target(name, |targets| targets.layout.function),
-            offset_of: self
-                .imported_target(name, |targets| targets.layout.offset_of.then_some(()))
-                .is_some(),
+    fn imported_builtin_names(&self, name: &str) -> crate::expression::BuiltinNames {
+        crate::expression::BuiltinNames {
+            function: self.imported_target(name, |targets| targets.builtins.function),
+            macro_binding: self.imported_target(name, |targets| targets.builtins.macro_binding),
         }
     }
 
-    pub(crate) fn layout_names(&self, path: &str) -> crate::expression::LayoutNames {
+    pub(crate) fn builtin_names(&self, path: &str) -> crate::expression::BuiltinNames {
         let Some((name, qualified)) = flat_type_name(path) else {
-            return crate::expression::LayoutNames::default();
+            return crate::expression::BuiltinNames::default();
         };
-        let mut names = self.imported_layout_names(name);
+        let mut names = self.imported_builtin_names(name);
         if !qualified && names.function.is_none() && !self.shadows_prelude_value(name) {
             names.function = crate::expression::LayoutFunction::from_name(name);
         }
@@ -3305,6 +3308,16 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             || self.type_item(name).is_some_and(|(_, item)| {
                 matches!(item, Item::Struct(declaration) if declaration.has_value_constructor)
             })
+    }
+
+    pub(crate) fn relative_assertion_core_import(&self) -> Option<Span> {
+        self.items().iter().flatten().find_map(|item| match item {
+            Item::UseAlias(UseAlias {
+                external: Some(ExternalUse::Assertion { relative_root }),
+                ..
+            }) => *relative_root,
+            _ => None,
+        })
     }
 
     pub(crate) fn resolves_external_core(&self) -> bool {
@@ -3387,14 +3400,22 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                 if let Some(external) = alias.external {
                     let current = match external {
                         ExternalUse::Layout(layout) => ImportTargets {
-                            layout,
+                            builtins: layout,
                             public_value: alias.public && layout.function.is_some(),
-                            public_macro: alias.public && layout.offset_of,
+                            public_macro: alias.public && layout.macro_binding.is_some(),
                             ..ImportTargets::default()
                         },
                         ExternalUse::Primitive => ImportTargets {
                             type_binding: Some(TypeBinding::Primitive(alias.target)),
                             public_type: alias.public,
+                            ..ImportTargets::default()
+                        },
+                        ExternalUse::Assertion { .. } => ImportTargets {
+                            builtins: crate::expression::BuiltinNames {
+                                macro_binding: Some(crate::expression::BuiltinMacro::Assert),
+                                ..crate::expression::BuiltinNames::default()
+                            },
+                            public_macro: alias.public,
                             ..ImportTargets::default()
                         },
                         ExternalUse::SizedMarker { .. } => ImportTargets {
@@ -3436,7 +3457,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     }
                     _ => None,
                 });
-                let imported_layout = self.imported_layout_names(alias.target);
+                let imported_builtins = self.imported_builtin_names(alias.target);
                 let mut current = ImportTargets {
                     // Constructor names participate in import binding and duplicate checks.
                     // The scalar evaluator still only looks up functions, constants, and statics.
@@ -3452,9 +3473,12 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                         .or_else(|| {
                             self.imported_target(alias.target, |targets| targets.type_binding)
                         }),
-                    layout: crate::expression::LayoutNames {
-                        function: previous.layout.function.or(imported_layout.function),
-                        offset_of: previous.layout.offset_of || imported_layout.offset_of,
+                    builtins: crate::expression::BuiltinNames {
+                        function: previous.builtins.function.or(imported_builtins.function),
+                        macro_binding: previous
+                            .builtins
+                            .macro_binding
+                            .or(imported_builtins.macro_binding),
                     },
                     ..ImportTargets::default()
                 };
@@ -3471,7 +3495,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                             }) == Some(resolved)
                     }) || self
                         .imported_target(alias.target, |targets| {
-                            targets.layout.function.filter(|_| targets.public_value)
+                            targets.builtins.function.filter(|_| targets.public_value)
                         })
                         .is_some();
                     current.public_macro = self
@@ -3525,7 +3549,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         if self.imported_enum_variant(name).is_some() {
             return None;
         }
-        if !self.imported_layout_names(name).is_empty() {
+        if !self.imported_builtin_names(name).is_empty() {
             return Some(name);
         }
         // Retain the unresolved path for missing-target and cycle diagnostics.
@@ -3908,22 +3932,42 @@ impl<'source> BodyParser<'source> {
         Ok(true)
     }
 
+    fn local_binding_pattern(&mut self) -> Result<(Token<'source>, bool), ParseError> {
+        let mut groups = 0;
+        while let Some(opening) = self
+            .peek()?
+            .filter(|token| token.kind == TokenKind::OpenParen)
+        {
+            if groups == MAX_DELIMITER_DEPTH {
+                return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(opening)));
+            }
+            self.take()?;
+            groups += 1;
+        }
+        let mutable = self.peek()?.is_some_and(|token| token.text == "mut");
+        if mutable {
+            self.take()?;
+        }
+        let token = self.take()?;
+        let name = token
+            .and_then(Token::value_identifier)
+            .filter(|name| !mutable || name.text != "_")
+            .ok_or_else(|| self.error(ParseErrorKind::ExpectedIdentifier, token))?;
+        for _ in 0..groups {
+            let closing = self.take()?;
+            if !closing.is_some_and(|token| token.kind == TokenKind::CloseParen) {
+                return Err(self.error(ParseErrorKind::UnterminatedDelimiter, closing));
+            }
+        }
+        Ok((name, mutable))
+    }
+
     fn local_record(&mut self) -> Result<Option<LocalBinding<'source>>, ParseError> {
         if !self.peek()?.is_some_and(|token| token.text == "let") {
             return Ok(None);
         }
         self.take()?;
-        let mutable = self.peek()?.is_some_and(|token| token.text == "mut");
-        if mutable {
-            self.take()?;
-        }
-        let name = self.take()?;
-        let Some(name) = name.and_then(Token::identifier) else {
-            return Err(self.error(ParseErrorKind::ExpectedIdentifier, name));
-        };
-        if mutable && name.text == "_" {
-            return Err(self.error(ParseErrorKind::ExpectedIdentifier, Some(name)));
-        }
+        let (name, mutable) = self.local_binding_pattern()?;
         let ty = if self
             .peek()?
             .is_some_and(|token| token.kind == TokenKind::Colon)
@@ -8815,7 +8859,7 @@ impl<'source> Parser<'source> {
     ) -> Result<UseAlias<'source>, ParseError> {
         let external = match scope {
             UseScope::CoreMemory => Some(ExternalUse::Layout(
-                crate::expression::LayoutNames::from_import(target.text)
+                crate::expression::BuiltinNames::from_import(target.text)
                     .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, Some(target)))?,
             )),
             UseScope::CorePrimitive if supported_core_primitive(target.text) => {
@@ -8823,6 +8867,9 @@ impl<'source> Parser<'source> {
             }
             UseScope::CoreMarker(relative_root) if target.text == "Sized" => {
                 Some(ExternalUse::SizedMarker { relative_root })
+            }
+            UseScope::CoreAssertion(relative_root) if target.text == "assert" => {
+                Some(ExternalUse::Assertion { relative_root })
             }
             UseScope::CorePrimitive | UseScope::CoreMarker(_) => {
                 return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(target)));
@@ -8901,33 +8948,40 @@ impl<'source> Parser<'source> {
             return self.use_tree(module, scope, group_depth, public);
         }
 
-        if let UseScope::Core { root, absolute } = scope {
+        let scope = if let UseScope::Core { root, absolute } = scope {
             let relative_root = (!absolute).then_some(root);
-            let scope = match target.and_then(Token::identifier).map(|name| name.text) {
-                Some("mem") => UseScope::CoreMemory,
-                Some("primitive") => UseScope::CorePrimitive,
-                Some("marker") => UseScope::CoreMarker(relative_root),
-                _ => {
-                    return Err(ParseError {
-                        kind: ParseErrorKind::UnsupportedUsePath,
-                        span: root,
-                    });
-                }
-            };
-            self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-            if let Some(span) = relative_root {
-                match scope {
-                    UseScope::CorePrimitive => {
-                        module.relative_core_primitive_import.get_or_insert(span);
+            let member = target.and_then(Token::identifier).map(|name| name.text);
+            if member == Some("assert") {
+                UseScope::CoreAssertion(relative_root)
+            } else {
+                let scope = match member {
+                    Some("mem") => UseScope::CoreMemory,
+                    Some("primitive") => UseScope::CorePrimitive,
+                    Some("marker") => UseScope::CoreMarker(relative_root),
+                    _ => {
+                        return Err(ParseError {
+                            kind: ParseErrorKind::UnsupportedUsePath,
+                            span: root,
+                        });
                     }
-                    UseScope::CoreMemory => {
-                        module.relative_core_layout_import.get_or_insert(span);
+                };
+                self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
+                if let Some(span) = relative_root {
+                    match scope {
+                        UseScope::CorePrimitive => {
+                            module.relative_core_primitive_import.get_or_insert(span);
+                        }
+                        UseScope::CoreMemory => {
+                            module.relative_core_layout_import.get_or_insert(span);
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                return self.use_tree(module, scope, group_depth, public);
             }
-            return self.use_tree(module, scope, group_depth, public);
-        }
+        } else {
+            scope
+        };
 
         if module.item_count == MAX_ITEMS {
             return Err(self.error(ParseErrorKind::TooManyItems, target));

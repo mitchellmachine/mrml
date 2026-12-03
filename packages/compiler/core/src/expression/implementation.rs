@@ -2301,28 +2301,45 @@ impl LayoutFunction {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct LayoutNames {
-    pub(crate) function: Option<LayoutFunction>,
-    pub(crate) offset_of: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BuiltinMacro {
+    OffsetOf,
+    Assert,
 }
 
-impl LayoutNames {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct BuiltinNames {
+    pub(crate) function: Option<LayoutFunction>,
+    pub(crate) macro_binding: Option<BuiltinMacro>,
+}
+
+impl BuiltinNames {
     pub(crate) fn from_import(name: &str) -> Option<Self> {
         if name == "offset_of" {
-            Some(Self { offset_of: true, ..Self::default() })
+            Some(Self {
+                macro_binding: Some(BuiltinMacro::OffsetOf),
+                ..Self::default()
+            })
         } else {
-            Some(Self { function: Some(LayoutFunction::from_name(name)?), ..Self::default() })
+            Some(Self {
+                function: Some(LayoutFunction::from_name(name)?),
+                ..Self::default()
+            })
         }
     }
 
     pub(crate) fn is_empty(self) -> bool {
-        self.function.is_none() && !self.offset_of
+        self.function.is_none() && self.macro_binding.is_none()
     }
 }
 
-pub(crate) type LayoutResolver<'source> = &'source (dyn Fn(&str) -> LayoutNames + Sync);
+pub(crate) type BuiltinNameResolver<'source> = &'source (dyn Fn(&str) -> BuiltinNames + Sync);
 type ModuleScalarTypeResolver<'source> = &'source (dyn Fn(&str) -> Option<ScalarType> + Sync);
+
+pub(crate) enum ModuleInitializerMode {
+    Scalar,
+    AnonymousUnit { external_core: bool },
+}
 
 #[derive(Clone)]
 pub struct ExpressionParser<'source, const MAX_NODES: usize> {
@@ -2337,7 +2354,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     allow_block_bindings: bool,
     const_binding_value_types: Option<ConstBindingValueTypes<'source>>,
     inside_inline_const: bool,
-    layout_names: Option<LayoutResolver<'source>>,
+    builtin_names: Option<BuiltinNameResolver<'source>>,
     module_scalar_types: Option<ModuleScalarTypeResolver<'source>>,
     value_binding_conflicts: Option<&'source (dyn Fn(&str) -> bool + Sync)>,
 }
@@ -2356,7 +2373,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             allow_block_bindings: true,
             const_binding_value_types: None,
             inside_inline_const: false,
-            layout_names: None,
+            builtin_names: None,
             module_scalar_types: None,
             value_binding_conflicts: None,
         }
@@ -2365,12 +2382,184 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
     pub(crate) fn parse_module_initializer(
         mut self,
         module_scalar_types: Option<ModuleScalarTypeResolver<'source>>,
-        layout_names: Option<LayoutResolver<'source>>,
+        builtin_names: Option<BuiltinNameResolver<'source>>,
+        mode: ModuleInitializerMode,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
         self.enum_variant_paths = true;
-        self.layout_names = layout_names;
+        self.builtin_names = builtin_names;
         self.module_scalar_types = module_scalar_types;
-        self.parse()
+        let ModuleInitializerMode::AnonymousUnit { external_core } = mode else {
+            return self.parse();
+        };
+
+        let root = if let Some(opening) = self
+            .peek()?
+            .filter(|token| token.kind == TokenKind::OpenBrace)
+        {
+            self.take()?;
+            self.anonymous_assertion_block(opening, external_core)?
+        } else {
+            self.assertion_condition(external_core)?.0
+        };
+        self.finish_root(root)
+    }
+
+    fn qualified_module_name(
+        &mut self,
+        root: Token<'source>,
+    ) -> Result<(&'source str, Span), ExpressionError> {
+        self.expect_layout_token("::")?;
+        let token = self.take()?;
+        let member = token
+            .and_then(Token::value_identifier)
+            .filter(|member| member.text != "_")
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))?;
+        let span = Span {
+            start: root.span.start,
+            end: member.span.end,
+        };
+        let name = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        Ok((name, span))
+    }
+
+    fn assertion_macro_path(&mut self, external_core: bool) -> Result<(), ExpressionError> {
+        let root = self
+            .take()?
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, None))?;
+        if matches!(root.text, "self" | "crate") {
+            let (path, span) = self.qualified_module_name(root)?;
+            if self
+                .builtin_names
+                .is_some_and(|resolve| resolve(path).macro_binding == Some(BuiltinMacro::Assert))
+            {
+                return Ok(());
+            }
+            return Err(ExpressionError {
+                kind: ExpressionErrorKind::ExpectedExpression,
+                span,
+            });
+        }
+
+        let name = root.identifier().map(|token| token.text);
+        if root.kind == TokenKind::PathSeparator {
+            self.expect_layout_token("core")?;
+        } else if name == Some("core")
+            && self
+                .peek()?
+                .is_some_and(|token| token.kind == TokenKind::PathSeparator)
+        {
+            if !external_core {
+                return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(root)));
+            }
+        } else if name.is_some_and(|name| {
+            let imported = self
+                .builtin_names
+                .and_then(|resolve| resolve(name).macro_binding);
+            imported.map_or(name == "assert", |binding| binding == BuiltinMacro::Assert)
+        }) {
+            return Ok(());
+        } else {
+            return Err(self.error(ExpressionErrorKind::ExpectedExpression, Some(root)));
+        }
+        self.expect_layout_token("::")?;
+        self.expect_layout_token("assert")?;
+        Ok(())
+    }
+
+    fn assertion_condition(
+        &mut self,
+        external_core: bool,
+    ) -> Result<(ExprId, bool), ExpressionError> {
+        self.assertion_macro_path(external_core)?;
+        self.expect_layout_token("!")?;
+        let close = self.macro_group_end()?;
+        let condition = self.expression(0, 0)?;
+        if self
+            .peek()?
+            .is_some_and(|token| token.kind == TokenKind::Comma)
+        {
+            self.take()?;
+        }
+        self.expect_layout_token(close)?;
+        Ok((condition, close == "}"))
+    }
+
+    fn anonymous_assertion_block(
+        &mut self,
+        opening: Token<'source>,
+        external_core: bool,
+    ) -> Result<ExprId, ExpressionError> {
+        let mut root = None;
+        while let Some(token) = self
+            .peek()?
+            .filter(|token| token.kind != TokenKind::CloseBrace)
+        {
+            let braced = if token.kind == TokenKind::OpenParen {
+                self.unit_literal()?;
+                false
+            } else {
+                let (condition, braced) = self.assertion_condition(external_core)?;
+                root = Some(if let Some(previous) = root {
+                    self.push(Expr {
+                        kind: ExprKind::Binary {
+                            operator: BinaryOperator::LogicalAnd,
+                            left: previous,
+                            right: condition,
+                        },
+                        span: Span {
+                            start: self.node_span(previous)?.start,
+                            end: self.node_span(condition)?.end,
+                        },
+                    })?
+                } else {
+                    condition
+                });
+                braced
+            };
+            if self
+                .peek()?
+                .is_some_and(|token| token.kind == TokenKind::Semicolon)
+            {
+                self.take()?;
+            } else if !braced {
+                break;
+            }
+        }
+        let closing = self.expect_layout_token("}")?;
+        if let Some(root) = root {
+            Ok(root)
+        } else {
+            self.push(Expr {
+                kind: ExprKind::Bool(true),
+                span: Span {
+                    start: opening.span.start,
+                    end: closing.span.end,
+                },
+            })
+        }
+    }
+
+    fn unit_literal(&mut self) -> Result<(), ExpressionError> {
+        self.expect_layout_token("(")?;
+        let mut groups = 1;
+        // A unit literal contributes no condition to the scalar tree.
+        while let Some(opening) = self
+            .peek()?
+            .filter(|token| token.kind == TokenKind::OpenParen)
+        {
+            if groups == MAX_EXPRESSION_DEPTH {
+                return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(opening)));
+            }
+            self.take()?;
+            groups += 1;
+        }
+        for _ in 0..groups {
+            self.expect_layout_token(")")?;
+        }
+        Ok(())
     }
 
     pub(crate) fn with_module_scalar_types(
@@ -2381,8 +2570,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         self
     }
 
-    pub(crate) fn with_layout_names(mut self, layout_names: LayoutResolver<'source>) -> Self {
-        self.layout_names = Some(layout_names);
+    pub(crate) fn with_builtin_names(
+        mut self,
+        builtin_names: BuiltinNameResolver<'source>,
+    ) -> Self {
+        self.builtin_names = Some(builtin_names);
         self
     }
 
@@ -2886,19 +3078,23 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         Err(self.error(ExpressionErrorKind::ExpectedExpression, field))
     }
 
+    fn macro_group_end(&mut self) -> Result<&'static str, ExpressionError> {
+        let delimiter = self.take()?;
+        match delimiter.map(|token| token.kind) {
+            Some(TokenKind::OpenParen) => Ok(")"),
+            Some(TokenKind::OpenBracket) => Ok("]"),
+            Some(TokenKind::OpenBrace) => Ok("}"),
+            _ => Err(self.error(ExpressionErrorKind::ExpectedExpression, delimiter)),
+        }
+    }
+
     fn offset_of(
         &mut self,
         start: usize,
         relative_core: Option<Span>,
     ) -> Result<ExprId, ExpressionError> {
         self.expect_layout_token("!")?;
-        let delimiter = self.take()?;
-        let close_text = match delimiter.map(|token| token.kind) {
-            Some(TokenKind::OpenParen) => ")",
-            Some(TokenKind::OpenBracket) => "]",
-            Some(TokenKind::OpenBrace) => "}",
-            _ => return Err(self.error(ExpressionErrorKind::ExpectedExpression, delimiter)),
-        };
+        let close_text = self.macro_group_end()?;
         let first = self.take()?;
         let first = first.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, first))?;
         let ty = self.flat_type_ref(first)?;
@@ -3220,11 +3416,15 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         start: usize,
         name: &str,
     ) -> Result<Option<ExprId>, ExpressionError> {
-        let Some(resolve) = self.layout_names else {
+        let Some(resolve) = self.builtin_names else {
             return Ok(None);
         };
         match self.peek()?.map(|token| token.kind) {
-            Some(TokenKind::Bang) if resolve(name).offset_of => self.offset_of(start, None).map(Some),
+            Some(TokenKind::Bang)
+                if resolve(name).macro_binding == Some(BuiltinMacro::OffsetOf) =>
+            {
+                self.offset_of(start, None).map(Some)
+            }
             Some(TokenKind::PathSeparator)
                 if self.lexer.clone().next_token().map_err(Self::lexical)?
                     .is_some_and(|next| next.text == "<") =>
@@ -3382,22 +3582,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                         .peek()?
                         .is_some_and(|next| next.kind == TokenKind::PathSeparator) =>
             {
-                self.take()?;
-                let token = self.take()?;
-                let Some(member) = token
-                    .and_then(Token::value_identifier)
-                    .filter(|member| member.text != "_")
-                else {
-                    return Err(self.error(ExpressionErrorKind::ExpectedExpression, token));
-                };
-                let span = Span {
-                    start: root.span.start,
-                    end: member.span.end,
-                };
-                let name = self.lexer.source_text(span).ok_or(ExpressionError {
-                    kind: ExpressionErrorKind::InvalidExpressionTree,
-                    span,
-                })?;
+                let (name, span) = self.qualified_module_name(root)?;
                 if let Some(query) = self.named_layout_query(span.start, name)? {
                     return Ok(query);
                 }
@@ -7608,6 +7793,13 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         } else {
             self.expression(0, 0)?
         };
+        self.finish_root(root)
+    }
+
+    fn finish_root(
+        mut self,
+        root: ExprId,
+    ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
         if let Some(token) = self.take()? {
             return Err(self.error(ExpressionErrorKind::TrailingToken, Some(token)));
         }
