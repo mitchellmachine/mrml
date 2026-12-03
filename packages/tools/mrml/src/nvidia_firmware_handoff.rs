@@ -5,7 +5,7 @@ use super::FirmwareInput;
 use std::io;
 use std::sync::mpsc::{self, Receiver};
 
-use super::super::sha256::Sha256;
+use crate::sha256::Sha256;
 #[path = "../../../services/graphics/src/firmware_validation.rs"]
 mod validation;
 use validation::{DESKTOP_5070_TI, valid_image, valid_manifest};
