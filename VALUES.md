@@ -188,6 +188,18 @@ sees, and a [VPN can show the service the VPN server’s address instead](https:
 Neither prevents an update service from recognizing the same signed-in account
 or an installation ID it already receives.
 
+Tor can improve anonymity, but it does not guarantee it. The
+[Tor Project](https://support.torproject.org/about-tor/security/attacks-on-onion-routing/)
+explains that someone who can observe both ends of a connection may be able to
+link them by comparing traffic timing. A VPN presents a different trust risk:
+a service set up to collect connection metadata could advertise itself as a
+privacy tool. That is a hypothetical risk, not a claim about any particular
+provider. In Canada, a judge can issue a
+[warrant to collect specified transmission data](https://laws-lois.justice.gc.ca/eng/acts/c-46/section-492.2.html)
+when the legal conditions are met. That is not evidence that a VPN was set up
+as a trap. I have my suspicions, but I don’t have evidence that any particular
+VPN was set up for that purpose.
+
 In Canada, the Supreme Court held in [R. v. Bykovets](https://decisions.scc-csc.ca/scc-csc/scc-csc/en/20302/1/document.do#page=18)
 that a police request to a third party for an IP address is a search under
 the Charter. Even when someone uses a VPN or a different network, investigators
