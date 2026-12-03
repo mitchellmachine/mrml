@@ -1660,6 +1660,10 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize, co
     Ok((total, executables))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "hosted_recovery_peer.rs"]
+mod peer;
+
 #[cfg(test)]
 pub(crate) mod tests {
     extern crate std;
