@@ -61,6 +61,15 @@ enum ValueLoopControlTarget {
 }
 
 impl PatternOrderValue {
+    fn from_integer_bits(value: u128, ty: IntegerType, pointer_bits: u8) -> Option<Self> {
+        if ty.is_signed() {
+            let shift = 128 - ty.bits(pointer_bits)?;
+            Some(Self::Signed(((value << shift) as i128) >> shift))
+        } else {
+            Some(Self::Unsigned(value))
+        }
+    }
+
     fn compare(self, other: Self) -> Option<core::cmp::Ordering> {
         use core::cmp::Ordering;
 
@@ -1556,6 +1565,21 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 };
                 Ok(Some(PatternOrderValue::Signed(value)))
             }
+            ExprKind::IntegerAssociatedConstant {
+                integer_type,
+                constant,
+            } => {
+                let value = constant
+                    .value(integer_type, pointer_bits)
+                    .ok_or(ConstEvalError::InvalidCast)?;
+                PatternOrderValue::from_integer_bits(
+                    value,
+                    constant.result_type(integer_type),
+                    pointer_bits,
+                )
+                .map(Some)
+                .ok_or(ConstEvalError::InvalidCast)
+            }
             ExprKind::Char(value) => Ok(Some(PatternOrderValue::Character(value))),
             ExprKind::Bool(_) => Err(ConstEvalError::InvalidRangeType),
             ExprKind::Identifier(name) if resolver.resolves_bool(name) => {
@@ -1568,23 +1592,9 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
                 let Some(value) = resolver.resolve(name) else {
                     return Ok(None);
                 };
-                if ty.is_signed() {
-                    let bits = ty.bits(pointer_bits).ok_or(ConstEvalError::InvalidCast)?;
-                    let signed = if bits == 128 {
-                        value as i128
-                    } else {
-                        let mask = (1u128 << bits) - 1;
-                        let value = value & mask;
-                        if value & (1u128 << (bits - 1)) == 0 {
-                            value as i128
-                        } else {
-                            (value | !mask) as i128
-                        }
-                    };
-                    Ok(Some(PatternOrderValue::Signed(signed)))
-                } else {
-                    Ok(Some(PatternOrderValue::Unsigned(value)))
-                }
+                PatternOrderValue::from_integer_bits(value, ty, pointer_bits)
+                    .map(Some)
+                    .ok_or(ConstEvalError::InvalidCast)
             }
             _ => Ok(None),
         }
@@ -2930,10 +2940,13 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }
         self.expect_layout_token("::")?;
         let namespace = self.take()?;
-        if namespace.is_some_and(|token| token.text == "primitive") {
+        let name = namespace
+            .and_then(Token::identifier)
+            .map(|token| token.text);
+        if name == Some("primitive") {
             return self.core_primitive_value(start);
         }
-        if !namespace.is_some_and(|token| token.text == "mem") {
+        if name != Some("mem") {
             return Err(self.error(ExpressionErrorKind::ExpectedExpression, namespace));
         }
         self.expect_layout_token("::")?;
@@ -2961,27 +2974,24 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             kind: ExpressionErrorKind::InvalidExpressionTree,
             span,
         })?;
-        let integer_type = self
-            .resolve_integer_type_path(name)
+        let scalar_type = self
+            .resolve_associated_type_path(name)
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, Some(primitive)))?;
-        self.integer_associated_value(start, integer_type)?
+        self.scalar_associated_value(start, scalar_type)?
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, self.lookahead))
     }
 
-    fn resolve_integer_type_path(&self, name: &str) -> Option<IntegerType> {
+    fn resolve_associated_type_path(&self, name: &str) -> Option<ScalarType> {
         if let Some(resolve) = self.module_scalar_types {
-            return match resolve(name) {
-                Some(ScalarType::Integer(ty)) => Some(ty),
-                _ => None,
-            };
+            return resolve(name);
         }
         if let Some(path) = crate::parser::core_primitive_path(name) {
-            return IntegerType::from_name(path.resolve(false)?);
+            return ScalarType::from_name(path.resolve(false)?);
         }
-        IntegerType::from_name(name)
+        ScalarType::from_name(name)
     }
 
-    fn qualified_integer_associated_value(
+    fn qualified_scalar_associated_value(
         &mut self,
         opening: Token<'source>,
     ) -> Result<ExprId, ExpressionError> {
@@ -3016,13 +3026,13 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             span,
         })?;
         let name = crate::parser::ungrouped_type(name.trim());
-        let integer_type = self
-            .resolve_integer_type_path(name)
+        let scalar_type = self
+            .resolve_associated_type_path(name)
             .ok_or(ExpressionError {
                 kind: ExpressionErrorKind::ExpectedExpression,
                 span,
             })?;
-        self.integer_associated_value(opening.span.start, integer_type)?
+        self.scalar_associated_value(opening.span.start, scalar_type)?
             .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, self.lookahead))
     }
 
@@ -3095,8 +3105,15 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         following: TokenKind,
     ) -> Result<bool, ExpressionError> {
         let mut tokens = self.lexer.clone();
-        Ok(tokens.next_token().map_err(Self::lexical)?.is_some_and(|token| token.text == member)
-            && tokens.next_token().map_err(Self::lexical)?.is_some_and(|token| token.kind == following))
+        Ok(tokens
+            .next_token()
+            .map_err(Self::lexical)?
+            .and_then(Token::identifier)
+            .is_some_and(|token| token.text == member)
+            && tokens
+                .next_token()
+                .map_err(Self::lexical)?
+                .is_some_and(|token| token.kind == following))
     }
 
     fn enum_variant_operand(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
@@ -3133,7 +3150,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         })
     }
 
-    fn aliased_integer_associated_value(
+    fn named_scalar_associated_value(
         &mut self,
         start: usize,
         name: &'source str,
@@ -3144,18 +3161,16 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         {
             return Ok(None);
         }
-        let Some(ScalarType::Integer(integer_type)) =
-            self.module_scalar_types.and_then(|resolve| resolve(name))
-        else {
+        let Some(scalar_type) = self.resolve_associated_type_path(name) else {
             return Ok(None);
         };
-        self.integer_associated_value(start, integer_type)
+        self.scalar_associated_value(start, scalar_type)
     }
 
-    fn integer_associated_value(
+    fn scalar_associated_value(
         &mut self,
         start: usize,
-        integer_type: IntegerType,
+        scalar_type: ScalarType,
     ) -> Result<Option<ExprId>, ExpressionError> {
         if !self
             .peek()?
@@ -3163,19 +3178,35 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         {
             return Ok(None);
         }
-        let Some(member) = self.lexer.clone().next_token().map_err(Self::lexical)? else {
+        let Some(member) = self
+            .lexer
+            .clone()
+            .next_token()
+            .map_err(Self::lexical)?
+            .and_then(Token::identifier)
+        else {
             return Ok(None);
         };
-        let Some(constant) = IntegerAssociatedConstant::from_value_name(member.text) else {
-            return Ok(None);
+        let kind = match (scalar_type, member.text) {
+            (ScalarType::Integer(integer_type), name) => {
+                let Some(constant) = IntegerAssociatedConstant::from_value_name(name) else {
+                    return Ok(None);
+                };
+                ExprKind::IntegerAssociatedConstant {
+                    integer_type,
+                    constant,
+                }
+            }
+            (ScalarType::Char, "MAX") => ExprKind::Char(char::MAX as u32),
+            (ScalarType::Char, "REPLACEMENT_CHARACTER") => {
+                ExprKind::Char(char::REPLACEMENT_CHARACTER as u32)
+            }
+            _ => return Ok(None),
         };
         self.take()?;
         self.take()?;
         self.push(Expr {
-            kind: ExprKind::IntegerAssociatedConstant {
-                integer_type,
-                constant,
-            },
+            kind,
             span: Span {
                 start,
                 end: member.span.end,
@@ -3214,7 +3245,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }
         let token = self.take()?;
         match token {
-            Some(token) if token.text == "<" => self.qualified_integer_associated_value(token),
+            Some(token) if token.text == "<" => self.qualified_scalar_associated_value(token),
             Some(token) if token.kind == TokenKind::PathSeparator => {
                 self.core_value(token.span.start, None)
             }
@@ -3370,7 +3401,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if let Some(query) = self.named_layout_query(span.start, name)? {
                     return Ok(query);
                 }
-                if let Some(value) = self.aliased_integer_associated_value(span.start, name)? {
+                if let Some(value) = self.named_scalar_associated_value(span.start, name)? {
                     return Ok(value);
                 }
                 if self.enum_variant_paths
@@ -3385,9 +3416,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if let Some(query) = self.named_layout_query(token.span.start, name)? {
                     return Ok(query);
                 }
-                if let Some(value) =
-                    self.aliased_integer_associated_value(token.span.start, name)?
-                {
+                if let Some(value) = self.named_scalar_associated_value(token.span.start, name)? {
                     return Ok(value);
                 }
                 if let Some(integer_type) = IntegerType::from_name(name)
@@ -3497,7 +3526,10 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 {
                     self.take()?;
                     let method = self.take()?;
-                    if !method.is_some_and(|method| method.text == "default") {
+                    if !method
+                        .and_then(Token::identifier)
+                        .is_some_and(|method| method.text == "default")
+                    {
                         return Err(self.error(ExpressionErrorKind::ExpectedExpression, method));
                     }
                     let open = self.take()?;
@@ -4570,7 +4602,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             *has_let = true;
             self.take()?;
-            let pattern = self.match_pattern_bound(depth + 1)?;
+            let pattern = self.scalar_let_pattern(depth + 1)?;
             if matches!(
                 self.nodes[pattern.index()].map(|expression| expression.kind),
                 Some(ExprKind::Identifier(_))
@@ -4633,12 +4665,36 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         Ok(left)
     }
 
+    fn scalar_let_pattern(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
+        let mut inner_depth = depth;
+        while let Some(opening) = self
+            .peek()?
+            .filter(|token| token.kind == TokenKind::OpenParen)
+        {
+            if inner_depth == MAX_EXPRESSION_DEPTH {
+                return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, Some(opening)));
+            }
+            self.take()?;
+            inner_depth += 1;
+        }
+
+        let pattern = self.match_pattern_bound(inner_depth)?;
+        for _ in depth..inner_depth {
+            let closing = self.take()?;
+            if !closing.is_some_and(|token| token.kind == TokenKind::CloseParen) {
+                return Err(self.error(ExpressionErrorKind::ExpectedCloseParen, closing));
+            }
+        }
+        Ok(pattern)
+    }
+
     fn match_pattern_bound(&mut self, depth: usize) -> Result<ExprId, ExpressionError> {
         if depth == MAX_EXPRESSION_DEPTH {
             return Err(self.error(ExpressionErrorKind::NestingLimitExceeded, self.lookahead));
         }
         let token = self.take()?;
         match token {
+            Some(token) if token.text == "<" => self.qualified_scalar_associated_value(token),
             Some(token) if token.kind == TokenKind::Integer => self.push(Expr {
                 kind: ExprKind::Integer(decode_integer(token)?),
                 span: token.span,
@@ -4658,8 +4714,12 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             Some(token)
                 if token.identifier().is_some() && token.text != "_" && token.text != "mut" =>
             {
+                let name = token.identifier().unwrap().text;
+                if let Some(value) = self.named_scalar_associated_value(token.span.start, name)? {
+                    return Ok(value);
+                }
                 self.push(Expr {
-                    kind: ExprKind::Identifier(token.identifier().unwrap().text),
+                    kind: ExprKind::Identifier(name),
                     span: token.span,
                 })
             }
@@ -4784,10 +4844,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         } else {
             false
         };
-        let end = if !inclusive
+        let end = if start.is_some()
+            && !inclusive
             && self.peek()?.is_some_and(|token| {
-                token.kind == TokenKind::FatArrow
-                    || (token.kind == TokenKind::Operator && token.text == "|")
+                matches!(token.kind, TokenKind::FatArrow | TokenKind::CloseParen)
+                    || matches!(token.text, "|" | "if")
             }) {
             None
         } else {
