@@ -53,7 +53,7 @@ impl<'a, T: BulkTransport> DiagnosticPartition<'a, T> {
     ) -> Result<Self, DiagnosticPartitionError> {
         use DiagnosticPartitionError::*;
         if !provider
-            .diagnostic_session_is_live(assignment.disk_session, assignment.media_generation)
+            .session_is_live(assignment.disk_session, assignment.media_generation)
         {
             return Err(StaleSession);
         }
@@ -95,7 +95,7 @@ impl<'a, T: BulkTransport> DiagnosticPartition<'a, T> {
         output: &mut [u8; SECTOR_BYTES],
     ) -> Result<(), DiagnosticPartitionError> {
         use DiagnosticPartitionError::*;
-        if !self.provider.diagnostic_session_is_live(
+        if !self.provider.session_is_live(
             self.assignment.disk_session,
             self.assignment.media_generation,
         ) {
@@ -122,7 +122,7 @@ impl<'a, T: BulkTransport> DiagnosticPartition<'a, T> {
     ) -> Result<[u8; WRITE_RESPONSE_BYTES], ProtocolError> {
         let request = decode_write_request(wire, memory.len() as u64)?;
         if request.session != self.assignment.partition_session
-            || !self.provider.diagnostic_session_is_live(
+            || !self.provider.session_is_live(
                 self.assignment.disk_session,
                 self.assignment.media_generation,
             )
@@ -171,7 +171,7 @@ impl<'a, T: BulkTransport> DiagnosticPartition<'a, T> {
     }
 }
 
-fn matches_mbr(mbr: &[u8; SECTOR_BYTES], start: u32, sectors: u32) -> bool {
+pub(crate) fn matches_mbr(mbr: &[u8; SECTOR_BYTES], start: u32, sectors: u32) -> bool {
     mbr[510..] == [0x55, 0xaa]
         && mbr[446] == 0
         && mbr[450] == 0x0c

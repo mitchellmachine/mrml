@@ -237,13 +237,13 @@ pub fn with_emulated_service_partition(
     super_speed: bool,
     exercise: &mut dyn FnMut(&mut ProbePartition<'_>),
 ) {
-    exercise_qemu(super_speed, Mode::Hosted(exercise));
+    exercise_qemu(super_speed, Mode::Disk(DiskExercise::Hosted(exercise)));
 }
 
 type ProbePipe<'a> = &'a mut dyn mrml_storage_usb::BulkTransport<Error = ()>;
 
 pub fn with_emulated_probe_disk(super_speed: bool, exercise: &mut dyn FnMut(ProbePipe<'_>)) {
-    exercise_qemu(super_speed, Mode::Bulk(exercise));
+    exercise_qemu(super_speed, Mode::Disk(DiskExercise::Bulk(exercise)));
 }
 
 mod command_probe;
@@ -330,9 +330,15 @@ where
     assert_eq!(after.command, before.command);
 }
 
-enum Mode<'a> {
+enum DiskExercise<'a> {
     Hosted(&'a mut dyn FnMut(&mut ProbePartition<'_>)),
     Bulk(&'a mut dyn FnMut(ProbePipe<'_>)),
+    #[cfg(test)]
+    ControllerWrite,
+}
+
+enum Mode<'a> {
+    Disk(DiskExercise<'a>),
     #[cfg(test)]
     VtdRead,
     Preflight(&'a mut dyn FnMut(&mut dyn PreflightIo)),
@@ -739,8 +745,7 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
             );
             return;
         }
-        Mode::Hosted(exercise) => (Some(exercise), None),
-        Mode::Bulk(exercise) => (None, Some(exercise)),
+        Mode::Disk(exercise) => exercise,
         Mode::KeyboardGuest(probe) => {
             let mut broker = KeyboardGuestBroker {
                 projected,
@@ -903,11 +908,13 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
         ),
         Err(Error::InvalidDma)
     ));
-    {
-        let pipe = controller
-            .configure_bulk(&configuration[..length], bulk_dma, 1000)
-            .unwrap();
-        if let (None, Some(exercise)) = external {
+    let pipe = controller
+        .configure_bulk(&configuration[..length], bulk_dma, 1000)
+        .unwrap();
+    match external {
+        #[cfg(test)]
+        DiskExercise::ControllerWrite => verify_controller_write(pipe, &mut qmp),
+        DiskExercise::Bulk(exercise) => {
             let mut scoped = ScopedProbePipe::new(pipe);
             exercise(&mut scoped);
             assert!(
@@ -915,12 +922,13 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
                 "guest must write, flush and read back once"
             );
             qmp.remove_stick();
-        } else {
+        }
+        DiskExercise::Hosted(exercise) => {
             let disk = mrml_storage_usb::UsbDisk::probe(pipe).unwrap();
             assert_eq!(disk.sectors(), (START + TOTAL) as u64);
             let session = OpaqueHandle::new(1, 2).unwrap();
             let mut provider = UsbReadProvider::new(disk, session, 3).unwrap();
-            exercise_partition(&mut provider, session, external.0.unwrap());
+            exercise_partition(&mut provider, session, exercise);
             let catalog_view = BorrowedWriteView::within(7, 48, 64).unwrap();
             let enumerate = encode_enumerate_request(catalog_view).unwrap();
             let mut catalog = [0xa5; 64];
@@ -1046,6 +1054,48 @@ fn exercise_qemu(super_speed: bool, external: Mode<'_>) {
         None,
         "unexpected byte offset in persisted image"
     );
+}
+
+#[test]
+#[ignore = "uses a newly created disposable QEMU USB image"]
+fn controller_writer_confirms_one_file_range_and_rejects_unplug() {
+    exercise_qemu(true, Mode::Disk(DiskExercise::ControllerWrite));
+}
+
+#[cfg(test)]
+fn verify_controller_write<T: mrml_storage_usb::BulkTransport>(pipe: T, qmp: &mut Qmp)
+where
+    T::Error: core::fmt::Debug,
+{
+    use core::num::NonZeroU64;
+    use mrml_storage_usb::block_provider::{ControllerWriteMedium, SectorWriteError};
+    let session = OpaqueHandle::new(1, 2).unwrap();
+    let generation = NonZeroU64::new(3).unwrap();
+    let sector = FILE_SECTOR as u64;
+    let disk = mrml_storage_usb::UsbDisk::probe(pipe).unwrap();
+    let mut medium = ControllerWriteMedium::new(disk, session, generation);
+    let done = medium
+        .sector_writer(session, generation, sector, 0..3)
+        .unwrap()
+        .replace(b"old", b"new")
+        .unwrap();
+    assert_eq!((done.session(), done.media_generation()), (session, 3));
+    assert_eq!((done.sector(), done.bytes()), (sector, 0..3));
+    let [write, flush, readback] = done.command_tags();
+    assert_eq!(
+        (write.checked_add(1), flush.checked_add(1)),
+        (Some(flush), Some(readback))
+    );
+
+    let pending = medium
+        .sector_writer(session, generation, sector, 0..3)
+        .unwrap();
+    qmp.remove_stick();
+    assert!(matches!(
+        pending.replace(b"new", b"bad"),
+        Err(SectorWriteError::Device(_))
+    ));
+    assert!(medium.sector_writer(session, generation, sector, 0..3).is_none());
 }
 
 #[cfg(test)]

@@ -200,15 +200,15 @@ unsafe extern "sysv64" fn mrml_fat32_service(
     let mut response = [0; mrml_storage_fat32::FAT32_DISPATCH_RESPONSE_BYTES];
     unsafe { send_ready(endpoint, caller, ready) };
     loop {
-        service
-            .serve_one(
-                &mut syscalls,
-                &mut request,
-                &mut capability,
-                &mut scratch.0,
-                &mut response,
-            )
-            .unwrap_or_else(|_| halt());
+        use mrml_storage_fat32::{Fat32DispatchServiceError, Fat32UserspaceSyscallError};
+        match service.serve_one(
+            &mut syscalls, &mut request, &mut capability, &mut scratch.0, &mut response,
+        ) {
+            Ok(()) | Err(Fat32DispatchServiceError::Syscall(
+                Fat32UserspaceSyscallError::UnexpectedSender,
+            )) => {}
+            Err(_) => halt(),
+        }
     }
 }
 
