@@ -8402,6 +8402,8 @@ pub fn dispatch_supervision_query_envelope<A: ServiceStateAuthorizer + ?Sized>(
     capabilities: &[Capability],
     output: &mut [u8; SUPERVISION_RESPONSE_BYTES],
 ) -> Result<(), ConfigError> {
+    // A rejected envelope must not leave a prior observation in a reused reply buffer.
+    output.fill(0);
     let message =
         Message::new(payload, capabilities).map_err(|_| ConfigError::InvalidAuthorityEnvelope)?;
     let request = SupervisionRequest::decode_message(&message)?;
