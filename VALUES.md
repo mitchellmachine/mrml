@@ -197,8 +197,7 @@ privacy tool. That is a hypothetical risk, not a claim about any particular
 provider. In Canada, a judge can issue a
 [warrant to collect specified transmission data](https://laws-lois.justice.gc.ca/eng/acts/c-46/section-492.2.html)
 when the legal conditions are met. That is not evidence that a VPN was set up
-as a trap. I have my suspicions, but I don’t have evidence that any particular
-VPN was set up for that purpose.
+as a trap.
 
 In Canada, the Supreme Court held in [R. v. Bykovets](https://decisions.scc-csc.ca/scc-csc/scc-csc/en/20302/1/document.do#page=18)
 that a police request to a third party for an IP address is a search under
@@ -209,7 +208,6 @@ and use them to link activity. That depends on what records exist and what the
 order covers. An order for records does not itself authorize delivery of a
 modified update.
 
-These uses can be legitimate, but they still deserve scrutiny.
 The trust risk is that if someone with control of a
 trusted release process misuses it, a harmful OS or app update could be validly
 signed and delivered only to selected recipients. They might have no easy way
