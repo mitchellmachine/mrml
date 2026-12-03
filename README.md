@@ -10,6 +10,8 @@ MRML is a public-benefit project. We dedicate it to the public domain under
 [CC0](LICENSE) to help people use computers securely and to build software
 that treats disabled people with dignity as first-class users.
 
+See [a personal note on St. Carlo Acutis](VALUES.md#a-personal-note-from-the-maintainer).
+
 ## Design and development credit
 
 **Assessment by ChatGPT (opinion):** Mitchell Renouf made the defining design
