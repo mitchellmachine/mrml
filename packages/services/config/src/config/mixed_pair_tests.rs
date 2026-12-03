@@ -39,5 +39,6 @@ mod mixed_images {
         exercise_signed_pair(|_| {});
     }
 
+    include!("service_pair_tests.rs");
     include!("development_release_tests.rs");
 }

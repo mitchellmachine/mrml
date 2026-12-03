@@ -515,6 +515,31 @@ impl<const N: usize> ActivatedReleaseTotalMicrovmInventory<N> {
                 .is_some()
     }
 
+    /// Select a signed service file for an activated package assignment before
+    /// route construction. A match conveys no storage, CPU or launch capability.
+    pub fn matches_installed_service_image(&self, domain: ObjectId, package: &str,
+        image: &VerifiedExecutable<'_>) -> bool {
+        image.artifact().kind() == ArtifactKind::ServiceImage
+            && self.eligible_package_slot(domain, package, image)
+                .and_then(|slot| self.release.packages[slot])
+                .is_some_and(|record| record.permits_microvm)
+    }
+
+    /// Match an independently placed service, including the signed package's
+    /// allowed MicroVM form and exact provider version.
+    pub fn matches_microvm_service(
+        &self,
+        spec: IsolationServiceSpec,
+        package: &str,
+        image: &VerifiedExecutable<'_>,
+    ) -> bool {
+        image.artifact().version() == spec.provider_generation()
+            && self
+                .service_package_slot(spec, package, image)
+                .and_then(|slot| self.release.packages[slot])
+                .is_some_and(|record| record.permits_microvm)
+    }
+
     /// Validates every MicroVM-eligible package in this exact release before
     /// any service construction. A colocated dependency keeps its own package
     /// version, which need not be the interface provider's version.

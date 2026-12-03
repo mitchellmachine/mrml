@@ -464,6 +464,8 @@ pub struct KvmSystem {
 }
 
 mod private_image;
+mod stopped_service_pair;
+pub use stopped_service_pair::{StoppedKvmService, StoppedServiceBinding, StoppedServicePairError};
 pub use private_image::PrivateKvmImage;
 
 impl KvmSystem {
@@ -607,6 +609,7 @@ impl KvmSystem {
             file: OwnedFd(file),
             run_bytes: self.run_bytes,
             reserved_tseg: None,
+            stopped_image: None,
         })
     }
 
@@ -700,6 +703,7 @@ pub(crate) struct KvmVm {
     run_bytes: usize,
     // Fields drop in declaration order: the VM fd closes before its backing.
     reserved_tseg: Option<(KvmMemoryRegion, HostRegion)>,
+    stopped_image: Option<stopped_service_pair::RegisteredImage>,
 }
 
 impl KvmVm {
@@ -711,7 +715,9 @@ impl KvmVm {
     }
 
     pub(crate) fn register_memory(&self, region: KvmMemoryRegion) -> Result<(), KvmError> {
-        if self.reserved_tseg.as_ref().is_some_and(|(smm, _)| region.conflicts_with_reservation(*smm)) {
+        if self.reserved_tseg.as_ref().is_some_and(|(smm, _)| region.conflicts_with_reservation(*smm))
+            || self.stopped_image.as_ref().is_some_and(|image| image.conflicts(region))
+        {
             return Err(KvmError::MemoryOverlap);
         }
         let encoded = region.encode();
@@ -721,12 +727,20 @@ impl KvmVm {
         Ok(())
     }
 
-    pub(crate) fn create_vcpu(&self, id: u32) -> Result<KvmVcpu, KvmError> {
+    fn stopped_vcpu_fd(&self, id: u32) -> Result<OwnedFd, KvmError> {
+        if self.stopped_image.is_some() {
+            return Err(KvmError::InvalidVcpu);
+        }
+        // SAFETY: CREATE_VCPU on this live VM takes the numeric vCPU index and returns an owned fd.
         let file = unsafe { ioctl(self.file.0, KVM_CREATE_VCPU, id as c_ulong) };
         if file < 0 {
             return Err(KvmError::SystemCall);
         }
-        let file = OwnedFd(file);
+        Ok(OwnedFd(file))
+    }
+
+    pub(crate) fn create_vcpu(&self, id: u32) -> Result<KvmVcpu, KvmError> {
+        let file = self.stopped_vcpu_fd(id)?;
         let run = unsafe {
             mmap(
                 core::ptr::null_mut(),
@@ -2070,8 +2084,8 @@ impl<const N: usize> PageTableStore for KvmPageTableStore<'_, N> {
     }
 }
 
-pub(crate) struct KvmBackend<const N: usize> {
-    vcpu: KvmVcpu,
+pub(crate) struct KvmBackend<const N: usize, Cpu = KvmVcpu> {
+    vcpu: Cpu,
     secondary: Option<KvmVcpu>,
     // Drop both vCPUs and the VM registration before freeing private slot RAM.
     vm: KvmVm,

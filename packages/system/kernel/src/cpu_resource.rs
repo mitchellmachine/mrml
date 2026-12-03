@@ -377,7 +377,7 @@ impl<const B: usize, const R: usize> CpuBudgetTable<B, R> {
         let slot = self
             .reservations
             .iter()
-            .position(|reservation| !reservation.occupied)
+            .position(|reservation| !reservation.occupied && reservation.generation != u32::MAX)
             .ok_or(CpuResourceError::CapacityExhausted)?;
         let generation = self.reservations[slot].generation;
         let next_count = entry
@@ -812,6 +812,27 @@ mod tests {
 
     fn spec(parallelism: u16) -> CpuBudgetSpec {
         CpuBudgetSpec::new(parallelism, 5_000, 10_000, 7, 0b11).unwrap()
+    }
+
+    #[test]
+    fn retired_generation_is_skipped_before_charging_a_vcpu() {
+        let mut capabilities = CapabilitySpace::<1>::new();
+        let mut table = CpuBudgetTable::<1, 2>::new(1).unwrap();
+        let (budget, capability) = table.create_root(spec(1), &mut capabilities).unwrap();
+        table.reservations[0].generation = u32::MAX;
+        let slot = table
+            .reserve_vcpus(budget, capability, ObjectId(10), 1, &capabilities)
+            .unwrap();
+        assert!(!table.reservations[0].occupied);
+        assert!(table.reservations[1].occupied);
+        assert_eq!(table.release_vcpus(slot, capability, &capabilities), Ok(1));
+        assert_eq!(
+            table
+                .usage(budget, capability, &capabilities)
+                .unwrap()
+                .reserved_parallelism(),
+            0
+        );
     }
 
     #[test]
