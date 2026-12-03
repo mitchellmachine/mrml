@@ -90,3 +90,45 @@ The `--mirrors` form omits both URLs and selects the configured-in-code GitHub a
 On Windows, run `node packages/tools/git/tests/windows/https-negotiation.cjs --mirrors` from the checkout root after a native release build. Both endpoints use disposable bearer credentials and a fixture-local CA. Stock Git provides and inspects the bare server fixtures. The native verifier runs with stock Git absent from PATH.
 
 `am --verified` authenticates the original history and refuses application until a fresh authorized dual signer is available. For interoperability tests only, `-C NEW_DIRECTORY am --disposable-unsigned` permits a root series in a new local repository. Its reconstructed commits are unsigned. The command rejects an existing destination.
+
+## Checking the daily publication window
+
+Use `verify-mrml --cadence OWNER_PUBLIC_KEY ANCHOR system --mirrors …` with the normal mirror arguments. The owner public key is a separately pinned 32-byte Ed25519 key. `none` in the anchor position requests historical verification with unknown freshness. A numeric UTC Unix time is accepted only by the loopback fixture profile. A stale publication prints “No new verified commit from the author in the past 24 hours.” and preserves a successful historical comparison. A mismatched pin, invalid signature or malformed policy fails cadence verification. Mirror disagreement has its own failure and reports unknown freshness.
+
+The cover may insert a block immediately before the original mailbox manifest. Start with `MRML cadence cover v1\n`, append the following two signed records, then append `End MRML cadence\n`. Each record uses UTF-8, LF, canonical decimal integers and lowercase hex. Sign the exact record bytes including its version header and final LF with the pinned owner key. Append the appropriate signature line after each record. Neither record enters a Git tree or commit message.
+
+```text
+MRML cadence policy v1
+mirror-a <exact first URL>
+mirror-b <exact second URL>
+ref refs/heads/<branch>
+commit-ssh-sha256 <digest of trusted SSH file bytes>
+commit-pq-sha256 <digest of commit ML-DSA public key>
+log-pq-sha256 <digest of log ML-DSA public key>
+version <positive version>
+activation-commit <exact independently anchored prior commit>
+activation-utc <UTC seconds>
+expires-utc <exclusive UTC seconds>
+interval-seconds 86400
+exception <inclusive start> <exclusive end>
+policy-signature <128 hex characters>
+MRML daily publication v1
+policy-sha256 <digest of unsigned policy bytes>
+mailbox-sha256 <digest of entire original authenticated mailbox without cadence block>
+commit <exact selected descendant tip>
+issued-utc <UTC seconds>
+expires-utc <issued plus 86400>
+publication-signature <128 hex characters>
+```
+
+Omit the exception line for uninterrupted cadence. Multiple windows must be ordered, finite, nonoverlapping and inside the policy lifetime. An exception may start only after or at independent policy observation. Each publication covers a content-changing commit already verified against both mirrors. Author and committer timestamps play no part in the calculation.
+
+The verifier reads an owner-selected anchor from an independent trusted source. The anchor pins the exact policy and publication, including the activation checkpoint. Its `clock-floor` is the trusted UTC high-water mark supplied for the current verification. The authority supplying this file must preserve monotonic versions, publication identity per commit and the highest previously observed clock. Keep it outside repositories, obtain updates independently of the mirrors, and publish updates atomically. An old backup of the anchor cannot establish rollback protection. This command never initializes, replaces, or advances the anchor. Renewing the anchor and protecting the verifier clock are external responsibilities.
+
+```text
+MRML independent cadence anchor v1
+policy-sha256 <independently obtained digest>
+publication-sha256 <independently obtained digest>
+policy-observed <UTC seconds when this policy was independently pinned>
+clock-floor <trusted monotonic observation floor>
+```
