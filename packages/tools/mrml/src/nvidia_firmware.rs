@@ -4,9 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[path = "../../../libraries/crypto/src/sha256.rs"]
-mod sha256;
-use sha256::Sha256;
+use crate::sha256::Sha256;
 #[path = "nvidia_firmware_windows.rs"]
 mod windows;
 

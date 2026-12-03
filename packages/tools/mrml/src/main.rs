@@ -68,6 +68,8 @@ use mrml_certificate::{
 #[allow(dead_code)]
 mod package_sha3;
 pub use package_sha3::Sha3_512;
+#[path = "../../../libraries/crypto/src/sha256.rs"]
+mod sha256;
 #[path = "../../../libraries/crypto/src/lamport.rs"]
 mod package_lamport;
 pub use package_lamport::{

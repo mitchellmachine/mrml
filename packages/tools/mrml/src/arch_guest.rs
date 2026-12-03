@@ -4,9 +4,7 @@
 //! the release pins in 2d8b4959. Runtime verification checks those exact bytes.
 use std::{fs::File, io::Read, path::Path};
 
-#[path = "../../../libraries/crypto/src/sha256.rs"]
-#[allow(dead_code)] // This command uses the streaming interface.
-mod sha256;
+use crate::sha256::Sha256;
 
 // https://archlinux.org/iso/2026.12.01/sha256sums.txt
 const MEDIA: [(&str, u64, &str); 2] = [
@@ -83,7 +81,7 @@ fn verify(path: &Path, size: u64, expected: &str) -> Result<(), String> {
 }
 fn verify_reader(input: impl Read, size: u64, expected: &str) -> Result<(), String> {
     let mut reader = input.take(size + 1);
-    let mut hash = sha256::Sha256::new();
+    let mut hash = Sha256::new();
     let mut bytes = 0;
     let mut buffer = vec![0; 1024 * 1024];
     loop {
