@@ -649,11 +649,14 @@ Wider discriminants require an explicit integer representation, following
 rustc's future-compatibility lint `repr_c_enums_larger_than_int`.
 On hosted x86-64, an enum with an integer or C representation can have
 up to eight fields in each tuple or named-field variant. Fields can use
-primitive scalars, unit, zero-field structs, and fieldless enums. C
-structs can also appear as payloads when each of their fields uses one
-of those types. These layouts retain alignment in enum fields and
-arrays. C struct fields follow the declaration's packing hint. Fields
-can use local aliases and imported types.
+primitive scalars, unit, zero-field structs, and fieldless enums.
+Struct payloads can use `repr(C)`, `repr(transparent)`, or the default
+representation with one field. An explicit `repr(Rust)` uses the default
+representation. Struct fields use the types above, supported function
+pointers, or raw pointers and `'static` references to those types, str,
+or slices of those sized types. Each field can also be a fixed array of
+one of these types. Field placement follows the declaration's packing hint.
+Fields can use local aliases and imports.
 Qualified primitive paths follow the module's type namespace.
 Raw pointers and `'static` references can point to these types, str,
 or slices of the sized types.
@@ -670,8 +673,11 @@ reference, or function pointer type. A zero-length array retains the
 element's alignment. Lengths use bounded closed integer arithmetic,
 integer casts, and primitive associated constants with a checked
 `usize` result.
-The layout checks each field's placement and the final size against the hosted
-x86-64 object-size limit.
+A represented enum can contain another supported enum by value or as the
+element of a fixed array, including through aliases. Layout resolution
+waits for dependent enum layouts regardless of declaration order and
+reports by-value cycles at the unresolved field. The layout checks field
+placement and final size against the hosted x86-64 object-size limit.
 An integer representation puts its tag first in each variant. A C
 representation puts a tag before the aligned union of the variant payloads.
 Combined C and integer hints use the explicit integer for that tag and allow
@@ -711,7 +717,8 @@ Names resolve in the type namespace even when a value shares the spelling.
 Module initializers validate these type arguments in all branches.
 Scalar module initializers can use the Rust prelude functions
 `size_of::<T>()` and `align_of::<T>()`. Module declarations and imports in
-the value namespace take precedence.
+the value namespace take precedence. Layout queries keep their `usize`
+type when used directly in comparisons inside integer constant conditions.
 Scalar const helpers use the same layout names in local initializers, scalar
 assignment operands, expression statements, tails, and straight-line explicit
 returns. Parameters and earlier local values can shadow functions. A new

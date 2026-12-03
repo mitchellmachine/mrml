@@ -1340,12 +1340,22 @@ fn x86_64_transparent_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS
     states: &mut [CLayoutState; MAX_ITEMS],
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Result<CStructLayout, SemanticError> {
+    x86_64_transparent_struct_field_placement(declaration, |field| {
+        x86_64_c_field_layout(module, field, states, constants)
+    })
+}
+
+fn x86_64_transparent_struct_field_placement<'source>(
+    declaration: &crate::StructDeclaration<'source>,
+    mut field_layout: impl FnMut(&'source str) -> Option<CStructLayout>,
+) -> Result<CStructLayout, SemanticError> {
     let mut layout = None;
     for field in declaration.fields().iter().flatten() {
         let span = field.ty.span;
-        let field = x86_64_c_field_layout(module, field.ty.text, states, constants).ok_or(
-            SemanticError { kind: SemanticErrorKind::UnsupportedStructFieldType, span },
-        )?;
+        let field = field_layout(field.ty.text).ok_or(SemanticError {
+            kind: SemanticErrorKind::UnsupportedStructFieldType,
+            span,
+        })?;
         if field.size == 0 && field.alignment == 1 {
             continue;
         }
@@ -1394,20 +1404,24 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     Some(layout)
 }
 
-pub(crate) fn hosted_enum_payload_c_struct_layout<'source>(
+pub(crate) fn hosted_enum_payload_struct_layout<'source>(
     declaration: &crate::StructDeclaration<'source>,
     mut field_layout: impl FnMut(&'source str) -> Option<crate::parser::HostedEnumLayout>,
 ) -> Option<crate::parser::HostedEnumLayout> {
-    if !declaration.c_repr {
-        return None;
-    }
-    let layout = x86_64_struct_field_placement(declaration, |field| {
+    let adapt_field_layout = |field| {
         let layout = field_layout(field)?;
         Some(CStructLayout {
             size: layout.size,
             alignment: layout.alignment,
         })
-    })?;
+    };
+    let layout = if declaration.repr_transparent {
+        x86_64_transparent_struct_field_placement(declaration, adapt_field_layout).ok()?
+    } else if declaration.c_repr || declaration.fields().len() == 1 {
+        x86_64_struct_field_placement(declaration, adapt_field_layout)?
+    } else {
+        return None;
+    };
     Some(crate::parser::HostedEnumLayout {
         size: layout.size,
         alignment: layout.alignment,
@@ -5261,14 +5275,8 @@ fn evaluate_call_aware_integer<
             then_branch,
             else_branch,
         } => {
-            let condition = if expression_contains_call(tree, condition, 0)
-                || contains_scalar_const_statements(tree)
-            {
-                evaluate_call_aware_boolean(context, tree, condition, constants, depth)?
-            } else {
-                evaluate_boolean_constant(tree, condition, constants, 0)
-                    .map_err(SemanticErrorKind::Execution)?
-            };
+            let condition =
+                evaluate_boolean_const_expression(context, tree, condition, constants, depth)?;
             if condition {
                 recurse(then_branch)?
             } else {
