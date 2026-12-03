@@ -133,4 +133,8 @@ the martyrs who refused to worship the Beast. For me, that teaching is a
 reminder that technology should serve people. No institution or tool should
 demand unquestioning trust.
 
+> “Be sober and vigilant. Your opponent the devil is prowling around like a
+> roaring lion looking for [someone] to devour.”
+> ([1 Peter 5:8](https://bible.usccb.org/bible/1peter/5))
+
 Mitchell Renouf
