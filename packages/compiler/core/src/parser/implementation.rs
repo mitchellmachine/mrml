@@ -2555,6 +2555,15 @@ pub enum EnumRepresentation {
     Native { bytes: u8 },
 }
 
+impl EnumRepresentation {
+    fn discriminant_type(self) -> crate::IntegerType {
+        match self {
+            Self::Integer(representation) | Self::CWithInteger(representation) => representation,
+            Self::C | Self::Transparent | Self::Native { .. } => crate::IntegerType::Isize,
+        }
+    }
+}
+
 fn native_enum_byte_size(discriminants: &[u128], zero: u128) -> u8 {
     if discriminants.len() < 2 {
         return 0;
@@ -2600,6 +2609,27 @@ impl HostedEnumLayout {
     fn contributes_layout(self) -> bool {
         self.size != 0 || self.alignment > 1
     }
+
+    fn include_variant(&mut self, variant: Self) {
+        self.size = self.size.max(variant.size);
+        self.alignment = self.alignment.max(variant.alignment);
+    }
+
+    fn finish_enum(self, c_tag_size: Option<u16>, minimum_alignment: u128) -> Option<Self> {
+        let union = self.padded_to(1)?;
+        let layout = if let Some(tag_size) = c_tag_size {
+            let tag = u128::from(tag_size);
+            let mut tagged = Self {
+                size: tag,
+                alignment: tag,
+            };
+            tagged.append(union)?;
+            tagged
+        } else {
+            union
+        };
+        layout.padded_to(minimum_alignment)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2630,33 +2660,45 @@ struct ParsedEnumVariant<'source> {
     value: u128,
     uses_pointer_width: bool,
     form: EnumVariantForm,
-    payload_layout: Option<HostedEnumLayout>,
+    payload_layout: Option<ParsedEnumPayload>,
     explicit_discriminant: Option<Token<'source>>,
+}
+
+struct ParsedEnumPayload {
+    layout: HostedEnumLayout,
+    needs_type_resolution: bool,
 }
 
 fn hosted_enum_payload_layout(text: &str) -> Option<HostedEnumLayout> {
     let text = ungrouped_type(text);
     if let Some(shape) = fixed_array_type(text) {
         let element = hosted_enum_payload_field_layout(shape.element)?;
-        let size = shape.byte_size(element.size, 64, |length| {
-            crate::semantics::resolve_closed_array_length(length, 64)
-        })?;
-        return Some(HostedEnumLayout {
-            size,
-            alignment: element.alignment,
-        });
+        return hosted_enum_array_payload_layout(shape, element);
     }
     hosted_enum_payload_field_layout(text)
+}
+
+fn hosted_enum_array_payload_layout(
+    shape: FixedArrayType<'_>,
+    element: HostedEnumLayout,
+) -> Option<HostedEnumLayout> {
+    let size = shape.byte_size(element.size, 64, |length| {
+        crate::semantics::resolve_closed_array_length(length, 64)
+    })?;
+    Some(HostedEnumLayout {
+        size,
+        alignment: element.alignment,
+    })
 }
 
 fn hosted_enum_payload_field_layout(text: &str) -> Option<HostedEnumLayout> {
     let text = ungrouped_type(text);
     if let Some((pointer, _)) = raw_pointer_parts(text) {
-        return hosted_enum_pointer_layout(pointer.pointee);
+        return hosted_enum_builtin_indirection_layout(pointer.pointee);
     }
     if let Some(reference) = reference_type(text) {
         if reference.has_static_lifetime {
-            return hosted_enum_pointer_layout(reference.pointee);
+            return hosted_enum_builtin_indirection_layout(reference.pointee);
         }
         return None;
     }
@@ -2664,7 +2706,7 @@ fn hosted_enum_payload_field_layout(text: &str) -> Option<HostedEnumLayout> {
     Some(HostedEnumLayout { size, alignment: size.max(1) })
 }
 
-fn hosted_enum_pointer_layout(pointee: &str) -> Option<HostedEnumLayout> {
+fn hosted_enum_builtin_indirection_layout(pointee: &str) -> Option<HostedEnumLayout> {
     let pointee = ungrouped_type(pointee);
     let words = if flat_type_name(pointee) == Some(("str", false)) {
         2
@@ -2675,11 +2717,35 @@ fn hosted_enum_pointer_layout(pointee: &str) -> Option<HostedEnumLayout> {
         hosted_enum_payload_bytes(pointee)?;
         1
     };
+    Some(hosted_enum_pointer_layout(words))
+}
+
+fn hosted_enum_pointer_layout(words: u128) -> HostedEnumLayout {
     let alignment = u128::from(crate::TargetLayout::X86_64.pointer_bits() / 8);
-    Some(HostedEnumLayout {
+    HostedEnumLayout {
         size: words * alignment,
         alignment,
-    })
+    }
+}
+
+fn enum_payload_type_needs_resolution(text: &str) -> bool {
+    let text = ungrouped_type(text);
+    let leaf = fixed_array_type(text).map_or(text, |shape| shape.element);
+    let leaf = ungrouped_type(leaf);
+    let pointee = raw_pointer_type(leaf)
+        .map(|pointer| pointer.pointee)
+        .or_else(|| {
+            let reference = reference_type(leaf)?;
+            reference.has_static_lifetime.then_some(reference.pointee)
+        });
+    let name = pointee.map_or(leaf, |pointee| {
+        let pointee = ungrouped_type(pointee);
+        slice_type(pointee).unwrap_or(pointee)
+    });
+    let name = ungrouped_type(name);
+    flat_type_name(name).is_some()
+        || core_primitive_path(name).is_some()
+        || scalar_function_pointer_syntax(leaf).is_some()
 }
 
 fn hosted_enum_payload_bytes(text: &str) -> Option<u8> {
@@ -2708,16 +2774,150 @@ pub struct EnumDeclaration<'source> {
     pub(crate) hosted_data_layout: Option<HostedEnumLayout>,
     has_explicit_nonunit_discriminant: bool,
     pub(crate) pointer_width_requirement: Option<(u8, Span)>,
+    pending_payload_offset: Option<usize>,
     variants: &'source str,
 }
 
-impl EnumDeclaration<'_> {
+impl<'source> EnumDeclaration<'source> {
     pub(crate) fn minimum_alignment(&self) -> u128 {
         u128::from(self.repr_align.unwrap_or(1))
     }
 
     pub(crate) fn allows_numeric_discriminant_cast(&self) -> bool {
         self.hosted_data_layout.is_none() && !self.has_explicit_nonunit_discriminant
+    }
+
+    fn resolve_payload_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        &self,
+        module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        source_start: usize,
+    ) -> Result<HostedEnumLayout, ParseError> {
+        use crate::semantics::ResolvedSourceType;
+
+        let unsupported = || ParseError {
+            kind: ParseErrorKind::UnsupportedEnumPayload,
+            span: self.name_span,
+        };
+        let representation = self.representation.discriminant_type();
+        let bits = representation.bits(64).ok_or_else(&unsupported)?;
+        let zero = if representation.is_signed() {
+            1u128 << (bits - 1)
+        } else {
+            0
+        };
+        let maximum = u128::MAX >> (128 - bits);
+        let tag_size = if self.representation == EnumRepresentation::C {
+            4
+        } else {
+            u16::from(bits / 8)
+        };
+        let c_tag = matches!(
+            self.representation,
+            EnumRepresentation::C | EnumRepresentation::CWithInteger(_)
+        )
+        .then_some(tag_size);
+        let payload_representation = match self.representation {
+            EnumRepresentation::Transparent => EnumPayloadLayout::Transparent,
+            EnumRepresentation::Native { .. } => return Err(unsupported()),
+            _ => EnumPayloadLayout::Fields {
+                tag_size: if c_tag.is_some() { 0 } else { tag_size },
+            },
+        };
+        let resolve_type = |name| crate::semantics::resolve_module_type_name(module, name).ok();
+        let scalar_layout = |ty: ResolvedSourceType<'_, 'source>| match ty {
+            ResolvedSourceType::Scalar(_)
+            | ResolvedSourceType::Float(_)
+            | ResolvedSourceType::Character
+            | ResolvedSourceType::Unit => hosted_enum_payload_field_layout(ty.name()),
+            _ => None,
+        };
+        let indirection_layout = |pointee| {
+            let words = match resolve_type(pointee)? {
+                ResolvedSourceType::Str => 2,
+                ResolvedSourceType::Slice { element, .. } => {
+                    scalar_layout(resolve_type(element)?)?;
+                    2
+                }
+                ty => {
+                    scalar_layout(ty)?;
+                    1
+                }
+            };
+            Some(hosted_enum_pointer_layout(words))
+        };
+        let field_layout = |ty| match ty {
+            ResolvedSourceType::RawPointer { pointee, .. }
+            | ResolvedSourceType::Reference {
+                pointee,
+                has_static_lifetime: true,
+                ..
+            } => indirection_layout(pointee),
+            ResolvedSourceType::FunctionPointer(_) => Some(hosted_enum_pointer_layout(1)),
+            ty => scalar_layout(ty),
+        };
+        let resolve_layout = |name| {
+            let ty = resolve_type(name)?;
+            let ResolvedSourceType::Array { shape, .. } = ty else {
+                return field_layout(ty);
+            };
+
+            // Direct dimensions are already grouped in each shape. Peel aliases
+            // without recursion, then check each array from the innermost out.
+            let mut arrays = [shape; MAX_DELIMITER_DEPTH];
+            let mut count = 1;
+            let mut element = resolve_type(shape.element)?;
+            while let ResolvedSourceType::Array { shape, .. } = element {
+                *arrays.get_mut(count)? = shape;
+                count += 1;
+                element = resolve_type(shape.element)?;
+            }
+
+            let mut layout = field_layout(element)?;
+            for &shape in arrays[..count].iter().rev() {
+                layout = hosted_enum_array_payload_layout(shape, layout)?;
+            }
+            Some(layout)
+        };
+        let rebase = |mut error: ParseError| {
+            error.span.start += source_start;
+            error.span.end += source_start;
+            error
+        };
+        let mut parser = Parser::new(self.variants);
+        let mut previous = None;
+        let mut union = None;
+        while parser
+            .peek()
+            .map_err(&rebase)?
+            .is_some_and(|token| token.kind != TokenKind::CloseBrace)
+        {
+            let variant = parser
+                .enum_variant(
+                    representation,
+                    zero,
+                    maximum,
+                    previous,
+                    Some(payload_representation),
+                    Some(&resolve_layout),
+                )
+                .map_err(&rebase)?;
+            if let Some(payload) = variant.payload_layout {
+                union
+                    .get_or_insert(payload.layout)
+                    .include_variant(payload.layout);
+            }
+            previous = Some(variant.value);
+            if parser.take_text(",").map_err(&rebase)?.is_none() {
+                break;
+            }
+        }
+        union
+            .ok_or_else(unsupported)?
+            .finish_enum(c_tag, self.minimum_alignment())
+            .ok_or(ParseError {
+                kind: ParseErrorKind::EnumPayloadLayoutOverflow,
+                span: self.name_span,
+            })
     }
 
     pub(crate) fn variant_discriminant(
@@ -2727,13 +2927,7 @@ impl EnumDeclaration<'_> {
         if !self.allows_numeric_discriminant_cast() {
             return None;
         }
-        let representation = match self.representation {
-            EnumRepresentation::Integer(representation)
-            | EnumRepresentation::CWithInteger(representation) => representation,
-            EnumRepresentation::C
-            | EnumRepresentation::Transparent
-            | EnumRepresentation::Native { .. } => crate::IntegerType::Isize,
-        };
+        let representation = self.representation.discriminant_type();
         // Replay the declaration's evaluation width. Semantic analysis checks the target.
         let bits = representation.bits(64)?;
         let zero = if representation.is_signed() { 1u128 << (bits - 1) } else { 0 };
@@ -2746,7 +2940,7 @@ impl EnumDeclaration<'_> {
             .is_some_and(|token| token.kind != TokenKind::CloseBrace)
         {
             let variant = parser
-                .enum_variant(representation, zero, maximum, previous, None)
+                .enum_variant(representation, zero, maximum, previous, None, None)
                 .ok()?;
             if variant.name.text == name {
                 return Some((
@@ -3371,7 +3565,7 @@ impl ParseErrorKind {
                 "expected a comma after an enum variant",
             ),
             Self::UnsupportedEnumPayload => Some(
-                "expected a primitive scalar, unit, pointer or static reference to a supported built-in type, or a fixed array with closed usize lengths",
+                "expected a supported scalar, unit, pointer, static reference, function pointer, fixed array with closed usize lengths, or an alias of one of these types",
             ),
             Self::EnumPayloadLayoutOverflow => Some(
                 "enum payload layout exceeds the hosted x86-64 object size limit",
@@ -8048,7 +8242,8 @@ impl<'source> Parser<'source> {
         &mut self,
         opening: Token<'source>,
         representation: EnumPayloadLayout,
-    ) -> Result<HostedEnumLayout, ParseError> {
+        resolve_layout: Option<&dyn Fn(&'source str) -> Option<HostedEnumLayout>>,
+    ) -> Result<ParsedEnumPayload, ParseError> {
         let tag_size = match representation {
             EnumPayloadLayout::Fields { tag_size } => u128::from(tag_size),
             EnumPayloadLayout::Transparent => 0,
@@ -8059,7 +8254,14 @@ impl<'source> Parser<'source> {
         } else {
             (TokenKind::CloseParen, ")")
         };
-        let mut layout = HostedEnumLayout { size: tag_size, alignment: tag_size.max(1) };
+        let layout = HostedEnumLayout {
+            size: tag_size,
+            alignment: tag_size.max(1),
+        };
+        let mut payload = ParsedEnumPayload {
+            layout,
+            needs_type_resolution: false,
+        };
         let mut names = [None; MAX_STRUCT_FIELDS];
         for index in 0..MAX_STRUCT_FIELDS {
             if named {
@@ -8074,12 +8276,28 @@ impl<'source> Parser<'source> {
                 names[index] = Some(name.text);
             }
             let ty = self.type_until(&[TokenKind::Comma, closing_kind])?;
-            let field = hosted_enum_payload_layout(ty.text).ok_or(ParseError {
-                kind: ParseErrorKind::UnsupportedEnumPayload,
-                span: ty.span,
-            })?;
+            let field = hosted_enum_payload_layout(ty.text)
+                .or_else(|| {
+                    if let Some(resolve_layout) = resolve_layout {
+                        return resolve_layout(ty.text);
+                    }
+                    if enum_payload_type_needs_resolution(ty.text) {
+                        payload.needs_type_resolution = true;
+                        // Module parsing completes deferred layouts before returning.
+                        Some(HostedEnumLayout {
+                            size: 0,
+                            alignment: 1,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .ok_or(ParseError {
+                    kind: ParseErrorKind::UnsupportedEnumPayload,
+                    span: ty.span,
+                })?;
             if matches!(representation, EnumPayloadLayout::Transparent)
-                && layout.contributes_layout()
+                && payload.layout.contributes_layout()
                 && field.contributes_layout()
             {
                 return Err(ParseError {
@@ -8087,16 +8305,16 @@ impl<'source> Parser<'source> {
                     span: ty.span,
                 });
             }
-            layout.append(field).ok_or(ParseError {
+            payload.layout.append(field).ok_or(ParseError {
                 kind: ParseErrorKind::EnumPayloadLayoutOverflow,
                 span: ty.span,
             })?;
             if self.take_text(closing_text)?.is_some() {
-                return Ok(layout);
+                return Ok(payload);
             }
             self.expect_kind(TokenKind::Comma, ParseErrorKind::ExpectedStructFieldSeparator)?;
             if self.take_text(closing_text)?.is_some() {
-                return Ok(layout);
+                return Ok(payload);
             }
         }
         let field = self.peek()?;
@@ -8110,6 +8328,7 @@ impl<'source> Parser<'source> {
         maximum: u128,
         previous: Option<u128>,
         payload_representation: Option<EnumPayloadLayout>,
+        resolve_layout: Option<&dyn Fn(&'source str) -> Option<HostedEnumLayout>>,
     ) -> Result<ParsedEnumVariant<'source>, ParseError> {
         let variant = self.take()?;
         let variant = variant.and_then(Token::value_identifier)
@@ -8132,7 +8351,8 @@ impl<'source> Parser<'source> {
                 form = delimited_form;
             } else if let Some(representation) = payload_representation {
                 self.take()?;
-                payload_layout = Some(self.enum_variant_payload(opening, representation)?);
+                payload_layout =
+                    Some(self.enum_variant_payload(opening, representation, resolve_layout)?);
                 form = delimited_form;
             }
         }
@@ -8213,6 +8433,7 @@ impl<'source> Parser<'source> {
             (!native_repr).then_some(EnumPayloadLayout::Fields { tag_size })
         };
         let mut hosted_data_layout = None;
+        let mut needs_type_resolution = false;
         let mut first_explicit_discriminant = None;
         let mut has_nonunit_variant = false;
         let mut has_explicit_nonunit_discriminant = false;
@@ -8235,7 +8456,12 @@ impl<'source> Parser<'source> {
                 payload_layout,
                 explicit_discriminant,
             } = self.enum_variant(
-                representation, zero, maximum, previous, payload_representation,
+                representation,
+                zero,
+                maximum,
+                previous,
+                payload_representation,
+                None,
             )?;
             if repr_transparent && count != 0 {
                 return Err(self.error(
@@ -8243,10 +8469,11 @@ impl<'source> Parser<'source> {
                     Some(variant),
                 ));
             }
-            if let Some(layout) = payload_layout {
-                let union = hosted_data_layout.get_or_insert(layout);
-                union.size = union.size.max(layout.size);
-                union.alignment = union.alignment.max(layout.alignment);
+            if let Some(payload) = payload_layout {
+                hosted_data_layout
+                    .get_or_insert(payload.layout)
+                    .include_variant(payload.layout);
+                needs_type_resolution |= payload.needs_type_resolution;
             }
             first_explicit_discriminant = first_explicit_discriminant.or(explicit_discriminant);
             let nonunit = form != EnumVariantForm::Unit;
@@ -8316,16 +8543,14 @@ impl<'source> Parser<'source> {
         }
         let hosted_data_layout = if let Some(union) = hosted_data_layout {
             let overflow = || self.error(ParseErrorKind::EnumPayloadLayoutOverflow, Some(name));
-            let union = union.padded_to(1).ok_or_else(overflow)?;
-            let layout = if c_repr {
-                let tag = u128::from(hosted_tag_size);
-                let mut tagged = HostedEnumLayout { size: tag, alignment: tag };
-                tagged.append(union).ok_or_else(overflow)?;
-                tagged
-            } else {
+            Some(
                 union
-            };
-            Some(layout.padded_to(repr_align.map_or(1, u128::from)).ok_or_else(overflow)?)
+                    .finish_enum(
+                        c_repr.then_some(hosted_tag_size),
+                        repr_align.map_or(1, u128::from),
+                    )
+                    .ok_or_else(overflow)?,
+            )
         } else {
             None
         };
@@ -8350,6 +8575,7 @@ impl<'source> Parser<'source> {
             hosted_data_layout,
             has_explicit_nonunit_discriminant,
             pointer_width_requirement,
+            pending_payload_offset: needs_type_resolution.then_some(opening.span.end),
             variants: &self.source[opening.span.end..close.span.end],
         })
     }
@@ -8898,6 +9124,15 @@ impl<'source> Parser<'source> {
         }
         module.resolve_import_targets();
         module.validate_imports()?;
+        for index in 0..module.item_count {
+            if let Some(Item::Enum(mut declaration)) = module.items[index]
+                && let Some(offset) = declaration.pending_payload_offset.take()
+            {
+                declaration.hosted_data_layout =
+                    Some(declaration.resolve_payload_layout(module, offset)?);
+                module.items[index] = Some(Item::Enum(declaration));
+            }
+        }
         self.validate_named_sized_bounds(module)?;
         Ok(())
     }
