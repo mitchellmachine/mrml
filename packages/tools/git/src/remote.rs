@@ -64,14 +64,12 @@ fn fetch_https_with_provider(
     maximum_pack_bytes: u64,
     mut provider: Option<&mut dyn crate::HttpsCredentialProvider>,
 ) -> Result<FetchResult, FetchError> {
-    if repository.object_format() != crate::ObjectFormat::Sha256 {
-        return Err(FetchError::Protocol);
-    }
     let advertisement = match provider.as_deref_mut() {
         Some(provider) => remote.list_refs_authenticated(provider),
         None => remote.list_refs(),
     }
     .map_err(FetchError::Https)?;
+    if advertisement.object_format != repository.object_format() { return Err(FetchError::Protocol); }
     let mut branches: Vector<(Text, ObjectId)> = advertisement
         .refs
         .into_iter()

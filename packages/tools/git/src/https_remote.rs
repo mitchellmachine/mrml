@@ -44,6 +44,7 @@ pub struct HttpsRemote {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpsDiscovery {
+    pub object_format: crate::ObjectFormat,
     pub ls_refs_unborn: bool,
     pub fetch_ofs_delta: bool,
 }
@@ -57,6 +58,7 @@ pub struct ProtectedReceiveDiscovery {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpsRefAdvertisement {
+    pub object_format: crate::ObjectFormat,
     pub refs: Vector<crate::RemoteRef>,
     pub default_branch: Option<Text>,
     pub unborn: bool,
@@ -316,7 +318,7 @@ impl HttpsRemote {
         if !discovery.ls_refs_unborn {
             return Err(HttpsRemoteError::Protocol);
         }
-        let body = ls_refs_request()?;
+        let body = ls_refs_request(discovery.object_format)?;
         let target = self.service_target(SmartGitService::UploadPack);
         let authority = self.authority();
         let headers = request_headers(
@@ -348,7 +350,7 @@ impl HttpsRemote {
             &response_body,
             "application/x-git-upload-pack-result",
         )?;
-        parse_ls_refs(&response_body)
+        parse_ls_refs(discovery.object_format, &response_body)
     }
 
     pub fn fetch_pack_to_file(
@@ -399,13 +401,11 @@ impl HttpsRemote {
         maximum_pack_bytes: u64,
         authorization: Option<&str>,
     ) -> Result<u64, HttpsRemoteError> {
-        if !self
-            .discover_upload_pack_with_authorization(authorization)?
-            .fetch_ofs_delta
-        {
+        let discovery = self.discover_upload_pack_with_authorization(authorization)?;
+        if !discovery.fetch_ofs_delta {
             return Err(HttpsRemoteError::Protocol);
         }
-        let body = fetch_request(wants, haves)?;
+        let body = fetch_request(discovery.object_format, wants, haves)?;
         let target = self.service_target(SmartGitService::UploadPack);
         let authority = self.authority();
         let headers = request_headers(
@@ -689,6 +689,7 @@ fn map_pack_error(error: crate::HttpsPackError) -> HttpsRemoteError {
 }
 
 fn fetch_request(
+    format: crate::ObjectFormat,
     wants: &[crate::ObjectId],
     haves: &[crate::ObjectId],
 ) -> Result<Vector<u8>, HttpsRemoteError> {
@@ -698,12 +699,13 @@ fn fetch_request(
         || wants
             .iter()
             .chain(haves)
-            .any(|id| id.format() != crate::ObjectFormat::Sha256 || id.is_zero())
+            .any(|id| id.format() != format || id.is_zero())
     {
         return Err(HttpsRemoteError::Protocol);
     }
     let mut body = Vector::new();
-    for line in [b"command=fetch\n".as_slice(), b"object-format=sha256\n"] {
+    let capability = mrml_runtime::mrml_format!("object-format={}\n", format.name());
+    for line in [b"command=fetch\n".as_slice(), capability.as_bytes()] {
         crate::encode_packet(line, &mut body).map_err(|_| HttpsRemoteError::Protocol)?;
     }
     body.try_extend_from_slice(b"0001")
@@ -732,9 +734,10 @@ fn fetch_request(
     Ok(body)
 }
 
-fn ls_refs_request() -> Result<Vector<u8>, HttpsRemoteError> {
+fn ls_refs_request(format: crate::ObjectFormat) -> Result<Vector<u8>, HttpsRemoteError> {
     let mut body = Vector::new();
-    for line in [b"command=ls-refs\n".as_slice(), b"object-format=sha256\n"] {
+    let capability = mrml_runtime::mrml_format!("object-format={}\n", format.name());
+    for line in [b"command=ls-refs\n".as_slice(), capability.as_bytes()] {
         crate::encode_packet(line, &mut body).map_err(|_| HttpsRemoteError::Protocol)?;
     }
     body.try_extend_from_slice(b"0001")
@@ -773,7 +776,10 @@ fn validate_service_response(
     Ok(())
 }
 
-fn parse_ls_refs(body: &[u8]) -> Result<HttpsRefAdvertisement, HttpsRemoteError> {
+fn parse_ls_refs(
+    format: crate::ObjectFormat,
+    body: &[u8],
+) -> Result<HttpsRefAdvertisement, HttpsRemoteError> {
     if body.len() > MAX_LS_REFS_BYTES {
         return Err(HttpsRemoteError::TooLarge);
     }
@@ -814,8 +820,7 @@ fn parse_ls_refs(body: &[u8]) -> Result<HttpsRefAdvertisement, HttpsRemoteError>
             if id == "unborn" {
                 unborn = true;
             } else {
-                crate::ObjectId::parse_for(crate::ObjectFormat::Sha256, id)
-                    .ok_or(HttpsRemoteError::Protocol)?;
+                crate::ObjectId::parse_for(format, id).ok_or(HttpsRemoteError::Protocol)?;
             }
             default_branch = Some(target.into());
             continue;
@@ -832,14 +837,13 @@ fn parse_ls_refs(body: &[u8]) -> Result<HttpsRefAdvertisement, HttpsRemoteError>
             return Err(HttpsRemoteError::Protocol);
         }
         previous = Some(name.into());
-        let id = crate::ObjectId::parse_for(crate::ObjectFormat::Sha256, id)
-            .ok_or(HttpsRemoteError::Protocol)?;
+        let id = crate::ObjectId::parse_for(format, id).ok_or(HttpsRemoteError::Protocol)?;
         if let Some(attribute) = fields.next() {
             let peeled = attribute
                 .strip_prefix("peeled:")
                 .ok_or(HttpsRemoteError::Protocol)?;
             if !name.starts_with("refs/tags/")
-                || crate::ObjectId::parse_for(crate::ObjectFormat::Sha256, peeled).is_none()
+                || crate::ObjectId::parse_for(format, peeled).is_none()
                 || fields.next().is_some()
             {
                 return Err(HttpsRemoteError::Protocol);
@@ -852,6 +856,7 @@ fn parse_ls_refs(body: &[u8]) -> Result<HttpsRefAdvertisement, HttpsRemoteError>
         .map_err(|_| HttpsRemoteError::TooLarge)?;
     }
     Ok(HttpsRefAdvertisement {
+        object_format: format,
         refs,
         default_branch,
         unborn,
@@ -896,22 +901,23 @@ fn parse_v2_discovery(body: &[u8]) -> Result<HttpsDiscovery, HttpsRemoteError> {
             .map_err(|_| HttpsRemoteError::TooLarge)?;
     }
     if lines.first() != Some(&"version 2")
-        || lines.iter().filter(|line| **line == "version 2").count() != 1
-        || lines
-            .iter()
-            .filter(|line| **line == "object-format=sha256")
-            .count()
-            != 1
-        || lines.iter().any(|line| {
-            !matches!(
-                *line,
-                "version 2" | "ls-refs=unborn" | "fetch=ofs-delta" | "object-format=sha256"
-            )
-        })
+        || !lines.contains(&"ls-refs=unborn")
+        || !lines.contains(&"fetch=ofs-delta")
     {
         return Err(HttpsRemoteError::Protocol);
     }
+    // This transport profile requires exactly one explicit format. Never infer
+    // the width from an object ID or let a later advertisement change it.
+    let mut formats = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("object-format="));
+    let object_format = match (formats.next(), formats.next()) {
+        (Some("sha1"), None) => crate::ObjectFormat::Sha1,
+        (Some("sha256"), None) => crate::ObjectFormat::Sha256,
+        _ => return Err(HttpsRemoteError::Protocol),
+    };
     Ok(HttpsDiscovery {
+        object_format,
         ls_refs_unborn: lines.contains(&"ls-refs=unborn"),
         fetch_ofs_delta: lines.contains(&"fetch=ofs-delta"),
     })
@@ -1087,12 +1093,52 @@ mod tests {
         assert_eq!(
             validate_discovery_response(200, &headers, &body).unwrap(),
             HttpsDiscovery {
+                object_format: crate::ObjectFormat::Sha256,
                 ls_refs_unborn: true,
                 fetch_ofs_delta: true,
             }
         );
     }
 
+    #[test]
+    fn sha1_discovery_binds_ref_ids_and_fetch_batches_to_one_format() {
+        let discovery = parse_v2_discovery(&discovery_body(&[
+            "version 2\n",
+            "object-format=sha1\n",
+            "fetch=ofs-delta\n",
+            "ls-refs=unborn\n",
+        ]))
+        .unwrap();
+        let format = discovery.object_format;
+        assert_eq!(format, crate::ObjectFormat::Sha1);
+        let line = mrml_runtime::mrml_format!("{} refs/heads/main\n", "11".repeat(20));
+        let refs = parse_ls_refs(format, &discovery_body(&[line.as_str()])).unwrap();
+        let want = refs.refs[0].id;
+        let other = crate::ObjectFormat::Sha256.hash_bytes(b"foreign");
+        for body in [
+            ls_refs_request(format).unwrap(),
+            fetch_request(format, &[want], &[]).unwrap(),
+        ] {
+            assert!(body.windows(19).any(|part| part == b"object-format=sha1\n"));
+        }
+        assert!(
+            parse_ls_refs(
+                crate::ObjectFormat::Sha256,
+                &discovery_body(&[line.as_str()])
+            )
+            .is_err()
+        );
+        assert!(fetch_request(format, &[want], &[other]).is_err());
+        assert!(
+            parse_v2_discovery(&discovery_body(&[
+                "version 2\n",
+                "fetch=ofs-delta\n",
+                "object-format=sha1\n",
+                "object-format=sha256\n"
+            ]))
+            .is_err()
+        );
+    }
     #[test]
     fn protected_receive_discovery_binds_exact_nonzero_generations() {
         let body = discovery_body(&[
@@ -1124,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_rejects_status_media_type_duplicates_sha1_and_unknown_features() {
+    fn discovery_rejects_status_media_type_duplicates_and_unknown_features() {
         let valid = discovery_body(&[
             "version 2\n",
             "ls-refs=unborn\n",
@@ -1149,7 +1195,7 @@ mod tests {
                 "version 2\n",
                 "ls-refs=unborn\n",
                 "fetch=ofs-delta\n",
-                "object-format=sha1\n",
+                "object-format=sha512\n",
             ],
             [
                 "version 2\n",
@@ -1167,7 +1213,7 @@ mod tests {
 
     #[test]
     fn ls_refs_request_and_sha256_response_are_exact() {
-        let request = ls_refs_request().unwrap();
+        let request = ls_refs_request(crate::ObjectFormat::Sha256).unwrap();
         assert!(
             request
                 .windows(b"command=ls-refs\n".len())
@@ -1187,7 +1233,7 @@ mod tests {
             &mrml_runtime::mrml_format!("{main} refs/heads/main\n"),
             &mrml_runtime::mrml_format!("{tag} refs/tags/v1 peeled:{peeled}\n"),
         ]);
-        let parsed = parse_ls_refs(&response).unwrap();
+        let parsed = parse_ls_refs(crate::ObjectFormat::Sha256, &response).unwrap();
         assert_eq!(parsed.default_branch.as_deref(), Some("refs/heads/main"));
         assert!(!parsed.unborn);
         assert_eq!(parsed.refs.len(), 2);
@@ -1215,7 +1261,7 @@ mod tests {
         ] {
             let borrowed: Vector<&str> = lines.iter().map(Text::as_str).collect();
             assert_eq!(
-                parse_ls_refs(&discovery_body(&borrowed)),
+                parse_ls_refs(crate::ObjectFormat::Sha256, &discovery_body(&borrowed)),
                 Err(HttpsRemoteError::Protocol)
             );
         }
@@ -1227,7 +1273,7 @@ mod tests {
             crate::ObjectId::parse_for(crate::ObjectFormat::Sha256, &"11".repeat(32)).unwrap();
         let have =
             crate::ObjectId::parse_for(crate::ObjectFormat::Sha256, &"22".repeat(32)).unwrap();
-        let request = fetch_request(&[want], &[have]).unwrap();
+        let request = fetch_request(crate::ObjectFormat::Sha256, &[want], &[have]).unwrap();
         for required in [
             "command=fetch\n",
             "object-format=sha256\n",
@@ -1255,10 +1301,24 @@ mod tests {
         let sha256 =
             crate::ObjectId::parse_for(crate::ObjectFormat::Sha256, &"11".repeat(32)).unwrap();
         let sha1 = crate::ObjectId::parse_for(crate::ObjectFormat::Sha1, &"11".repeat(20)).unwrap();
-        assert!(fetch_request(&[], &[]).is_err());
-        assert!(fetch_request(&[crate::ObjectId::zero(crate::ObjectFormat::Sha256)], &[]).is_err());
-        assert!(fetch_request(&[sha1], &[]).is_err());
-        assert!(fetch_request(&[sha256; MAX_FETCH_WANTS_PER_REQUEST + 1], &[]).is_err());
+        assert!(fetch_request(crate::ObjectFormat::Sha256, &[], &[]).is_err());
+        assert!(
+            fetch_request(
+                crate::ObjectFormat::Sha256,
+                &[crate::ObjectId::zero(crate::ObjectFormat::Sha256)],
+                &[]
+            )
+            .is_err()
+        );
+        assert!(fetch_request(crate::ObjectFormat::Sha256, &[sha1], &[]).is_err());
+        assert!(
+            fetch_request(
+                crate::ObjectFormat::Sha256,
+                &[sha256; MAX_FETCH_WANTS_PER_REQUEST + 1],
+                &[]
+            )
+            .is_err()
+        );
     }
 
     #[test]
