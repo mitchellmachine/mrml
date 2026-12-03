@@ -3625,6 +3625,10 @@ pub enum ParseErrorKind {
     UnsupportedVisibilityScope,
     ExpectedVisibilityDelimiter,
     UnsupportedAttribute,
+    InvalidConfigurationPredicate,
+    UnsupportedConfigurationPredicate,
+    ConfigurationTargetRequired,
+    InvalidConditionalAttribute,
     InvalidInlineMode,
     InlineRequiresFunction,
     InlineOnNakedFunction,
@@ -3776,6 +3780,7 @@ pub struct ParseError {
 
 #[derive(Default)]
 struct ItemAttributes<'source> {
+    disabled: bool,
     no_mangle: bool,
     naked: bool,
     export_abi: Option<FunctionAbi>,
@@ -3792,7 +3797,7 @@ struct ItemAttributes<'source> {
     combined_enum_repr: Option<Token<'source>>,
 }
 
-fn export_name_literal(token: Token<'_>) -> Option<&str> {
+fn unescaped_string_literal(token: Token<'_>) -> Option<&str> {
     if token.kind != TokenKind::String {
         return None;
     }
@@ -3806,6 +3811,11 @@ fn export_name_literal(token: Token<'_>) -> Option<&str> {
         }
         body
     };
+    Some(name)
+}
+
+fn string_literal_name(token: Token<'_>) -> Option<&str> {
+    let name = unescaped_string_literal(token)?;
     (!name.is_empty() && !name.as_bytes().contains(&0)).then_some(name)
 }
 
@@ -3813,6 +3823,7 @@ pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
     lookahead: Option<Token<'source>>,
+    target_pointer_width: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -5675,7 +5686,18 @@ impl<'source> Parser<'source> {
             source,
             lexer: Lexer::new(source),
             lookahead: None,
+            target_pointer_width: None,
         }
+    }
+
+    pub(crate) const fn with_target_layout(mut self, target: crate::TargetLayout) -> Self {
+        self.target_pointer_width = match target.pointer_bits() {
+            16 => Some("16"),
+            32 => Some("32"),
+            64 => Some("64"),
+            _ => None,
+        };
+        self
     }
 
     fn lexical(error: LexError) -> ParseError {
@@ -6192,7 +6214,12 @@ impl<'source> Parser<'source> {
 
     fn body(&mut self) -> Result<Span, ParseError> {
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
-        let mut delimiters = [TokenKind::OpenBrace; 64];
+        self.delimited_group(open)
+    }
+
+    fn delimited_group(&mut self, open: Token<'source>) -> Result<Span, ParseError> {
+        let mut delimiters = [TokenKind::OpenBrace; MAX_DELIMITER_DEPTH];
+        delimiters[0] = open.kind;
         let mut depth = 1usize;
         while let Some(token) = self.take()? {
             let matching_open = match token.kind {
@@ -6262,6 +6289,20 @@ impl<'source> Parser<'source> {
             },
             ty,
         })
+    }
+
+    fn external_function_abi(&mut self) -> Result<FunctionAbi, ParseError> {
+        let token = self.take()?;
+        let abi = match token.and_then(string_literal_name) {
+            Some("Rust") => FunctionAbi::Rust,
+            Some("C") => FunctionAbi::C,
+            _ => return Err(self.error(ParseErrorKind::UnsupportedAbi, token)),
+        };
+        let keyword = self.take()?;
+        if !keyword.is_some_and(|token| token.text == "fn") {
+            return Err(self.error(ParseErrorKind::ExpectedItem, keyword));
+        }
+        Ok(abi)
     }
 
     fn function<const MAX_PARAMETERS: usize>(
@@ -6363,8 +6404,8 @@ impl<'source> Parser<'source> {
                 TokenKind::OpenBracket,
                 ParseErrorKind::ExpectedAttributeDelimiter,
             )?;
-            let attribute = self.identifier()?;
-            if attribute.text != "no_std" {
+            let attribute = self.named_identifier()?;
+            if !matches!(attribute.text, "no_std" | "no_main") {
                 return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(attribute)));
             }
             self.expect_kind(
@@ -6481,7 +6522,11 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
-    fn parse_optimization_hint(&mut self, name: Token<'source>) -> Result<bool, ParseError> {
+    fn parse_optimization_hint(
+        &mut self,
+        name: Token<'source>,
+        in_attribute_list: bool,
+    ) -> Result<bool, ParseError> {
         match name.text {
             "inline" => {
                 if self.take_text("(")?.is_some() {
@@ -6498,13 +6543,168 @@ impl<'source> Parser<'source> {
             }
             "cold" => {
                 let next = self.peek()?;
-                if !next.is_some_and(|token| token.kind == TokenKind::CloseBracket) {
+                let terminated = next.is_some_and(|token| {
+                    if in_attribute_list {
+                        matches!(token.kind, TokenKind::Comma | TokenKind::CloseParen)
+                    } else {
+                        token.kind == TokenKind::CloseBracket
+                    }
+                });
+                if !terminated {
                     return Err(self.error(ParseErrorKind::InvalidColdHint, next));
                 }
             }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn configuration_predicate(&mut self, depth: usize) -> Result<bool, ParseError> {
+        let token = self.take()?;
+        if depth == MAX_DELIMITER_DEPTH {
+            return Err(self.error(ParseErrorKind::NestingLimitExceeded, token));
+        }
+        match token.map(|token| token.text) {
+            Some("true") => return Ok(true),
+            Some("false") => return Ok(false),
+            _ => {}
+        }
+        let invalid = ParseErrorKind::InvalidConfigurationPredicate;
+        let name = token
+            .and_then(Token::value_identifier)
+            .ok_or_else(|| self.error(invalid, token))?;
+        match name.text {
+            "test" => Ok(false),
+            "target_pointer_width" => {
+                let equals = self.take()?;
+                if !equals.is_some_and(|token| token.text == "=") {
+                    return Err(self.error(invalid, equals));
+                }
+                let value = self.take()?;
+                let actual = value
+                    .and_then(unescaped_string_literal)
+                    .ok_or_else(|| self.error(invalid, value))?;
+                let expected = self.target_pointer_width.ok_or_else(|| {
+                    self.error(ParseErrorKind::ConfigurationTargetRequired, Some(name))
+                })?;
+                Ok(actual == expected)
+            }
+            "not" => {
+                self.expect_kind(TokenKind::OpenParen, invalid)?;
+                let value = self.configuration_predicate(depth + 1)?;
+                self.take_text(",")?;
+                self.expect_kind(TokenKind::CloseParen, invalid)?;
+                Ok(!value)
+            }
+            "all" | "any" => {
+                self.expect_kind(TokenKind::OpenParen, invalid)?;
+                let all = name.text == "all";
+                let mut enabled = all;
+                while self.take_text(")")?.is_none() {
+                    let value = self.configuration_predicate(depth + 1)?;
+                    enabled = if all {
+                        enabled && value
+                    } else {
+                        enabled || value
+                    };
+                    if self.take_text(",")?.is_none() {
+                        self.expect_kind(TokenKind::CloseParen, invalid)?;
+                        break;
+                    }
+                }
+                Ok(enabled)
+            }
+            _ => Err(self.error(
+                ParseErrorKind::UnsupportedConfigurationPredicate,
+                Some(name),
+            )),
+        }
+    }
+
+    fn configurable_item_attribute(
+        &mut self,
+        namespace: Token<'source>,
+        attributes: &mut ItemAttributes<'source>,
+        depth: usize,
+    ) -> Result<bool, ParseError> {
+        match namespace.text {
+            "cfg" => {
+                let invalid = ParseErrorKind::InvalidConfigurationPredicate;
+                self.expect_kind(TokenKind::OpenParen, invalid)?;
+                attributes.disabled |= !self.configuration_predicate(0)?;
+                self.take_text(",")?;
+                self.expect_kind(TokenKind::CloseParen, invalid)?;
+            }
+            "cfg_attr" => {
+                if depth == MAX_DELIMITER_DEPTH {
+                    return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(namespace)));
+                }
+                self.conditional_item_attributes(attributes, depth + 1)?;
+            }
+            "repr" => self.item_representation(namespace, attributes)?,
+            _ => {
+                if !self.parse_optimization_hint(namespace, depth != 0)? {
+                    return Ok(false);
+                }
+                if namespace.text == "inline" {
+                    attributes.inline_hint = Some(namespace);
+                } else {
+                    attributes.cold_hint = Some(namespace);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn conditional_item_attributes(
+        &mut self,
+        attributes: &mut ItemAttributes<'source>,
+        depth: usize,
+    ) -> Result<(), ParseError> {
+        let invalid = ParseErrorKind::InvalidConditionalAttribute;
+        self.expect_kind(TokenKind::OpenParen, invalid)?;
+        let active = self.configuration_predicate(0)?;
+        self.expect_kind(TokenKind::Comma, invalid)?;
+        while self.take_text(")")?.is_none() {
+            let token = self.take()?;
+            let namespace = token
+                .and_then(Token::identifier)
+                .ok_or_else(|| self.error(invalid, token))?;
+            if active {
+                if !self.configurable_item_attribute(namespace, attributes, depth)? {
+                    return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(namespace)));
+                }
+            } else {
+                self.skip_inactive_attribute_input()?;
+            }
+            if self.take_text(",")?.is_none() {
+                self.expect_kind(TokenKind::CloseParen, invalid)?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_inactive_attribute_input(&mut self) -> Result<(), ParseError> {
+        let invalid = ParseErrorKind::InvalidConditionalAttribute;
+        while self.take_text("::")?.is_some() {
+            let token = self.take()?;
+            if token.and_then(Token::identifier).is_none() {
+                return Err(self.error(invalid, token));
+            }
+        }
+        if self.take_text("=")?.is_some() {
+            self.initializer_until(&[TokenKind::Comma, TokenKind::CloseParen], invalid)?;
+        } else if let Some(open) = self.peek()?.filter(|token| {
+            matches!(
+                token.kind,
+                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace
+            )
+        }) {
+            self.take()?;
+            self.delimited_group(open)?;
+        }
+        Ok(())
     }
 
     fn item_attributes(&mut self) -> Result<ItemAttributes<'source>, ParseError> {
@@ -6545,15 +6745,7 @@ impl<'source> Parser<'source> {
                     ParseErrorKind::ExpectedAttributeDelimiter,
                 )?;
                 attributes.export_abi = Some(FunctionAbi::MrmlV1);
-            } else if namespace.text == "repr" {
-                self.item_representation(namespace, &mut attributes)?;
-            } else if self.parse_optimization_hint(namespace)? {
-                if namespace.text == "inline" {
-                    attributes.inline_hint = Some(namespace);
-                } else {
-                    attributes.cold_hint = Some(namespace);
-                }
-            } else {
+            } else if !self.configurable_item_attribute(namespace, &mut attributes, 0)? {
                 if namespace.text != "unsafe" {
                     return Err(
                         self.error(ParseErrorKind::UnsupportedAttribute, Some(namespace))
@@ -6573,7 +6765,7 @@ impl<'source> Parser<'source> {
                         }
                         let value = self.take()?;
                         let Some((token, text)) =
-                            value.and_then(|token| Some((token, export_name_literal(token)?)))
+                            value.and_then(|token| Some((token, string_literal_name(token)?)))
                         else {
                             return Err(self.error(ParseErrorKind::InvalidExportName, value));
                         };
@@ -7861,7 +8053,7 @@ impl<'source> Parser<'source> {
                 ParseErrorKind::ExpectedAttributeDelimiter,
             )?;
             let name = self.identifier()?;
-            if !self.parse_optimization_hint(name)? {
+            if !self.parse_optimization_hint(name, false)? {
                 return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(name)));
             }
             hint.get_or_insert(name);
@@ -8997,13 +9189,14 @@ impl<'source> Parser<'source> {
         scope: UseScope<'source>,
         group_depth: usize,
         public: bool,
+        enabled: bool,
     ) -> Result<(), ParseError> {
         if let Some(open) = self.take_text("{")? {
             if group_depth == MAX_DELIMITER_DEPTH {
                 return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(open)));
             }
             while self.take_text("}")?.is_none() {
-                self.use_tree(module, scope, group_depth + 1, public)?;
+                self.use_tree(module, scope, group_depth + 1, public, enabled)?;
                 if self.take_text("}")?.is_some() {
                     break;
                 }
@@ -9038,7 +9231,7 @@ impl<'source> Parser<'source> {
                 _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(root))),
             };
             self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-            return self.use_tree(module, scope, group_depth, public);
+            return self.use_tree(module, scope, group_depth, public, enabled);
         }
 
         let scope = if let UseScope::Core { root, absolute } = scope {
@@ -9059,7 +9252,7 @@ impl<'source> Parser<'source> {
                     }
                 };
                 self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-                if let Some(span) = relative_root {
+                if enabled && let Some(span) = relative_root {
                     match scope {
                         UseScope::CorePrimitive => {
                             module.relative_core_primitive_import.get_or_insert(span);
@@ -9070,13 +9263,13 @@ impl<'source> Parser<'source> {
                         _ => {}
                     }
                 }
-                return self.use_tree(module, scope, group_depth, public);
+                return self.use_tree(module, scope, group_depth, public, enabled);
             }
         } else {
             scope
         };
 
-        if module.item_count == MAX_ITEMS {
+        if enabled && module.item_count == MAX_ITEMS {
             return Err(self.error(ParseErrorKind::TooManyItems, target));
         }
         let kind = if scope == UseScope::Root {
@@ -9089,11 +9282,13 @@ impl<'source> Parser<'source> {
             .filter(|target| target.text != "_")
             .ok_or_else(|| self.error(kind, target))?;
         if scope == UseScope::Local && self.take_text("::")?.is_some() {
-            return self.use_tree(module, UseScope::Enum(target), group_depth, public);
+            return self.use_tree(module, UseScope::Enum(target), group_depth, public, enabled);
         }
         let alias = self.use_alias(target, scope, public)?;
-        module.items[module.item_count] = Some(Item::UseAlias(alias));
-        module.item_count += 1;
+        if enabled {
+            module.items[module.item_count] = Some(Item::UseAlias(alias));
+            module.item_count += 1;
+        }
         Ok(())
     }
 
@@ -9101,8 +9296,9 @@ impl<'source> Parser<'source> {
         &mut self,
         module: &mut Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         public: bool,
+        enabled: bool,
     ) -> Result<(), ParseError> {
-        self.use_tree(module, UseScope::Root, 0, public)?;
+        self.use_tree(module, UseScope::Root, 0, public, enabled)?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
         Ok(())
     }
@@ -9125,12 +9321,12 @@ impl<'source> Parser<'source> {
         self.lexer.skip_source_header();
         // The supported source subset already compiles without a standard library.
         self.crate_attributes()?;
-        while self.peek()?.is_some() {
-            if module.item_count == MAX_ITEMS {
-                let token = self.peek()?;
-                return Err(self.error(ParseErrorKind::TooManyItems, token));
-            }
+        while let Some(start) = self.peek()? {
             let item_attributes = self.item_attributes()?;
+            let enabled = !item_attributes.disabled;
+            if enabled && module.item_count == MAX_ITEMS {
+                return Err(self.error(ParseErrorKind::TooManyItems, Some(start)));
+            }
             let ItemAttributes {
                 no_mangle,
                 naked,
@@ -9151,6 +9347,13 @@ impl<'source> Parser<'source> {
             // Only unqualified pub satisfies the public export checks.
             let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
+            if !enabled && keyword.is_some_and(|token| token.text == "mod") {
+                self.named_identifier()?;
+                if self.take_text(";")?.is_none() {
+                    self.body()?;
+                }
+                continue;
+            }
             let enum_item = keyword.is_some_and(|token| token.text == "enum");
             let c_enum = c_repr && enum_item;
             if c_enum && repr_pack.is_some() {
@@ -9192,7 +9395,7 @@ impl<'source> Parser<'source> {
                 if no_mangle || naked || export_abi.is_some() {
                     return Err(self.error(ParseErrorKind::UnsupportedUsePath, keyword));
                 }
-                self.use_declaration(module, public)?;
+                self.use_declaration(module, public, enabled)?;
                 continue;
             }
             if let Some(keyword) = keyword
@@ -9220,8 +9423,10 @@ impl<'source> Parser<'source> {
                         )?,
                     )
                 };
-                module.items[module.item_count] = Some(declaration);
-                module.item_count += 1;
+                if enabled {
+                    module.items[module.item_count] = Some(declaration);
+                    module.item_count += 1;
+                }
                 continue;
             }
             let item = match keyword.map(|token| token.text) {
@@ -9234,24 +9439,8 @@ impl<'source> Parser<'source> {
                     naked,
                 )?),
                 Some("extern") => {
-                    let abi = self.take()?;
-                    if !abi.is_some_and(|token| {
-                        token.kind == TokenKind::String && token.text == "\"C\""
-                    }) {
-                        return Err(self.error(ParseErrorKind::UnsupportedAbi, abi));
-                    }
-                    let function_keyword = self.take()?;
-                    if !function_keyword.is_some_and(|token| token.text == "fn") {
-                        return Err(self.error(ParseErrorKind::ExpectedItem, function_keyword));
-                    }
-                    Item::Function(self.function(
-                        public,
-                        false,
-                        false,
-                        FunctionAbi::C,
-                        no_mangle,
-                        naked,
-                    )?)
+                    let abi = self.external_function_abi()?;
+                    Item::Function(self.function(public, false, false, abi, no_mangle, naked)?)
                 }
                 Some("const") => match self.peek()?.map(|token| token.text) {
                     Some("fn") => {
@@ -9267,24 +9456,8 @@ impl<'source> Parser<'source> {
                     }
                     Some("extern") => {
                         self.take()?;
-                        let abi = self.take()?;
-                        if !abi.is_some_and(|token| {
-                            token.kind == TokenKind::String && token.text == "\"C\""
-                        }) {
-                            return Err(self.error(ParseErrorKind::UnsupportedAbi, abi));
-                        }
-                        let function_keyword = self.take()?;
-                        if !function_keyword.is_some_and(|token| token.text == "fn") {
-                            return Err(self.error(ParseErrorKind::ExpectedItem, function_keyword));
-                        }
-                        Item::Function(self.function(
-                            public,
-                            true,
-                            false,
-                            FunctionAbi::C,
-                            no_mangle,
-                            naked,
-                        )?)
+                        let abi = self.external_function_abi()?;
+                        Item::Function(self.function(public, true, false, abi, no_mangle, naked)?)
                     }
                     Some("unsafe") => {
                         self.take()?;
@@ -9395,6 +9568,7 @@ impl<'source> Parser<'source> {
                         if function.public
                             && !function.constant
                             && function.abi == FunctionAbi::Rust
+                            && !keyword.is_some_and(|token| token.text == "extern")
                             && !function.naked =>
                     {
                         function.abi = export_abi;
@@ -9418,8 +9592,10 @@ impl<'source> Parser<'source> {
                 }
                 (item, None) => item,
             };
-            module.items[module.item_count] = Some(item);
-            module.item_count += 1;
+            if enabled {
+                module.items[module.item_count] = Some(item);
+                module.item_count += 1;
+            }
         }
         module.resolve_import_targets();
         module.validate_imports()?;
