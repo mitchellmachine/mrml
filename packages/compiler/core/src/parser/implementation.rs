@@ -2672,6 +2672,11 @@ struct ParsedEnumPayload {
     needs_type_resolution: bool,
 }
 
+enum EnumPayloadResolution {
+    Complete(HostedEnumLayout),
+    Pending(Span),
+}
+
 fn hosted_enum_payload_layout(text: &str) -> Option<HostedEnumLayout> {
     let text = ungrouped_type(text);
     if let Some(shape) = fixed_array_type(text) {
@@ -2692,6 +2697,75 @@ fn hosted_enum_array_payload_layout(
         size,
         alignment: element.alignment,
     })
+}
+
+fn hosted_enum_layout_with_arrays<'module, 'source: 'module>(
+    name: &'source str,
+    resolve_type: impl Fn(
+        &'source str,
+    ) -> Option<crate::semantics::ResolvedSourceType<'module, 'source>>,
+    field_layout: impl Fn(
+        crate::semantics::ResolvedSourceType<'module, 'source>,
+    ) -> Option<HostedEnumLayout>,
+) -> Option<HostedEnumLayout> {
+    use crate::semantics::ResolvedSourceType;
+
+    let ty = resolve_type(name)?;
+    let ResolvedSourceType::Array { shape, .. } = ty else {
+        return field_layout(ty);
+    };
+
+    // Direct dimensions are already grouped in each shape. Peel aliases
+    // without recursion, then check each array from the innermost out.
+    let mut arrays = [shape; MAX_DELIMITER_DEPTH];
+    let mut count = 1;
+    let mut element = resolve_type(shape.element)?;
+    while let ResolvedSourceType::Array { shape, .. } = element {
+        *arrays.get_mut(count)? = shape;
+        count += 1;
+        element = resolve_type(shape.element)?;
+    }
+
+    let mut layout = field_layout(element)?;
+    for &shape in arrays[..count].iter().rev() {
+        layout = hosted_enum_array_payload_layout(shape, layout)?;
+    }
+    Some(layout)
+}
+
+fn hosted_enum_layout_with_indirection<'module, 'source: 'module>(
+    ty: crate::semantics::ResolvedSourceType<'module, 'source>,
+    resolve_type: impl Fn(
+        &'source str,
+    ) -> Option<crate::semantics::ResolvedSourceType<'module, 'source>>,
+    sized_layout: impl Fn(
+        crate::semantics::ResolvedSourceType<'module, 'source>,
+    ) -> Option<HostedEnumLayout>,
+) -> Option<HostedEnumLayout> {
+    use crate::semantics::ResolvedSourceType;
+
+    let pointee = match ty {
+        ResolvedSourceType::RawPointer { pointee, .. }
+        | ResolvedSourceType::Reference {
+            pointee,
+            has_static_lifetime: true,
+            ..
+        } => pointee,
+        ResolvedSourceType::FunctionPointer(_) => return Some(hosted_enum_pointer_layout(1)),
+        ty => return sized_layout(ty),
+    };
+    let words = match resolve_type(pointee)? {
+        ResolvedSourceType::Str => 2,
+        ResolvedSourceType::Slice { element, .. } => {
+            sized_layout(resolve_type(element)?)?;
+            2
+        }
+        ty => {
+            sized_layout(ty)?;
+            1
+        }
+    };
+    Some(hosted_enum_pointer_layout(words))
 }
 
 fn hosted_enum_payload_field_layout(text: &str) -> Option<HostedEnumLayout> {
@@ -2813,7 +2887,7 @@ impl<'source> EnumDeclaration<'source> {
         &self,
         module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         source_start: usize,
-    ) -> Result<HostedEnumLayout, ParseError> {
+    ) -> Result<EnumPayloadResolution, ParseError> {
         use crate::semantics::ResolvedSourceType;
 
         let unsupported = || ParseError {
@@ -2860,61 +2934,30 @@ impl<'source> EnumDeclaration<'source> {
             ResolvedSourceType::Enum(declaration) => declaration.hosted_fieldless_layout(),
             _ => None,
         };
+        let leaf_field_layout =
+            |ty| hosted_enum_layout_with_indirection(ty, &resolve_type, &fieldless_layout);
         let sized_leaf_layout = |ty| match ty {
             ResolvedSourceType::Struct { declaration, .. } if !declaration.fields().is_empty() => {
-                crate::semantics::hosted_enum_payload_c_struct_layout(declaration, |field| {
-                    fieldless_layout(resolve_type(field)?)
+                crate::semantics::hosted_enum_payload_struct_layout(declaration, |field| {
+                    hosted_enum_layout_with_arrays(field, &resolve_type, &leaf_field_layout)
                 })
             }
             ty => fieldless_layout(ty),
         };
-        let indirection_layout = |pointee| {
-            let words = match resolve_type(pointee)? {
-                ResolvedSourceType::Str => 2,
-                ResolvedSourceType::Slice { element, .. } => {
-                    sized_leaf_layout(resolve_type(element)?)?;
-                    2
-                }
-                ty => {
-                    sized_leaf_layout(ty)?;
-                    1
-                }
-            };
-            Some(hosted_enum_pointer_layout(words))
-        };
+        let pending_dependency = core::cell::Cell::new(false);
         let field_layout = |ty| match ty {
-            ResolvedSourceType::RawPointer { pointee, .. }
-            | ResolvedSourceType::Reference {
-                pointee,
-                has_static_lifetime: true,
-                ..
-            } => indirection_layout(pointee),
-            ResolvedSourceType::FunctionPointer(_) => Some(hosted_enum_pointer_layout(1)),
-            ty => sized_leaf_layout(ty),
-        };
-        let resolve_layout = |name| {
-            let ty = resolve_type(name)?;
-            let ResolvedSourceType::Array { shape, .. } = ty else {
-                return field_layout(ty);
-            };
-
-            // Direct dimensions are already grouped in each shape. Peel aliases
-            // without recursion, then check each array from the innermost out.
-            let mut arrays = [shape; MAX_DELIMITER_DEPTH];
-            let mut count = 1;
-            let mut element = resolve_type(shape.element)?;
-            while let ResolvedSourceType::Array { shape, .. } = element {
-                *arrays.get_mut(count)? = shape;
-                count += 1;
-                element = resolve_type(shape.element)?;
+            ResolvedSourceType::Enum(declaration) if declaration.hosted_data_layout.is_some() => {
+                if declaration.pending_payload_offset.is_some() {
+                    pending_dependency.set(true);
+                    None
+                } else {
+                    declaration.hosted_data_layout
+                }
             }
-
-            let mut layout = field_layout(element)?;
-            for &shape in arrays[..count].iter().rev() {
-                layout = hosted_enum_array_payload_layout(shape, layout)?;
-            }
-            Some(layout)
+            ty => hosted_enum_layout_with_indirection(ty, &resolve_type, &sized_leaf_layout),
         };
+        let resolve_layout =
+            |name| hosted_enum_layout_with_arrays(name, &resolve_type, &field_layout);
         let rebase = |mut error: ParseError| {
             error.span.start += source_start;
             error.span.end += source_start;
@@ -2928,16 +2971,19 @@ impl<'source> EnumDeclaration<'source> {
             .map_err(&rebase)?
             .is_some_and(|token| token.kind != TokenKind::CloseBrace)
         {
-            let variant = parser
-                .enum_variant(
-                    representation,
-                    zero,
-                    maximum,
-                    previous,
-                    Some(payload_representation),
-                    Some(&resolve_layout),
-                )
-                .map_err(&rebase)?;
+            let variant = match parser.enum_variant(
+                representation,
+                zero,
+                maximum,
+                previous,
+                Some(payload_representation),
+                Some(&resolve_layout),
+            ) {
+                Err(error) if pending_dependency.get() => {
+                    return Ok(EnumPayloadResolution::Pending(rebase(error).span));
+                }
+                result => result.map_err(&rebase)?,
+            };
             if let Some(payload) = variant.payload_layout {
                 union
                     .get_or_insert(payload.layout)
@@ -2951,6 +2997,7 @@ impl<'source> EnumDeclaration<'source> {
         union
             .ok_or_else(unsupported)?
             .finish_enum(c_tag, self.minimum_alignment())
+            .map(EnumPayloadResolution::Complete)
             .ok_or(ParseError {
                 kind: ParseErrorKind::EnumPayloadLayoutOverflow,
                 span: self.name_span,
@@ -3248,6 +3295,40 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             && self.imported_enum_variant("core").is_none()
     }
 
+    fn resolve_enum_payloads(&mut self) -> Result<(), ParseError> {
+        loop {
+            let mut progressed = false;
+            let mut pending_span = None;
+            for index in 0..self.item_count {
+                if let Some(Item::Enum(mut declaration)) = self.items[index]
+                    && let Some(offset) = declaration.pending_payload_offset
+                {
+                    match declaration.resolve_payload_layout(self, offset)? {
+                        EnumPayloadResolution::Complete(layout) => {
+                            declaration.hosted_data_layout = Some(layout);
+                            declaration.pending_payload_offset = None;
+                            self.items[index] = Some(Item::Enum(declaration));
+                            progressed = true;
+                        }
+                        EnumPayloadResolution::Pending(span) => {
+                            pending_span.get_or_insert(span);
+                        }
+                    }
+                }
+            }
+            let Some(span) = pending_span else {
+                return Ok(());
+            };
+            // Each pass either completes an enum or finds a cycle among the remaining fields.
+            if !progressed {
+                return Err(ParseError {
+                    kind: ParseErrorKind::CyclicEnumPayloadLayout,
+                    span,
+                });
+            }
+        }
+    }
+
     fn validate_imports(&self) -> Result<(), ParseError> {
         for (index, item) in self.items().iter().enumerate() {
             let Some(Item::UseAlias(alias)) = item else {
@@ -3477,6 +3558,7 @@ pub enum ParseErrorKind {
     ExpectedEnumVariantName,
     ExpectedEnumVariantSeparator,
     UnsupportedEnumPayload,
+    CyclicEnumPayloadLayout,
     EnumPayloadLayoutOverflow,
     ExplicitEnumDiscriminantRequiresIntegerRepresentation,
     InvalidEnumDiscriminant,
@@ -3602,8 +3684,11 @@ impl ParseErrorKind {
                 "expected a comma after an enum variant",
             ),
             Self::UnsupportedEnumPayload => Some(
-                "expected a supported scalar, unit, zero-field struct, fieldless enum, C struct with supported leaf fields, pointer, static reference, function pointer, fixed array with closed usize lengths, or a type alias",
+                "expected a supported scalar, unit, fieldless or represented enum, zero-field or single-field struct, C or transparent struct with supported fields, pointer, static reference, function pointer, fixed array with closed usize lengths, or a type alias",
             ),
+            Self::CyclicEnumPayloadLayout => {
+                Some("this field leads to a cycle of enum types stored by value")
+            }
             Self::EnumPayloadLayoutOverflow => Some(
                 "enum payload layout exceeds the hosted x86-64 object size limit",
             ),
@@ -9161,15 +9246,7 @@ impl<'source> Parser<'source> {
         }
         module.resolve_import_targets();
         module.validate_imports()?;
-        for index in 0..module.item_count {
-            if let Some(Item::Enum(mut declaration)) = module.items[index]
-                && let Some(offset) = declaration.pending_payload_offset.take()
-            {
-                declaration.hosted_data_layout =
-                    Some(declaration.resolve_payload_layout(module, offset)?);
-                module.items[index] = Some(Item::Enum(declaration));
-            }
-        }
+        module.resolve_enum_payloads()?;
         self.validate_named_sized_bounds(module)?;
         Ok(())
     }
