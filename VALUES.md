@@ -145,6 +145,15 @@ Separately, law enforcement can use mobile-forensics tools such as
 from devices in its possession. These are different risks: remote compromise
 and physical access. Both are reasons to limit what any one component can access.
 
+[Amnesty International documented](https://www.amnesty.org/en/latest/news/2021/07/the-pegasus-project-2/)
+Pegasus targeting members of journalist Jamal Khashoggi’s family before and
+after his murder. That finding does not establish what role, if any, Pegasus
+played in the killing. It does show how commercial surveillance can reach
+even the families of people facing repression. To me,
+[Babylon the Great in Revelation 18](https://bible.usccb.org/bible/revelation/18)
+is a metaphor for the moral danger of profiting from power while looking
+past the people it harms.
+
 > “That henceforth we be no more children tossed to and fro and carried about
 > with every wind of doctrine, by the wickedness of men, by cunning craftiness
 > by which they lie in wait to deceive.”
