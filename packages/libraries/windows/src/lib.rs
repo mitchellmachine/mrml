@@ -777,12 +777,17 @@ pub fn full_path_wide(name: &[u16], output: &mut [u16]) -> Option<usize> {
 }
 
 #[cfg(windows)]
+pub fn create_new_directory_wide(name: &[u16]) -> bool {
+    name.last().copied()==Some(0) && unsafe {CreateDirectoryW(name.as_ptr(),core::ptr::null())} != 0
+}
+
+#[cfg(windows)]
 pub fn create_directory_wide(name: &[u16]) -> bool {
     const ERROR_ALREADY_EXISTS: u32 = 183;
     if name.last().copied() != Some(0) {
         return false;
     }
-    (unsafe { CreateDirectoryW(name.as_ptr(), core::ptr::null()) }) != 0
+    create_new_directory_wide(name)
         || (unsafe { GetLastError() } == ERROR_ALREADY_EXISTS && wide_path_is_directory(name))
 }
 

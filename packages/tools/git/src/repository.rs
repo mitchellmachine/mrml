@@ -1,6 +1,8 @@
 #[cfg(windows)]
 #[path = "linked_write.rs"]
 mod linked_write;
+#[path = "migration.rs"]
+pub mod migration;
 #[path = "mailbox.rs"]
 pub mod mailbox;
 #[path = "dual_commit.rs"]
