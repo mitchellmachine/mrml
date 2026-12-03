@@ -192,4 +192,10 @@ silence easier. I take the warning in
 I will not build a backdoor into MRML or use it to carry out a targeted
 attack against anyone. So help me God.
 
+I take [Revelation 21:8](https://bible.usccb.org/bible/revelation/21) as a
+warning to be truthful. I will not bow to pressure to deceive or harm anyone.
+
+> And whosoever doth not carry his cross and come after me, cannot be my
+> disciple. ([Luke 14:27, Douay-Rheims](https://douayrheims.org/luke/14/))
+
 Mitchell Renouf
