@@ -120,6 +120,19 @@ fn exercise_with_custody(
 ) {
     let gen_id = 33;
     let records = graphics_fixture_records(gen_id, app, provider, service_max);
+    let (release, key_id) = signed_fixture_release(&records);
+    exercise_recovered_pair(
+        app,
+        provider,
+        service_max,
+        &records,
+        &release,
+        &key_id,
+        inspect,
+    );
+}
+
+fn signed_fixture_release(records: &GraphicsFixtureRecords) -> (std::vec::Vec<u8>, [u8; 64]) {
     // Public, deterministic host-test material, scoped to these exact records.
     let mut key = vec![0; LAMPORT_PRIVATE_KEY_BYTES];
     let mut fixture_key = mrml_crypto::Shake256::new();
@@ -136,17 +149,9 @@ fn exercise_with_custody(
         &mut release,
     )
     .unwrap();
-    let release = &release[..len];
-    let key_id = parse_system_release(release).unwrap().key_id();
-    exercise_recovered_pair(
-        app,
-        provider,
-        service_max,
-        &records,
-        release,
-        &key_id,
-        inspect,
-    );
+    release.truncate(len);
+    let key_id = parse_system_release(&release).unwrap().key_id();
+    (release, key_id)
 }
 
 fn exercise_recovered_pair(
