@@ -8338,6 +8338,36 @@ pub struct SupervisionResponse {
     pub detail: u64,
 }
 
+/// One outstanding reply that must echo the queried service (including its generation).
+/// The caller supplies the sender token reported by the receive syscall.
+pub struct PendingSupervisionReply {
+    sender: u64,
+    service: ServiceId,
+    request_id: Option<u64>,
+}
+
+impl PendingSupervisionReply {
+    pub fn new(sender: u64, service: ServiceId, request_id: u64) -> Self {
+        Self { sender, service, request_id: Some(request_id) }
+    }
+
+    pub fn accept(
+        &mut self,
+        sender: u64,
+        payload: &[u8],
+    ) -> Result<Option<SupervisionResponse>, ConfigError> {
+        if sender == 0 || sender != self.sender || self.request_id.is_none() {
+            return Ok(None);
+        }
+        let reply = SupervisionResponse::decode(payload)?;
+        if reply.service != self.service || Some(reply.request_id) != self.request_id {
+            return Ok(None);
+        }
+        self.request_id = None;
+        Ok(Some(reply))
+    }
+}
+
 impl SupervisionResponse {
     pub fn encode(self, output: &mut [u8; SUPERVISION_RESPONSE_BYTES]) -> Result<(), ConfigError> {
         if self.request_id == 0 {

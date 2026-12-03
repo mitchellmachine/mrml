@@ -1412,21 +1412,28 @@ unsafe extern "sysv64" fn mrml_configuration_sender(
             supervision_descriptor.as_slice(),
         )
     };
-    let mut supervision_response = [0u8; SUPERVISION_RESPONSE_BYTES];
-    let (length, count) =
-        unsafe { receive_buffer(&mut supervision_response, &mut no_capabilities) };
-    if length != SUPERVISION_RESPONSE_BYTES || count != 0 {
-        halt();
-    }
-    let decoded = SupervisionResponse::decode(&supervision_response).unwrap_or_else(|_| halt());
-    if decoded.request_id != supervision_request_id
-        || decoded.status != ResponseStatus::Ok
-        || decoded.service != ServiceId::from_token(supervised_service)
-        || decoded.state != SupervisionState::Running
-        || decoded.detail != 0
-    {
-        halt();
-    }
+    let receive_running_reply = |request_id| {
+        let mut pending = mrml_config::PendingSupervisionReply::new(
+            receiver, ServiceId::from_token(supervised_service), request_id,
+        );
+        let mut wire = [0; SUPERVISION_RESPONSE_BYTES];
+        loop {
+            let (len, count, sender) = receive_buffer_from(&mut wire, &mut []);
+            if count != 0 || len > wire.len() {
+                halt();
+            }
+            if let Some(reply) = pending.accept(sender, &wire[..len]).unwrap_or_else(|_| halt()) {
+                if reply.status != ResponseStatus::Ok
+                    || reply.state != SupervisionState::Running
+                    || reply.detail != 0
+                {
+                    halt();
+                }
+                break;
+            }
+        }
+    };
+    receive_running_reply(supervision_request_id);
     let policy_request_id = supervision_request_id
         .checked_add(1)
         .unwrap_or_else(|| halt());
@@ -1452,20 +1459,7 @@ unsafe extern "sysv64" fn mrml_configuration_sender(
             descriptors.as_slice(),
         )
     };
-    let (length, count) =
-        unsafe { receive_buffer(&mut supervision_response, &mut no_capabilities) };
-    if length != SUPERVISION_RESPONSE_BYTES || count != 0 {
-        halt();
-    }
-    let decoded = SupervisionResponse::decode(&supervision_response).unwrap_or_else(|_| halt());
-    if decoded.request_id != policy_request_id
-        || decoded.status != ResponseStatus::Ok
-        || decoded.service != ServiceId::from_token(supervised_service)
-        || decoded.state != SupervisionState::Running
-        || decoded.detail != 0
-    {
-        halt();
-    }
+    receive_running_reply(policy_request_id);
     if generation == 2 {
         unsafe { receive_buffer(&mut response, &mut no_capabilities) };
         halt();

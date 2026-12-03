@@ -1998,6 +1998,28 @@ mod tests {
             dispatch_supervision_query_envelope(&authorizer, &forged, &[capability], &mut response,),
             Err(ConfigError::InvalidAuthorityEnvelope)
         );
+        // Save replies produced through the authorized query path, then deliver them out of order.
+        let produce = |service, request_id| {
+            let mut query = [0; SUPERVISION_REQUEST_BYTES];
+            SupervisionRequest { service, request_id, ..request }.encode(&mut query).unwrap();
+            let mut reply = [0; SUPERVISION_RESPONSE_BYTES];
+            dispatch_supervision_query_envelope(
+                &QueryAuthorizer { capability, service }, &query, &[capability], &mut reply,
+            ).unwrap();
+            reply
+        };
+        let successor = ServiceId::from_token((5u64 << 32) | 2);
+        let retired = produce(service, 53);
+        let earlier = produce(successor, 52);
+        let current = produce(successor, 53);
+        let peer = (7u64 << 32) | 1;
+        let mut pending = PendingSupervisionReply::new(peer, successor, 53);
+        assert_eq!(pending.accept(peer, &retired), Ok(None));
+        assert_eq!(pending.accept(peer, &earlier), Ok(None));
+        assert_eq!(pending.accept(peer - (1u64 << 32), &current), Ok(None));
+        assert_eq!(pending.accept(peer, &current), Ok(Some(SupervisionResponse::decode(&current).unwrap())));
+        assert_eq!(pending.accept(peer, &current), Ok(None));
+
         let wrong = Capability::from_token((9u64 << 32) | 3);
         dispatch_supervision_query_envelope(&authorizer, &wire, &[wrong], &mut response).unwrap();
         let rejected = SupervisionResponse::decode(&response).unwrap();
