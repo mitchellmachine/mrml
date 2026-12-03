@@ -778,6 +778,14 @@ impl File {
         }
     }
 
+    /// Retains a plain directory without granting delete sharing.
+    #[cfg(windows)]
+    pub fn pin_directory(path: &str) -> Result<Self, FileError> {
+        let path = encode_windows_path(path).ok_or(FileError::InvalidPath)?;
+        let inner = mrml_windows::NativeFile::open_pinned_directory(&path).ok_or(FileError::OpenFailed)?;
+        Ok(Self { inner, position: 0 })
+    }
+
     /// Opens an existing regular file without following a final path link.
     pub fn open_regular(path: &str) -> Result<Self, FileError> {
         #[cfg(windows)]

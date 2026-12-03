@@ -76,6 +76,7 @@ fn retain_directory(path: &Path) -> Result<File> {
 }
 
 struct Agent {
+    linked_fixture: bool,
     repo: Repository,
     proof_notes: std::collections::BTreeMap<ObjectId, ObjectId>,
     notes_tip: Option<ObjectId>,
@@ -127,6 +128,7 @@ impl Agent {
             .open(root.join(".git/agent-audit"))
             .map_err(|_| "audit unavailable")?;
         Ok(Self {
+            linked_fixture: false,
             repo,
             proof_notes: Default::default(),
             notes_tip: None,
@@ -218,8 +220,8 @@ impl Agent {
         }
         Ok(id)
     }
-    fn use_event(&mut self, algorithm: &str) -> Result<()> {
-        writeln!(self.audit, "git-commit {algorithm} use-start")
+    fn use_event(&mut self, operation: &str, algorithm: &str) -> Result<()> {
+        writeln!(self.audit, "{operation} {algorithm} use-start")
             .and_then(|_| self.audit.sync_data())
             .map_err(|_| "audit unavailable")?;
         let delivery = if self.notify {
@@ -231,7 +233,7 @@ impl Agent {
         } else {
             "disabled-for-headless-fixture"
         };
-        writeln!(self.audit, "git-commit {algorithm} notice-{delivery}")
+        writeln!(self.audit, "{operation} {algorithm} notice-{delivery}")
             .and_then(|_| self.audit.sync_data())
             .map_err(|_| "audit unavailable")?;
         if delivery == "failed" {
@@ -240,6 +242,39 @@ impl Agent {
         Ok(())
     }
 
+    fn attest_mailbox(&mut self, range: &str) -> Result<()> {
+        let (base, tip) = range.split_once(' ').ok_or("expected base and tip")?;
+        let fmt = self.repo.object_format();
+        let base = ObjectId::parse_for(fmt, base).ok_or("invalid exact base")?;
+        let tip = ObjectId::parse_for(fmt, tip).ok_or("invalid exact tip")?;
+        let keys = self.keys.as_ref().ok_or("locked")?;
+        let ssh = AllowedSigningKey::Ed25519(ed25519_public(keys.seed.bytes()));
+        let body = mrml_git::mailbox::prepare(&self.repo, base, tip, &ssh, &keys.public)?;
+        let digest = mrml_git::mailbox::binding(&body);
+        self.use_event("git-mailbox", "ML-DSA-65")?;
+        let keys = self.keys.as_ref().ok_or("locked")?;
+        let mut sig = [0; ML_DSA_65_SIGNATURE_BYTES];
+        ml_dsa_65_sign_randomized(
+            keys.secret.bytes(),
+            mrml_git::mailbox::DOMAIN,
+            &digest,
+            &mut sig,
+        )
+        .map_err(|_| "mailbox signing failed")?;
+        mrml_git::mailbox::seal(&body, &sig, &keys.public)?;
+        let path = self
+            .root
+            .join(".git")
+            .join(format!("mailbox-{base}-{tip}.sig"));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .map_err(|_| "cannot create mailbox attestation")?;
+        file.write_all(&sig)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "attestation write failed")
+    }
     fn sign(&mut self, message: &str) -> Result<String> {
         if self.keys.is_none() {
             return Err("locked");
@@ -247,18 +282,32 @@ impl Agent {
         if message.is_empty() || message.len() > 1024 || message.chars().any(char::is_control) {
             return Err("invalid commit message");
         }
-        if self
-            .repo
-            .current_branch()
-            .map_err(|_| "invalid HEAD")?
-            .as_deref()
-            != Some("main")
-        {
-            return Err("branch outside grant");
-        }
-        let tree = self.repo.write_tree().map_err(|_| "invalid index")?;
+        let (tree, parent) = if self.linked_fixture {
+            let checkout = self.root.with_extension("linked");
+            let (tree, parent) = Repository::linked_signing_snapshot(
+                checkout.to_str().ok_or("invalid linked path")?,
+                &self.repo.git_dir,
+                "fixture-linked",
+            )
+            .map_err(|_| "linked checkout outside grant or unavailable")?;
+            (tree, Some(parent))
+        } else {
+            if self
+                .repo
+                .current_branch()
+                .map_err(|_| "invalid HEAD")?
+                .as_deref()
+                != Some("main")
+            {
+                return Err("branch outside grant");
+            }
+            (
+                self.repo.write_tree().map_err(|_| "invalid index")?,
+                self.repo.head().map_err(|_| "invalid parent")?,
+            )
+        };
         let mut headers = format!("tree {tree}\n");
-        if let Some(parent) = self.repo.head().map_err(|_| "invalid parent")? {
+        if let Some(parent) = parent {
             headers.push_str(&format!("parent {parent}\n"));
         }
         let time = SystemTime::now()
@@ -271,7 +320,7 @@ impl Agent {
             ));
         }
         let payload = format!("{headers}\n{message}\n");
-        self.use_event("Ed25519")?;
+        self.use_event("git-commit", "Ed25519")?;
         let keys = self.keys.as_ref().ok_or("locked")?;
         let armor = sign_ed25519_git(keys.seed.bytes(), payload.as_bytes())
             .map_err(|_| "SSH signing failed")?;
@@ -285,7 +334,7 @@ impl Agent {
         });
         commit.push_str(&armor.trim_end().replace('\n', "\n "));
         commit.push_str(&format!("\n\n{message}\n"));
-        self.use_event("ML-DSA-65")?;
+        self.use_event("git-commit", "ML-DSA-65")?;
         let keys = self.keys.as_ref().ok_or("locked")?;
         let digest = mrml_git::dual_commit_binding(commit.as_bytes());
         let mut sig = [0; ML_DSA_65_SIGNATURE_BYTES];
@@ -595,7 +644,7 @@ impl Agent {
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if !(4..=5).contains(&args.len())
-        || args[0] != "fixture-session"
+        || !(args[0] == "fixture-session" || args[0] == "fixture-linked-session")
         || !(args[3] == "--notify" || args[3] == "--headless-fixture")
     {
         return Err(
@@ -614,6 +663,10 @@ fn run() -> Result<()> {
         args[3] == "--notify",
         format,
     )?));
+    agent
+        .lock()
+        .map_err(|_| "agent unavailable")?
+        .linked_fixture = args[0] == "fixture-linked-session";
     println!("READY locked");
     let stdin = io::stdin();
     use std::os::windows::io::AsRawHandle;
@@ -645,7 +698,7 @@ fn run() -> Result<()> {
             if byte[0] == b'\n' {
                 break;
             }
-            if command.len() == 128 || !byte[0].is_ascii() {
+            if command.len() == 192 || !byte[0].is_ascii() {
                 return Err("invalid owner command");
             }
             command.push(byte[0]);
@@ -654,6 +707,10 @@ fn run() -> Result<()> {
             .map_err(|_| "invalid owner command")?
             .trim_end_matches('\r');
         let result = match line {
+            cmd if owner_pipe && cmd.starts_with("attest-mailbox ") => agent
+                .lock()
+                .map_err(|_| "agent unavailable")?
+                .attest_mailbox(&cmd[15..]),
             cmd if cmd == "enroll-fixture" || cmd.starts_with("unlock-fixture ") => {
                 if !owner_pipe {
                     return Err("protected owner pipe required");

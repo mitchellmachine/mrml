@@ -55,6 +55,14 @@ impl Index {
     }
 
     pub fn parse_with_format(source: &[u8], format: ObjectFormat) -> Result<Self, IndexError> {
+        Self::parse_for_update(source, format, false)
+    }
+
+    pub(crate) fn parse_for_update(
+        source: &[u8],
+        format: ObjectFormat,
+        linked: bool,
+    ) -> Result<Self, IndexError> {
         let checksum_length = format.hash_len();
         if source.len() < HEADER_LENGTH + checksum_length {
             return Err(IndexError::Truncated);
@@ -131,7 +139,7 @@ impl Index {
                 return Err(IndexError::InvalidExtension);
             }
             let signature = &source[cursor..cursor + 4];
-            if signature[0].is_ascii_lowercase() {
+            if signature[0].is_ascii_lowercase() || (linked && signature != b"TREE") {
                 return Err(IndexError::RequiredExtension);
             }
             let size = be_u32(source, cursor + 4)? as usize;

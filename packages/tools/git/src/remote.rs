@@ -30,6 +30,7 @@ pub enum FetchError {
     Repository,
     TooLarge,
     NoReferences,
+    MissingProofRef,
 }
 
 pub fn fetch_https(
@@ -384,6 +385,7 @@ impl fmt::Display for FetchError {
             Self::Pack => "received Git pack failed authentication",
             Self::Repository => "failed to update remote-tracking references",
             Self::TooLarge => "remote response exceeds limit",
+            Self::MissingProofRef => "missing proof ref",
             Self::NoReferences => "remote advertises no branch references",
         })
     }
@@ -567,6 +569,14 @@ pub fn fetch_dual_https(
     pq: &[u8; mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES],
     provider: &mut dyn crate::HttpsCredentialProvider,
 ) -> Result<[ObjectId; 2], FetchError> {
+    let tips = fetch_mirror_objects(repo, remote, branch, provider)?;
+    repo.verify_dual_at(tips[0], tips[1], ssh, pq).map_err(|_| FetchError::Protocol)?;
+    Ok(tips)
+}
+
+/// Downloads a branch and proof notes into an isolated object store without updating refs.
+pub fn fetch_mirror_objects(repo: &Repository, remote: &HttpsRemote, branch: &str,
+    provider: &mut dyn crate::HttpsCredentialProvider) -> Result<[ObjectId; 2], FetchError> {
     let reference = mrml_runtime::mrml_format!("refs/heads/{branch}");
     crate::FullRefName::parse(&reference).map_err(|_| FetchError::Protocol)?;
     let adv = remote.list_dual_refs(provider).map_err(FetchError::Https)?;
@@ -581,7 +591,7 @@ pub fn fetch_dual_https(
             .filter(|id| !id.is_zero())
             .ok_or(FetchError::NoReferences)
     };
-    let tips = [lookup(&reference)?, lookup(crate::repository::NOTES)?];
+    let tips = [lookup(&reference)?, lookup(crate::repository::NOTES).map_err(|_| FetchError::MissingProofRef)?];
     let pack = mrml_runtime::join_path(
         &repo.git_dir,
         &mrml_runtime::mrml_format!("mrml-fetch-dual-{}.pack", mrml_runtime::process_id()),
@@ -594,8 +604,6 @@ pub fn fetch_dual_https(
     let result = repo.import_pack_file_validated_commit_tips(&pack, &scratch, &tips, limits);
     let _ = mrml_runtime::remove_file(&pack);
     result.map_err(|_| FetchError::Pack)?;
-    repo.verify_dual_at(tips[0], tips[1], ssh, pq)
-        .map_err(|_| FetchError::Protocol)?;
     Ok(tips)
 }
 pub fn push_https_authenticated(
