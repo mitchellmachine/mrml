@@ -27,8 +27,15 @@ version for each run. Keep fixture secrets out of command lines and logs.
 - Against an isolated authenticated endpoint, clone, fetch and fast-forward
   push, then reject bad credentials and a stale push. Check both peers' refs
   and object integrity after disconnecting during transfer.
-- Exercise actual consumers. Windows CI needs ls-files --eol with a shell
-  pathspec. Linux CI needs NUL-delimited ls-files. Host checkpoint and rollback
+- From the repository root, Windows CI uses `ls-files --eol -- '*.sh'` and
+  Linux CI uses `ls-files -z -- '*.sh'`. Run the Windows release and
+  `node packages/tools/git/tests/windows/ls-files-eol.cjs` to compare both
+  outputs with stock Git, including opposite index/worktree line endings.
+  The EOL profile covers regular stage-zero files, simple repository text/EOL
+  rules and basename suffix selection. External attribute files and arbitrary
+  Git pathspecs are outside this profile. Windows path reads use the existing
+  conservative ASCII component checks.
+- Host checkpoint and rollback
   use stash create/store, rev-parse HEAD, and checkout with a pathspec.
   Inspect attributes and filter configuration for each candidate repository
   before including LFS in that repository's acceptance run. Observe executable
