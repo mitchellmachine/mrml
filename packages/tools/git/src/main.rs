@@ -562,7 +562,7 @@ fn help() {
         "[-C PATH] publish-dual <remote> <branch> <commit> <expected-branch> <expected-notes> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "[-C PATH] fetch-dual <remote> <branch> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "verify-mrml --mirrors BASE TIP BRANCH MAILBOX SSH_KEY COMMIT_PQ_KEY LOG_PQ_KEY NEW_STORE_A NEW_STORE_B",
-        "[-C PATH] verify-dual <revision> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
+        "[-C PATH] verify-dual [--all] <revision> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "[-C PATH] init [--object-format=sha1|--object-format=sha256] [path]",
         "[-C PATH] clone <url> [path]",
         "[-C PATH] log [count]",
@@ -1943,6 +1943,31 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        "rev-list" if tail.len() == 2 && tail[0] == "--count" => {
+            checked_positionals(&tail[1..])?;
+            if Repository::is_shallow_at(repository.unwrap_or(".")).map_err(|e| anyhow!("{}", e))? {
+                return Err(anyhow!("count requires complete history"));
+            }
+            let repo = native_repository(repository)?;
+            let id = repo.resolve_revision(&tail[1]).map_err(|e| anyhow!("{}", e))?;
+            let count = repo.reachable_commit_count(id).map_err(|e| anyhow!("{}", e))?;
+            println!("{count}");
+            Ok(())
+        }
+        "show" if tail.len() == 1 && tail[0].contains(':') => {
+            checked_positionals(tail)?;
+            let (revision, path) = tail[0].split_once(':').ok_or_else(|| anyhow!("expected revision:path"))?;
+            if revision.is_empty() {
+                return Err(anyhow!("expected explicit commit revision"));
+            }
+            let repo = native_repository(repository)?;
+            let id = repo.resolve_revision(revision).map_err(|e| anyhow!("{}", e))?;
+            let bytes = repo.selected_blob(id, path).map_err(|e| anyhow!("{}", e))?;
+            if !mrml_runtime::write_stdout_bytes(&bytes) {
+                return Err(anyhow!("show output incomplete"));
+            }
+            Ok(())
+        }
         "show" if tail.len() <= 1 => {
             checked_positionals(tail)?;
             let repository = native_repository(repository)?;
@@ -2660,8 +2685,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
         "migrate-sha256" => migration_command(tail),
         "verify-mrml" => verify_mrml(tail),
         "format-patch" | "am" | "verify-mailbox" => mailbox_command(cli.command.as_str(), tail, repository),
-        "verify-dual" if tail.len() == 3 => {
+        "verify-dual" if tail.len() == 3 || (tail.len() == 4 && tail[0] == "--all") => {
             require_experimental_ssh()?;
+            let all = tail.len() == 4;
+            let tail = if all { &tail[1..] } else { tail };
+            if all && Repository::is_shallow_at(repository.unwrap_or(".")).map_err(|e| anyhow!("{}", e))? {
+                return Err(anyhow!("complete history required for --all"));
+            }
             checked_positionals(tail)?;
             let repo = native_repository(repository)?;
             let id = repo.resolve_revision(&tail[0]).map_err(|err| anyhow!("{}", err))?;
@@ -2672,6 +2702,15 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let pq = read_file_bounded(&tail[2], mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
                 .map_err(|_| anyhow!("cannot read trusted ML-DSA public key"))?;
             let pq = pq[..].try_into().map_err(|_| anyhow!("invalid ML-DSA public key length"))?;
+            if all {
+                let commits = repo.reachable_commits(id).map_err(|err| anyhow!("{}", err))?;
+                for commit in &commits {
+                    repo.verify_dual_commit(*commit, &ssh, pq)
+                        .map_err(|err| anyhow!("commit {}: {}", commit, err))?;
+                }
+                println!("verified Ed25519 and ML-DSA-65 for {} reachable commits at {}", commits.len(), id);
+                return Ok(());
+            }
             repo.verify_dual_commit(id, &ssh, pq).map_err(|err| anyhow!("{}", err))?;
             println!("valid Ed25519 and ML-DSA-65 signatures for commit {}", id);
             Ok(())
@@ -2917,6 +2956,81 @@ fn dispatch(cli: &Cli) -> Result<()> {
             for (name, id) in repo.tags().map_err(|error| anyhow!("{}", error))? {
                 println!("{} refs/tags/{}", id, name);
             }
+            Ok(())
+        }
+        "fsck" if matches!(tail, [mode] if mode == "--ref-graph") || matches!(tail, [mode, scope] if mode == "--ref-graph" && scope == "--current-worktree") => {
+            for key in ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_DIR", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_INDEX_FILE"] {
+                if mrml_runtime::environment_variable(key).is_some() {
+                    return Err(anyhow!("unsupported repository override"));
+                }
+            }
+            let count = Repository::check_ref_graph_at(repository.unwrap_or("."), tail.len() == 2).map_err(|e| anyhow!("{}", e))?;
+            if tail.len() == 2 {
+                println!("validated links from shared refs and selected worktree HEAD, index and reflogs");
+            } else {
+                println!("validated object links from {count} physical ref roots including HEAD, plus index and reflog entries");
+            }
+            Ok(())
+        }
+        "fsck" if tail.len() == 1 && tail[0] == "--local-storage" => {
+            for key in ["GIT_OBJECT_DIRECTORY","GIT_ALTERNATE_OBJECT_DIRECTORIES","GIT_COMMON_DIR","GIT_DIR"] {
+                if mrml_runtime::environment_variable(key).is_some() { return Err(anyhow!("unsupported object store override")); }
+            }
+            let (loose,pairs) = native_repository(repository)?.check_object_storage(true).map_err(|e| anyhow!("{}", e))?;
+            println!("validated {loose} loose object files and {pairs} pack/index pairs");
+            Ok(())
+        }
+        "fsck" if tail.len() == 2 && tail[0] == "--commit-graph-at" => {
+            let repo = native_repository(repository)?;
+            let id = mrml_git::ObjectId::parse_for(repo.object_format(), &tail[1])
+                .ok_or_else(|| anyhow!("expected full commit ID"))?;
+            repo.validate_commit_tips(&[id]).map_err(|e| anyhow!("{}", e))?;
+            println!("validated object links reachable from commit {id}");
+            Ok(())
+        }
+        "fsck" if tail.len() == 2 && tail[0] == "--pack-pair" => {
+            let repo = native_repository(repository)?;
+            let checksum = mrml_git::ObjectId::parse_for(repo.object_format(), &tail[1])
+                .ok_or_else(|| anyhow!("expected full pack checksum"))?;
+            let count = repo.verify_named_pack(checksum).map_err(|e| anyhow!("{}", e))?;
+            println!("validated {count} objects and matching index for pack {checksum}");
+            Ok(())
+        }
+        "fsck" if tail.len() == 1 && tail[0] == "--loose-hashes" => {
+            let n = native_repository(repository)?.check_loose_hashes().map_err(|e| anyhow!("{}", e))?;
+            println!("validated {n} loose object hashes");
+            Ok(())
+        }
+        "-c" if tail.len() == 8 && tail[0] == "gpg.format=ssh"
+            && tail[1] == "-c" && tail[2] == "log.showSignature=false" && tail[3] == "-c"
+            && tail[5] == "log" && tail[6] == "--format=%H %G? %GF" => {
+            require_experimental_ssh()?;
+            let path = tail[4].strip_prefix("gpg.ssh.allowedSignersFile=")
+                .filter(|p| !p.is_empty() && p.len() <= 4096 && !p.chars().any(char::is_control))
+                .ok_or_else(|| anyhow!("expected explicit allowed signers file"))?;
+            let text = read_file_text_bounded(path, 65536).map_err(|_| anyhow!("cannot read allowed signer"))?;
+            let key = mrml_ssh::AllowedSigningKey::parse(&text).map_err(|_| anyhow!("invalid allowed signer"))?;
+            let fingerprint = key.ed25519_fingerprint().map_err(|_| anyhow!("expected Ed25519 signer"))?;
+            let repo = native_repository(repository)?;
+            let id = repo.resolve_revision(&tail[7]).map_err(|e| anyhow!("{}", e))?;
+            let mut rows = Text::new();
+            for id in repo.log_commit_order(id).map_err(|e| anyhow!("{}", e))? {
+                let raw = repo.read_object(id).map_err(|e| anyhow!("{}", e))?;
+                let header = raw.contents.windows(2).position(|p| p == b"\n\n")
+                    .ok_or_else(|| anyhow!("invalid commit headers"))?;
+                let signed = raw.contents[..header].split(|b| *b == b'\n')
+                    .any(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 "));
+                if signed {
+                    repo.verify_commit_signature_with(id, GitSignatureFormat::Ssh, |payload, armor|
+                        key.verify_git(payload, armor).map_err(|_| mrml_git::RepositoryError::Signing))
+                        .map_err(|_| anyhow!("signature could not be verified with the selected trusted key for {}", id))?;
+                    rows.push_str(&format!("{id} G {fingerprint}\n"));
+                } else {
+                    rows.push_str(&format!("{id} N \n"));
+                }
+                if rows.len() > 8 * 1024 * 1024 { return Err(anyhow!("signature projection exceeds output limit")); }
+            }
+            if !mrml_runtime::write_stdout_bytes(rows.as_bytes()) { return Err(anyhow!("incomplete signature output")); }
             Ok(())
         }
         "fsck" if tail.is_empty() => {
