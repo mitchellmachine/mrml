@@ -160,11 +160,26 @@ The bounded profile covers symbolic HEAD, branches, lightweight and unsigned ann
 
 Run `node packages/tools/git/tests/windows/migration.cjs` after the native Windows release build. The fixture uses stock Git for setup and independent inspection and removes it from the native process PATH.
 
+## Reading committed signer bytes from a linked checkout
+
+The commit-verification guide's `mrml-git show COMMIT:docs/keys/mrml-ssh-allowed-signers`
+form reads the committed regular blob from a registered linked checkout.
+It emits the original blob bytes and leaves pending worktree edits outside the
+result. The Rust `shadow-selected-history.rs` fixture checks byte parity with
+stock Git through `--linked-show`.
+
 ## Checkpoint save during edits
 
 Native stash creation reads the existing regular index, HEAD spelling and resolved commit, and records a SHA-256 digest or confirmed absence for each tracked regular file. After constructing the candidate trees it rereads the tracked files, index and HEAD. Any observed difference or failed read aborts capture before returning a clean result or a stash ID. Intermediate objects may remain unreachable. A missing index is refused.
 
 These are sequential observations. Edits reverted between observations, edits after a path's final read, and changes between native stash creation and the host's subsequent HEAD lookup or stash store can escape detection. A successful save identifies the captured Git content. It cannot certify that all files simultaneously had that content or that the checkout still matches it.
+
+For a read-only HEAD lookup, the host tool's literal `mrml-git rev-parse HEAD`
+uses the selected checkout's HEAD, including a registered linked checkout with
+an attached or detached HEAD. This lookup does not determine whether the
+checkout is clean or authorize saving a checkpoint. The Rust
+`shadow-selected-history.rs` fixture checks stdout against stock Git with
+`--rev-parse-head`.
 
 ## Inspecting the source of a checkpoint
 
@@ -257,6 +272,13 @@ cause refusal.
 
 Run the Rust `shadow-selected-history.rs` fixture with absolute stock Git,
 native Git, and fresh scratch paths followed by `--short-branch`.
+
+The commit-verification guide uses `mrml-git rev-list --count COMMIT` to count
+all commits reachable from the audited tip, including merge parents. The count
+uses the selected checkout's refs and shared object store in a registered
+linked worktree. A shared shallow marker causes refusal. The Rust
+`shadow-selected-history.rs` fixture checks this through `--linked-count`.
+The guide's separate full strict check still requires stock Git.
 
 ## Inspecting recent local history
 

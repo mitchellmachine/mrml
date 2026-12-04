@@ -45,7 +45,17 @@ fn main() {
     let short_branch = args.get(3).is_some_and(|arg| arg == "--short-branch");
     let recovery_log = args.get(3).is_some_and(|arg| arg == "--recovery-log");
     let worktree_list = args.get(3).is_some_and(|arg| arg == "--worktree-list");
-    assert_eq!(args.len(), if short_branch || recovery_log || worktree_list { 4 } else { 3 });
+    let rev_parse_head = args.get(3).is_some_and(|arg| arg == "--rev-parse-head");
+    let linked_show = args.get(3).is_some_and(|arg| arg == "--linked-show");
+    let linked_count = args.get(3).is_some_and(|arg| arg == "--linked-count");
+    assert_eq!(
+        args.len(),
+        if short_branch || recovery_log || worktree_list || rev_parse_head || linked_show || linked_count {
+            4
+        } else {
+            3
+        }
+    );
     let (stock, native, root) = (
         Path::new(&args[0]),
         Path::new(&args[1]),
@@ -57,6 +67,18 @@ fn main() {
         fs::create_dir(root.join("git")).unwrap();
     }
     for fmt in ["sha1", "sha256"] {
+        if linked_show {
+            linked_show_fixture(stock, native, root, fmt);
+            continue;
+        }
+        if linked_count {
+            linked_count_fixture(stock, native, root, fmt);
+            continue;
+        }
+        if rev_parse_head {
+            rev_parse_head_fixture(stock, native, root, fmt);
+            continue;
+        }
         if recovery_log {
             recovery_log_fixture(stock, native, root, fmt);
             continue;
@@ -570,4 +592,184 @@ fn worktree_list_fixture(stock: &Path, native: &Path, root: &Path, fmt: &str) {
     println!(
         "PASS {fmt}: primary, linked, detached, packed branches, locked, prunable, reciprocal refusal and no writes"
     );
+}
+
+fn rev_parse_head_fixture(stock: &Path, native: &Path, root: &Path, fmt: &str) {
+    let primary = root.join(format!("{fmt} primary"));
+    let linked = root.join(format!("{fmt} linked"));
+    let detached = root.join(format!("{fmt} detached"));
+    fs::create_dir(&primary).unwrap();
+    let git = |args: &[&str]| ok(run(stock, &primary, args, root));
+    git(&["init", "-b", "main", &format!("--object-format={fmt}")]);
+    let commit = |bytes: &[u8]| {
+        fs::write(primary.join("tracked.txt"), bytes).unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&[
+            "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--no-gpg-sign", "-m", "disposable commit",
+        ]);
+    };
+    commit(b"linked base\n");
+    git(&["worktree", "add", "-b", "side", linked.to_str().unwrap()]);
+    commit(b"primary advances\n");
+    git(&["worktree", "add", "--detach", detached.to_str().unwrap()]);
+    git(&["pack-refs", "--all"]);
+
+    let admin = |checkout: &Path| {
+        let marker = fs::read_to_string(checkout.join(".git")).unwrap();
+        std::path::PathBuf::from(marker.trim().strip_prefix("gitdir: ").unwrap())
+    };
+    let linked_admin = admin(&linked);
+    let detached_admin = admin(&detached);
+    fs::write(linked.join("tracked.txt"), b"pending linked edit\n").unwrap();
+    let stable_paths = [
+        primary.join(".git/HEAD"),
+        primary.join(".git/index"),
+        primary.join(".git/packed-refs"),
+        linked_admin.join("HEAD"),
+        linked_admin.join("index"),
+        linked.join("tracked.txt"),
+        detached_admin.join("HEAD"),
+        detached_admin.join("index"),
+    ];
+    let stable_bytes: Vec<_> = stable_paths.iter().map(|path| fs::read(path).unwrap()).collect();
+
+    let compare = |checkout: &Path| {
+        let args = ["rev-parse", "HEAD"];
+        let expected = ok(run(stock, checkout, &args, root));
+        assert_eq!(ok(run(native, checkout, &args, root)), expected);
+        assert_eq!(
+            ok(run(native, checkout, &["rev-parse", "--verify", "HEAD"], root)),
+            expected
+        );
+        expected
+    };
+    let primary_head = compare(&primary);
+    assert_ne!(compare(&linked), primary_head);
+    assert_eq!(compare(&detached), primary_head);
+    for (path, before) in stable_paths.iter().zip(&stable_bytes) {
+        assert_eq!(&fs::read(path).unwrap(), before);
+    }
+    assert!(!linked_admin.join("index.lock").exists());
+    println!("{fmt}: primary, packed linked branch and detached HEAD match stock Git");
+}
+
+fn linked_show_fixture(stock: &Path, native: &Path, root: &Path, fmt: &str) {
+    let primary = root.join(format!("{fmt} primary"));
+    let linked = root.join(format!("{fmt} linked"));
+    fs::create_dir(&primary).unwrap();
+    let git = |args: &[&str]| ok(run(stock, &primary, args, root));
+    git(&["init", "-b", "main", &format!("--object-format={fmt}")]);
+    git(&["config", "core.autocrlf", "false"]);
+    let path = "docs/keys/mrml-ssh-allowed-signers";
+    fs::create_dir_all(primary.join("docs/keys")).unwrap();
+    let commit = |bytes: &[u8]| {
+        fs::write(primary.join(path), bytes).unwrap();
+        git(&["add", "--", path]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "disposable commit",
+        ]);
+    };
+    let old = b"fixture-only signers\r\n";
+    let new = b"new fixture-only signers\n";
+    commit(old);
+    git(&["worktree", "add", "-b", "side", linked.to_str().unwrap()]);
+    commit(new);
+    let tip = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
+    fs::write(linked.join(path), b"uncommitted fixture edit").unwrap();
+
+    let marker = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(marker.trim().strip_prefix("gitdir: ").unwrap());
+    let stable = [
+        primary.join(".git/HEAD"),
+        primary.join(".git/index"),
+        admin.join("HEAD"),
+        admin.join("index"),
+        linked.join(path),
+    ];
+    let before: Vec<_> = stable.iter().map(|file| fs::read(file).unwrap()).collect();
+
+    for (checkout, revision, bytes) in [
+        (primary.as_path(), tip.trim(), new.as_slice()),
+        (linked.as_path(), tip.trim(), new.as_slice()),
+        (linked.as_path(), "HEAD", old.as_slice()),
+    ] {
+        let arg = format!("{revision}:{path}");
+        assert_eq!(ok(run(stock, checkout, &["show", &arg], root)), bytes);
+        assert_eq!(ok(run(native, checkout, &["show", &arg], root)), bytes);
+    }
+    for arg in ["HEAD:docs", "HEAD:docs/keys/missing", "HEAD:../missing"] {
+        let result = run(native, &linked, &["show", arg], root);
+        assert!(!result.status.success() && result.stdout.is_empty());
+    }
+    for (file, bytes) in stable.iter().zip(&before) {
+        assert_eq!(&fs::read(file).unwrap(), bytes);
+    }
+    assert!(!admin.join("index.lock").exists());
+    println!("{fmt}: linked show matches stock Git and preserves checkout bytes");
+}
+
+fn linked_count_fixture(stock: &Path, native: &Path, root: &Path, fmt: &str) {
+    let primary = root.join(format!("{fmt} primary"));
+    let linked = root.join(format!("{fmt} linked"));
+    fs::create_dir(&primary).unwrap();
+    let git = |cwd: &Path, args: &[&str]| ok(run(stock, cwd, args, root));
+    git(&primary, &["init", "-b", "main", &format!("--object-format={fmt}")]);
+    git(&primary, &["config", "user.name", "Fixture"]);
+    git(&primary, &["config", "user.email", "fixture@example.invalid"]);
+    let commit = |cwd: &Path, title: &str| {
+        git(cwd, &["commit", "--no-gpg-sign", "--allow-empty", "-m", title]);
+    };
+    fs::write(primary.join("tracked.txt"), b"base\n").unwrap();
+    git(&primary, &["add", "tracked.txt"]);
+    commit(&primary, "root");
+    git(&primary, &["worktree", "add", "-b", "side", linked.to_str().unwrap()]);
+    commit(&primary, "primary child");
+    commit(&linked, "linked child");
+    git(&linked, &["merge", "--no-ff", "-m", "merge main", "main"]);
+    git(&primary, &["pack-refs", "--all"]);
+    git(&primary, &["repack", "-ad"]);
+    fs::write(linked.join("tracked.txt"), b"pending linked edit\n").unwrap();
+
+    let tip = String::from_utf8(git(&linked, &["rev-parse", "HEAD"])).unwrap();
+    let marker = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(marker.trim().strip_prefix("gitdir: ").unwrap());
+    let stable = [
+        primary.join(".git/HEAD"),
+        primary.join(".git/index"),
+        primary.join(".git/packed-refs"),
+        admin.join("HEAD"),
+        admin.join("index"),
+        linked.join("tracked.txt"),
+    ];
+    let before: Vec<_> = stable.iter().map(|file| fs::read(file).unwrap()).collect();
+
+    for (checkout, revision, bytes) in [
+        (primary.as_path(), "HEAD", b"2\n"),
+        (linked.as_path(), tip.trim(), b"4\n"),
+        (linked.as_path(), "HEAD", b"4\n"),
+    ] {
+        let args = ["rev-list", "--count", revision];
+        assert_eq!(git(checkout, &args), bytes);
+        assert_eq!(ok(run(native, checkout, &args, root)), bytes);
+    }
+
+    let shallow = primary.join(".git/shallow");
+    fs::write(&shallow, &tip).unwrap();
+    let result = run(native, &linked, &["rev-list", "--count", tip.trim()], root);
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("count requires complete history"));
+    assert_eq!(fs::read_to_string(shallow).unwrap(), tip);
+    for (file, bytes) in stable.iter().zip(&before) {
+        assert_eq!(&fs::read(file).unwrap(), bytes);
+    }
+    assert!(!admin.join("index.lock").exists());
+    println!("{fmt}: linked merge count matches stock Git and shared shallow state is refused");
 }
