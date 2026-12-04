@@ -80,7 +80,8 @@ pub fn binding(body: &str) -> [u8; 32] {
 fn stamp(author: &str) -> Result<(&str, u64)> {
     let (rest, zone) = author.rsplit_once(' ').ok_or(BAD)?;
     let (who, time) = rest.rsplit_once(' ').ok_or(BAD)?;
-    if zone != "+0000"
+    // The epoch timestamp is already UTC. The original offset stays in the signed bytes.
+    if !crate::object::valid_timezone(zone)
         || !who.ends_with('>')
         || !who.contains(" <")
         || who.len() > 180
@@ -618,5 +619,56 @@ impl Verified {
             let _ = mrml_runtime::remove_file(&lock);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod timezone_tests {
+    use super::*;
+
+    #[test]
+    fn original_author_offsets_render_the_same_utc_envelope() {
+        let id = ObjectId::Sha1([1; 20]);
+        for zone in ["-0330", "+0545", "+1400", "+0000"] {
+            let raw = f!("tree {id}\nauthor A <a@example.invalid> 3600 {zone}\ncommitter B <b@example.invalid> 3600 +0000\n\nsubject\n");
+            let commit = Commit::parse_with_format(raw.as_bytes(), ObjectFormat::Sha1).unwrap();
+            assert!(commit.author.ends_with(zone));
+            assert!(envelope(id, &commit, 1, 1).unwrap().contains("Date: 1 Jan 1970 01:00:00 +0000\n"));
+        }
+        for invalid in ["+1460", "+1401", "-0a00", "0000"] {
+            assert!(stamp(&f!("A <a@example.invalid> 3600 {invalid}")).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_negative_offset_history_preserves_original_bytes() {
+        use mrml_crypto::{ed25519_public, ml_dsa_65_keygen, ml_dsa_65_sign, ML_DSA_65_SECRET_KEY_BYTES};
+        let ssh = AllowedSigningKey::Ed25519(ed25519_public(&[5; 32]));
+        let mut public = [0; ML_DSA_65_PUBLIC_KEY_BYTES];
+        let mut secret = [0; ML_DSA_65_SECRET_KEY_BYTES];
+        ml_dsa_65_keygen(&[6; 32], &mut public, &mut secret).unwrap();
+        let sign = |domain: &[u8], digest: &[u8]| {
+            let mut sig = [0; ML_DSA_65_SIGNATURE_BYTES];
+            ml_dsa_65_sign(&secret, domain, digest, &[7; 32], &mut sig).unwrap();
+            sig
+        };
+        for (format, header) in [(ObjectFormat::Sha1, "gpgsig"), (ObjectFormat::Sha256, "gpgsig-sha256")] {
+            let base = ObjectId::zero(format);
+            let headers = f!("tree {base}\nauthor A <a@example.invalid> 3600 -0330\ncommitter B <b@example.invalid> 3600 +0000\n");
+            let payload = f!("{headers}\nsubject\n");
+            let armor = mrml_ssh::sign_ed25519_git(&[5; 32], payload.as_bytes()).unwrap();
+            let raw = f!("{headers}{header} {}\n\nsubject\n", armor.trim_end().replace('\n', "\n "));
+            let id = crate::pack::hash_object(format, ObjectKind::Commit, raw.as_bytes());
+            let c = Commit::parse_with_format(raw.as_bytes(), format).unwrap();
+            let mut proof: Vector<u8> = dual_commit::DUAL_NOTE_HEADER.iter().copied().collect();
+            proof.extend(sign(dual_commit::DUAL_COMMIT_DOMAIN, &dual_commit::dual_commit_binding(raw.as_bytes())));
+            let body = f!("{}{}Original\n{}Proof\n{}End MRML history\n\n{}diff --git a/file b/file\n\n",
+                cover(id, base, 1), log(id, &c).unwrap(), block(raw.as_bytes()), block(&proof), envelope(id, &c, 1, 1).unwrap());
+            let mail = seal(&body, &sign(DOMAIN, &binding(&body)), &public).unwrap();
+            let verified = verify(&mail, base, id, Some(id), &ssh, &public, &public).unwrap();
+            assert_eq!(&verified.originals[0][..], raw.as_bytes());
+            let changed = raw.replace("-0330", "+0000");
+            assert!(dual_commit::verify_original(format, changed.as_bytes(), &proof, &ssh, &public).is_err());
+        }
     }
 }

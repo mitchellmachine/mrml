@@ -328,3 +328,16 @@ mod tests {
         );
     }
 }
+
+pub(crate) fn valid_timezone(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 5
+        || !matches!(bytes[0], b'+' | b'-')
+        || !bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let hours = (bytes[1] - b'0') * 10 + bytes[2] - b'0';
+    let minutes = (bytes[3] - b'0') * 10 + bytes[4] - b'0';
+    minutes < 60 && (hours < 14 || (hours == 14 && minutes == 0))
+}
