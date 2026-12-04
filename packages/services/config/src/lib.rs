@@ -56,3 +56,6 @@ pub use hosted_recovery_probe::broker_fixture::linux::driver::stopped::{
 #[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
 #[path = "config/relay_fixture/mod.rs"]
 mod relay_fixture;
+#[path = "config/online_update_policy.rs"]
+mod online_update_policy;
+pub use online_update_policy::OnlineUpdateKeyRoles;
