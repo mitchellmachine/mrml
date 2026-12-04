@@ -319,6 +319,88 @@ mod tests {
     }
 
     #[test]
+    fn hosted_record_imports_resolve_the_ninth_descriptor() {
+        use crate::{
+            CodegenOptions, ExternalRecord, HostedTypeImports,
+            compile_hosted_source_function_with_type_imports,
+        };
+        const FIRST: &str = "#[derive(Clone, Copy)] pub struct Pair { low: u16, high: u16 }";
+        const LAST: &str = "#[derive(Clone, Copy)] pub struct Pair { low: u8, high: u8 }";
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ";
+        let target = TargetLayout::X86_64;
+        let mut records = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+            .map(|name| ExternalRecord::parse(name, FIRST, target).unwrap());
+        records[8] = ExternalRecord::parse("nine", LAST, target).unwrap();
+        let source = [
+            "use one::Pair as First; use nine::Pair as Last; ",
+            "const A: usize = core::mem::size_of::<First>(); ",
+            "const B: usize = core::mem::size_of::<Last>(); ",
+            ENTRY, "{ (A * 10 + B) as i32 }",
+        ].concat();
+        let expected = [ENTRY, "{ 42 }"].concat();
+
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let compile = |input, records| compile_hosted_source_function_with_type_imports::<
+                1024, 256, 8, 1, 2, 32,
+            >(
+                input, "answer", format, target, CodegenOptions::CHECKED,
+                HostedTypeImports { unit_enums: &[], records },
+            ).map(|(object, _)| object);
+            assert_eq!(
+                compile(&source, &records).unwrap().bytes(),
+                compile(&expected, &[]).unwrap().bytes(),
+            );
+        }
+    }
+
+    #[test]
+    fn imported_records_accept_default_and_three_declared_lifetimes() {
+        use crate::{
+            CodegenOptions, ExternalRecord, HostedTypeImports, SemanticErrorKind,
+            compile_hosted_source_function_with_type_imports,
+        };
+        const OPTIONS: &str = concat!(
+            "#[derive(Clone, Copy, Default)] pub struct Options<'a> { pub items: &'a [Entry<'a>] }",
+        );
+        const VIEW: &str = concat!(
+            "#[derive(Clone, Copy)] pub struct View<'a, 'b, 'c> { ",
+            "pub items: &'a [Entry<'b>], pub value: &'c u32 }",
+        );
+        const ALIASES: &str = concat!(
+            "use library::{Options, View}; type Settings = Options<'static>; ",
+            "type Label = View<'static, 'static, 'static>; ",
+        );
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ";
+        let target = TargetLayout::X86_64;
+        let records = [
+            ExternalRecord::parse("library", OPTIONS, target).unwrap(),
+            ExternalRecord::parse("library", VIEW, target).unwrap(),
+        ];
+        assert!(ExternalRecord::parse("library", &VIEW.replace("'b, 'c", "'b, 'c, 'd"), target).is_err());
+        assert!(ExternalRecord::parse("library", &OPTIONS.replace("Default", "Default, Default"), target).is_err());
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let compile = |source: &str| compile_hosted_source_function_with_type_imports::<
+                1024, 256, 12, 4, 8, 32,
+            >(
+                source, "answer", format, target, CodegenOptions::CHECKED,
+                HostedTypeImports { unit_enums: &[], records: &records },
+            ).map(|(object, _)| object);
+            let expected = [ENTRY, "{ 42 }"].concat();
+            assert_eq!(
+                compile(&[ALIASES, &expected].concat()).unwrap().bytes(),
+                compile(&expected).unwrap().bytes(),
+            );
+            let query = [
+                ALIASES, "const N: usize = core::mem::size_of::<Settings>(); ", ENTRY, "{ N as i32 }",
+            ].concat();
+            assert_eq!(
+                compile(&query).unwrap_err().kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedSizeOfType),
+            );
+        }
+    }
+
+    #[test]
     fn imported_lifetime_records_resolve_explicit_static_arguments() {
         use crate::{
             CodegenOptions, ExternalRecord, HostedTypeImports, SemanticErrorKind,
