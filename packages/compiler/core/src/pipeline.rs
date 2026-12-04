@@ -1218,11 +1218,11 @@ pub fn compile_hosted_source_function_with_enum_import<
     )
 }
 
-/// Maximum number of independently supplied external enum declarations.
-pub const MAX_HOSTED_EXTERNAL_ENUMS: usize = 8;
+/// The production driver imports eleven enums from the compiler library.
+pub const MAX_HOSTED_EXTERNAL_ENUMS: usize = 11;
 
-/// Maximum number of independently supplied external record declarations.
-pub const MAX_HOSTED_EXTERNAL_RECORDS: usize = 8;
+/// The driver imports eighteen compiler records and three runtime records.
+pub const MAX_HOSTED_EXTERNAL_RECORDS: usize = 21;
 
 /// Explicit standalone type inputs for hosted source compilation.
 #[derive(Clone, Copy, Default)]

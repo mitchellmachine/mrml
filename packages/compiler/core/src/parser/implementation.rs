@@ -2685,6 +2685,7 @@ enum EnumPayloadLayout {
     Transparent,
     Fieldless,
     NativeTuple,
+    NominalExternal,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2724,6 +2725,7 @@ enum PendingEnumPayload<'source> {
     Represented { source_start: usize },
     NativeNiche { field: TypeRef<'source>, unit_variants: u16 },
     NativeUniformInteger { source_start: usize },
+    NominalExternal,
 }
 
 /// A public enum declaration supplied by the caller.
@@ -2763,18 +2765,18 @@ impl<'source> ExternalUnitEnum<'source> {
     ) -> Result<Self, ParseError> {
         let mut parser = Parser::new(source).with_target_layout(target);
         let invalid = ParseErrorKind::UnsupportedExternalEnumDeclaration;
-        let derives = parser.standalone_derives(crate_name, invalid)?;
+        let derives = parser.standalone_derives(crate_name, invalid, false)?;
+        let derives_copy = derives.has_copy();
         let public = parser.visibility()? == Some(true);
         let keyword = parser.take()?;
         let keyword = keyword
             .filter(|token| public && token.text == "enum")
             .ok_or_else(|| parser.error(invalid, keyword))?;
-        let declaration =
-            parser.enum_declaration(keyword, public, None, &ItemAttributes::default())?;
+        let declaration = parser.enum_declaration(
+            keyword, public, None, &ItemAttributes::default(), allow_nominal_payloads && derives_copy,
+        )?;
         let trailing = parser.take()?;
-        let derives_copy = derives.has_copy();
-        let nominal = allow_nominal_payloads && derives_copy
-            && matches!(declaration.pending_payload, Some(PendingEnumPayload::NativeUniformInteger { .. }));
+        let nominal = matches!(declaration.pending_payload, Some(PendingEnumPayload::NominalExternal));
         if trailing.is_some() || (!nominal && declaration.native_byte_unit_variants().is_none()) {
             return Err(parser.error(invalid, trailing.or(Some(keyword))));
         }
@@ -3126,6 +3128,10 @@ impl<'source> EnumDeclaration<'source> {
 
         let source_start = match pending {
             PendingEnumPayload::Represented { source_start } => source_start,
+            PendingEnumPayload::NominalExternal => return Err(ParseError {
+                kind: ParseErrorKind::UnsupportedExternalEnumDeclaration,
+                span: self.name_span,
+            }),
             PendingEnumPayload::NativeUniformInteger { source_start } => {
                 return self.native_uniform_integer_layout(module, source_start)
                     .map(EnumPayloadResolution::Complete);
@@ -4197,7 +4203,7 @@ impl ParseErrorKind {
                 "unsupported native enum layout: use one tuple field of a native unit-variant enum with spare byte values, or multiple tuple variants with a single field of the same integer type up to 64 bits",
             ),
             Self::UnsupportedExternalEnumDeclaration => Some(
-                "expected one public native enum with implicit byte tags or a Copy enum with multiple single-field tuple variants, using only supported built-in derives",
+                "expected one public native enum with implicit byte tags or a Copy enum with single-field tuple or named-field variants, using only supported built-in derives",
             ),
             Self::ExternalEnumTargetMismatch => Some(
                 "the external enum declaration was evaluated for a different target",
@@ -9425,7 +9431,8 @@ impl<'source> Parser<'source> {
             EnumPayloadLayout::Fields { tag_size } => u128::from(tag_size),
             EnumPayloadLayout::Transparent
             | EnumPayloadLayout::Fieldless
-            | EnumPayloadLayout::NativeTuple => 0,
+            | EnumPayloadLayout::NativeTuple
+            | EnumPayloadLayout::NominalExternal => 0,
         };
         let named = opening.kind == TokenKind::OpenBrace;
         let (closing_kind, closing_text) = if named {
@@ -9471,7 +9478,14 @@ impl<'source> Parser<'source> {
                         span: ty.span,
                     });
                 }
-                if matches!(representation, EnumPayloadLayout::NativeTuple) {
+                if matches!(representation, EnumPayloadLayout::NominalExternal) {
+                    if (!named && count != 0) || flat_type_name(ungrouped_type(ty.text)).is_none() {
+                        return Err(ParseError {
+                            kind: ParseErrorKind::UnsupportedExternalEnumDeclaration,
+                            span: ty.span,
+                        });
+                    }
+                } else if matches!(representation, EnumPayloadLayout::NativeTuple) {
                     if flat_type_name(ty.text).is_none() || payload.native_field.replace(ty).is_some() {
                         return Err(ParseError {
                             kind: ParseErrorKind::UnsupportedNativeEnumPayload,
@@ -9644,6 +9658,7 @@ impl<'source> Parser<'source> {
         public: bool,
         enum_repr: Option<(crate::IntegerType, u8)>,
         attributes: &ItemAttributes<'source>,
+        nominal_external: bool,
     ) -> Result<EnumDeclaration<'source>, ParseError> {
         let ItemAttributes {
             c_repr,
@@ -9684,7 +9699,9 @@ impl<'source> Parser<'source> {
         let mut pointer_width_requirement = None;
         let hosted_tag_size = if c_only { 4 } else { u16::from(bits / 8) };
         // Integer representations put the tag in each variant. C puts it before the union.
-        let payload_representation = if repr_transparent {
+        let payload_representation = if nominal_external {
+            Some(EnumPayloadLayout::NominalExternal)
+        } else if repr_transparent {
             Some(EnumPayloadLayout::Transparent)
         } else if native_repr {
             repr_align.is_none().then_some(EnumPayloadLayout::NativeTuple)
@@ -9751,7 +9768,9 @@ impl<'source> Parser<'source> {
                         Some(variant),
                     ));
                 }
-                if let Some(payload) = payload_layout {
+                if let Some(payload) = payload_layout
+                    && !nominal_external
+                {
                     hosted_data_layout
                         .get_or_insert(payload.layout)
                         .include_variant(payload.layout);
@@ -9847,7 +9866,9 @@ impl<'source> Parser<'source> {
         } else {
             None
         };
-        let pending_payload = if multiple_native_payloads {
+        let pending_payload = if nominal_external && has_nonunit_variant {
+            Some(PendingEnumPayload::NominalExternal)
+        } else if multiple_native_payloads {
             Some(PendingEnumPayload::NativeUniformInteger { source_start: opening.span.end })
         } else if let Some(field) = native_payload_field {
             if flat_type_name(field.text).is_some_and(|(name, qualified)| {
@@ -10347,6 +10368,7 @@ impl<'source> Parser<'source> {
                         public,
                         enum_repr,
                         &item_attributes,
+                        false,
                     )?)
                 } else {
                     Item::Struct(

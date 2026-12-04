@@ -216,14 +216,20 @@ fn hosted_mixed_payload_enum_imports_are_nominal() {
 
     const DECLARATION: &str = concat!(
         "#[derive(Clone, Copy)] pub enum Notice { ",
-        "Read(ReadFailure), Write(WriteFailure), Unavailable }",
+        "Read(ReadFailure), Write(WriteFailure), Cached { bytes: usize, state: CacheState }, ",
+        "Unavailable }",
     );
     const IMPORT: &str = "use document::Notice as Diagnostic; type Alias = Diagnostic; ";
     const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ";
     let target = TargetLayout::X86_64;
+    let tuple_only = DECLARATION.replace("Cached { bytes: usize, state: CacheState }, ", "");
+    assert_eq!(
+        ExternalUnitEnum::parse("document", &tuple_only, target).unwrap_err().kind,
+        ParseErrorKind::UnsupportedExternalEnumDeclaration,
+    );
     assert_eq!(
         ExternalUnitEnum::parse("document", DECLARATION, target).unwrap_err().kind,
-        ParseErrorKind::UnsupportedExternalEnumDeclaration,
+        ParseErrorKind::UnsupportedEnumDeclaration,
     );
     for descriptor in [
         DECLARATION.replace("pub enum", "enum"),
@@ -231,6 +237,7 @@ fn hosted_mixed_payload_enum_imports_are_nominal() {
         DECLARATION.replace("ReadFailure", "Result<u8, u16>"),
         DECLARATION.replace("Read(ReadFailure)", "Read(ReadFailure, ReadFailure)"),
         DECLARATION.replace("Write(WriteFailure)", "Read(WriteFailure)"),
+        DECLARATION.replace("state: CacheState", "bytes: CacheState"),
     ] {
         assert!(ExternalUnitEnum::parse_hosted("document", &descriptor, target).is_err());
     }

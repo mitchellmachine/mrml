@@ -494,13 +494,19 @@ can expose these names directly or through public aliases. The functions bind
 in the value namespace and take explicit type arguments. The `offset_of`
 macro binds in a separate macro namespace and retains its own visibility.
 Scalar module initializers can call all three imports by their local names
-or through `self::` and `crate::`. Hosted compilation can import up to eight
-enum declarations through repeated `--extern-enum CRATE=PATH` arguments and
-up to eight public Copy records through `--extern-record CRATE=PATH`. A
-public Copy enum with multiple single-field tuple variants can be imported
-and aliased before its layout is available. Its representation is required
-for layout queries and value operations. Public Copy record inputs with up
-to two lifetime parameters can also be imported as names. A type alias can
+or through `self::` and `crate::`. Hosted compilation accepts up to eleven
+enum declarations through `--extern-enum CRATE=PATH` and twenty-one public
+Copy record declarations through `--extern-record CRATE=PATH`. These bounds
+cover the production driver's eleven compiler enums and its eighteen
+compiler and three runtime records. The driver limits each declaration
+source to 1 MiB and their combined source bytes to 17 MiB. Declaration
+parsing uses separate frames, and compilation borrows the heap-backed
+descriptors. Public Copy enums with single-field tuple variants or
+record variants with named type fields can be imported and aliased before
+their layouts are available. Layout queries and value operations require
+a supported representation. Public Copy records can name the built-in
+`Default` derive and declare up to three lifetime parameters. Importing a
+declaration supplies no derived methods. A type alias can
 instantiate them with explicit `'static` arguments while their layouts are
 unavailable. A record with equally sized scalar fields supports hosted
 x86-64 size and alignment

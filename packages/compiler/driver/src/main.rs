@@ -43,6 +43,9 @@ use mrml_rustc::{
 
 #[cfg_attr(test, allow(dead_code))]
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+// Retain the combined source budget of the former eight-enum, nine-record limits.
+#[cfg_attr(test, allow(dead_code))]
+const MAX_EXTERNAL_TYPE_SOURCE_BYTES: usize = 17 * MAX_SOURCE_BYTES;
 #[cfg_attr(test, allow(dead_code))]
 const MAX_OBJECT_BYTES: usize = 4096;
 #[cfg_attr(test, allow(dead_code))]
@@ -357,7 +360,7 @@ fn application_main() -> Result<()> {
             .filter(|(name, path)| !name.is_empty() && !name.starts_with('-') && !path.is_empty())
             .ok_or_else(|| anyhow!("expected {option} CRATE=PATH"))?;
         if inputs.len() == limit {
-            return Err(anyhow!("too many {option} declarations"));
+            return Err(anyhow!("too many {} declarations (maximum {})", option, limit));
         }
         if inputs.contains(&binding) {
             return Err(anyhow!("duplicate {option} declaration"));
@@ -415,38 +418,15 @@ fn application_main() -> Result<()> {
         (Some(_), _) => return Err(anyhow!("target OS must be linux or windows")),
     };
     let source = mrml_runtime::read_file_text_bounded(input, MAX_SOURCE_BYTES)?;
-    let mut enum_sources = Vector::with_capacity(external_enums.len())
-        .map_err(|_| anyhow!("could not allocate external enum sources"))?;
-    for &(_, path) in &external_enums {
-        enum_sources.push(mrml_runtime::read_file_text_bounded(path, MAX_SOURCE_BYTES)?);
-    }
-    let mut unit_enums = Vector::with_capacity(external_enums.len())
-        .map_err(|_| anyhow!("could not allocate external enum declarations"))?;
-    for (&(crate_name, path), declaration) in external_enums.iter().zip(enum_sources.iter()) {
-        let descriptor = ExternalUnitEnum::parse_hosted(crate_name, declaration, target).map_err(|error| {
-            format_compile_error(path, declaration, CompileError {
-                kind: CompileErrorKind::Parse(error.kind),
-                span: Some(error.span),
-            })
-        })?;
-        unit_enums.push(descriptor);
-    }
-    let mut record_sources = Vector::with_capacity(external_records.len())
-        .map_err(|_| anyhow!("could not allocate external record sources"))?;
-    for &(_, path) in &external_records {
-        record_sources.push(mrml_runtime::read_file_text_bounded(path, MAX_SOURCE_BYTES)?);
-    }
-    let mut records = Vector::with_capacity(external_records.len())
-        .map_err(|_| anyhow!("could not allocate external record declarations"))?;
-    for (&(crate_name, path), declaration) in external_records.iter().zip(record_sources.iter()) {
-        let descriptor = ExternalRecord::parse(crate_name, declaration, target).map_err(|error| {
-            format_compile_error(path, declaration, CompileError {
-                kind: CompileErrorKind::Parse(error.kind),
-                span: Some(error.span),
-            })
-        })?;
-        records.push(descriptor);
-    }
+    let mut remaining_type_bytes = MAX_EXTERNAL_TYPE_SOURCE_BYTES;
+    let enum_sources = read_external_type_sources(&external_enums, &mut remaining_type_bytes)?;
+    let unit_enums = parse_external_declarations(
+        &external_enums, &enum_sources, target, ExternalUnitEnum::parse_hosted,
+    )?;
+    let record_sources = read_external_type_sources(&external_records, &mut remaining_type_bytes)?;
+    let records = parse_external_declarations(
+        &external_records, &record_sources, target, ExternalRecord::parse,
+    )?;
     let imports = HostedTypeImports { unit_enums: &unit_enums, records: &records };
     let (object, symbol) = compile_hosted_source_function_with_type_imports::<
         MAX_OBJECT_BYTES,
@@ -482,6 +462,50 @@ fn application_main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg_attr(test, allow(dead_code))]
+#[inline(never)]
+fn read_external_type_sources(
+    inputs: &[(&str, &str)],
+    remaining_bytes: &mut usize,
+) -> Result<Vector<Text>> {
+    let mut sources = Vector::with_capacity(inputs.len())
+        .map_err(|_| anyhow!("could not allocate external type sources"))?;
+    for &(_, path) in inputs {
+        let limit = MAX_SOURCE_BYTES.min(*remaining_bytes);
+        let source = mrml_runtime::read_file_text_bounded(path, limit)
+            .map_err(|error| anyhow!("could not read external type source {} within {} bytes: {}", path, limit, error))?;
+        *remaining_bytes = remaining_bytes.checked_sub(source.len())
+            .ok_or_else(|| anyhow!("external type source budget exceeded"))?;
+        sources.try_push(source)
+            .map_err(|_| anyhow!("could not store external type source"))?;
+    }
+    Ok(sources)
+}
+
+// The compiler borrows the heap-backed descriptors after this parse frame returns.
+#[cfg_attr(test, allow(dead_code))]
+#[inline(never)]
+fn parse_external_declarations<'source, Declaration>(
+    inputs: &[(&'source str, &'source str)],
+    sources: &'source [Text],
+    target: TargetLayout,
+    parse: fn(&'source str, &'source str, TargetLayout) -> core::result::Result<Declaration, mrml_rustc::ParseError>,
+) -> Result<Vector<Declaration>> {
+    let mut declarations = Vector::with_capacity(inputs.len())
+        .map_err(|_| anyhow!("could not allocate external type declarations"))?;
+    for (&(crate_name, path), declaration) in inputs.iter().zip(sources) {
+        let descriptor = parse(crate_name, declaration, target).map_err(|error| {
+            format_compile_error(path, declaration, CompileError {
+                kind: CompileErrorKind::Parse(error.kind),
+                span: Some(error.span),
+            })
+        })?;
+        declarations.try_push(descriptor)
+            .map_err(|_| anyhow!("could not store external type declaration"))?;
+    }
+    Ok(declarations)
 }
 
 fn format_compile_error(input: &str, source: &str, error: CompileError) -> mrml_error::Error {
