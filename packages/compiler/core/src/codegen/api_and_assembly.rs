@@ -147,6 +147,8 @@ pub enum CodegenErrorKind {
     TooManyAbiParameters,
     UnsupportedParameterType,
     UnsupportedRuntimeType,
+    UnsupportedDerivedClone,
+    NonConstDerivedClone,
     UnsupportedRuntimeOperator,
     UnknownRuntimeName,
     RuntimeTypeMismatch,
@@ -1040,6 +1042,14 @@ fn has_runtime_helper_call<R: ConstantResolver, const MAX_NODES: usize>(
     })
 }
 
+fn has_derived_enum_clone<const MAX_NODES: usize>(
+    tree: &crate::ExpressionTree<'_, MAX_NODES>,
+) -> bool {
+    tree.nodes().iter().flatten().any(|expression| {
+        matches!(expression.kind, ExprKind::DerivedEnumClone { .. })
+    })
+}
+
 fn body_requires_runtime_emission<
     R: ConstantResolver,
     const MAX_PARAMETERS: usize,
@@ -1085,6 +1095,7 @@ fn body_requires_runtime_emission<
         }
         if let Ok(tree) = local.parse_initializer::<MAX_EXPRESSION_NODES>()
             && (has_literal_slice_query(&tree)
+                || has_derived_enum_clone(&tree)
                 || (check_runtime_helpers && has_runtime_helper_call(&tree, resolver))
                 || runtime_expression_type(function, resolver, &tree, tree.root(), 0).is_ok_and(
                     |ty| {
@@ -1114,6 +1125,7 @@ fn body_requires_runtime_emission<
                 ),
             })?;
         has_literal_slice_query(&tree)
+            || has_derived_enum_clone(&tree)
             || (check_runtime_helpers && has_runtime_helper_call(&tree, resolver))
             || tree
                 .nodes()

@@ -896,6 +896,10 @@ pub enum ExprKind<'source> {
         operand: ExprId,
         target: CastType,
     },
+    DerivedEnumClone {
+        receiver: &'source str,
+        target: Option<IntegerType>,
+    },
     Unary {
         operator: UnaryOperator,
         operand: ExprId,
@@ -1179,6 +1183,8 @@ pub enum ExpressionErrorKind {
     InvalidRangeBounds,
     ExpectedCastType,
     UnsupportedCastType,
+    UnsupportedDerivedClone,
+    NonConstDerivedClone,
     IntegerOverflow,
     TooManyNodes,
     TooManyCallArguments,
@@ -1382,6 +1388,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             | ExprKind::IntegerToBytes { .. }
             | ExprKind::IntegerAssociatedConstant { .. }
             | ExprKind::TypeLayout { .. }
+            | ExprKind::DerivedEnumClone { .. }
             | ExprKind::IntegerWrappingShift { .. }
             | ExprKind::IntegerWrappingPower { .. }
             | ExprKind::IntegerBitTransform { .. }
@@ -1720,6 +1727,7 @@ impl<'source, const MAX_NODES: usize> ExpressionTree<'source, MAX_NODES> {
             ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => {
                 Err(ConstEvalError::InvalidExpressionTree)
             }
+            ExprKind::DerivedEnumClone { .. } => Err(ConstEvalError::UnsupportedCall),
             ExprKind::IntegerWrappingShift { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerWrappingPower { .. } => Err(ConstEvalError::InvalidExpressionTree),
             ExprKind::IntegerBitTransform { .. } => Err(ConstEvalError::InvalidExpressionTree),
@@ -2113,6 +2121,10 @@ pub trait ConstantResolver {
 
     fn resolves_external_core(&self) -> bool {
         true
+    }
+
+    fn resolve_derived_enum_clone(&self, _: &str) -> Option<(IntegerType, u128)> {
+        None
     }
 
     fn resolves_bool(&self, _: &str) -> bool {
@@ -3368,6 +3380,26 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 .is_some_and(|token| token.kind == following))
     }
 
+    fn enum_variant_followed_by_clone(&self) -> Result<bool, ExpressionError> {
+        let mut tokens = self.lexer.clone();
+        if tokens.next_token().map_err(Self::lexical)?.and_then(Token::value_identifier).is_none()
+        {
+            return Ok(false);
+        }
+        for _ in 0..MAX_EXPRESSION_DEPTH {
+            match tokens.next_token().map_err(Self::lexical)?.map(|token| token.kind) {
+                Some(TokenKind::CloseParen) => continue,
+                Some(TokenKind::Dot) => {
+                    return Ok(tokens.next_token().map_err(Self::lexical)?
+                        .and_then(Token::identifier)
+                        .is_some_and(|method| method.text == "clone"));
+                }
+                _ => break,
+            }
+        }
+        Ok(false)
+    }
+
     fn enum_variant_operand(&mut self, start: usize) -> Result<ExprId, ExpressionError> {
         self.expect_layout_token("::")?;
         let variant = self.take()?;
@@ -3648,8 +3680,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if let Some(value) = self.named_scalar_associated_value(span.start, name)? {
                     return Ok(value);
                 }
-                if self.enum_variant_paths
-                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
+                if self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
+                    && (self.enum_variant_paths || self.enum_variant_followed_by_clone()?)
                 {
                     return self.enum_variant_operand(root.span.start);
                 }
@@ -3801,8 +3833,8 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                         },
                     });
                 }
-                if self.enum_variant_paths
-                    && self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
+                if self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
+                    && (self.enum_variant_paths || self.enum_variant_followed_by_clone()?)
                 {
                     return self.enum_variant_operand(token.span.start);
                 }
@@ -4689,7 +4721,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             ExprKind::IntegerToBytes { base, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
             }
-            ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => {}
+            ExprKind::IntegerAssociatedConstant { .. }
+            | ExprKind::TypeLayout { .. }
+            | ExprKind::DerivedEnumClone { .. } => {}
             ExprKind::IntegerWrappingShift { base, distance, .. } => {
                 self.substitute_identifier(base, name, replacement, depth + 1)?;
                 self.substitute_identifier(distance, name, replacement, depth + 1)?;
@@ -6395,6 +6429,30 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             self.take()?;
             let method = self.take()?;
+            if let Some(method) = method.and_then(Token::identifier)
+                && method.text == "clone"
+            {
+                if self.enum_variant_paths || self.inside_inline_const {
+                    return Err(self.error(ExpressionErrorKind::NonConstDerivedClone, Some(method)));
+                }
+                let Some(Expr { kind: ExprKind::Identifier(receiver), span }) = self.nodes[base.0]
+                else {
+                    return Err(self.error(ExpressionErrorKind::UnsupportedDerivedClone, Some(method)));
+                };
+                let open = self.take()?;
+                if !open.is_some_and(|token| token.kind == TokenKind::OpenParen) {
+                    return Err(self.error(ExpressionErrorKind::UnsupportedDerivedClone, open));
+                }
+                let close = self.take()?;
+                let Some(close) = close.filter(|token| token.kind == TokenKind::CloseParen) else {
+                    return Err(self.error(ExpressionErrorKind::UnsupportedDerivedClone, close));
+                };
+                base = self.push(Expr {
+                    kind: ExprKind::DerivedEnumClone { receiver, target: None },
+                    span: Span { start: span.start, end: close.span.end },
+                })?;
+                continue;
+            }
             if let Some(field) = method.filter(|field| field.kind == TokenKind::Integer) {
                 let field_index = field.tuple_field_index().ok_or_else(|| {
                     self.error(ExpressionErrorKind::InvalidTupleField, Some(field))
@@ -7787,6 +7845,15 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 start: self.node_span(operand)?.start,
                 end,
             };
+            if let Some(node) = self.nodes[operand.0].as_mut()
+                && let ExprKind::DerivedEnumClone { target: clone_target, .. } = &mut node.kind
+                && clone_target.is_none()
+                && let CastType::Integer(integer_type) = target
+            {
+                *clone_target = Some(integer_type);
+                node.span = span;
+                continue;
+            }
             operand = self.push(Expr {
                 kind: ExprKind::Cast { operand, target },
                 span,

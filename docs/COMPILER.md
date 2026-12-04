@@ -635,11 +635,20 @@ The same guards select parameters of supported free functions, including
 const helpers, and non-receiver parameters of checked trait methods.
 Selected parameters determine arity and argument order.
 Item-level `#[cfg_attr(...)]` uses the same predicates to apply supported
-`cfg`, `repr`, `inline`, `cold`, and empty `derive` attributes. Lists can be
+`cfg`, `repr`, `inline`, `cold`, and the `derive` forms below. Lists can be
 nested and accept trailing commas. Inactive attributes are read as delimited
 source without applying them. Selected structs and enums accept `#[derive()]`.
-A disabled item discards its derives regardless of attribute order. Active
-derive expansion requires the pinned Rust compiler.
+A disabled item discards its derives regardless of attribute order.
+The built-in `#[derive(Clone)]` supports local enums with only unit variants.
+The runtime frontend supports a direct variant receiver such as
+`Signal::Ready.clone() as i32`, using the declared discriminant and integer
+cast rules. This path requires an explicit primitive integer cast of at
+most 64 bits. A conflicting explicit built-in `Clone` implementation or
+a repeated derive is diagnosed. Constant expressions reject calls to
+`clone()`. The runtime subset resolves direct variant receivers in modules
+with no other source trait instance method named `clone`. General enum
+value expressions and other active derive traits require the pinned Rust
+compiler.
 
 For supported C ABI functions, `#[unsafe(export_name = "answer_symbol")]`
 sets the emitted PE/COFF or ELF symbol. The public frontend's `--function`

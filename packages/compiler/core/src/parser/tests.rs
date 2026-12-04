@@ -1027,16 +1027,20 @@ mod tests {
     fn active_derives_diagnose_unsupported_expansion_or_invalid_use() {
         for (source, kind) in [
             (
-                "#[derive(Clone)] enum Level { Low }",
+                "#[derive(Clone, Debug)] enum Level { Low }",
                 ParseErrorKind::UnsupportedDeriveExpansion,
             ),
             (
                 "#[derive()] #[derive(Clone)] struct Marker;",
-                ParseErrorKind::UnsupportedDeriveExpansion,
+                ParseErrorKind::DeriveCloneRequiresFieldlessEnum,
             ),
             (
                 "#[cfg_attr(all(), derive(Clone))] struct Marker;",
-                ParseErrorKind::UnsupportedDeriveExpansion,
+                ParseErrorKind::DeriveCloneRequiresFieldlessEnum,
+            ),
+            (
+                "#[derive(Clone)] #[repr(u8)] enum Marker { Item(u8) }",
+                ParseErrorKind::DeriveCloneRequiresFieldlessEnum,
             ),
             (
                 "#[derive()] fn marker() {}",
@@ -1059,6 +1063,29 @@ mod tests {
             assert_eq!(error.kind, kind, "{source}");
             assert_eq!(&source[error.span.start..error.span.end], "derive");
         }
+    }
+
+    #[test]
+    fn builtin_clone_derive_tracks_configuration_and_rejects_duplicates() {
+        let source = "#[cfg_attr(all(), derive(Clone,))] #[cfg_attr(any(), derive(Clone))] enum Signal { Up }";
+        let module = Parser::new(source).parse_module::<1, 0>().unwrap();
+        let Some(Item::Enum(declaration)) = module.items()[0] else {
+            panic!("expected enum");
+        };
+        assert!(declaration.derived_clone);
+
+        for source in [
+            "#[derive(Clone, Clone)] enum Signal { Up }",
+            "#[derive(Clone)] #[cfg_attr(all(), derive(Clone))] enum Signal { Up }",
+            "#[derive(Clone)] enum Signal { Up } impl Clone for Signal { fn clone(&self) -> Self { Self::Up } }",
+            "#[derive(Clone)] enum Signal { Up } type Alias = Signal; impl ::core::clone::Clone for Alias { fn clone(&self) -> Self { Self::Up } }",
+        ] {
+            let error = Parser::new(source).parse_module::<3, 0>().unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::DuplicateCloneImplementation, "{source}");
+        }
+
+        let source = "trait Clone {} #[derive(Clone)] enum Signal { Up } impl Clone for Signal {}";
+        Parser::new(source).parse_module::<3, 0>().unwrap();
     }
 
     #[test]

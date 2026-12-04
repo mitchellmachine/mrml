@@ -15946,7 +15946,9 @@ fn validate_runtime_inline_const<
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value)?,
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes)?,
         ExprKind::IntegerToBytes { base, .. } => recurse(base)?,
-        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => {}
+        ExprKind::IntegerAssociatedConstant { .. }
+        | ExprKind::TypeLayout { .. }
+        | ExprKind::DerivedEnumClone { .. } => {}
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             recurse(base)?;
             recurse(distance)?;
@@ -18668,6 +18670,18 @@ fn runtime_non_binary_expression_type<
         } => Ok(RuntimeExpressionType::Integer(Some(
             constant.result_type(integer_type),
         ))),
+        ExprKind::DerivedEnumClone { receiver, target } => {
+            if function.constant {
+                return Err(CodegenErrorKind::NonConstDerivedClone);
+            }
+            let target = target
+                .filter(|target| runtime_width(target.name()).is_some())
+                .ok_or(CodegenErrorKind::UnsupportedDerivedClone)?;
+            resolver
+                .resolve_derived_enum_clone(receiver)
+                .ok_or(CodegenErrorKind::UnsupportedDerivedClone)?;
+            Ok(RuntimeExpressionType::Integer(Some(target)))
+        }
         ExprKind::TypeLayout { query } => {
             query
                 .value(resolver, crate::TargetLayout::X86_64.pointer_bits())

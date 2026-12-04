@@ -862,7 +862,8 @@ impl<'source, const MAX_NODES: usize, const MAX_INSTRUCTIONS: usize>
             ExprKind::TypeLayout { query } => {
                 self.push(Instruction::LoadTypeLayout(query), query.operand_span)?;
             }
-            ExprKind::Array { .. }
+            ExprKind::DerivedEnumClone { .. }
+            | ExprKind::Array { .. }
             | ExprKind::ArrayRepeat { .. }
             | ExprKind::Tuple { .. }
             | ExprKind::TupleField { .. } => {

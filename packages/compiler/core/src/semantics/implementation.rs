@@ -2445,7 +2445,9 @@ enum ModuleConstantEvaluation<'source> {
     Awaiting(&'source str),
 }
 
-fn enum_variant_operand(text: &str) -> Option<(&str, &str, crate::parser::EnumVariantForm)> {
+pub(crate) fn enum_variant_operand(
+    text: &str,
+) -> Option<(&str, &str, crate::parser::EnumVariantForm)> {
     use crate::parser::EnumVariantForm;
 
     let mut tokens = crate::Lexer::new(text);
@@ -4981,7 +4983,9 @@ fn inline_const_has_invalid_capture<const MAX_NODES: usize>(
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value, inside_inline_const),
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes, inside_inline_const),
         ExprKind::IntegerToBytes { base, .. } => recurse(base, inside_inline_const),
-        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => false,
+        ExprKind::IntegerAssociatedConstant { .. }
+        | ExprKind::TypeLayout { .. }
+        | ExprKind::DerivedEnumClone { .. } => false,
         ExprKind::IntegerWrappingShift { base, distance, .. } => {
             recurse(base, inside_inline_const) || recurse(distance, inside_inline_const)
         }
@@ -5192,7 +5196,9 @@ fn expression_contains_call<const MAX_NODES: usize>(
         ExprKind::IntegerEndianFrom { value, .. } => recurse(value),
         ExprKind::IntegerFromBytes { bytes, .. } => recurse(bytes),
         ExprKind::IntegerToBytes { base, .. } => recurse(base),
-        ExprKind::IntegerAssociatedConstant { .. } | ExprKind::TypeLayout { .. } => false,
+        ExprKind::IntegerAssociatedConstant { .. }
+        | ExprKind::TypeLayout { .. }
+        | ExprKind::DerivedEnumClone { .. } => false,
         ExprKind::IntegerWrappingShift { base, distance, .. } => recurse(base) || recurse(distance),
         ExprKind::IntegerWrappingPower { base, exponent, .. } => recurse(base) || recurse(exponent),
         ExprKind::IntegerBitTransform { base, .. } => recurse(base),

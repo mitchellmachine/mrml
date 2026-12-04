@@ -2868,6 +2868,7 @@ pub struct EnumDeclaration<'source> {
     pub representation: EnumRepresentation,
     pub(crate) repr_align: Option<u32>,
     pub(crate) hosted_data_layout: Option<HostedEnumLayout>,
+    pub(crate) derived_clone: bool,
     has_explicit_nonunit_discriminant: bool,
     pub(crate) pointer_width_requirement: Option<(u8, Span)>,
     pending_payload_offset: Option<usize>,
@@ -3739,6 +3740,8 @@ pub enum ParseErrorKind {
     UnsupportedAttribute,
     InvalidDeriveAttribute,
     DeriveRequiresDataDeclaration,
+    DeriveCloneRequiresFieldlessEnum,
+    DuplicateCloneImplementation,
     UnsupportedDeriveExpansion,
     InvalidConfigurationPredicate,
     UnsupportedConfigurationPredicate,
@@ -3895,9 +3898,16 @@ pub struct ParseError {
     pub span: Span,
 }
 
+#[derive(Clone, Copy)]
+enum DeriveInput {
+    Empty,
+    Clone,
+    Error(ParseErrorKind),
+}
+
 struct DeriveAttribute<'source> {
     name: Token<'source>,
-    error: Option<ParseErrorKind>,
+    input: DeriveInput,
 }
 
 #[derive(Default)]
@@ -5878,7 +5888,7 @@ impl<'source> Parser<'source> {
             }
             self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::ExpectedIdentifier)?;
             return self
-                .core_sized_trait_reference(absolute.span.start, SizedMarkerPath::AbsoluteCore);
+                .core_trait_reference(absolute.span.start, true);
         }
         let first = self.peek()?;
         if let Some(first) = first.filter(|token| matches!(token.text, "self" | "crate")) {
@@ -5898,27 +5908,31 @@ impl<'source> Parser<'source> {
             && self.take_text("::")?.is_some()
             && !self.peek()?.is_some_and(|token| token.text == "<")
         {
-            return self.core_sized_trait_reference(name.span.start, SizedMarkerPath::RelativeCore);
+            return self.core_trait_reference(name.span.start, false);
         }
         Ok(name)
     }
 
-    fn core_sized_trait_reference(
+    fn core_trait_reference(
         &mut self,
         start: usize,
-        path: SizedMarkerPath,
+        absolute: bool,
     ) -> Result<Token<'source>, ParseError> {
         let namespace = self.named_identifier()?;
-        if namespace.text != "marker" {
+        if !matches!(namespace.text, "marker" | "clone") {
             return Err(self.error(ParseErrorKind::UnsupportedTraitPath, Some(namespace)));
         }
         self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::ExpectedIdentifier)?;
         let member = self.named_identifier()?;
-        if member.text != "Sized" {
-            return Err(self.error(ParseErrorKind::UnsupportedTraitPath, Some(member)));
-        }
+        let text = match (namespace.text, member.text, absolute) {
+            ("marker", "Sized", true) => SizedMarkerPath::AbsoluteCore.canonical_name(),
+            ("marker", "Sized", false) => SizedMarkerPath::RelativeCore.canonical_name(),
+            ("clone", "Clone", true) => "::core::clone::Clone",
+            ("clone", "Clone", false) => "core::clone::Clone",
+            _ => return Err(self.error(ParseErrorKind::UnsupportedTraitPath, Some(member))),
+        };
         Ok(Token {
-            text: path.canonical_name(),
+            text,
             span: Span {
                 start,
                 end: member.span.end,
@@ -6845,12 +6859,12 @@ impl<'source> Parser<'source> {
         name: Token<'source>,
         attributes: &mut ItemAttributes<'source>,
     ) -> Result<(), ParseError> {
-        let error = if let Some(open) = self.take_text("(")? {
-            if self.take_text(")")?.is_none() {
-                self.delimited_group(open)?;
-                Some(ParseErrorKind::UnsupportedDeriveExpansion)
+        let mut input = if let Some(open) = self.take_text("(")? {
+            if self.take_text(")")?.is_some() {
+                DeriveInput::Empty
             } else {
-                None
+                let group = self.delimited_group(open)?;
+                Self::derive_input(&self.source[open.span.end..group.end - 1])
             }
         } else {
             let invalid = ParseErrorKind::InvalidDeriveAttribute;
@@ -6858,19 +6872,43 @@ impl<'source> Parser<'source> {
                 &[TokenKind::Comma, TokenKind::CloseParen, TokenKind::CloseBracket],
                 invalid,
             )?;
-            Some(invalid)
+            DeriveInput::Error(invalid)
         };
 
-        // Configuration can remove an item regardless of the order of its
-        // attributes. Keep its first derive error until the cfg state is known.
-        if attributes
-            .derive
-            .as_ref()
-            .is_none_or(|previous| previous.error.is_none() && error.is_some())
-        {
-            attributes.derive = Some(DeriveAttribute { name, error });
+        // Configuration can remove the entire item, including invalid derives.
+        if let Some(previous) = &attributes.derive {
+            match (previous.input, input) {
+                (DeriveInput::Error(_), _) | (_, DeriveInput::Empty) => return Ok(()),
+                (DeriveInput::Clone, DeriveInput::Clone) => {
+                    input = DeriveInput::Error(ParseErrorKind::DuplicateCloneImplementation);
+                }
+                _ => {}
+            }
         }
+        attributes.derive = Some(DeriveAttribute { name, input });
         Ok(())
+    }
+
+    fn derive_input(text: &str) -> DeriveInput {
+        // The enclosing parser has already checked the group's delimiters.
+        let mut tokens = Lexer::new(text);
+        let unsupported = DeriveInput::Error(ParseErrorKind::UnsupportedDeriveExpansion);
+        if !tokens.next_token().ok().flatten().and_then(Token::identifier)
+            .is_some_and(|token| token.text == "Clone")
+        {
+            return unsupported;
+        }
+        match tokens.next_token() {
+            Ok(None) => DeriveInput::Clone,
+            Ok(Some(comma)) if comma.kind == TokenKind::Comma => match tokens.next_token() {
+                Ok(None) => DeriveInput::Clone,
+                Ok(Some(second)) if second.identifier().is_some_and(|token| token.text == "Clone") => {
+                    DeriveInput::Error(ParseErrorKind::DuplicateCloneImplementation)
+                }
+                _ => unsupported,
+            },
+            _ => unsupported,
+        }
     }
 
     fn conditional_attributes(
@@ -8620,7 +8658,9 @@ impl<'source> Parser<'source> {
         })
     }
 
-    fn trait_implementation(&mut self) -> Result<TraitImplementation<'source>, ParseError> {
+    fn trait_implementation(
+        &mut self,
+    ) -> Result<(TraitImplementation<'source>, Option<ParseError>), ParseError> {
         let mut generic_parameters = [None; MAX_SOURCE_TRAIT_ARGUMENTS];
         let mut generic_parameter_count = 0usize;
         let mut relaxed_sized = RelaxedSizedBounds::default();
@@ -8690,30 +8730,41 @@ impl<'source> Parser<'source> {
             &generic_parameters[..generic_parameter_count],
         )?;
         let open = self.expect_kind(TokenKind::OpenBrace, ParseErrorKind::ExpectedBody)?;
+        let clone_body = matches!(trait_name.text, "Clone" | "core::clone::Clone" | "::core::clone::Clone")
+            .then(|| (self.lexer.clone(), self.lookahead));
         let mut associated_types = [None; MAX_TRAIT_ASSOCIATED_TYPES];
         let mut associated_type_count = 0usize;
         let mut methods = [None; MAX_TRAIT_METHODS];
         let mut method_count = 0;
         let mut associated_constants = [None; MAX_TRAIT_ASSOCIATED_CONSTANTS];
         let mut associated_constant_count = 0;
-        let close = loop {
+        let (body_end, deferred_method_error) = loop {
             if self
                 .peek()?
                 .is_some_and(|token| token.kind == TokenKind::CloseBrace)
             {
-                break self.take()?.unwrap();
+                break (self.take()?.unwrap().span.end, None);
             }
             let attributes = self.trait_item_attributes()?;
             let (enabled, hint) = attributes;
             if self.peek()?.is_some_and(|token| token.text == "fn") {
-                self.trait_method_item(
+                if let Err(error) = self.trait_method_item(
                     &mut methods,
                     &mut method_count,
                     &associated_constants[..associated_constant_count],
                     &generic_parameters[..generic_parameter_count],
                     true,
                     attributes,
-                )?;
+                ) {
+                    let Some((lexer, lookahead)) = clone_body else {
+                        return Err(error);
+                    };
+                    // Check coherence after import and alias resolution, even if
+                    // the explicit clone method uses an unsupported body form.
+                    self.lexer = lexer;
+                    self.lookahead = lookahead;
+                    break (self.delimited_group(open)?.end, Some(error));
+                }
                 continue;
             }
             if enabled && let Some(hint) = hint {
@@ -8773,7 +8824,7 @@ impl<'source> Parser<'source> {
                 associated_type_count += 1;
             }
         };
-        Ok(TraitImplementation {
+        let implementation = TraitImplementation {
             generic_parameters,
             generic_parameter_count,
             relaxed_sized,
@@ -8792,9 +8843,10 @@ impl<'source> Parser<'source> {
             method_count,
             body: Span {
                 start: open.span.start,
-                end: close.span.end,
+                end: body_end,
             },
-        })
+        };
+        Ok((implementation, deferred_method_error))
     }
 
     // A restricted visibility is explicit, but does not create a public export.
@@ -9385,6 +9437,20 @@ impl<'source> Parser<'source> {
             }
             self.enum_variant_separator()?;
         };
+        let derived_clone = if let Some(derive) = &attributes.derive
+            && !attributes.disabled
+            && matches!(derive.input, DeriveInput::Clone)
+        {
+            if has_nonunit_variant {
+                return Err(self.error(
+                    ParseErrorKind::DeriveCloneRequiresFieldlessEnum,
+                    Some(derive.name),
+                ));
+            }
+            true
+        } else {
+            false
+        };
         if !has_nonunit_variant && let Some(hint) = combined_repr {
             return Err(self.error(ParseErrorKind::ConflictingEnumRepresentation, Some(hint)));
         }
@@ -9420,6 +9486,7 @@ impl<'source> Parser<'source> {
             },
             repr_align,
             hosted_data_layout,
+            derived_clone,
             has_explicit_nonunit_discriminant,
             pointer_width_requirement,
             pending_payload_offset: needs_type_resolution.then_some(opening.span.end),
@@ -9728,6 +9795,7 @@ impl<'source> Parser<'source> {
         self.lexer.skip_source_header();
         // The supported source subset already compiles without a standard library.
         self.crate_attributes()?;
+        let mut deferred_clone_method_error = None;
         while let Some(start) = self.peek()? {
             let item_attributes = self.item_attributes()?;
             let enabled = !item_attributes.disabled;
@@ -9755,12 +9823,20 @@ impl<'source> Parser<'source> {
             let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
             if enabled && let Some(derive) = &item_attributes.derive {
-                if let Some(error) = derive.error {
+                if let DeriveInput::Error(error) = derive.input {
                     return Err(self.error(error, Some(derive.name)));
                 }
                 if !keyword.is_some_and(|token| matches!(token.text, "struct" | "enum")) {
                     return Err(self.error(
                         ParseErrorKind::DeriveRequiresDataDeclaration,
+                        Some(derive.name),
+                    ));
+                }
+                if matches!(derive.input, DeriveInput::Clone)
+                    && !keyword.is_some_and(|token| token.text == "enum")
+                {
+                    return Err(self.error(
+                        ParseErrorKind::DeriveCloneRequiresFieldlessEnum,
                         Some(derive.name),
                     ));
                 }
@@ -10000,7 +10076,11 @@ impl<'source> Parser<'source> {
                     Item::Trait(self.trait_declaration(public)?)
                 }
                 Some("impl") if !no_mangle && !naked && visibility.is_none() => {
-                    Item::TraitImplementation(self.trait_implementation()?)
+                    let (implementation, error) = self.trait_implementation()?;
+                    if enabled {
+                        deferred_clone_method_error = deferred_clone_method_error.or(error);
+                    }
+                    Item::TraitImplementation(implementation)
                 }
                 _ => return Err(self.error(ParseErrorKind::ExpectedItem, keyword)),
             };
@@ -10042,7 +10122,41 @@ impl<'source> Parser<'source> {
         module.resolve_import_targets();
         module.validate_imports()?;
         module.resolve_enum_payloads()?;
+        self.validate_derived_clone_implementations(module)?;
+        if let Some(error) = deferred_clone_method_error {
+            return Err(error);
+        }
         self.validate_named_sized_bounds(module)?;
+        Ok(())
+    }
+
+    fn validate_derived_clone_implementations<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        &self,
+        module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    ) -> Result<(), ParseError> {
+        use crate::semantics::{ResolvedSourceType, resolve_module_type_name};
+
+        for item in module.items().iter().flatten() {
+            let Item::TraitImplementation(implementation) = item else {
+                continue;
+            };
+            let builtin_clone = match implementation.trait_name {
+                "Clone" => module.type_item("Clone").is_none(),
+                "::core::clone::Clone" => true,
+                "core::clone::Clone" => module.resolves_external_core(),
+                _ => false,
+            };
+            if builtin_clone
+                && let Ok(ResolvedSourceType::Enum(declaration)) =
+                    resolve_module_type_name(module, implementation.self_type.text)
+                && declaration.derived_clone
+            {
+                return Err(ParseError {
+                    kind: ParseErrorKind::DuplicateCloneImplementation,
+                    span: implementation.trait_name_span,
+                });
+            }
+        }
         Ok(())
     }
 
