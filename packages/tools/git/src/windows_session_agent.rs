@@ -90,7 +90,28 @@ impl Drop for ProofReservation {
     }
 }
 
+// Each key operation and the final ref activation hold this gate individually.
+// Retirement closes it before waiting for the longer-lived Agent lock.
+#[derive(Default)]
+struct SigningAuthority(Mutex<bool>);
+impl SigningAuthority {
+    fn enter(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
+        let guard = self.0.lock().map_err(|_| "authority unavailable")?;
+        if *guard {
+            return Err("grant retired");
+        }
+        Ok(guard)
+    }
+    fn close(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+    }
+}
+
 struct Agent {
+    authority: Arc<SigningAuthority>,
+    #[cfg(test)]
+    before_step: Option<Box<dyn FnMut(&str) + Send>>,
+    retired: bool,
     linked_fixture: bool,
     repo: Repository,
     proof_notes: std::collections::BTreeMap<ObjectId, ObjectId>,
@@ -143,6 +164,10 @@ impl Agent {
             .open(root.join(".git/agent-audit"))
             .map_err(|_| "audit unavailable")?;
         Ok(Self {
+            authority: Default::default(),
+            #[cfg(test)]
+            before_step: None,
+            retired: false,
             linked_fixture: false,
             repo,
             proof_notes: Default::default(),
@@ -169,6 +194,9 @@ impl Agent {
     }
 
     fn add(&mut self) -> Result<()> {
+        if self.retired {
+            return Err("session retired");
+        }
         if self.keys.is_some() {
             return Err("already unlocked");
         }
@@ -207,6 +235,9 @@ impl Agent {
         existing: Option<&str>,
         factor: &mrml_runtime::LockedPages<32>,
     ) -> Result<String> {
+        if self.retired {
+            return Err("session retired");
+        }
         if self.keys.is_some() {
             return Err("already unlocked");
         }
@@ -342,6 +373,12 @@ impl Agent {
         }
         let reservation = self.reserve_proof()?;
         let payload = format!("{headers}\n{message}\n");
+        let authority = self.authority.clone();
+        #[cfg(test)]
+        if let Some(hook) = &mut self.before_step {
+            hook("Ed25519");
+        }
+        let ed_step = authority.enter()?;
         self.begin_use("git-commit", "Ed25519")?;
         let keys = self.keys.as_ref().ok_or("locked")?;
         let attempt = sign_ed25519_git(keys.seed.bytes(), payload.as_bytes());
@@ -352,6 +389,7 @@ impl Agent {
             AllowedSigningKey::Ed25519(ed25519_public(keys.seed.bytes()))
                 .verify_git(payload.as_bytes(), &armor)
                 .map_err(|_| "SSH verification failed")?;
+            drop(ed_step);
             let mut commit = headers;
             commit.push_str(match self.repo.object_format() {
                 ObjectFormat::Sha1 => "gpgsig ",
@@ -359,6 +397,11 @@ impl Agent {
             });
             commit.push_str(&armor.trim_end().replace('\n', "\n "));
             commit.push_str(&format!("\n\n{message}\n"));
+            #[cfg(test)]
+            if let Some(hook) = &mut self.before_step {
+                hook("ML-DSA-65");
+            }
+            let pq_step = authority.enter()?;
             self.begin_use("git-commit", "ML-DSA-65")?;
             let keys = self.keys.as_ref().ok_or("locked")?;
             let digest = mrml_git::dual_commit_binding(commit.as_bytes());
@@ -379,6 +422,8 @@ impl Agent {
                 &sig,
             )
             .map_err(|_| "ML-DSA verification failed")?;
+            let pair = keys.identifier();
+            drop(pq_step);
             let mut note = mrml_git::DUAL_NOTE_HEADER.to_vec();
             note.extend(sig);
             // Publish no branch until a caller has both verified objects.
@@ -390,7 +435,6 @@ impl Agent {
                 .repo
                 .write_object(ObjectKind::Blob, &note)
                 .map_err(|_| "proof storage failed")?;
-            let pair = keys.identifier();
             self.record_proof(reservation, id, proof, time)?;
             Ok(format!("SIGNED {id} {proof} {pair}"))
         })();
@@ -500,6 +544,11 @@ impl Agent {
             .map_err(|_| "notes ref write failed")?;
         let dest = self.root.join(".git/refs/notes/mrml-ml-dsa-65-v1");
         let wide: Vec<u16> = dest.as_os_str().encode_wide().collect();
+        #[cfg(test)]
+        if let Some(hook) = &mut self.before_step {
+            hook("publish");
+        }
+        let _publication = self.authority.enter()?;
         if !mrml_runtime::publish_git_reservation(reservation.file.as_raw_handle() as usize, &wide)
         {
             return Err("notes ref activation failed");
@@ -509,6 +558,17 @@ impl Agent {
         self.proof_notes.insert(commit, proof);
         Ok(())
     }
+    // Terminal for this broker instance, including when audit I/O fails.
+    fn retire(&mut self) -> Result<()> {
+        self.authority.close();
+        if self.retired {
+            return Ok(());
+        }
+        self.retired = true;
+        self.keys = None;
+        self.revoke(true)
+    }
+
     fn revoke(&mut self, lock: bool) -> Result<()> {
         self.generation = self
             .generation
@@ -716,6 +776,11 @@ fn run() -> Result<()> {
         .lock()
         .map_err(|_| "agent unavailable")?
         .linked_fixture = args[0] == "fixture-linked-session";
+    let authority = agent
+        .lock()
+        .map_err(|_| "agent unavailable")?
+        .authority
+        .clone();
     println!("READY locked");
     let stdin = io::stdin();
     use std::os::windows::io::AsRawHandle;
@@ -734,10 +799,8 @@ fn run() -> Result<()> {
         loop {
             let mut byte = [0u8];
             if owner.read(&mut byte).map_err(|_| "owner channel closed")? == 0 {
-                agent
-                    .lock()
-                    .map_err(|_| "agent unavailable")?
-                    .revoke(true)?;
+                authority.close();
+                agent.lock().map_err(|_| "agent unavailable")?.retire()?;
                 return if command.is_empty() {
                     Ok(())
                 } else {
@@ -812,10 +875,8 @@ fn run() -> Result<()> {
                 }
             }
             "quit" => {
-                agent
-                    .lock()
-                    .map_err(|_| "agent unavailable")?
-                    .revoke(true)?;
+                authority.close();
+                agent.lock().map_err(|_| "agent unavailable")?.retire()?;
                 break;
             }
             cmd if cmd.starts_with("grant-active ") => cmd[13..]
@@ -998,5 +1059,83 @@ mod tests {
         );
         drop(agent);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    // Pause an admitted request before a specific irreversible step. A separate
+    // observer closes its authority while the signing thread still owns Agent.
+    fn retire_in_flight(step: &'static str, format: ObjectFormat) {
+        use std::sync::{Arc, Mutex, mpsc};
+        let root = std::env::temp_dir().join(format!(
+            "mrml-retirement-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut agent =
+            Agent::create(&root, &std::env::current_exe().unwrap(), false, format).unwrap();
+        agent.add().unwrap();
+        let generation = agent.generation;
+        agent
+            .sign_granted(generation, "establish proof history")
+            .unwrap();
+        let proof = root.join(".git/refs/notes/mrml-ml-dsa-65-v1");
+        let audit = root.join(".git/agent-audit");
+        let tip = fs::read(&proof).unwrap();
+        let prior = fs::read(&audit).unwrap();
+        let authority = agent.authority.clone();
+        let (paused, reached) = mpsc::channel();
+        let (resume, proceed) = mpsc::channel();
+        agent.before_step = Some(Box::new(move |current| {
+            if current == step {
+                paused.send(()).unwrap();
+                proceed.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }));
+        let agent = Arc::new(Mutex::new(agent));
+        let worker = agent.clone();
+        let request = std::thread::spawn(move || {
+            worker.lock().unwrap().sign_granted(generation, "in flight")
+        });
+        reached.recv_timeout(Duration::from_secs(10)).unwrap();
+        authority.close();
+        resume.send(()).unwrap();
+        {
+            let mut state = agent.lock().unwrap();
+            state.retire().unwrap();
+            assert!(state.keys.is_none());
+            assert_eq!(
+                state.sign_granted(generation, "later"),
+                Err("grant revoked")
+            );
+        }
+        assert_eq!(request.join().unwrap(), Err("grant retired"));
+        assert_eq!(fs::read(&proof).unwrap(), tip);
+        assert!(!proof.with_extension("lock").exists());
+        let log = fs::read(audit).unwrap();
+        let tail = std::str::from_utf8(log.strip_prefix(prior.as_slice()).unwrap()).unwrap();
+        let mut expected = String::new();
+        for algorithm in ["Ed25519", "ML-DSA-65"] {
+            if step == algorithm {
+                break;
+            }
+            expected.push_str(&format!("git-commit {algorithm} use-start\ngit-commit {algorithm} notice-disabled-for-headless-fixture\n"));
+        }
+        if step != "Ed25519" {
+            expected.push_str("git-commit failed after key access\n");
+        }
+        expected.push_str("git-commit grants locked\n");
+        assert_eq!(tail, expected);
+        drop(agent);
+        fs::remove_dir_all(root).unwrap();
+        println!("{format:?} retirement before {step}: passed");
+    }
+    #[test]
+    fn in_flight_retirement_fences_each_step() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            for step in ["Ed25519", "ML-DSA-65", "publish"] {
+                retire_in_flight(step, format);
+            }
+        }
     }
 }
