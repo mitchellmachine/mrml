@@ -1,0 +1,925 @@
+use super::*;
+
+const MAX_FILE: usize = 8 << 20;
+const MAX_READ_BYTES: usize = 128 << 20;
+const MAX_INDEX_ENTRIES: usize = 16_384;
+const MAX_STAT_ROWS: usize = 1024;
+const MAX_EDIT_CELLS: usize = 16_000_000;
+
+#[cfg(windows)]
+fn append_detail(
+    output: &mut Text,
+    diff: FileDiff,
+    edit_budget: &mut usize,
+) -> Result<(), RepositoryError> {
+    const MAX_DETAIL_BYTES: usize = 16 << 20;
+    let detail = diff
+        .unified_bounded(edit_budget)
+        .ok_or(RepositoryError::FileTooLarge)?;
+    if output.len() + detail.len() + 1 > MAX_DETAIL_BYTES {
+        return Err(RepositoryError::FileTooLarge);
+    }
+    output.push_str(&detail);
+    output.push('\n');
+    Ok(())
+}
+
+fn literal_path(path: &str) -> Result<(), RepositoryError> {
+    validate_worktree_path(path)?;
+    if !release_porcelain::ordinary(path) {
+        return Err(RepositoryError::InvalidWorktreePath);
+    }
+    #[cfg(windows)]
+    if !path.split('/').all(linked_write::ordinary_name) {
+        return Err(RepositoryError::InvalidWorktreePath);
+    }
+    Ok(())
+}
+
+fn auto_crlf_text(bytes: &[u8]) -> bool {
+    let (mut printable, mut controls) = (0usize, 0usize);
+    for (i, byte) in bytes.iter().copied().enumerate() {
+        match byte {
+            0 => return false,
+            b'\r' if bytes.get(i + 1) != Some(&b'\n') => return false,
+            b'\r' | b'\n' => {}
+            26 if i + 1 == bytes.len() => {}
+            8 | 9 | 12 | 27 => printable += 1,
+            1..=31 | 127 => controls += 1,
+            _ => printable += 1,
+        }
+    }
+    controls <= printable >> 7
+}
+
+fn config_profile(config: &str) -> Result<(), RepositoryError> {
+    let mut section = "";
+    for raw in config.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if line.starts_with('[') {
+            section = line
+                .strip_suffix(']')
+                .ok_or(RepositoryError::UnsupportedLayout)?;
+            let family = section.split([' ', '\t', '.']).next().unwrap_or("");
+            if ["[include", "[includeIf", "[diff", "[filter"]
+                .iter()
+                .any(|name| family.eq_ignore_ascii_case(name))
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        } else if section.eq_ignore_ascii_case("[core")
+            || section.eq_ignore_ascii_case("[extensions")
+        {
+            let (key, _) = line
+                .split_once('=')
+                .ok_or(RepositoryError::UnsupportedLayout)?;
+            if ![
+                "filemode",
+                "ignorecase",
+                "symlinks",
+                "logallrefupdates",
+                "bare",
+                "autocrlf",
+                "repositoryformatversion",
+                "objectformat",
+                "quotepath",
+            ]
+            .iter()
+            .any(|name| key.trim().eq_ignore_ascii_case(name))
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct StatDirectory {
+    #[cfg(windows)]
+    path: Text,
+    #[cfg(target_os = "linux")]
+    root: DirectoryCapability,
+}
+
+impl StatDirectory {
+    fn open(path: &str) -> Result<Self, RepositoryError> {
+        Ok(Self {
+            #[cfg(windows)]
+            path: Text::from(path),
+            #[cfg(target_os = "linux")]
+            root: DirectoryCapability::open_root(path)?,
+        })
+    }
+
+    fn try_open_regular(&self, relative: &str) -> Result<Option<File>, RepositoryError> {
+        validate_worktree_path(relative)?;
+        #[cfg(windows)]
+        let file = File::try_open_regular(&join_path(&self.path, relative))?;
+        #[cfg(target_os = "linux")]
+        let file = self.root.try_open_regular(relative)?;
+        Ok(file)
+    }
+
+    fn read_optional(
+        &self,
+        relative: &str,
+        limit: usize,
+    ) -> Result<Option<Vector<u8>>, RepositoryError> {
+        self.try_open_regular(relative)?
+            .map(|file| read_open_file_bounded(file, limit))
+            .transpose()
+    }
+
+    fn read_required(&self, relative: &str, limit: usize) -> Result<Vector<u8>, RepositoryError> {
+        validate_worktree_path(relative)?;
+        #[cfg(windows)]
+        let file = File::open_regular(&join_path(&self.path, relative))?;
+        #[cfg(target_os = "linux")]
+        let file = self
+            .root
+            .try_open_regular(relative)?
+            .ok_or(FileError::OpenFailed)?;
+        read_open_file_bounded(file, limit)
+    }
+}
+
+fn stat_path_selected(
+    path: &str,
+    selected: &[Text],
+    ignore_case: bool,
+) -> Result<bool, RepositoryError> {
+    if selected.is_empty()
+        || selected.iter().any(|spec| {
+            spec.is_empty()
+                || path == spec.as_str()
+                || path
+                    .strip_prefix(spec.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    {
+        return Ok(true);
+    }
+    if ignore_case
+        && selected.iter().any(|spec| {
+            path.get(..spec.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(spec))
+                && path
+                    .get(spec.len()..)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    {
+        return Err(RepositoryError::UnsupportedLayout);
+    }
+    Ok(false)
+}
+
+impl Repository {
+    fn stat_selection(&self, start: &str, paths: &[Text]) -> Result<Vector<Text>, RepositoryError> {
+        let cwd = canonical_path(start)?;
+        let prefix = if cwd == self.worktree {
+            Text::new()
+        } else {
+            let suffix = cwd
+                .strip_prefix(self.worktree.as_str())
+                .and_then(|rest| rest.strip_prefix(['/', '\\']))
+                .ok_or(RepositoryError::InvalidWorktreePath)?;
+            let prefix = Text::from(suffix).replace("\\", "/");
+            literal_path(&prefix)?;
+            prefix
+        };
+        let mut selected = Vector::new();
+        if paths.len() > 64 {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        for path in paths {
+            let path = path.strip_suffix('/').unwrap_or(path);
+            if path == "." {
+                selected.push(prefix.clone());
+                continue;
+            }
+            literal_path(path)?;
+            selected.push(if prefix.is_empty() {
+                Text::from(path)
+            } else {
+                mrml_runtime::mrml_format!("{prefix}/{path}")
+            });
+        }
+        Ok(selected)
+    }
+
+    fn stat_profile(&self, common: &StatDirectory) -> Result<(), RepositoryError> {
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_ATTR_SOURCE",
+        ] {
+            if mrml_runtime::environment_variable(name).is_some() {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        config_profile(&read_file_text_bounded(
+            &join_path(&self.git_dir, "config"),
+            1 << 20,
+        )?)?;
+        if let Some(path) = global_git_config_path()
+            && path_is_file(&path)
+        {
+            config_profile(&read_file_text_bounded(&path, 1 << 20)?)?;
+        }
+        if common.try_open_regular("info/attributes")?.is_some() {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        if !matches!(
+            self.config_value("core", "bare")?.as_deref(),
+            Some("false") | None
+        ) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(())
+    }
+
+    fn parse_stat_index(&self, bytes: &[u8]) -> Result<Index, RepositoryError> {
+        let index = Index::parse_for_update(bytes, self.object_format, true)?;
+        if index.entries.len() > MAX_INDEX_ENTRIES {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        if index
+            .entries
+            .windows(2)
+            .any(|pair| pair[0].path.as_bytes() >= pair[1].path.as_bytes())
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(index)
+    }
+
+    fn stat_attributes(
+        &self,
+        index: &Index,
+        attrs: Option<&[u8]>,
+    ) -> Result<Vector<Text>, RepositoryError> {
+        let fallback;
+        let attr_bytes = match (attrs, index.entry(".gitattributes")) {
+            (Some(data), _) => data,
+            (None, Some(entry)) if entry.stage == 0 && entry.mode == 0o100644 => {
+                fallback = self.read_blob(entry.id)?;
+                if fallback.len() > 65536 {
+                    return Err(RepositoryError::FileTooLarge);
+                }
+                &fallback[..]
+            }
+            (None, Some(_)) => return Err(RepositoryError::UnsupportedLayout),
+            _ => &[],
+        };
+        Ok(release_porcelain::release_attributes(attr_bytes)?
+            .into_iter()
+            .map(Text::from)
+            .collect())
+    }
+
+    fn stat_ignore_case(&self) -> Result<bool, RepositoryError> {
+        match self.config_value("core", "ignorecase")?.as_deref() {
+            Some("true") => Ok(true),
+            Some("false") | None => Ok(false),
+            _ => Err(RepositoryError::UnsupportedLayout),
+        }
+    }
+
+    fn check_stat_attribute_directories(
+        &self,
+        index: &Index,
+        path: &str,
+        checked_attributes: &mut Vector<Text>,
+    ) -> Result<(), RepositoryError> {
+        for (at, _) in path.match_indices('/') {
+            let name = mrml_runtime::mrml_format!("{}/.gitattributes", &path[..at]);
+            if checked_attributes.contains(&name) {
+                continue;
+            }
+            if index.entry(&name).is_some()
+                || self.read_tracked_worktree_file(&name, 65536)?.is_some()
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            checked_attributes.push(name);
+        }
+        Ok(())
+    }
+
+    pub fn staged_diff_stat_at(start: &str, paths: &[Text]) -> Result<Text, RepositoryError> {
+        let mut rows = Vector::new();
+        let mut edit_budget = MAX_EDIT_CELLS;
+        Self::scan_staged_diff(start, paths, |diff, _, _| {
+            rows.push(
+                crate::diff::StatRow::new(
+                    &diff.path,
+                    diff.old.as_deref().unwrap_or(&[]),
+                    diff.new.as_deref(),
+                    &mut edit_budget,
+                )
+                .ok_or(RepositoryError::FileTooLarge)?,
+            );
+            Ok(())
+        })?;
+        crate::diff::render_stat(&rows).ok_or(RepositoryError::FileTooLarge)
+    }
+
+    #[cfg(windows)]
+    pub fn staged_diff_detail_at(start: &str, paths: &[Text]) -> Result<Text, RepositoryError> {
+        let mut output = Text::new();
+        let mut edit_budget = MAX_EDIT_CELLS;
+        Self::scan_staged_diff(start, paths, |diff, old_mode, new_mode| {
+            // Detail encodes additions and deletions as 100644 and omits mode transitions.
+            if old_mode.unwrap_or(0o100644) != new_mode.unwrap_or(0o100644) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            append_detail(&mut output, diff, &mut edit_budget)
+        })?;
+        Ok(output)
+    }
+
+    fn scan_staged_diff(
+        start: &str,
+        paths: &[Text],
+        mut on_change: impl FnMut(FileDiff, Option<u32>, Option<u32>) -> Result<(), RepositoryError>,
+    ) -> Result<(), RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let selected = repo.stat_selection(start, paths)?;
+        let common = StatDirectory::open(&repo.git_dir)?;
+        let admin = StatDirectory::open(repo.worktree_admin())?;
+        repo.stat_profile(&common)?;
+        let ignore_case = repo.stat_ignore_case()?;
+        let head = repo.stat_head(&common, &admin)?;
+        let index_image = admin.read_optional("index", MAX_INDEX_BYTES)?;
+        let index = match &index_image {
+            Some(bytes) => repo.parse_stat_index(bytes)?,
+            None => Index::empty_with_format(repo.object_format),
+        };
+        let attrs = repo.read_tracked_worktree_file(".gitattributes", 65536)?;
+        repo.stat_attributes(&index, attrs.as_deref())?;
+
+        let mut base = Vector::new();
+        let mut tree_budget = MAX_INDEX_ENTRIES;
+        let mut read_budget = MAX_READ_BYTES;
+        if let Some(id) = head.1 {
+            repo.stat_tree(
+                repo.read_commit(id)?.tree,
+                "",
+                0,
+                &mut tree_budget,
+                &mut read_budget,
+                &mut base,
+            )?;
+        }
+        base.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+
+        let mut paths: Vector<_> = base
+            .iter()
+            .chain(index.entries.iter())
+            .map(|entry| &entry.path)
+            .collect();
+        paths.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        let mut previous = "";
+        let mut remaining_rows = MAX_STAT_ROWS;
+        let mut saw_add = false;
+        let mut saw_delete = false;
+        let mut checked_attributes = Vector::new();
+        for path in paths {
+            let path = path.as_str();
+            if path == previous {
+                continue;
+            }
+            previous = path;
+            if !stat_path_selected(path, &selected, ignore_case)? {
+                continue;
+            }
+            literal_path(path)?;
+            repo.check_stat_attribute_directories(&index, path, &mut checked_attributes)?;
+            let find = |entries: &[IndexEntry]| {
+                entries
+                    .binary_search_by(|entry| entry.path.as_str().cmp(path))
+                    .ok()
+            };
+            let old = find(&base).map(|at| &base[at]);
+            let new = find(&index.entries).map(|at| &index.entries[at]);
+            if let Some(entry) = new
+                && (entry.stage != 0 || !matches!(entry.mode, 0o100644 | 0o100755))
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            if matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode) {
+                continue;
+            }
+            saw_add |= old.is_none();
+            saw_delete |= new.is_none();
+            if saw_add && saw_delete {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            remaining_rows = remaining_rows
+                .checked_sub(1)
+                .ok_or(RepositoryError::FileTooLarge)?;
+            let mut read_blob = |entry: &IndexEntry| repo.read_diff_blob(entry, &mut read_budget);
+            on_change(
+                FileDiff {
+                    path: Text::from(path),
+                    old: old.map(&mut read_blob).transpose()?,
+                    new: new.map(&mut read_blob).transpose()?,
+                },
+                old.map(|entry| entry.mode),
+                new.map(|entry| entry.mode),
+            )?;
+        }
+        if repo.stat_head(&common, &admin)? != head
+            || admin.read_optional("index", MAX_INDEX_BYTES)? != index_image
+            || repo.read_tracked_worktree_file(".gitattributes", 65536)? != attrs
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(())
+    }
+
+    fn read_diff_blob(
+        &self,
+        entry: &IndexEntry,
+        read_budget: &mut usize,
+    ) -> Result<Vector<u8>, RepositoryError> {
+        let bytes = self.read_blob(entry.id)?;
+        if bytes.len() > MAX_FILE {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        *read_budget = read_budget
+            .checked_sub(bytes.len())
+            .ok_or(RepositoryError::FileTooLarge)?;
+        Ok(bytes)
+    }
+
+    fn stat_head(
+        &self,
+        common: &StatDirectory,
+        admin: &StatDirectory,
+    ) -> Result<(Vector<u8>, Option<ObjectId>), RepositoryError> {
+        let image = admin.read_required("HEAD", 4096)?;
+        let value = core::str::from_utf8(&image)
+            .map_err(|_| RepositoryError::InvalidHead)?
+            .trim_end_matches(['\r', '\n']);
+        let id = if let Some(reference) = value.strip_prefix("ref: ") {
+            if !reference.starts_with("refs/heads/") {
+                return Err(RepositoryError::InvalidHead);
+            }
+            validate_reference(reference)?;
+            match common.read_optional(reference, 4096)? {
+                Some(bytes) => {
+                    let value = core::str::from_utf8(&bytes)
+                        .map_err(|_| RepositoryError::InvalidReference)?;
+                    Some(
+                        ObjectId::parse_for(
+                            self.object_format,
+                            value.trim_end_matches(['\r', '\n']),
+                        )
+                        .ok_or(RepositoryError::InvalidReference)?,
+                    )
+                }
+                None => match common.read_optional("packed-refs", MAX_PACKED_REFS_BYTES)? {
+                    Some(bytes) => {
+                        let text = core::str::from_utf8(&bytes)
+                            .map_err(|_| RepositoryError::InvalidReference)?;
+                        self.parse_packed_reference_records(text)?
+                            .into_iter()
+                            .find(|(name, _, _)| name == reference)
+                            .map(|(_, id, _)| id)
+                    }
+                    None => None,
+                },
+            }
+        } else {
+            Some(
+                ObjectId::parse_for(self.object_format, value)
+                    .ok_or(RepositoryError::InvalidHead)?,
+            )
+        };
+        Ok((image, id))
+    }
+
+    fn stat_tree(
+        &self,
+        id: ObjectId,
+        prefix: &str,
+        depth: usize,
+        tree_budget: &mut usize,
+        read_budget: &mut usize,
+        out: &mut Vector<IndexEntry>,
+    ) -> Result<(), RepositoryError> {
+        if depth > MAX_DEPTH {
+            return Err(RepositoryError::TooDeep);
+        }
+        let object = self.read_object(id)?;
+        if object.kind != ObjectKind::Tree {
+            return Err(RepositoryError::InvalidReference);
+        }
+        *read_budget = read_budget
+            .checked_sub(object.contents.len())
+            .ok_or(RepositoryError::FileTooLarge)?;
+        let mut entries = parse_tree_with_format(&object.contents, self.object_format)?;
+        *tree_budget = tree_budget
+            .checked_sub(entries.len())
+            .ok_or(RepositoryError::FileTooLarge)?;
+        entries.sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        if entries.windows(2).any(|pair| pair[0].name == pair[1].name) {
+            return Err(RepositoryError::InvalidReference);
+        }
+        for entry in entries {
+            let path = if prefix.is_empty() {
+                entry.name
+            } else {
+                mrml_runtime::mrml_format!("{prefix}/{}", entry.name)
+            };
+            literal_path(&path)?;
+            match entry.mode {
+                0o40000 => {
+                    self.stat_tree(entry.id, &path, depth + 1, tree_budget, read_budget, out)?
+                }
+                0o100644 | 0o100755 => out.push(IndexEntry {
+                    path,
+                    id: entry.id,
+                    mode: entry.mode,
+                    size: 0,
+                    stage: 0,
+                }),
+                _ => return Err(RepositoryError::UnsupportedFileType),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn worktree_diff_stat_at(start: &str, paths: &[Text]) -> Result<Text, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let mut rows = Vector::new();
+        let mut edit_budget = MAX_EDIT_CELLS;
+        Self::scan_worktree_diff(&repo, start, paths, false, |diff, _, _| {
+            rows.push(
+                crate::diff::StatRow::new(
+                    &diff.path,
+                    diff.old.as_deref().unwrap_or(&[]),
+                    diff.new.as_deref(),
+                    &mut edit_budget,
+                )
+                .ok_or(RepositoryError::FileTooLarge)?,
+            );
+            Ok(())
+        })?;
+        crate::diff::render_stat(&rows).ok_or(RepositoryError::FileTooLarge)
+    }
+
+    #[cfg(windows)]
+    pub fn linked_worktree_diff_at(
+        start: &str,
+        paths: &[Text],
+        against_head: bool,
+    ) -> Result<Text, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        if repo.linked_admin.is_none() {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+
+        let mut output = Text::new();
+        let mut edit_budget = MAX_EDIT_CELLS;
+        Self::scan_worktree_diff(
+            &repo,
+            start,
+            paths,
+            against_head,
+            |diff, old_mode, new_mode| {
+                // Detail encodes additions and deletions as 100644 and omits mode transitions.
+                if old_mode.unwrap_or(0o100644) != new_mode.unwrap_or(0o100644) {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                append_detail(&mut output, diff, &mut edit_budget)
+            },
+        )?;
+        Ok(output)
+    }
+
+    fn scan_worktree_diff(
+        repo: &Self,
+        start: &str,
+        paths: &[Text],
+        against_head: bool,
+        mut on_change: impl FnMut(FileDiff, Option<u32>, Option<u32>) -> Result<(), RepositoryError>,
+    ) -> Result<(), RepositoryError> {
+        let selected = repo.stat_selection(start, paths)?;
+        let common = StatDirectory::open(&repo.git_dir)?;
+        let admin = StatDirectory::open(repo.worktree_admin())?;
+        repo.stat_profile(&common)?;
+        let filemode = match repo.config_value("core", "filemode")?.as_deref() {
+            Some("false") => false,
+            Some("true") if !cfg!(windows) => true,
+            None => !cfg!(windows),
+            _ => return Err(RepositoryError::UnsupportedLayout),
+        };
+        let auto_crlf = match repo.config_value("core", "autocrlf")?.as_deref() {
+            None => cfg!(windows),
+            Some("false") => false,
+            Some("true" | "input") => true,
+            _ => return Err(RepositoryError::UnsupportedLayout),
+        };
+        let index_image = admin.read_required("index", MAX_INDEX_BYTES)?;
+        let index = repo.parse_stat_index(&index_image)?;
+        let attrs = repo.read_tracked_worktree_file(".gitattributes", 65536)?;
+        let rules = repo.stat_attributes(&index, attrs.as_deref())?;
+        let ignore_case = repo.stat_ignore_case()?;
+        let mut remaining_rows = MAX_STAT_ROWS;
+        let mut read_budget = MAX_READ_BYTES;
+        let mut checked_attributes = Vector::new();
+        let head = against_head
+            .then(|| repo.stat_head(&common, &admin))
+            .transpose()?;
+        let mut base = Vector::new();
+        if let Some((_, id)) = &head {
+            let id = id.ok_or(RepositoryError::InvalidHead)?;
+            let mut tree_budget = MAX_INDEX_ENTRIES;
+            repo.stat_tree(
+                repo.read_commit(id)?.tree,
+                "",
+                0,
+                &mut tree_budget,
+                &mut read_budget,
+                &mut base,
+            )?;
+            base.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        }
+        let mut pairs: Vector<_> = index
+            .entries
+            .iter()
+            .map(|entry| {
+                let old = if against_head {
+                    base.binary_search_by(|old| old.path.cmp(&entry.path))
+                        .ok()
+                        .map(|at| &base[at])
+                } else {
+                    Some(entry)
+                };
+                (&entry.path, old, Some(entry))
+            })
+            .collect();
+        if against_head {
+            pairs.extend(base.iter().filter_map(|entry| {
+                index
+                    .entries
+                    .binary_search_by(|new| new.path.cmp(&entry.path))
+                    .is_err()
+                    .then_some((&entry.path, Some(entry), None))
+            }));
+            pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        }
+        let mut saw_add = false;
+        let mut saw_delete = false;
+        for (name, old_entry, indexed) in pairs {
+            let path = name.as_str();
+            if !stat_path_selected(path, &selected, ignore_case)? {
+                continue;
+            }
+            literal_path(path)?;
+            if indexed
+                .is_some_and(|entry| entry.stage != 0 || !matches!(entry.mode, 0o100644 | 0o100755))
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            repo.check_stat_attribute_directories(&index, path, &mut checked_attributes)?;
+            // A path removed from the index is deleted even if an untracked copy exists.
+            let live = if indexed.is_some() {
+                repo.read_tracked_worktree_file(path, MAX_FILE)?
+            } else {
+                None
+            };
+            read_budget = read_budget
+                .checked_sub(live.as_ref().map_or(0, |bytes| bytes.len()))
+                .ok_or(RepositoryError::FileTooLarge)?;
+            #[cfg(target_os = "linux")]
+            let mode_changed = if filemode && live.is_some() {
+                let file = DirectoryCapability::open_root(&repo.worktree)?.open_regular(path)?;
+                (file.metadata()?.mode & 0o100 != 0)
+                    != indexed.is_some_and(|entry| entry.mode == 0o100755)
+            } else {
+                false
+            };
+            #[cfg(windows)]
+            let mode_changed = {
+                let _ = filemode;
+                false
+            };
+            let forced_text = rules
+                .iter()
+                .any(|rule| release_porcelain::text_lf_rule(rule, path));
+            if ignore_case
+                && forced_text
+                    != rules.iter().any(|rule| {
+                        release_porcelain::text_lf_rule(rule, &name.to_ascii_lowercase())
+                    })
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            let cleaned = live.as_deref().and_then(|bytes| {
+                if bytes.windows(2).any(|pair| pair == b"\r\n")
+                    && (forced_text || (auto_crlf && auto_crlf_text(bytes)))
+                {
+                    Some(clean_worktree_bytes(bytes, true))
+                } else {
+                    None
+                }
+            });
+            let old_mode = old_entry.map(|entry| entry.mode);
+            let new_mode = indexed.filter(|_| live.is_some()).map(|entry| {
+                if mode_changed {
+                    entry.mode ^ 0o111
+                } else {
+                    entry.mode
+                }
+            });
+            let matches_old = |bytes: &Vector<u8>| {
+                old_entry.is_some_and(|entry| {
+                    ObjectId::blob_with_format(repo.object_format, bytes) == entry.id
+                })
+            };
+            let read_blob =
+                |entry: &IndexEntry, budget: &mut usize| repo.read_diff_blob(entry, budget);
+            let new = if cleaned.is_some()
+                && (forced_text
+                    || !read_blob(
+                        indexed.ok_or(RepositoryError::UnsupportedLayout)?,
+                        &mut read_budget,
+                    )?
+                    .windows(2)
+                    .any(|pair| pair == b"\r\n"))
+            {
+                cleaned
+            } else {
+                live
+            };
+            if old_mode == new_mode && (new.as_ref().is_some_and(matches_old) || new.is_none()) {
+                continue;
+            }
+            if against_head {
+                saw_add |= old_entry.is_none();
+                saw_delete |= new.is_none();
+                if saw_add && saw_delete {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+            }
+            remaining_rows = remaining_rows
+                .checked_sub(1)
+                .ok_or(RepositoryError::FileTooLarge)?;
+            let old = old_entry
+                .map(|entry| read_blob(entry, &mut read_budget))
+                .transpose()?;
+            on_change(
+                FileDiff {
+                    path: Text::from(path),
+                    old,
+                    new,
+                },
+                old_mode,
+                new_mode,
+            )?;
+        }
+        if (against_head && Some(repo.stat_head(&common, &admin)?) != head)
+            || repo.read_tracked_worktree_file(".gitattributes", 65536)? != attrs
+            || admin.read_required("index", MAX_INDEX_BYTES)? != index_image
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use self::std::fs;
+
+    #[test]
+    fn diff_metadata_absence_and_invalid_paths_are_distinct() {
+        let base = join_path(
+            &mrml_runtime::temporary_directory(),
+            &mrml_runtime::mrml_format!("mrml-diff-metadata-{}", mrml_runtime::process_id()),
+        );
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let suffix = if format == ObjectFormat::Sha1 {
+                "sha1"
+            } else {
+                "sha256"
+            };
+            let path = join_path(&base, suffix);
+            let repo = Repository::init_with_format(&path, format).unwrap();
+            let metadata = StatDirectory::open(&repo.git_dir).unwrap();
+            assert!(
+                metadata
+                    .read_optional("index", MAX_INDEX_BYTES)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(metadata.read_optional("../outside", 32).is_err());
+            create_dir_all(&join_path(&repo.git_dir, "not-a-file")).unwrap();
+            assert!(metadata.read_optional("not-a-file", 32).is_err());
+            assert!(
+                Repository::staged_diff_stat_at(&path, &[])
+                    .unwrap()
+                    .is_empty()
+            );
+
+            write_file(&join_path(&path, "tracked"), b"base\n").unwrap();
+            let paths = Vector::from([Text::from("tracked")]);
+            repo.stage(&paths).unwrap();
+            let base_commit = repo
+                .commit("base", "Fixture", "fixture@example.invalid", 1)
+                .unwrap();
+            write_file(&join_path(&path, "tracked"), b"staged\n").unwrap();
+            repo.stage(&paths).unwrap();
+            let expected = Repository::staged_diff_stat_at(&path, &[]).unwrap();
+            assert!(expected.contains("1 insertion(+)") && expected.contains("1 deletion(-)"));
+
+            let head = metadata.read_required("HEAD", 4096).unwrap();
+            let branch = core::str::from_utf8(&head)
+                .unwrap()
+                .trim_end()
+                .strip_prefix("ref: ")
+                .unwrap();
+            write_file(
+                &join_path(&repo.git_dir, "packed-refs"),
+                mrml_runtime::mrml_format!("{base_commit} {branch}\n").as_bytes(),
+            )
+            .unwrap();
+            fs::remove_file(join_path(&repo.git_dir, branch).as_str()).unwrap();
+            assert_eq!(
+                Repository::staged_diff_stat_at(&path, &[]).unwrap(),
+                expected
+            );
+
+            #[cfg(target_os = "linux")]
+            {
+                use self::std::os::unix::fs::PermissionsExt;
+                let index_path = join_path(repo.worktree_admin(), "index");
+                let linked = join_path(&base, &mrml_runtime::mrml_format!("{suffix}-linked"));
+                let private = join_path(&repo.git_dir, "worktrees/diff");
+                create_dir_all(&private).unwrap();
+                create_dir_all(&linked).unwrap();
+                let marker = join_path(&linked, ".git");
+                write_file(
+                    &marker,
+                    mrml_runtime::mrml_format!("gitdir: {private}\n").as_bytes(),
+                )
+                .unwrap();
+                write_file(&join_path(&private, "gitdir"), marker.as_bytes()).unwrap();
+                write_file(&join_path(&private, "commondir"), b"../..\n").unwrap();
+                write_file(&join_path(&private, "HEAD"), &head).unwrap();
+                let linked_index = join_path(&private, "index");
+                fs::copy(index_path.as_str(), linked_index.as_str()).unwrap();
+                write_file(&join_path(&linked, "tracked"), b"staged\n").unwrap();
+                write_file(&join_path(&path, "tracked"), b"primary\nonly\n").unwrap();
+                repo.stage(&paths).unwrap();
+                assert_ne!(
+                    Repository::staged_diff_stat_at(&path, &[]).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    Repository::staged_diff_stat_at(&linked, &[]).unwrap(),
+                    expected
+                );
+                assert!(
+                    Repository::worktree_diff_stat_at(&linked, &[])
+                        .unwrap()
+                        .is_empty()
+                );
+                write_file(&join_path(&linked, "tracked"), b"linked working\n").unwrap();
+                assert_eq!(
+                    Repository::worktree_diff_stat_at(&linked, &[]).unwrap(),
+                    expected
+                );
+
+                let index_path = linked_index;
+                let permission = fs::metadata(index_path.as_str()).unwrap().permissions();
+                fs::set_permissions(index_path.as_str(), fs::Permissions::from_mode(0)).unwrap();
+                let ambient = fs::File::open(index_path.as_str());
+                let result = Repository::staged_diff_stat_at(&linked, &[]);
+                fs::set_permissions(index_path.as_str(), permission).unwrap();
+                // Privileged test runners can still read mode 000. The non-root fixture must
+                // observe EACCES and an error, rather than the result for an absent index.
+                if let Err(error) = ambient {
+                    assert_eq!(error.kind(), self::std::io::ErrorKind::PermissionDenied);
+                    assert!(result.is_err());
+                    self::std::println!("{suffix}: unreadable index refused");
+                } else {
+                    assert_eq!(result.unwrap(), expected);
+                }
+            }
+        }
+        mrml_runtime::remove_dir_all(&base).unwrap();
+    }
+}

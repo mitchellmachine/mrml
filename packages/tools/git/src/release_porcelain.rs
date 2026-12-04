@@ -1,11 +1,11 @@
 use super::*;
 
-fn ordinary(path: &str) -> bool {
+pub(super) fn ordinary(path: &str) -> bool {
     !path.is_empty() && path.bytes().all(|b| b.is_ascii_alphanumeric() || b" ._-/".contains(&b))
         && path.split('/').all(|s| !matches!(s, "" | "." | "..") && !s.eq_ignore_ascii_case(".git"))
 }
 
-fn text_lf_rule(pattern: &str, path: &str) -> bool {
+pub(super) fn text_lf_rule(pattern: &str, path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     match pattern {
         "mrml.toml" | "**/mrml.toml" => name == "mrml.toml",
@@ -15,7 +15,7 @@ fn text_lf_rule(pattern: &str, path: &str) -> bool {
     }
 }
 
-fn release_attributes(bytes: &[u8]) -> Result<Vector<&str>, RepositoryError> {
+pub(super) fn release_attributes(bytes: &[u8]) -> Result<Vector<&str>, RepositoryError> {
     let text = core::str::from_utf8(bytes).map_err(|_| RepositoryError::UnsupportedLayout)?;
     let mut rules = Vector::new();
     for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
