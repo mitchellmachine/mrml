@@ -53,13 +53,15 @@ fn matches_lf_rule(pattern: &str, path: &str) -> bool {
     pattern.eq_ignore_ascii_case(if pattern.contains('/') { path } else { name })
 }
 
-struct Tar {
+struct Tar<'a> {
+    members: &'a [Text],
+    matched: Vector<bool>,
     rules: Vector<Text>,
     bytes: Vector<u8>,
     time: u64,
 }
 
-impl Tar {
+impl Tar<'_> {
     fn entry(
         &mut self,
         path: &str,
@@ -141,6 +143,19 @@ impl Tar {
                 return Err(RepositoryError::InvalidWorktreePath);
             }
             let path = f!("{prefix}{name}");
+            let relative = path.split_once('/').ok_or(RepositoryError::InvalidWorktreePath)?.1;
+            let mut selected = self.members.is_empty();
+            for (i, member) in self.members.iter().enumerate() {
+                let member = member.as_str();
+                if member == relative {
+                    self.matched[i] = true;
+                    selected = true;
+                } else if relative.strip_prefix(member).is_some_and(|rest| rest.starts_with('/'))
+                    || (e.mode == 0o40000 && member.strip_prefix(relative).is_some_and(|rest| rest.starts_with('/'))) {
+                    selected = true;
+                }
+            }
+            if !selected { continue; }
             match e.mode {
                 0o40000 => {
                     let directory = f!("{path}/");
@@ -152,10 +167,6 @@ impl Tar {
                     if blob.kind != ObjectKind::Blob {
                         return Err(RepositoryError::InvalidReference);
                     }
-                    let relative = path
-                        .split_once('/')
-                        .ok_or(RepositoryError::InvalidWorktreePath)?
-                        .1;
                     if self
                         .rules
                         .iter()
@@ -183,11 +194,16 @@ impl Repository {
         start: &str,
         prefix: &str,
         exact: &str,
+        members: &[Text],
     ) -> Result<Vector<u8>, RepositoryError> {
         let repo = Self::discover_layout(start, true)?;
         let id = ObjectId::parse_for(repo.object_format, exact)
             .ok_or(RepositoryError::InvalidReference)?;
-        if prefix != f!("mrml-{id}/").as_str() || canonical_path(start)? != repo.worktree {
+        let expected = if members.is_empty() { f!("mrml-{id}/") } else { f!("mrml-acme-{id}/") };
+        if prefix != expected.as_str() || canonical_path(start)? != repo.worktree || members.len() > 512
+            || members.iter().any(|member| member.len() > 4096 || member.starts_with('-')
+                || member.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || !member.bytes().all(|b| b.is_ascii_alphanumeric() || b" /._-".contains(&b))) {
             return Err(RepositoryError::InvalidWorktreePath);
         }
         for entry in read_directory(&repo.git_dir)? {
@@ -226,6 +242,8 @@ impl Repository {
             .and_then(|s| s.parse().ok())
             .ok_or(RepositoryError::InvalidReference)?;
         let mut tar = Tar {
+            members,
+            matched: members.iter().map(|_| false).collect(),
             rules: Vector::new(),
             bytes: Vector::new(),
             time,
@@ -234,6 +252,7 @@ impl Repository {
         tar.entry("pax_global_header", 0o666, b'g', record.as_bytes())?;
         tar.entry(prefix, 0o775, b'5', &[])?;
         tar.tree(&repo, c.tree, prefix, 0)?;
+        if tar.matched.iter().any(|found| !found) { return Err(RepositoryError::InvalidWorktreePath); }
         let end = tar.bytes.len() + 1024;
         tar.bytes
             .try_resize(end, 0)

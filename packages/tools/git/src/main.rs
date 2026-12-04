@@ -2758,18 +2758,33 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "ls-files" => eol::list(native_repository(repository)?, tail),
-        "archive" if tail.len() == 3 && tail[0] == "--format=tar" => {
+        "archive" if tail.len() >= 3 && tail[0] == "--format=tar" => {
             let prefix = tail[1].strip_prefix("--prefix=").ok_or_else(|| anyhow!("expected review archive prefix"))?;
-            let bytes = Repository::review_tar_at(repository.unwrap_or("."), prefix, &tail[2])
+            let bytes = Repository::review_tar_at(repository.unwrap_or("."), prefix, &tail[2], &tail[3..])
                 .map_err(|e| anyhow!("review tar refused: {}", e))?;
             if !mrml_runtime::write_stdout_bytes(&bytes) { return Err(anyhow!("archive output incomplete")); }
             Ok(())
         }
-        "ls-tree" if tail.len() == 3 && tail[0] == "-r" && tail[1] == "--name-only" => {
-            checked_positionals(&tail[2..])?;
+        "ls-tree" if tail.len() >= 3 && tail[0] == "-r" && tail[1] == "--name-only" => {
+            checked_positionals(&tail[2..3])?;
+            let paths = match &tail[3..] {
+                [] => &tail[3..],
+                [sep, paths @ ..] if sep.as_str() == "--" => paths,
+                _ => return Err(anyhow!("expected -- before review paths")),
+            };
+            if paths.len() > 128 || paths.iter().any(|path| path.len() > 4096
+                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b" /._-".contains(&b))) {
+                return Err(anyhow!("expected bounded literal review paths"));
+            }
             let names = Repository::review_tree_names_at(repository.unwrap_or("."), &tail[2])
                 .map_err(|error| anyhow!("{}", error))?;
-            mrml_runtime::write_stdout(format_args!("{}", names)).map_err(|error| anyhow!("{}", error))?;
+            for name in names.lines() {
+                if paths.is_empty() || paths.iter().any(|path| name == path.as_str()
+                    || name.strip_prefix(path.as_str()).is_some_and(|suffix| suffix.starts_with('/'))) {
+                    mrml_runtime::write_stdout(format_args!("{}\n", name)).map_err(|error| anyhow!("{}", error))?;
+                }
+            }
             Ok(())
         }
         "ls-tree" if tail.len() == 1 => {
