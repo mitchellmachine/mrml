@@ -46,7 +46,7 @@ pub struct ReservedServiceGuest<'a> {
     prepared: mrml_kernel::PreparedMicrovmGuestRam,
 }
 
-impl ReservedServiceGuest<'_> {
+impl<'a> ReservedServiceGuest<'a> {
     pub const fn image(&self) -> &ReservedServiceImage<'_> {
         &self.image
     }
@@ -62,6 +62,42 @@ impl ReservedServiceGuest<'_> {
         let pages = (self.image.image().len() as u64).div_ceil(PAGE_SIZE);
         self.prepared.consume_phase(pages)?;
         Ok(pages as usize)
+    }
+
+    /// Close the entire native workload charge before registering its image.
+    /// The staged image keeps the result inside the installed owner's loan.
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    pub fn into_stopped_image(mut self) -> Result<StoppedServiceImage<'a>, MicrovmGuestRamError> {
+        self.claim_image_pages()?;
+        Ok(StoppedServiceImage {
+            ram: self.prepared.complete()?,
+            image: self.image,
+            vcpu: self.vcpu,
+        })
+    }
+}
+
+/// A fully spent native image reservation. It exposes no further allocation phase.
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+pub struct StoppedServiceImage<'a> {
+    ram: mrml_kernel::ActiveMicrovmGuestRam,
+    image: ReservedServiceImage<'a>,
+    vcpu: VcpuReservationId,
+}
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+impl StoppedServiceImage<'_> {
+    pub const fn ram(&self) -> MemoryObjectId {
+        self.ram.object()
+    }
+    pub const fn pages(&self) -> u64 {
+        self.ram.pages()
+    }
+    pub const fn image(&self) -> &ReservedServiceImage<'_> {
+        &self.image
+    }
+    pub const fn vcpu(&self) -> VcpuReservationId {
+        self.vcpu
     }
 }
 
@@ -389,6 +425,41 @@ impl<
                     .expect("unmapped ledger object with retained control");
             }
         }
+    }
+}
+
+// Transfer the same cleanup records used by GuestCharges, only after both
+// image, RAM and CPU identities have been obtained from the issuing ledgers.
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+pub(super) struct WorkloadWithdrawal {
+    objects: [Option<(MemoryObjectId, Capability)>; 2],
+    slots: [Option<VcpuReservationId>; 2],
+}
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+impl WorkloadWithdrawal {
+    pub(super) fn reserve<const P: usize, const O: usize, const M: usize, const C: usize,
+        const B: usize, const V: usize, const CPU: usize>(
+        images: [ReservedServiceImage<'_>; 2], pool: &mut ServicePairPool<'_, P, O, M, C>,
+        cpu: &mut ServiceGuestCpuBudget<'_, B, V>, issuer: &CapabilitySpace<CPU>,
+    ) -> Result<(Self, [crate::stopped_fixture::StoppedRegistrationIds; 2]), ServiceGuestPairError> {
+        let mut charges = GuestCharges { issuer, pool, cpu, objects: [None; 2], slots: [None; 2] };
+        let [ping, pong] = images;
+        let first = charges.reserve(0, ping)?.into_stopped_image().map_err(ServiceGuestPairError::Ram)?;
+        let second = charges.reserve(1, pong)?.into_stopped_image().map_err(ServiceGuestPairError::Ram)?;
+        let ids = [first, second].map(|m| (m.image().object(), m.ram(), m.vcpu()));
+        Ok((Self {
+            objects: core::mem::take(&mut charges.objects),
+            slots: core::mem::take(&mut charges.slots),
+        }, ids))
+    }
+
+    pub(super) fn withdraw<const P: usize, const O: usize, const M: usize, const C: usize,
+        const B: usize, const V: usize, const CPU: usize>(
+        self, pool: &mut ServicePairPool<'_, P, O, M, C>,
+        cpu: &mut ServiceGuestCpuBudget<'_, B, V>, issuer: &CapabilitySpace<CPU>,
+    ) {
+        drop(GuestCharges { issuer, pool, cpu, objects: self.objects, slots: self.slots });
     }
 }
 

@@ -22,6 +22,12 @@ pub struct VcpuReservationId {
     generation: u32,
 }
 
+impl VcpuReservationId {
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VcpuReservationInfo {
     pub reservation: VcpuReservationId,

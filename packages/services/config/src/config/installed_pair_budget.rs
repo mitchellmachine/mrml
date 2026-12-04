@@ -47,7 +47,7 @@ impl InstalledPairBudgetSetting {
         ))
     }
 
-    fn read<const S: usize, const A: usize, const C: usize>(
+    pub(crate) fn read<const S: usize, const A: usize, const C: usize>(
         self,
         configuration: &ConfigurationService<S, A>,
         caps: &CapabilitySpace<C>,
@@ -89,7 +89,7 @@ impl InstalledPairBudgetSetting {
     }
 }
 
-fn activation_digest(activation: ActivatedSystemRelease) -> Result<[u8; 32], ConfigError> {
+pub(super) fn activation_digest(activation: ActivatedSystemRelease) -> Result<[u8; 32], ConfigError> {
     let mut hash = Sha3_256::new();
     hash.update(b"MRML installed stopped service pair activation v1");
     let generation = activation.generation();

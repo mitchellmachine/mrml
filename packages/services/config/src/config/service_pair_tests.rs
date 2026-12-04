@@ -720,3 +720,6 @@ fn installed_service_pair_charges_both_images_and_unwinds_a_late_refusal() {
         assert_eq!(scratch.last(), Some(&0xb7));
     }
 }
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+include!("stopped_fixture_tests.rs");

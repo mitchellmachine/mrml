@@ -35,3 +35,7 @@ include!("config/tests.rs");
 #[cfg(test)]
 #[path = "../../graphics/src/firmware_receiver_contract_test.rs"]
 mod firmware_receiver_contract;
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+#[path = "config/stopped_fixture.rs"]
+mod stopped_fixture;
