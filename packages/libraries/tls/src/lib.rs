@@ -9,7 +9,7 @@ mod server;
 mod trust;
 mod x509;
 pub use client::{
-    QuicApplicationSecrets, QuicHandshakeSecrets, QuicTlsClientHandshake, TlsClientStream,
+    MetadataOriginPolicy, MetadataResponse, QuicApplicationSecrets, QuicHandshakeSecrets, QuicTlsClientHandshake, TlsClientStream,
 };
 pub use crlset::{CrlSet, CrlSetError, CrlSetResult};
 pub use ocsp::verify_stapled_ocsp;

@@ -1,0 +1,31 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.library.network-lease"
+kind = "library"
+name = "mrml-network-lease"
+profile = "library"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_network_lease"
+
+[rust]
+crate_name = "mrml_network_lease"
+crate_type = "lib"
+source = "packages/libraries/network-lease/src/lib.rs"
