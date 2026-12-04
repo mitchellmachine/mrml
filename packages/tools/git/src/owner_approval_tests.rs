@@ -1,0 +1,146 @@
+//! In-process, inert owner-approval fixture. Run with rustc --test.
+//! Scope IDs stand for independently pinned fixture inputs. The private Arc
+//! identities model a supervisor-owned issuer and a fresh broker challenge;
+//! neither is a wire credential or an admission path for the signing agent.
+extern crate std;
+use self::std::{string::String, sync::Arc};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    DualSignCommit,
+    Inspect,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Request {
+    repo: [u8; 32],
+    target_ref: String,
+    signing_identity: [u8; 32],
+    operation: Operation,
+    max_bytes: usize,
+    expires_at: u64,
+}
+
+struct Issuer {
+    identity: Arc<()>,
+    approved: Request,
+}
+
+struct Approval {
+    issuer: Arc<()>,
+    challenge: Arc<()>,
+    scope: Request,
+}
+
+impl Issuer {
+    fn approve(&self, challenge: &Arc<()>, request: &Request, now: u64) -> Option<Approval> {
+        if request != &self.approved || now >= request.expires_at {
+            return None;
+        }
+        Some(Approval {
+            issuer: self.identity.clone(),
+            challenge: challenge.clone(),
+            scope: request.clone(),
+        })
+    }
+}
+
+struct Broker {
+    pinned_issuer: Arc<()>,
+    pending: Option<Arc<()>>,
+    expected: Request,
+}
+
+impl Broker {
+    fn redeem(&mut self, approval: &Approval, bytes: usize, now: u64) -> bool {
+        let Some(challenge) = &self.pending else {
+            return false;
+        };
+        if !Arc::ptr_eq(challenge, &approval.challenge)
+            || !Arc::ptr_eq(&self.pinned_issuer, &approval.issuer)
+            || self.expected != approval.scope
+            || bytes == 0
+            || bytes > self.expected.max_bytes
+            || now >= self.expected.expires_at
+        {
+            return false;
+        }
+        self.pending.take();
+        true
+    }
+}
+
+fn fixture() -> (Issuer, Broker) {
+    let approved = Request {
+        repo: [1; 32],
+        target_ref: "refs/heads/fixture".into(),
+        signing_identity: [2; 32],
+        operation: Operation::DualSignCommit,
+        max_bytes: 128,
+        expires_at: 100,
+    };
+    let issuer = Issuer {
+        identity: Arc::new(()),
+        approved,
+    };
+    let broker = Broker {
+        pinned_issuer: issuer.identity.clone(),
+        expected: issuer.approved.clone(),
+        pending: Some(Arc::new(())),
+    };
+    (issuer, broker)
+}
+
+#[test]
+fn exact_request_redeems_once_even_with_two_approvals() {
+    let (issuer, mut broker) = fixture();
+    let issue = || {
+        issuer
+            .approve(broker.pending.as_ref().unwrap(), &broker.expected, 98)
+            .unwrap()
+    };
+    let (first, second) = (issue(), issue());
+    assert!(broker.redeem(&first, 128, 99));
+    assert!(!broker.redeem(&first, 1, 99));
+    assert!(!broker.redeem(&second, 1, 99));
+}
+
+#[test]
+fn owner_checks_every_requested_field() {
+    let (issuer, broker) = fixture();
+    let mutations: &[fn(&mut Request)] = &[
+        |r| r.repo[0] += 1,
+        |r| r.target_ref.push('x'),
+        |r| r.signing_identity[0] += 1,
+        |r| r.operation = Operation::Inspect,
+        |r| r.max_bytes += 1,
+        |r| r.expires_at += 1,
+    ];
+    for change in mutations {
+        let mut request = broker.expected.clone();
+        change(&mut request);
+        assert!(
+            issuer
+                .approve(broker.pending.as_ref().unwrap(), &request, 1)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn broker_checks_issuer_challenge_scope_and_limits() {
+    let (issuer, mut broker) = fixture();
+    let (other, _) = fixture();
+    let challenge = broker.pending.as_ref().unwrap().clone();
+    let wrong = other.approve(&challenge, &broker.expected, 1).unwrap();
+    assert!(!broker.redeem(&wrong, 10, 2));
+    let stale = issuer.approve(&Arc::new(()), &broker.expected, 1).unwrap();
+    assert!(!broker.redeem(&stale, 10, 2));
+    assert!(issuer.approve(&challenge, &broker.expected, 100).is_none());
+    let valid = issuer.approve(&challenge, &broker.expected, 1).unwrap();
+    assert!(!broker.redeem(&valid, 0, 2));
+    assert!(!broker.redeem(&valid, 129, 2));
+    assert!(!broker.redeem(&valid, 10, 100));
+    broker.expected.target_ref.push('x');
+    assert!(!broker.redeem(&valid, 10, 2));
+}
