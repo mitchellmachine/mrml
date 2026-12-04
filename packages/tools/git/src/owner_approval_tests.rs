@@ -51,6 +51,7 @@ impl Issuer {
 
 struct Broker {
     pinned_issuer: Arc<()>,
+    receipt_key: [u8; 32],
     pending: Option<Arc<()>>,
     expected: Request,
     session: LogonScope,
@@ -98,6 +99,7 @@ fn fixture() -> (Issuer, Broker) {
     };
     let broker = Broker {
         pinned_issuer: issuer.identity.clone(),
+        receipt_key: mrml_crypto::ed25519_public(&FIXTURE_APPROVAL_SEED),
         expected: issuer.approved.clone(),
         session: issuer.session,
         nonce: issuer.nonce,
@@ -313,4 +315,89 @@ fn broker_and_issuer_must_bind_the_same_logon_before_redemption() {
     broker.nonce = issuer.nonce;
     assert!(broker.redeem(&approval, 1, 99));
     assert!(!broker.redeem(&approval, 1, 99));
+}
+
+// Public deterministic fixture material, separate from Git signing identities.
+const FIXTURE_APPROVAL_SEED: [u8; 32] = [43; 32];
+const RECEIPT_DOMAIN: &[u8] = b"MRML-Git-Fixture-Display-Confirmed-v1\0";
+
+impl Broker {
+    // The only wire form is domain || session_binding || Ed25519 signature.
+    // The signature covers the first two fields. The broker supplies its own
+    // issuer pin, expected scope, pending challenge and clock.
+    fn redeem_receipt(&mut self, wire: &[u8], bytes: usize, now: u64) -> bool {
+        let signed_len = RECEIPT_DOMAIN.len() + 32;
+        if self.pending.is_none()
+            || now >= self.expected.expires_at
+            || bytes == 0
+            || bytes > self.expected.max_bytes
+            || wire.len() != signed_len + 64
+            || !wire.starts_with(RECEIPT_DOMAIN)
+        {
+            return false;
+        }
+        let (signed, tail) = wire.split_at(signed_len);
+        let Some(expected) = session_binding(&self.expected, &self.nonce, &self.session) else {
+            return false;
+        };
+        let Ok(signature) = tail.try_into() else {
+            return false;
+        };
+        if signed[RECEIPT_DOMAIN.len()..] != expected
+            || !mrml_crypto::ed25519_verify(&self.receipt_key, signed, signature)
+        {
+            return false;
+        }
+        self.pending.take();
+        true
+    }
+
+    fn cancel_pending(&mut self) {
+        self.pending.take();
+    }
+}
+
+fn fixture_receipt(issuer: &Issuer, seed: &[u8; 32]) -> std::vec::Vec<u8> {
+    let mut wire = RECEIPT_DOMAIN.to_vec();
+    wire.extend(session_binding(&issuer.approved, &issuer.nonce, &issuer.session).unwrap());
+    wire.extend(mrml_crypto::ed25519_sign(seed, &wire));
+    wire
+}
+
+#[test]
+fn signed_display_receipt_checks_pin_frame_scope_and_single_use() {
+    let (mut issuer, mut broker) = fixture();
+    let valid = fixture_receipt(&issuer, &FIXTURE_APPROVAL_SEED);
+    assert!(!broker.redeem_receipt(&[], 1, 99));
+    assert!(!broker.redeem_receipt(&valid[..valid.len() - 1], 1, 99));
+    let mut altered = valid.clone();
+    altered.push(0);
+    assert!(!broker.redeem_receipt(&altered, 1, 99));
+    for pos in [0, RECEIPT_DOMAIN.len(), valid.len() - 1] {
+        let mut altered = valid.clone();
+        altered[pos] ^= 1;
+        assert!(!broker.redeem_receipt(&altered, 1, 99));
+    }
+    assert!(!broker.redeem_receipt(&fixture_receipt(&issuer, &[44; 32]), 1, 99));
+    issuer.approved.target_ref.push('X');
+    assert!(!broker.redeem_receipt(&fixture_receipt(&issuer, &FIXTURE_APPROVAL_SEED), 1, 99));
+    broker.session.authentication_luid += 1;
+    assert!(!broker.redeem_receipt(&valid, 1, 99));
+    broker.session.authentication_luid -= 1;
+    broker.nonce[0] ^= 1;
+    assert!(!broker.redeem_receipt(&valid, 1, 99));
+    broker.nonce[0] ^= 1;
+    assert!(!broker.redeem_receipt(&valid, 129, 99));
+    assert!(broker.redeem_receipt(&valid, 128, 99));
+    assert!(!broker.redeem_receipt(&valid, 128, 99));
+}
+
+#[test]
+fn cancelled_or_expired_display_receipt_cannot_redeem() {
+    let (issuer, mut broker) = fixture();
+    let valid = fixture_receipt(&issuer, &FIXTURE_APPROVAL_SEED);
+    assert!(!broker.redeem_receipt(&valid, 1, 100));
+    let (_, mut cancelled) = fixture();
+    cancelled.cancel_pending();
+    assert!(!cancelled.redeem_receipt(&valid, 1, 99));
 }
