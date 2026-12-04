@@ -6945,3 +6945,8 @@ mod tests {
         assert!(!rendered.contains("backup file"));
     }
 }
+
+// Pending the native source-custody handoff. Only the frontend test target
+// has an issuer or an external action resolver.
+#[cfg(test)]
+mod external_library;
