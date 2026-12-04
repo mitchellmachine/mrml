@@ -208,6 +208,88 @@ pub(super) fn check_object_format_closed_matches(declaration: &str) {
 
 #[cfg(test)]
 #[test]
+fn hosted_mixed_payload_enum_imports_are_nominal() {
+    use crate::{
+        CodegenOptions, ExternalUnitEnum, HostedTypeImports, ParseErrorKind, SemanticErrorKind,
+        TargetLayout, ObjectFormat, compile_hosted_source_function_with_type_imports,
+    };
+
+    const DECLARATION: &str = concat!(
+        "#[derive(Clone, Copy)] pub enum Notice { ",
+        "Read(ReadFailure), Write(WriteFailure), Unavailable }",
+    );
+    const IMPORT: &str = "use document::Notice as Diagnostic; type Alias = Diagnostic; ";
+    const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ";
+    let target = TargetLayout::X86_64;
+    assert_eq!(
+        ExternalUnitEnum::parse("document", DECLARATION, target).unwrap_err().kind,
+        ParseErrorKind::UnsupportedExternalEnumDeclaration,
+    );
+    for descriptor in [
+        DECLARATION.replace("pub enum", "enum"),
+        DECLARATION.replace("Clone, Copy", "Clone"),
+        DECLARATION.replace("ReadFailure", "Result<u8, u16>"),
+        DECLARATION.replace("Read(ReadFailure)", "Read(ReadFailure, ReadFailure)"),
+        DECLARATION.replace("Write(WriteFailure)", "Read(WriteFailure)"),
+    ] {
+        assert!(ExternalUnitEnum::parse_hosted("document", &descriptor, target).is_err());
+    }
+    let enumeration = ExternalUnitEnum::parse_hosted("document", DECLARATION, target).unwrap();
+    let enums = [enumeration];
+
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let compile = |source: &str| compile_hosted_source_function_with_type_imports::<
+            1024, 256, 12, 4, 8, 32,
+        >(
+            source, "answer", format, target, CodegenOptions::CHECKED,
+            HostedTypeImports { unit_enums: &enums, records: &[] },
+        ).map(|(object, _)| object);
+        let expected = [ENTRY, "{ 42 }"].concat();
+        assert_eq!(
+            compile(&[IMPORT, &expected].concat()).unwrap().bytes(),
+            compile(&expected).unwrap().bytes(),
+        );
+        assert_eq!(
+            compile(&[IMPORT.replace("Notice", "Hidden").as_str(), &expected].concat())
+                .unwrap_err().kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath),
+        );
+        for name in ["Alias", "*const Alias"] {
+            let source = [
+                IMPORT, "const N: usize = core::mem::size_of::<", name, ">(); ",
+                ENTRY, "{ N as i32 }",
+            ].concat();
+            assert_eq!(
+                compile(&source).unwrap_err().kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedSizeOfType),
+            );
+        }
+        let enclosing = [IMPORT, "struct Outer { inner: Alias } ", &expected].concat();
+        assert_eq!(
+            compile(&enclosing).unwrap_err().kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType),
+        );
+        let construct = [
+            IMPORT, "enum Trigger { Off, On } ", ENTRY,
+            "{ let selected: Alias = Alias::Unavailable; ",
+            "match selected { Alias::Unavailable => 42, _ => 1 } }",
+        ].concat();
+        assert!(matches!(compile(&construct).unwrap_err().kind, CompileErrorKind::Codegen(_)));
+        let same_name = [
+            IMPORT,
+            "struct Notice; trait Mark {} impl Mark for Notice {} ",
+            "fn needs_mark() where Alias: Mark {} ",
+            &expected,
+        ].concat();
+        let error = compile(&same_name).unwrap_err();
+        assert!(matches!(error.kind, CompileErrorKind::TraitImplementation(_)));
+        let span = error.span.unwrap();
+        assert_eq!(&same_name[span.start..span.end], "Alias");
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn hosted_enum_imports_preserve_declaration_identity() {
     use crate::{
         CodegenOptions, ExternalUnitEnum, HostedTypeImports, MAX_HOSTED_EXTERNAL_ENUMS,
@@ -233,7 +315,7 @@ fn hosted_enum_imports_preserve_declaration_identity() {
         let compile = |source: &str, unit_enums: &[ExternalUnitEnum<'_>]| {
             compile_hosted_source_function_with_type_imports::<1024, 256, 12, 4, 8, 32>(
                 source, "answer", format, target, CodegenOptions::CHECKED,
-                HostedTypeImports { unit_enums, bool_record: None },
+                HostedTypeImports { unit_enums, records: &[] },
             ).map(|(object, _)| object)
         };
         let expected = compile_source_function::<1024, 256, 12, 4, 8, 32>(

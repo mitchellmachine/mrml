@@ -1584,7 +1584,7 @@ enum ExternalUse {
     SizedMarker { relative_root: Option<Span> },
     Assertion { relative_root: Option<Span> },
     UnitEnum { declaration: usize, relative_root: Option<Span> },
-    BoolRecord { relative_root: Option<Span> },
+    Record { declaration: usize, relative_root: Option<Span> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1734,6 +1734,34 @@ pub(crate) fn flat_type_name(text: &str) -> Option<(&str, bool)> {
         (first.value_identifier()?, false)
     };
     (name.text != "_").then_some((name.text, qualified))
+}
+
+pub(crate) fn prelude_option_payload(text: &str) -> Option<&str> {
+    let mut lexer = Lexer::new(ungrouped_type(text));
+    if lexer.next_token().ok()??.value_identifier()?.text != "Option"
+        || lexer.next_token().ok()??.text != "<"
+    {
+        return None;
+    }
+    let start = lexer.next_token().ok()??;
+    let mut end = start.span.end;
+    loop {
+        let next = lexer.next_token().ok()??;
+        if next.text == ">" || next.kind == TokenKind::Comma {
+            if next.kind == TokenKind::Comma && lexer.next_token().ok()??.text != ">" {
+                return None;
+            }
+            if lexer.next_token().ok()?.is_some() {
+                return None;
+            }
+            let payload = lexer.source_text(Span { start: start.span.start, end })?;
+            return flat_type_name(payload).is_some().then_some(payload);
+        }
+        if next.kind != TokenKind::PathSeparator && next.value_identifier().is_none() {
+            return None;
+        }
+        end = next.span.end;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2656,7 +2684,7 @@ enum EnumPayloadLayout {
     Fields { tag_size: u16 },
     Transparent,
     Fieldless,
-    NativeNiche,
+    NativeTuple,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2695,9 +2723,10 @@ struct ParsedEnumPayload<'source> {
 enum PendingEnumPayload<'source> {
     Represented { source_start: usize },
     NativeNiche { field: TypeRef<'source>, unit_variants: u16 },
+    NativeUniformInteger { source_start: usize },
 }
 
-/// A single public unit enum declaration supplied by the caller.
+/// A public enum declaration supplied by the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExternalUnitEnum<'source> {
     pub(crate) crate_name: &'source str,
@@ -2713,6 +2742,25 @@ impl<'source> ExternalUnitEnum<'source> {
         source: &'source str,
         target: crate::TargetLayout,
     ) -> Result<Self, ParseError> {
+        Self::parse_declaration(crate_name, source, target, false)
+    }
+
+    /// Reads a hosted enum input. Multiple tuple payloads may supply a type name
+    /// while their cross-crate layout is unavailable.
+    pub fn parse_hosted(
+        crate_name: &'source str,
+        source: &'source str,
+        target: crate::TargetLayout,
+    ) -> Result<Self, ParseError> {
+        Self::parse_declaration(crate_name, source, target, true)
+    }
+
+    fn parse_declaration(
+        crate_name: &'source str,
+        source: &'source str,
+        target: crate::TargetLayout,
+        allow_nominal_payloads: bool,
+    ) -> Result<Self, ParseError> {
         let mut parser = Parser::new(source).with_target_layout(target);
         let invalid = ParseErrorKind::UnsupportedExternalEnumDeclaration;
         let derives = parser.standalone_derives(crate_name, invalid)?;
@@ -2724,13 +2772,17 @@ impl<'source> ExternalUnitEnum<'source> {
         let declaration =
             parser.enum_declaration(keyword, public, None, &ItemAttributes::default())?;
         let trailing = parser.take()?;
-        let layout = HostedEnumLayout { size: 1, alignment: 1 };
-        if trailing.is_some() || declaration.hosted_fieldless_layout() != Some(layout) {
+        let derives_copy = derives.has_copy();
+        let nominal = allow_nominal_payloads && derives_copy
+            && matches!(declaration.pending_payload, Some(PendingEnumPayload::NativeUniformInteger { .. }));
+        if trailing.is_some() || (!nominal && declaration.native_byte_unit_variants().is_none()) {
             return Err(parser.error(invalid, trailing.or(Some(keyword))));
         }
-        declaration.native_byte_unit_variants()
-            .ok_or_else(|| parser.error(invalid, Some(keyword)))?;
-        Ok(Self { crate_name, declaration, derives_copy: derives.has_copy(), target })
+        Ok(Self { crate_name, declaration, derives_copy, target })
+    }
+
+    pub(crate) fn layout_is_unresolved(&self) -> bool {
+        self.declaration.pending_payload.is_some()
     }
 }
 
@@ -2952,7 +3004,7 @@ impl<'source> EnumDeclaration<'source> {
             && matches!(self.representation, EnumRepresentation::Native { .. })
             && self.hosted_data_layout == Some(layout)
         {
-            EnumPayloadLayout::NativeNiche
+            EnumPayloadLayout::NativeTuple
         } else {
             return None;
         };
@@ -3013,6 +3065,58 @@ impl<'source> EnumDeclaration<'source> {
             && !self.has_explicit_nonunit_discriminant
     }
 
+    fn native_uniform_integer_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        &self,
+        module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        source_start: usize,
+    ) -> Result<HostedEnumLayout, ParseError> {
+        let mut parser = self.variant_parser();
+        let mut previous = None;
+        let mut uniform = None;
+        while parser.peek()?.is_some_and(|token| token.kind != TokenKind::CloseBrace) {
+            if let Some(variant) = parser.enum_variant(
+                crate::IntegerType::Isize,
+                1 << 63,
+                u128::from(u64::MAX),
+                previous,
+                Some(EnumPayloadLayout::NativeTuple),
+                None,
+            )? {
+                if let Some(field) = variant.payload_layout.and_then(|payload| payload.native_field) {
+                    let unsupported = ParseError {
+                        kind: ParseErrorKind::UnsupportedNativeEnumPayload,
+                        span: Span {
+                            start: source_start + field.span.start,
+                            end: source_start + field.span.end,
+                        },
+                    };
+                    let integer = crate::semantics::resolve_module_scalar_type_name(module, field.text)
+                        .ok()
+                        .and_then(crate::IntegerType::from_name)
+                        .filter(|&integer| integer.bits(64).is_some_and(|bits| bits <= 64))
+                        .ok_or(unsupported)?;
+                    if uniform.replace(integer).is_some_and(|prior| prior != integer) {
+                        return Err(unsupported);
+                    }
+                }
+                previous = Some(variant.value);
+            }
+            if parser.take_text(",")?.is_none() {
+                break;
+            }
+        }
+
+        let size = uniform.and_then(|integer| integer.bits(64)).map(|bits| u128::from(bits / 8));
+        let Some(size) = size else {
+            return Err(ParseError {
+                kind: ParseErrorKind::UnsupportedNativeEnumPayload,
+                span: self.name_span,
+            });
+        };
+        // The pinned hosted layout uses a byte tag and one aligned, full-range integer.
+        Ok(HostedEnumLayout { size: size * 2, alignment: size })
+    }
+
     fn resolve_payload_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         &self,
         module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
@@ -3022,6 +3126,10 @@ impl<'source> EnumDeclaration<'source> {
 
         let source_start = match pending {
             PendingEnumPayload::Represented { source_start } => source_start,
+            PendingEnumPayload::NativeUniformInteger { source_start } => {
+                return self.native_uniform_integer_layout(module, source_start)
+                    .map(EnumPayloadResolution::Complete);
+            }
             PendingEnumPayload::NativeNiche { field, unit_variants } => {
                 let unsupported = ParseError {
                     kind: ParseErrorKind::UnsupportedNativeEnumPayload,
@@ -3271,7 +3379,7 @@ pub(crate) enum TypeBinding<'source> {
     Primitive(&'source str),
     SizedMarker,
     ExternalUnitEnum(usize),
-    ExternalBoolRecord,
+    ExternalRecord(usize),
     EnumVariant {
         declaration: usize,
         source_import: usize,
@@ -3309,7 +3417,7 @@ pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> 
     hosted_imports: Option<HostedImports<'source>>,
     pub(crate) external_unit_enum: Option<ExternalUnitEnum<'source>>,
     pub(crate) additional_external_enums: &'source [ExternalUnitEnum<'source>],
-    pub(crate) external_bool_record: Option<&'source ExternalBoolRecord<'source>>,
+    pub(crate) external_records: &'source [ExternalRecord<'source>],
     pub(crate) relative_core_layout_import: Option<Span>,
     pub(crate) relative_core_primitive_import: Option<Span>,
     item_count: usize,
@@ -3325,7 +3433,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             hosted_imports: None,
             external_unit_enum: None,
             additional_external_enums: &[],
-            external_bool_record: None,
+            external_records: &[],
             relative_core_layout_import: None,
             relative_core_primitive_import: None,
             item_count: 0,
@@ -3480,6 +3588,11 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         Some((index, self.items[index].as_ref()?))
     }
 
+    pub(crate) fn resolves_prelude_option(&self) -> bool {
+        self.declared_type_index("Option").is_none()
+            && self.imported_target("Option", |targets| targets.type_binding).is_none()
+    }
+
     pub(crate) fn external_unit_enum_variants(&self, name: &str) -> Option<u16> {
         self.external_unit_enum_declaration(name)?.declaration.native_byte_unit_variants()
     }
@@ -3564,7 +3677,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     pub(crate) fn imported_external_type(&self, name: &str) -> bool {
         matches!(
             self.imported_target(name, |targets| targets.type_binding),
-            Some(TypeBinding::ExternalUnitEnum(_) | TypeBinding::ExternalBoolRecord)
+            Some(TypeBinding::ExternalUnitEnum(_) | TypeBinding::ExternalRecord(_))
         )
     }
 
@@ -3671,8 +3784,8 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                 Some(ExternalUse::UnitEnum { declaration, relative_root: Some(span) }) => {
                     self.external_enums().nth(declaration).map(|item| (item.crate_name, span))
                 }
-                Some(ExternalUse::BoolRecord { relative_root: Some(span) }) => {
-                    self.external_bool_record.map(|item| (item.crate_name, span))
+                Some(ExternalUse::Record { declaration, relative_root: Some(span) }) => {
+                    self.external_records.get(declaration).map(|item| (item.crate_name, span))
                 }
                 _ => None,
             };
@@ -3731,8 +3844,8 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                             public_type: alias.public,
                             ..ImportTargets::default()
                         },
-                        ExternalUse::BoolRecord { .. } => ImportTargets {
-                            type_binding: Some(TypeBinding::ExternalBoolRecord),
+                        ExternalUse::Record { declaration, .. } => ImportTargets {
+                            type_binding: Some(TypeBinding::ExternalRecord(declaration)),
                             public_type: alias.public,
                             ..ImportTargets::default()
                         },
@@ -3934,6 +4047,7 @@ pub enum ParseErrorKind {
     ExternalRecordTargetMismatch,
     DuplicateExternalTypeInput,
     TooManyExternalEnumInputs,
+    TooManyExternalRecordInputs,
     CyclicEnumPayloadLayout,
     EnumPayloadLayoutOverflow,
     ExplicitEnumDiscriminantRequiresIntegerRepresentation,
@@ -4080,10 +4194,10 @@ impl ParseErrorKind {
                 "expected a supported scalar, unit, fieldless or represented enum, zero-field or single-field struct, C or transparent struct with supported fields, pointer, static reference, function pointer, fixed array with closed usize lengths, or a type alias",
             ),
             Self::UnsupportedNativeEnumPayload => Some(
-                "native enum layout requires one tuple field of a unit-variant enum with implicit one-byte tags and enough unused values",
+                "unsupported native enum layout: use one tuple field of a native unit-variant enum with spare byte values, or multiple tuple variants with a single field of the same integer type up to 64 bits",
             ),
             Self::UnsupportedExternalEnumDeclaration => Some(
-                "expected one public native enum with unit variants, implicit one-byte tags, and only supported built-in derives",
+                "expected one public native enum with implicit byte tags or a Copy enum with multiple single-field tuple variants, using only supported built-in derives",
             ),
             Self::ExternalEnumTargetMismatch => Some(
                 "the external enum declaration was evaluated for a different target",
@@ -7302,6 +7416,7 @@ impl<'source> Parser<'source> {
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
         let target_type = ungrouped_type(target.text);
         if flat_type_name(target_type).is_none()
+            && record_lifetime_application(target_type).is_none()
             && core_primitive_path(target_type).is_none()
             && !is_unit_type(target_type)
             && target.tuple_type_fields().is_none()
@@ -9310,7 +9425,7 @@ impl<'source> Parser<'source> {
             EnumPayloadLayout::Fields { tag_size } => u128::from(tag_size),
             EnumPayloadLayout::Transparent
             | EnumPayloadLayout::Fieldless
-            | EnumPayloadLayout::NativeNiche => 0,
+            | EnumPayloadLayout::NativeTuple => 0,
         };
         let named = opening.kind == TokenKind::OpenBrace;
         let (closing_kind, closing_text) = if named {
@@ -9356,20 +9471,8 @@ impl<'source> Parser<'source> {
                         span: ty.span,
                     });
                 }
-                if matches!(representation, EnumPayloadLayout::NativeNiche) {
-                    let Some((name, _)) = flat_type_name(ty.text) else {
-                        return Err(ParseError {
-                            kind: ParseErrorKind::UnsupportedNativeEnumPayload,
-                            span: ty.span,
-                        });
-                    };
-                    if is_primitive_type_name(name) {
-                        return Err(ParseError {
-                            kind: ParseErrorKind::UnsupportedEnumDeclaration,
-                            span: ty.span,
-                        });
-                    }
-                    if payload.native_field.replace(ty).is_some() {
+                if matches!(representation, EnumPayloadLayout::NativeTuple) {
+                    if flat_type_name(ty.text).is_none() || payload.native_field.replace(ty).is_some() {
                         return Err(ParseError {
                             kind: ParseErrorKind::UnsupportedNativeEnumPayload,
                             span: ty.span,
@@ -9489,14 +9592,11 @@ impl<'source> Parser<'source> {
         {
             let first = self.lexer.clone().next_token().map_err(Self::lexical)?;
             let representation = match payload_representation {
-                Some(EnumPayloadLayout::NativeNiche) => (delimited_form == EnumVariantForm::Tuple
+                Some(EnumPayloadLayout::NativeTuple) => (delimited_form == EnumVariantForm::Tuple
                     && first.is_some_and(|token| {
-                        token.kind == TokenKind::Pound
-                            || token.value_identifier().is_some_and(|name| {
-                                !is_primitive_type_name(name.text)
-                            })
+                        token.kind == TokenKind::Pound || token.value_identifier().is_some()
                     }))
-                .then_some(EnumPayloadLayout::NativeNiche),
+                .then_some(EnumPayloadLayout::NativeTuple),
                 other => other,
             }
             .or_else(|| {
@@ -9587,7 +9687,7 @@ impl<'source> Parser<'source> {
         let payload_representation = if repr_transparent {
             Some(EnumPayloadLayout::Transparent)
         } else if native_repr {
-            repr_align.is_none().then_some(EnumPayloadLayout::NativeNiche)
+            repr_align.is_none().then_some(EnumPayloadLayout::NativeTuple)
         } else {
             let tag_size = if c_repr { 0 } else { hosted_tag_size };
             Some(EnumPayloadLayout::Fields { tag_size })
@@ -9595,6 +9695,7 @@ impl<'source> Parser<'source> {
         let mut hosted_data_layout = None;
         let mut needs_type_resolution = false;
         let mut native_payload_field = None;
+        let mut multiple_native_payloads = false;
         let mut first_explicit_discriminant = None;
         let mut has_nonunit_variant = false;
         let mut has_explicit_nonunit_discriminant = false;
@@ -9636,13 +9737,13 @@ impl<'source> Parser<'source> {
             }
             let nonunit = form != EnumVariantForm::Unit;
             if let Some(field) = payload_layout.as_ref().and_then(|payload| payload.native_field) {
-                if has_nonunit_variant {
+                if has_nonunit_variant && native_payload_field.is_none() {
                     return Err(ParseError {
                         kind: ParseErrorKind::UnsupportedNativeEnumPayload,
                         span: field.span,
                     });
                 }
-                native_payload_field = Some(field);
+                multiple_native_payloads |= native_payload_field.replace(field).is_some();
             } else {
                 if nonunit && native_payload_field.is_some() {
                     return Err(self.error(
@@ -9746,7 +9847,14 @@ impl<'source> Parser<'source> {
         } else {
             None
         };
-        let pending_payload = if let Some(field) = native_payload_field {
+        let pending_payload = if multiple_native_payloads {
+            Some(PendingEnumPayload::NativeUniformInteger { source_start: opening.span.end })
+        } else if let Some(field) = native_payload_field {
+            if flat_type_name(field.text).is_some_and(|(name, qualified)| {
+                !qualified && is_primitive_type_name(name)
+            }) {
+                return Err(unsupported());
+            }
             if count < 2 {
                 return Err(ParseError {
                     kind: ParseErrorKind::UnsupportedNativeEnumPayload,
@@ -9805,6 +9913,7 @@ impl<'source> Parser<'source> {
         repr_transparent: bool,
         repr_align: Option<u32>,
         repr_pack: Option<u32>,
+        external_lifetimes: Option<&mut [Option<&'source str>; MAX_EXTERNAL_RECORD_LIFETIMES]>,
     ) -> Result<StructDeclaration<'source>, ParseError> {
         let name = self.take()?;
         let Some(identifier) = name
@@ -9814,6 +9923,11 @@ impl<'source> Parser<'source> {
             return Err(self.error(ParseErrorKind::ExpectedStructName, name));
         };
 
+        if let Some(lifetimes) = external_lifetimes
+            && self.take_text("<")?.is_some()
+        {
+            self.external_record_lifetime_parameters(lifetimes)?;
+        }
         let next = self.peek()?;
         if !is_primitive_type_name(identifier.text)
             && let Some(opening) = next
@@ -10243,6 +10357,7 @@ impl<'source> Parser<'source> {
                             repr_transparent,
                             repr_align,
                             repr_pack,
+                            None,
                         )?,
                     )
                 };
