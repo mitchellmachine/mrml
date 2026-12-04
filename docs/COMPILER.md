@@ -115,7 +115,9 @@ constructor. A public tuple struct's constructor is public when every
 field is public. The type remains publicly re-exportable with restricted
 fields. Both bindings remain locally usable. A public re-export requires
 at least one supported public binding. Cross-crate re-export metadata is
-outside this flat-module subset.
+outside this flat-module subset. The hosted experimental frontend admits
+up to 64 total module items and import bindings. It reports the first
+excess declaration or import binding at its source location.
 Each import binds in the namespaces of its target. A type binding
 can share a name with a value binding, and duplicate definitions are checked
 within each namespace. Ordinary function parameters diagnose names that
@@ -571,7 +573,9 @@ Oracle 5's default warning for those placements announces a future error.
 Supported default and implemented trait methods accept the same hints and
 check each body under the trait-method rules. Applying a hint to a required
 signature without a body is rejected, as in Oracle 5 with `unused_attributes`
-denied.
+denied. Configuration attributes select supported method declarations and
+definitions before duplicate and implementation checks. A selected
+`cfg_attr` can apply those method hints.
 
 Function, constant, static, and parameter names use the reserved keyword
 check shared with value imports. Raw identifiers keep their normalized
@@ -592,14 +596,19 @@ selects the entry declaration explicitly.
 Item-level `#[cfg(...)]` supports `true` and `false` literals and can
 combine predicates with `all`, `any`, and `not`. Raw identifier spellings
 refer to named predicates. The `test` predicate is false in the non-test
-artifact frontend. The `target_pointer_width` predicate matches a raw or unescaped
-string against the explicit target layout. Multiple attributes combine as
-a conjunction. Disabled items
+artifact frontend. The `target_pointer_width` and `target_arch` predicates
+match raw or unescaped strings against the explicit target. The hosted
+x86-64 target supplies `target_arch = "x86_64"`. Layouts with no declared
+architecture report that the property is required. Multiple attributes
+combine as a conjunction. Disabled items
 within the supported item syntax are omitted before name resolution.
 Disabled inline and external module declarations are accepted, with
-balanced delimiters required for inline bodies. Platform and feature
-predicates, enabled module loading, and test artifact compilation remain
-outside this source subset.
+balanced delimiters required for inline bodies. Disabled `extern crate`
+declarations are parsed and omitted before dependency resolution.
+Disabled `use` declarations accept ordinary path trees, including nested
+groups and glob leaves, without resolving them or introducing bindings.
+Platform and feature predicates, enabled module and external crate loading,
+and test artifact compilation remain outside this source subset.
 Named and tuple struct fields and enum variants accept `#[cfg(...)]` and
 `#[cfg_attr(...)]` that generates `cfg` guards. The selected fields determine
 names, tuple indices, and layout. The selected variants determine names,
@@ -608,6 +617,8 @@ transparent payload layouts use the same predicates on their fields.
 A payload with no selected fields keeps its tuple or record constructor form,
 including in enums with the default Rust representation.
 Layout and discriminant lookups replay the declaration's configuration.
+The same guards select parameters of supported free functions, including
+const helpers. Selected parameters determine arity and argument order.
 Item-level `#[cfg_attr(...)]` uses the same predicates to apply supported
 `cfg`, `repr`, `inline`, and `cold` attributes. Lists can be nested and
 accept trailing commas. Inactive attributes are read as delimited source
