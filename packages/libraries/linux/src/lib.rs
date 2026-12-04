@@ -113,6 +113,10 @@ unsafe extern "C" {
     fn unlink(path: *const i8) -> c_int;
     fn rmdir(path: *const i8) -> c_int;
     fn pipe(files: *mut c_int) -> c_int;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn pipe2(files: *mut c_int, flags: c_int) -> c_int;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn poll(files: *mut cancellable_receive::PollFd, count: usize, millis: c_int) -> c_int;
     fn fork() -> c_int;
     fn dup2(old: c_int, new: c_int) -> c_int;
     fn execvp(program: *const i8, arguments: *const *const i8) -> c_int;
@@ -521,6 +525,254 @@ impl Drop for NativeTcpStream {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod cancellable_receive {
+    use super::{NativeFile, NativeTcpStream, __errno_location, monotonic_nanos, pipe2, poll, recvfrom};
+    use core::ffi::c_int;
+
+    const O_CLOEXEC: c_int = 0o2000000;
+    const MSG_DONTWAIT: c_int = 0x40;
+    const POLLIN: i16 = 1;
+    const POLLNVAL: i16 = 0x20;
+    const EINTR: c_int = 4;
+    const EAGAIN: c_int = 11;
+    pub const SCRATCH_BYTES: usize = 4096;
+
+    #[repr(C)]
+    pub(super) struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ReceiveError {
+        Cancelled,
+        Expired,
+        Clock,
+        Native(c_int),
+        InvalidDescriptor,
+    }
+
+    /// Dropping the sole writer requests cancellation. The hosting owner must
+    /// prevent descriptor inheritance by concurrent fork-only children.
+    pub struct Cancel(NativeFile);
+
+    impl Cancel {
+        pub fn cancel(self) {
+            drop(self.0);
+        }
+    }
+
+    /// Owns the socket, wait descriptor, operation identity and scratch until
+    /// run returns. An owner running this on a worker must join before reuse.
+    pub struct Receive<I> {
+        socket: NativeTcpStream,
+        wake: NativeFile,
+        operation: I,
+        deadline_nanos: u64,
+    }
+
+    pub struct Retired<I> {
+        operation: I,
+        result: Result<usize, ReceiveError>,
+        scratch: [u8; SCRATCH_BYTES],
+    }
+
+    impl<I: Eq> Retired<I> {
+        pub fn into_result(self, expected: &I) -> Option<(Result<usize, ReceiveError>, [u8; SCRATCH_BYTES])> {
+            (self.operation == *expected).then_some((self.result, self.scratch))
+        }
+    }
+
+    impl<I> Receive<I> {
+        pub fn new(socket: NativeTcpStream, operation: I, deadline_nanos: u64)
+            -> Result<(Self, Cancel), ReceiveError>
+        {
+            let mut ends = [-1; 2];
+            // SAFETY: pipe2 writes exactly two ints to this live array. Success
+            // provides two distinct descriptors, each transferred to one owner.
+            let status = unsafe {
+                if pipe2(ends.as_mut_ptr(), O_CLOEXEC) == 0 { Ok(()) }
+                else { Err(*__errno_location()) }
+            };
+            status.map_err(ReceiveError::Native)?;
+            let wake = NativeFile(ends[0]);
+            let cancel = Cancel(NativeFile(ends[1]));
+            Ok((Self { socket, wake, operation, deadline_nanos }, cancel))
+        }
+
+        pub fn run(self) -> Retired<I> {
+            self.run_with_wait_observer(|| {})
+        }
+
+        fn run_with_wait_observer(self, before_wait: impl Fn()) -> Retired<I> {
+            let mut scratch = [0; SCRATCH_BYTES];
+            let result = self.receive(&mut scratch, before_wait);
+            if result.is_err() {
+                scratch.fill(0);
+            }
+            let Self { socket, wake, operation, .. } = self;
+            drop(socket);
+            drop(wake);
+            Retired { operation, result, scratch }
+        }
+
+        fn remaining_millis(&self) -> Result<c_int, ReceiveError> {
+            let now = monotonic_nanos();
+            if now == 0 {
+                return Err(ReceiveError::Clock);
+            }
+            if now >= self.deadline_nanos {
+                return Err(ReceiveError::Expired);
+            }
+            Ok((self.deadline_nanos - now).div_ceil(1_000_000).min(c_int::MAX as u64) as c_int)
+        }
+
+        fn receive(&self, scratch: &mut [u8; SCRATCH_BYTES], before_wait: impl Fn())
+            -> Result<usize, ReceiveError>
+        {
+            let mut fds = [
+                PollFd { fd: self.wake.0, events: POLLIN, revents: 0 },
+                PollFd { fd: self.socket.0, events: POLLIN, revents: 0 },
+            ];
+            loop {
+                let millis = self.remaining_millis()?;
+                before_wait();
+                match poll_once(&mut fds, millis) {
+                    Err(EINTR) | Ok(0) => continue,
+                    Err(errno) => return Err(ReceiveError::Native(errno)),
+                    Ok(_) => {}
+                }
+                check_wake(&fds[0])?;
+                self.remaining_millis()?;
+                if fds[1].revents & POLLNVAL != 0 {
+                    return Err(ReceiveError::InvalidDescriptor);
+                }
+                if fds[1].revents == 0 {
+                    continue;
+                }
+                // SAFETY: the exclusive socket owner and initialized scratch
+                // stay live throughout this synchronous, nonblocking call.
+                // No peer address is requested. errno is read on this thread
+                // immediately after failure, before any other libc call.
+                let amount = unsafe {
+                    let n = recvfrom(self.socket.0, scratch.as_mut_ptr().cast(), scratch.len(),
+                        MSG_DONTWAIT, core::ptr::null_mut(), core::ptr::null_mut());
+                    if n < 0 { Err(*__errno_location()) } else { Ok(n as usize) }
+                };
+                match amount {
+                    Err(EAGAIN | EINTR) => continue,
+                    Err(errno) => return Err(ReceiveError::Native(errno)),
+                    Ok(count) => {
+                        // A cancellation observed before this final check wins.
+                        // An interrupted recheck fails closed with no output.
+                        poll_once(&mut fds[..1], 0).map_err(ReceiveError::Native)?;
+                        check_wake(&fds[0])?;
+                        self.remaining_millis()?;
+                        return Ok(count);
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_wake(wake: &PollFd) -> Result<(), ReceiveError> {
+        if wake.revents & POLLNVAL != 0 {
+            Err(ReceiveError::InvalidDescriptor)
+        } else if wake.revents != 0 {
+            Err(ReceiveError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn poll_once(fds: &mut [PollFd], millis: c_int) -> Result<c_int, c_int> {
+        for fd in fds.iter_mut() {
+            fd.revents = 0;
+        }
+        // SAFETY: callers retain sole ownership of the descriptors and pass
+        // only one or two initialized Linux pollfd records for this call.
+        // poll borrows the array synchronously and retains no pointer.
+        unsafe {
+            let count = poll(fds.as_mut_ptr(), fds.len(), millis);
+            if count < 0 { Err(*__errno_location()) } else { Ok(count) }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        extern crate std;
+        use super::*;
+        use crate::NativeTcpListener;
+        use core::time::Duration;
+
+        fn pair() -> (NativeTcpStream, NativeTcpStream) {
+            let listener = NativeTcpListener::bind([127, 0, 0, 1], 0).unwrap();
+            let client = NativeTcpStream::connect([127, 0, 0, 1], listener.local_port().unwrap()).unwrap();
+            (client, listener.accept().unwrap())
+        }
+
+        fn deadline() -> u64 { monotonic_nanos() + 2_000_000_000 }
+
+        #[test]
+        fn delayed_data_and_idle_cancel_retire_exact_operations() {
+            for (operation, cancel_idle) in [(31, false), (32, true)] {
+                let (socket, mut peer) = pair();
+                let (receive, cancel) = Receive::new(socket, operation, deadline()).unwrap();
+                let (waiting, entered) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    receive.run_with_wait_observer(|| { let _ = waiting.send(()); })
+                });
+                entered.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert!(!worker.is_finished());
+                if cancel_idle {
+                    cancel.cancel();
+                } else {
+                    assert_eq!(peer.write(b"test"), Some(4));
+                    let retired = worker.join().unwrap();
+                    assert_eq!(retired.operation, 31);
+                    assert!(matches!(retired.result, Ok(1..=4)));
+                    let count = retired.result.unwrap();
+                    assert_eq!(&retired.scratch[..count], &b"test"[..count]);
+                    cancel.cancel();
+                    continue;
+                }
+                let retired = worker.join().unwrap();
+                assert_eq!(retired.operation, 32);
+                assert_eq!(retired.result, Err(ReceiveError::Cancelled));
+                assert_eq!(retired.scratch, [0; SCRATCH_BYTES]);
+            }
+        }
+
+        #[test]
+        fn simultaneous_readiness_cancel_eof_and_expiry_are_distinct() {
+            let (socket, mut peer) = pair();
+            let (receive, cancel) = Receive::new(socket, 41, deadline()).unwrap();
+            assert_eq!(peer.write(b"x"), Some(1));
+            cancel.cancel();
+            let retired = receive.run();
+            assert_eq!(retired.result, Err(ReceiveError::Cancelled));
+            assert_eq!(retired.scratch, [0; SCRATCH_BYTES]);
+
+            let (socket, peer) = pair();
+            let (receive, _cancel) = Receive::new(socket, 42, deadline()).unwrap();
+            drop(peer);
+            let retired = receive.run();
+            assert!(matches!(retired.into_result(&42), Some((Ok(0), _))));
+
+            let (socket, _peer) = pair();
+            let (receive, _cancel) = Receive::new(socket, 43, monotonic_nanos() + 25_000_000).unwrap();
+            let original = receive.deadline_nanos;
+            let retired = receive.run();
+            assert_eq!(retired.operation, 43);
+            assert_eq!(retired.result, Err(ReceiveError::Expired));
+            assert!(monotonic_nanos() >= original);
+            assert_eq!(retired.scratch, [0; SCRATCH_BYTES]);
+            assert!(retired.into_result(&42).is_none());
+        }
+    }
+}
 #[repr(C)]
 #[cfg(unix)]
 struct SockAddrUnix {

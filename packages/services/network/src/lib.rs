@@ -14,6 +14,9 @@ pub mod update_attempt;
 #[cfg(test)]
 mod socket_poll_fixture;
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod linux_receive;
+
 pub const BUFFER_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
