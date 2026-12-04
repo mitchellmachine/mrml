@@ -196,6 +196,22 @@ mod tests {
         out
     }
 
+    // This fixture receives the previously accepted digest independently of the import.
+    // A production reader needs rollback-resistant storage to recover that digest.
+    fn anchor_digest(anchor: &str) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"MRML verifier retained cadence anchor v1\0");
+        hash.update(anchor.as_bytes());
+        hash.finalize()
+    }
+
+    fn check_reopened_anchor(accepted: Option<[u8; 32]>, imported: &str) -> Result<&str> {
+        if imported.len() > 2048 || accepted != Some(anchor_digest(imported)) {
+            return Err("missing or mismatched retained cadence anchor");
+        }
+        Ok(imported)
+    }
+
     #[test]
     fn maintenance_window_requires_current_pinned_policy_and_repository() {
         let seed = [37; 32];
@@ -256,6 +272,15 @@ mod tests {
                 check(&old, &old_pin, ["other", urls[1]], 86500),
                 Err("cadence scope mismatch")
             );
+            // A replacement record and its own matching anchor can pass ordinary
+            // signature checks. Compare the import to the independent pin first.
+            let retained = Some(anchor_digest(&new_pin));
+            let reopened = check_reopened_anchor(retained, &new_pin).unwrap();
+            assert_eq!(check(&new, reopened, urls, 86500), Ok(WARNING));
+            assert!(check_reopened_anchor(retained, &old_pin).is_err());
+            let prefix = new_pin.as_str().strip_suffix("clock-floor 10\n").unwrap();
+            assert!(check_reopened_anchor(retained, &f!("{prefix}clock-floor 9\n")).is_err());
+            assert!(check_reopened_anchor(None, &old_pin).is_err());
             assert_eq!(check(&new, &new_pin, urls, 86500), Ok(WARNING));
             assert_eq!(
                 check(&old, &new_pin, urls, 86500),
