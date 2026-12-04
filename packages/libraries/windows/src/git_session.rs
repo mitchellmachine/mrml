@@ -4,6 +4,12 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 unsafe extern "system" {
+    fn SetFileInformationByHandle(
+        file: *mut c_void,
+        class: u32,
+        info: *const c_void,
+        size: u32,
+    ) -> i32;
     fn GetProcessTimes(
         process: *mut c_void,
         creation: *mut u64,
@@ -163,6 +169,44 @@ pub fn same_logon_child(pid: u32) -> bool {
     check(pid) == Some(true)
 }
 
+/// Publish the exact open reservation without reopening its name.
+pub fn publish_git_reservation(handle: usize, destination: &[u16]) -> bool {
+    #[repr(C)]
+    struct RenameInfo {
+        replace: u32,
+        root: usize,
+        bytes: u32,
+        name: [u16; 1024],
+    }
+    if destination.is_empty() || destination.len() > 1024 || destination.contains(&0) {
+        return false;
+    }
+    let mut info = RenameInfo {
+        replace: 1,
+        root: 0,
+        bytes: (destination.len() * 2) as u32,
+        name: [0; 1024],
+    };
+    info.name[..destination.len()].copy_from_slice(destination);
+    // SAFETY: The kernel validates the handle. This aligned FILE_RENAME_INFO and
+    // its bounded UTF-16 name remain live throughout the synchronous call.
+    unsafe {
+        SetFileInformationByHandle(
+            handle as _,
+            3,
+            (&raw const info).cast(),
+            core::mem::size_of_val(&info) as u32,
+        ) != 0
+    }
+}
+
+/// Mark only the open reservation for deletion when its handle closes.
+pub fn discard_git_reservation(handle: usize) -> bool {
+    let delete: u8 = 1;
+    // SAFETY: FILE_DISPOSITION_INFO contains one BOOLEAN. The kernel validates the handle.
+    unsafe { SetFileInformationByHandle(handle as _, 4, (&raw const delete).cast(), 1) != 0 }
+}
+
 /// Submit a fixed, secret-free notice to the current interactive session.
 /// Success means accepted by Windows. Rendering must be observed separately.
 pub fn submit_git_key_notice(post_quantum: bool) -> bool {
@@ -190,9 +234,9 @@ pub fn submit_git_key_notice(post_quantum: bool) -> bool {
     let send = unsafe { core::mem::transmute::<*mut c_void, Send>(p) };
     let title = b"MRML Git signing".map(u16::from);
     let text = if post_quantum {
-        b"ML-DSA-65 signing key used".as_slice()
+        b"ML-DSA-65 signing key accessed".as_slice()
     } else {
-        b"Ed25519 signing key used".as_slice()
+        b"Ed25519 signing key accessed".as_slice()
     };
     let mut wide = [0u16; 40];
     for (dst, src) in wide.iter_mut().zip(text) {
