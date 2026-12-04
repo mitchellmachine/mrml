@@ -40,6 +40,10 @@ mod firmware_receiver_contract;
 #[path = "config/stopped_fixture.rs"]
 mod stopped_fixture;
 
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+#[path = "config/stopped_local_outcome.rs"]
+mod stopped_local_outcome;
+
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 pub use tests::{check_completed_pair_constructor, FixtureWorkloadReceiver};
 #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
