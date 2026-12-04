@@ -1,0 +1,38 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.service.network"
+kind = "service"
+name = "mrml-network"
+profile = "system-service"
+
+[isolation]
+default = "microvm"
+minimum = "microvm"
+must_run = false
+reason = "Private hosted pipe endpoint only; native route and Tor backend unavailable"
+runtime_class = "unsupported-blocker"
+supported = ["microvm"]
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_network"
+
+[rust]
+crate_name = "mrml_network"
+crate_type = "lib"
+source = "packages/services/network/src/lib.rs"
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]

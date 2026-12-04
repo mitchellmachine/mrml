@@ -960,6 +960,19 @@ boot_bound = []
 system_release_bound = []
 
 [[package]]
+id = "org.mrml.service.network"
+path = "packages/services/network"
+isolation_default = "microvm"
+isolation_minimum = "microvm"
+isolation_maximum = "microvm"
+isolation_supported = ["microvm"]
+compile_dependencies = []
+
+static_runtime = []
+boot_bound = []
+system_release_bound = []
+
+[[package]]
 id = "org.mrml.service.storage"
 path = "packages/services/storage"
 isolation_default = "native-service"
