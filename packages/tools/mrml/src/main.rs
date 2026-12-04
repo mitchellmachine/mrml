@@ -139,6 +139,7 @@ struct RustFeatureSet {
 
 #[derive(Clone, Debug)]
 struct RustFeatureProfile {
+    direct_test_consumer: Option<String>,
     name: String,
     targets: Vec<String>,
     features: Vec<String>,
@@ -2786,7 +2787,7 @@ fn v2_declarations(
         ]);
     }
     for section in document.array_sections("feature_profile") {
-        declarations.push(vec![
+        let mut declaration = vec![
             "feature-profile".into(),
             id.into(),
             section
@@ -2801,7 +2802,14 @@ fn v2_declarations(
                 .optional_strings("features")
                 .map_err(|error| manifest_error(file, error))?
                 .join(","),
-        ]);
+        ];
+        if let Some(consumer) = section
+            .optional_string("direct_test_consumer")
+            .map_err(|error| manifest_error(file, error))?
+        {
+            declaration.push(consumer.into());
+        }
+        declarations.push(declaration);
     }
     for section in document.array_sections("compile_env") {
         declarations.push(vec![
@@ -3145,12 +3153,20 @@ fn load_workspace() -> Result<Workspace, String> {
                     (*features).to_owned(),
                 ));
             }
-            ["feature-profile", component, name, targets, features] => {
+            [
+                "feature-profile",
+                component,
+                name,
+                targets,
+                features,
+                consumer @ ..,
+            ] if consumer.len() <= 1 => {
                 rust_feature_profiles.push((
                     (*component).to_owned(),
                     (*name).to_owned(),
                     (*targets).to_owned(),
                     (*features).to_owned(),
+                    consumer.first().map(|id| (*id).to_owned()),
                 ));
             }
             ["extern-profile", component, package, consumer, provider] => {
@@ -3285,7 +3301,14 @@ fn load_workspace() -> Result<Workspace, String> {
             .feature_sets
             .push(RustFeatureSet { targets, features });
     }
-    for (component_id, name, targets, features) in rust_feature_profiles {
+    for (component_id, name, targets, features, direct_test_consumer) in rust_feature_profiles {
+        if let Some(id) = &direct_test_consumer
+            && !components.iter().any(|c| &c.id == id && c.class == "TEST")
+        {
+            return Err(format!(
+                "InvalidDirectTestConsumer {{ provider: {component_id}, consumer: {id} }}"
+            ));
+        }
         let component = components
             .iter_mut()
             .find(|component| component.id == component_id)
@@ -3311,11 +3334,12 @@ fn load_workspace() -> Result<Workspace, String> {
                 .iter()
                 .any(|target| !TARGET_FAMILIES.contains(&target.as_str()))
             || action.feature_profiles.iter().any(|profile| {
-                profile.name == name
-                    && profile
-                        .targets
-                        .iter()
-                        .any(|existing| targets.iter().any(|target| target == existing))
+                profile.name == name && profile.direct_test_consumer != direct_test_consumer
+                    || profile.name == name
+                        && profile
+                            .targets
+                            .iter()
+                            .any(|existing| targets.iter().any(|target| target == existing))
             })
         {
             return Err(format!(
@@ -3323,6 +3347,7 @@ fn load_workspace() -> Result<Workspace, String> {
             ));
         }
         action.feature_profiles.push(RustFeatureProfile {
+            direct_test_consumer,
             name,
             targets,
             features,
@@ -4528,7 +4553,7 @@ fn run_rust_action(
             ));
         }
     }
-    let mut built = BTreeSet::new();
+    let mut built = BTreeMap::new();
     compile_rust_component(
         workspace,
         component,
@@ -4542,6 +4567,7 @@ fn run_rust_action(
             sanitizer,
         },
         feature_profile,
+        None,
         &mut built,
     )?;
     for binary in action
@@ -4589,7 +4615,7 @@ fn run_rust_action(
             compile_env,
             sanitizer,
         };
-        let mut test_built = BTreeSet::new();
+        let mut test_built = BTreeMap::new();
         // Inline tests emit a test executable, not the library that separate
         // host harnesses and binary tests may link via self_extern.
         if target != test_target
@@ -4604,16 +4630,25 @@ fn run_rust_action(
                     ..test_mode
                 },
                 "default",
+                None,
                 &mut test_built,
             )?;
         }
-        compile_rust_component(workspace, component, &test_mode, "default", &mut test_built)?;
+        let test_build = compile_rust_component(
+            workspace,
+            component,
+            &test_mode,
+            "default",
+            None,
+            &mut test_built,
+        )?;
         for test in &action.tests {
             run_declared_test(
                 workspace,
                 component,
                 action,
                 test,
+                &test_build.externs,
                 test_target,
                 release,
                 sanitizer,
@@ -4728,13 +4763,29 @@ fn apply_generated_compile_env(command: &mut Command, action: &RustAction, outpu
     }
 }
 
+struct ComponentBuild {
+    output: Option<PathBuf>,
+    externs: Vec<String>,
+}
+
+impl ComponentBuild {
+    fn extern_argument(&self, alias: &str) -> Result<String, String> {
+        let output = self
+            .output
+            .as_ref()
+            .ok_or_else(|| format!("NativeDependencyArtifactMissing {{ alias: {alias} }}"))?;
+        Ok(format!("{alias}={}", output.display()))
+    }
+}
+
 fn compile_rust_component(
     workspace: &Workspace,
     component: &Component,
     mode: &RustCompileMode<'_>,
     feature_profile: &str,
-    built: &mut BTreeSet<String>,
-) -> Result<(), String> {
+    direct_test_consumer: Option<&str>,
+    built: &mut BTreeMap<String, Option<PathBuf>>,
+) -> Result<ComponentBuild, String> {
     let RustCompileMode {
         target,
         compile_target,
@@ -4744,20 +4795,24 @@ fn compile_rust_component(
         compile_env,
         sanitizer,
     } = *mode;
-    let build_key = format!(
-        "{}#{target}#{compile_target}#{feature_profile}#{}",
-        component.id,
-        sanitizer.unwrap_or("none")
-    );
-    if !test && built.contains(&build_key) {
-        return Ok(());
-    }
     let action = component.rust_action.as_ref().ok_or_else(|| {
         format!(
             "NativeDependencyActionMissing {{ component: {} }}",
             component.id
         )
     })?;
+    authorize_provider_profile(action, feature_profile, direct_test_consumer)?;
+    let build_key = format!(
+        "{}#{target}#{compile_target}#{feature_profile}#{}",
+        component.id,
+        sanitizer.unwrap_or("none")
+    );
+    if !test && let Some(output) = built.get(&build_key) {
+        return Ok(ComponentBuild {
+            output: output.clone(),
+            externs: Vec::new(),
+        });
+    }
     if let Some(ptx) = action
         .ptx
         .as_ref()
@@ -4773,6 +4828,7 @@ fn compile_rust_component(
             gpu_arch.unwrap_or(&ptx.default_gpu_arch),
         )?;
     }
+    let mut externs = Vec::new();
     for external in action.externs.iter().filter(|external| {
         rust_extern_active(
             external,
@@ -4818,7 +4874,7 @@ fn compile_rust_component(
                 component.id, dependency.id
             ));
         }
-        compile_rust_component(
+        let provider = compile_rust_component(
             workspace,
             dependency,
             &RustCompileMode {
@@ -4826,15 +4882,21 @@ fn compile_rust_component(
                 ..*mode
             },
             rust_extern_provider_profile(external, feature_profile),
+            (test && component.class == "TEST" && external.test_only)
+                .then_some(component.id.as_str()),
             built,
         )?;
+        externs.push(provider.extern_argument(&external.crate_name)?);
     }
 
     if action.crate_type == "none" {
         if !test {
-            built.insert(build_key);
+            built.insert(build_key, None);
         }
-        return Ok(());
+        return Ok(ComponentBuild {
+            output: None,
+            externs,
+        });
     }
 
     let output_dir = native_output_dir(workspace, target, compile_target, release)?;
@@ -4848,7 +4910,7 @@ fn compile_rust_component(
     let output = if test {
         output_dir.join(format!("{}_tests{extension}", action.crate_name))
     } else {
-        native_artifact(
+        native_artifact_path(
             workspace,
             action,
             target,
@@ -4878,38 +4940,8 @@ fn compile_rust_component(
     apply_rust_features(&mut command, component, action, target, feature_profile);
     apply_rust_compile_env(&mut command, action, compile_env);
     apply_generated_compile_env(&mut command, action, &output_dir);
-    for external in action.externs.iter().filter(|external| {
-        rust_extern_active(
-            external,
-            action,
-            target,
-            compile_target,
-            feature_profile,
-            test,
-        )
-    }) {
-        let dependency = workspace
-            .components
-            .iter()
-            .find(|candidate| candidate.cargo_package == external.package)
-            .ok_or("NativeDependencyDisappeared")?;
-        let dependency_action = dependency
-            .rust_action
-            .as_ref()
-            .ok_or("NativeDependencyActionDisappeared")?;
-        command.arg("--extern").arg(format!(
-            "{}={}",
-            external.crate_name,
-            native_artifact(
-                workspace,
-                dependency_action,
-                target,
-                compile_target,
-                release,
-                rust_extern_provider_profile(external, feature_profile),
-            )?
-            .display()
-        ));
+    for argument in &externs {
+        command.arg("--extern").arg(argument);
     }
     if test {
         command.arg("--test").arg("-Zpanic-abort-tests");
@@ -4944,9 +4976,12 @@ fn compile_rust_component(
     if test {
         execute_test(&output, component, action.test_stack_bytes)?;
     } else {
-        built.insert(build_key);
+        built.insert(build_key, Some(output.clone()));
     }
-    Ok(())
+    Ok(ComponentBuild {
+        output: Some(output),
+        externs,
+    })
 }
 
 fn run_declared_test(
@@ -4954,6 +4989,7 @@ fn run_declared_test(
     component: &Component,
     action: &RustAction,
     test: &RustTest,
+    externs: &[String],
     target: &str,
     release: bool,
     sanitizer: Option<&str>,
@@ -4996,31 +5032,8 @@ fn run_declared_test(
         ));
     }
     apply_test_stack(&mut command, action, compile_target);
-    for external in action.externs.iter().filter(|external| {
-        rust_extern_active(external, action, target, compile_target, "default", true)
-    }) {
-        let dependency = workspace
-            .components
-            .iter()
-            .find(|candidate| candidate.cargo_package == external.package)
-            .ok_or("NativeDependencyDisappeared")?;
-        let dependency_action = dependency
-            .rust_action
-            .as_ref()
-            .ok_or("NativeDependencyActionDisappeared")?;
-        command.arg("--extern").arg(format!(
-            "{}={}",
-            external.crate_name,
-            native_artifact(
-                workspace,
-                dependency_action,
-                target,
-                compile_target,
-                release,
-                &external.provider_profile,
-            )?
-            .display()
-        ));
+    for argument in externs {
+        command.arg("--extern").arg(argument);
     }
     apply_rust_compile_target(&mut command, compile_target)?;
     apply_rust_sanitizer(&mut command, sanitizer, compile_target)?;
@@ -5596,7 +5609,46 @@ fn ensure_artifact_directory(output_dir: &Path) -> Result<(), String> {
         .map_err(|error| format!("ArtifactDirectoryError {{ detail: {error} }}"))
 }
 
+fn authorize_provider_profile(
+    action: &RustAction,
+    profile: &str,
+    consumer: Option<&str>,
+) -> Result<(), String> {
+    if let Some(required) = action
+        .feature_profiles
+        .iter()
+        .find(|p| p.name == profile)
+        .and_then(|p| p.direct_test_consumer.as_deref())
+        && consumer != Some(required)
+    {
+        return Err(format!(
+            "RestrictedProviderProfile {{ provider: {}, profile: {profile} }}",
+            action.crate_name
+        ));
+    }
+    Ok(())
+}
+
 fn native_artifact(
+    workspace: &Workspace,
+    action: &RustAction,
+    target: &str,
+    compile_target: &str,
+    release: bool,
+    feature_profile: &str,
+) -> Result<PathBuf, String> {
+    authorize_provider_profile(action, feature_profile, None)?;
+    native_artifact_path(
+        workspace,
+        action,
+        target,
+        compile_target,
+        release,
+        feature_profile,
+    )
+}
+
+fn native_artifact_path(
     workspace: &Workspace,
     action: &RustAction,
     target: &str,
@@ -6140,6 +6192,220 @@ mod tests {
             components,
             interface_bindings: Vec::new(),
         }
+    }
+
+    #[test]
+    #[ignore = "requires the pinned native host toolchain"]
+    fn cold_declared_test_compiles_and_links_restricted_provider() {
+        let host = host_family().unwrap();
+        let mut provider = load_workspace()
+            .unwrap()
+            .components
+            .into_iter()
+            .find(|c| c.id == "org.mrml.library.json")
+            .unwrap();
+        provider.id = "org.mrml.fixture.provider".into();
+        provider.cargo_package = "fixture-provider".into();
+        provider.dependencies.clear();
+        provider.features = vec!["sample".into()];
+        let action = provider.rust_action.as_mut().unwrap();
+        action.crate_name = "fixture_provider".into();
+        action.source = "provider.rs".into();
+        action.externs.clear();
+        let mut consumer = component("fixture_consumer", &["fixture-provider"]);
+        let mut harness = action.clone();
+        harness.crate_name = "fixture_consumer".into();
+        harness.source = "consumer.rs".into();
+        harness.tests.push(RustTest {
+            name: "fixture_declared".into(),
+            source: "declared.rs".into(),
+            self_extern: false,
+        });
+        harness.externs.push(RustExtern {
+            package: provider.cargo_package.clone(),
+            crate_name: "fixture_alias".into(),
+            targets: vec![host.into()],
+            feature: None,
+            provider_profile: "sample".into(),
+            provider_profiles: BTreeMap::new(),
+            test_only: true,
+        });
+        consumer.rust_action = Some(harness);
+        action.feature_profiles.push(RustFeatureProfile {
+            name: "sample".into(),
+            targets: vec![host.into()],
+            features: vec!["sample".into()],
+            direct_test_consumer: Some(consumer.id.clone()),
+        });
+
+        let mut ws = workspace(vec![provider, consumer]);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        ws.root =
+            std::env::temp_dir().join(format!("mrml-provider-{}-{nonce}", std::process::id()));
+        fs::create_dir(&ws.root).unwrap();
+        fs::write(
+            ws.root.join("provider.rs"),
+            r#"#[cfg(feature="sample")] pub fn sample() -> u8 { 73 }"#,
+        )
+        .unwrap();
+        fs::write(ws.root.join("consumer.rs"), "pub fn ordinary() {}").unwrap();
+        fs::write(
+            ws.root.join("declared.rs"),
+            "#[test] fn calls_provider() { assert_eq!(fixture_alias::sample(), 73); }",
+        )
+        .unwrap();
+
+        let request = RustActionRequest {
+            operation: "build",
+            target: host,
+            release: false,
+            gpu_arch: None,
+            feature_profile: "default",
+            compile_env: &BTreeMap::new(),
+            sanitizer: None,
+        };
+        let root = &ws.components[1];
+        let out = native_output_dir(&ws, host, default_rust_target(host).unwrap(), false).unwrap();
+        let restricted = out.join("libfixture_provider__sample.rlib");
+        run_rust_action(&ws, root, request).unwrap();
+        assert!(out.join("libfixture_consumer.rlib").is_file());
+        assert!(!restricted.exists());
+        run_rust_action(
+            &ws,
+            root,
+            RustActionRequest {
+                operation: "test",
+                ..request
+            },
+        )
+        .unwrap();
+        assert!(restricted.is_file());
+        fs::remove_dir_all(&ws.root).unwrap();
+    }
+
+    #[test]
+    fn restricted_provider_profile_requires_direct_root_test_even_on_cache_hit() {
+        let template = load_workspace()
+            .unwrap()
+            .components
+            .into_iter()
+            .find_map(|c| c.rust_action)
+            .unwrap();
+        let make = |name: &str| {
+            let mut c = component(name, &[]);
+            let mut action = template.clone();
+            action.crate_name = name.into();
+            action.crate_type = "none".into();
+            action.ptx = None;
+            action.externs.clear();
+            action.feature_profiles.clear();
+            c.rust_action = Some(action);
+            c
+        };
+        let edge = |package: &str, profile: &str, test_only| RustExtern {
+            package: package.into(),
+            crate_name: package.into(),
+            targets: vec!["WINDOWS".into()],
+            feature: None,
+            provider_profile: profile.into(),
+            provider_profiles: BTreeMap::new(),
+            test_only,
+        };
+        let mut provider = make("fixture_provider");
+        let mut consumer = make("fixture_consumer");
+        provider
+            .rust_action
+            .as_mut()
+            .unwrap()
+            .feature_profiles
+            .push(RustFeatureProfile {
+                name: "sample".into(),
+                targets: vec!["WINDOWS".into()],
+                features: vec![],
+                direct_test_consumer: Some(consumer.id.clone()),
+            });
+        consumer.rust_action.as_mut().unwrap().externs.push(edge(
+            "fixture_provider",
+            "sample",
+            true,
+        ));
+        let mut other = make("other");
+        let mode = RustCompileMode {
+            target: "WINDOWS",
+            compile_target: "x86_64-pc-windows-msvc",
+            release: false,
+            test: true,
+            gpu_arch: None,
+            compile_env: &BTreeMap::new(),
+            sanitizer: None,
+        };
+        let ws = workspace(vec![provider.clone()]);
+        let key = format!("{}#WINDOWS#x86_64-pc-windows-msvc#sample#none", provider.id);
+        let cache = BTreeMap::from([(key, Some(PathBuf::from("approved.rlib")))]);
+        let run = |ws: &Workspace, root: &Component, test, profile, warm| {
+            let mut built = if warm { cache.clone() } else { BTreeMap::new() };
+            compile_rust_component(
+                ws,
+                root,
+                &RustCompileMode { test, ..mode },
+                profile,
+                None,
+                &mut built,
+            )
+            .map(|result| result.externs)
+        };
+        assert_eq!(
+            run(&ws, &consumer, true, "default", true).unwrap(),
+            ["fixture_provider=approved.rlib"]
+        );
+        other
+            .rust_action
+            .as_mut()
+            .unwrap()
+            .externs
+            .push(edge("fixture_provider", "sample", true));
+        for warm in [false, true] {
+            assert!(
+                run(&ws, &other, true, "default", warm)
+                    .unwrap_err()
+                    .starts_with("RestrictedProviderProfile")
+            );
+            assert!(
+                run(&ws, &provider, false, "sample", warm)
+                    .unwrap_err()
+                    .starts_with("RestrictedProviderProfile")
+            );
+        }
+        consumer.rust_action.as_mut().unwrap().externs[0].test_only = false;
+        assert!(
+            run(&ws, &consumer, false, "default", true)
+                .unwrap_err()
+                .starts_with("RestrictedProviderProfile")
+        );
+        other.rust_action.as_mut().unwrap().externs =
+            vec![edge("fixture_consumer", "default", true)];
+        let transitive = workspace(vec![provider, consumer]);
+        assert!(
+            run(&transitive, &other, true, "default", true)
+                .unwrap_err()
+                .starts_with("RestrictedProviderProfile")
+        );
+    }
+
+    #[test]
+    fn declared_test_extern_uses_provider_output() {
+        let output = PathBuf::from("fixture/libprovider__core.rlib");
+        let provider = ComponentBuild {
+            output: Some(output.clone()),
+            externs: Vec::new(),
+        };
+        let argument = provider.extern_argument("fixture_alias").unwrap();
+        let (alias, linked) = argument.split_once('=').unwrap();
+        assert_eq!(alias, "fixture_alias");
+        assert_eq!(Path::new(linked), output);
     }
 
     #[test]
