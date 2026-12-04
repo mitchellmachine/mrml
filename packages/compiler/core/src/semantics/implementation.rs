@@ -455,9 +455,8 @@ pub fn analyze_constants<
             Item::Const(constant) | Item::Static(constant) => constant,
             Item::TypeAlias(alias) => {
                 // Trait checking validates aliases that resolve to trait object types.
-                if module
-                    .trait_object_alias_target(alias.target.text)
-                    .is_none()
+                if module.trait_object_alias_target(alias.target.text).is_none()
+                    && module.external_unit_enum_variants(alias.target.text).is_none()
                 {
                     resolve_layout_leaf(
                         module,

@@ -333,7 +333,8 @@ impl<'source> SourceTraitDeclarationTable<'source> {
                 && !table.external_core_visible
                 && (alias.name != "core"
                     || module.type_item("core").is_some()
-                    || module.imported_primitive("core").is_some())
+                    || module.imported_primitive("core").is_some()
+                    || module.imported_external_unit_enum("core"))
             {
                 return Err(SourceTraitDeclarationError::ShadowedCoreMarkerImport(span));
             }
@@ -358,7 +359,8 @@ impl<'source> SourceTraitDeclarationTable<'source> {
         table.builtin_sized_shadowed = table.get("Sized").is_some()
             || module.type_item("Sized").is_some()
             || module.imported_primitive("Sized").is_some()
-            || module.imported_enum_variant("Sized").is_some();
+            || module.imported_enum_variant("Sized").is_some()
+            || module.imported_external_unit_enum("Sized");
         for item in module.items().iter().flatten() {
             let Item::Trait(declaration) = item else {
                 continue;
@@ -1440,11 +1442,15 @@ impl<'source> SourceTraitImplementationTable<'source> {
             let target = match binding {
                 crate::parser::TypeBinding::Primitive(primitive) => primitive,
                 crate::parser::TypeBinding::SizedMarker
+                | crate::parser::TypeBinding::ExternalUnitEnum
                 | crate::parser::TypeBinding::EnumVariant { .. } => continue,
                 crate::parser::TypeBinding::Declaration(index) => match &module.items()[index] {
                     Some(Item::Struct(structure)) => structure.name,
                     Some(Item::Enum(enumeration)) => enumeration.name,
                     Some(Item::TypeAlias(alias)) => {
+                        if module.external_unit_enum_variants(alias.target.text).is_some() {
+                            continue;
+                        }
                         if let Some(target) = module.trait_object_alias_target(alias.target.text) {
                             target
                         } else {

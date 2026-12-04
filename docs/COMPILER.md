@@ -494,8 +494,9 @@ can expose these names directly or through public aliases. The functions bind
 in the value namespace and take explicit type arguments. The `offset_of`
 macro binds in a separate macro namespace and retains its own visibility.
 Scalar module initializers can call all three imports by their local names
-or through `self::` and `crate::`. Other external imports produce a source
-error.
+or through `self::` and `crate::`. Hosted compilation can additionally import
+one enum layout from an explicit `--extern-enum CRATE=PATH` input. Other
+external imports produce a source error.
 Boolean and integer constant initializers, const-helper bodies, and inline
 const blocks can read previously evaluated module constants through their
 aliases. Local bindings keep precedence. Initializers can also call
@@ -745,13 +746,32 @@ Wider discriminants require an explicit integer representation, following
 rustc's future-compatibility lint `repr_c_enums_larger_than_int`.
 
 On hosted x86-64, the default Rust layout supports one tuple variant
-carrying a single local native enum and at least one unit alternative.
+carrying a single native enum and at least one unit alternative.
 The field type must have only unit variants, implicit discriminants, and
 one-byte size and alignment. The field's variants plus the outer unit
 alternatives must fit the 256 byte values. Configuration selects the
 active fields and variants before this check. Local type aliases can name
-the field type. This shape supports size and alignment queries. Payload
-values, pattern binding, and payload derives remain unsupported.
+the field type. This shape supports size and alignment queries.
+
+The field type can be declared locally or imported from the explicitly
+supplied Rust declaration at `CRATE=PATH`. The file must define one public
+native enum with implicit one-byte tags and may carry the layout-neutral
+built-in derives `Clone`, `Copy`, `Debug`, `Eq`, and `PartialEq`. The input
+contributes layout to this payload position, including through local
+type aliases. For the compiler driver's
+`mrml_rustc::ObjectFormat`, use the actual declaration at
+`packages/compiler/core/src/object_format.rs`.
+
+Closed matches can fold in exported zero-argument `extern "C"` integer
+functions. Each immutable local is a direct enum construction, and the
+tail matches one of those locals. A tuple pattern can bind one imported
+payload whose declaration derives `Copy` and `Clone`. The binding keeps
+the payload's nominal type in nested matches. Each match covers its
+variants explicitly or ends with a wildcard. Arms contain nested closed
+matches or integer literals of the return type. Unselected arms receive
+the same type and exhaustiveness checks. The scope covers local enums
+without explicit trait implementations. Dynamic enum values, general
+patterns, and payload derives remain separate work.
 
 On hosted x86-64, an enum with an integer or C representation can have
 up to eight fields in each tuple or named-field variant. Fields can use

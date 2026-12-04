@@ -2774,6 +2774,21 @@ mod tests {
     }
 
     #[test]
+    fn external_unit_enum_declaration_checks_visibility_shape_and_derives() {
+        for source in [
+            "enum Format { Elf, Coff }",
+            "pub enum Format { Only }",
+            "pub enum Format { Elf = 2, Coff }",
+            "pub enum Format { Elf(u8), Coff }",
+            "#[derive(Other)] pub enum Format { Elf, Coff }",
+            "#[derive(Clone, Clone)] pub enum Format { Elf, Coff }",
+            "pub enum Format { Elf, Coff } pub enum Another { One, Two }",
+        ] {
+            assert!(ExternalUnitEnum::parse("dep", source, crate::TargetLayout::X86_64).is_err());
+        }
+    }
+
+    #[test]
     fn native_enum_layout_requires_one_local_niche_payload() {
         let source = concat!(
             "enum EmitKind { Pe, Object(#[cfg(any())] Missing, Output), ElfExecutable } ",

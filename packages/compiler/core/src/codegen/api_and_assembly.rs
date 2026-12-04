@@ -948,11 +948,15 @@ pub fn compile_x86_64_constant_function<
             span: function.body_expression_span,
         });
     }
+    emit_x86_64_integer_return(value, function.body_expression_span)
+}
+
+pub(crate) fn emit_x86_64_integer_return<const MAX_BYTES: usize>(
+    value: u128,
+    span: Span,
+) -> Result<MachineCode<MAX_BYTES>, CodegenError> {
     if MAX_BYTES < X86_64_RETURN_CONSTANT_BYTES {
-        return Err(CodegenError {
-            kind: CodegenErrorKind::OutputTooSmall,
-            span: function.body_expression_span,
-        });
+        return Err(CodegenError { kind: CodegenErrorKind::OutputTooSmall, span });
     }
 
     let mut bytes = [0u8; MAX_BYTES];
