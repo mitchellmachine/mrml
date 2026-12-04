@@ -1,6 +1,6 @@
 // Wire binding for an already reserved stopped pair. A matching request cannot
 // create a reservation, approve placement, or detach a member from its owner.
-use super::{invalid, operation::BINDING, std};
+use super::{invalid, operation::{BINDING, SELECTION}, std};
 use crate::stopped_fixture::{MEMBERS, StoppedFixtureSetting, SupervisorPairLease};
 use mrml_package_format::ActivatedSystemRelease;
 use std::io::{self, Read, Write};
@@ -8,14 +8,17 @@ use std::io::{self, Read, Write};
 // The capacity owner supplies a fresh identifier for its single outstanding
 // transaction. It is public correlation data, never a bearer credential.
 pub(crate) type Transaction = core::num::NonZeroU128;
-const OFFER_BYTES: usize = 8 + 16 + 2 * 3 * 4;
+const CHECKPOINT_OFFSET: usize = 8 + 16;
+const GENERATIONS_OFFSET: usize = CHECKPOINT_OFFSET + 32;
+const OFFER_BYTES: usize = GENERATIONS_OFFSET + 2 * 3 * 4;
 const REQUEST_BYTES: usize = 8 + OFFER_BYTES + 40 + 2 * (8 + 64);
 
-fn offer(lease: &SupervisorPairLease<'_>, transaction: Transaction) -> [u8; OFFER_BYTES] {
+fn offer(lease: &SupervisorPairLease<'_>, transaction: Transaction, checkpoint: [u8; 32]) -> [u8; OFFER_BYTES] {
     let mut out = [0; OFFER_BYTES];
-    out[..8].copy_from_slice(b"MRMLPOF1");
+    out[..8].copy_from_slice(b"MRMLPOF2");
     out[8..24].copy_from_slice(&transaction.get().to_le_bytes());
-    for (dest, (image, ram, cpu)) in out[24..].chunks_exact_mut(12).zip(lease.registrations()) {
+    out[CHECKPOINT_OFFSET..GENERATIONS_OFFSET].copy_from_slice(&checkpoint);
+    for (dest, (image, ram, cpu)) in out[GENERATIONS_OFFSET..].chunks_exact_mut(12).zip(lease.registrations()) {
         for (field, generation) in dest.chunks_exact_mut(4)
             .zip([image.generation(), ram.generation(), cpu.generation()]) {
             field.copy_from_slice(&generation.to_le_bytes());
@@ -24,14 +27,16 @@ fn offer(lease: &SupervisorPairLease<'_>, transaction: Transaction) -> [u8; OFFE
     out
 }
 
-fn request(activation: ActivatedSystemRelease, offer: &[u8; OFFER_BYTES]) -> io::Result<[u8; REQUEST_BYTES]> {
+fn request(activation: ActivatedSystemRelease, offer: &[u8; OFFER_BYTES], checkpoint: [u8; 32]) -> io::Result<[u8; REQUEST_BYTES]> {
     let setting = StoppedFixtureSetting::value(activation).map_err(|_| invalid())?;
-    if setting.as_bytes() != BINDING || &offer[..8] != b"MRMLPOF1"
-        || offer[8..24] == [0; 16] || offer[24..].chunks_exact(4).any(|field| field == [0; 4]) {
+    if setting.as_bytes() != BINDING || &offer[..8] != b"MRMLPOF2"
+        || offer[8..CHECKPOINT_OFFSET] == [0; 16]
+        || offer[CHECKPOINT_OFFSET..GENERATIONS_OFFSET] != checkpoint
+        || offer[GENERATIONS_OFFSET..].chunks_exact(4).any(|field| field == [0; 4]) {
         return Err(invalid());
     }
     let mut out = [0; REQUEST_BYTES];
-    out[..8].copy_from_slice(b"MRMLPRQ1");
+    out[..8].copy_from_slice(b"MRMLPRQ2");
     let (echo, selection) = out[8..].split_at_mut(OFFER_BYTES);
     echo.copy_from_slice(offer);
     selection[..40].copy_from_slice(setting.as_bytes());
@@ -88,18 +93,32 @@ pub(crate) fn check_malformed_offer(request: StartupRequest<'_, '_>) {
 // Called by the designated worker only after the journal recovered the signed
 // pair. The worker never interprets the offered generations as its own handles.
 fn reply(stream: &mut (impl Read + Write), recovered: ActivatedSystemRelease) -> io::Result<[u8; 40]> {
+    reply_for_checkpoint(stream, recovered, SELECTION)
+}
+
+fn reply_for_checkpoint(stream: &mut (impl Read + Write), recovered: ActivatedSystemRelease,
+    checkpoint: [u8; 32]) -> io::Result<[u8; 40]> {
     let mut offered = [0; OFFER_BYTES];
     stream.read_exact(&mut offered)?;
-    let frame = request(recovered, &offered)?;
+    let frame = request(recovered, &offered, checkpoint)?;
     stream.write_all(&frame)?;
     Ok(receipt(&frame))
 }
 
 // This is a confirmation on the owner's existing process-bound channel.
 // Its public digest binds the full request and grants no transferable rights.
+#[cfg(target_os = "linux")]
+pub(crate) fn exchange_file_startup(mut owner: std::os::unix::net::UnixStream,
+    proposal: crate::hosted_recovery_probe::tests::FileStartupRequest<'_>) -> io::Result<()> {
+    let (checkpoint, activation, _) = proposal.selection();
+    let expected = reply_for_checkpoint(&mut owner, activation, checkpoint)?;
+    owner.shutdown(std::net::Shutdown::Write)?;
+    confirm(&mut owner, expected)
+}
+
 fn receipt(frame: &[u8; REQUEST_BYTES]) -> [u8; 40] {
     let mut result = [0; 40];
-    result[..8].copy_from_slice(b"MRMLPLN1");
+    result[..8].copy_from_slice(b"MRMLPLN2");
     result[8..].copy_from_slice(&mrml_crypto::Sha256::digest(frame));
     result
 }
@@ -127,9 +146,14 @@ impl<'a, 'lease> PendingRequest<'a, 'lease> {
     // Success verifies the proposal only. Lending still needs the resource
     // owner's distinct approval on this exact authenticated worker session.
     pub(crate) fn exchange(pending: &mut Option<Self>, stream: &mut (impl Read + Write)) -> io::Result<[u8; 40]> {
+        Self::exchange_for_checkpoint(pending, stream, SELECTION)
+    }
+
+    pub(crate) fn exchange_for_checkpoint(pending: &mut Option<Self>,
+        stream: &mut (impl Read + Write), checkpoint: [u8; 32]) -> io::Result<[u8; 40]> {
         let current = pending.take().ok_or_else(invalid)?;
-        let offered = offer(current.lease, current.transaction);
-        let expected = request(current.lease.activation(), &offered)?;
+        let offered = offer(current.lease, current.transaction, checkpoint);
+        let expected = request(current.lease.activation(), &offered, checkpoint)?;
         stream.write_all(&offered)?;
         let mut got = [0; REQUEST_BYTES];
         stream.read_exact(&mut got)?;
@@ -189,7 +213,14 @@ pub(crate) fn check_signed_exchange(lease: &SupervisorPairLease<'_>, recovered: 
         fn flush(&mut self) -> io::Result<()> { Ok(()) }
     }
     let transaction = Transaction::new(91).unwrap();
-    let offered = offer(lease, transaction);
+    let offered = offer(lease, transaction, SELECTION);
+    let mut wrong_checkpoint = offered;
+    wrong_checkpoint[CHECKPOINT_OFFSET..GENERATIONS_OFFSET]
+        .copy_from_slice(&super::operation::FILE_SELECTION);
+    let mut refused = Transcript { input: &wrong_checkpoint, output: std::vec::Vec::new() };
+    assert!(reply(&mut refused, recovered).is_err());
+    assert!(refused.output.is_empty());
+
     let mut worker = Transcript { input: &offered, output: std::vec::Vec::new() };
     let expected = reply(&mut worker, recovered).unwrap();
     confirm(&mut expected.as_slice(), expected).unwrap();
@@ -201,14 +232,14 @@ pub(crate) fn check_signed_exchange(lease: &SupervisorPairLease<'_>, recovered: 
         let mut pending = Some(PendingRequest::new(lease, tx));
         let mut owner = Transcript { input: bytes, output: std::vec::Vec::new() };
         assert_eq!(PendingRequest::exchange(&mut pending, &mut owner).is_ok(), valid);
-        assert_eq!(owner.output, offer(lease, tx));
+        assert_eq!(owner.output, offer(lease, tx, SELECTION));
         let mut replay = Transcript { input: &good, output: std::vec::Vec::new() };
         assert!(PendingRequest::exchange(&mut pending, &mut replay).is_err());
         assert!(replay.output.is_empty());
     };
     check(&good, transaction, true);
     check(&good, Transaction::new(92).unwrap(), false);
-    for index in [0, 8 + 24, 8 + 36, 8 + OFFER_BYTES + 8, REQUEST_BYTES - 1] {
+    for index in [0, 8 + CHECKPOINT_OFFSET, 8 + GENERATIONS_OFFSET, 8 + GENERATIONS_OFFSET + 12, 8 + OFFER_BYTES + 8, REQUEST_BYTES - 1] {
         let mut wrong = good.clone();
         wrong[index] ^= 1;
         check(&wrong, transaction, false);
