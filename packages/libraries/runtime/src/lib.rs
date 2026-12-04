@@ -18,7 +18,7 @@ mod time;
 mod vector;
 
 #[cfg(windows)]
-pub use mrml_windows::{LockedPages, is_git_owner_pipe, seal_git_fixture, unlock_git_fixture, forget_git_fixture, approved_git_pipe_image, same_logon_child, submit_git_key_notice};
+pub use mrml_windows::{LockedPages, is_git_owner_pipe, seal_git_fixture, unlock_git_fixture, forget_git_fixture, approved_git_pipe_image, same_logon_child, publish_git_reservation, discard_git_reservation, submit_git_key_notice};
 
 pub use args::command_arguments;
 pub use channel::{
