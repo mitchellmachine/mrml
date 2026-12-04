@@ -298,6 +298,24 @@ fn check_installed_owner_provisioning<const S: usize>(
         .unwrap(),
         activation.release(),
     );
+    // Preflight uses no capacity ledgers. Provisioning below rechecks the request
+    // and refuses absent grants even after a successful image inspection.
+    let inspect = |policy, activation, roles| {
+        ServicePairProvisionRequest { activation, policy, domains }
+            .check_images(owner, files, roles)
+            .map(|pair| pair.map(|m| (m.binding.domain(), m.stopped_image_pages_per_copy())))
+    };
+    assert_eq!(inspect(policy, activation, roles).unwrap(),
+               domains.map(|d| (d.domain, d.total_pages / 2)));
+    assert_eq!(inspect(policy, stale, roles), Err(ServiceGuestPairError::RequestMismatch));
+    let mut stale_policy = policy;
+    stale_policy.configuration_revision += 1;
+    assert_eq!(inspect(stale_policy, activation, roles), Err(ServiceGuestPairError::RequestMismatch));
+    stale_policy = policy;
+    stale_policy.recovery_root_generation += 1;
+    assert_eq!(inspect(stale_policy, activation, roles), Err(ServiceGuestPairError::RequestMismatch));
+    assert_eq!(inspect(policy, activation, [roles[1], roles[0]]), Err(ServiceGuestPairError::RequestMismatch));
+
     let mut previous = None;
     let mut provision = |activation,
                          domains,
