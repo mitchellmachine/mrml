@@ -5498,7 +5498,14 @@ fn apply_rust_sanitizer(
 fn apply_rust_compile_target(command: &mut Command, compile_target: &str) -> Result<(), String> {
     match compile_target {
         "x86_64-pc-windows-gnullvm" => {
-            command.args(["-C", "linker=rust-lld", "-C", "target-feature=+crt-static"]);
+            command.args([
+                "-C",
+                "linker=rust-lld",
+                "-C",
+                "link-arg=--no-insert-timestamp",
+                "-C",
+                "target-feature=+crt-static",
+            ]);
         }
         "x86_64-unknown-linux-gnu" | "x86_64-unknown-none" => {
             command.args(["--target", compile_target]);
