@@ -1,0 +1,206 @@
+use super::{CompileError, CompileErrorKind, runtime_type_name};
+use crate::expression::{
+    ClosedEnumName, ClosedEnumType, ClosedEnumVariant, MAX_CLOSED_ENUM_BINDINGS,
+};
+use crate::semantics::{ResolvedSourceType, resolve_module_type_name};
+use crate::{
+    CodegenErrorKind, EnumDeclaration, ExpressionError, ExpressionErrorKind, ExpressionParser,
+    Function, FunctionAbi, IntegerType, Item, Lexer, Module, Span,
+};
+
+fn declaration<'module, 'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    path: &'source str,
+) -> Option<(ClosedEnumName<'source>, &'module EnumDeclaration<'source>)> {
+    if let Some(external) = module.external_unit_enum_declaration(path) {
+        return external.derives_copy.then_some((ClosedEnumName::External {
+            crate_name: external.crate_name,
+            enum_name: external.declaration.name,
+        }, &external.declaration));
+    }
+    let ResolvedSourceType::Enum(declaration) = resolve_module_type_name(module, path).ok()? else {
+        return None;
+    };
+    // The closed path has no calls or destruction. A local enum with
+    // an explicit implementation stays with the general compiler.
+    let has_implementation = module.items().iter().flatten().any(|item| {
+        let Item::TraitImplementation(implementation) = item else { return false };
+        matches!(
+            resolve_module_type_name(module, implementation.self_type.text),
+            Ok(ResolvedSourceType::Enum(owner)) if owner.name == declaration.name
+        )
+    });
+    (!has_implementation).then_some((ClosedEnumName::Local(declaration.name), declaration))
+}
+
+fn resolve_variant<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    path: &'source str,
+    variant: &str,
+) -> Option<ClosedEnumVariant<'source>> {
+    let (name, enumeration) = declaration(module, path)?;
+    let variant = enumeration.native_byte_variant(variant)?;
+    let field = if let Some(path) = variant.payload {
+        let (name @ ClosedEnumName::External { .. }, enumeration) = declaration(module, path)? else {
+            return None;
+        };
+        Some(ClosedEnumType { name, variants: enumeration.native_byte_unit_variants()? })
+    } else {
+        None
+    };
+    Some(ClosedEnumVariant {
+        ty: ClosedEnumType { name, variants: variant.count },
+        index: variant.index,
+        field,
+    })
+}
+
+fn error(source_start: usize, error: ExpressionError) -> CompileError {
+    CompileError {
+        kind: CompileErrorKind::Codegen(CodegenErrorKind::Expression(error.kind)),
+        span: Some(Span {
+            start: source_start + error.span.start,
+            end: source_start + error.span.end,
+        }),
+    }
+}
+
+/// Fold a local-only match once its whole body is known to be pure.
+/// The ordinary runtime compiler handles other function bodies.
+pub(super) fn fold<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    function: &Function<'source, MAX_PARAMETERS>,
+) -> Result<Option<u128>, CompileError> {
+    if function.abi != FunctionAbi::C
+        || !function.has_native_export_name()
+        || function.parameter_count() != 0
+        || !module.items().iter().flatten().any(|item| matches!(item, Item::Enum(_)))
+        || !Lexer::new(function.body_expression).next_token().ok().flatten()
+            .is_some_and(|token| token.text == "let")
+    {
+        return Ok(None);
+    }
+    let Some(result_type) = function.return_type
+        .and_then(|ty| IntegerType::from_name(runtime_type_name(module, ty.text)))
+        .filter(|ty| ty.bits(64).is_some_and(|bits| bits <= 64))
+    else {
+        return Ok(None);
+    };
+    fold_body(module, function, result_type)
+}
+
+#[inline(never)]
+fn fold_body<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    function: &Function<'source, MAX_PARAMETERS>,
+    result_type: IntegerType,
+) -> Result<Option<u128>, CompileError> {
+    let Ok(body) = function.parse_body::<MAX_PARAMETERS>() else {
+        return Ok(None);
+    };
+    if body.local_count() == 0 || body.statement_count() != body.local_count()
+        || !Lexer::new(body.tail_expression).next_token().ok().flatten()
+            .is_some_and(|token| token.text == "match")
+    {
+        return Ok(None);
+    }
+    let start = function.body_expression_span.start;
+    let resolve = |path, name: &str| resolve_variant(module, path, name);
+    let mut bindings = [None; MAX_CLOSED_ENUM_BINDINGS];
+    let mut count = 0;
+    for local in body.locals().iter().flatten() {
+        if !local.initialized || local.mutable || module.binding_conflicts_with_value(local.name) {
+            return Ok(None);
+        }
+        let value = ExpressionParser::<1>::new(local.initializer)
+            .parse_closed_enum_constructor(&resolve)
+            .map_err(|failure| error(start + local.initializer_span.start, failure))?;
+        let Some(value) = value else { return Ok(None) };
+        if let Some(ty) = local.ty
+            && declaration(module, ty.text).map(|(name, _)| name) != Some(value.ty.name)
+        {
+            return Err(error(start, ExpressionError {
+                kind: ExpressionErrorKind::InvalidClosedEnumConstructor,
+                span: ty.span,
+            }));
+        }
+        if local.name != "_" {
+            let Some(slot) = bindings.get_mut(count) else {
+                return Err(error(start, ExpressionError {
+                    kind: ExpressionErrorKind::NestingLimitExceeded,
+                    span: local.name_span,
+                }));
+            };
+            *slot = Some((local.name, value));
+            count += 1;
+        }
+    }
+    ExpressionParser::<1>::new(body.tail_expression)
+        .fold_closed_enum_match(&mut bindings, count, &resolve, result_type)
+        .map(Some)
+        .map_err(|failure| error(start + body.tail_span.start, failure))
+}
+
+#[cfg(test)]
+pub(super) fn check_object_format_closed_matches(declaration: &str) {
+    use crate::{
+        CodegenOptions, ObjectFormat, TargetLayout, compile_hosted_source_function_with_enum_import,
+        compile_source_function,
+    };
+
+    const HEADER: &str = concat!(
+        "use mrml_rustc::ObjectFormat as Format; type Alias = Format; ",
+        "enum EmitKind { Pe, Object(Alias), ElfExecutable } ",
+        "enum Other { Elf64, Coff } ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+    );
+    const MATCH: &str = concat!(
+        "match kind { EmitKind::Object(format) => match format { ",
+        "Alias::Elf64 => -1, Alias::Coff => 42i32, }, ",
+        "EmitKind::Pe => 2, EmitKind::ElfExecutable => 3, }",
+    );
+    let cases = [
+        ("EmitKind::Object(Alias::Elf64)", "-1"),
+        ("EmitKind::Object(Alias::Coff)", "42"),
+        ("EmitKind::Pe", "2"),
+        ("EmitKind::ElfExecutable", "3"),
+    ];
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let target = TargetLayout::X86_64;
+        let external = crate::ExternalUnitEnum::parse("mrml_rustc", declaration, target).unwrap();
+        let compile = |source: &str| compile_hosted_source_function_with_enum_import::<
+            1024, 256, 8, 4, 8, 32,
+        >(source, "answer", format, target, CodegenOptions::CHECKED, Some(external)).map(|(object, _)| object);
+        for (constructor, expected) in cases {
+            let source = [HEADER, "{ let kind: EmitKind = ", constructor, "; ", MATCH, " }"].concat();
+            let control = [HEADER, "{ ", expected, " }"].concat();
+            let object = compile(&source).unwrap();
+            let expected = compile(&control).unwrap();
+            assert_eq!(object.bytes(), expected.bytes(), "{constructor}");
+        }
+
+        let selected = [HEADER, "{ let kind = EmitKind::Object(Alias::Coff); ", MATCH, " }"].concat();
+        for (from, to, expected) in [
+            ("Object(Alias::Coff)", "Object(Other::Coff)", ExpressionErrorKind::InvalidClosedEnumConstructor),
+            ("Alias::Elf64 => -1", "Other::Elf64 => -1", ExpressionErrorKind::InvalidClosedEnumPattern),
+            ("Alias::Elf64 => -1, ", "", ExpressionErrorKind::NonExhaustiveMatch),
+            ("Alias::Elf64 => -1", "Alias::Elf64 => 2147483648", ExpressionErrorKind::UnsupportedClosedEnumMatchArm),
+            ("Alias::Elf64 => -1", "Alias::Elf64 => 1u8", ExpressionErrorKind::UnsupportedClosedEnumMatchArm),
+        ] {
+            let invalid = selected.replace(from, to);
+            assert_eq!(
+                compile(&invalid).unwrap_err().kind,
+                CompileErrorKind::Codegen(CodegenErrorKind::Expression(expected)),
+                "{invalid}",
+            );
+        }
+
+        let scalar = concat!(
+            "enum Unused { Yes, No } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "{ let value = 40; match value { 40 => 42, _ => 1 } }",
+        );
+        compile_source_function::<1024, 256, 8, 4, 8, 32>(scalar, "answer", format, target)
+            .unwrap();
+    }
+}

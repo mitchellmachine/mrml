@@ -1,7 +1,9 @@
+mod closed_enum;
+
 use crate::semantics::{evaluate_scalar_const_function, resolve_module_scalar_type_name};
 use crate::{
-    CodegenErrorKind, CodegenOptions, ConstantResolver, ConstantTable, Item, Module, ObjectError,
-    ObjectFile, ParseErrorKind, Parser, SemanticErrorKind, SourceTraitDeclarationError,
+    CodegenErrorKind, CodegenOptions, ConstantResolver, ConstantTable, ExternalUnitEnum, Item,
+    Module, ObjectError, ObjectFile, ParseErrorKind, Parser, SemanticErrorKind, SourceTraitDeclarationError,
     SourceTraitDeclarationTable, SourceTraitImplementationError, SourceTraitImplementationTable,
     SourceTraitObligationError, Span, TargetLayout, X86_64Abi, X86_64PcRelativeRelocation,
     X86_64PcRelativeRelocationKind, X86_64ReadonlyRelocation, analyze_constants,
@@ -244,11 +246,7 @@ fn runtime_type_name<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usiz
     resolve_module_scalar_type_name(module, name).unwrap_or(name)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ObjectFormat {
-    Elf64,
-    Coff,
-}
+pub use crate::object_format::ObjectFormat;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompileErrorKind {
@@ -955,6 +953,21 @@ impl CompileError {
             CompileErrorKind::TraitImplementation(_) => "trait implementation admission failed",
             CompileErrorKind::TraitObligation(_) => "trait obligation proof failed",
             CompileErrorKind::FunctionNotFound => "requested function was not found",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::ExpectedClosedEnumValue,
+            )) => "expected a local enum value in the closed match",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidClosedEnumConstructor,
+            )) => "enum constructor payload must be a unit variant of the declared field type",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidClosedEnumPattern,
+            )) => "match pattern must name a variant of the scrutinee enum type",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::NonExhaustiveMatch,
+            )) => "match patterns do not cover every supported value",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::UnsupportedClosedEnumMatchArm,
+            )) => "match arm must be a nested closed match or an in-range integer literal of the return type",
             CompileErrorKind::Codegen(_) => "machine-code generation failed",
             CompileErrorKind::Object(_) => "object emission failed",
         }
@@ -1099,7 +1112,7 @@ pub fn compile_source_function_with_symbol<
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(source, function_name, format, target, options, false)
+    >(source, function_name, format, target, options, false, None)
 }
 
 /// Compiles a hosted source file with an independent bounded import table.
@@ -1125,7 +1138,34 @@ pub fn compile_hosted_source_function_with_symbol<
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(source, function_name, format, target, options, true)
+    >(source, function_name, format, target, options, true, None)
+}
+
+/// Compiles a hosted source file with an explicitly supplied external enum layout.
+pub fn compile_hosted_source_function_with_enum_import<
+    'source,
+    const MAX_OBJECT_BYTES: usize,
+    const MAX_CODE_BYTES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    source: &'source str,
+    function_name: &str,
+    format: ObjectFormat,
+    target: TargetLayout,
+    options: CodegenOptions,
+    external_unit_enum: Option<ExternalUnitEnum<'source>>,
+) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
+    compile_source_function_with_import_storage::<
+        MAX_OBJECT_BYTES,
+        MAX_CODE_BYTES,
+        MAX_ITEMS,
+        MAX_PARAMETERS,
+        MAX_CONSTANTS,
+        MAX_EXPRESSION_NODES,
+    >(source, function_name, format, target, options, true, external_unit_enum)
 }
 
 fn compile_source_function_with_import_storage<
@@ -1143,8 +1183,16 @@ fn compile_source_function_with_import_storage<
     target: TargetLayout,
     options: CodegenOptions,
     hosted_imports: bool,
+    external_unit_enum: Option<ExternalUnitEnum<'source>>,
 ) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
+    if external_unit_enum.is_some_and(|external| external.target != target) {
+        return Err(CompileError {
+            kind: CompileErrorKind::Parse(ParseErrorKind::ExternalEnumTargetMismatch),
+            span: None,
+        });
+    }
     let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
+    module.external_unit_enum = external_unit_enum;
     if hosted_imports {
         module.enable_hosted_import_storage();
     }
@@ -1226,6 +1274,17 @@ fn compile_source_function_with_import_storage<
                 &output.code,
                 &relocations[..count],
             ),
+        }
+    } else if let Some(value) = closed_enum::fold(&module, function)? {
+        let code = crate::codegen::emit_x86_64_integer_return::<MAX_CODE_BYTES>(
+            value, function.body_expression_span,
+        ).map_err(|error| CompileError {
+            kind: CompileErrorKind::Codegen(error.kind),
+            span: Some(error.span),
+        })?;
+        match format {
+            ObjectFormat::Elf64 => emit_elf64_x86_64(symbol, &code),
+            ObjectFormat::Coff => emit_x86_64_coff(symbol, &code),
         }
     } else {
         let mut runtime_function = *function;
@@ -4790,6 +4849,42 @@ mod tests {
             compile(clone, "answer", ObjectFormat::Elf64).unwrap_err().kind,
             CompileErrorKind::Parse(ParseErrorKind::DeriveCloneRequiresFieldlessEnum),
         );
+    }
+
+    #[test]
+    fn external_unit_enum_layout_uses_the_real_object_format_declaration() {
+        let declaration = include_str!("object_format.rs");
+        let entry = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32";
+        let declarations = concat!(
+            "use mrml_rustc::{ObjectFormat as Format}; ",
+            "type Alias = self::Format; ",
+            "enum EmitKind { Object(Alias), Pe, ElfExecutable } ",
+        );
+        let source = [
+            declarations,
+            "const SIZE: usize = core::mem::size_of::<EmitKind>(); ",
+            "const ALIGN: usize = core::mem::align_of::<EmitKind>(); ",
+            entry,
+            " { (SIZE * 40 + ALIGN * 2) as i32 }",
+        ].concat();
+        let control = [entry, " { 42 }"].concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let target = TargetLayout::X86_64;
+            let external = ExternalUnitEnum::parse("mrml_rustc", declaration, target).unwrap();
+            let compile_external = |program| compile_hosted_source_function_with_enum_import::<
+                1024, 256, 8, 4, 8, 32,
+            >(program, "answer", format, target, CodegenOptions::CHECKED, Some(external));
+            let (object, _) = compile_external(&source).unwrap();
+            assert_eq!(object.bytes(), compile(&control, "answer", format).unwrap().bytes());
+
+            let wrong_member = source.replace("ObjectFormat as", "Missing as");
+            assert_eq!(compile_external(&wrong_member).unwrap_err().kind,
+                CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath));
+            let mixed = source.replace("enum EmitKind", "#[derive(Clone, Copy)] enum EmitKind");
+            assert_eq!(compile_external(&mixed).unwrap_err().kind,
+                CompileErrorKind::Parse(ParseErrorKind::UnsupportedDeriveExpansion));
+        }
+        closed_enum::check_object_format_closed_matches(declaration);
     }
 
     #[test]

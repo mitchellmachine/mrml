@@ -1149,6 +1149,10 @@ pub struct Expr<'source> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExpressionErrorKind {
+    ExpectedClosedEnumValue,
+    InvalidClosedEnumConstructor,
+    InvalidClosedEnumPattern,
+    UnsupportedClosedEnumMatchArm,
     Lexical(LexError),
     ExpectedExpression,
     ExpectedColon,

@@ -13,13 +13,14 @@ use mrml_rustc::{PeImportTarget, compile_source_function_with_options};
 use mrml_rustc::{
     CodegenOptions, CoffObjectSymbolKind, CoffSectionIdentity, CoffShortImportKind,
     CoffTextComdatSelection, CompileError, CompileErrorKind, ElfSelectedDefinitions,
-    ElfSelectedObject, ElfSelectedRelocations, ElfSelectedSections, HostedTargetOs, LinkDefinition,
+    ElfSelectedObject, ElfSelectedRelocations, ElfSelectedSections, ExternalUnitEnum,
+    HostedTargetOs, LinkDefinition,
     LinkDefinitionTarget, LinkInput, LinkRelocation, LinkRelocationTarget, MAX_ARCHIVE_MEMBERS,
     MAX_ARCHIVE_SYMBOLS, MAX_LINK_DEFINITIONS, MAX_LINK_FRAGMENTS, MAX_LINK_INPUTS,
     MAX_LINK_RELOCATIONS, MAX_PE_READONLY_RELOCATIONS, MAX_PE_RUNTIME_FUNCTIONS, ObjectFormat,
     PeDataKind, PeImageRelativeTarget, PeReadonlyAbsoluteRelocation, PeRuntimeFunction,
     PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, TargetLayout,
-    compile_hosted_source_function_with_symbol, decode_unix_archive,
+    compile_hosted_source_function_with_enum_import, decode_unix_archive,
     decode_x86_64_coff_readonly_absolute_relocations_with_section_identities_from_inventory,
     decode_x86_64_coff_runtime_functions_with_section_identities,
     decode_x86_64_coff_section_identity_readonly_fragment,
@@ -341,9 +342,19 @@ fn application_main() -> Result<()> {
         [arguments @ .., option, os] if option == "--target-os" => (arguments, Some(os.as_str())),
         arguments => (arguments, None),
     };
+    let (arguments, external_enum) = match arguments {
+        [arguments @ .., option, declaration] if option == "--extern-enum" => {
+            let (crate_name, path) = declaration
+                .split_once('=')
+                .filter(|(name, path)| !name.is_empty() && !path.is_empty())
+                .ok_or_else(|| anyhow!("expected --extern-enum CRATE=PATH"))?;
+            (arguments, Some((crate_name, path)))
+        }
+        arguments => (arguments, None),
+    };
     if arguments.len() < 8 || arguments[1] != "--emit" || arguments[3] != "--function" {
         return Err(anyhow!(
-            "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
+            "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH] [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
         ));
     }
     let emit = parse_emit_kind(&arguments[2])?;
@@ -363,7 +374,7 @@ fn application_main() -> Result<()> {
         ),
         _ => {
             return Err(anyhow!(
-                "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
+                "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH] [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
             ));
         }
     };
@@ -389,14 +400,28 @@ fn application_main() -> Result<()> {
         (Some(_), _) => return Err(anyhow!("target OS must be linux or windows")),
     };
     let source = mrml_runtime::read_file_text_bounded(input, MAX_SOURCE_BYTES)?;
-    let (object, symbol) = compile_hosted_source_function_with_symbol::<
+    let external_source = external_enum
+        .map(|(_, path)| mrml_runtime::read_file_text_bounded(path, MAX_SOURCE_BYTES))
+        .transpose()?;
+    let external_enum = external_enum
+        .zip(external_source.as_deref())
+        .map(|((crate_name, path), declaration)| {
+            ExternalUnitEnum::parse(crate_name, declaration, target).map_err(|error| {
+                format_compile_error(path, declaration, CompileError {
+                    kind: CompileErrorKind::Parse(error.kind),
+                    span: Some(error.span),
+                })
+            })
+        })
+        .transpose()?;
+    let (object, symbol) = compile_hosted_source_function_with_enum_import::<
         MAX_OBJECT_BYTES,
         MAX_CODE_BYTES,
         MAX_ITEMS,
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(&source, function, object_format, target, options)
+    >(&source, function, object_format, target, options, external_enum)
     .map_err(|error| format_compile_error(input, &source, error))?;
     match emit {
         EmitKind::Object(_) => {
