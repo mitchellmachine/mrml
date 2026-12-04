@@ -1574,7 +1574,7 @@ enum UseScope<'source> {
     CorePrimitive,
     CoreMarker(Option<Span>),
     CoreAssertion(Option<Span>),
-    ExternalUnitEnum(Option<Span>),
+    ExternalType { root: Token<'source>, absolute: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1583,7 +1583,8 @@ enum ExternalUse {
     Primitive,
     SizedMarker { relative_root: Option<Span> },
     Assertion { relative_root: Option<Span> },
-    UnitEnum { relative_root: Option<Span> },
+    UnitEnum { declaration: usize, relative_root: Option<Span> },
+    BoolRecord { relative_root: Option<Span> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2714,39 +2715,7 @@ impl<'source> ExternalUnitEnum<'source> {
     ) -> Result<Self, ParseError> {
         let mut parser = Parser::new(source).with_target_layout(target);
         let invalid = ParseErrorKind::UnsupportedExternalEnumDeclaration;
-        if flat_type_name(crate_name) != Some((crate_name, false)) || crate_name == "core" {
-            return Err(parser.error(invalid, None));
-        }
-        parser.lexer.skip_source_header();
-        let mut derives = 0u8;
-        while parser.take_text("#")?.is_some() {
-            parser.expect_kind(TokenKind::OpenBracket, invalid)?;
-            let attribute = parser.take()?;
-            if !attribute.is_some_and(|token| token.text == "derive") {
-                return Err(parser.error(invalid, attribute));
-            }
-            parser.expect_kind(TokenKind::OpenParen, invalid)?;
-            while parser.take_text(")")?.is_none() {
-                let derive = parser.take()?;
-                let flag = match derive.map(|token| token.text) {
-                    Some("Clone") => 1,
-                    Some("Copy") => 2,
-                    Some("Debug") => 4,
-                    Some("Eq") => 8,
-                    Some("PartialEq") => 16,
-                    _ => return Err(parser.error(invalid, derive)),
-                };
-                if derives & flag != 0 {
-                    return Err(parser.error(invalid, derive));
-                }
-                derives |= flag;
-                if parser.take_text(",")?.is_none() {
-                    parser.expect_kind(TokenKind::CloseParen, invalid)?;
-                    break;
-                }
-            }
-            parser.expect_kind(TokenKind::CloseBracket, invalid)?;
-        }
+        let derives = parser.standalone_derives(crate_name, invalid)?;
         let public = parser.visibility()? == Some(true);
         let keyword = parser.take()?;
         let keyword = keyword
@@ -2761,7 +2730,7 @@ impl<'source> ExternalUnitEnum<'source> {
         }
         declaration.native_byte_unit_variants()
             .ok_or_else(|| parser.error(invalid, Some(keyword)))?;
-        Ok(Self { crate_name, declaration, derives_copy: derives & 3 == 3, target })
+        Ok(Self { crate_name, declaration, derives_copy: derives.has_copy(), target })
     }
 }
 
@@ -3262,6 +3231,7 @@ pub enum Item<'source, const MAX_PARAMETERS: usize> {
     Static(ConstItem<'source>),
     Trait(TraitDeclaration<'source>),
     TraitImplementation(TraitImplementation<'source>),
+    InherentRecordImpl(InherentRecordImpl<'source>),
 }
 
 impl<'source, const MAX_PARAMETERS: usize> Item<'source, MAX_PARAMETERS> {
@@ -3300,7 +3270,8 @@ pub(crate) enum TypeBinding<'source> {
     Declaration(usize),
     Primitive(&'source str),
     SizedMarker,
-    ExternalUnitEnum,
+    ExternalUnitEnum(usize),
+    ExternalBoolRecord,
     EnumVariant {
         declaration: usize,
         source_import: usize,
@@ -3337,6 +3308,8 @@ pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> 
     import_targets: [ImportTargets<'source>; MAX_ITEMS],
     hosted_imports: Option<HostedImports<'source>>,
     pub(crate) external_unit_enum: Option<ExternalUnitEnum<'source>>,
+    pub(crate) additional_external_enums: &'source [ExternalUnitEnum<'source>],
+    pub(crate) external_bool_record: Option<&'source ExternalBoolRecord<'source>>,
     pub(crate) relative_core_layout_import: Option<Span>,
     pub(crate) relative_core_primitive_import: Option<Span>,
     item_count: usize,
@@ -3351,6 +3324,8 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             import_targets: [ImportTargets::default(); MAX_ITEMS],
             hosted_imports: None,
             external_unit_enum: None,
+            additional_external_enums: &[],
+            external_bool_record: None,
             relative_core_layout_import: None,
             relative_core_primitive_import: None,
             item_count: 0,
@@ -3511,20 +3486,31 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
 
     pub(crate) fn external_unit_enum_declaration<'name>(
         &'name self,
-        mut name: &'name str,
+        name: &'name str,
     ) -> Option<&'name ExternalUnitEnum<'source>> {
-        let external = self.external_unit_enum.as_ref()?;
+        let TypeBinding::ExternalUnitEnum(index) = self.external_type_binding(name)? else {
+            return None;
+        };
+        self.external_enums().nth(index)
+    }
+
+    fn external_type_binding<'name>(
+        &'name self,
+        mut name: &'name str,
+    ) -> Option<TypeBinding<'source>> {
         for _ in 0..=self.item_count {
             let (identifier, _) = flat_type_name(ungrouped_type(name))?;
             match self.type_item(identifier) {
                 Some((_, Item::TypeAlias(alias))) => name = alias.target.text,
                 Some(_) => return None,
-                None => {
-                    return self.imported_external_unit_enum(identifier).then_some(external);
-                }
+                None => return self.imported_target(identifier, |targets| targets.type_binding),
             }
         }
         None
+    }
+
+    fn external_enums(&self) -> impl Iterator<Item = &ExternalUnitEnum<'source>> {
+        self.external_unit_enum.iter().chain(self.additional_external_enums)
     }
 
     pub(crate) fn trait_object_alias_target(&self, mut name: &'source str) -> Option<&'source str> {
@@ -3575,9 +3561,11 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         })
     }
 
-    pub(crate) fn imported_external_unit_enum(&self, name: &str) -> bool {
-        self.imported_target(name, |targets| targets.type_binding)
-            == Some(TypeBinding::ExternalUnitEnum)
+    pub(crate) fn imported_external_type(&self, name: &str) -> bool {
+        matches!(
+            self.imported_target(name, |targets| targets.type_binding),
+            Some(TypeBinding::ExternalUnitEnum(_) | TypeBinding::ExternalBoolRecord)
+        )
     }
 
     fn imported_sized_marker(&self, name: &str) -> bool {
@@ -3629,7 +3617,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             && self.imported_primitive("core").is_none()
             && !self.imported_sized_marker("core")
             && self.imported_enum_variant("core").is_none()
-            && !self.imported_external_unit_enum("core")
+            && !self.imported_external_type("core")
     }
 
     fn resolve_enum_payloads(&mut self) -> Result<(), ParseError> {
@@ -3679,15 +3667,20 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     span: owner.span,
                 });
             }
-            if let Some(ExternalUse::UnitEnum { relative_root: Some(span) }) = alias.external
-                && let Some(external) = self.external_unit_enum
-            {
-                if self.declared_type_index(external.crate_name).is_some()
-                    || self.imported_target(external.crate_name, |targets| targets.type_binding)
-                        .is_some()
-                {
-                    return Err(ParseError { kind: ParseErrorKind::UnsupportedUsePath, span });
+            let relative_external_root = match alias.external {
+                Some(ExternalUse::UnitEnum { declaration, relative_root: Some(span) }) => {
+                    self.external_enums().nth(declaration).map(|item| (item.crate_name, span))
                 }
+                Some(ExternalUse::BoolRecord { relative_root: Some(span) }) => {
+                    self.external_bool_record.map(|item| (item.crate_name, span))
+                }
+                _ => None,
+            };
+            if let Some((root, span)) = relative_external_root
+                && (self.declared_type_index(root).is_some()
+                    || self.imported_target(root, |targets| targets.type_binding).is_some())
+            {
+                return Err(ParseError { kind: ParseErrorKind::UnsupportedUsePath, span });
             }
             if !alias.public {
                 continue;
@@ -3733,8 +3726,13 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                             public_macro: alias.public,
                             ..ImportTargets::default()
                         },
-                        ExternalUse::UnitEnum { .. } => ImportTargets {
-                            type_binding: Some(TypeBinding::ExternalUnitEnum),
+                        ExternalUse::UnitEnum { declaration, .. } => ImportTargets {
+                            type_binding: Some(TypeBinding::ExternalUnitEnum(declaration)),
+                            public_type: alias.public,
+                            ..ImportTargets::default()
+                        },
+                        ExternalUse::BoolRecord { .. } => ImportTargets {
+                            type_binding: Some(TypeBinding::ExternalBoolRecord),
                             public_type: alias.public,
                             ..ImportTargets::default()
                         },
@@ -3913,6 +3911,11 @@ pub enum ParseErrorKind {
     ConflictingTransparentRepresentation,
     RepresentationRequiresStruct,
     DuplicateStructField,
+    UnsupportedInherentRecordImpl,
+    UnsupportedInherentRecordOwner,
+    UnsupportedInherentRecordField,
+    TooManyInherentConstants,
+    DuplicateInherentConstant,
     TooManyStructFields,
     ExpectedEnumBody,
     EnumRepresentationRequiresEnum,
@@ -3927,6 +3930,10 @@ pub enum ParseErrorKind {
     UnsupportedNativeEnumPayload,
     UnsupportedExternalEnumDeclaration,
     ExternalEnumTargetMismatch,
+    UnsupportedExternalRecordDeclaration,
+    ExternalRecordTargetMismatch,
+    DuplicateExternalTypeInput,
+    TooManyExternalEnumInputs,
     CyclicEnumPayloadLayout,
     EnumPayloadLayoutOverflow,
     ExplicitEnumDiscriminantRequiresIntegerRepresentation,
@@ -9876,8 +9883,9 @@ impl<'source> Parser<'source> {
         Ok(identifier)
     }
 
-    fn use_alias(
+    fn use_alias<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         &mut self,
+        module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
         target: Token<'source>,
         scope: UseScope<'source>,
         public: bool,
@@ -9896,9 +9904,10 @@ impl<'source> Parser<'source> {
             UseScope::CoreAssertion(relative_root) if target.text == "assert" => {
                 Some(ExternalUse::Assertion { relative_root })
             }
-            UseScope::ExternalUnitEnum(relative_root) => {
-                Some(ExternalUse::UnitEnum { relative_root })
-            }
+            UseScope::ExternalType { root, absolute } => Some(
+                module.external_type_import(root.text, target.text, (!absolute).then_some(root.span))
+                    .ok_or_else(|| self.error(ParseErrorKind::UnsupportedUsePath, Some(target)))?,
+            ),
             UseScope::CorePrimitive | UseScope::CoreMarker(_) => {
                 return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(target)));
             }
@@ -9989,10 +9998,8 @@ impl<'source> Parser<'source> {
                     absolute,
                 },
                 (false, "self" | "crate") => UseScope::Local,
-                (_, _)
-                    if module.external_unit_enum.is_some_and(|item| item.crate_name == root_name) =>
-                {
-                    UseScope::ExternalUnitEnum((!absolute).then_some(root.span))
+                (_, _) if module.supplies_external_crate(root_name) => {
+                    UseScope::ExternalType { root: root.identifier().unwrap_or(root), absolute }
                 }
                 (false, _)
                     if self.peek()?.is_some_and(|token| token.kind == TokenKind::PathSeparator) =>
@@ -10059,12 +10066,7 @@ impl<'source> Parser<'source> {
         if scope == UseScope::Local && self.take_text("::")?.is_some() {
             return self.use_tree(module, UseScope::Enum(target), group_depth, public);
         }
-        if matches!(scope, UseScope::ExternalUnitEnum(_))
-            && !module.external_unit_enum.is_some_and(|item| item.declaration.name == target.text)
-        {
-            return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(target)));
-        }
-        let alias = self.use_alias(target, scope, public)?;
+        let alias = self.use_alias(module, target, scope, public)?;
         module.push_import(alias);
         Ok(())
     }
@@ -10384,11 +10386,19 @@ impl<'source> Parser<'source> {
                     Item::Trait(self.trait_declaration(public)?)
                 }
                 Some("impl") if !no_mangle && !naked && visibility.is_none() => {
-                    let (implementation, error) = self.trait_implementation()?;
-                    if enabled {
-                        deferred_clone_method_error = deferred_clone_method_error.or(error);
+                    if let Some(owner) = self.inherent_record_owner()? {
+                        if !enabled {
+                            self.body()?;
+                            continue;
+                        }
+                        Item::InherentRecordImpl(self.inherent_record_impl(owner)?)
+                    } else {
+                        let (implementation, error) = self.trait_implementation()?;
+                        if enabled {
+                            deferred_clone_method_error = deferred_clone_method_error.or(error);
+                        }
+                        Item::TraitImplementation(implementation)
                     }
-                    Item::TraitImplementation(implementation)
                 }
                 _ => return Err(self.error(ParseErrorKind::ExpectedItem, keyword)),
             };
@@ -10430,6 +10440,7 @@ impl<'source> Parser<'source> {
         module.resolve_import_targets();
         module.validate_imports()?;
         module.resolve_enum_payloads()?;
+        module.validate_inherent_records()?;
         self.validate_derived_clone_implementations(module)?;
         if let Some(error) = deferred_clone_method_error {
             return Err(error);
@@ -10450,7 +10461,7 @@ impl<'source> Parser<'source> {
             };
             let builtin_clone = match implementation.trait_name {
                 "Clone" => module.type_item("Clone").is_none()
-                    && !module.imported_external_unit_enum("Clone"),
+                    && !module.imported_external_type("Clone"),
                 "::core::clone::Clone" => true,
                 "core::clone::Clone" => module.resolves_external_core(),
                 _ => false,

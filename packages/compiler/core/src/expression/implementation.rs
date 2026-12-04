@@ -1153,6 +1153,11 @@ pub enum ExpressionErrorKind {
     InvalidClosedEnumConstructor,
     InvalidClosedEnumPattern,
     UnsupportedClosedEnumMatchArm,
+    UnknownInherentConstant,
+    MismatchedClosedRecord,
+    UnknownClosedRecordField,
+    UnsupportedClosedRecordCondition,
+    UnsupportedClosedRecordBranch,
     Lexical(LexError),
     ExpectedExpression,
     ExpectedColon,
@@ -2372,6 +2377,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     range_validation_count: usize,
     source_len: usize,
     enum_variant_paths: bool,
+    record_fields: &'source [Option<ClosedRecordBinding<'source>>],
     allow_block_bindings: bool,
     const_binding_value_types: Option<ConstBindingValueTypes<'source>>,
     inside_inline_const: bool,
@@ -2392,6 +2398,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             range_validation_count: 0,
             source_len: source.len(),
             enum_variant_paths: false,
+            record_fields: &[],
             allow_block_bindings: true,
             const_binding_value_types: None,
             inside_inline_const: false,
@@ -6433,6 +6440,21 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             self.take()?;
             let method = self.take()?;
+            if let Some(field) = method.and_then(Token::identifier)
+                && let Some(Expr { kind: ExprKind::Identifier(local), span }) = self.nodes[base.0]
+                && let Some(binding) = self.record_fields.iter().rev().flatten()
+                    .find(|binding| binding.local == local)
+                && !self.peek()?.is_some_and(|token| token.kind == TokenKind::OpenParen)
+            {
+                if field.text != binding.field {
+                    return Err(self.error(ExpressionErrorKind::UnknownClosedRecordField, Some(field)));
+                }
+                base = self.push(Expr {
+                    kind: ExprKind::Bool(binding.value),
+                    span: Span { start: span.start, end: field.span.end },
+                })?;
+                continue;
+            }
             if let Some(method) = method.and_then(Token::identifier)
                 && method.text == "clone"
             {

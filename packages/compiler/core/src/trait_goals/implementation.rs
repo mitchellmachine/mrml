@@ -334,7 +334,7 @@ impl<'source> SourceTraitDeclarationTable<'source> {
                 && (alias.name != "core"
                     || module.type_item("core").is_some()
                     || module.imported_primitive("core").is_some()
-                    || module.imported_external_unit_enum("core"))
+                    || module.imported_external_type("core"))
             {
                 return Err(SourceTraitDeclarationError::ShadowedCoreMarkerImport(span));
             }
@@ -360,7 +360,7 @@ impl<'source> SourceTraitDeclarationTable<'source> {
             || module.type_item("Sized").is_some()
             || module.imported_primitive("Sized").is_some()
             || module.imported_enum_variant("Sized").is_some()
-            || module.imported_external_unit_enum("Sized");
+            || module.imported_external_type("Sized");
         for item in module.items().iter().flatten() {
             let Item::Trait(declaration) = item else {
                 continue;
@@ -1442,13 +1442,16 @@ impl<'source> SourceTraitImplementationTable<'source> {
             let target = match binding {
                 crate::parser::TypeBinding::Primitive(primitive) => primitive,
                 crate::parser::TypeBinding::SizedMarker
-                | crate::parser::TypeBinding::ExternalUnitEnum
+                | crate::parser::TypeBinding::ExternalUnitEnum(_)
+                | crate::parser::TypeBinding::ExternalBoolRecord
                 | crate::parser::TypeBinding::EnumVariant { .. } => continue,
                 crate::parser::TypeBinding::Declaration(index) => match &module.items()[index] {
                     Some(Item::Struct(structure)) => structure.name,
                     Some(Item::Enum(enumeration)) => enumeration.name,
                     Some(Item::TypeAlias(alias)) => {
-                        if module.external_unit_enum_variants(alias.target.text).is_some() {
+                        if module.external_unit_enum_variants(alias.target.text).is_some()
+                            || module.external_bool_record_declaration(alias.target.text).is_some()
+                        {
                             continue;
                         }
                         if let Some(target) = module.trait_object_alias_target(alias.target.text) {
@@ -1900,7 +1903,8 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 | Item::Static(_)
                 | Item::UseAlias(_)
                 | Item::Struct(_)
-                | Item::Enum(_) => {}
+                | Item::Enum(_)
+                | Item::InherentRecordImpl(_) => {}
             }
         }
         table.record_object_argument_defaults(traits, resolve_module_length)?;

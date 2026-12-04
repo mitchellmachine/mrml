@@ -13,14 +13,15 @@ use mrml_rustc::{PeImportTarget, compile_source_function_with_options};
 use mrml_rustc::{
     CodegenOptions, CoffObjectSymbolKind, CoffSectionIdentity, CoffShortImportKind,
     CoffTextComdatSelection, CompileError, CompileErrorKind, ElfSelectedDefinitions,
-    ElfSelectedObject, ElfSelectedRelocations, ElfSelectedSections, ExternalUnitEnum,
-    HostedTargetOs, LinkDefinition,
+    ElfSelectedObject, ElfSelectedRelocations, ElfSelectedSections, ExternalBoolRecord,
+    ExternalUnitEnum, HostedTargetOs, HostedTypeImports, LinkDefinition,
     LinkDefinitionTarget, LinkInput, LinkRelocation, LinkRelocationTarget, MAX_ARCHIVE_MEMBERS,
-    MAX_ARCHIVE_SYMBOLS, MAX_LINK_DEFINITIONS, MAX_LINK_FRAGMENTS, MAX_LINK_INPUTS,
+    MAX_ARCHIVE_SYMBOLS, MAX_HOSTED_EXTERNAL_ENUMS, MAX_LINK_DEFINITIONS, MAX_LINK_FRAGMENTS,
+    MAX_LINK_INPUTS,
     MAX_LINK_RELOCATIONS, MAX_PE_READONLY_RELOCATIONS, MAX_PE_RUNTIME_FUNCTIONS, ObjectFormat,
     PeDataKind, PeImageRelativeTarget, PeReadonlyAbsoluteRelocation, PeRuntimeFunction,
     PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, TargetLayout,
-    compile_hosted_source_function_with_enum_import, decode_unix_archive,
+    compile_hosted_source_function_with_type_imports, decode_unix_archive,
     decode_x86_64_coff_readonly_absolute_relocations_with_section_identities_from_inventory,
     decode_x86_64_coff_runtime_functions_with_section_identities,
     decode_x86_64_coff_section_identity_readonly_fragment,
@@ -342,19 +343,34 @@ fn application_main() -> Result<()> {
         [arguments @ .., option, os] if option == "--target-os" => (arguments, Some(os.as_str())),
         arguments => (arguments, None),
     };
-    let (arguments, external_enum) = match arguments {
-        [arguments @ .., option, declaration] if option == "--extern-enum" => {
-            let (crate_name, path) = declaration
-                .split_once('=')
-                .filter(|(name, path)| !name.is_empty() && !path.is_empty())
-                .ok_or_else(|| anyhow!("expected --extern-enum CRATE=PATH"))?;
-            (arguments, Some((crate_name, path)))
+    let mut arguments = arguments;
+    let mut external_enums = Vector::new();
+    let mut external_record = None;
+    while let [remaining @ .., option, declaration] = arguments {
+        if !matches!(option.as_str(), "--extern-enum" | "--extern-record") {
+            break;
         }
-        arguments => (arguments, None),
-    };
+        let binding = declaration.split_once('=')
+            .filter(|(name, path)| !name.is_empty() && !name.starts_with('-') && !path.is_empty())
+            .ok_or_else(|| anyhow!("expected {option} CRATE=PATH"))?;
+        match option.as_str() {
+            "--extern-enum" if external_enums.len() == MAX_HOSTED_EXTERNAL_ENUMS => {
+                return Err(anyhow!("too many --extern-enum declarations"));
+            }
+            "--extern-enum" if external_enums.contains(&binding) => {
+                return Err(anyhow!("duplicate --extern-enum declaration"));
+            }
+            "--extern-enum" => external_enums.try_push(binding)
+                .map_err(|_| anyhow!("could not allocate external enum input"))?,
+            _ if external_record.is_none() => external_record = Some(binding),
+            _ => return Err(anyhow!("duplicate compiler option {option}")),
+        }
+        arguments = remaining;
+    }
+    external_enums.reverse();
     if arguments.len() < 8 || arguments[1] != "--emit" || arguments[3] != "--function" {
         return Err(anyhow!(
-            "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH] [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
+            "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH] [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
         ));
     }
     let emit = parse_emit_kind(&arguments[2])?;
@@ -374,7 +390,7 @@ fn application_main() -> Result<()> {
         ),
         _ => {
             return Err(anyhow!(
-                "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH] [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
+                "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH] [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
             ));
         }
     };
@@ -400,13 +416,29 @@ fn application_main() -> Result<()> {
         (Some(_), _) => return Err(anyhow!("target OS must be linux or windows")),
     };
     let source = mrml_runtime::read_file_text_bounded(input, MAX_SOURCE_BYTES)?;
-    let external_source = external_enum
+    let mut enum_sources = Vector::with_capacity(external_enums.len())
+        .map_err(|_| anyhow!("could not allocate external enum sources"))?;
+    for &(_, path) in &external_enums {
+        enum_sources.push(mrml_runtime::read_file_text_bounded(path, MAX_SOURCE_BYTES)?);
+    }
+    let mut unit_enums = Vector::with_capacity(external_enums.len())
+        .map_err(|_| anyhow!("could not allocate external enum declarations"))?;
+    for (&(crate_name, path), declaration) in external_enums.iter().zip(enum_sources.iter()) {
+        let descriptor = ExternalUnitEnum::parse(crate_name, declaration, target).map_err(|error| {
+            format_compile_error(path, declaration, CompileError {
+                kind: CompileErrorKind::Parse(error.kind),
+                span: Some(error.span),
+            })
+        })?;
+        unit_enums.push(descriptor);
+    }
+    let record_source = external_record
         .map(|(_, path)| mrml_runtime::read_file_text_bounded(path, MAX_SOURCE_BYTES))
         .transpose()?;
-    let external_enum = external_enum
-        .zip(external_source.as_deref())
+    let external_record = external_record
+        .zip(record_source.as_deref())
         .map(|((crate_name, path), declaration)| {
-            ExternalUnitEnum::parse(crate_name, declaration, target).map_err(|error| {
+            ExternalBoolRecord::parse(crate_name, declaration, target).map_err(|error| {
                 format_compile_error(path, declaration, CompileError {
                     kind: CompileErrorKind::Parse(error.kind),
                     span: Some(error.span),
@@ -414,14 +446,18 @@ fn application_main() -> Result<()> {
             })
         })
         .transpose()?;
-    let (object, symbol) = compile_hosted_source_function_with_enum_import::<
+    let imports = HostedTypeImports {
+        unit_enums: &unit_enums,
+        bool_record: external_record.as_ref(),
+    };
+    let (object, symbol) = compile_hosted_source_function_with_type_imports::<
         MAX_OBJECT_BYTES,
         MAX_CODE_BYTES,
         MAX_ITEMS,
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(&source, function, object_format, target, options, external_enum)
+    >(&source, function, object_format, target, options, imports)
     .map_err(|error| format_compile_error(input, &source, error))?;
     match emit {
         EmitKind::Object(_) => {

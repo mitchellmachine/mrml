@@ -31,10 +31,7 @@ type ResolveClosedEnumVariant<'source, 'resolver> =
     &'resolver dyn Fn(&'source str, &str) -> Option<ClosedEnumVariant<'source>>;
 
 impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
-    fn closed_enum_variant(
-        &mut self,
-        resolve: ResolveClosedEnumVariant<'source, '_>,
-    ) -> Result<Option<ClosedEnumVariant<'source>>, ExpressionError> {
+    fn associated_value_path(&mut self) -> Result<Option<(&'source str, Token<'source>)>, ExpressionError> {
         let Some(first) = self.take()?.filter(|token| {
             matches!(token.text, "self" | "crate") || token.value_identifier().is_some()
         }) else {
@@ -55,7 +52,14 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         } else {
             (Some(first.text), Some(member))
         };
-        Ok(name.zip(variant).and_then(|(name, variant)| resolve(name, variant.text)))
+        Ok(name.zip(variant))
+    }
+
+    fn closed_enum_variant(
+        &mut self,
+        resolve: ResolveClosedEnumVariant<'source, '_>,
+    ) -> Result<Option<ClosedEnumVariant<'source>>, ExpressionError> {
+        Ok(self.associated_value_path()?.and_then(|(name, variant)| resolve(name, variant.text)))
     }
 
     pub(crate) fn parse_closed_enum_constructor(
@@ -175,7 +179,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             let result = if self.peek()?.is_some_and(|token| token.text == "match") {
                 self.closed_enum_match(bindings, branch_bindings, resolve, result_type, depth + 1)?
             } else {
-                Some(self.closed_enum_integer_arm(result_type)?)
+                Some(self.closed_integer_literal(result_type, ExpressionErrorKind::UnsupportedClosedEnumMatchArm)?)
             };
             if matches && selected.is_none() {
                 selected = result;
@@ -193,13 +197,17 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         Ok(selected)
     }
 
-    fn closed_enum_integer_arm(&mut self, ty: IntegerType) -> Result<u128, ExpressionError> {
+    fn closed_integer_literal(
+        &mut self,
+        ty: IntegerType,
+        kind: ExpressionErrorKind,
+    ) -> Result<u128, ExpressionError> {
         let negative = self.peek()?.is_some_and(|token| token.text == "-");
         if negative {
             self.take()?;
         }
         let token = self.take()?;
-        let invalid = || self.error(ExpressionErrorKind::UnsupportedClosedEnumMatchArm, token);
+        let invalid = || self.error(kind, token);
         let literal = decode_integer(token.filter(|token| token.kind == TokenKind::Integer)
             .ok_or_else(invalid)?)?;
         if literal.suffix.is_some_and(|suffix| IntegerType::from_name(suffix) != Some(ty)) {
