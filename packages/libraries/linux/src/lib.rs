@@ -24,6 +24,7 @@ struct PthreadAttr([u8; 56]);
 
 #[repr(C)]
 #[cfg(unix)]
+#[derive(Default)]
 struct Stat {
     device: u64,
     inode: u64,
@@ -1608,16 +1609,24 @@ impl NativeDirectory {
     }
 }
 
+/// Query the current descriptor. Callers relying on the result must retain its owner.
+#[cfg(target_os = "linux")]
+pub fn has_immutable_file_seals(descriptor: c_int) -> bool {
+    const F_GET_SEALS: c_int = 1034;
+    const REQUIRED: c_int = 1 | 2 | 4 | 8; // SEAL, SHRINK, GROW, WRITE
+    // SAFETY: F_GET_SEALS takes no variadic argument or pointers. Invalid fds fail.
+    let seals = unsafe { fcntl(descriptor, F_GET_SEALS) };
+    seals >= 0 && seals & REQUIRED == REQUIRED
+}
+
 #[cfg(unix)]
 fn metadata_for_descriptor(descriptor: c_int) -> Option<NativeFileMetadata> {
-    let mut status = core::mem::MaybeUninit::<Stat>::uninit();
+    let mut status = Stat::default();
     // SAFETY: the caller retains the descriptor, and status has the Linux
     // x86-64 libc stat layout and writable storage for the duration of fstat.
-    if unsafe { fstat(descriptor, status.as_mut_ptr()) } != 0 {
+    if unsafe { fstat(descriptor, &mut status) } != 0 {
         return None;
     }
-    // SAFETY: successful fstat initialized the stat structure.
-    let status = unsafe { status.assume_init() };
     Some(NativeFileMetadata {
         inode: status.inode,
         mode: status.mode,
