@@ -19,7 +19,7 @@ mod poly1305;
 #[cfg(feature = "runtime")]
 mod rsa;
 #[cfg(feature = "tor_directory_fixture")]
-pub use rsa::verify_directory_sha256;
+pub use rsa::{verify_authority_pair, verify_directory_sha256};
 mod sha256;
 mod sha3;
 mod sha512;

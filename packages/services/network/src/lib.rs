@@ -145,6 +145,7 @@ impl HostedEndpoint {
 pub struct HostedRequest {
     endpoint: HostedEndpoint,
     deadline: std::time::Instant,
+    cancelled: bool,
 }
 
 impl HostedRequest {
@@ -152,6 +153,7 @@ impl HostedRequest {
         Self {
             endpoint: HostedEndpoint::private(binding),
             deadline,
+            cancelled: false,
         }
     }
 
@@ -161,6 +163,9 @@ impl HostedRequest {
         if std::time::Instant::now() >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        if self.cancelled {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let next = self
             .endpoint
             .last_attempt
@@ -168,6 +173,16 @@ impl HostedRequest {
             .and_then(NonZeroU64::new)
             .ok_or_else(|| io::Error::other("attempt counter exhausted"))?;
         self.endpoint.begin(next, next, buffer)
+    }
+
+    /// Terminal cancellation applies only to the matching pending operation.
+    /// The peer must still finish its write or close the pipe before retirement.
+    pub fn cancel(&mut self, key: &Operation) -> bool {
+        if !self.endpoint.fence(key) {
+            return false;
+        }
+        self.cancelled = true;
+        true
     }
 
     /// Fencing and draining stay available after expiry. A still-running read
@@ -185,6 +200,9 @@ impl HostedRequest {
         if std::time::Instant::now() >= self.deadline {
             result.bytes.fill(0);
             result.outcome = Err(io::ErrorKind::TimedOut.into());
+        } else if self.cancelled {
+            result.bytes.fill(0);
+            result.outcome = Err(io::ErrorKind::Interrupted.into());
         }
         Some(result)
     }
@@ -214,6 +232,31 @@ mod tests {
             assert!(Instant::now() < limit, "pipe worker did not finish");
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn cancellation_after_drain_discards_result_and_closes_request() {
+        let binding = Binding { provider_generation: id(1), consumer_instance: id(2) };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut request = HostedRequest::private(binding, deadline);
+        let (first, peer) = request.begin(id(3)).unwrap();
+        drop(peer);
+        assert!(request.fence(&first));
+        let previous = drained(&mut request.endpoint, &first);
+        request.release(&previous).unwrap();
+
+        let (next, mut peer) = request.begin(id(3)).unwrap();
+        assert!(!request.cancel(&first));
+        assert!(request.fence(&next));
+        peer.write_all(&[42; BUFFER_BYTES]).unwrap();
+        let ack = drained(&mut request.endpoint, &next);
+        assert!(request.cancel(&next));
+        assert!(request.release(&previous).is_none());
+        let result = request.release(&ack).unwrap();
+        assert_eq!(result.outcome.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(result.bytes, [0; BUFFER_BYTES]);
+        assert!(request.release(&ack).is_none());
+        assert_eq!(request.begin(id(3)).unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

@@ -28,16 +28,17 @@ source = "packages/tests/tor-protocol/src/lib.rs"
 
 [[dependency]]
 alias = "mrml_crypto"
-test_provider_profile = "directoryfixture"
 compile_name = "mrml-crypto"
 package = "org.mrml.library.crypto"
 scope = "compile"
+test_provider_profile = "directoryfixture"
 
 [[dependency]]
 alias = "mrml_tls"
 compile_name = "mrml-tls"
 package = "org.mrml.library.tls"
 scope = "compile"
+test_provider_profile = "relayfixture"
 
 [[dependency]]
 alias = "mrml_runtime"
