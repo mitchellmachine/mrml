@@ -109,6 +109,7 @@ mod checked {
                 stream: self.stream,
                 owner: std::rc::Rc::new(()),
                 last: 0,
+                draining: None,
                 slots: [None, None],
             })
         }
@@ -119,6 +120,7 @@ mod checked {
         stream: TlsClientStream,
         owner: std::rc::Rc<()>,
         last: u64,
+        draining: Option<(u64, Option<std::thread::JoinHandle<()>>)>,
         slots: [Option<(u64, Option<ntor::HopKeys>)>; 2],
     }
     pub(super) struct Reservation {
@@ -128,6 +130,9 @@ mod checked {
 
     impl FixtureChannel {
         pub(super) fn reserve(&mut self) -> Option<Reservation> {
+            if self.draining.is_some() {
+                return None;
+            }
             let slot = self.slots.iter_mut().find(|s| s.is_none())?;
             self.last = self.last.checked_add(1)?;
             *slot = Some((self.last, None));
@@ -138,6 +143,9 @@ mod checked {
         }
 
         pub(super) fn retire(&mut self, reservation: &Reservation) -> bool {
+            if self.draining.as_ref().is_some_and(|(id, _)| *id == reservation.sequence) {
+                return false;
+            }
             if !reservation
                 .owner
                 .ptr_eq(&std::rc::Rc::downgrade(&self.owner))
@@ -152,6 +160,31 @@ mod checked {
             };
             *slot = None;
             true
+        }
+
+        /// A successful END exchange is followed by exit and middle worker
+        /// shutdown. Keep the slot fenced until the exact worker chain joins.
+        pub(super) fn finish_retirement(&mut self, ticket: &Reservation) -> Result<bool, Error> {
+            if !ticket.owner.ptr_eq(&std::rc::Rc::downgrade(&self.owner)) {
+                return Err(Error::Cell);
+            }
+            let (sequence, worker) = self.draining.as_ref().ok_or(Error::Cell)?;
+            if *sequence != ticket.sequence {
+                return Err(Error::Cell);
+            }
+            if !worker.as_ref().ok_or(Error::Cell)?.is_finished() {
+                return Ok(false);
+            }
+            let worker = self.draining.as_mut().and_then(|(_, worker)| worker.take()).ok_or(Error::Cell)?;
+            if worker.join().is_err() {
+                // The fixture cannot attest to teardown. Preserve a terminal fence.
+                return Err(Error::Cell);
+            }
+            self.draining = None;
+            if !self.retire(ticket) {
+                return Err(Error::Cell);
+            }
+            Ok(true)
         }
 
         pub(super) fn evidence(&self, ticket: &Reservation) -> Option<[u8; 32]> {
@@ -169,13 +202,14 @@ mod checked {
         pub(super) fn exercise_extension(
             &mut self,
             ticket: &Reservation,
-            onion: [u8; 32],
-            port: u16,
-            exit: relay::Exit,
+            relay: relay::FixtureRelay,
             signals: &relay::Signals,
             outcome: relay::Outcome,
             selected: &mut Option<relay::PayloadRecord>,
         ) -> Result<(), Error> {
+            if self.draining.is_some() {
+                return Err(Error::Cell);
+            }
             if !ticket.owner.ptr_eq(&std::rc::Rc::downgrade(&self.owner)) {
                 return Err(Error::Cell);
             }
@@ -185,15 +219,16 @@ mod checked {
                 .flatten()
                 .find(|(id, _)| *id == ticket.sequence)
                 .ok_or(Error::Cell)?;
+            self.draining = Some((ticket.sequence, Some(relay.worker)));
             relay::client(
                 &mut self.stream,
                 0x80000000 | u32::try_from(ticket.sequence).unwrap(),
                 keys.as_mut()
                     .and_then(ntor::HopKeys::take_relay_schedule)
                     .ok_or(Error::Cell)?,
-                onion,
-                port,
-                exit,
+                relay.onion,
+                relay.port,
+                relay.exit,
                 signals,
                 outcome,
                 selected,
