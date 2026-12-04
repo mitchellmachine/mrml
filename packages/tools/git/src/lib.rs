@@ -539,3 +539,5 @@ pub mod offline_release;
 
 #[cfg(test)]
 mod owner_approval_tests;
+
+mod ustar;

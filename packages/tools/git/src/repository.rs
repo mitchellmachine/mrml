@@ -1,3 +1,5 @@
+#[path = "review_tar.rs"]
+mod review_tar;
 #[cfg(windows)]
 #[path = "linked_write.rs"]
 mod linked_write;
@@ -435,11 +437,102 @@ impl Repository {
     }
 
     pub fn current_branch(&self) -> Result<Option<Text>, RepositoryError> {
+        Ok(self.symbolic_head()?.and_then(|target| target.strip_prefix("refs/heads/").map(Into::into)))
+    }
+
+    /// Produce the root-relative, unquoted path list used to screen review archives.
+    pub fn review_tree_names_at(start: &str, revision: &str) -> Result<Text, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        if canonical_path(start)? != repo.worktree {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let id = repo.resolve_revision(revision)?;
+        let object = repo.read_object(id)?;
+        let tree = match object.kind {
+            ObjectKind::Tree => id,
+            ObjectKind::Commit => Commit::parse_with_format(&object.contents, repo.object_format)?.tree,
+            _ => return Err(RepositoryError::InvalidReference),
+        };
+        let mut names = Text::new();
+        let mut budget = MAX_WORKTREE_ENTRIES;
+        repo.append_review_names(tree, "", 0, &mut budget, &mut names)?;
+        Ok(names)
+    }
+
+    fn append_review_names(&self, tree: ObjectId, prefix: &str, depth: usize,
+        budget: &mut usize, names: &mut Text) -> Result<(), RepositoryError> {
+        if depth > MAX_DEPTH { return Err(RepositoryError::TooDeep); }
+        let object = self.read_object(tree)?;
+        if object.kind != ObjectKind::Tree { return Err(RepositoryError::InvalidReference); }
+        for entry in parse_tree_with_format(&object.contents, self.object_format)? {
+            *budget = budget.checked_sub(1).ok_or(RepositoryError::TooManyFiles)?;
+            // The review script screens literal paths one per line. Refuse names
+            // requiring Git quoting rather than presenting escaped names to grep.
+            if !entry.name.bytes().all(|b| matches!(b, 32..=126) && b != b'"')
+                || prefix.len() + entry.name.len() > 4096 {
+                return Err(RepositoryError::InvalidReference);
+            }
+            let mut path = mrml_runtime::mrml_format!("{prefix}{}", entry.name);
+            match entry.mode {
+                0o40000 => {
+                    path.push('/');
+                    self.append_review_names(entry.id, &path, depth + 1, budget, names)?;
+                }
+                0o100644 | 0o100755 | 0o120000 | 0o160000 => {
+                    if names.len() + path.len() + 1 > MAX_INDEX_BYTES { return Err(RepositoryError::FileTooLarge); }
+                    names.push_str(&path);
+                    names.push('\n');
+                }
+                _ => return Err(RepositoryError::UnsupportedFileType),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn absolute_git_dir_at(start: &str) -> Result<Text, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        Ok(repo.worktree_admin().into())
+    }
+
+    pub fn verified_revision_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let (name, commit_only) = match revision.strip_suffix("^{commit}") {
+            Some(name) => (name, true),
+            None => (revision, false),
+        };
+        let id = if name == "HEAD" || ObjectId::parse_for(repo.object_format, name).is_some() {
+            repo.resolve_revision(name)?
+        } else if name.starts_with("refs/") {
+            repo.read_reference(name)?.ok_or(RepositoryError::ReferenceMissing)?
+        } else {
+            // Search explicit ref namespaces in Git's precedence order.
+            let mut found = None;
+            for prefix in ["refs", "refs/tags", "refs/heads", "refs/remotes"] {
+                let reference = mrml_runtime::mrml_format!("{prefix}/{name}");
+                if let Some(id) = repo.read_reference(&reference)? {
+                    found = Some(id);
+                    break;
+                }
+            }
+            found.ok_or(RepositoryError::ReferenceMissing)?
+        };
+        if commit_only { repo.peel_commit(id) } else { Ok(id) }
+    }
+
+    pub fn branch_name_at(start: &str) -> Result<Option<Text>, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        repo.symbolic_head()?.map(|target| {
+            target.strip_prefix("refs/heads/").map(Into::into).ok_or(RepositoryError::InvalidHead)
+        }).transpose()
+    }
+
+    /// Immediate symbolic target of the private worktree HEAD, or None when detached.
+    fn symbolic_head(&self) -> Result<Option<Text>, RepositoryError> {
         let head = read_file_text_bounded(&join_path(self.worktree_admin(), "HEAD"), 4096)?;
         let head = head.trim();
         if let Some(reference) = head.strip_prefix("ref: ") {
             validate_reference(reference)?;
-            return Ok(reference.strip_prefix("refs/heads/").map(Into::into));
+            return Ok(Some(reference.into()));
         }
         ObjectId::parse_for(self.object_format, head)
             .map(|_| None)
@@ -4564,9 +4657,14 @@ mod tests {
         let backlink = join_path(&admin, "gitdir");
         write_file(&backlink, marker.as_bytes()).unwrap();
         assert_eq!(Repository::status_snapshot(&linked).unwrap().branch.as_deref(), Some("secondary"));
+        assert_eq!(Repository::branch_name_at(&linked).unwrap().as_deref(), Some("secondary"));
+        write_file(&join_path(&admin, "HEAD"), b"ref: refs/tags/secondary\n").unwrap();
+        assert!(Repository::branch_name_at(&linked).is_err());
+        write_file(&join_path(&admin, "HEAD"), b"ref: refs/heads/secondary\n").unwrap();
         assert!(Repository::discover(&linked).is_err());
         write_file(&backlink, join_path(&primary, ".git").as_bytes()).unwrap();
         assert!(Repository::status_snapshot(&linked).is_err());
+        assert!(Repository::branch_name_at(&linked).is_err());
         remove_dir_all(&path).unwrap();
     }
 

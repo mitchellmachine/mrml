@@ -39,6 +39,10 @@ pub use map::OrderedMap;
 #[cfg(target_os = "linux")]
 pub use net::UnixStream;
 pub use net::{NetError, SocketAddress, TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
+pub use mrml_linux::write_stdout as write_stdout_bytes;
+#[cfg(windows)]
+pub use mrml_windows::write_stdout as write_stdout_bytes;
 pub use output::{write_stderr, write_stdout};
 pub use owned::Owned;
 pub use process::{
