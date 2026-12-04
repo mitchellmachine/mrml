@@ -24,12 +24,15 @@ struct Request {
 struct Issuer {
     identity: Arc<()>,
     approved: Request,
+    session: LogonScope,
+    nonce: [u8; 32],
 }
 
 struct Approval {
     issuer: Arc<()>,
     challenge: Arc<()>,
     scope: Request,
+    binding: [u8; 32],
 }
 
 impl Issuer {
@@ -41,6 +44,7 @@ impl Issuer {
             issuer: self.identity.clone(),
             challenge: challenge.clone(),
             scope: request.clone(),
+            binding: session_binding(request, &self.nonce, &self.session)?,
         })
     }
 }
@@ -49,6 +53,8 @@ struct Broker {
     pinned_issuer: Arc<()>,
     pending: Option<Arc<()>>,
     expected: Request,
+    session: LogonScope,
+    nonce: [u8; 32],
 }
 
 impl Broker {
@@ -58,6 +64,7 @@ impl Broker {
         };
         if !Arc::ptr_eq(challenge, &approval.challenge)
             || !Arc::ptr_eq(&self.pinned_issuer, &approval.issuer)
+            || session_binding(&self.expected, &self.nonce, &self.session) != Some(approval.binding)
             || self.expected != approval.scope
             || bytes == 0
             || bytes > self.expected.max_bytes
@@ -82,10 +89,18 @@ fn fixture() -> (Issuer, Broker) {
     let issuer = Issuer {
         identity: Arc::new(()),
         approved,
+        session: LogonScope {
+            sid_digest: [7; 32],
+            authentication_luid: 91,
+            terminal_session: 2,
+        },
+        nonce: [8; 32],
     };
     let broker = Broker {
         pinned_issuer: issuer.identity.clone(),
         expected: issuer.approved.clone(),
+        session: issuer.session,
+        nonce: issuer.nonce,
         pending: Some(Arc::new(())),
     };
     (issuer, broker)
@@ -242,4 +257,60 @@ fn consent_display_refuses_ambiguous_or_oversized_refs() {
         request.target_ref = name.into();
         assert!(consent_display(&request).is_none());
     }
+}
+
+// Private issuer integration prerequisite. Both sides compute this binding from
+// their independently held request and token context. Matching it is evidence
+// of scope only. Owner authentication must precede consumption.
+#[derive(Clone, Copy)]
+struct LogonScope {
+    sid_digest: [u8; 32],
+    authentication_luid: u64,
+    terminal_session: u32,
+}
+
+fn session_binding(
+    request: &Request,
+    challenge: &[u8; 32],
+    session: &LogonScope,
+) -> Option<[u8; 32]> {
+    let (_, transcript) = consent_transcript(request, challenge)?;
+    let mut hash = mrml_crypto::Sha256::new();
+    hash.update(b"MRML-Git-Fixture-Session-Binding-v1\0");
+    hash.update(&transcript);
+    hash.update(&session.sid_digest);
+    hash.update(&session.authentication_luid.to_be_bytes());
+    hash.update(&session.terminal_session.to_be_bytes());
+    Some(hash.finalize())
+}
+
+#[test]
+fn broker_and_issuer_must_bind_the_same_logon_before_redemption() {
+    let (issuer, mut broker) = fixture();
+    let approval = issuer
+        .approve(broker.pending.as_ref().unwrap(), &broker.expected, 98)
+        .unwrap();
+    for other in [
+        LogonScope {
+            sid_digest: [6; 32],
+            ..issuer.session
+        },
+        LogonScope {
+            authentication_luid: 92,
+            ..issuer.session
+        },
+        LogonScope {
+            terminal_session: 1,
+            ..issuer.session
+        },
+    ] {
+        broker.session = other;
+        assert!(!broker.redeem(&approval, 1, 99));
+    }
+    broker.session = issuer.session;
+    broker.nonce[0] ^= 1;
+    assert!(!broker.redeem(&approval, 1, 99));
+    broker.nonce = issuer.nonce;
+    assert!(broker.redeem(&approval, 1, 99));
+    assert!(!broker.redeem(&approval, 1, 99));
 }
