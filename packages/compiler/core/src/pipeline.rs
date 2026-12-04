@@ -316,6 +316,12 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
                 "expected a local alias, a supported unit enum variant, or a supported `core` import"
             }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedExternCrate) => {
+                "external crate loading requires the pinned Rust compiler"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyItems) => {
+                "this source exceeds the experimental compiler's module item and import limit. Use the pinned Rust compiler for this source"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedUseSeparator) => {
                 "expected `,` or `}` after an import alias"
             }
@@ -329,10 +335,10 @@ impl CompileError {
                 "expected one configuration predicate with valid operands"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedConfigurationPredicate) => {
-                "supported configuration predicates use Boolean literals, `test`, `target_pointer_width`, `all`, `any`, or `not`"
+                "supported configuration predicates use Boolean literals, `test`, `target_arch`, `target_pointer_width`, `all`, `any`, or `not`"
             }
             CompileErrorKind::Parse(ParseErrorKind::ConfigurationTargetRequired) => {
-                "this configuration predicate requires a target layout"
+                "this configuration predicate requires an explicit target with the requested property"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidConditionalAttribute) => {
                 "expected `cfg_attr(predicate, attributes...)`"
@@ -1541,6 +1547,38 @@ mod tests {
     }
 
     #[test]
+    fn source_cfg_uses_explicit_target_architecture() {
+        const ENTRY: &str = concat!(
+            "#[repr(u8)] enum Choice { ",
+            "#[cfg(target_arch = \"aarch64\")] Other = 255, ",
+            "#[cfg(all(target_arch = r\"x86_64\", target_pointer_width = \"64\"))] ",
+            "Start = 41, Next } ",
+            "const VALUE: i32 = Choice::Next as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE }",
+        );
+        let ordinary = [
+            "#[repr(u8)] enum Choice { Start = 41, Next } ",
+            "const VALUE: i32 = Choice::Next as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE }",
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let configured = compile(ENTRY, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), configured.bytes());
+        }
+
+        let unspecified = Parser::new(ENTRY)
+            .with_target_layout(TargetLayout::new(64).unwrap())
+            .parse_module::<4, 0>()
+            .unwrap_err();
+        assert_eq!(
+            unspecified.kind,
+            ParseErrorKind::ConfigurationTargetRequired
+        );
+    }
+
+    #[test]
     fn conditional_item_attributes_apply_only_when_selected() {
         const ENTRY: &str = concat!(
             "const WIDTH: usize = core::mem::size_of::<Choice>(); ",
@@ -1638,6 +1676,152 @@ mod tests {
                 let error = compile(&source, "answer", format).unwrap_err();
                 assert_eq!(error.kind, CompileErrorKind::Parse(kind));
             }
+        }
+    }
+
+    #[test]
+    fn source_cfg_selects_checked_trait_methods() {
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { 42 }";
+        let ordinary = [
+            "trait Reward { fn amount(&self) -> u8; } struct Chosen; ",
+            "impl Reward for Chosen { fn amount(&self) -> u8 { 42 } } ",
+            ENTRY,
+        ]
+        .concat();
+        let configured = [
+            "trait Reward { #[cfg(test)] fn additional(&self); ",
+            "#[cfg(false)] fn amount(&self) -> Missing; fn amount(&self) -> u8; } ",
+            "struct Chosen; impl Reward for Chosen { ",
+            "#[cfg_attr(not(test), cfg(false))] fn additional(&self) {} ",
+            "#[cfg_attr(true, inline)] fn amount(&self) -> u8 { 42 } } ",
+            ENTRY,
+        ]
+        .concat();
+        let missing = [
+            "trait Reward { #[cfg(not(test))] fn amount(&self) -> u8; } ",
+            "struct Chosen; impl Reward for Chosen {} ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let selected = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+            let rejected = compile(&missing, "probe", format).unwrap_err();
+            assert!(matches!(
+                rejected.kind,
+                CompileErrorKind::TraitImplementation(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn source_cfg_selects_free_function_parameters() {
+        const ENTRY: &str = concat!(
+            "-> i32 { left - right } const VALUE: i32 = difference(50, 8); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE }",
+        );
+        let ordinary = ["const fn difference(left: i32, right: i32) ", ENTRY].concat();
+        let configured = [
+            "const fn difference(#[cfg(test)] ignored: Missing, left: i32, ",
+            "#[cfg_attr(not(test), cfg(false))] right: Invalid, right: i32,) ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let selected = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+
+        let c_body = "-> i32 { left - right }";
+        let direct_c = [
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe(left: i32, right: i32) ",
+            c_body,
+        ]
+        .concat();
+        let configured_c = [
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe(",
+            "left: i32, #[cfg(false)] omitted: Missing, right: i32) ",
+            c_body,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&direct_c, "probe", format).unwrap();
+            let selected = compile(&configured_c, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+
+        let module = Parser::new("fn tiny(#[cfg(test)] ignored: Missing, kept: u8) {}")
+            .parse_module::<1, 1>()
+            .unwrap();
+        let Some(Item::Function(tiny)) = module.items()[0] else {
+            panic!("expected the configured function");
+        };
+        assert_eq!(tiny.parameters().len(), 1);
+        assert_eq!(tiny.parameters()[0].unwrap().name, "kept");
+    }
+
+    #[test]
+    fn source_cfg_omits_inactive_use_paths() {
+        const ENTRY: &str = concat!(
+            "type Local = u8; use self::Local as Word; ",
+            "const VALUE: Word = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE as i32 }",
+        );
+        let configured = [
+            "#[cfg(test)] use core::ops::Add; ",
+            "#[cfg(false)] use ::absent::support::{self as Word, types::{Item as _, *}}; ",
+            "#[cfg_attr(not(test), cfg(false))] use Missing; ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(ENTRY, "probe", format).unwrap();
+            let selected = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+
+        let malformed = Parser::new("#[cfg(false)] use absent::support::{First Second};")
+            .parse_module::<1, 0>()
+            .unwrap_err();
+        assert_eq!(malformed.kind, ParseErrorKind::ExpectedUseSeparator);
+    }
+
+    #[test]
+    fn source_cfg_omits_inactive_extern_crates() {
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { 42 }";
+        let configured = [
+            "#[cfg(test)] extern crate std; ",
+            "#[cfg_attr(true, cfg(false))] extern crate Absent as _; ",
+            "#[cfg(false)] extern crate self as r#type; ",
+            "#[cfg(false)] extern \"Rust\" fn hidden() -> i32 { 0 } ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(ENTRY, "probe", format).unwrap();
+            let selected = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+
+        for (prefix, kind) in [
+            (
+                "#[cfg(true)] extern crate Absent;",
+                ParseErrorKind::UnsupportedExternCrate,
+            ),
+            (
+                "#[cfg(false)] extern crate Absent as ;",
+                ParseErrorKind::ExpectedIdentifier,
+            ),
+            (
+                "#[cfg(false)] extern crate Absent",
+                ParseErrorKind::ExpectedSemicolon,
+            ),
+        ] {
+            let source = [prefix, ENTRY].join(" ");
+            let error = compile(&source, "probe", ObjectFormat::Coff).unwrap_err();
+            assert_eq!(error.kind, CompileErrorKind::Parse(kind));
         }
     }
 
@@ -5958,6 +6142,33 @@ mod tests {
         assert_eq!(
             &coff.bytes()[60..71],
             &[0x51, 0x48, 0x8b, 0x44, 0x24, 0, 0x48, 0x83, 0xc4, 8, 0xc3]
+        );
+    }
+
+    #[test]
+    fn module_item_limit_reports_the_first_excess_import() {
+        const SOURCE: &str = concat!(
+            "use self::{first as one, second as two}; ",
+            "fn first() {} fn second() {} ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { 42 }",
+        );
+        compile(SOURCE, "probe", ObjectFormat::Coff).unwrap();
+        let error = compile_source_function::<1024, 256, 1, 4, 4, 32>(
+            SOURCE,
+            "probe",
+            ObjectFormat::Coff,
+            TargetLayout::X86_64,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::TooManyItems)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&SOURCE[span.start..span.end], "second");
+        assert_eq!(
+            error.message(),
+            "this source exceeds the experimental compiler's module item and import limit. Use the pinned Rust compiler for this source"
         );
     }
 

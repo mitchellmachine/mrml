@@ -1565,6 +1565,7 @@ impl<'source> ConstItem<'source> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum UseScope<'source> {
+    Inactive,
     Root,
     Local,
     Enum(Token<'source>),
@@ -2869,13 +2870,13 @@ pub struct EnumDeclaration<'source> {
     pub(crate) pointer_width_requirement: Option<(u8, Span)>,
     pending_payload_offset: Option<usize>,
     variants: &'source str,
-    target_pointer_width: Option<&'static str>,
+    configuration_target: Option<crate::TargetLayout>,
 }
 
 impl<'source> EnumDeclaration<'source> {
     fn variant_parser(&self) -> Parser<'source> {
         let mut parser = Parser::new(self.variants);
-        parser.target_pointer_width = self.target_pointer_width;
+        parser.configuration_target = self.configuration_target;
         parser
     }
 
@@ -3638,6 +3639,7 @@ pub enum ParseErrorKind {
     UnsupportedStructDeclaration,
     UnsupportedEnumDeclaration,
     UnsupportedUsePath,
+    UnsupportedExternCrate,
     UnsupportedPublicUseTarget,
     UnsupportedScalarTypeAlias,
     ExpectedUseSeparator,
@@ -3842,7 +3844,7 @@ pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
     lookahead: Option<Token<'source>>,
-    target_pointer_width: Option<&'static str>,
+    configuration_target: Option<crate::TargetLayout>,
 }
 
 #[derive(Clone)]
@@ -5705,17 +5707,12 @@ impl<'source> Parser<'source> {
             source,
             lexer: Lexer::new(source),
             lookahead: None,
-            target_pointer_width: None,
+            configuration_target: None,
         }
     }
 
     pub(crate) const fn with_target_layout(mut self, target: crate::TargetLayout) -> Self {
-        self.target_pointer_width = match target.pointer_bits() {
-            16 => Some("16"),
-            32 => Some("32"),
-            64 => Some("64"),
-            _ => None,
-        };
+        self.configuration_target = Some(target);
         self
     }
 
@@ -6345,14 +6342,18 @@ impl<'source> Parser<'source> {
             .is_some_and(|token| token.kind != TokenKind::CloseParen)
         {
             loop {
-                if parameter_count == MAX_PARAMETERS {
+                let enabled = self.cfg_attributes_enabled()?;
+                if enabled && parameter_count == MAX_PARAMETERS {
                     let token = self.peek()?;
                     return Err(self.error(ParseErrorKind::TooManyParameters, token));
                 }
                 let (groups, _) = self.parameter_groups()?;
                 let name = self.value_identifier()?;
-                parameters[parameter_count] = Some(self.parameter_after_name(name, groups)?);
-                parameter_count += 1;
+                let parameter = self.parameter_after_name(name, groups)?;
+                if enabled {
+                    parameters[parameter_count] = Some(parameter);
+                    parameter_count += 1;
+                }
                 if self.take_text(",")?.is_some() {
                     if self
                         .peek()?
@@ -6606,7 +6607,7 @@ impl<'source> Parser<'source> {
             .ok_or_else(|| self.error(invalid, token))?;
         match name.text {
             "test" => Ok(false),
-            "target_pointer_width" => {
+            "target_pointer_width" | "target_arch" => {
                 let equals = self.take()?;
                 if !equals.is_some_and(|token| token.text == "=") {
                     return Err(self.error(invalid, equals));
@@ -6615,9 +6616,22 @@ impl<'source> Parser<'source> {
                 let actual = value
                     .and_then(unescaped_string_literal)
                     .ok_or_else(|| self.error(invalid, value))?;
-                let expected = self.target_pointer_width.ok_or_else(|| {
-                    self.error(ParseErrorKind::ConfigurationTargetRequired, Some(name))
-                })?;
+                let expected = self
+                    .configuration_target
+                    .and_then(|target| {
+                        if name.text == "target_arch" {
+                            return (target == crate::TargetLayout::X86_64).then_some("x86_64");
+                        }
+                        match target.pointer_bits() {
+                            16 => Some("16"),
+                            32 => Some("32"),
+                            64 => Some("64"),
+                            _ => None,
+                        }
+                    })
+                    .ok_or_else(|| {
+                        self.error(ParseErrorKind::ConfigurationTargetRequired, Some(name))
+                    })?;
                 Ok(actual == expected)
             }
             "not" => {
@@ -8078,6 +8092,28 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
+    fn trait_method_attribute(
+        &mut self,
+        name: Token<'source>,
+        depth: usize,
+        enabled: &mut bool,
+        hint: &mut Option<Token<'source>>,
+    ) -> Result<(), ParseError> {
+        match name.text {
+            "cfg" => *enabled &= self.cfg_attribute_condition()?,
+            "cfg_attr" => {
+                self.conditional_attributes(name, depth, |parser, attribute| {
+                    parser.trait_method_attribute(attribute, depth + 1, enabled, hint)
+                })?;
+            }
+            _ if self.parse_optimization_hint(name, depth != 0)? => {
+                hint.get_or_insert(name);
+            }
+            _ => return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(name))),
+        }
+        Ok(())
+    }
+
     fn trait_method_item(
         &mut self,
         methods: &mut [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS],
@@ -8086,6 +8122,7 @@ impl<'source> Parser<'source> {
         parameters: &[Option<&'source str>],
         requires_body: bool,
     ) -> Result<(), ParseError> {
+        let mut enabled = true;
         let mut hint = None;
         while self.take_text("#")?.is_some() {
             self.expect_kind(
@@ -8093,10 +8130,7 @@ impl<'source> Parser<'source> {
                 ParseErrorKind::ExpectedAttributeDelimiter,
             )?;
             let name = self.identifier()?;
-            if !self.parse_optimization_hint(name, false)? {
-                return Err(self.error(ParseErrorKind::UnsupportedAttribute, Some(name)));
-            }
-            hint.get_or_insert(name);
+            self.trait_method_attribute(name, 0, &mut enabled, &mut hint)?;
             self.expect_kind(
                 TokenKind::CloseBracket,
                 ParseErrorKind::ExpectedAttributeDelimiter,
@@ -8108,6 +8142,9 @@ impl<'source> Parser<'source> {
         }
 
         let method = self.trait_method_signature(parameters)?;
+        if !enabled {
+            return Ok(());
+        }
         if method.body.is_none() && hint.is_some() {
             return Err(self.error(ParseErrorKind::OptimizationHintRequiresMethodBody, hint));
         }
@@ -9189,7 +9226,7 @@ impl<'source> Parser<'source> {
             pointer_width_requirement,
             pending_payload_offset: needs_type_resolution.then_some(opening.span.end),
             variants: &self.source[opening.span.end..close.span.end],
-            target_pointer_width: self.target_pointer_width,
+            configuration_target: self.configuration_target,
         })
     }
 
@@ -9332,14 +9369,41 @@ impl<'source> Parser<'source> {
         scope: UseScope<'source>,
         group_depth: usize,
         public: bool,
-        enabled: bool,
     ) -> Result<(), ParseError> {
+        if scope == UseScope::Inactive {
+            self.take_text("::")?;
+            // Read the path syntax without selecting an import namespace.
+            while !self
+                .peek()?
+                .is_some_and(|token| token.kind == TokenKind::OpenBrace)
+            {
+                if self.take_text("*")?.is_some() {
+                    return Ok(());
+                }
+                let segment = self.take()?;
+                let valid = segment.is_some_and(|token| {
+                    matches!(token.text, "crate" | "self" | "super")
+                        || token
+                            .value_identifier()
+                            .is_some_and(|name| name.text != "_")
+                });
+                if !valid {
+                    return Err(self.error(ParseErrorKind::ExpectedIdentifier, segment));
+                }
+                if self.take_text("::")?.is_none() {
+                    if self.take_text("as")?.is_some() {
+                        self.value_identifier()?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         if let Some(open) = self.take_text("{")? {
             if group_depth == MAX_DELIMITER_DEPTH {
                 return Err(self.error(ParseErrorKind::NestingLimitExceeded, Some(open)));
             }
             while self.take_text("}")?.is_none() {
-                self.use_tree(module, scope, group_depth + 1, public, enabled)?;
+                self.use_tree(module, scope, group_depth + 1, public)?;
                 if self.take_text("}")?.is_some() {
                     break;
                 }
@@ -9374,7 +9438,7 @@ impl<'source> Parser<'source> {
                 _ => return Err(self.error(ParseErrorKind::UnsupportedUsePath, Some(root))),
             };
             self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-            return self.use_tree(module, scope, group_depth, public, enabled);
+            return self.use_tree(module, scope, group_depth, public);
         }
 
         let scope = if let UseScope::Core { root, absolute } = scope {
@@ -9395,7 +9459,7 @@ impl<'source> Parser<'source> {
                     }
                 };
                 self.expect_kind(TokenKind::PathSeparator, ParseErrorKind::UnsupportedUsePath)?;
-                if enabled && let Some(span) = relative_root {
+                if let Some(span) = relative_root {
                     match scope {
                         UseScope::CorePrimitive => {
                             module.relative_core_primitive_import.get_or_insert(span);
@@ -9406,13 +9470,13 @@ impl<'source> Parser<'source> {
                         _ => {}
                     }
                 }
-                return self.use_tree(module, scope, group_depth, public, enabled);
+                return self.use_tree(module, scope, group_depth, public);
             }
         } else {
             scope
         };
 
-        if enabled && module.item_count == MAX_ITEMS {
+        if module.item_count == MAX_ITEMS {
             return Err(self.error(ParseErrorKind::TooManyItems, target));
         }
         let kind = if scope == UseScope::Root {
@@ -9425,13 +9489,11 @@ impl<'source> Parser<'source> {
             .filter(|target| target.text != "_")
             .ok_or_else(|| self.error(kind, target))?;
         if scope == UseScope::Local && self.take_text("::")?.is_some() {
-            return self.use_tree(module, UseScope::Enum(target), group_depth, public, enabled);
+            return self.use_tree(module, UseScope::Enum(target), group_depth, public);
         }
         let alias = self.use_alias(target, scope, public)?;
-        if enabled {
-            module.items[module.item_count] = Some(Item::UseAlias(alias));
-            module.item_count += 1;
-        }
+        module.items[module.item_count] = Some(Item::UseAlias(alias));
+        module.item_count += 1;
         Ok(())
     }
 
@@ -9441,7 +9503,12 @@ impl<'source> Parser<'source> {
         public: bool,
         enabled: bool,
     ) -> Result<(), ParseError> {
-        self.use_tree(module, UseScope::Root, 0, public, enabled)?;
+        let scope = if enabled {
+            UseScope::Root
+        } else {
+            UseScope::Inactive
+        };
+        self.use_tree(module, scope, 0, public)?;
         self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
         Ok(())
     }
@@ -9495,6 +9562,19 @@ impl<'source> Parser<'source> {
                 if self.take_text(";")?.is_none() {
                     self.body()?;
                 }
+                continue;
+            }
+            if !enabled
+                && keyword.is_some_and(|token| token.text == "extern")
+                && self.take_text("crate")?.is_some()
+            {
+                if self.take_text("self")?.is_none() {
+                    self.named_identifier()?;
+                }
+                if self.take_text("as")?.is_some() {
+                    self.value_identifier()?;
+                }
+                self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
                 continue;
             }
             let enum_item = keyword.is_some_and(|token| token.text == "enum");
@@ -9582,6 +9662,11 @@ impl<'source> Parser<'source> {
                     naked,
                 )?),
                 Some("extern") => {
+                    if let Some(crate_keyword) = self.take_text("crate")? {
+                        return Err(
+                            self.error(ParseErrorKind::UnsupportedExternCrate, Some(crate_keyword))
+                        );
+                    }
                     let abi = self.external_function_abi()?;
                     Item::Function(self.function(public, false, false, abi, no_mangle, naked)?)
                 }
