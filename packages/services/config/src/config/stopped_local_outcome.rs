@@ -1,6 +1,14 @@
 //! Inert, host-only receive/voluntary-exit check. The owner supplies the local
 //! activation and role independently of the expected exchange. No queue,
 //! publication, or guest entry is available from this fixture.
+#[cfg(feature = "stopped-replacement-fixture")]
+#[path = "stopped_blocked_entry.rs"]
+pub(crate) mod blocked_entry;
+#[cfg(feature = "stopped-replacement-fixture")]
+#[path = "stopped_image_pages.rs"]
+pub(crate) mod image_pages;
+
+
 use mrml_kernel::{
     ObjectId, ReceivedMessage, TaskId, TaskRuntime, TaskTermination, TaskTerminationDispatch,
 };

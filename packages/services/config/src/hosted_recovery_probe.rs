@@ -1222,6 +1222,18 @@ impl StoppedStartup<'_, 2, 6> {
         self.control.installed_admission().release().active_release()
     }
 
+    pub(crate) fn fixture_image_layouts(
+        &self,
+        roles: [(crate::TotalServicePreparationBinding, &str); 2],
+    ) -> Result<[crate::stopped_local_outcome::image_pages::ImageLayout; 2], crate::ServicePairError> {
+        use crate::stopped_local_outcome::image_pages::ImageLayout;
+        let [ping, pong] = self.files.select_members(&self.control, roles)?;
+        let layout = |member: crate::ServicePairMember<'_, '_>| {
+            ImageLayout::from_selected(member.image).map_err(crate::ServicePairError::Image)
+        };
+        Ok([layout(ping)?, layout(pong)?])
+    }
+
     pub(crate) fn reserve_for_broker<'a, 'p: 'a, 'e: 'a, const P: usize, const O: usize,
         const M: usize, const C: usize, const B: usize, const V: usize, const CPU: usize,
         const EP: usize, const EO: usize, const EM: usize, const EC: usize>(
