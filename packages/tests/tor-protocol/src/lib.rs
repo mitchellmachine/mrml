@@ -207,3 +207,6 @@ mod tests {
         assert_eq!(check(&bad, &b, &id, LEAF, 0), Err(Error::Signature));
     }
 }
+
+pub mod authority_netdoc;
+pub mod microdesc_consensus;
