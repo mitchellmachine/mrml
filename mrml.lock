@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 310
+compile_edges = 312
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 254
+package_edges = 256
 system_release_edges = 3
 
 [[package]]
@@ -1109,9 +1109,9 @@ isolation_default = "native-process"
 isolation_minimum = "native-process"
 isolation_maximum = "native-process"
 isolation_supported = ["native-process"]
-compile_dependencies = ["org.mrml.library.crypto"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.library.tls"]
 
-static_runtime = ["org.mrml.library.crypto"]
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.library.tls"]
 boot_bound = []
 system_release_bound = []
 
