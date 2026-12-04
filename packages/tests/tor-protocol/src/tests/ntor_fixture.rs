@@ -148,14 +148,31 @@ pub(super) fn exercise_fresh(
     channel: &mut super::checked::FixtureChannel,
     mut peer: super::TlsServerStream,
 ) {
-    let (port, pin, second_onion, worker) = super::relay::spawn_second();
+    let mut clients = Vec::new();
+    let mut servers = Vec::new();
+    use super::relay::Outcome;
+    let outcomes = [
+        Outcome::Retryable,
+        Outcome::Success,
+        Outcome::Payload,
+        Outcome::ChangedPayload,
+        Outcome::WrongName,
+    ];
+    for outcome in outcomes {
+        let (signals, [first_steps, middle_steps, exit_steps]) = super::relay::schedule();
+        let (port, pin, onion, exit, worker) =
+            super::relay::spawn_second(middle_steps, exit_steps, outcome);
+        clients.push((onion, port, exit, signals, worker));
+        servers.push((port, pin, first_steps));
+    }
     let onion_secret = fresh_scalar();
     let onion = x25519_public(onion_secret);
     let server = std::thread::spawn(move || {
         let mut seeds = Vec::new();
         let mut first_reply = [0; FIXED_CELL];
         let mut first_x = [0; 32];
-        for attempt in 0..3 {
+        let mut servers = servers.into_iter();
+        for attempt in 0..=outcomes.len() {
             let mut request = [0; FIXED_CELL];
             let mut rest = &mut request[..];
             while !rest.is_empty() {
@@ -171,7 +188,7 @@ pub(super) fn exercise_fresh(
             } else {
                 assert!(x != first_x);
             }
-            if attempt == 2 {
+            if attempt == outcomes.len() {
                 // Replay even with the current wire ID: the fresh X must invalidate AUTH.
                 assert!(first_reply[..4] != request[..4]);
                 first_reply[..4].copy_from_slice(&request[..4]);
@@ -202,13 +219,15 @@ pub(super) fn exercise_fresh(
                 assert!(response[7..39] != first_reply[7..39]);
             }
             peer.write_all(&response).unwrap();
-            if attempt == 0 {
+            {
+                let (port, pin, steps) = servers.next().unwrap();
                 super::relay::server(
                     &mut peer,
                     u32::from_be_bytes(request[..4].try_into().unwrap()),
                     &keys.0,
                     port,
                     pin,
+                    steps,
                 );
             }
         }
@@ -219,24 +238,45 @@ pub(super) fn exercise_fresh(
         channel.check_first_hop(&reservation, onion, fresh_scalar())?;
         Ok::<_, Error>(reservation)
     };
-    let first = exchange(channel).unwrap();
-    channel
-        .exercise_extension(&first, second_onion, port)
-        .unwrap();
-    worker.join().unwrap();
-    let second = exchange(channel).unwrap();
-    let a = channel.evidence(&first).unwrap();
-    let b = channel.evidence(&second).unwrap();
-    assert!(a != b);
-    assert!(channel.retire(&first));
-    assert!(
+    let mut evidence = Vec::new();
+    let mut selected = None;
+    let mut previous = None;
+    for (attempt, (onion, port, exit, signals, worker)) in clients.into_iter().enumerate() {
+        let ticket = exchange(channel).unwrap();
+        if let Some(sequence) = previous {
+            assert_ne!(sequence, ticket.sequence);
+        }
+        previous = Some(ticket.sequence);
         channel
-            .exercise_extension(&first, second_onion, port)
-            .is_err()
-    );
-    assert!(channel.evidence(&first).is_none() && channel.evidence(&second) == Some(b));
+            .exercise_extension(
+                &ticket,
+                onion,
+                port,
+                exit,
+                &signals,
+                outcomes[attempt],
+                &mut selected,
+            )
+            .unwrap();
+        worker.join().unwrap();
+        evidence.push(channel.evidence(&ticket).unwrap());
+        assert!(channel.retire(&ticket));
+        assert!(
+            channel
+                .exercise_extension(
+                    &ticket,
+                    onion,
+                    port,
+                    exit,
+                    &signals,
+                    outcomes[attempt],
+                    &mut selected
+                )
+                .is_err()
+        );
+        assert!(channel.evidence(&ticket).is_none());
+    }
+    assert!(evidence[0] != evidence[1]);
     assert!(matches!(exchange(channel), Err(Error::Signature)));
-    assert!(server.join().unwrap().as_slice() == [a, b]);
-    assert!(channel.retire(&second));
-    assert!(channel.evidence(&second).is_none());
+    assert!(server.join().unwrap().as_slice() == evidence.as_slice());
 }

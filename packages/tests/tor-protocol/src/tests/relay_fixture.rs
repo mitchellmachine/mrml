@@ -1,4 +1,5 @@
-//! Classic two-hop loopback relay fixture. State advances across the 509-byte cell boundary.
+//! Classic three-hop loopback relay fixture. State advances across the 509-byte cell boundary.
+use super::super::auth0003::{self, Link};
 use super::{Error, FIXED_CELL, TlsClientStream, TlsServerStream, ntor};
 use crate::tor_sha1::Sha1;
 use mrml_crypto::{aes128_encrypt_block, erase_secret_bytes};
@@ -102,61 +103,165 @@ pub(super) fn client(
     keys: &[u8; 92],
     onion: [u8; 32],
     port: u16,
+    exit: Exit,
+    signals: &Signals,
+    outcome: Outcome,
+    selected: &mut Option<PayloadRecord>,
 ) {
     let (mut forward, mut backward) = directions(keys);
     stream.write_all(&forward.encode(id, 3, 10, &[])).unwrap();
     let mut reply = read_frame(|b| stream.read(b).unwrap());
     assert!(backward.decode(id, 3, 10, &mut reply).unwrap().is_empty());
-    let secret = ntor::fresh_scalar();
-    let mut req = ntor::create(id, onion, secret);
-    req[9..29].copy_from_slice(&SECOND_ID);
-    let mut data = vec![2, 0, 6, 127, 0, 0, 1, 0x23, 0x29, 2, 20];
-    data[7..9].copy_from_slice(&port.to_be_bytes());
-    data.extend(SECOND_ID);
-    data.extend(&req[5..93]);
+    let (secret, data) = extension(id, onion, port, SECOND_ID);
     stream.write_all(&forward.encode(id, 9, 14, &data)).unwrap();
     let mut reply = read_frame(|b| stream.read(b).unwrap());
     let extended = backward.decode(id, 3, 15, &mut reply).unwrap();
+    let keys2 = finish_extension(id, onion, secret, SECOND_ID, extended);
+    let (mut middle_f, mut middle_b) = directions(&keys2.0);
+    let (secret, data) = extension(id, exit.onion, exit.port, EXIT_ID);
+    let mut request = middle_f.encode(id, 9, 14, &data);
+    forward.crypt(&mut request[5..]);
+    stream.write_all(&request).unwrap();
+    let mut reply = read_frame(|b| stream.read(b).unwrap());
+    backward.crypt(&mut reply[5..]);
+    let extended = middle_b.decode(id, 3, 15, &mut reply).unwrap();
+    let keys3 = finish_extension(id, exit.onion, secret, EXIT_ID, extended);
+    let (inner_f, inner_b) = directions(&keys3.0);
+    let mut io = CircuitIo {
+        stream,
+        id,
+        forward: [forward, middle_f, inner_f],
+        backward: [backward, middle_b, inner_b],
+        signals,
+    };
+    io.send(1, DEST).unwrap();
+    assert_eq!(io.receive(4, 8).unwrap(), [127, 0, 0, 1, 0, 0, 0, 0]);
+    if matches!(outcome, Outcome::WrongName) {
+        let root = std::fs::read(std::env::var_os("MRML_LOOPBACK_CA_DER").unwrap()).unwrap();
+        let now = mrml_runtime::unix_time_seconds().unwrap();
+        let leaf = std::fs::read(loopback_fixture().join("b.der")).unwrap();
+        let parsed = mrml_tls::Certificate::parse(&leaf).unwrap();
+        parsed.verify_hostname("localhost").unwrap();
+        assert!(parsed.verify_hostname("mrml.ca").is_err());
+        mrml_tls::verify_server_chain_at(&[&leaf, &root], &[&root], now, 8).unwrap();
+        assert!(matches!(
+            mrml_tls::metadata_tls(&mut io, &[&root], now),
+            Err(mrml_tls::TlsError::Certificate)
+        ));
+    } else if outcome.payload() {
+        let record = selected
+            .as_ref()
+            .expect("signed record required before payload request");
+        let root = std::fs::read(metadata_fixture().join("root.der")).unwrap();
+        let mut tls = mrml_tls::fixture_payload_tls(&mut io, &[&root], 1830297600).unwrap();
+        let mut received = [0; 512];
+        let n = tls.read(&mut received).unwrap();
+        let bytes = http_body(&received[..n]);
+        assert_eq!(record.matches(bytes), matches!(outcome, Outcome::Payload));
+    } else {
+        let root = std::fs::read(metadata_fixture().join("root.der")).unwrap();
+        let mut tls = mrml_tls::metadata_tls(&mut io, &[&root], 1830297600).unwrap();
+        let mut response = [0; 512];
+        let n = tls.read(&mut response).unwrap();
+        *selected = check_response(outcome, &response[..n]);
+    }
+    io.send(3, &[6]).unwrap();
+    assert_eq!(io.receive(3, 1).unwrap(), [6]);
+    io.signal(Step::Stop);
+}
+#[derive(Clone, Copy)]
+pub(super) struct Exit {
+    pub(super) onion: [u8; 32],
+    port: u16,
+}
+const EXIT_ID: [u8; 20] = [0x44; 20];
+fn extension(id: u32, onion: [u8; 32], port: u16, node: [u8; 20]) -> ([u8; 32], Vec<u8>) {
+    let secret = ntor::fresh_scalar();
+    let mut req = ntor::create(id, onion, secret);
+    req[9..29].copy_from_slice(&node);
+    let mut data = vec![2, 0, 6, 127, 0, 0, 1, 0x23, 0x29, 2, 20];
+    data[7..9].copy_from_slice(&port.to_be_bytes());
+    data.extend(node);
+    data.extend(&req[5..93]);
+    (secret, data)
+}
+fn finish_extension(
+    id: u32,
+    onion: [u8; 32],
+    secret: [u8; 32],
+    node: [u8; 20],
+    extended: &[u8],
+) -> ntor::HopKeys {
     assert_eq!(extended.len(), 66);
     let mut created = [0; FIXED_CELL];
     created[..4].copy_from_slice(&id.to_be_bytes());
     created[4] = 11;
     created[5..71].copy_from_slice(extended);
-    assert!(ntor::verify_node(id, onion, secret, &created, &[0x43; 20]).is_err());
-    let keys2 =
-        ntor::HopKeys::expand(ntor::verify_node(id, onion, secret, &created, &SECOND_ID).unwrap());
-    let (mut inner_f, mut inner_b) = directions(&keys2.0);
-    for (cmd, data, reply_cmd, expected) in [
-        (1, DEST, 4, &[127, 0, 0, 1, 0, 0, 0, 0][..]),
-        (2, REQUEST, 2, RESPONSE),
-        (3, &[6][..], 3, &[6][..]),
-    ] {
-        let mut cell = inner_f.encode(id, 3, cmd, data);
-        forward.crypt(&mut cell[5..]);
-        stream.write_all(&cell).unwrap();
-        let mut cell = read_frame(|b| stream.read(b).unwrap());
-        assert_eq!(cell[..4], id.to_be_bytes());
-        backward.crypt(&mut cell[5..]);
-        assert_eq!(
-            inner_b.decode(id, 3, reply_cmd, &mut cell).unwrap(),
-            expected
-        );
-    }
+    assert!(ntor::verify_node(id, onion, secret, &created, &[0xff; 20]).is_err());
+
+    ntor::HopKeys::expand(ntor::verify_node(id, onion, secret, &created, &node).unwrap())
 }
 const SECOND_ID: [u8; 20] = [0x42; 20];
-const DEST: &[u8] = b"update.invalid:80\0";
+const DEST: &[u8] = b"mrml.ca:443\0";
 const REQUEST: &[u8] =
-    b"GET /release HTTP/1.1\r\nHost: update.invalid\r\nConnection: close\r\n\r\n";
-const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    b"GET /updates/metadata HTTP/1.1\r\nHost: mrml.ca\r\nConnection: close\r\n\r\n";
+// Reviewed offline statement and artifact readers, used with fixture-only signing keys.
+#[path = "artifact_record.rs"]
+mod artifact_record;
+#[path = "update_statement.rs"]
+mod update_statement;
+pub(super) use update_statement::PayloadRecord;
+const PAYLOAD: &[u8] = b"disposable payload";
+const RETRY:&[u8] = b"HTTP/1.1 503 Retry\r\nSet-Cookie: id=fixture\r\nETag: \"personalized\"\r\nContent-Length: 0\r\n\r\n";
+fn response(outcome: Outcome) -> Vec<u8> {
+    if matches!(outcome, Outcome::Retryable) {
+        return RETRY.to_vec();
+    }
+    let body = match outcome {
+        Outcome::Payload => PAYLOAD.to_vec(),
+        Outcome::ChangedPayload => {
+            let mut b = PAYLOAD.to_vec();
+            b[0] ^= 1;
+            b
+        }
+        Outcome::Success => update_statement::signed_body(),
+        _ => unreachable!(),
+    };
+    let mut http =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    http.extend(body);
+    http
+}
+fn check_response(outcome: Outcome, received: &[u8]) -> Option<PayloadRecord> {
+    if matches!(outcome, Outcome::Retryable) {
+        assert_eq!(received, RETRY);
+        return None;
+    }
+    Some(update_statement::check(http_body(received)))
+}
+fn http_body(received: &[u8]) -> &[u8] {
+    let bytes = received
+        .strip_prefix(b"HTTP/1.1 200 OK\r\nContent-Length: ")
+        .unwrap();
+    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let body = &bytes[end + 4..];
+    assert_eq!(&bytes[..end], body.len().to_string().as_bytes());
+    body
+}
+
 const OUTBOUND: u32 = 0x80000401;
 
-fn second_answer(handshake: &[u8], onion_secret: [u8; 32]) -> (Vec<u8>, ntor::HopKeys) {
+fn relay_answer(
+    node: [u8; 20],
+    handshake: &[u8],
+    onion_secret: [u8; 32],
+) -> (Vec<u8>, ntor::HopKeys) {
     use mrml_crypto::{hmac_sha256, x25519_public, x25519_shared};
     let onion = x25519_public(onion_secret);
     assert!(
         handshake.len() == 88
             && handshake[..4] == [0, 2, 0, 84]
-            && handshake[4..24] == SECOND_ID
+            && handshake[4..24] == node
             && handshake[24..56] == onion
     );
     let x = handshake[56..88].try_into().unwrap();
@@ -167,11 +272,11 @@ fn second_answer(handshake: &[u8], onion_secret: [u8; 32]) -> (Vec<u8>, ntor::Ho
     let p = b"ntor-curve25519-sha256-1";
     let verify = hmac_sha256(
         b"ntor-curve25519-sha256-1:verify",
-        &[&xy, &xb, &SECOND_ID, &onion, &x, &y, p],
+        &[&xy, &xb, &node, &onion, &x, &y, p],
     );
     let tag = hmac_sha256(
         b"ntor-curve25519-sha256-1:mac",
-        &[&verify, &SECOND_ID, &onion, &y, &x, p, b"Server"],
+        &[&verify, &node, &onion, &y, &x, p, b"Server"],
     );
     let mut reply = vec![0, 64];
     reply.extend(y);
@@ -180,7 +285,7 @@ fn second_answer(handshake: &[u8], onion_secret: [u8; 32]) -> (Vec<u8>, ntor::Ho
         reply,
         ntor::HopKeys::expand(hmac_sha256(
             b"ntor-curve25519-sha256-1:key_extract",
-            &[&xy, &xb, &SECOND_ID, &onion, &x, &y, p],
+            &[&xy, &xb, &node, &onion, &x, &y, p],
         )),
     )
 }
@@ -190,6 +295,7 @@ pub(super) fn server(
     keys: &[u8; 92],
     port: u16,
     pin: [u8; 32],
+    steps: Steps,
 ) {
     let (mut forward, mut backward) = directions(keys);
     let mut request = read_frame(|b| stream.read(b).unwrap());
@@ -207,11 +313,11 @@ pub(super) fn server(
     let connect = || TlsClientStream::connect_resolved("localhost", [127, 0, 0, 1], port).unwrap();
     let prior = super::super::auth0003::prior_binding(&connect());
     let mut mismatch = connect();
-    super::super::auth0003::initiate(&mut mismatch, Some(prior));
+    auth0003::initiate(Link::FirstToMiddle, &mut mismatch, Some(prior));
     drop(mismatch);
     let mut next = TlsClientStream::connect_resolved("localhost", [127, 0, 0, 1], port).unwrap();
     assert_eq!(next.verified_peer_leaf_sha256(), Some(&pin));
-    super::super::auth0003::initiate(&mut next, None);
+    auth0003::initiate(Link::FirstToMiddle, &mut next, None);
     assert_ne!(id, OUTBOUND);
     let mut create = [0; FIXED_CELL];
     create[..4].copy_from_slice(&OUTBOUND.to_be_bytes());
@@ -225,9 +331,9 @@ pub(super) fn server(
     stream
         .write_all(&backward.encode(id, 3, 15, response))
         .unwrap();
-    for _ in 0..3 {
+    {
         let mut cell = read_frame(|b| stream.read(b).unwrap());
-        assert!(cell[..4] == id.to_be_bytes() && cell[4] == 3);
+        assert!(cell[..4] == id.to_be_bytes() && cell[4] == 9);
         forward.crypt(&mut cell[5..]);
         cell[..4].copy_from_slice(&OUTBOUND.to_be_bytes());
         next.write_all(&cell).unwrap();
@@ -237,11 +343,30 @@ pub(super) fn server(
         cell[..4].copy_from_slice(&id.to_be_bytes());
         stream.write_all(&cell).unwrap();
     }
+    loop {
+        let step = next_step(&steps);
+        if matches!(step, Step::Stop) {
+            break;
+        }
+        forward_step(
+            step,
+            stream,
+            id,
+            &mut next,
+            OUTBOUND,
+            &mut forward,
+            &mut backward,
+        );
+    }
 }
 
 // The only permitted exit maps this synthetic destination to an ephemeral loopback listener.
-pub(super) fn spawn_second() -> (u16, [u8; 32], [u8; 32], std::thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
+pub(super) fn spawn_second(
+    steps: Steps,
+    exit_steps: Steps,
+    outcome: Outcome,
+) -> (u16, [u8; 32], [u8; 32], Exit, std::thread::JoinHandle<()>) {
+    let (exit, exit_pin, exit_worker) = spawn_exit(exit_steps, outcome);
     let dir = std::path::PathBuf::from(std::env::var_os("MRML_TLS_LEAF_FIXTURE").unwrap());
     let config = super::TlsServerConfig::from_pem(
         &std::fs::read(dir.join("a-chain.pem")).unwrap(),
@@ -256,52 +381,59 @@ pub(super) fn spawn_second() -> (u16, [u8; 32], [u8; 32], std::thread::JoinHandl
     let worker = std::thread::spawn(move || {
         drop(TlsServerStream::accept(listener.accept().unwrap(), &config).unwrap());
         let mut mismatch = TlsServerStream::accept(listener.accept().unwrap(), &config).unwrap();
-        assert!(!super::super::auth0003::accept(&mut mismatch, pin));
+        assert!(!auth0003::accept(Link::FirstToMiddle, &mut mismatch, pin));
         drop(mismatch);
         let mut tls = TlsServerStream::accept(listener.accept().unwrap(), &config).unwrap();
-        assert!(super::super::auth0003::accept(&mut tls, pin));
+        assert!(auth0003::accept(Link::FirstToMiddle, &mut tls, pin));
         let create = read_frame(|b| tls.read(b).unwrap());
         assert!(create[..4] == OUTBOUND.to_be_bytes() && create[4] == 10);
-        let (reply, keys) = second_answer(&create[5..93], secret);
+        let (reply, keys) = relay_answer(SECOND_ID, &create[5..93], secret);
         let mut frame = [0; FIXED_CELL];
         frame[..4].copy_from_slice(&OUTBOUND.to_be_bytes());
         frame[4] = 11;
         frame[5..71].copy_from_slice(&reply);
         tls.write_all(&frame).unwrap();
         let (mut forward, mut backward) = directions(&keys.0);
-        let mut begin = read_frame(|b| tls.read(b).unwrap());
-        assert_eq!(forward.decode(OUTBOUND, 3, 1, &mut begin).unwrap(), DEST);
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let endpoint = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut observed = Vec::new();
-            (&mut s)
-                .take((REQUEST.len() + 1) as u64)
-                .read_to_end(&mut observed)
-                .unwrap();
-            assert_eq!(observed, REQUEST);
-            s.write_all(RESPONSE).unwrap();
-        });
-        let mut exit = std::net::TcpStream::connect(address).unwrap();
-        tls.write_all(&backward.encode(OUTBOUND, 3, 4, &[127, 0, 0, 1, 0, 0, 0, 0]))
+        let mut req = read_frame(|b| tls.read(b).unwrap());
+        let payload = forward.decode(OUTBOUND, 9, 14, &mut req).unwrap();
+        assert!(
+            payload.len() == 119
+                && payload[..7] == [2, 0, 6, 127, 0, 0, 1]
+                && payload[7..9] == exit.port.to_be_bytes()
+                && payload[9..11] == [2, 20]
+                && payload[11..31] == EXIT_ID
+        );
+        let mut peer =
+            TlsClientStream::connect_resolved("localhost", super::LOOPBACK, exit.port).unwrap();
+        assert_eq!(peer.verified_peer_leaf_sha256(), Some(&exit_pin));
+        auth0003::initiate(Link::MiddleToExit, &mut peer, None);
+        let mut create = [0; FIXED_CELL];
+        create[..4].copy_from_slice(&EXIT_CIRCUIT.to_be_bytes());
+        create[4] = 10;
+        create[5..93].copy_from_slice(&payload[31..]);
+        peer.write_all(&create).unwrap();
+        let reply = read_frame(|b| peer.read(b).unwrap());
+        assert!(reply[..4] == EXIT_CIRCUIT.to_be_bytes() && reply[4..7] == [11, 0, 64]);
+        tls.write_all(&backward.encode(OUTBOUND, 3, 15, &reply[5..71]))
             .unwrap();
-        let mut data = read_frame(|b| tls.read(b).unwrap());
-        exit.write_all(forward.decode(OUTBOUND, 3, 2, &mut data).unwrap())
-            .unwrap();
-        exit.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut answer = Vec::new();
-        exit.take(499).read_to_end(&mut answer).unwrap();
-        assert!(answer.len() <= 498);
-        tls.write_all(&backward.encode(OUTBOUND, 3, 2, &answer))
-            .unwrap();
-        let mut end = read_frame(|b| tls.read(b).unwrap());
-        assert_eq!(forward.decode(OUTBOUND, 3, 3, &mut end).unwrap(), &[6]);
-        tls.write_all(&backward.encode(OUTBOUND, 3, 3, &[6]))
-            .unwrap();
-        endpoint.join().unwrap();
+        loop {
+            let step = next_step(&steps);
+            if matches!(step, Step::Stop) {
+                break;
+            }
+            forward_step(
+                step,
+                &mut tls,
+                OUTBOUND,
+                &mut peer,
+                EXIT_CIRCUIT,
+                &mut forward,
+                &mut backward,
+            );
+        }
+        exit_worker.join().unwrap();
     });
-    (port, pin, onion, worker)
+    (port, pin, onion, exit, worker)
 }
 
 #[test]
@@ -347,4 +479,240 @@ fn auth0003_exporter_sessions() {
     }
     assert!(results == server.join().unwrap());
     assert!(results[0] != results[1]);
+}
+
+const EXIT_CIRCUIT: u32 = 0x80000402;
+fn spawn_exit(steps: Steps, outcome: Outcome) -> (Exit, [u8; 32], std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let dir = std::path::PathBuf::from(std::env::var_os("MRML_TLS_LEAF_FIXTURE").unwrap());
+    let config = super::TlsServerConfig::from_pem(
+        &std::fs::read(dir.join("b-chain.pem")).unwrap(),
+        &std::fs::read(dir.join("b.key")).unwrap(),
+    )
+    .unwrap();
+    let pin = mrml_crypto::Sha256::digest(&std::fs::read(dir.join("b.der")).unwrap());
+    let listener = mrml_runtime::TcpListener::bind(super::LOOPBACK, 0).unwrap();
+    let port = listener.local_port().unwrap();
+    let secret = ntor::fresh_scalar();
+    let onion = mrml_crypto::x25519_public(secret);
+    let worker = std::thread::spawn(move || {
+        let mut tls = TlsServerStream::accept(listener.accept().unwrap(), &config).unwrap();
+        assert!(auth0003::accept(Link::MiddleToExit, &mut tls, pin));
+        let create = read_frame(|b| tls.read(b).unwrap());
+        assert!(create[..4] == EXIT_CIRCUIT.to_be_bytes() && create[4] == 10);
+        let (reply, keys) = relay_answer(EXIT_ID, &create[5..93], secret);
+        let mut frame = [0; FIXED_CELL];
+        frame[..4].copy_from_slice(&EXIT_CIRCUIT.to_be_bytes());
+        frame[4] = 11;
+        frame[5..71].copy_from_slice(&reply);
+        tls.write_all(&frame).unwrap();
+        let (mut forward, mut backward) = directions(&keys.0);
+        assert!(matches!(next_step(&steps), Step::Send));
+        let mut begin = read_frame(|b| tls.read(b).unwrap());
+        assert_eq!(
+            forward.decode(EXIT_CIRCUIT, 3, 1, &mut begin).unwrap(),
+            DEST
+        );
+        let listener = mrml_runtime::TcpListener::bind(super::LOOPBACK, 0).unwrap();
+        let port = listener.local_port().unwrap();
+        let endpoint = std::thread::spawn(move || {
+            let (dir, chain, key) = if matches!(outcome, Outcome::WrongName) {
+                (loopback_fixture(), "b-chain.pem", "b.key")
+            } else {
+                (metadata_fixture(), "chain.pem", "public-test-only.key")
+            };
+            let config = super::TlsServerConfig::from_pem(
+                &std::fs::read(dir.join(chain)).unwrap(),
+                &std::fs::read(dir.join(key)).unwrap(),
+            )
+            .unwrap()
+            .require_server_name("mrml.ca")
+            .unwrap();
+            let handshake = TlsServerStream::accept(listener.accept().unwrap(), &config);
+            if matches!(outcome, Outcome::WrongName) {
+                assert!(handshake.is_err());
+                return;
+            }
+            let mut app = handshake.unwrap();
+            let mut bytes = [0; 256];
+            let n = app.read(&mut bytes).unwrap();
+            let expected: &[u8] = if outcome.payload() {
+                b"GET /updates/fixtures/org.mrml.zstd/3 HTTP/1.1\r\nHost: mrml.ca\r\nConnection: close\r\n\r\n"
+            } else {
+                REQUEST
+            };
+            assert_eq!(&bytes[..n], expected);
+            app.write_all(&response(outcome)).unwrap();
+        });
+        let mut exit = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        exit.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        exit.set_write_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        assert!(matches!(next_step(&steps), Step::Receive(8)));
+        tls.write_all(&backward.encode(EXIT_CIRCUIT, 3, 4, &[127, 0, 0, 1, 0, 0, 0, 0]))
+            .unwrap();
+        let mut ended = false;
+        loop {
+            match next_step(&steps) {
+                Step::Send => {
+                    let mut f = read_frame(|b| tls.read(b).unwrap());
+                    let mut trial = f;
+                    // Determine the relay command without advancing the running state twice.
+                    let mut view = Direction {
+                        key: forward.key,
+                        position: forward.position,
+                        digest: forward.digest.clone(),
+                    };
+                    view.crypt(&mut trial[5..]);
+                    match trial[5] {
+                        2 if !ended => exit
+                            .write_all(forward.decode(EXIT_CIRCUIT, 3, 2, &mut f).unwrap())
+                            .unwrap(),
+                        3 if !ended => {
+                            assert_eq!(forward.decode(EXIT_CIRCUIT, 3, 3, &mut f).unwrap(), &[6]);
+                            exit.shutdown(std::net::Shutdown::Both).unwrap();
+                            ended = true;
+                        }
+                        _ => panic!("unexpected fixture relay command"),
+                    }
+                }
+                Step::Receive(size) if !ended => {
+                    assert!((1..=498).contains(&size));
+                    let mut data = [0; 498];
+                    exit.read_exact(&mut data[..size]).unwrap();
+                    tls.write_all(&backward.encode(EXIT_CIRCUIT, 3, 2, &data[..size]))
+                        .unwrap();
+                }
+                Step::Receive(1) if ended => tls
+                    .write_all(&backward.encode(EXIT_CIRCUIT, 3, 3, &[6]))
+                    .unwrap(),
+                Step::Stop if ended => break,
+                _ => panic!("unexpected fixture exit state"),
+            }
+        }
+        endpoint.join().unwrap();
+    });
+    (Exit { onion, port }, pin, worker)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Step {
+    Send,
+    Receive(usize),
+    Stop,
+}
+pub(super) type Steps = std::sync::mpsc::Receiver<Step>;
+pub(super) type Signals = [std::sync::mpsc::Sender<Step>; 3];
+pub(super) fn schedule() -> (Signals, [Steps; 3]) {
+    let [(a, x), (b, y), (c, z)] = std::array::from_fn(|_| std::sync::mpsc::channel());
+    ([a, b, c], [x, y, z])
+}
+
+// Test scheduler selects a blocking I/O direction. Only real relay cells
+// carry TLS records, commands, certificates and application bytes.
+fn next_step(steps: &Steps) -> Step {
+    steps
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .unwrap()
+}
+
+struct CircuitIo<'a> {
+    stream: &'a mut TlsClientStream,
+    id: u32,
+    forward: [Direction; 3],
+    backward: [Direction; 3],
+    signals: &'a Signals,
+}
+impl CircuitIo<'_> {
+    fn signal(&self, step: Step) {
+        for s in self.signals {
+            s.send(step).unwrap();
+        }
+    }
+    fn send(&mut self, cmd: u8, data: &[u8]) -> Result<(), mrml_tls::TlsError> {
+        self.signal(Step::Send);
+        let mut f = self.forward[2].encode(self.id, 3, cmd, data);
+        self.forward[1].crypt(&mut f[5..]);
+        self.forward[0].crypt(&mut f[5..]);
+        self.stream.write_all(&f)
+    }
+    fn receive(&mut self, cmd: u8, size: usize) -> Result<Vec<u8>, mrml_tls::TlsError> {
+        self.signal(Step::Receive(size));
+        let mut f = read_frame(|b| self.stream.read(b).unwrap());
+        self.backward[0].crypt(&mut f[5..]);
+        self.backward[1].crypt(&mut f[5..]);
+        self.backward[2]
+            .decode(self.id, 3, cmd, &mut f)
+            .map(|data| data.to_vec())
+            .map_err(|_| mrml_tls::TlsError::InvalidRecord)
+    }
+}
+impl mrml_tls::TlsRecordStream for &mut CircuitIo<'_> {
+    fn write_all(&mut self, data: &[u8]) -> Result<(), mrml_tls::TlsError> {
+        for chunk in data.chunks(498) {
+            self.send(2, chunk)?;
+        }
+        Ok(())
+    }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), mrml_tls::TlsError> {
+        for chunk in out.chunks_mut(498) {
+            let data = self.receive(2, chunk.len())?;
+            if data.len() != chunk.len() {
+                return Err(mrml_tls::TlsError::InvalidRecord);
+            }
+            chunk.copy_from_slice(&data);
+        }
+        Ok(())
+    }
+}
+
+fn forward_step(
+    step: Step,
+    input: &mut TlsServerStream,
+    input_id: u32,
+    output: &mut TlsClientStream,
+    output_id: u32,
+    forward: &mut Direction,
+    backward: &mut Direction,
+) {
+    match step {
+        Step::Send => {
+            let mut f = read_frame(|b| input.read(b).unwrap());
+            assert!(f[..4] == input_id.to_be_bytes() && f[4] == 3);
+            forward.crypt(&mut f[5..]);
+            f[..4].copy_from_slice(&output_id.to_be_bytes());
+            output.write_all(&f).unwrap();
+        }
+        Step::Receive(_) => {
+            let mut f = read_frame(|b| output.read(b).unwrap());
+            assert!(f[..4] == output_id.to_be_bytes() && f[4] == 3);
+            backward.crypt(&mut f[5..]);
+            f[..4].copy_from_slice(&input_id.to_be_bytes());
+            input.write_all(&f).unwrap();
+        }
+        Step::Stop => unreachable!(),
+    }
+}
+fn metadata_fixture() -> std::path::PathBuf {
+    std::env::var_os("MRML_UPDATE_TLS_FIXTURE")
+        .expect("disposable update TLS fixture")
+        .into()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Outcome {
+    Retryable,
+    Success,
+    WrongName,
+    Payload,
+    ChangedPayload,
+}
+impl Outcome {
+    fn payload(self) -> bool {
+        matches!(self, Self::Payload | Self::ChangedPayload)
+    }
+}
+fn loopback_fixture() -> std::path::PathBuf {
+    std::env::var_os("MRML_TLS_LEAF_FIXTURE").unwrap().into()
 }

@@ -93,21 +93,45 @@ const SERVER_SID: [u8; 32] = [
     111, 238, 188, 30, 117, 19, 101, 126, 171, 136, 43, 182, 174, 230, 134, 202, 253, 112, 92, 233,
     210, 207, 47, 207, 218, 224, 148, 245, 21, 30, 0, 241,
 ];
+const EXIT_CID: [u8; 32] = [
+    117, 160, 232, 89, 150, 43, 122, 89, 134, 238, 116, 211, 114, 56, 4, 121, 172, 8, 17, 18, 134,
+    179, 241, 190, 82, 62, 68, 105, 248, 48, 6, 72,
+];
 const RELAY_ID: [u8; 32] = [81; 32];
 const RELAY_SIGN: [u8; 32] = [82; 32];
 const AUTH_KEY: [u8; 32] = [83; 32];
 
+#[derive(Clone, Copy)]
+pub(super) enum Link {
+    FirstToMiddle,
+    MiddleToExit,
+}
+impl Link {
+    fn seeds(self) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
+        match self {
+            Self::FirstToMiddle => (ID, SIGN, AUTH_KEY, RELAY_ID, RELAY_SIGN),
+            Self::MiddleToExit => (RELAY_ID, RELAY_SIGN, [84; 32], [85; 32], [86; 32]),
+        }
+    }
+    fn fingerprints(self) -> ([u8; 32], [u8; 32]) {
+        match self {
+            Self::FirstToMiddle => (CLIENT_CID, SERVER_SID),
+            Self::MiddleToExit => (SERVER_SID, EXIT_CID),
+        }
+    }
+}
 fn evidence<'a>(
+    path: Link,
     client: &'a [u8],
     server: &'a [u8],
     leaf: [u8; 32],
     binding: [u8; 32],
 ) -> LinkEvidence<'a> {
     LinkEvidence {
-        client_cid: CLIENT_CID,
-        server_sid: SERVER_SID,
-        client_identity: ed25519_public(&ID),
-        server_identity: ed25519_public(&RELAY_ID),
+        client_cid: path.fingerprints().0,
+        server_sid: path.fingerprints().1,
+        client_identity: ed25519_public(&path.seeds().0),
+        server_identity: ed25519_public(&path.seeds().3),
         initiator_log: client,
         responder_log: server,
         server_leaf_hash: leaf,
@@ -142,9 +166,17 @@ fn read_cell(mut read: impl FnMut(&mut [u8]) -> usize, command: u8) -> Vec<u8> {
     header
 }
 
-fn initiator_certs() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let signing = first(2);
-    let link = cert(6, 1, ed25519_public(&AUTH_KEY), &SIGN, 2, &[]);
+fn initiator_certs(path: Link) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (id, signer, auth, _, _) = path.seeds();
+    let signing = cert(
+        4,
+        1,
+        ed25519_public(&signer),
+        &id,
+        2,
+        &[(4, 0, &ed25519_public(&id))],
+    );
+    let link = cert(6, 1, ed25519_public(&auth), &signer, 2, &[]);
     let mut body = vec![2];
     for (kind, record) in [(4, &signing), (6, &link)] {
         body.push(kind);
@@ -154,7 +186,11 @@ fn initiator_certs() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (cell(129, &body), signing, link)
 }
 
-pub(super) fn initiate(stream: &mut mrml_tls::TlsClientStream, previous: Option<[u8; 32]>) {
+pub(super) fn initiate(
+    path: Link,
+    stream: &mut mrml_tls::TlsClientStream,
+    previous: Option<[u8; 32]>,
+) {
     let offer = crate::tor_versions::initial_offer();
     stream.write_all(&offer).unwrap();
     let mut client_log = offer.to_vec();
@@ -169,16 +205,17 @@ pub(super) fn initiate(stream: &mut mrml_tls::TlsClientStream, previous: Option<
     let netinfo: [u8; 514] = read_exact(&mut read, 514).try_into().unwrap();
     super::session_join::validate_netinfo(&netinfo).unwrap();
     let leaf = *stream.verified_peer_leaf_sha256().unwrap();
-    assert!(certified_leaf_digest(&certs, &ed25519_public(&RELAY_ID), 7199).unwrap() == leaf);
-    let (client_certs, _, _) = initiator_certs();
+    assert!(certified_leaf_digest(&certs, &ed25519_public(&path.seeds().3), 7199).unwrap() == leaf);
+    let (client_certs, _, _) = initiator_certs(path);
     stream.write_all(&client_certs).unwrap();
     client_log.extend(client_certs);
-    let binding = previous.unwrap_or_else(|| stream.tor_auth0003_binding(&CLIENT_CID).unwrap());
-    let mut signed = evidence(&client_log, &server_log, leaf, binding).prefix();
+    let binding =
+        previous.unwrap_or_else(|| stream.tor_auth0003_binding(&path.fingerprints().0).unwrap());
+    let mut signed = evidence(path, &client_log, &server_log, leaf, binding).prefix();
     let mut rand = [0; 24];
     mrml_runtime::fill_random(&mut rand).unwrap();
     signed.extend(rand);
-    signed.extend(ed25519_sign(&AUTH_KEY, &signed));
+    signed.extend(ed25519_sign(&path.seeds().2, &signed));
     let mut payload = vec![0, 3];
     payload.extend(u16::try_from(signed.len()).unwrap().to_be_bytes());
     payload.extend(signed);
@@ -188,21 +225,21 @@ pub(super) fn initiate(stream: &mut mrml_tls::TlsClientStream, previous: Option<
         .unwrap();
 }
 
-pub(super) fn accept(stream: &mut mrml_tls::TlsServerStream, leaf: [u8; 32]) -> bool {
+pub(super) fn accept(path: Link, stream: &mut mrml_tls::TlsServerStream, leaf: [u8; 32]) -> bool {
     let offer = crate::tor_versions::initial_offer();
     let mut client_log = read_exact(|b| stream.read(b).unwrap(), offer.len());
     assert_eq!(client_log, offer);
-    let id = ed25519_public(&RELAY_ID);
+    let id = ed25519_public(&path.seeds().3);
     let certs = certs_frame(
         &cert(
             4,
             1,
-            ed25519_public(&RELAY_SIGN),
-            &RELAY_ID,
+            ed25519_public(&path.seeds().4),
+            &path.seeds().3,
             2,
             &[(4, 0, &id)],
         ),
-        &cert(5, 3, leaf, &RELAY_SIGN, 2, &[]),
+        &cert(5, 3, leaf, &path.seeds().4, 2, &[]),
     );
     let mut challenge = [0; 36];
     mrml_runtime::fill_random(&mut challenge[..32]).unwrap();
@@ -216,7 +253,7 @@ pub(super) fn accept(stream: &mut mrml_tls::TlsServerStream, leaf: [u8; 32]) -> 
         .unwrap();
     let mut read = |b: &mut [u8]| stream.read(b).unwrap();
     let received = read_cell(&mut read, 129);
-    let (expected, signing, link) = initiator_certs();
+    let (expected, signing, link) = initiator_certs(path);
     if received != expected {
         return false;
     }
@@ -229,10 +266,11 @@ pub(super) fn accept(stream: &mut mrml_tls::TlsServerStream, leaf: [u8; 32]) -> 
         return false;
     };
     let valid = evidence(
+        path,
         &client_log,
         &server_log,
         leaf,
-        stream.tor_auth0003_binding(&CLIENT_CID).unwrap(),
+        stream.tor_auth0003_binding(&path.fingerprints().0).unwrap(),
     )
     .verify(body, &signing, &link, 7199);
     if !valid {

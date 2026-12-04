@@ -187,7 +187,47 @@ fn encrypted_extensions(message: &[u8], offered: &[&str]) -> Result<Option<Text>
     Ok(selected)
 }
 
-fn record(stream: &mut TcpStream) -> Result<(u8, Vector<u8>), TlsError> {
+/// An already-open byte stream. Implementations must bound blocking operations.
+pub trait TlsRecordStream {
+    fn read_exact(&mut self, output: &mut [u8]) -> Result<(), TlsError>;
+    fn write_all(&mut self, input: &[u8]) -> Result<(), TlsError>;
+}
+
+impl TlsRecordStream for TcpStream {
+    fn read_exact(&mut self, output: &mut [u8]) -> Result<(), TlsError> {
+        TcpStream::read_exact(self, output).map_err(|_| TlsError::Io)
+    }
+    fn write_all(&mut self, input: &[u8]) -> Result<(), TlsError> {
+        TcpStream::write_all(self, input).map_err(|_| TlsError::Io)
+    }
+}
+
+/// Aggregate encrypted I/O budget for one metadata exchange, including handshake.
+#[cfg(feature = "tor_exporter_fixture")]
+struct MetadataStream<S> {
+    stream: S,
+    remaining: usize,
+}
+
+#[cfg(feature = "tor_exporter_fixture")]
+impl<S: TlsRecordStream> TlsRecordStream for MetadataStream<S> {
+    fn read_exact(&mut self, output: &mut [u8]) -> Result<(), TlsError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(output.len())
+            .ok_or(TlsError::Io)?;
+        self.stream.read_exact(output)
+    }
+    fn write_all(&mut self, input: &[u8]) -> Result<(), TlsError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(input.len())
+            .ok_or(TlsError::Io)?;
+        self.stream.write_all(input)
+    }
+}
+
+fn record(stream: &mut impl TlsRecordStream) -> Result<(u8, Vector<u8>), TlsError> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header).map_err(|_| TlsError::Io)?;
     if header[1..3] != [3, 3] {
@@ -203,7 +243,7 @@ fn record(stream: &mut TcpStream) -> Result<(u8, Vector<u8>), TlsError> {
     stream.read_exact(&mut body).map_err(|_| TlsError::Io)?;
     Ok((header[0], body))
 }
-fn send_plain_handshake(stream: &mut TcpStream, message: &[u8]) -> Result<(), TlsError> {
+fn send_plain_handshake(stream: &mut impl TlsRecordStream, message: &[u8]) -> Result<(), TlsError> {
     if message.len() > u16::MAX as usize {
         return Err(TlsError::Handshake);
     }
@@ -668,11 +708,11 @@ fn quic_extensions(message: &[u8]) -> Result<Vector<u8>, TlsError> {
     parameters.ok_or(TlsError::Handshake)
 }
 
-pub struct TlsClientStream {
+pub struct TlsClientStream<S = TcpStream> {
     #[cfg(feature = "tor_exporter_fixture")]
     exporter: Option<crate::TorExporter>,
     verified_peer_leaf_sha256: Option<[u8; 32]>,
-    stream: TcpStream,
+    stream: S,
     read_keys: RecordKeys,
     write_keys: RecordKeys,
     pending: Vector<u8>,
@@ -738,7 +778,7 @@ impl TlsClientStream {
         protocols: &[&str],
         acme_tls_alpn01_digest: Option<[u8; 32]>,
     ) -> Result<Self, TlsError> {
-        let mut stream = TcpStream::connect(address, port).map_err(|_| TlsError::Io)?;
+        let stream = TcpStream::connect(address, port).map_err(|_| TlsError::Io)?;
         stream.set_no_delay(true).map_err(|_| TlsError::Io)?;
         stream
             .set_read_timeout_millis(30_000)
@@ -746,6 +786,74 @@ impl TlsClientStream {
         stream
             .set_write_timeout_millis(30_000)
             .map_err(|_| TlsError::Io)?;
+        Self::handshake(stream, host, protocols, acme_tls_alpn01_digest, None)
+    }
+    /// Change the timeout for an established application-data channel. TLS
+    /// handshakes retain their independent 30-second timeout; callers must
+    /// select an explicit bounded value for longer-running protocols.
+    pub fn set_application_io_timeout_millis(&self, timeout_millis: u64) -> Result<(), TlsError> {
+        if !(1_000..=900_000).contains(&timeout_millis) {
+            return Err(TlsError::Io);
+        }
+        self.stream
+            .set_read_timeout_millis(timeout_millis)
+            .and_then(|_| self.stream.set_write_timeout_millis(timeout_millis))
+            .map_err(|_| TlsError::Io)
+    }
+}
+
+/// Authenticate the fixed update origin over a caller-provided stream with
+/// explicitly supplied DER trust anchors and trusted UTC seconds.
+#[cfg(feature = "tor_exporter_fixture")]
+pub struct MetadataResponse<S>(TlsClientStream<MetadataStream<S>>);
+#[cfg(feature = "tor_exporter_fixture")]
+impl<S: TlsRecordStream> MetadataResponse<S> {
+    pub fn read(&mut self, output: &mut [u8]) -> Result<usize, TlsError> {
+        self.0.read(output)
+    }
+}
+#[cfg(feature = "tor_exporter_fixture")]
+pub fn metadata_tls<S: TlsRecordStream>(
+    stream: S,
+    roots: &[&[u8]],
+    now: u64,
+) -> Result<MetadataResponse<S>, TlsError> {
+    fixture_update_request(stream, roots, now, false)
+}
+
+#[cfg(feature = "tor_exporter_fixture")]
+pub fn fixture_payload_tls<S: TlsRecordStream>(stream:S, roots:&[&[u8]], now:u64) -> Result<MetadataResponse<S>,TlsError> {
+    fixture_update_request(stream, roots, now, true)
+}
+
+#[cfg(feature = "tor_exporter_fixture")]
+fn fixture_update_request<S: TlsRecordStream>(stream:S, roots:&[&[u8]], now:u64, payload:bool) -> Result<MetadataResponse<S>,TlsError> {
+    if roots.is_empty() {
+        return Err(TlsError::Certificate);
+    }
+    let mut tls = TlsClientStream::handshake(
+        MetadataStream {
+            stream,
+            remaining: 2 * 1024 * 1024,
+        },
+        "mrml.ca",
+        &[],
+        None,
+        Some((roots, now)),
+    )?;
+    let request:&[u8]=if payload { b"GET /updates/fixtures/org.mrml.zstd/3 HTTP/1.1\r\nHost: mrml.ca\r\nConnection: close\r\n\r\n" } else { b"GET /updates/metadata HTTP/1.1\r\nHost: mrml.ca\r\nConnection: close\r\n\r\n" };
+    tls.write_all(request)?;
+    Ok(MetadataResponse(tls))
+}
+
+impl<S: TlsRecordStream> TlsClientStream<S> {
+    fn handshake(
+        mut stream: S,
+        host: &str,
+        protocols: &[&str],
+        acme_tls_alpn01_digest: Option<[u8; 32]>,
+        anchors: Option<(&[&[u8]], u64)>,
+    ) -> Result<Self, TlsError> {
         let (client_hello, hybrid, mut fallback) = client_hello(host, protocols, None)?;
         send_plain_handshake(&mut stream, &client_hello)?;
         let (mut kind, mut server_hello) = record(&mut stream)?;
@@ -848,13 +956,26 @@ impl TlsClientStream {
                                 .map_err(|_| TlsError::Certificate)?;
                         } else {
                             let refs: Vector<&[u8]> = certificates.iter().map(|v| &v[..]).collect();
-                            verify_server_chain(host, &refs).map_err(|_| TlsError::Certificate)?;
+                            if let Some((roots, now)) = anchors {
+                                leaf.require_server_auth()
+                                    .and_then(|_| leaf.verify_hostname(host))
+                                    .and_then(|_| leaf.verify_time(now))
+                                    .and_then(|_| {
+                                        crate::verify_server_chain_at(&refs, roots, now, 8)
+                                    })
+                                    .map_err(|_| TlsError::Certificate)?;
+                            } else {
+                                verify_server_chain(host, &refs)
+                                    .map_err(|_| TlsError::Certificate)?;
+                            }
                             let issuer = crate::Certificate::parse(
                                 certificates.get(1).ok_or(TlsError::Certificate)?,
                             )
                             .map_err(|_| TlsError::Certificate)?;
-                            let now =
-                                mrml_runtime::unix_time_seconds().ok_or(TlsError::Certificate)?;
+                            let now = anchors
+                                .map(|(_, now)| now)
+                                .or_else(mrml_runtime::unix_time_seconds)
+                                .ok_or(TlsError::Certificate)?;
                             if let Some(response) = stapled_ocsp.as_deref() {
                                 crate::verify_stapled_ocsp(response, &leaf, &issuer, now)
                                     .map_err(|_| TlsError::Certificate)?;
@@ -941,21 +1062,6 @@ impl TlsClientStream {
             self.stream.write_all(&record).map_err(|_| TlsError::Io)?;
         }
         Ok(())
-    }
-    /// Change the timeout for an established application-data channel. TLS
-    /// handshakes retain their independent 30-second timeout; callers must
-    /// select an explicit bounded value for longer-running protocols.
-    pub fn set_application_io_timeout_millis(
-        &self,
-        timeout_millis: u64,
-    ) -> Result<(), TlsError> {
-        if !(1_000..=900_000).contains(&timeout_millis) {
-            return Err(TlsError::Io);
-        }
-        self.stream
-            .set_read_timeout_millis(timeout_millis)
-            .and_then(|_| self.stream.set_write_timeout_millis(timeout_millis))
-            .map_err(|_| TlsError::Io)
     }
     pub const fn negotiated_group(&self) -> u16 {
         self.negotiated_group

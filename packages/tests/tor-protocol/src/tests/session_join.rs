@@ -171,6 +171,10 @@ mod checked {
             ticket: &Reservation,
             onion: [u8; 32],
             port: u16,
+            exit: relay::Exit,
+            signals: &relay::Signals,
+            outcome: relay::Outcome,
+            selected: &mut Option<relay::PayloadRecord>,
         ) -> Result<(), Error> {
             if !ticket.owner.ptr_eq(&std::rc::Rc::downgrade(&self.owner)) {
                 return Err(Error::Cell);
@@ -189,6 +193,10 @@ mod checked {
                     .ok_or(Error::Cell)?,
                 onion,
                 port,
+                exit,
+                signals,
+                outcome,
+                selected,
             );
             Ok(())
         }
