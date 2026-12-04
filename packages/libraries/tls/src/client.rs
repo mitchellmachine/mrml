@@ -669,6 +669,7 @@ fn quic_extensions(message: &[u8]) -> Result<Vector<u8>, TlsError> {
 }
 
 pub struct TlsClientStream {
+    verified_peer_leaf_sha256: Option<[u8; 32]>,
     stream: TcpStream,
     read_keys: RecordKeys,
     write_keys: RecordKeys,
@@ -680,6 +681,12 @@ pub struct TlsClientStream {
     write_secret: [u8; 32],
 }
 impl TlsClientStream {
+    /// SHA-256 of the exact peer leaf DER after ordinary server authentication.
+    /// ACME challenge sessions carry no server-chain evidence.
+    pub fn verified_peer_leaf_sha256(&self) -> Option<&[u8; 32]> {
+        self.verified_peer_leaf_sha256.as_ref()
+    }
+
     pub fn connect(host: &str, port: u16) -> Result<Self, TlsError> {
         let address = TcpStream::resolve_host(host).map_err(|_| TlsError::Io)?;
         Self::connect_resolved(host, address, port)
@@ -899,6 +906,9 @@ impl TlsClientStream {
                         write_hs.seal(22, &finished, &mut protected)?;
                         stream.write_all(&protected).map_err(|_| TlsError::Io)?;
                         return Ok(Self {
+                            verified_peer_leaf_sha256: acme_tls_alpn01_digest
+                                .is_none()
+                                .then(|| mrml_crypto::Sha256::digest(&certificates[0])),
                             stream,
                             read_keys,
                             write_keys,
