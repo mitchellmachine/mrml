@@ -1,3 +1,5 @@
+#[path = "release_porcelain.rs"]
+mod release_porcelain;
 #[path = "review_tar.rs"]
 mod review_tar;
 #[cfg(windows)]
@@ -489,6 +491,25 @@ impl Repository {
             }
         }
         Ok(())
+    }
+
+    /// Inspect the common object store even when HEAD belongs to a linked worktree.
+    pub fn is_shallow_at(start: &str) -> Result<bool, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        for entry in read_directory(&repo.git_dir)? {
+            if entry.name.eq_ignore_ascii_case("shallow") {
+                if entry.name != "shallow" || entry.is_directory || entry.is_symlink {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                let bytes = read_open_file_bounded(File::open_regular(&join_path(&repo.git_dir, "shallow"))?, MAX_INDEX_BYTES)?;
+                let list = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
+                if list.lines().any(|line| ObjectId::parse_for(repo.object_format, line).is_none()) {
+                    return Err(RepositoryError::InvalidReference);
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn absolute_git_dir_at(start: &str) -> Result<Text, RepositoryError> {
