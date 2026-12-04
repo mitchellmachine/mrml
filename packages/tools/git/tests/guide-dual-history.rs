@@ -306,7 +306,7 @@ fn main() {
     let graph = || run(true, &["fsck", "--ref-graph"]);
     assert_eq!(
         ok(graph()),
-        format!("validated object links from {refs} physical ref roots including HEAD, plus index and reflog entries\n")
+        format!("validated object links from {refs} ref roots including HEAD, plus registered worktree HEADs, indexes and reflogs\n")
             .as_bytes()
     );
     let blob_file = admin.join("objects").join(&blob[..2]).join(&blob[2..]);
