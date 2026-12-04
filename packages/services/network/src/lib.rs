@@ -11,6 +11,9 @@ use std::thread::{self, JoinHandle};
 
 pub mod update_attempt;
 
+#[cfg(test)]
+mod socket_poll_fixture;
+
 pub const BUFFER_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
