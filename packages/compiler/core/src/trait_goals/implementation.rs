@@ -325,8 +325,10 @@ impl<'source> SourceTraitDeclarationTable<'source> {
             table.count += 1;
         }
         let mut import_count = 0;
-        for (index, item) in module.items().iter().enumerate() {
-            let Some(Item::UseAlias(alias)) = item else { continue };
+        for (index, member) in module.members() {
+            let crate::parser::ModuleMember::Import(alias) = member else {
+                continue;
+            };
             if let Some(span) = alias.relative_sized_core_root()
                 && !table.external_core_visible
                 && (alias.name != "core"
@@ -1407,25 +1409,27 @@ impl<'source> SourceTraitImplementationTable<'source> {
             generic_associated_types: GenericTraitAssociatedTypeDatabase::EMPTY,
         };
         let mut slots = table.type_names.iter_mut();
-        for (item_index, item) in module.items().iter().enumerate() {
+        use crate::parser::ModuleMember;
+
+        for (item_index, member) in module.members() {
             let declaration = crate::parser::TypeBinding::Declaration(item_index);
-            let (name, name_span, binding, target_span) = match item {
-                Some(Item::Struct(structure)) => (
+            let (name, name_span, binding, target_span) = match member {
+                ModuleMember::Item(Item::Struct(structure)) => (
                     structure.name,
                     structure.name_span,
                     declaration,
                     structure.name_span,
                 ),
-                Some(Item::Enum(enumeration)) => (
+                ModuleMember::Item(Item::Enum(enumeration)) => (
                     enumeration.name,
                     enumeration.name_span,
                     declaration,
                     enumeration.name_span,
                 ),
-                Some(Item::TypeAlias(alias)) => {
+                ModuleMember::Item(Item::TypeAlias(alias)) => {
                     (alias.name, alias.name_span, declaration, alias.target.span)
                 }
-                Some(Item::UseAlias(alias)) if alias.binds_name() => {
+                ModuleMember::Import(alias) if alias.binds_name() => {
                     let Some(binding) = module.import_targets(item_index).type_binding else {
                         continue;
                     };

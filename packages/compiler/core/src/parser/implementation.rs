@@ -3155,10 +3155,25 @@ pub(crate) struct ImportTargets<'source> {
     pub(crate) public_macro: bool,
 }
 
+pub(crate) const MAX_HOSTED_IMPORTS: usize = 96;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostedImports<'source> {
+    aliases: [Option<UseAlias<'source>>; MAX_HOSTED_IMPORTS],
+    targets: [ImportTargets<'source>; MAX_HOSTED_IMPORTS],
+    count: usize,
+}
+
+pub(crate) enum ModuleMember<'module, 'source, const MAX_PARAMETERS: usize> {
+    Item(&'module Item<'source, MAX_PARAMETERS>),
+    Import(&'module UseAlias<'source>),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> {
     items: [Option<Item<'source, MAX_PARAMETERS>>; MAX_ITEMS],
     import_targets: [ImportTargets<'source>; MAX_ITEMS],
+    hosted_imports: Option<HostedImports<'source>>,
     pub(crate) relative_core_layout_import: Option<Span>,
     pub(crate) relative_core_primitive_import: Option<Span>,
     item_count: usize,
@@ -3171,6 +3186,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         Self {
             items: [None; MAX_ITEMS],
             import_targets: [ImportTargets::default(); MAX_ITEMS],
+            hosted_imports: None,
             relative_core_layout_import: None,
             relative_core_primitive_import: None,
             item_count: 0,
@@ -3213,8 +3229,83 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             })
     }
 
-    pub(crate) fn import_targets(&self, item_index: usize) -> ImportTargets<'source> {
-        self.import_targets[item_index]
+    pub(crate) fn enable_hosted_import_storage(&mut self) {
+        debug_assert_eq!(self.item_count, 0);
+        self.hosted_imports = Some(HostedImports {
+            aliases: [None; MAX_HOSTED_IMPORTS],
+            targets: [ImportTargets::default(); MAX_HOSTED_IMPORTS],
+            count: 0,
+        });
+    }
+
+    fn member_indices(
+        &self,
+    ) -> core::iter::Chain<core::ops::Range<usize>, core::ops::Range<usize>> {
+        // Hosted import indices occupy a disjoint range after the declaration table.
+        let hosted_count = self
+            .hosted_imports
+            .as_ref()
+            .map_or(0, |imports| imports.count);
+        (0..self.item_count).chain(MAX_ITEMS..MAX_ITEMS + hosted_count)
+    }
+
+    fn import_alias(&self, index: usize) -> Option<&UseAlias<'source>> {
+        if let Some(hosted) = index.checked_sub(MAX_ITEMS) {
+            return self.hosted_imports.as_ref()?.aliases.get(hosted)?.as_ref();
+        }
+        match self.items[index].as_ref()? {
+            Item::UseAlias(alias) => Some(alias),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn members(
+        &self,
+    ) -> impl Iterator<Item = (usize, ModuleMember<'_, 'source, MAX_PARAMETERS>)> {
+        self.member_indices().filter_map(|index| {
+            if let Some(alias) = self.import_alias(index) {
+                Some((index, ModuleMember::Import(alias)))
+            } else {
+                self.items
+                    .get(index)?
+                    .as_ref()
+                    .map(|item| (index, ModuleMember::Item(item)))
+            }
+        })
+    }
+
+    pub(crate) fn import_targets(&self, index: usize) -> ImportTargets<'source> {
+        match index.checked_sub(MAX_ITEMS) {
+            Some(hosted) => self.hosted_imports.as_ref().unwrap().targets[hosted],
+            None => self.import_targets[index],
+        }
+    }
+
+    fn set_import_targets(&mut self, index: usize, targets: ImportTargets<'source>) {
+        match index.checked_sub(MAX_ITEMS) {
+            Some(hosted) => self.hosted_imports.as_mut().unwrap().targets[hosted] = targets,
+            None => self.import_targets[index] = targets,
+        }
+    }
+
+    fn import_capacity_error(&self) -> Option<ParseErrorKind> {
+        match &self.hosted_imports {
+            Some(imports) if imports.count == MAX_HOSTED_IMPORTS => {
+                Some(ParseErrorKind::TooManyImports)
+            }
+            None if self.item_count == MAX_ITEMS => Some(ParseErrorKind::TooManyItems),
+            _ => None,
+        }
+    }
+
+    fn push_import(&mut self, alias: UseAlias<'source>) {
+        if let Some(imports) = &mut self.hosted_imports {
+            imports.aliases[imports.count] = Some(alias);
+            imports.count += 1;
+        } else {
+            self.items[self.item_count] = Some(Item::UseAlias(alias));
+            self.item_count += 1;
+        }
     }
 
     fn imported_target<T>(
@@ -3222,15 +3313,12 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         name: &str,
         target: impl Fn(ImportTargets<'source>) -> Option<T>,
     ) -> Option<T> {
-        self.items()
-            .iter()
-            .zip(self.import_targets.iter().copied())
-            .find_map(|(item, targets)| match item {
-                Some(Item::UseAlias(alias)) if alias.binds_name() && alias.name == name => {
-                    target(targets)
-                }
-                _ => None,
-            })
+        self.members().find_map(|(index, member)| match member {
+            ModuleMember::Import(alias) if alias.binds_name() && alias.name == name => {
+                target(self.import_targets(index))
+            }
+            _ => None,
+        })
     }
 
     fn declared_type_index(&self, name: &str) -> Option<usize> {
@@ -3290,9 +3378,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         let Some(Item::Enum(declaration)) = &self.items[declaration] else {
             return None;
         };
-        let Some(Item::UseAlias(alias)) = &self.items[source_import] else {
-            return None;
-        };
+        let alias = self.import_alias(source_import)?;
         Some((declaration, alias.target))
     }
 
@@ -3338,8 +3424,8 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     pub(crate) fn relative_assertion_core_import(&self) -> Option<Span> {
-        self.items().iter().flatten().find_map(|item| match item {
-            Item::UseAlias(UseAlias {
+        self.members().find_map(|(_, member)| match member {
+            ModuleMember::Import(UseAlias {
                 external: Some(ExternalUse::Assertion { relative_root }),
                 ..
             }) => *relative_root,
@@ -3389,8 +3475,8 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     fn validate_imports(&self) -> Result<(), ParseError> {
-        for (index, item) in self.items().iter().enumerate() {
-            let Some(Item::UseAlias(alias)) = item else {
+        for (index, member) in self.members() {
+            let ModuleMember::Import(alias) = member else {
                 continue;
             };
             if let Some(owner) = alias.enum_owner
@@ -3417,13 +3503,13 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
 
     fn resolve_import_targets(&mut self) {
         // Each pass can resolve at least one more link in a forward import chain.
-        for _ in 0..self.item_count {
+        for _ in self.member_indices() {
             let mut changed = false;
-            for index in 0..self.item_count {
-                let Some(Item::UseAlias(alias)) = self.items[index] else {
+            for index in self.member_indices() {
+                let Some(alias) = self.import_alias(index).copied() else {
                     continue;
                 };
-                let previous = self.import_targets[index];
+                let previous = self.import_targets(index);
                 if let Some(external) = alias.external {
                     let current = match external {
                         ExternalUse::Layout(layout) => ImportTargets {
@@ -3452,7 +3538,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                         },
                     };
                     changed |= current != previous;
-                    self.import_targets[index] = current;
+                    self.set_import_targets(index, current);
                     continue;
                 }
                 if let Some(owner) = alias.enum_owner {
@@ -3464,15 +3550,18 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                             .is_some_and(|(_, _, form)| form == EnumVariantForm::Unit)
                     {
                         let public = alias.public && enumeration.public;
-                        self.import_targets[index] = ImportTargets {
-                            type_binding: Some(TypeBinding::EnumVariant {
-                                declaration,
-                                source_import: index,
-                            }),
-                            public_type: public,
-                            public_value: public,
-                            ..ImportTargets::default()
-                        };
+                        self.set_import_targets(
+                            index,
+                            ImportTargets {
+                                type_binding: Some(TypeBinding::EnumVariant {
+                                    declaration,
+                                    source_import: index,
+                                }),
+                                public_type: public,
+                                public_value: public,
+                                ..ImportTargets::default()
+                            },
+                        );
                         changed = true;
                     }
                     continue;
@@ -3544,7 +3633,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                     }
                 }
                 changed |= current != previous;
-                self.import_targets[index] = current;
+                self.set_import_targets(index, current);
             }
             if !changed {
                 break;
@@ -3580,9 +3669,9 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             return Some(name);
         }
         // Retain the unresolved path for missing-target and cycle diagnostics.
-        for _ in 0..=self.item_count {
-            let Some(target) = self.items().iter().flatten().find_map(|item| match item {
-                Item::UseAlias(alias)
+        for _ in self.member_indices().chain(core::iter::once(0)) {
+            let Some(target) = self.members().find_map(|(_, member)| match member {
+                ModuleMember::Import(alias)
                     if alias.enum_owner.is_none() && alias.binds_name() && alias.name == name =>
                 {
                     Some(alias.target)
@@ -3686,6 +3775,8 @@ pub enum ParseErrorKind {
     UnterminatedDelimiter,
     NestingLimitExceeded,
     TooManyItems,
+    TooManyImports,
+    TooManyDeclarations,
     TooManyParameters,
     TooManyWherePredicates,
     TooManySupertraits,
@@ -9537,8 +9628,8 @@ impl<'source> Parser<'source> {
             scope
         };
 
-        if module.item_count == MAX_ITEMS {
-            return Err(self.error(ParseErrorKind::TooManyItems, target));
+        if let Some(kind) = module.import_capacity_error() {
+            return Err(self.error(kind, target));
         }
         let kind = if scope == UseScope::Root {
             ParseErrorKind::UnsupportedUsePath
@@ -9553,8 +9644,7 @@ impl<'source> Parser<'source> {
             return self.use_tree(module, UseScope::Enum(target), group_depth, public);
         }
         let alias = self.use_alias(target, scope, public)?;
-        module.items[module.item_count] = Some(Item::UseAlias(alias));
-        module.item_count += 1;
+        module.push_import(alias);
         Ok(())
     }
 
@@ -9595,7 +9685,7 @@ impl<'source> Parser<'source> {
         while let Some(start) = self.peek()? {
             let item_attributes = self.item_attributes()?;
             let enabled = !item_attributes.disabled;
-            if enabled && module.item_count == MAX_ITEMS {
+            if enabled && module.item_count == MAX_ITEMS && module.hosted_imports.is_none() {
                 return Err(self.error(ParseErrorKind::TooManyItems, Some(start)));
             }
             let ItemAttributes {
@@ -9618,6 +9708,12 @@ impl<'source> Parser<'source> {
             // Only unqualified pub satisfies the public export checks.
             let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
+            if enabled
+                && module.item_count == MAX_ITEMS
+                && !keyword.is_some_and(|token| token.text == "use")
+            {
+                return Err(self.error(ParseErrorKind::TooManyDeclarations, Some(start)));
+            }
             if !enabled && keyword.is_some_and(|token| token.text == "mod") {
                 self.named_identifier()?;
                 if self.take_text(";")?.is_none() {
