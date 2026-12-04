@@ -65,6 +65,12 @@ impl Journal<'_> {
         }
         // Initialization is a separate owner operation. Failures leave custody
         // with that owner. Neither reopening nor CAS may initialize a new record.
+        // Only the journal owner may enumerate its private directory. Reopening
+        // a committed journal does not use this fresh-initialization path.
+        let dir = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        if fs::read_dir(dir)?.next().transpose()?.is_some() {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        }
         fs::File::create_new(&self.path)?.sync_all()?;
         self.sql(&format!(
             "BEGIN IMMEDIATE;
@@ -332,8 +338,16 @@ fn transaction_survives_fixture_restore_and_abandoned_update() {
     fs::copy(&checkpoint, &saved).unwrap();
     let check = || -> State { fs::read(&checkpoint).unwrap().try_into().unwrap() };
 
+    let missing = Journal { sqlite: &sqlite, path: root.join("absent/anchor.db"), binding };
+    assert_eq!(missing.initialize(&old).unwrap_err().kind(), io::ErrorKind::NotFound);
+    let occupied = outside.join("existing");
+    fs::write(&occupied, b"keep").unwrap();
+    assert_eq!(journal.initialize(&old).unwrap_err().kind(), io::ErrorKind::DirectoryNotEmpty);
+    assert_eq!(fs::read(&occupied).unwrap(), b"keep");
+    assert!(!journal.path.exists());
+    fs::remove_file(occupied).unwrap();
     journal.initialize(&old).unwrap();
-    assert!(journal.initialize(&old).is_err());
+    assert_eq!(journal.initialize(&old).unwrap_err().kind(), io::ErrorKind::DirectoryNotEmpty);
     assert!(journal.matches(&old).unwrap());
     journal.interrupt_writer(&old, &next).unwrap();
     assert!(journal.matches(&old).unwrap());

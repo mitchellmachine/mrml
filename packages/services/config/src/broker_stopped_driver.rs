@@ -9,6 +9,8 @@ const CASES: [&str; 2] = [
 ];
 const PEER_CHECKED: u8 = 3;
 const JOURNAL_READY: u8 = 4;
+const JOURNAL_OS_ERROR: u8 = 5;
+const JOURNAL_OCCUPIED: u8 = 6;
 
 // Constructible only after the owner's role- and PID-bound operation was consumed.
 pub(crate) struct RecoveryPermit(());
@@ -143,9 +145,24 @@ pub fn fixture_journal_worker() {
         fs::File::open("/var/lib/mrml-volume/volume.bin").unwrap_err().kind(),
         io::ErrorKind::PermissionDenied,
     );
-    crate::stopped_fixture::host_journal::serve_stopped(stream, op, || {
-        owner.write_all(&[JOURNAL_READY])
-    }).unwrap();
+    let mut ready = false;
+    let result = crate::stopped_fixture::host_journal::serve_stopped(stream, op, || {
+        owner.write_all(&[JOURNAL_READY])?;
+        ready = true;
+        Ok(())
+    });
+    if let Err(error) = &result {
+        if !ready {
+            // Report only the kind on the controller's existing private channel.
+            if let Some(errno) = error.raw_os_error() {
+                owner.write_all(&[JOURNAL_OS_ERROR]).unwrap();
+                owner.write_all(&errno.to_le_bytes()).unwrap();
+            } else if error.kind() == io::ErrorKind::DirectoryNotEmpty {
+                owner.write_all(&[JOURNAL_OCCUPIED]).unwrap();
+            }
+        }
+    }
+    result.unwrap();
 }
 
 #[test]
@@ -209,8 +226,37 @@ fn start_recovery(broker: &mut Worker, recovery: &mut Worker, op: Operation) -> 
     broker.expect(PEER_CHECKED)?;
     recovery.expect(PEER_CHECKED)?;
     broker.control.write_all(&frame(op, Role::Broker, broker.process.id()))?;
-    broker.expect(JOURNAL_READY)?;
+    expect_journal_ready(&mut broker.control)?;
     recovery.control.write_all(&frame(op, Role::Recovery, recovery.process.id()))
+}
+
+fn expect_journal_ready(mut control: impl Read) -> io::Result<()> {
+    let mut tag = [0];
+    control.read_exact(&mut tag)?;
+    match tag[0] {
+        JOURNAL_READY => Ok(()),
+        JOURNAL_OCCUPIED => Err(io::ErrorKind::DirectoryNotEmpty.into()),
+        JOURNAL_OS_ERROR => {
+            let mut bytes = [0; 4];
+            control.read_exact(&mut bytes)?;
+            let errno = i32::from_le_bytes(bytes);
+            if !(1..=4095).contains(&errno) { return Err(invalid()); }
+            Err(io::Error::from_raw_os_error(errno))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+#[test]
+fn journal_readiness_preserves_errors_and_requires_success() {
+    assert!(expect_journal_ready(&[JOURNAL_READY][..]).is_ok());
+    assert_eq!(expect_journal_ready(&[JOURNAL_OCCUPIED][..]).unwrap_err().kind(), io::ErrorKind::DirectoryNotEmpty);
+    let denied = expect_journal_ready(&[JOURNAL_OS_ERROR, 13, 0, 0, 0][..]).unwrap_err();
+    assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(denied.raw_os_error(), Some(13));
+    assert!(expect_journal_ready(&[JOURNAL_OS_ERROR, 13][..]).is_err());
+    assert!(expect_journal_ready(&[JOURNAL_OS_ERROR, 0, 0, 0, 0][..]).is_err());
+    assert!(expect_journal_ready(&[0][..]).is_err());
 }
 
 // The inherited control socket was created before spawn. Use it to rendezvous,
@@ -517,7 +563,6 @@ fn checked_fixture_accounts_for(operation: Operation) -> [(u32, u32); 2] {
     let journal = fs::symlink_metadata("/var/lib/mrml-broker").unwrap();
     assert!(journal.is_dir());
     assert_eq!((journal.uid(), journal.gid(), journal.mode() & 0o7777), (accounts[0].0, accounts[0].1, 0o700));
-    assert_eq!(fs::read_dir("/var/lib/mrml-broker").unwrap().count(), 0);
     check_cases(&CASES);
     accounts
 }
