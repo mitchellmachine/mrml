@@ -1830,6 +1830,22 @@ impl NativeFile {
         Self::disk_information(handle).map(|info| info.attributes)
     }
 
+    /// Compares two open plain directories on the supported local filesystem.
+    pub fn same_open_directory(&self, other: &Self) -> bool {
+        let (Some(left), Some(right)) = (
+            Self::disk_information(self.0),
+            Self::disk_information(other.0),
+        ) else {
+            return false;
+        };
+        left.attributes & 0x410 == 0x10
+            && right.attributes & 0x410 == 0x10
+            && (left.file_index_high != 0 || left.file_index_low != 0)
+            && left.volume_serial_number == right.volume_serial_number
+            && left.file_index_high == right.file_index_high
+            && left.file_index_low == right.file_index_low
+    }
+
     pub fn has_single_link(&self) -> bool {
         Self::disk_information(self.0).is_some_and(|info| info.number_of_links == 1)
     }
