@@ -24,8 +24,22 @@ pub struct ReservedServiceImage<'a> {
     spec: IsolationServiceSpec,
     digest: [u8; 64],
     object: MemoryObjectId,
-    image: &'a [u8],
+    image: StagedBytes<'a>,
     entry: u64,
+}
+
+enum StagedBytes<'a> {
+    Borrowed(&'a [u8]),
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    Retained(EraseOnWithdrawal<'a>),
+}
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+struct EraseOnWithdrawal<'a>(&'a mut [u8]);
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+impl Drop for EraseOnWithdrawal<'_> {
+    fn drop(&mut self) { self.0.fill(0); }
 }
 
 impl ReservedServiceImage<'_> {
@@ -39,7 +53,11 @@ impl ReservedServiceImage<'_> {
         self.object
     }
     pub const fn image(&self) -> &[u8] {
-        self.image
+        match &self.image {
+            StagedBytes::Borrowed(bytes) => bytes,
+            #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+            StagedBytes::Retained(bytes) => bytes.0,
+        }
     }
     pub const fn entry(&self) -> u64 {
         self.entry
@@ -98,6 +116,26 @@ pub(super) struct PreparedImages<'a, 'p, const P: usize, const O: usize, const M
     split: usize,
 }
 
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+impl<'a, const P: usize, const O: usize, const M: usize, const C: usize>
+    PreparedImages<'a, '_, P, O, M, C>
+{
+    /// Move the two original staging slices and their erase duty together.
+    /// The remaining guard still owns both ledger charges and admission routes.
+    pub(super) fn into_retained(mut self) -> (Self, [ReservedServiceImage<'a>; 2]) {
+        let backing = core::mem::take(&mut self.reservation.backing);
+        let (first, second) = backing.split_at_mut(self.split);
+        let members = [(0, first), (1, second)].map(|(i, bytes)| ReservedServiceImage {
+            spec: self.specs[i],
+            digest: self.digests[i],
+            object: self.objects[i],
+            image: StagedBytes::Retained(EraseOnWithdrawal(bytes)),
+            entry: self.entries[i],
+        });
+        (self, members)
+    }
+}
+
 impl<'p, const P: usize, const O: usize, const M: usize, const C: usize> PreparedImages<'_, 'p, P, O, M, C> {
     pub(super) fn with_images<T>(&mut self, visit: impl FnOnce(
         [ReservedServiceImage<'_>; 2], &mut ServicePairPool<'p, P, O, M, C>,
@@ -106,7 +144,7 @@ impl<'p, const P: usize, const O: usize, const M: usize, const C: usize> Prepare
         let images = [a, b];
         visit([0, 1].map(|i| ReservedServiceImage {
             spec: self.specs[i], digest: self.digests[i], object: self.objects[i],
-            image: images[i], entry: self.entries[i],
+            image: StagedBytes::Borrowed(images[i]), entry: self.entries[i],
         }), self.reservation.pool)
     }
 

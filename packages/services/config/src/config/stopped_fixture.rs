@@ -294,6 +294,8 @@ impl SupervisorPairLease<'_> {
     }
 }
 
+const SUPERVISOR_REGION_PAGES: [u64; 4] = [32, 3, 1, 64];
+
 // The guard is local to the installed owner's borrow, outside the KVM callback.
 // Each allocation is registered for cleanup before any later fallible operation.
 struct EntryPool<'a, 'pool, const P: usize, const O: usize, const M: usize, const C: usize> {
@@ -303,7 +305,7 @@ struct EntryPool<'a, 'pool, const P: usize, const O: usize, const M: usize, cons
 impl<const P: usize, const O: usize, const M: usize, const C: usize> EntryPool<'_, '_, P, O, M, C> {
     fn reserve(&mut self, index: usize) -> Result<ActiveMicrovmGuestRam, ServiceGuestPairError> {
         // Exact current image is three pages. Do not spend the six-page image quote.
-        let regions = [32, 3, 1, 64];
+        let regions = SUPERVISOR_REGION_PAGES;
         let (ram, control) = reserve_microvm_guest_ram(
             self.pool.ledger,
             self.pool.pool,
@@ -498,12 +500,69 @@ mod custody_seal {
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 pub(crate) trait StoppedCustody: custody_seal::Sealed {
     fn lease(&self) -> &SupervisorPairLease<'_>;
+    fn check_predevice(
+        &self, activation: ActivatedSystemRelease, registrations: [StoppedRegistrationIds; 2],
+        supervisor_charges: [(MemoryObjectId, u64); 2],
+    ) -> Result<(), ServiceGuestPairError>;
+
+    /// Local pre-device ownership transition. Selector refusal returns the original guard.
+    fn into_plan(
+        self, activation: ActivatedSystemRelease, registrations: [StoppedRegistrationIds; 2],
+        supervisor_charges: [(MemoryObjectId, u64); 2],
+    ) -> Result<PlannedPair<Self>, (Self, ServiceGuestPairError)> where Self: Sized;
+}
+
+/// The two ordered plans remain inspectable while the issuing owner holds all
+/// staging, workload RAM, supervisor RAM and both stopped vCPU reservations.
+pub(crate) struct PlannedPair<C: StoppedCustody> {
+    members: [MemberSlots; 2],
+    custody: C,
+}
+
+impl<C: StoppedCustody> PlannedPair<C> {
+    /// Spend the inspection once. The visitor gets metadata only. A refusal
+    /// returns a cleanup-only owner with both reservations still held.
+    pub(crate) fn inspect<T, E>(self, visit: impl FnOnce(&[MemberSlots; 2]) -> Result<T, E>)
+        -> Result<T, RefusedPlan<C, E>>
+    {
+        visit(&self.members).map_err(|error| RefusedPlan { custody: self.custody, error })
+    }
+}
+
+#[must_use = "the refused pre-device inspection still holds both reservations"]
+pub(crate) struct RefusedPlan<C: StoppedCustody, E> {
+    custody: C,
+    error: E,
+}
+
+impl<C: StoppedCustody, E> RefusedPlan<C, E> {
+    pub(crate) fn lease(&self) -> &SupervisorPairLease<'_> { self.custody.lease() }
+
+    /// No backend mapping can have been made through the planning view.
+    pub(crate) fn withdraw(self) -> E {
+        drop(self.custody);
+        self.error
+    }
+}
+
+pub(crate) struct MemberSlots {
+    pub(crate) workload: StoppedRegistrationIds,
+    pub(crate) supervisor: MemoryObjectId,
+    /// VM-local slot index: workload, tables, executable, entry record, stacks.
+    pub(crate) slots: [PlannedSlot; 5],
+}
+
+pub(crate) struct PlannedSlot {
+    pub(crate) gpa: core::ops::Range<u64>,
+    pub(crate) read_only: bool,
 }
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 struct OwnedStopped<'a, F: FnOnce()> {
+    // Rust drops fields in order. Scrub both slices before returning any charges.
+    members: [crate::service_guest_pair::StoppedServiceImage<'a>; 2],
     lease: SupervisorPairLease<'a>,
-    release: Option<F>,
+    _withdrawal: Withdrawal<F>,
 }
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
@@ -512,12 +571,112 @@ impl<F: FnOnce()> custody_seal::Sealed for OwnedStopped<'_, F> {}
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 impl<F: FnOnce()> StoppedCustody for OwnedStopped<'_, F> {
     fn lease(&self) -> &SupervisorPairLease<'_> { &self.lease }
+
+    fn check_predevice(
+        &self, activation: ActivatedSystemRelease, registrations: [StoppedRegistrationIds; 2],
+        supervisor_charges: [(MemoryObjectId, u64); 2],
+    ) -> Result<(), ServiceGuestPairError> {
+        self.checked_slots(activation, registrations, supervisor_charges).map(drop)
+    }
+
+    fn into_plan(
+        self, activation: ActivatedSystemRelease, registrations: [StoppedRegistrationIds; 2],
+        supervisor_charges: [(MemoryObjectId, u64); 2],
+    ) -> Result<PlannedPair<Self>, (Self, ServiceGuestPairError)> {
+        match self.checked_slots(activation, registrations, supervisor_charges) {
+            Ok(members) => Ok(PlannedPair { members, custody: self }),
+            Err(error) => Err((self, error)),
+        }
+    }
+}
+
+impl<F: FnOnce()> OwnedStopped<'_, F> {
+    fn checked_slots(
+        &self, activation: ActivatedSystemRelease, registrations: [StoppedRegistrationIds; 2],
+        supervisor_charges: [(MemoryObjectId, u64); 2],
+    ) -> Result<[MemberSlots; 2], ServiceGuestPairError> {
+        let fail = ServiceGuestPairError::RequestMismatch;
+        if activation != self.lease.activation() || registrations != self.lease.registrations()
+            || supervisor_charges != self.lease.charges()
+            || supervisor_charges[0].0 == supervisor_charges[1].0
+            || registrations[0].2 == registrations[1].2 {
+            return Err(fail);
+        }
+        let staging_and_ram = [
+            registrations[0].0, registrations[0].1, registrations[1].0, registrations[1].1,
+        ];
+        if staging_and_ram.iter().enumerate().any(|(i, id)| staging_and_ram[..i].contains(id)) {
+            return Err(fail);
+        }
+        let plan = |i: usize| {
+            let member = &self.members[i];
+            let image = member.image();
+            if MEMBERS[i] != (image.spec().domain(), *image.digest())
+                || registrations[i] != (image.object(), member.ram(), member.vcpu())
+                || image.image().len() as u64 != 3 * PAGE_SIZE || member.pages() != 3 {
+                return Err(ServiceGuestPairError::RequestMismatch);
+            }
+            let ranges = stopped_slot_ranges(member.pages(), self.lease.supervisor().image().image_size(),
+                self.lease.charges[i].pages(), &STOPPED_SLOT_BASES)
+                .ok_or(ServiceGuestPairError::RequestMismatch)?;
+            Ok(MemberSlots {
+                workload: (image.object(), member.ram(), member.vcpu()),
+                supervisor: self.lease.charges[i].object(),
+                slots: [0, 1, 2, 3, 4].map(|slot| PlannedSlot {
+                    read_only: slot != 4,
+                    gpa: ranges[slot].clone(),
+                }),
+            })
+        };
+        Ok([plan(0)?, plan(1)?])
+    }
 }
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
-impl<F: FnOnce()> Drop for OwnedStopped<'_, F> {
+const STOPPED_SLOT_BASES: [u64; 5] = [0x1000, 0x10_0000, 0x20_0000, 0x50_0000, 0x100_0000];
+
+/// VM-local slots are assigned by array index. Each extent must end before
+/// the next slot begins. This checks the plan without registering any memory.
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+fn stopped_slot_ranges(
+    workload: u64, supervisor_bytes: u32, charged: u64, bases: &[u64; 5],
+) -> Option<[core::ops::Range<u64>; 5]> {
+    let [tables, image, record, stacks] = SUPERVISOR_REGION_PAGES;
+    if u64::from(supervisor_bytes) != image * PAGE_SIZE
+        || charged != tables + image + record + stacks || charged > 103 {
+        return None;
+    }
+    let mut ranges = bases.map(|base| base..base);
+    let mut previous_end = 0;
+    for (range, pages) in ranges.iter_mut().zip([workload, tables, image, record, stacks]) {
+        if pages == 0 || range.start == 0 || range.start % PAGE_SIZE != 0 || range.start < previous_end {
+            return None;
+        }
+        range.end = range.start.checked_add(pages.checked_mul(PAGE_SIZE)?)?;
+        previous_end = range.end;
+    }
+    Some(ranges)
+}
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+#[test]
+fn stopped_slot_plan_refuses_overlap_and_overflow() {
+    assert!(stopped_slot_ranges(3, 12288, 100, &STOPPED_SLOT_BASES).is_some());
+    let mut overlap = STOPPED_SLOT_BASES;
+    overlap[2] = overlap[1] + PAGE_SIZE;
+    assert!(stopped_slot_ranges(3, 12288, 100, &overlap).is_none());
+    let mut overflow = STOPPED_SLOT_BASES;
+    overflow[4] = u64::MAX - (PAGE_SIZE - 1);
+    assert!(stopped_slot_ranges(3, 12288, 100, &overflow).is_none());
+}
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+struct Withdrawal<F: FnOnce()>(Option<F>);
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+impl<F: FnOnce()> Drop for Withdrawal<F> {
     fn drop(&mut self) {
-        if let Some(release) = self.release.take() { release(); }
+        if let Some(release) = self.0.take() { release(); }
     }
 }
 
@@ -561,20 +720,29 @@ impl<'a, const G: usize, const S: usize, const A: usize, const K: usize>
         if usage.runtime_period_start_micros().is_some() || usage.active_reservations() != 0 {
             return Err(ServiceGuestPairError::RequestMismatch);
         }
-        let mut images = owner.prepare_pair_images(members, &mut capacity.memory, staging)
+        let images = owner.prepare_pair_images(members, &mut capacity.memory, staging)
             .map_err(ServiceGuestPairError::Admission)?;
         let mut entry = EntryPool { pool: entries, held: [None; 2] };
         let charges = [entry.reserve(0)?, entry.reserve(1)?];
-        let (workload, registrations) = images.with_images(|images, pool|
-            WorkloadWithdrawal::reserve(images, pool, cpu, issuer))?;
-        Ok(OwnedStopped {
+        let (mut staging_guard, images) = images.into_retained();
+        let staging_objects = images.each_ref().map(|image| image.object());
+        let (workload, members) = WorkloadWithdrawal::reserve(images, staging_guard.pool(), cpu, issuer)?;
+        let registrations = workload.registrations(staging_objects);
+        let expected_charges = entry.held.each_ref().map(|held| (
+            held.as_ref().expect("both supervisor charges held").0,
+            SUPERVISOR_REGION_PAGES.iter().sum(),
+        ));
+        let guard = OwnedStopped {
+            members,
             lease: SupervisorPairLease { activation: selected, registrations, charges, supervisor },
-            release: Some(move || {
+            _withdrawal: Withdrawal(Some(move || {
                 drop(entry);
-                workload.withdraw(images.pool(), cpu, issuer);
-                drop(images);
-            }),
-        })
+                workload.withdraw(staging_guard.pool(), cpu, issuer);
+                drop(staging_guard);
+            })),
+        };
+        guard.check_predevice(selected, registrations, expected_charges)?;
+        Ok(guard)
     }
 }
 

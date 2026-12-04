@@ -460,6 +460,7 @@ fn check_signed_supervisor_pair(
 #[cfg(feature = "stopped-replacement-fixture")]
 enum ParentPlacement {
     CheckAccounting,
+    InspectPlan { refuse: bool },
     #[cfg(target_os = "linux")]
     Exchange(hosted_recovery_probe::broker_fixture::linux::driver::stopped::FixturePlacementOwner),
 }
@@ -501,9 +502,19 @@ fn exercise_fixture_parent(service: &std::path::Path, boot: &std::path::Path, mo
         let mut exchange = Some(mode);
         // Seven occupied pages leave room for the first supervisor only.
         let check_rollback = matches!(exchange, Some(ParentPlacement::CheckAccounting));
-        for obstruct in [true, false] {
-            if obstruct && !check_rollback { continue; }
-            let existing = obstruct.then(|| entries.allocate_object(
+        let mut retired = None;
+        // A second ordinary reservation reuses the same pools with fresh generations.
+        enum Attempt { ShortSupervisor, ShortWorkload, CaptureGeneration, Complete }
+        let attempts: &[Attempt] = if check_rollback {
+            &[Attempt::ShortSupervisor, Attempt::ShortWorkload, Attempt::CaptureGeneration, Attempt::Complete]
+        } else {
+            &[Attempt::Complete]
+        };
+        for attempt in attempts {
+            let prior_workload = matches!(attempt, Attempt::ShortWorkload).then(|| workload.allocate_object(
+                wp.0, wp.1, 1, MemoryBackingKind::Anonymous, Rights::CONTROL, &mut wcaps,
+            ).unwrap());
+            let existing = matches!(attempt, Attempt::ShortSupervisor).then(|| entries.allocate_object(
                 ep.0, ep.1, 7, MemoryBackingKind::Anonymous, Rights::CONTROL, &mut ecaps,
             ).unwrap());
             {
@@ -517,7 +528,7 @@ fn exercise_fixture_parent(service: &std::path::Path, boot: &std::path::Path, mo
                 };
                 let guard = startup.reserve_for_broker(selected, supervisor, &mut capacity,
                     &mut supervisor_pool, roles, &mut staging);
-                if obstruct {
+                if existing.is_some() || prior_workload.is_some() {
                     assert!(matches!(guard, Err(ServiceGuestPairError::Memory(MemoryResourceError::PoolExhausted))));
                 } else {
                     let guard = guard.unwrap();
@@ -526,18 +537,76 @@ fn exercise_fixture_parent(service: &std::path::Path, boot: &std::path::Path, mo
                     assert_eq!(lease.charges().map(|(_, pages)| pages), [100, 100]);
                     let [a, b] = lease.registrations();
                     assert!(a.0 != b.0 && a.1 != b.1 && a.2 != b.2);
-                    match exchange.take().unwrap() {
-                        ParentPlacement::CheckAccounting => drop(guard),
-                        #[cfg(target_os = "linux")]
-                        ParentPlacement::Exchange(owner) => owner.place(guard).unwrap(),
+                    let charges = lease.charges();
+                    if check_rollback {
+                        let refuse = Err(ServiceGuestPairError::RequestMismatch);
+                        assert_eq!(guard.check_predevice(selected, [b, a], charges), refuse);
+                        assert_eq!(guard.check_predevice(selected, [a, b], [charges[1], charges[0]]), refuse);
+                        let g = selected.generation();
+                        let next = mrml_package_format::ActivatedSystemGeneration::new(
+                            g.generation(), *g.generation_digest(), *g.interface_catalog_digest(),
+                            g.activation_sequence() + 1, g.source_object(), g.source_generation(),
+                        ).unwrap();
+                        let wrong = mrml_package_format::ActivatedSystemRelease::new(next, selected.release());
+                        assert_eq!(guard.check_predevice(wrong, [a, b], charges), refuse);
+                        if let Some((old_registrations, old_charges)) = retired {
+                            assert_eq!(guard.check_predevice(selected, old_registrations, charges), refuse);
+                            assert_eq!(guard.check_predevice(selected, [a, b], old_charges), refuse);
+                        }
+                        assert_eq!(guard.check_predevice(selected, [a, b], charges), Ok(()));
+                    }
+                    if matches!(attempt, Attempt::CaptureGeneration) {
+                        retired = Some(([a, b], charges));
+                    } else {
+                        match exchange.take().unwrap() {
+                            ParentPlacement::CheckAccounting => drop(guard),
+                            ParentPlacement::InspectPlan { refuse } => {
+                                // A local selection mismatch can return the unspent owner
+                                // because neither member has left its original custody.
+                                let (guard, error) = guard.into_plan(selected, [b, a], charges)
+                                    .err().expect("swapped selector refused");
+                                assert_eq!(error, ServiceGuestPairError::RequestMismatch);
+                                let plan = guard.into_plan(selected, [a, b], charges)
+                                    .ok().expect("original ordered owner accepted");
+                                let inspected = plan.inspect(|members| {
+                                    for (i, member) in members.iter().enumerate() {
+                                        assert_eq!(member.workload, [a, b][i]);
+                                        assert_eq!(member.supervisor, charges[i].0);
+                                        assert_eq!(member.slots.each_ref().map(|s| s.gpa.clone()), [
+                                            0x1000..0x4000, 0x100000..0x120000, 0x200000..0x203000,
+                                            0x500000..0x501000, 0x1000000..0x1040000,
+                                        ]);
+                                        assert_eq!(member.slots.each_ref().map(|s| s.read_only),
+                                            [true, true, true, true, false]);
+                                    }
+                                    if refuse { Err("inspection refused") } else { Ok(()) }
+                                });
+                                match inspected {
+                                    Ok(()) => assert!(!refuse),
+                                    Err(retained) => {
+                                        assert!(refuse);
+                                        assert_eq!(retained.lease().registrations(), [a, b]);
+                                        assert_eq!(retained.lease().charges(), charges);
+                                        assert_eq!(retained.withdraw(), "inspection refused");
+                                    }
+                                }
+                                // The common epilogue checks both sets of charges and staging.
+                            }
+                            #[cfg(target_os = "linux")]
+                            ParentPlacement::Exchange(owner) => owner.place(guard).unwrap(),
+                        }
                     }
                 }
             }
-            assert_eq!(entries.usage(ep.0, ep.1, &ecaps).unwrap().object_pages(), if obstruct { 7 } else { 0 });
+            assert_eq!(entries.usage(ep.0, ep.1, &ecaps).unwrap().object_pages(), if existing.is_some() { 7 } else { 0 });
             if let Some((object, control)) = existing {
                 entries.release_object(object, control, &mut ecaps).unwrap();
             }
             assert_eq!(entries.usage(ep.0, ep.1, &ecaps).unwrap().object_pages(), 0);
+            if let Some((object, control)) = prior_workload {
+                assert_eq!(workload.usage(wp.0, wp.1, &wcaps).unwrap().object_pages(), 1);
+                workload.release_object(object, control, &mut wcaps).unwrap();
+            }
             assert_eq!(workload.usage(wp.0, wp.1, &wcaps).unwrap().object_pages(), 0);
             let usage = cpu.usage(cp.0, cp.1, &ccaps).unwrap();
             assert_eq!(usage.active_reservations(), 0);
@@ -546,6 +615,17 @@ fn exercise_fixture_parent(service: &std::path::Path, boot: &std::path::Path, mo
         }
         assert!(exchange.is_none());
     });
+}
+
+#[cfg(feature = "stopped-replacement-fixture")]
+#[test]
+#[ignore = "uses signed public fixture files only"]
+fn fixture_parent_inspects_completed_pair_once_and_withdraws() {
+    let dir = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+    for refuse in [false, true] {
+        exercise_fixture_parent(&dir("MRML_STOPPED_PING_PONG_FIXTURE"), &dir("MRML_STOPPED_SIGNED_BOOT"),
+            ParentPlacement::InspectPlan { refuse });
+    }
 }
 
 #[cfg(feature = "stopped-replacement-fixture")]

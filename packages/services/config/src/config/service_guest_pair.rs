@@ -438,20 +438,31 @@ pub(super) struct WorkloadWithdrawal {
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 impl WorkloadWithdrawal {
-    pub(super) fn reserve<const P: usize, const O: usize, const M: usize, const C: usize,
+    pub(super) fn reserve<'image, const P: usize, const O: usize, const M: usize, const C: usize,
         const B: usize, const V: usize, const CPU: usize>(
-        images: [ReservedServiceImage<'_>; 2], pool: &mut ServicePairPool<'_, P, O, M, C>,
+        images: [ReservedServiceImage<'image>; 2], pool: &mut ServicePairPool<'_, P, O, M, C>,
         cpu: &mut ServiceGuestCpuBudget<'_, B, V>, issuer: &CapabilitySpace<CPU>,
-    ) -> Result<(Self, [crate::stopped_fixture::StoppedRegistrationIds; 2]), ServiceGuestPairError> {
+    ) -> Result<(Self, [StoppedServiceImage<'image>; 2]), ServiceGuestPairError> {
         let mut charges = GuestCharges { issuer, pool, cpu, objects: [None; 2], slots: [None; 2] };
         let [ping, pong] = images;
         let first = charges.reserve(0, ping)?.into_stopped_image().map_err(ServiceGuestPairError::Ram)?;
         let second = charges.reserve(1, pong)?.into_stopped_image().map_err(ServiceGuestPairError::Ram)?;
-        let ids = [first, second].map(|m| (m.image().object(), m.ram(), m.vcpu()));
         Ok((Self {
             objects: core::mem::take(&mut charges.objects),
             slots: core::mem::take(&mut charges.slots),
-        }, ids))
+        }, [first, second]))
+    }
+
+    /// Identities from the issuer's retained withdrawal handles, in the same
+    /// order as the staging allocations made before guest RAM was reserved.
+    pub(super) fn registrations(&self, staging: [MemoryObjectId; 2])
+        -> [crate::stopped_fixture::StoppedRegistrationIds; 2]
+    {
+        [0, 1].map(|i| (
+            staging[i],
+            self.objects[i].as_ref().expect("both RAM charges held").0,
+            self.slots[i].expect("both stopped vCPU slots held"),
+        ))
     }
 
     pub(super) fn withdraw<const P: usize, const O: usize, const M: usize, const C: usize,
