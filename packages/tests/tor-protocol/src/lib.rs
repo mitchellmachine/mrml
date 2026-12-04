@@ -73,6 +73,18 @@ pub fn check_chain(
     presented_leaf_der: &[u8],
     unix_seconds: u64,
 ) -> Result<(), Error> {
+    let certified = certified_leaf_digest(cell, expected_identity, unix_seconds)?;
+    if presented_leaf_der.is_empty() || Sha256::digest(presented_leaf_der) != certified {
+        return Err(Error::Leaf);
+    }
+    Ok(())
+}
+
+fn certified_leaf_digest(
+    cell: &[u8],
+    expected_identity: &[u8; 32],
+    unix_seconds: u64,
+) -> Result<[u8; 32], Error> {
     let certs = tor_certs::select(cell).map_err(|_| Error::Cell)?;
     let signing_key = verify_certificate(
         certs.identity_to_signing,
@@ -80,11 +92,7 @@ pub fn check_chain(
         expected_identity,
         unix_seconds,
     )?;
-    let leaf_hash = verify_certificate(certs.signing_to_tls, 5, &signing_key, unix_seconds)?;
-    if presented_leaf_der.is_empty() || Sha256::digest(presented_leaf_der) != leaf_hash {
-        return Err(Error::Leaf);
-    }
-    Ok(())
+    verify_certificate(certs.signing_to_tls, 5, &signing_key, unix_seconds)
 }
 
 #[cfg(test)]
@@ -123,6 +131,10 @@ mod tests {
         leaf: &[u8],
         now: u64,
     ) -> Result<(), Error> {
+        check_chain(&certs_frame(first, second), id, leaf, now)
+    }
+
+    fn certs_frame(first: &[u8], second: &[u8]) -> Vec<u8> {
         let mut body = vec![2];
         for (kind, data) in [(4, first), (5, second)] {
             body.push(kind);
@@ -132,8 +144,9 @@ mod tests {
         let mut frame = vec![0, 0, 0, 0, 129];
         frame.extend((body.len() as u16).to_be_bytes());
         frame.extend(body);
-        check_chain(&frame, id, leaf, now)
+        frame
     }
+    mod session_join;
     fn first(hours: u32) -> Vec<u8> {
         cert(
             4,
