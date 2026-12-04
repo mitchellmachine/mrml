@@ -1806,6 +1806,44 @@ fn dispatch(cli: &Cli) -> Result<()> {
     let repository = cli.repository.as_deref();
     let tail: &[Text] = &cli.arguments;
     match cli.command.as_str() {
+        "status" if matches!(tail, [p] if p.as_str() == "--porcelain")
+            || matches!(tail, [p,u] if p.as_str() == "--porcelain" && u.as_str() == "--untracked-files=all") => {
+            // A clean release verdict requires a known external config and attribute scope.
+            let global = mrml_runtime::environment_variable("GIT_CONFIG_GLOBAL");
+            let null_config = global.as_deref() == Some("/dev/null") || (cfg!(windows) && global.as_deref() == Some("NUL"));
+            if mrml_runtime::environment_variable("GIT_CONFIG_NOSYSTEM").as_deref() != Some("1")
+                || mrml_runtime::environment_variable("GIT_ATTR_NOSYSTEM").as_deref() != Some("1")
+                || !null_config {
+                return Err(anyhow!("release status requires isolated Git config and attributes"));
+            }
+            let root = mrml_runtime::environment_variable("XDG_CONFIG_HOME")
+                .or_else(|| mrml_runtime::environment_variable("HOME").map(|p| mrml_runtime::join_path(&p, ".config")))
+                .ok_or_else(|| anyhow!("release status requires an explicit user config directory"))?;
+            if !mrml_runtime::path_is_absolute(&root) { return Err(anyhow!("expected absolute user config directory")); }
+            {
+                for filename in ["git/attributes", "git/ignore"] {
+                    #[cfg(target_os = "linux")]
+                    let present = mrml_runtime::DirectoryCapability::open_root(&root)
+                        .and_then(|dir| dir.try_open_regular(filename))
+                        .map_err(|e| anyhow!("{}", e))?.is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let present = {
+                    let path = mrml_runtime::join_path(&root, filename);
+                    mrml_runtime::File::try_open_regular(&path).map_err(|e| anyhow!("{}",e))?.is_some()
+                    };
+                    if present {
+                        return Err(anyhow!("unsupported user Git attributes or excludes"));
+                    }
+                }
+            }
+            for key in ["GIT_DIR","GIT_COMMON_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY","GIT_ALTERNATE_OBJECT_DIRECTORIES","GIT_CONFIG_COUNT","GIT_CONFIG_PARAMETERS","GIT_ATTR_SOURCE","GIT_CONFIG_SYSTEM","GIT_NAMESPACE","GIT_REPLACE_REF_BASE"] {
+                if mrml_runtime::environment_variable(key).is_some() { return Err(anyhow!("unsupported Git environment override")); }
+            }
+            let text = Repository::release_porcelain_at(repository.unwrap_or("."),tail.len() == 2)
+                .map_err(|e| anyhow!("release status refused: {}",e))?;
+            mrml_runtime::write_stdout(format_args!("{}",text)).map_err(|e| anyhow!("{}",e))?;
+            Ok(())
+        }
         "status" | "pulse" if tail.is_empty() => native_dashboard(repository),
         "help" | "--help" | "-h" if tail.is_empty() => {
             help();
@@ -2732,6 +2770,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 .ok_or_else(|| anyhow!("system time is unavailable"))?;
             let id = repository_signed_tag(&repo, &tail[0], &message, &name, &email, timestamp)?;
             println!("Signed tag {} at {}", tail[0], &id.to_hex()[..12]);
+            Ok(())
+        }
+        "rev-parse" if tail.len() == 1 && tail[0] == "--is-shallow-repository" => {
+            for variable in ["GIT_DIR", "GIT_COMMON_DIR", "GIT_SHALLOW_FILE", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"] {
+                if mrml_runtime::environment_variable(variable).is_some() {
+                    return Err(anyhow!("unsupported Git repository environment override"));
+                }
+            }
+            let shallow = Repository::is_shallow_at(repository.unwrap_or(".")).map_err(|error| anyhow!("{}", error))?;
+            println!("{}", shallow);
             Ok(())
         }
         "rev-parse" if tail.len() == 1 && tail[0] == "--absolute-git-dir" => {

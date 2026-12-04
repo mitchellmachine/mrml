@@ -46,7 +46,8 @@ done
 streaming_bytes=$(sed -n 's/^source_bytes=//p' "$GIT_STREAMING_EVIDENCE/metadata")
 [ "${streaming_bytes:-0}" -ge 268435456 ] || { echo "streaming evidence is below 256 MiB" >&2; exit 1; }
 [ ! -e "$output" ] || { echo "output already exists" >&2; exit 1; }
-[ -z "$(git status --porcelain)" ] || { echo "release requires a clean source tree" >&2; exit 1; }
+source_status=$(git status --porcelain) || { echo "could not inspect release source tree" >&2; exit 1; }
+[ -z "$source_status" ] || { echo "release requires a clean source tree" >&2; exit 1; }
 
 bundle_root=$(mktemp -d)
 trap 'rm -rf "$bundle_root"' EXIT HUP INT TERM

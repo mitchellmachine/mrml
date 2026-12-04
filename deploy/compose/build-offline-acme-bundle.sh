@@ -25,7 +25,8 @@ done
 [ -f "$COSIGN_KEY" ] && [ ! -L "$COSIGN_KEY" ] || { echo "unsafe cosign key" >&2; exit 1; }
 [ -f "$COSIGN_PUBLIC_KEY" ] && [ ! -L "$COSIGN_PUBLIC_KEY" ] || { echo "unsafe cosign public key" >&2; exit 1; }
 [ ! -e "$output" ] || { echo "output already exists" >&2; exit 1; }
-[ -z "$(git status --porcelain --untracked-files=all)" ] || {
+source_status=$(git status --porcelain --untracked-files=all) || { echo "could not inspect release source tree" >&2; exit 1; }
+[ -z "$source_status" ] || {
   echo "release source tree must be clean" >&2
   exit 1
 }
