@@ -31,8 +31,8 @@ pub(crate) enum SelectedRecovery {
 }
 
 impl RecoveryDispatch {
-    pub(crate) fn consume(self, selection: &RecoverySelection) -> io::Result<SelectedRecovery> {
-        if !selection.matches(self.operation) {
+    pub(crate) fn consume(self, selection: &RecoverySelection, placement_requested: bool, file_startup_requested: bool) -> io::Result<SelectedRecovery> {
+        if !selection.allows(self.operation, placement_requested, file_startup_requested) {
             return Err(invalid());
         }
         let journal = self.stream.journal(self.operation.journal_binding())?;
@@ -73,6 +73,14 @@ impl RecoverySelection {
         *self == Self::pinned(operation)
     }
 
+    // Refuse an incompatible callback before opening the journal, including
+    // when the peer and checkpoint selection are otherwise correct.
+    fn allows(&self, operation: Operation, placement_requested: bool, file_startup_requested: bool) -> bool {
+        self.matches(operation)
+            && (!placement_requested || operation == Operation::Recover)
+            && (!file_startup_requested || operation == Operation::ReadServiceFiles)
+    }
+
     // No I/O or callback into the journal. On a local mismatch, the owner
     // continues to hold the same state. A match moves it out exactly once.
     fn take_matching<T>(
@@ -106,6 +114,23 @@ fn local_selector_refusal_preserves_only_the_pending_operation() {
     assert!(wrong.take_matching(&mut pending, |op| *op).is_none());
     assert_eq!(selected.take_matching(&mut pending, |op| *op), Some(Operation::Recover));
     assert!(selected.take_matching(&mut pending, |op| *op).is_none());
+}
+
+#[test]
+fn file_startup_requests_and_placement_callbacks_require_distinct_operations() {
+    for op in [Operation::ReadServiceFiles, Operation::CheckRestored, Operation::Recover] {
+        let selected = RecoverySelection::pinned(op);
+        assert!(selected.allows(op, false, false));
+        assert_eq!(selected.allows(op, true, false), op == Operation::Recover);
+        assert_eq!(selected.allows(op, false, true), op == Operation::ReadServiceFiles);
+        assert!(!selected.allows(op, true, true));
+        let mut stale = selected;
+        stale.root_generation += 1;
+        assert!(!stale.allows(op, false, false));
+        assert!(!stale.allows(op, true, false));
+        assert!(!stale.allows(op, false, true));
+    }
+    assert!(!RecoverySelection::pinned(Operation::ReadServiceFiles).allows(Operation::Recover, true, false));
 }
 
 fn grant(role: Role) -> io::Result<(Operation, UnixStream)> {
@@ -169,15 +194,23 @@ pub fn fixture_journal_worker() {
 #[ignore = "private Config worker launched by the stopped fixture owner"]
 fn config_worker() { fixture_config_worker(); }
 
-pub fn fixture_config_worker() { recover_worker(false); }
+pub fn fixture_config_worker() { recover_worker(false, None); }
 
 #[test]
 #[ignore = "private request worker selected only by the stopped pair owner"]
 fn placement_request_worker() { fixture_placement_request_worker(); }
 
-pub fn fixture_placement_request_worker() { recover_worker(true); }
+pub fn fixture_placement_request_worker() { recover_worker(true, None); }
 
-fn recover_worker(propose: bool) {
+#[test]
+#[ignore = "private file startup request worker selected by the stopped fixture owner"]
+fn file_startup_worker() { recover_worker(false, Some(false)); }
+
+#[test]
+#[ignore = "private file startup worker expecting the stopped owner to refuse"]
+fn file_startup_refused_worker() { recover_worker(false, Some(true)); }
+
+fn recover_worker(propose: bool, file_startup: Option<bool>) {
     use super::super::super::placement;
     let stream = recovery_session().unwrap();
     let (operation, mut owner) = grant(Role::Recovery).unwrap();
@@ -196,8 +229,27 @@ fn recover_worker(propose: bool) {
     wrong_root.root_generation += 1;
     assert!(wrong_root.take_matching(&mut pending, |dispatch| dispatch.operation).is_none());
     let dispatch = selection.take_matching(&mut pending, |dispatch| dispatch.operation).unwrap();
+    if let Some(refuse) = file_startup {
+        assert_eq!(operation, Operation::ReadServiceFiles);
+        let mut visited = false;
+        let mut send_request = |proposal: crate::hosted_recovery_probe::tests::FileStartupRequest<'_>| {
+            visited = true;
+            let channel = accept_placement_owner(&mut owner)?;
+            match placement::exchange_file_startup(channel, proposal) {
+                Err(e) if refuse && e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+                Ok(()) if refuse => Err(invalid()),
+                result => result,
+            }
+        };
+        assert!(crate::hosted_recovery_probe::tests::recover_broker_fixture(
+            dispatch, &selection, Some(&mut send_request),
+            None::<fn(placement::StartupRequest<'_, '_>) -> io::Result<()>>,
+        ).unwrap());
+        assert!(visited);
+        return;
+    }
     let recovered = crate::hosted_recovery_probe::tests::recover_broker_fixture(
-        dispatch, &selection, propose.then_some(|request: placement::StartupRequest<'_, '_>| {
+        dispatch, &selection, None, propose.then_some(|request: placement::StartupRequest<'_, '_>| {
             request.exchange(accept_placement_owner(&mut owner)?)
         }),
     ).unwrap();
@@ -281,13 +333,40 @@ fn accept_placement_owner(control: &mut UnixStream) -> io::Result<UnixStream> {
             Err(e) => return Err(e),
         }
     };
+    check_placement_connection(stream, expected, deadline)
+}
+
+fn check_placement_connection(
+    stream: UnixStream, expected: std::os::unix::net::UCred, deadline: Instant,
+) -> io::Result<UnixStream> {
     let actual = stream.peer_cred()?;
-    if (actual.pid, actual.uid, actual.gid) != (expected.pid, expected.uid, expected.gid) {
+    if expected.pid.is_none() || (actual.pid, actual.uid, actual.gid) != (expected.pid, expected.uid, expected.gid) {
         return Err(invalid());
     }
-    stream.set_read_timeout(Some(LIMIT))?;
-    stream.set_write_timeout(Some(LIMIT))?;
+    // A connection can already be queued when the worker resumes after the
+    // rendezvous deadline. A successful accept alone cannot establish freshness.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+    stream.set_read_timeout(Some(remaining))?;
+    stream.set_write_timeout(Some(remaining))?;
     Ok(stream)
+}
+
+#[test]
+fn placement_rendezvous_checks_expiry_identity_and_disconnected_confirmation() {
+    let (local, peer) = UnixStream::pair().unwrap();
+    let expected = local.peer_cred().unwrap();
+    let expired = check_placement_connection(local.try_clone().unwrap(), expected, Instant::now());
+    assert_eq!(expired.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let mut other = expected;
+    other.pid = None;
+    assert!(check_placement_connection(local.try_clone().unwrap(), other, Instant::now() + LIMIT).is_err());
+    other.pid = Some(expected.pid.unwrap().checked_add(1).unwrap());
+    assert!(check_placement_connection(local.try_clone().unwrap(), other, Instant::now() + LIMIT).is_err());
+    let mut checked = check_placement_connection(local, expected, Instant::now() + LIMIT).unwrap();
+    drop(peer);
+    let result = super::super::super::placement::confirm(&mut checked, [0; 40]);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 }
 
 fn selected_stream(stream: UnixStream, worker: &Worker) -> io::Result<VerifiedStream> {
@@ -340,6 +419,40 @@ fn check_placement_request<C: crate::stopped_fixture::StoppedCustody>(
         let mut selected = selected_stream(socket, recovery)?;
         let mut pending = custody.0.take_request();
         let receipt = PendingRequest::exchange(&mut pending, &mut selected.0)?;
+        selected.0.write_all(&receipt)?;
+        selected.0.shutdown(std::net::Shutdown::Write)
+    })
+}
+
+// Explicitly authorize one exchange for the designated file worker. The
+// original guard and the owner lock remain with RetainedWorkers through reap.
+pub(crate) fn exercise_file_startup<C: crate::stopped_fixture::StoppedCustody>(
+    guard: C, refuse: bool,
+) -> PairRun<(crate::hosted_recovery_probe::ApprovedBrokerLoan<C>, fs::File)> {
+    use super::super::super::placement::PendingRequest;
+    let op = Operation::ReadServiceFiles;
+    let worker = if refuse {
+        "hosted_recovery_probe::broker_fixture::linux::driver::stopped::file_startup_refused_worker"
+    } else {
+        "hosted_recovery_probe::broker_fixture::linux::driver::stopped::file_startup_worker"
+    };
+    let cases = [CASES[0], worker];
+    check_cases(&cases);
+    let lock = fixture_lock().unwrap();
+    let accounts = checked_fixture_accounts_for(op);
+    let lease = guard.lease();
+    guard.check_predevice(lease.activation(), lease.registrations(), lease.charges()).unwrap();
+    let loan = crate::hosted_recovery_probe::ApprovedBrokerLoan::issue(
+        guard, FixturePlacementOwner::transaction().unwrap(),
+    );
+    exercise_pair((loan, lock), accounts[0], accounts[1], &cases, |custody, broker, recovery| {
+        start_recovery(broker, recovery, op)?;
+        recovery.expect(LISTENING)?;
+        let socket = UnixStream::connect_addr(&placement_address(recovery.process.id())?)?;
+        let mut selected = selected_stream(socket, recovery)?;
+        let mut pending = custody.0.take_request();
+        if refuse { return selected.0.shutdown(std::net::Shutdown::Write); }
+        let receipt = PendingRequest::exchange_for_checkpoint(&mut pending, &mut selected.0, op.selection())?;
         selected.0.write_all(&receipt)?;
         selected.0.shutdown(std::net::Shutdown::Write)
     })
