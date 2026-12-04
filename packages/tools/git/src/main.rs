@@ -573,6 +573,8 @@ fn help() {
         "[-C PATH] blame <path>",
         "[-C PATH] conflicts",
         "[-C PATH] branch [new-name]",
+        #[cfg(windows)]
+        "[-C PATH] worktree list --porcelain",
         "[-C PATH] branch-delete <name>",
         "[-C PATH] switch <name>",
         "[-C PATH] upstream <remote/branch>",
@@ -1807,7 +1809,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
     let tail: &[Text] = &cli.arguments;
     match cli.command.as_str() {
         "status" if matches!(tail, [p] if p.as_str() == "--porcelain")
-            || matches!(tail, [p,u] if p.as_str() == "--porcelain" && u.as_str() == "--untracked-files=all") => {
+            || matches!(tail, [p,u] if p.as_str() == "--porcelain" && u.as_str() == "--untracked-files=all")
+            || matches!(tail, [s,b] if s == "--short" && b == "--branch") => {
             // A clean release verdict requires a known external config and attribute scope.
             let global = mrml_runtime::environment_variable("GIT_CONFIG_GLOBAL");
             let null_config = global.as_deref() == Some("/dev/null") || (cfg!(windows) && global.as_deref() == Some("NUL"));
@@ -1839,8 +1842,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
             for key in ["GIT_DIR","GIT_COMMON_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY","GIT_ALTERNATE_OBJECT_DIRECTORIES","GIT_CONFIG_COUNT","GIT_CONFIG_PARAMETERS","GIT_ATTR_SOURCE","GIT_CONFIG_SYSTEM","GIT_NAMESPACE","GIT_REPLACE_REF_BASE"] {
                 if mrml_runtime::environment_variable(key).is_some() { return Err(anyhow!("unsupported Git environment override")); }
             }
-            let text = Repository::release_porcelain_at(repository.unwrap_or("."),tail.len() == 2)
-                .map_err(|e| anyhow!("release status refused: {}",e))?;
+            let start = repository.unwrap_or(".");
+            let text = if tail[0] == "--short" {
+                Repository::short_branch_status_at(start)
+            } else {
+                Repository::release_porcelain_at(start, tail.len() == 2)
+            }.map_err(|e| anyhow!("status refused: {}",e))?;
             mrml_runtime::write_stdout(format_args!("{}",text)).map_err(|e| anyhow!("{}",e))?;
             Ok(())
         }
@@ -1894,6 +1901,26 @@ fn dispatch(cli: &Cli) -> Result<()> {
         "clone" if matches!(tail.len(), 1 | 2) => {
             checked_positionals(tail)?;
             native_clone(&tail[0], tail.get(1).map(Text::as_str))
+        }
+        "log" if matches!(tail, [format, decorate, count]
+            if format == "--oneline" && decorate == "--decorate" && count == "-20") =>
+        {
+            for key in [
+                "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_SYSTEM", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
+                "GIT_SHALLOW_FILE",
+            ] {
+                if mrml_runtime::environment_variable(key).is_some() {
+                    return Err(anyhow!("unsupported recovery log environment override"));
+                }
+            }
+            let rows = Repository::recovery_log_at(repository.unwrap_or("."))
+                .map_err(|error| anyhow!("recovery log refused: {}", error))?;
+            if !mrml_runtime::write_stdout_bytes(rows.as_bytes()) {
+                return Err(anyhow!("incomplete recovery log output"));
+            }
+            Ok(())
         }
         "log" => {
             let count = tail.first().map(Text::as_str).unwrap_or("12");
@@ -2105,6 +2132,20 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 for path in paths {
                     println!("{} {}", "conflict".red().bold(), path);
                 }
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        "worktree" if matches!(tail, [list, format] if list == "list" && format == "--porcelain") => {
+            for key in ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE"] {
+                if mrml_runtime::environment_variable(key).is_some() {
+                    return Err(anyhow!("unsupported worktree list environment override"));
+                }
+            }
+            let rows = Repository::worktree_porcelain_at(repository.unwrap_or("."))
+                .map_err(|error| anyhow!("worktree list refused: {}", error))?;
+            if !mrml_runtime::write_stdout_bytes(rows.as_bytes()) {
+                return Err(anyhow!("incomplete worktree list output"));
             }
             Ok(())
         }

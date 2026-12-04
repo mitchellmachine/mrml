@@ -4,6 +4,11 @@ mod diff_stat;
 mod release_porcelain;
 #[path = "review_tar.rs"]
 mod review_tar;
+#[path = "recovery_log.rs"]
+mod recovery_log;
+#[cfg(windows)]
+#[path = "worktree_list.rs"]
+mod worktree_list;
 #[cfg(windows)]
 #[path = "linked_write.rs"]
 mod linked_write;
@@ -273,13 +278,20 @@ impl Repository {
 
     fn discover_layout(start: &str, _allow_linked_status: bool) -> Result<Self, RepositoryError> {
         let resolved = canonical_path(start)?;
-        let mut current = if path_is_directory(&resolved) {
+        let directory = if path_is_directory(&resolved) {
             resolved
         } else {
             parent_path(&resolved)
                 .ok_or(RepositoryError::NotRepository)?
                 .into()
         };
+        Self::discover_from_directory(directory, _allow_linked_status)
+    }
+
+    fn discover_from_directory(
+        mut current: Text,
+        _allow_linked_status: bool,
+    ) -> Result<Self, RepositoryError> {
         loop {
             let marker = join_path(&current, ".git");
             if path_is_directory(&marker) {
@@ -1122,6 +1134,10 @@ impl Repository {
     /// Default revision order selects the newest pending committer time, retaining
     /// insertion order for equal times and enqueuing parents in commit-header order.
     pub fn log_commit_order(&self, tip: ObjectId) -> Result<Vector<ObjectId>, RepositoryError> {
+        self.log_commit_order_limited(tip, usize::MAX)
+    }
+
+    fn log_commit_order_limited(&self, tip: ObjectId, limit: usize) -> Result<Vector<ObjectId>, RepositoryError> {
         let mut pending = Vector::from([(tip, 0u64)]);
         let mut seen = Vector::from([tip]);
         let mut ordered = Vector::new();
@@ -1132,6 +1148,9 @@ impl Repository {
             }
             let (id, _) = pending.remove(newest);
             ordered.push(id);
+            if ordered.len() == limit {
+                break;
+            }
             for parent in self.read_commit(id)?.parents {
                 if seen.contains(&parent) { continue; }
                 if seen.len() >= 16_384 { return Err(RepositoryError::TooManyFiles); }
@@ -1150,6 +1169,12 @@ impl Repository {
     }
 
     fn storage_names(&self, include_packs: bool) -> Result<(Vector<ObjectId>, Vector<ObjectId>), RepositoryError> {
+        self.storage_names_with_pack_metadata(include_packs, false)
+    }
+
+    fn storage_names_with_pack_metadata(
+        &self, include_packs: bool, allow_pack_metadata: bool,
+    ) -> Result<(Vector<ObjectId>, Vector<ObjectId>), RepositoryError> {
         let root = join_path(&self.git_dir, "objects");
         if !read_directory(&self.git_dir)?.iter().any(|e| e.name == "objects" && e.is_directory && !e.is_symlink) {
             return Err(RepositoryError::UnsupportedLayout);
@@ -1158,6 +1183,7 @@ impl Repository {
         let mut loose = Vector::new();
         let mut packs = Vector::new();
         let mut indexes = Vector::new();
+        let mut reverse_indexes = Vector::new();
         for prefix in read_directory(&root)? {
             if prefix.is_symlink || !prefix.is_directory { return Err(RepositoryError::UnsupportedLayout); }
             let dir = join_path(&root, &prefix.name);
@@ -1167,7 +1193,14 @@ impl Repository {
                 }
             }
             for entry in read_directory(&dir)? {
-                if entry.is_symlink || entry.is_directory || prefix.name == "info" {
+                if entry.is_symlink || entry.is_directory {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                if prefix.name == "info" {
+                    // The dumb-transport listing is not used for local object lookup.
+                    if allow_pack_metadata && entry.name == "packs" {
+                        continue;
+                    }
                     return Err(RepositoryError::UnsupportedLayout);
                 }
                 if prefix.name == "pack" {
@@ -1177,6 +1210,7 @@ impl Repository {
                     let list = match ext {
                         "pack" => &mut packs,
                         "idx" => &mut indexes,
+                        "rev" if allow_pack_metadata => &mut reverse_indexes,
                         _ => return Err(RepositoryError::UnsupportedLayout),
                     };
                     if list.len() >= 32 || !lower_hex(hex) { return Err(RepositoryError::UnsupportedLayout); }
@@ -1191,7 +1225,9 @@ impl Repository {
         for list in [&mut loose, &mut packs, &mut indexes] {
             list.sort_unstable_by(|a,b| a.as_bytes().cmp(b.as_bytes()));
         }
-        if packs != indexes { return Err(RepositoryError::UnsupportedLayout); }
+        if packs != indexes || reverse_indexes.iter().any(|id| !packs.contains(id)) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
         Ok((loose, packs))
     }
 
@@ -1413,6 +1449,10 @@ impl Repository {
     }
 
     fn ref_graph_roots(&self) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
+        self.physical_ref_roots(false)
+    }
+
+    fn physical_ref_roots(&self, include_remote_head: bool) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
         let admin = read_directory(&self.git_dir)?;
         for entry in &admin {
             if matches!(entry.name.as_str(), "shallow" | "commondir" | "reftable" | "packed-refs.lock")
@@ -1423,8 +1463,9 @@ impl Repository {
             }
         }
         let mut refs = Vector::new();
+        let mut remote_heads = Vector::new();
         if admin.iter().any(|entry| entry.name == "refs") {
-            self.inventory_loose_refs("refs", 0, &mut refs)?;
+            self.inventory_loose_refs("refs", 0, &mut refs, include_remote_head.then_some(&mut remote_heads))?;
         }
         for (name, id, peeled) in self.packed_reference_records()? {
             if let Some(expected) = peeled {
@@ -1433,6 +1474,15 @@ impl Repository {
             if !refs.iter().any(|(loose, _)| loose == &name) {
                 refs.push((name, id));
             }
+        }
+        for (name, target) in remote_heads {
+            let id = refs.iter().find(|(reference, _)| reference == &target)
+                .map(|(_, id)| *id)
+                .ok_or(RepositoryError::ReferenceMissing)?;
+            if refs.iter().any(|(reference, _)| reference == &name) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            refs.push((name, id));
         }
         refs.push(("HEAD".into(), self.graph_head(self.worktree_admin(), &refs)?));
         refs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -1457,6 +1507,7 @@ impl Repository {
 
     fn inventory_loose_refs(
         &self, prefix: &str, depth: usize, refs: &mut Vector<(Text, ObjectId)>,
+        mut remote_heads: Option<&mut Vector<(Text, Text)>>,
     ) -> Result<(), RepositoryError> {
         if depth > MAX_DEPTH {
             return Err(RepositoryError::TooDeep);
@@ -1468,14 +1519,31 @@ impl Repository {
             let name = mrml_runtime::mrml_format!("{prefix}/{}", entry.name);
             validate_reference(&name)?;
             if entry.is_directory {
-                self.inventory_loose_refs(&name, depth + 1, refs)?;
+                self.inventory_loose_refs(&name, depth + 1, refs, remote_heads.as_deref_mut())?;
             } else {
                 let path = join_path(&self.git_dir, &name);
                 let bytes = read_open_file_bounded(File::open_regular(&path)?, 4096)?;
                 let value = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
-                let id = ObjectId::parse_for(self.object_format, value.trim_end_matches(['\r','\n']))
-                    .ok_or(RepositoryError::InvalidReference)?;
-                refs.push((name, id));
+                let value = value.trim_end_matches(['\r', '\n']);
+                if let Some(heads) = remote_heads.as_deref_mut()
+                    && let Some(target) = value.strip_prefix("ref: ")
+                {
+                    let remote = name.strip_prefix("refs/remotes/").and_then(|v| v.strip_suffix("/HEAD"))
+                        .filter(|v| !v.is_empty() && !v.contains('/'))
+                        .ok_or(RepositoryError::UnsupportedLayout)?;
+                    let target_tail = target.strip_prefix("refs/remotes/")
+                        .and_then(|v| v.split_once('/'))
+                        .filter(|(owner, branch)| *owner == remote && *branch != "HEAD");
+                    validate_reference(target)?;
+                    if target_tail.is_none() || heads.len() >= MAX_WORKTREE_ENTRIES {
+                        return Err(RepositoryError::UnsupportedLayout);
+                    }
+                    heads.push((name, Text::from(target)));
+                } else {
+                    let id = ObjectId::parse_for(self.object_format, value)
+                        .ok_or(RepositoryError::InvalidReference)?;
+                    refs.push((name, id));
+                }
             }
         }
         Ok(())
@@ -3410,20 +3478,27 @@ impl Repository {
     }
 
     pub fn reachable_commits(&self, start: ObjectId) -> Result<Vector<ObjectId>, RepositoryError> {
+        self.reachable_commits_bounded(start, 1_000_000)
+    }
+
+    fn reachable_commits_bounded(
+        &self,
+        start: ObjectId,
+        max_commits: usize,
+    ) -> Result<Vector<ObjectId>, RepositoryError> {
         let mut pending = Vector::from([start]);
-        let mut seen = Vector::new();
+        let mut seen = crate::object_id_set::ObjectIdSet::new(max_commits)
+            .map_err(|_| RepositoryError::TooManyFiles)?;
+        let mut commits = Vector::new();
         while let Some(id) = pending.pop() {
-            if seen.contains(&id) {
+            if !seen.try_insert(id).map_err(|_| RepositoryError::TooManyFiles)? {
                 continue;
             }
-            if seen.len() >= 1_000_000 {
-                return Err(RepositoryError::TooManyFiles);
-            }
             let commit = self.read_commit(id)?;
-            seen.push(id);
+            commits.push(id);
             pending.extend(commit.parents.iter().copied());
         }
-        Ok(seen)
+        Ok(commits)
     }
 
     pub fn stage(&self, paths: &[Text]) -> Result<(), RepositoryError> {
