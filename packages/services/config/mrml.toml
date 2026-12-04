@@ -76,6 +76,58 @@ line = 89
 path = "packages/services/config/src/hosted_recovery_peer.rs"
 reason = "The Linux peer identity test runs its own executable with the exact connected_child test selected and only the fixture socket address in its environment."
 
+[[build_input]]
+fingerprint = "fnv1a64:272e07a1043dfc7a"
+id = "external-command.stopped-fixture.spawn-worker"
+kind = "external-command"
+line = 49
+path = "packages/services/config/src/broker_process_driver.rs"
+reason = "The hosted stopped fixture spawns only its selected test executable and passes the exact worker case on its private channel."
+
+[[build_input]]
+fingerprint = "fnv1a64:752a2eb2615ae359"
+id = "external-command.stopped-fixture.list-worker"
+kind = "external-command"
+line = 316
+path = "packages/services/config/src/broker_process_driver.rs"
+reason = "The hosted stopped fixture lists a single named worker case on its own executable before spawning."
+
+[[build_input]]
+fingerprint = "fnv1a64:167cc570ce0f21da"
+id = "external-command.stopped-fixture.journal-transaction"
+kind = "external-command"
+line = 42
+path = "packages/services/config/src/config/stopped_fixture_host_journal.rs"
+reason = "The disposable rollback journal uses its selected SQLite executable for a bounded transaction on its private fixture database."
+
+[[build_input]]
+fingerprint = "fnv1a64:a28340d3a99b263d"
+id = "external-command.stopped-fixture.uncommitted-writer"
+kind = "external-command"
+line = 117
+path = "packages/services/config/src/config/stopped_fixture_host_journal.rs"
+reason = "The hosted journal interruption test stops its own SQLite child after an uncommitted write to the fixture database."
+
+[[build_input]]
+fingerprint = "fnv1a64:c4a2fca1b0731b35"
+id = "included-file.stopped-fixture.signed-public-pins"
+kind = "included-file"
+line = 475
+path = "packages/services/config/src/config/stopped_fixture_tests.rs"
+reason = "The fixture parent compares both role images and release inputs with the checked-in public SHA-256 inventory."
+
+[[feature]]
+name = "stopped-replacement-fixture"
+
+[[feature_set]]
+features = []
+targets = ["WINDOWS", "LINUX", "MRML_NATIVE"]
+
+[[feature_profile]]
+features = ["stopped-replacement-fixture"]
+name = "stopped_replacement_fixture"
+targets = ["WINDOWS", "LINUX"]
+
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
 

@@ -89,6 +89,33 @@ impl<const P: usize, const O: usize, const M: usize, const C: usize> Drop
     }
 }
 
+pub(super) struct PreparedImages<'a, 'p, const P: usize, const O: usize, const M: usize, const C: usize> {
+    reservation: Reservation<'a, 'p, P, O, M, C>,
+    specs: [IsolationServiceSpec; 2],
+    digests: [[u8; 64]; 2],
+    objects: [MemoryObjectId; 2],
+    entries: [u64; 2],
+    split: usize,
+}
+
+impl<'p, const P: usize, const O: usize, const M: usize, const C: usize> PreparedImages<'_, 'p, P, O, M, C> {
+    pub(super) fn with_images<T>(&mut self, visit: impl FnOnce(
+        [ReservedServiceImage<'_>; 2], &mut ServicePairPool<'p, P, O, M, C>,
+    ) -> T) -> T {
+        let (a, b) = self.reservation.backing.split_at(self.split);
+        let images = [a, b];
+        visit([0, 1].map(|i| ReservedServiceImage {
+            spec: self.specs[i], digest: self.digests[i], object: self.objects[i],
+            image: images[i], entry: self.entries[i],
+        }), self.reservation.pool)
+    }
+
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    pub(super) fn pool(&mut self) -> &mut ServicePairPool<'p, P, O, M, C> {
+        self.reservation.pool
+    }
+}
+
 impl<const G: usize, const S: usize, const A: usize, const K: usize>
     RecoveredDeploymentTotalControlPlane<G, S, A, K, 2>
 {
@@ -128,6 +155,14 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
             &mut ServicePairPool<'_, P, O, M, C>,
         ) -> T,
     ) -> Result<T, ServicePairError> {
+        let mut prepared = self.prepare_pair_images(members, pool, scratch)?;
+        Ok(prepared.with_images(use_images))
+    }
+
+    pub(super) fn prepare_pair_images<'a, 'p, const P: usize, const O: usize, const M: usize, const C: usize>(
+        &'a mut self, members: [ServicePairMember<'_, '_>; 2],
+        pool: &'a mut ServicePairPool<'p, P, O, M, C>, scratch: &'a mut [u8],
+    ) -> Result<PreparedImages<'a, 'p, P, O, M, C>, ServicePairError> {
         let lengths = members
             .each_ref()
             .map(|m| m.image.image().image_size() as usize);
@@ -196,24 +231,9 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
             .image()
             .materialize(b)
             .map_err(ServicePairError::Image)?;
-        Ok(use_images(
-            [
-                ReservedServiceImage {
-                    spec: specs[0],
-                    digest: *members[0].image.artifact().digest(),
-                    object: first,
-                    image: a,
-                    entry: a_entry,
-                },
-                ReservedServiceImage {
-                    spec: specs[1],
-                    digest: *members[1].image.artifact().digest(),
-                    object: second,
-                    image: b,
-                    entry: b_entry,
-                },
-            ],
-            reservation.pool,
-        ))
+        Ok(PreparedImages {
+            reservation, specs, digests: members.map(|m| *m.image.artifact().digest()),
+            objects: [first, second], entries: [a_entry, b_entry], split: lengths[0],
+        })
     }
 }

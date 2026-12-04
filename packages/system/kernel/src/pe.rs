@@ -520,7 +520,7 @@ impl<'a> PeImage<'a> {
             characteristics: u32::from_le_bytes(record[36..40].try_into().unwrap()),
         })
     }
-    pub(crate) fn has_file_backed_rx_entry(&self) -> Result<bool, PeError> {
+    pub fn has_file_backed_rx_entry(&self) -> Result<bool, PeError> {
         for index in 0..self.section_count() {
             let section = self.section(index)?;
             let raw = self.sections.get(index).ok_or(PeError::InvalidSection)?;

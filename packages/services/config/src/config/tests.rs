@@ -273,6 +273,18 @@ mod tests {
         accepted_volume: Option<[u8; 16]>,
         accepted_root_generation: u64,
     ) -> ([u8; 512], usize) {
+        hosted_handoff_with_override(
+            accepted_epoch, accepted_volume, accepted_root_generation,
+            Some(BootIsolationOverride::TotalMicrovmOnce),
+        )
+    }
+
+    pub(crate) fn hosted_handoff_with_override(
+        accepted_epoch: u64,
+        accepted_volume: Option<[u8; 16]>,
+        accepted_root_generation: u64,
+        isolation_override: Option<BootIsolationOverride>,
+    ) -> ([u8; 512], usize) {
         let framebuffer = mrml_kernel::FramebufferInfo::new(
             0xa0000,
             0x1000,
@@ -330,7 +342,7 @@ mod tests {
                 &regions,
                 recovery,
                 installed,
-                Some(BootIsolationOverride::TotalMicrovmOnce),
+                isolation_override,
                 &mut bytes,
             )
         } else {
@@ -346,7 +358,7 @@ mod tests {
                 framebuffer,
                 &regions,
                 recovery,
-                Some(BootIsolationOverride::TotalMicrovmOnce),
+                isolation_override,
                 &mut bytes,
             )
         }

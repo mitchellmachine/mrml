@@ -85,6 +85,15 @@ impl<'out> InstalledServiceImages<'out> {
         Ok(result)
     }
 
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    pub(super) fn selected_digests<const N: usize>(
+        &self,
+        installed: &RecoveredInstalledTotalAdmission<N>,
+        roles: [(ObjectId, &str); 2],
+    ) -> Result<[[u8; 64]; 2], ServicePairError> {
+        Ok(self.order(installed, roles)?.map(|i| *self.images[i].artifact().digest()))
+    }
+
     #[cfg(any(test, target_os = "windows", target_os = "linux"))]
     pub(crate) fn in_release_order<const N: usize>(
         mut self,
