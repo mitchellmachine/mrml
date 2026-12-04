@@ -66,6 +66,11 @@ An explicit `RUSTFLAGS` override used for the Wine stack size must repeat the
 stage-zero cfg because Cargo overrides target rustflags rather than merging
 them.
 
+For `x86_64-pc-windows-gnullvm`, the MRML frontend passes
+`--no-insert-timestamp` to the pinned GNU-flavor LLD. This sets the COFF header
+and PE debug-directory timestamps to zero at link time so unsigned PE files
+can be compared byte-for-byte across builds.
+
 Native artifacts are isolated under `target/mrml-native/`. This deliberately
 does not use `target/mrml/`, because Cargo's Unix stage-zero executable occupies
 the path `target/mrml`; sharing that name makes a clean Linux bootstrap unable
