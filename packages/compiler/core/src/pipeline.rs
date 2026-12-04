@@ -65,6 +65,34 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         self.module.resolves_external_core()
     }
 
+    fn resolve_derived_enum_clone(&self, receiver: &str) -> Option<(crate::IntegerType, u128)> {
+        use crate::parser::EnumVariantForm;
+        use crate::semantics::{ResolvedSourceType, enum_variant_operand, resolve_module_type_name};
+
+        let (name, variant, EnumVariantForm::Unit) = enum_variant_operand(receiver)? else {
+            return None;
+        };
+        let ResolvedSourceType::Enum(declaration) = resolve_module_type_name(self.module, name).ok()?
+        else {
+            return None;
+        };
+        // This subset has no trait method lookup for a competing in-scope clone.
+        if !declaration.derived_clone
+            || self.module.items().iter().flatten().any(|item| {
+                matches!(item, Item::Trait(trait_declaration)
+                    if trait_declaration.methods().iter().flatten().any(|method| method.name == "clone" && method.receiver.is_some()))
+            })
+        {
+            return None;
+        }
+        let (representation, discriminant, EnumVariantForm::Unit) =
+            declaration.variant_discriminant(variant)?
+        else {
+            return None;
+        };
+        Some((representation, discriminant))
+    }
+
     fn resolves_bool(&self, name: &str) -> bool {
         self.module
             .value_name(name)
@@ -343,6 +371,25 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::DeriveRequiresDataDeclaration) => {
                 "derive attributes require a struct or enum in this compiler"
             }
+            CompileErrorKind::Parse(ParseErrorKind::DeriveCloneRequiresFieldlessEnum) => {
+                "Clone derive currently requires an enum with only unit variants"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateCloneImplementation) => {
+                "conflicting implementations of the built-in Clone trait"
+            }
+            CompileErrorKind::Codegen(CodegenErrorKind::UnsupportedDerivedClone)
+            | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::UnsupportedDerivedClone,
+            )) => {
+                "derived enum clone requires a unit variant with #[derive(Clone)] and an integer cast"
+            }
+            CompileErrorKind::Codegen(CodegenErrorKind::NonConstDerivedClone)
+            | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::NonConstDerivedClone,
+            ))
+            | CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::NonConstDerivedClone,
+            )) => "cannot call a derived Clone method in a constant expression",
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedDeriveExpansion) => {
                 "derive expansion requires the pinned Rust compiler"
             }
@@ -1254,6 +1301,47 @@ mod tests {
             format,
             TargetLayout::X86_64,
         )
+    }
+
+    #[test]
+    fn derived_unit_enum_clone_cast_lowers_in_runtime_functions() {
+        let source = concat!(
+            "#[cfg_attr(all(), derive(Clone))] #[repr(i8)] enum Signal { Down = -2, Up = 3 } ",
+            "type Alias = Signal; #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "{ ((Alias::Down).clone() as i32 + 44) + (self::Signal::Up.clone() as i32 - 3) }",
+        );
+        for format in [ObjectFormat::Elf64, ObjectFormat::Coff] {
+            compile(source, "answer", format).unwrap();
+        }
+        let local = concat!(
+            "#[derive(Clone)] #[repr(u8)] enum Signal { Up = 42 } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "{ let value = Signal::Up.clone() as i32; value }",
+        );
+        compile(local, "answer", ObjectFormat::Elf64).unwrap();
+    }
+
+    #[test]
+    fn derived_enum_clone_requires_supported_runtime_use() {
+        let missing = concat!(
+            "enum Signal { Up } #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ",
+            "{ Signal::Up.clone() as i32 }",
+        );
+        assert_eq!(
+            compile(missing, "answer", ObjectFormat::Elf64).unwrap_err().kind,
+            CompileErrorKind::Codegen(CodegenErrorKind::UnsupportedDerivedClone)
+        );
+
+        let constant = concat!(
+            "#[derive(Clone)] enum Signal { Up } const TAG: i32 = Signal::Up.clone() as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { TAG }",
+        );
+        assert_eq!(
+            compile(constant, "answer", ObjectFormat::Elf64).unwrap_err().kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::NonConstDerivedClone,
+            ))
+        );
     }
 
     #[test]
