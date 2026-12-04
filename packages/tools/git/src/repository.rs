@@ -513,15 +513,18 @@ impl Repository {
 
     /// Inspect the common object store even when HEAD belongs to a linked worktree.
     pub fn is_shallow_at(start: &str) -> Result<bool, RepositoryError> {
-        let repo = Self::discover_layout(start, true)?;
-        for entry in read_directory(&repo.git_dir)? {
+        Self::discover_layout(start, true)?.is_shallow()
+    }
+
+    fn is_shallow(&self) -> Result<bool, RepositoryError> {
+        for entry in read_directory(&self.git_dir)? {
             if entry.name.eq_ignore_ascii_case("shallow") {
                 if entry.name != "shallow" || entry.is_directory || entry.is_symlink {
                     return Err(RepositoryError::UnsupportedLayout);
                 }
-                let bytes = read_open_file_bounded(File::open_regular(&join_path(&repo.git_dir, "shallow"))?, MAX_INDEX_BYTES)?;
+                let bytes = read_open_file_bounded(File::open_regular(&join_path(&self.git_dir, "shallow"))?, MAX_INDEX_BYTES)?;
                 let list = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
-                if list.lines().any(|line| ObjectId::parse_for(repo.object_format, line).is_none()) {
+                if list.lines().any(|line| ObjectId::parse_for(self.object_format, line).is_none()) {
                     return Err(RepositoryError::InvalidReference);
                 }
                 return Ok(true);
@@ -3443,6 +3446,17 @@ impl Repository {
         )))
     }
 
+    /// Read a committed regular blob, including from a registered linked checkout.
+    pub fn selected_blob_at(
+        start: &str,
+        revision: &str,
+        path: &str,
+    ) -> Result<Vector<u8>, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let id = repo.resolve_revision(revision)?;
+        repo.selected_blob(id, path)
+    }
+
     pub fn selected_blob(&self, commit: ObjectId, path: &str) -> Result<Vector<u8>, RepositoryError> {
         validate_worktree_path(path)?;
         if path.len() > 4096 || path.split('/').count() > MAX_DEPTH {
@@ -3474,6 +3488,20 @@ impl Repository {
             tree = entry.id;
         }
         Err(RepositoryError::UnsupportedFileType)
+    }
+
+    /// Count commits from a revision in the selected checkout, including a
+    /// registered linked checkout. A shallow repository has no complete count.
+    pub fn reachable_commit_count_at(
+        start: &str,
+        revision: &str,
+    ) -> Result<Option<usize>, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        if repo.is_shallow()? {
+            return Ok(None);
+        }
+        let id = repo.resolve_revision(revision)?;
+        repo.reachable_commit_count(id).map(Some)
     }
 
     pub fn reachable_commit_count(&self, start: ObjectId) -> Result<usize, RepositoryError> {

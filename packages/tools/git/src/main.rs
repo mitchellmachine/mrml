@@ -2051,12 +2051,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "rev-list" if tail.len() == 2 && tail[0] == "--count" => {
             checked_positionals(&tail[1..])?;
-            if Repository::is_shallow_at(repository.unwrap_or(".")).map_err(|e| anyhow!("{}", e))? {
-                return Err(anyhow!("count requires complete history"));
-            }
-            let repo = native_repository(repository)?;
-            let id = repo.resolve_revision(&tail[1]).map_err(|e| anyhow!("{}", e))?;
-            let count = repo.reachable_commit_count(id).map_err(|e| anyhow!("{}", e))?;
+            let count = Repository::reachable_commit_count_at(repository.unwrap_or("."), &tail[1])
+                .map_err(|e| anyhow!("{}", e))?
+                .ok_or_else(|| anyhow!("count requires complete history"))?;
             println!("{count}");
             Ok(())
         }
@@ -2066,9 +2063,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
             if revision.is_empty() {
                 return Err(anyhow!("expected explicit commit revision"));
             }
-            let repo = native_repository(repository)?;
-            let id = repo.resolve_revision(revision).map_err(|e| anyhow!("{}", e))?;
-            let bytes = repo.selected_blob(id, path).map_err(|e| anyhow!("{}", e))?;
+            let bytes = Repository::selected_blob_at(repository.unwrap_or("."), revision, path)
+                .map_err(|e| anyhow!("{}", e))?;
             if !mrml_runtime::write_stdout_bytes(&bytes) {
                 return Err(anyhow!("show output incomplete"));
             }
@@ -2949,9 +2945,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
             println!("{}", path);
             Ok(())
         }
-        "rev-parse" if tail.len() == 2 && tail[0] == "--verify" => {
-            checked_positionals(&tail[1..])?;
-            let id = Repository::verified_revision_at(repository.unwrap_or("."), &tail[1])
+        "rev-parse" if matches!(tail, [head] if head == "HEAD")
+            || matches!(tail, [flag, _] if flag == "--verify") =>
+        {
+            let revision = &tail[tail.len() - 1..];
+            checked_positionals(revision)?;
+            let id = Repository::verified_revision_at(repository.unwrap_or("."), &revision[0])
                 .map_err(|error| anyhow!("{}", error))?;
             println!("{}", id);
             Ok(())
