@@ -138,7 +138,7 @@ mod tests {
     fn pem(label: &str, data: &str) -> String {
         format!("-----BEGIN {label}-----\n{data}\n-----END {label}-----\n")
     }
-    fn document() -> (String, String) {
+    pub(super) fn document() -> (String, String) {
         let prefix = format!(
             "dir-key-certificate-version 3\nfingerprint {}\ndir-signing-key\n{}dir-key-expires 2027-01-01 00:00:00\ndir-key-published 2026-01-01 00:00:00\ndir-identity-key\n{}dir-key-crosscert\n{}dir-key-certification\n",
             "A".repeat(40),
@@ -190,3 +190,33 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+// Canonical UTC strings have chronological byte ordering after calendar checks.
+pub(super) fn utc(s: &str) -> Option<&str> {
+    timestamp(s)?;
+    let year: u32 = s[..4].parse().ok()?;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match &s[5..7] {
+        "02" => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        "04" | "06" | "09" | "11" => 30,
+        "01" | "03" | "05" | "07" | "08" | "10" | "12" => 31,
+        _ => return None,
+    };
+    let day = s[8..10].parse::<u8>().ok()?;
+    (year > 0
+        && (1..=days).contains(&day)
+        && &s[11..13] < "24"
+        && &s[14..16] < "60"
+        && &s[17..19] < "60")
+        .then_some(s)
+}
+
+#[cfg(test)]
+mod key_pin;

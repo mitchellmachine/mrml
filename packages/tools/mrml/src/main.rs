@@ -158,6 +158,7 @@ struct RustExtern {
     targets: Vec<String>,
     feature: Option<String>,
     provider_profile: String,
+    test_provider_profile: Option<String>,
     provider_profiles: BTreeMap<String, String>,
     test_only: bool,
 }
@@ -2669,6 +2670,15 @@ fn v2_declarations(
         {
             encoded.push_str("!test");
         }
+        if let Some(profile) = dependency.optional_string("test_provider_profile")
+            .map_err(|error| manifest_error(file, error))?
+        {
+            if !rust_identifier(profile) || encoded.ends_with("!test") {
+                return Err(format!("InvalidTestProviderProfile {{ profile: {profile} }}"));
+            }
+            encoded.push_str("!root=");
+            encoded.push_str(profile);
+        }
         externs.push(encoded);
     }
     declarations.push(vec![
@@ -4038,6 +4048,11 @@ fn parse_rust_externs(value: &str) -> Result<Vec<RustExtern>, String> {
             .strip_suffix("!test")
             .map(|body| (body, true))
             .unwrap_or((declaration, false));
+        let (declaration_body, test_provider_profile) = match declaration_body.split_once("!root=") {
+            Some((edge, profile)) if !test_only && rust_identifier(profile) => (edge, Some(profile.to_owned())),
+            Some(_) => return Err(format!("InvalidTestProviderProfile {{ declaration: {declaration} }}")),
+            None => (declaration_body, None),
+        };
         let (binding, target_and_feature) = declaration_body
             .split_once('@')
             .ok_or_else(|| format!("RustExternSyntaxError {{ declaration: {declaration} }}"))?;
@@ -4100,6 +4115,7 @@ fn parse_rust_externs(value: &str) -> Result<Vec<RustExtern>, String> {
             targets,
             feature,
             provider_profile,
+            test_provider_profile,
             provider_profiles: BTreeMap::new(),
             test_only,
         });
@@ -4874,6 +4890,17 @@ fn compile_rust_component(
                 component.id, dependency.id
             ));
         }
+        let root_test = test && component.class == "TEST";
+        let mut profile = rust_extern_provider_profile(external, feature_profile);
+        if root_test && let Some(selected) = external.test_provider_profile.as_deref() {
+            if !dependency_action.feature_profiles.iter().any(|p| {
+                p.name == selected && p.targets.iter().any(|t| t == target)
+                    && p.direct_test_consumer.as_deref() == Some(component.id.as_str())
+            }) {
+                return Err(format!("RestrictedProviderProfile {{ provider: {}, profile: {selected} }}", dependency.id));
+            }
+            profile = selected;
+        }
         let provider = compile_rust_component(
             workspace,
             dependency,
@@ -4881,8 +4908,8 @@ fn compile_rust_component(
                 test: false,
                 ..*mode
             },
-            rust_extern_provider_profile(external, feature_profile),
-            (test && component.class == "TEST" && external.test_only)
+            profile,
+            (root_test && (external.test_only || external.test_provider_profile.is_some()))
                 .then_some(component.id.as_str()),
             built,
         )?;
@@ -6226,9 +6253,10 @@ mod tests {
             crate_name: "fixture_alias".into(),
             targets: vec![host.into()],
             feature: None,
-            provider_profile: "sample".into(),
+            provider_profile: "default".into(),
+            test_provider_profile: Some("sample".into()),
             provider_profiles: BTreeMap::new(),
-            test_only: true,
+            test_only: false,
         });
         consumer.rust_action = Some(harness);
         action.feature_profiles.push(RustFeatureProfile {
@@ -6248,10 +6276,10 @@ mod tests {
         fs::create_dir(&ws.root).unwrap();
         fs::write(
             ws.root.join("provider.rs"),
-            r#"#[cfg(feature="sample")] pub fn sample() -> u8 { 73 }"#,
+            r#"pub fn ordinary() {} #[cfg(feature="sample")] pub fn sample() -> u8 { 73 }"#,
         )
         .unwrap();
-        fs::write(ws.root.join("consumer.rs"), "pub fn ordinary() {}").unwrap();
+        fs::write(ws.root.join("consumer.rs"), "pub fn ordinary() { fixture_alias::ordinary(); }").unwrap();
         fs::write(
             ws.root.join("declared.rs"),
             "#[test] fn calls_provider() { assert_eq!(fixture_alias::sample(), 73); }",
@@ -6272,6 +6300,7 @@ mod tests {
         let restricted = out.join("libfixture_provider__sample.rlib");
         run_rust_action(&ws, root, request).unwrap();
         assert!(out.join("libfixture_consumer.rlib").is_file());
+        assert!(out.join("libfixture_provider.rlib").is_file());
         assert!(!restricted.exists());
         run_rust_action(
             &ws,
@@ -6311,6 +6340,7 @@ mod tests {
             targets: vec!["WINDOWS".into()],
             feature: None,
             provider_profile: profile.into(),
+            test_provider_profile: None,
             provider_profiles: BTreeMap::new(),
             test_only,
         };
