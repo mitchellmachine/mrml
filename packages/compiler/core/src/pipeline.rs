@@ -1,8 +1,10 @@
 mod closed_enum;
+mod closed_record;
 
 use crate::semantics::{evaluate_scalar_const_function, resolve_module_scalar_type_name};
 use crate::{
-    CodegenErrorKind, CodegenOptions, ConstantResolver, ConstantTable, ExternalUnitEnum, Item,
+    CodegenErrorKind, CodegenOptions, ConstantResolver, ConstantTable, ExternalBoolRecord,
+    ExternalUnitEnum, Item,
     Module, ObjectError, ObjectFile, ParseErrorKind, Parser, SemanticErrorKind, SourceTraitDeclarationError,
     SourceTraitDeclarationTable, SourceTraitImplementationError, SourceTraitImplementationTable,
     SourceTraitObligationError, Span, TargetLayout, X86_64Abi, X86_64PcRelativeRelocation,
@@ -340,7 +342,19 @@ impl CompileError {
                 "public re-exports currently require at least one supported public binding"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
-                "expected a local alias, a supported unit enum variant, or a supported `core` import"
+                "expected a local alias, a supported unit enum variant, an explicitly supplied external type, or a supported `core` import"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedExternalRecordDeclaration) => {
+                "expected a standalone public Copy struct with one public bool field and its inherent constants"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExternalRecordTargetMismatch) => {
+                "external struct declaration was checked for a different target"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyExternalEnumInputs) => {
+                "too many explicitly supplied external enum declarations"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateExternalTypeInput) => {
+                "two external type inputs declare the same crate and type name"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedExternCrate) => {
                 "external crate loading requires the pinned Rust compiler"
@@ -470,6 +484,21 @@ impl CompileError {
             }
             CompileErrorKind::Parse(ParseErrorKind::TooManyStructFields) => {
                 "struct declaration exceeds the supported field count"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedInherentRecordImpl) => {
+                "this inherent impl supports only constants of the form `const NAME: Self = Self { field: true };`"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedInherentRecordOwner) => {
+                "the inherent constants must belong to a local named struct"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedInherentRecordField) => {
+                "initialize the struct's single named bool field"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateInherentConstant) => {
+                "an inherent constant with this name is already declared on this struct"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyInherentConstants) => {
+                "this impl exceeds the supported number of inherent constants"
             }
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
@@ -968,6 +997,21 @@ impl CompileError {
             CompileErrorKind::Codegen(CodegenErrorKind::Expression(
                 crate::ExpressionErrorKind::UnsupportedClosedEnumMatchArm,
             )) => "match arm must be a nested closed match or an in-range integer literal of the return type",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::UnknownInherentConstant,
+            )) => "this struct has no visible supported inherent constant with that name",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::MismatchedClosedRecord,
+            )) => "the inherent constant's struct type must match the local annotation",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::UnknownClosedRecordField,
+            )) => "the struct has no field with this name",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::UnsupportedClosedRecordCondition,
+            )) => "the condition must use bool literals or known bool fields with Boolean operators",
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::UnsupportedClosedRecordBranch,
+            )) => "each branch must be an in-range integer literal of the return type",
             CompileErrorKind::Codegen(_) => "machine-code generation failed",
             CompileErrorKind::Object(_) => "object emission failed",
         }
@@ -1112,7 +1156,7 @@ pub fn compile_source_function_with_symbol<
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(source, function_name, format, target, options, false, None)
+    >(source, function_name, format, target, options, false, None, HostedTypeImports::default())
 }
 
 /// Compiles a hosted source file with an independent bounded import table.
@@ -1138,7 +1182,7 @@ pub fn compile_hosted_source_function_with_symbol<
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(source, function_name, format, target, options, true, None)
+    >(source, function_name, format, target, options, true, None, HostedTypeImports::default())
 }
 
 /// Compiles a hosted source file with an explicitly supplied external enum layout.
@@ -1165,7 +1209,47 @@ pub fn compile_hosted_source_function_with_enum_import<
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(source, function_name, format, target, options, true, external_unit_enum)
+    >(
+        source, function_name, format, target, options, true, external_unit_enum,
+        HostedTypeImports::default(),
+    )
+}
+
+/// Maximum number of independently supplied external enum declarations.
+pub const MAX_HOSTED_EXTERNAL_ENUMS: usize = 8;
+
+/// Explicit standalone type inputs for hosted source compilation.
+#[derive(Clone, Copy, Default)]
+pub struct HostedTypeImports<'source> {
+    pub unit_enums: &'source [ExternalUnitEnum<'source>],
+    pub bool_record: Option<&'source ExternalBoolRecord<'source>>,
+}
+
+/// Compiles a hosted source file with scoped external declarations.
+pub fn compile_hosted_source_function_with_type_imports<
+    'source,
+    const MAX_OBJECT_BYTES: usize,
+    const MAX_CODE_BYTES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    source: &'source str,
+    function_name: &str,
+    format: ObjectFormat,
+    target: TargetLayout,
+    options: CodegenOptions,
+    imports: HostedTypeImports<'source>,
+) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
+    compile_source_function_with_import_storage::<
+        MAX_OBJECT_BYTES,
+        MAX_CODE_BYTES,
+        MAX_ITEMS,
+        MAX_PARAMETERS,
+        MAX_CONSTANTS,
+        MAX_EXPRESSION_NODES,
+    >(source, function_name, format, target, options, true, None, imports)
 }
 
 fn compile_source_function_with_import_storage<
@@ -1183,16 +1267,42 @@ fn compile_source_function_with_import_storage<
     target: TargetLayout,
     options: CodegenOptions,
     hosted_imports: bool,
-    external_unit_enum: Option<ExternalUnitEnum<'source>>,
+    legacy_enum: Option<ExternalUnitEnum<'source>>,
+    imports: HostedTypeImports<'source>,
 ) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
-    if external_unit_enum.is_some_and(|external| external.target != target) {
+    let enums = || legacy_enum.iter().chain(imports.unit_enums);
+    if imports.unit_enums.len() > MAX_HOSTED_EXTERNAL_ENUMS - usize::from(legacy_enum.is_some()) {
+        return Err(CompileError {
+            kind: CompileErrorKind::Parse(ParseErrorKind::TooManyExternalEnumInputs),
+            span: None,
+        });
+    }
+    if enums().any(|external| external.target != target) {
         return Err(CompileError {
             kind: CompileErrorKind::Parse(ParseErrorKind::ExternalEnumTargetMismatch),
             span: None,
         });
     }
+    if imports.bool_record.is_some_and(|external| external.target != target) {
+        return Err(CompileError {
+            kind: CompileErrorKind::Parse(ParseErrorKind::ExternalRecordTargetMismatch),
+            span: None,
+        });
+    }
+    if enums().enumerate().any(|(index, unit_enum)| {
+        let key = (unit_enum.crate_name, unit_enum.declaration.name);
+        enums().take(index).any(|earlier| key == (earlier.crate_name, earlier.declaration.name))
+            || imports.bool_record.is_some_and(|record| key == (record.crate_name, record.declaration.name))
+    }) {
+        return Err(CompileError {
+            kind: CompileErrorKind::Parse(ParseErrorKind::DuplicateExternalTypeInput),
+            span: None,
+        });
+    }
     let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
-    module.external_unit_enum = external_unit_enum;
+    module.external_unit_enum = legacy_enum;
+    module.additional_external_enums = imports.unit_enums;
+    module.external_bool_record = imports.bool_record;
     if hosted_imports {
         module.enable_hosted_import_storage();
     }
@@ -1275,7 +1385,9 @@ fn compile_source_function_with_import_storage<
                 &relocations[..count],
             ),
         }
-    } else if let Some(value) = closed_enum::fold(&module, function)? {
+    } else if let Some(value) = closed_enum::fold(&module, function)?
+        .map_or_else(|| closed_record::fold(&module, function), |value| Ok(Some(value)))?
+    {
         let code = crate::codegen::emit_x86_64_integer_return::<MAX_CODE_BYTES>(
             value, function.body_expression_span,
         ).map_err(|error| CompileError {
@@ -7165,5 +7277,55 @@ mod tests {
 
         let unconditional_loop = "fn spin(value: u64) -> u64 { loop {} } #[unsafe(no_mangle)] pub extern \"C\" fn answer(value: u64) -> u64 { spin(value) }";
         assert!(compile(unconditional_loop, "answer", ObjectFormat::Elf64).is_ok());
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn uniform_native_struct_queries_do_not_assume_field_order() {
+    const PREFIX: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ";
+
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let compile = |source: &str| {
+            compile_source_function::<1024, 256, 12, 4, 8, 32>(
+                source, "answer", format, TargetLayout::X86_64,
+            )
+        };
+        for (fields, result) in [
+            ("{ object: u16, section: u16 }", "42"),
+            ("{ object: Word, section: i16 }", "42"),
+            ("(u16, i16, u16);", "62"),
+            ("{ object: bool, section: u8 }", "21"),
+        ] {
+            let source = [
+                "type Word = u16; struct Id ", fields,
+                " const SIZE: usize = core::mem::size_of::<Id>();",
+                " const ALIGN: usize = core::mem::align_of::<Id>(); ",
+                PREFIX, "{ (SIZE * 10 + ALIGN) as i32 }",
+            ].concat();
+            let expected = [PREFIX, "{ ", result, " }"].concat();
+            assert_eq!(
+                compile(&source).unwrap().bytes(),
+                compile(&expected).unwrap().bytes(),
+                "{source}",
+            );
+        }
+
+        for (declaration, query, error) in [
+            (
+                "struct Id { object: u16, section: u16 } ",
+                "core::mem::offset_of!(Id, section)",
+                SemanticErrorKind::UnsupportedOffsetOfField,
+            ),
+            (
+                "struct Id { object: u8, section: u16 } ",
+                "core::mem::size_of::<Id>()",
+                SemanticErrorKind::UnsupportedSizeOfType,
+            ),
+        ] {
+            let source = [declaration, "const VALUE: usize = ", query, "; ", PREFIX, "{ 0 }"].concat();
+            assert_eq!(compile(&source).unwrap_err().kind, CompileErrorKind::Semantic(error));
+        }
     }
 }

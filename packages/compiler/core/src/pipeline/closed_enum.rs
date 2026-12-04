@@ -204,3 +204,65 @@ pub(super) fn check_object_format_closed_matches(declaration: &str) {
             .unwrap();
     }
 }
+
+
+#[cfg(test)]
+#[test]
+fn hosted_enum_imports_preserve_declaration_identity() {
+    use crate::{
+        CodegenOptions, ExternalUnitEnum, HostedTypeImports, MAX_HOSTED_EXTERNAL_ENUMS,
+        ObjectFormat, ParseErrorKind, TargetLayout, compile_hosted_source_function_with_type_imports,
+        compile_source_function,
+    };
+
+    const FIRST: &str = "#[derive(Clone, Copy)] pub enum Format { Text, Binary }";
+    const SECOND: &str = "#[derive(Clone, Copy)] pub enum Mode { Text, Binary }";
+    const SOURCE: &str = concat!(
+        "use library::{Format as F, Mode as M}; type Alias = F; ",
+        "enum Job { Write(Alias), Skip } ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ",
+        "let job = Job::Write(F::Binary); let mode = M::Text; ",
+        "match job { Job::Skip => 1, Job::Write(format) => ",
+        "match mode { M::Binary => 2, M::Text => ",
+        "match format { F::Text => 3, F::Binary => 42, }, }, } }",
+    );
+    let target = TargetLayout::X86_64;
+    let first = ExternalUnitEnum::parse("library", FIRST, target).unwrap();
+    let second = ExternalUnitEnum::parse("library", SECOND, target).unwrap();
+    for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+        let compile = |source: &str, unit_enums: &[ExternalUnitEnum<'_>]| {
+            compile_hosted_source_function_with_type_imports::<1024, 256, 12, 4, 8, 32>(
+                source, "answer", format, target, CodegenOptions::CHECKED,
+                HostedTypeImports { unit_enums, bool_record: None },
+            ).map(|(object, _)| object)
+        };
+        let expected = compile_source_function::<1024, 256, 12, 4, 8, 32>(
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+            "answer", format, target,
+        ).unwrap();
+        assert_eq!(compile(SOURCE, &[first, second]).unwrap().bytes(), expected.bytes());
+        assert_eq!(compile(SOURCE, &[second, first]).unwrap().bytes(), expected.bytes());
+        assert_eq!(
+            compile(&SOURCE.replace("M::Text =>", "F::Text =>"), &[first, second]).unwrap_err().kind,
+            CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                ExpressionErrorKind::InvalidClosedEnumPattern,
+            )),
+        );
+        assert_eq!(
+            compile(SOURCE, &[first, first]).unwrap_err().kind,
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateExternalTypeInput),
+        );
+        assert_eq!(
+            compile(SOURCE, &[first; MAX_HOSTED_EXTERNAL_ENUMS + 1]).unwrap_err().kind,
+            CompileErrorKind::Parse(ParseErrorKind::TooManyExternalEnumInputs),
+        );
+        let across_crates = SOURCE.replace(
+            "use library::{Format as F, Mode as M};",
+            "use {library::Format as F, other::Format as M};",
+        );
+        let same_name = ExternalUnitEnum::parse("other", FIRST, target).unwrap();
+        assert_eq!(
+            compile(&across_crates, &[first, same_name]).unwrap().bytes(), expected.bytes(),
+        );
+    }
+}

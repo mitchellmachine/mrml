@@ -494,9 +494,22 @@ can expose these names directly or through public aliases. The functions bind
 in the value namespace and take explicit type arguments. The `offset_of`
 macro binds in a separate macro namespace and retains its own visibility.
 Scalar module initializers can call all three imports by their local names
-or through `self::` and `crate::`. Hosted compilation can additionally import
-one enum layout from an explicit `--extern-enum CRATE=PATH` input. Other
-external imports produce a source error.
+or through `self::` and `crate::`. Hosted compilation can import up to eight
+enum declarations through repeated `--extern-enum CRATE=PATH` arguments and one public Copy struct from
+`--extern-record CRATE=PATH`. The record declaration has a single public
+Boolean field and an inherent implementation containing record constants.
+Both imports can appear in one group and retain their own crate and type
+identity. Other external imports produce a source error.
+
+An inherent implementation for a local one-field Boolean struct can declare
+constants of the form `const NAME: Self = Self { field: true };`. An
+exported no-parameter C function can read fields of immutable locals
+initialized from these constants, including public constants of a supplied
+external record. This path folds a Boolean conditional with integer literal
+branches after checking the condition and both result types.
+On hosted x86-64, size and alignment queries also support default Rust structs
+whose fields occupy equal-width primitive scalar slots. Field offsets for
+multi-field default Rust structs still require a supported representation.
 Boolean and integer constant initializers, const-helper bodies, and inline
 const blocks can read previously evaluated module constants through their
 aliases. Local bindings keep precedence. Initializers can also call

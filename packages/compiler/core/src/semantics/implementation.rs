@@ -426,7 +426,7 @@ pub fn analyze_constants<
                     | (u8::from(has_macro) * MACRO_NAMESPACE);
                 (alias.name, alias.name_span, namespaces)
             }
-            ModuleMember::Item(Item::TraitImplementation(_) | Item::UseAlias(_)) => continue,
+            ModuleMember::Item(Item::TraitImplementation(_) | Item::InherentRecordImpl(_) | Item::UseAlias(_)) => continue,
         };
         let hosted_index = item_index.checked_sub(MAX_ITEMS);
         if symbols[..item_index.min(MAX_ITEMS)]
@@ -457,6 +457,7 @@ pub fn analyze_constants<
                 // Trait checking validates aliases that resolve to trait object types.
                 if module.trait_object_alias_target(alias.target.text).is_none()
                     && module.external_unit_enum_variants(alias.target.text).is_none()
+                    && module.external_bool_record_declaration(alias.target.text).is_none()
                 {
                     resolve_layout_leaf(
                         module,
@@ -498,7 +499,7 @@ pub fn analyze_constants<
                 }
                 continue;
             }
-            Item::UseAlias(_) | Item::Trait(_) | Item::TraitImplementation(_) => continue,
+            Item::UseAlias(_) | Item::Trait(_) | Item::TraitImplementation(_) | Item::InherentRecordImpl(_) => continue,
         };
         if declared_count == MAX_CONSTANTS {
             return Err(SemanticError {
@@ -1282,6 +1283,10 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
     let mut path = crate::Lexer::new(fields);
     let mut total_offset = 0u128;
     loop {
+        // A size and alignment can be known even when field order is not supported.
+        if !declaration.c_repr && !declaration.repr_transparent && declaration.fields().len() > 1 {
+            return None;
+        }
         let member = path.next_token().ok()??;
         let index = if member.kind == crate::TokenKind::Integer {
             let index = member.tuple_field_index()?;
@@ -1491,9 +1496,9 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             alignment: declaration.minimum_alignment(),
         });
     }
-    // A sole field can use the C placement rule regardless of its representation.
-    if !declaration.c_repr && !declaration.repr_transparent && declaration.fields().len() != 1 {
-        return None;
+    // With uniform scalar slots, layout dimensions are independent of field order.
+    if !declaration.c_repr && !declaration.repr_transparent && declaration.fields().len() > 1 {
+        return uniform_native_scalar_struct_layout(module, declaration, target);
     }
     match states[index] {
         CLayoutState::Checking => return None,
@@ -1513,6 +1518,32 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     })?;
     states[index] = CLayoutState::Complete(layout);
     Some(layout)
+}
+
+fn uniform_native_scalar_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    declaration: &crate::StructDeclaration<'_>,
+    target: TargetLayout,
+) -> Option<CStructLayout> {
+    if declaration.repr_align.is_some() || declaration.repr_pack.is_some() {
+        return None;
+    }
+    let width = |name| match resolve_module_type_name(module, name).ok()? {
+        ResolvedSourceType::Scalar(ty) | ResolvedSourceType::Float(ty) => {
+            scalar_byte_size(ty, target.pointer_bits())
+        }
+        ResolvedSourceType::Character => Some(4),
+        _ => None,
+    };
+    let mut fields = declaration.fields().iter().flatten();
+    let alignment = width(fields.next()?.ty.text)?;
+    if !fields.all(|field| width(field.ty.text) == Some(alignment)) {
+        return None;
+    }
+    Some(CStructLayout {
+        size: alignment * declaration.fields().len() as u128,
+        alignment,
+    })
 }
 
 pub(crate) fn hosted_enum_payload_struct_layout<'source>(
