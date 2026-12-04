@@ -68,6 +68,14 @@ compile_name = "mrml-storage"
 package = "org.mrml.service.storage"
 scope = "compile"
 
+[[build_input]]
+fingerprint = "fnv1a64:bf43d2c8eac9d208"
+id = "external-command.recovery-peer-test.self"
+kind = "external-command"
+line = 86
+path = "packages/services/config/src/hosted_recovery_peer.rs"
+reason = "The Linux peer identity test runs its own executable with the exact connected_child test selected and only the fixture socket address in its environment."
+
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
 
