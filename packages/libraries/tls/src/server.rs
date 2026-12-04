@@ -797,6 +797,8 @@ impl QuicTlsServerHandshake {
 }
 
 pub struct TlsServerStream {
+    #[cfg(feature = "tor_exporter_fixture")]
+    exporter: crate::TorExporter,
     stream: TcpStream,
     read_keys: RecordKeys,
     write_keys: RecordKeys,
@@ -805,6 +807,11 @@ pub struct TlsServerStream {
     negotiated_protocol: Option<Text>,
 }
 impl TlsServerStream {
+    #[cfg(feature = "tor_exporter_fixture")]
+    pub fn tor_auth0003_binding(&self, cid: &[u8; 32]) -> Result<[u8; 32], TlsError> {
+        self.exporter.binding(cid)
+    }
+
     pub fn accept(stream: TcpStream, config: &TlsServerConfig) -> Result<Self, TlsError> {
         Self::accept_with_timeout(stream, config, 30_000)
     }
@@ -1011,6 +1018,8 @@ impl TlsServerStream {
             return Err(TlsError::AuthenticationFailed);
         }
         Ok(Self {
+            #[cfg(feature = "tor_exporter_fixture")]
+            exporter: crate::TorExporter::new(&schedule, &hash)?,
             stream,
             read_keys: RecordKeys::from_traffic_secret(
                 &schedule.application_traffic_secret(false, &hash),

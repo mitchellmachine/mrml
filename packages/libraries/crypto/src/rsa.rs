@@ -456,3 +456,24 @@ pub fn verify_directory_sha256(modulus: &[u8], signed_bytes: &[u8], signature: &
     expected[separator + 1..].copy_from_slice(&Sha256::digest(signed_bytes));
     recovered == expected
 }
+
+/// Restricted fixture operation for both v3 authority certificate signatures.
+#[cfg(feature = "tor_directory_fixture")]
+pub fn verify_authority_pair(
+    identity: &[u8; 256],
+    signing: &[u8; 256],
+    certificate_hash: &[u8; 20],
+    identity_hash: &[u8; 20],
+    certification: &[u8; 256],
+    cross: &[u8; 256],
+) -> bool {
+    fn valid(key: &[u8; 256], hash: &[u8; 20], signature: &[u8; 256]) -> bool {
+        let mut recovered = [0; 256];
+        let mut expected = [0xff; 256];
+        expected[..2].copy_from_slice(&[0, 1]);
+        expected[235] = 0;
+        expected[236..].copy_from_slice(hash);
+        modular_power(key, &[1, 0, 1], signature, &mut recovered).is_ok() && recovered == expected
+    }
+    valid(identity, certificate_hash, certification) && valid(signing, identity_hash, cross)
+}

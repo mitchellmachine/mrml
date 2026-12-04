@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 mod tor_certs;
 #[cfg(test)]
+mod tor_sha1;
+#[cfg(test)]
 mod tor_versions;
 use mrml_crypto::{Sha256, ed25519_verify};
 
@@ -146,6 +148,7 @@ mod tests {
         frame.extend(body);
         frame
     }
+    mod auth0003;
     mod session_join;
     fn first(hours: u32) -> Vec<u8> {
         cert(
