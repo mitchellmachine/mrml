@@ -1,0 +1,33 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.test.tor-protocol"
+kind = "test"
+name = "mrml-tor-protocol"
+profile = "test"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_tor_protocol"
+
+[rust]
+crate_name = "mrml_tor_protocol"
+crate_type = "lib"
+source = "packages/tests/tor-protocol/src/lib.rs"
+
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+scope = "compile"

@@ -1,0 +1,129 @@
+//! Offline link-version fixture. The local offer models 4 and 5 only.
+//! https://spec.torproject.org/tor-spec/cell-packet-format.html
+//! https://spec.torproject.org/tor-spec/negotiating-channels.html#negotiating-versions-with-versions-cells
+#![forbid(unsafe_code)]
+
+const VERSIONS: u8 = 7;
+const OFFER: [u8; 9] = [0, 0, VERSIONS, 0, 4, 0, 4, 0, 5];
+// Fixture resource policy: accept up to 32 peer versions.
+const MAX_BODY: usize = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Malformed,
+    OfferTooLarge,
+    NoCommonVersion,
+}
+
+/// The codec consumes exactly one complete cell per call.
+fn body(cell: &[u8], id_width: usize) -> Result<&[u8], Error> {
+    let header_len = id_width + 3;
+    let header = cell.get(..header_len).ok_or(Error::Malformed)?;
+    if header[..id_width].iter().any(|&byte| byte != 0) || header[id_width] != VERSIONS {
+        return Err(Error::Malformed);
+    }
+    let len = usize::from(u16::from_be_bytes([
+        header[id_width + 1],
+        header[id_width + 2],
+    ]));
+    if len > MAX_BODY {
+        return Err(Error::OfferTooLarge);
+    }
+    let payload = &cell[header_len..];
+    if len != payload.len() || len == 0 || len % 2 != 0 {
+        return Err(Error::Malformed);
+    }
+    Ok(payload)
+}
+
+pub const fn initial_offer() -> [u8; 9] {
+    OFFER
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Negotiated(u16);
+
+impl Negotiated {
+    pub fn from_initial(cell: &[u8]) -> Result<Self, Error> {
+        body(cell, 2)?
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .filter(|version| matches!(version, 4 | 5))
+            .max()
+            .map(Self)
+            .ok_or(Error::NoCommonVersion)
+    }
+
+    pub fn version(&self) -> u16 {
+        self.0
+    }
+
+    /// Both modeled versions use four-byte circuit IDs from here onward.
+    pub fn discard_later_versions(&self, cell: &[u8]) -> Result<(), Error> {
+        body(cell, 4).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_offer_and_maximum_intersection() {
+        assert_eq!(initial_offer(), [0, 0, 7, 0, 4, 0, 4, 0, 5]);
+        assert_eq!(
+            Negotiated::from_initial(&[0, 0, 7, 0, 8, 0, 5, 1, 4, 0, 4, 0, 5])
+                .unwrap()
+                .version(),
+            5
+        );
+        assert_eq!(
+            Negotiated::from_initial(&[0, 0, 7, 0, 2, 1, 4]),
+            Err(Error::NoCommonVersion)
+        );
+    }
+
+    #[test]
+    fn later_offer_uses_wide_header_and_preserves_selection() {
+        for version in [4, 5] {
+            let state = Negotiated::from_initial(&[0, 0, 7, 0, 2, 0, version]).unwrap();
+            assert_eq!(
+                state.discard_later_versions(&[0, 0, 0, 0, 7, 0, 2, 0, 9]),
+                Ok(())
+            );
+            assert_eq!(state.discard_later_versions(&OFFER), Err(Error::Malformed));
+            assert_eq!(state.version(), u16::from(version));
+        }
+    }
+
+    #[test]
+    fn frame_must_be_exact() {
+        for end in 0..OFFER.len() {
+            assert_eq!(
+                Negotiated::from_initial(&OFFER[..end]),
+                Err(Error::Malformed)
+            );
+        }
+        for frame in [
+            &[0, 1, 7, 0, 2, 0, 4][..],
+            &[0, 0, 8, 0, 2, 0, 4],
+            &[0, 0, 7, 0, 1, 4],
+            &[0, 0, 7, 0, 0],
+            &[0, 0, 7, 0, 2, 0, 4, 0],
+            &[0, 0, 0, 0, 7, 0, 2, 0, 4],
+        ] {
+            assert_eq!(Negotiated::from_initial(frame), Err(Error::Malformed));
+        }
+    }
+
+    #[test]
+    fn local_limit() {
+        let mut frame = [0; 69];
+        frame[..7].copy_from_slice(&[0, 0, 7, 0, 64, 0, 4]);
+        assert_eq!(Negotiated::from_initial(&frame).unwrap().version(), 4);
+        assert_eq!(
+            Negotiated::from_initial(&[0, 0, 7, 0, 66]),
+            Err(Error::OfferTooLarge)
+        );
+    }
+}

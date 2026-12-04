@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 309
+compile_edges = 310
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 253
+package_edges = 254
 system_release_edges = 3
 
 [[package]]
@@ -1099,6 +1099,19 @@ isolation_supported = ["native-process"]
 compile_dependencies = ["org.mrml.library.acme", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.library.tls", "org.mrml.service.certificate", "org.mrml.zim"]
 
 static_runtime = ["org.mrml.library.acme", "org.mrml.library.runtime", "org.mrml.library.tensor", "org.mrml.library.tls", "org.mrml.service.certificate", "org.mrml.zim"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.test.tor-protocol"
+path = "packages/tests/tor-protocol"
+isolation_default = "native-process"
+isolation_minimum = "native-process"
+isolation_maximum = "native-process"
+isolation_supported = ["native-process"]
+compile_dependencies = ["org.mrml.library.crypto"]
+
+static_runtime = ["org.mrml.library.crypto"]
 boot_bound = []
 system_release_bound = []
 
