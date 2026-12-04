@@ -27,6 +27,22 @@ struct Installer<'a, C> {
     backing: Box<Table>,
 }
 
+// The shared borrow keeps the installer and its ledger in custody while the
+// consumer inspects the selected member. Only the installer constructs this view.
+pub(crate) struct InstalledAlias<'a> {
+    projection: &'a MicrovmPeerPageProjection,
+    pub(crate) reservation: MemoryMappingId,
+    pub(crate) alias: &'a GuestMappingId,
+    pub(crate) task: TaskId,
+    pub(crate) root: PhysAddr,
+}
+
+impl InstalledAlias<'_> {
+    pub(crate) fn queue(&self) -> mrml_kernel::MicrovmPeerPageIdentity {
+        self.projection.identity()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Selector {
     root: PhysAddr,
@@ -170,23 +186,41 @@ impl<'a, C: StoppedCustody> Installer<'a, C> {
         Ok(())
     }
 
-    fn inspect(&self, i: usize, expected: Selector) -> Result<(), Refusal> {
+    fn installed_alias(&self, i: usize) -> Result<InstalledAlias<'_>, Refusal> {
+        let member = self.members.get(i).ok_or(Refusal::Selection)?;
+        let alias = member.installed.as_ref().ok_or(Refusal::Selection)?;
         self.check_reservation()?;
+        member.image.inspect(member.image.task)?;
         let (region, leaf) = self.mappings(i)?;
-        let member = &self.members[i];
-        member.image.inspect(expected.task)?;
-        if expected.root != member.image.tables.root()
-            || expected.reservation != self.reservation(i).0
-            || member.installed != Some(expected.alias)
-            || member.memory.region(expected.alias) != Ok(region)
-        {
+        if member.memory.region(*alias) != Ok(region) {
             return Err(Refusal::Selection);
         }
         member
             .image
             .tables
             .verify_mapped(leaf)
-            .map_err(|_| Refusal::Mapping)
+            .map_err(|_| Refusal::Mapping)?;
+        Ok(InstalledAlias {
+            projection: &self.projection,
+            reservation: self.reservation(i).0,
+            alias,
+            task: member.image.task,
+            root: member.image.tables.root(),
+        })
+    }
+
+    fn inspect(&self, i: usize, expected: Selector) -> Result<(), Refusal> {
+        let installed = self.installed_alias(i)?;
+        if expected.task != installed.task {
+            return Err(Refusal::Task);
+        }
+        if expected.root != installed.root
+            || expected.reservation != installed.reservation
+            || expected.alias != *installed.alias
+        {
+            return Err(Refusal::Selection);
+        }
+        Ok(())
     }
 
     fn withdraw(&mut self) -> Result<(), Refusal> {
@@ -223,6 +257,7 @@ pub(crate) fn check<C: StoppedCustody>(
     activation: ActivatedSystemRelease,
     regs: [StoppedRegistrationIds; 2],
     layouts: &[ImageLayout; 2],
+    inspect_pair: impl FnOnce(&[InstalledAlias<'_>; 2]),
 ) {
     let images = [0, 1]
         .map(|i| BlockedImage::prepare(custody, activation, i, regs[i], &layouts[i]).unwrap());
@@ -238,6 +273,7 @@ pub(crate) fn check<C: StoppedCustody>(
         pair.projection.first_mapping(),
         pair.projection.second_mapping(),
     ];
+    assert!(matches!(pair.installed_alias(0), Err(Refusal::Selection)));
     let (_, second) = pair.mappings(1).unwrap();
     let other = Mapping::new(
         second.virtual_start(),
@@ -256,6 +292,10 @@ pub(crate) fn check<C: StoppedCustody>(
         .unwrap();
     pair.members[1].image.tables.unmap_exact(other).unwrap();
     pair.install().unwrap();
+    inspect_pair(&[
+        pair.installed_alias(0).unwrap(),
+        pair.installed_alias(1).unwrap(),
+    ]);
     let selected = [0, 1].map(|i| Selector {
         task: tasks[i].0,
         root: tasks[i].1,
@@ -263,6 +303,10 @@ pub(crate) fn check<C: StoppedCustody>(
         alias: pair.members[i].installed.unwrap(),
     });
     for i in 0..2 {
+        let view = pair.installed_alias(i).unwrap();
+        assert_eq!(view.reservation, reservations[i]);
+        assert_eq!(*view.alias, selected[i].alias);
+        assert_eq!((view.task, view.root), tasks[i]);
         assert_eq!(pair.inspect(i, selected[i]), Ok(()));
         assert!(pair.inspect(i, selected[1 - i]).is_err());
         assert_eq!(
@@ -325,6 +369,7 @@ pub(crate) fn check<C: StoppedCustody>(
     }
     pair.withdraw().unwrap();
     for (i, old) in selected.into_iter().enumerate() {
+        assert!(matches!(pair.installed_alias(i), Err(Refusal::Selection)));
         assert!(pair.members[i].memory.region(old.alias).is_err());
         pair.members[i]
             .image

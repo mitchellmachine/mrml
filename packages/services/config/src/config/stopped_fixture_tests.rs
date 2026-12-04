@@ -587,7 +587,15 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
                             ParentPlacement::CheckAccounting => drop(guard),
                             ParentPlacement::InspectQueueAliases => {
                                 crate::stopped_local_outcome::image_pages::queue_alias::check(
-                                    &guard, selected, [a, b], layouts.as_ref().unwrap(),
+                                    &guard,
+                                    selected,
+                                    [a, b],
+                                    layouts.as_ref().unwrap(),
+                                    |[ping, pong]| {
+                                        assert_eq!(ping.queue(), pong.queue());
+                                        assert_ne!(ping.reservation, pong.reservation);
+                                        assert_ne!(ping.root, pong.root);
+                                    },
                                 );
                             }
                             ParentPlacement::InspectTaskPages => {
