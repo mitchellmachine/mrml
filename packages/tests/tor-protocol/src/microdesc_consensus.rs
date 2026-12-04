@@ -154,6 +154,8 @@ pub fn parse(input: &[u8]) -> Option<UntrustedConsensus<'_>> {
 
 #[cfg(test)]
 mod tests {
+    mod descriptor;
+    mod quorum;
     use super::*;
     fn fixture() -> (String, String) {
         let id = "A".repeat(40);
