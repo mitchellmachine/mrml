@@ -32,19 +32,7 @@ pub enum X86_64Abi {
     SystemV,
     Windows,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CodegenOptions {
-    pub overflow_checks: bool,
-}
-
-impl CodegenOptions {
-    pub const CHECKED: Self = Self {
-        overflow_checks: true,
-    };
-    pub const WRAPPING: Self = Self {
-        overflow_checks: false,
-    };
-}
+pub use options::CodegenOptions;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MachineCode<const MAX_BYTES: usize> {

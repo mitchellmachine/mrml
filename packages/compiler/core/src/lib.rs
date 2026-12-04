@@ -122,7 +122,8 @@ pub use parser::{
     MAX_SOURCE_TRAIT_ARGUMENTS, MAX_STRUCT_FIELDS, MAX_TRAIT_ASSOCIATED_TYPES,
     MAX_TRAIT_SUPERTRAITS, Module,
     NestedLoopBlock, NestedLoopControlTarget, NestedLoopUnconditionalControl, Parameter,
-    EnumDeclaration, EnumRepresentation, ExternalUnitEnum, ParseError, ParseErrorKind, Parser,
+    EnumDeclaration, EnumRepresentation, ExternalBoolRecord, ExternalUnitEnum, ParseError,
+    ParseErrorKind, Parser,
     StructDeclaration, StructField,
     TraitAssociatedTypeDeclaration,
     TraitAssociatedTypeImplementation, TraitDeclaration, TraitImplementation,
@@ -131,7 +132,8 @@ pub use parser::{
 };
 pub use pipeline::{
     CompileError, CompileErrorKind, ObjectFormat, compile_hosted_source_function_with_enum_import,
-    compile_hosted_source_function_with_symbol,
+    compile_hosted_source_function_with_symbol, compile_hosted_source_function_with_type_imports,
+    HostedTypeImports, MAX_HOSTED_EXTERNAL_ENUMS,
     compile_source_function, compile_source_function_with_options,
     compile_source_function_with_symbol,
 };

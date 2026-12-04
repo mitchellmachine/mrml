@@ -69,7 +69,7 @@ stack_bytes = 33554432
 fingerprint = "fnv1a64:6eacff8d147c08be"
 id = "included-file.imported-object-format-declaration"
 kind = "included-file"
-line = 4856
+line = 4968
 path = "packages/compiler/core/src/pipeline.rs"
 reason = "Exercise the published ObjectFormat declaration as the bounded external enum layout and closed-match input."
 
