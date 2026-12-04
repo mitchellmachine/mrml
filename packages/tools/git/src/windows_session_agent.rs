@@ -1139,3 +1139,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "../tests/windows/inherited_approval.rs"]
+mod inherited_approval;
