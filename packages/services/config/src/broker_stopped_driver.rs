@@ -12,6 +12,7 @@ const JOURNAL_READY: u8 = 4;
 
 // Constructible only after the owner's role- and PID-bound operation was consumed.
 pub(crate) struct RecoveryPermit(());
+pub(crate) struct FileReadPermit(RecoveryPermit);
 
 pub(crate) struct RecoveryDispatch {
     stream: VerifiedStream,
@@ -24,6 +25,7 @@ type Journal = super::super::super::BrokerJournal<UnixStream, UnixStream>;
 pub(crate) enum SelectedRecovery {
     Recover { journal: Journal, permit: RecoveryPermit },
     CheckRestored { journal: Journal },
+    ReadServiceFiles { journal: Journal, permit: FileReadPermit },
 }
 
 impl RecoveryDispatch {
@@ -31,10 +33,11 @@ impl RecoveryDispatch {
         if !selection.matches(self.operation) {
             return Err(invalid());
         }
-        let journal = self.stream.journal(selection.activation_binding)?;
+        let journal = self.stream.journal(self.operation.journal_binding())?;
         Ok(match self.operation {
             Operation::Recover => SelectedRecovery::Recover { journal, permit: self.permit },
             Operation::CheckRestored => SelectedRecovery::CheckRestored { journal },
+            Operation::ReadServiceFiles => SelectedRecovery::ReadServiceFiles { journal, permit: FileReadPermit(self.permit) },
         })
     }
 }
@@ -57,7 +60,9 @@ impl RecoverySelection {
             operation,
             activation_binding: BINDING,
             root_generation: crate::hosted_recovery_probe::ROOT_GENERATION,
-            authority_digest: AUTHORITY,
+            authority_digest: if operation == Operation::ReadServiceFiles {
+                super::super::super::operation::FILE_AUTHORITY
+            } else { AUTHORITY },
             config_digest: CONFIG,
         }
     }
@@ -163,7 +168,9 @@ fn recover_worker(propose: bool) {
         assert_eq!(operation, Operation::Recover);
     }
     assert_eq!(
-        fs::File::open("/var/lib/mrml-broker/journal.db").unwrap_err().kind(),
+        fs::File::open(if operation == Operation::ReadServiceFiles {
+            "/var/lib/mrml-broker/file-reads.db"
+        } else { "/var/lib/mrml-broker/journal.db" }).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied,
     );
     let mut pending = Some(RecoveryDispatch { stream, operation, permit: RecoveryPermit(()) });
@@ -178,7 +185,7 @@ fn recover_worker(propose: bool) {
         }),
     ).unwrap();
     assert!(selection.take_matching(&mut pending, |dispatch| dispatch.operation).is_none());
-    assert_eq!(recovered, operation == Operation::Recover);
+    assert_eq!(recovered, operation != Operation::CheckRestored);
 }
 
 fn protected(path: &Path) -> io::Result<fs::Metadata> {
@@ -317,6 +324,14 @@ fn recover_restart_and_reject_restored_volume() {
     exercise_recovery_fixture((), fixture_lock().unwrap(), |custody, accounts|
         run_pair(custody, accounts, Operation::Recover))
         .unwrap().1.unwrap();
+}
+
+#[test]
+#[ignore = "requires the dedicated file-read owner selection, volume and two isolated workers"]
+fn recover_and_borrow_approved_service_files() {
+    let lock = fixture_lock().unwrap();
+    let operation = Operation::ReadServiceFiles;
+    run_pair(lock, checked_fixture_accounts_for(operation), operation).unwrap().1.unwrap();
 }
 
 // The lock is acquired before spawning either worker. A refused owner can
@@ -475,11 +490,15 @@ fn exercise_recovery_fixture<C>(
 }
 
 fn checked_fixture_accounts() -> [(u32, u32); 2] {
+    checked_fixture_accounts_for(Operation::Recover)
+}
+
+fn checked_fixture_accounts_for(operation: Operation) -> [(u32, u32); 2] {
     let accounts = super::super::super::fixture_accounts(&fs::read_to_string("/etc/passwd").unwrap()).unwrap();
     let policy = Path::new("/var/lib/mrml-owner/owner-selection.txt");
     let md = protected(&policy).unwrap();
     assert!(md.is_file() && md.len() < 2048);
-    assert_eq!(mrml_crypto::Sha256::digest(&fs::read(policy).unwrap()), SELECTION);
+    assert_eq!(mrml_crypto::Sha256::digest(&fs::read(policy).unwrap()), operation.selection());
     let exe = env::current_exe().unwrap();
     let md = protected(&exe).unwrap();
     let running = fs::metadata("/proc/self/exe").unwrap();
