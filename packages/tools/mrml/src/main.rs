@@ -4695,9 +4695,7 @@ fn run_rust_action(
                 action,
                 test,
                 &test_build.externs,
-                test_target,
-                release,
-                sanitizer,
+                &test_mode,
             )?;
         }
         for binary in action
@@ -5047,11 +5045,15 @@ fn run_declared_test(
     action: &RustAction,
     test: &RustTest,
     externs: &[String],
-    target: &str,
-    release: bool,
-    sanitizer: Option<&str>,
+    mode: &RustCompileMode<'_>,
 ) -> Result<(), String> {
-    let compile_target = default_rust_target(target)?;
+    let RustCompileMode {
+        target,
+        compile_target,
+        release,
+        sanitizer,
+        ..
+    } = *mode;
     let output_dir = native_output_dir(workspace, target, compile_target, release)?;
     ensure_artifact_directory(&output_dir)?;
     let extension = rust_binary_extension(compile_target);
