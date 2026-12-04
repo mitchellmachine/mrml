@@ -1,5 +1,5 @@
 const MAX_INHERENT_RECORD_CONSTANTS: usize = 8;
-const MAX_EXTERNAL_RECORD_LIFETIMES: usize = 2;
+const MAX_EXTERNAL_RECORD_LIFETIMES: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct InherentRecordConstant<'source> {
@@ -178,6 +178,7 @@ impl<'source> Parser<'source> {
         &mut self,
         crate_name: &str,
         invalid: ParseErrorKind,
+        allow_default: bool,
     ) -> Result<StandaloneDerives, ParseError> {
         if flat_type_name(crate_name) != Some((crate_name, false)) || crate_name == "core" {
             return Err(self.error(invalid, None));
@@ -199,6 +200,7 @@ impl<'source> Parser<'source> {
                     Some("Debug") => 4,
                     Some("Eq") => 8,
                     Some("PartialEq") => 16,
+                    Some("Default") if allow_default => 32,
                     _ => return Err(self.error(invalid, derive)),
                 };
                 if derives & flag != 0 {
@@ -238,7 +240,7 @@ impl<'source> ExternalRecord<'source> {
     ) -> Result<Self, ParseError> {
         let mut parser = Parser::new(source).with_target_layout(target);
         let invalid = ParseErrorKind::UnsupportedExternalRecordDeclaration;
-        let derives = parser.standalone_derives(crate_name, invalid)?;
+        let derives = parser.standalone_derives(crate_name, invalid, true)?;
         let public = parser.visibility()? == Some(true);
         let keyword = parser.take()?;
         let keyword = keyword
