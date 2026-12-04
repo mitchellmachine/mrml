@@ -1557,6 +1557,15 @@ mod tests {
             &mut capabilities,
         )
         .unwrap();
+        let queue = crate::MicrovmInterfaceQueueIdentity::new([0x21; 32], 1, 2, 3, 4, 5).unwrap();
+        let pair = crate::MicrovmInterfaceQueuePair::bind(
+            queue, &projection, first_target, second_target, &capabilities,
+        ).unwrap();
+        let selected = (queue, projection.identity());
+        let targets = [ObjectId(0x801), ObjectId(0x802)];
+        assert_eq!(pair.check_reserved_targets(
+            selected, targets, &projection, &table, object_capability, &capabilities,
+        ), Ok(()));
         assert_eq!(projection.first_target(), ObjectId(0x801));
         assert_eq!(projection.second_target(), ObjectId(0x802));
         assert_eq!(projection.first_virtual_page(), 0x900);
@@ -1623,6 +1632,9 @@ mod tests {
             )
             .unwrap();
         assert_ne!(replacement_mapping, projection.first_mapping());
+        assert_eq!(pair.check_reserved_targets(
+            selected, targets, &projection, &table, object_capability, &capabilities,
+        ), Err(crate::MicrovmInterfaceQueueError::Authority(MemoryResourceError::InvalidMapping)));
         assert_eq!(
             projection.validate_live_reservations(
                 &table, first_target, second_target, object_capability, &capabilities,
@@ -1642,6 +1654,9 @@ mod tests {
             .insert(ObjectId(0x801), MICROVM_PEER_TARGET_RIGHTS)
             .unwrap();
         assert_ne!(first_target, replacement);
+        assert_eq!(pair.check_reserved_targets(
+            selected, targets, &projection, &table, object_capability, &capabilities,
+        ), Err(crate::MicrovmInterfaceQueueError::Authority(MemoryResourceError::Capability(CapabilityError::Invalid))));
         assert_eq!(
             projection.validate_targets(replacement, second_target, &capabilities),
             Err(MemoryResourceError::InvalidMapping)

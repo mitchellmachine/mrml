@@ -471,6 +471,8 @@ impl FixtureWorkloadReceiver for () {
 
 #[cfg(feature = "stopped-replacement-fixture")]
 enum ParentPlacement<R = ()> {
+    InspectTaskEntries,
+    InspectTaskPages,
     CheckAccounting,
     PrepareWorkloads { constructor: fn(CompletedStoppedWorkloads<'_>, bool) -> Result<(), ()>, refuse: bool },
     InspectPlan { refuse: bool },
@@ -515,7 +517,12 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
         let mut ccaps = CapabilitySpace::<1>::new();
         let mut cpu = CpuBudgetTable::<1, 2>::new(103).unwrap();
         let cp = cpu.create_root(CpuBudgetSpec::new(2, 1000, 1000, 1, 1).unwrap(), &mut ccaps).unwrap();
-        let mut staging = vec![0; 6 * 4096];
+        #[repr(align(4096))]
+        struct Staging([u8; 6 * 4096]);
+        let mut storage = std::boxed::Box::new(Staging([0; 6 * 4096]));
+        let mut staging = &mut storage.0[..];
+        let layouts = matches!(mode, ParentPlacement::InspectTaskPages)
+            .then(|| startup.fixture_image_layouts(roles).unwrap());
         let mut exchange = Some(mode);
         // Seven occupied pages leave room for the first supervisor only.
         let check_rollback = matches!(exchange, Some(ParentPlacement::CheckAccounting));
@@ -577,6 +584,16 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
                     } else {
                         match exchange.take().unwrap() {
                             ParentPlacement::CheckAccounting => drop(guard),
+                            ParentPlacement::InspectTaskPages => {
+                                crate::stopped_local_outcome::image_pages::check_pair(
+                                    &guard, selected, [a, b], layouts.as_ref().unwrap(),
+                                );
+                            }
+                            ParentPlacement::InspectTaskEntries => {
+                                crate::stopped_local_outcome::blocked_entry::check_signed_pair(
+                                    &guard, selected, [a, b],
+                                );
+                            }
                             ParentPlacement::PrepareWorkloads { constructor, refuse } => {
                                 let plan = guard.into_plan(selected, [a, b], charges).ok().unwrap();
                                 let result = plan.prepare_workloads(|input| constructor(input, refuse));
@@ -649,6 +666,27 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
         }
         assert!(exchange.is_none());
     });
+}
+
+#[test]
+#[ignore = "requires the pinned public stopped ping/pong fixture"]
+fn signed_pair_inspects_blocked_task_entries_without_activation() {
+    let dir = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+    exercise_fixture_parent::<()>(
+        &dir("MRML_STOPPED_PING_PONG_FIXTURE"),
+        &dir("MRML_STOPPED_SIGNED_BOOT"),
+        ParentPlacement::InspectTaskEntries,
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned public stopped ping/pong fixture"]
+fn signed_pair_checks_committed_blocked_image_pages() {
+    let dir = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+    exercise_fixture_parent::<()>(
+        &dir("MRML_STOPPED_PING_PONG_FIXTURE"), &dir("MRML_STOPPED_SIGNED_BOOT"),
+        ParentPlacement::InspectTaskPages,
+    );
 }
 
 /// Entry for the device-free, cross-crate KVM constructor test. The constructor
