@@ -3737,6 +3737,9 @@ pub enum ParseErrorKind {
     UnsupportedVisibilityScope,
     ExpectedVisibilityDelimiter,
     UnsupportedAttribute,
+    InvalidDeriveAttribute,
+    DeriveRequiresDataDeclaration,
+    UnsupportedDeriveExpansion,
     InvalidConfigurationPredicate,
     UnsupportedConfigurationPredicate,
     ConfigurationTargetRequired,
@@ -3892,9 +3895,15 @@ pub struct ParseError {
     pub span: Span,
 }
 
+struct DeriveAttribute<'source> {
+    name: Token<'source>,
+    error: Option<ParseErrorKind>,
+}
+
 #[derive(Default)]
 struct ItemAttributes<'source> {
     disabled: bool,
+    derive: Option<DeriveAttribute<'source>>,
     no_mangle: bool,
     naked: bool,
     export_abi: Option<FunctionAbi>,
@@ -6816,6 +6825,7 @@ impl<'source> Parser<'source> {
                 })?;
             }
             "repr" => self.item_representation(namespace, attributes)?,
+            "derive" => self.derive_attribute(namespace, attributes)?,
             _ => {
                 if !self.parse_optimization_hint(namespace, depth != 0)? {
                     return Ok(false);
@@ -6828,6 +6838,39 @@ impl<'source> Parser<'source> {
             }
         }
         Ok(true)
+    }
+
+    fn derive_attribute(
+        &mut self,
+        name: Token<'source>,
+        attributes: &mut ItemAttributes<'source>,
+    ) -> Result<(), ParseError> {
+        let error = if let Some(open) = self.take_text("(")? {
+            if self.take_text(")")?.is_none() {
+                self.delimited_group(open)?;
+                Some(ParseErrorKind::UnsupportedDeriveExpansion)
+            } else {
+                None
+            }
+        } else {
+            let invalid = ParseErrorKind::InvalidDeriveAttribute;
+            self.skip_attribute_input(
+                &[TokenKind::Comma, TokenKind::CloseParen, TokenKind::CloseBracket],
+                invalid,
+            )?;
+            Some(invalid)
+        };
+
+        // Configuration can remove an item regardless of the order of its
+        // attributes. Keep its first derive error until the cfg state is known.
+        if attributes
+            .derive
+            .as_ref()
+            .is_none_or(|previous| previous.error.is_none() && error.is_some())
+        {
+            attributes.derive = Some(DeriveAttribute { name, error });
+        }
+        Ok(())
     }
 
     fn conditional_attributes(
@@ -6851,7 +6894,7 @@ impl<'source> Parser<'source> {
             if active {
                 apply(self, namespace)?;
             } else {
-                self.skip_inactive_attribute_input()?;
+                self.skip_attribute_input(&[TokenKind::Comma, TokenKind::CloseParen], invalid)?;
             }
             if self.take_text(",")?.is_none() {
                 self.expect_kind(TokenKind::CloseParen, invalid)?;
@@ -6861,8 +6904,11 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
-    fn skip_inactive_attribute_input(&mut self) -> Result<(), ParseError> {
-        let invalid = ParseErrorKind::InvalidConditionalAttribute;
+    fn skip_attribute_input(
+        &mut self,
+        terminators: &[TokenKind],
+        invalid: ParseErrorKind,
+    ) -> Result<(), ParseError> {
         while self.take_text("::")?.is_some() {
             let token = self.take()?;
             if token.and_then(Token::identifier).is_none() {
@@ -6870,7 +6916,7 @@ impl<'source> Parser<'source> {
             }
         }
         if self.take_text("=")?.is_some() {
-            self.initializer_until(&[TokenKind::Comma, TokenKind::CloseParen], invalid)?;
+            self.initializer_until(terminators, invalid)?;
         } else if let Some(open) = self.peek()?.filter(|token| {
             matches!(
                 token.kind,
@@ -9708,6 +9754,17 @@ impl<'source> Parser<'source> {
             // Only unqualified pub satisfies the public export checks.
             let public = visibility.unwrap_or(false);
             let keyword = self.take()?;
+            if enabled && let Some(derive) = &item_attributes.derive {
+                if let Some(error) = derive.error {
+                    return Err(self.error(error, Some(derive.name)));
+                }
+                if !keyword.is_some_and(|token| matches!(token.text, "struct" | "enum")) {
+                    return Err(self.error(
+                        ParseErrorKind::DeriveRequiresDataDeclaration,
+                        Some(derive.name),
+                    ));
+                }
+            }
             if enabled
                 && module.item_count == MAX_ITEMS
                 && !keyword.is_some_and(|token| token.text == "use")

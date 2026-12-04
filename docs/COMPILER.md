@@ -635,9 +635,11 @@ The same guards select parameters of supported free functions, including
 const helpers, and non-receiver parameters of checked trait methods.
 Selected parameters determine arity and argument order.
 Item-level `#[cfg_attr(...)]` uses the same predicates to apply supported
-`cfg`, `repr`, `inline`, and `cold` attributes. Lists can be nested and
-accept trailing commas. Inactive attributes are read as delimited source
-without applying them. Selected attributes follow the ordinary item checks.
+`cfg`, `repr`, `inline`, `cold`, and empty `derive` attributes. Lists can be
+nested and accept trailing commas. Inactive attributes are read as delimited
+source without applying them. Selected structs and enums accept `#[derive()]`.
+A disabled item discards its derives regardless of attribute order. Active
+derive expansion requires the pinned Rust compiler.
 
 For supported C ABI functions, `#[unsafe(export_name = "answer_symbol")]`
 sets the emitted PE/COFF or ELF symbol. The public frontend's `--function`
