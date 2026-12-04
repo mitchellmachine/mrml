@@ -78,14 +78,12 @@ impl<'a> ReservedServiceGuest<'a> {
 }
 
 /// A fully spent native image reservation. It exposes no further allocation phase.
-#[cfg(all(test, feature = "stopped-replacement-fixture"))]
 pub struct StoppedServiceImage<'a> {
     ram: mrml_kernel::ActiveMicrovmGuestRam,
     image: ReservedServiceImage<'a>,
     vcpu: VcpuReservationId,
 }
 
-#[cfg(all(test, feature = "stopped-replacement-fixture"))]
 impl StoppedServiceImage<'_> {
     pub const fn ram(&self) -> MemoryObjectId {
         self.ram.object()
@@ -99,6 +97,23 @@ impl StoppedServiceImage<'_> {
     pub const fn vcpu(&self) -> VcpuReservationId {
         self.vcpu
     }
+}
+
+/// One constructor input borrowed from the checked, still-live pair. Only the
+/// fixture owner can issue it. Supervisor slots and their RAM stay with that owner.
+pub struct CompletedStoppedWorkloads<'a> {
+    members: &'a [StoppedServiceImage<'a>; 2],
+    slot_zero: [core::ops::Range<u64>; 2],
+}
+
+impl<'a> CompletedStoppedWorkloads<'a> {
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    pub(crate) fn new(members: &'a [StoppedServiceImage<'a>; 2], slot_zero: [core::ops::Range<u64>; 2]) -> Self {
+        Self { members, slot_zero }
+    }
+
+    pub fn members(&self) -> &[StoppedServiceImage<'_>; 2] { self.members }
+    pub fn slot_zero(&self) -> &[core::ops::Range<u64>; 2] { &self.slot_zero }
 }
 
 /// A complete one-use budget for native construction. Its private constructor

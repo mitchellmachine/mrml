@@ -460,6 +460,7 @@ fn check_signed_supervisor_pair(
 #[cfg(feature = "stopped-replacement-fixture")]
 enum ParentPlacement {
     CheckAccounting,
+    PrepareWorkloads { constructor: fn(CompletedStoppedWorkloads<'_>, bool) -> Result<(), ()>, refuse: bool },
     InspectPlan { refuse: bool },
     #[cfg(target_os = "linux")]
     Exchange(hosted_recovery_probe::broker_fixture::linux::driver::stopped::FixturePlacementOwner),
@@ -560,6 +561,19 @@ fn exercise_fixture_parent(service: &std::path::Path, boot: &std::path::Path, mo
                     } else {
                         match exchange.take().unwrap() {
                             ParentPlacement::CheckAccounting => drop(guard),
+                            ParentPlacement::PrepareWorkloads { constructor, refuse } => {
+                                let plan = guard.into_plan(selected, [a, b], charges).ok().unwrap();
+                                let result = plan.prepare_workloads(|input| constructor(input, refuse));
+                                match result {
+                                    Ok(()) => assert!(!refuse),
+                                    Err(held) => {
+                                        assert!(refuse);
+                                        assert_eq!(held.lease().registrations(), [a, b]);
+                                        assert_eq!(held.lease().charges(), charges);
+                                        held.withdraw();
+                                    }
+                                }
+                            }
                             ParentPlacement::InspectPlan { refuse } => {
                                 // A local selection mismatch can return the unspent owner
                                 // because neither member has left its original custody.
@@ -615,6 +629,17 @@ fn exercise_fixture_parent(service: &std::path::Path, boot: &std::path::Path, mo
         }
         assert!(exchange.is_none());
     });
+}
+
+/// Entry for the device-free, cross-crate KVM constructor test. The constructor
+/// receives only the one-use checked borrow. Each pass verifies complete cleanup.
+pub fn check_completed_pair_constructor(
+    public: &std::path::Path, boot: &std::path::Path,
+    constructor: fn(CompletedStoppedWorkloads<'_>, bool) -> Result<(), ()>,
+) {
+    for refuse in [false, true] {
+        exercise_fixture_parent(public, boot, ParentPlacement::PrepareWorkloads { constructor, refuse });
+    }
 }
 
 #[cfg(feature = "stopped-replacement-fixture")]
