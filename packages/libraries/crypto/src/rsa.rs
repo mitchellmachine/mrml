@@ -349,6 +349,7 @@ pub fn rsa_pss_sha256_verify(
 
 #[cfg(test)]
 mod tests {
+    mod tor_directory;
     use super::*;
     fn decode(text: &str) -> mrml_runtime::Vector<u8> {
         (0..text.len() / 2)
