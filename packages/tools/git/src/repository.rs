@@ -291,7 +291,7 @@ impl Repository {
                 });
             }
             if path_exists(&marker) {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 if _allow_linked_status {
                     let (common, admin) = linked_status_directories(&marker)?;
                     return Ok(Self {
@@ -299,6 +299,8 @@ impl Repository {
                         worktree: current,
                         git_dir: common,
                         linked_admin: Some(admin),
+                        #[cfg(target_os = "linux")]
+                        retained_git: None,
                         pack_cache: RefCell::new(Vector::new()),
                     });
                 }
@@ -3899,6 +3901,46 @@ fn decode_retained_object(
 
 // Linked mutations use this reciprocal layout check plus the ownership and lock
 // checks in linked_write. General writable discovery remains restricted.
+#[cfg(target_os = "linux")]
+fn linked_status_directories(marker: &str) -> Result<(Text, Text), RepositoryError> {
+    use crate::offline_release::{invoking_uid, trusted_parent_capability};
+    let uid = invoking_uid().map_err(|_| RepositoryError::UnsupportedLayout)?;
+    let directory = |path: &str| -> Result<DirectoryCapability, RepositoryError> {
+        let dir = trusted_parent_capability(path, uid).map_err(|_| RepositoryError::UnsupportedLayout)?;
+        let meta = dir.metadata()?;
+        if meta.uid != uid || meta.mode & 0o022 != 0 { return Err(RepositoryError::UnsupportedLayout); }
+        Ok(dir)
+    };
+    let regular = |dir: &DirectoryCapability, name: &str| -> Result<File, RepositoryError> {
+        let file = dir.open_regular(name)?;
+        let meta = file.metadata()?;
+        if meta.uid != uid || meta.mode & 0o022 != 0 || meta.links != 1 { return Err(RepositoryError::UnsupportedLayout); }
+        Ok(file)
+    };
+    let line = |dir: &DirectoryCapability, name: &str| -> Result<Text, RepositoryError> {
+        let bytes = read_open_file_bounded(regular(dir, name)?, 4096)?;
+        let raw = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::UnsupportedLayout)?;
+        let value = raw.strip_suffix('\n').unwrap_or(raw);
+        if value.is_empty() || value.chars().any(char::is_control) { return Err(RepositoryError::UnsupportedLayout); }
+        Ok(value.into())
+    };
+    let root = directory(parent_path(marker).ok_or(RepositoryError::UnsupportedLayout)?)?;
+    let pointer = line(&root, ".git")?;
+    let admin = pointer.strip_prefix("gitdir: ").ok_or(RepositoryError::UnsupportedLayout)?;
+    let registry = parent_path(admin).ok_or(RepositoryError::UnsupportedLayout)?;
+    let common = registry.strip_suffix("/worktrees").filter(|p| p.ends_with("/.git"))
+        .ok_or(RepositoryError::UnsupportedLayout)?;
+    directory(common)?;
+    directory(registry)?;
+    let private = directory(admin)?;
+    if line(&private, "commondir")?.as_str() != "../.." || line(&private, "gitdir")?.as_str() != marker {
+        return Err(RepositoryError::UnsupportedLayout);
+    }
+    regular(&private, "HEAD")?;
+    regular(&private, "index")?;
+    Ok((common.into(), admin.into()))
+}
+
 #[cfg(windows)]
 fn linked_status_directories(marker: &str) -> Result<(Text, Text), RepositoryError> {
     fn line(path: &str) -> Result<Text, RepositoryError> {

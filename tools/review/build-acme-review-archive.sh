@@ -55,8 +55,20 @@ if grep -E '(^|/)(target|backups|state|runtime|secrets)(/|$)|(^|/)\.env\.product
   exit 1
 fi
 
-xargs git archive --format=tar --prefix="mrml-acme-$commit/" "$commit" \
-  <"$paths" >"$archive"
+# Each screened line is one literal member. Reject names outside the native
+# review grammar, including Git's quoted representation of unusual bytes.
+LC_ALL=C
+export LC_ALL
+set --
+while IFS= read -r member; do
+  case "$member" in
+    ''|-*|/*|*[!a-zA-Z0-9._/\ -]*)
+      echo "unsupported review member name" >&2
+      exit 1 ;;
+  esac
+  set -- "$@" "$member"
+done <"$paths"
+git archive --format=tar --prefix="mrml-acme-$commit/" "$commit" "$@" >"$archive"
 gzip -n -9 <"$archive" >"$output"
 sha256sum "$output" >"$output.sha256"
 echo "ACME source-only review archive: $output"
