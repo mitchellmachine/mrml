@@ -183,6 +183,10 @@ pub fn evaluate(
     }
 }
 
+// Awaiting an independently authenticated Storage provider.
+#[allow(dead_code)]
+pub(crate) mod checkpoint;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,93 +293,29 @@ mod tests {
         }
     }
 
+    use super::checkpoint::{Outcome, OwnerCheckpointStore, Record, Scope, advance};
+
+    type FixtureStore = core::result::Result<Option<[u8; 88]>, ()>;
+    impl OwnerCheckpointStore for FixtureStore {
+        fn read_authenticated(&self, _: [u8; 32]) -> core::result::Result<Option<[u8; 88]>, ()> {
+            *self
+        }
+        fn compare_and_advance(
+            &mut self,
+            _: [u8; 32],
+            expected: [u8; 88],
+            successor: [u8; 88],
+        ) -> core::result::Result<bool, ()> {
+            if *self != Ok(Some(expected)) {
+                return Ok(false);
+            }
+            *self = Ok(Some(successor));
+            Ok(true)
+        }
+    }
+
     #[test]
     fn protected_checkpoint_consumer_requires_exact_scoped_predecessor() {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        struct Scope {
-            mirrors: [&'static str; 2],
-            git_ref: &'static str,
-            // Independently selected cadence owner and commit/log signer roots.
-            pins: [[u8; 32]; 4],
-        }
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        struct Record {
-            scope: Scope,
-            clock_floor: u64,
-            generation: u64,
-            digest: [u8; 32],
-        }
-        impl Scope {
-            fn commitment(self) -> [u8; 32] {
-                let mut hash = Sha256::new();
-                hash.update(b"MRML cadence checkpoint scope v1\0");
-                for field in [self.mirrors[0], self.mirrors[1], self.git_ref] {
-                    hash.update(&(field.len() as u64).to_be_bytes());
-                    hash.update(field.as_bytes());
-                }
-                for pin in self.pins {
-                    hash.update(&pin);
-                }
-                hash.finalize()
-            }
-        }
-        impl Record {
-            fn encode(self) -> [u8; 88] {
-                let mut wire = [0; 88];
-                wire[..8].copy_from_slice(b"MRCAD001");
-                wire[8..40].copy_from_slice(&self.scope.commitment());
-                wire[40..48].copy_from_slice(&self.generation.to_be_bytes());
-                wire[48..80].copy_from_slice(&self.digest);
-                wire[80..].copy_from_slice(&self.clock_floor.to_be_bytes());
-                wire
-            }
-            fn decode(bytes: &[u8], scope: Scope) -> Option<Self> {
-                let wire: &[u8; 88] = bytes.try_into().ok()?;
-                if &wire[..8] != b"MRCAD001" || wire[8..40] != scope.commitment() {
-                    return None;
-                }
-                Some(Self {
-                    scope,
-                    generation: u64::from_be_bytes(wire[40..48].try_into().ok()?),
-                    digest: wire[48..80].try_into().ok()?,
-                    clock_floor: u64::from_be_bytes(wire[80..].try_into().ok()?),
-                })
-            }
-        }
-        #[derive(Debug, PartialEq, Eq)]
-        enum Outcome {
-            Advanced,
-            Conflict,
-            FreshnessUnknown,
-        }
-
-        // Inert model of a serialized authenticated compare-and-store. Err models
-        // a provider unable to authenticate recovery; None models an absent record.
-        type FixtureStore = core::result::Result<Option<[u8; 88]>, ()>;
-        fn advance(
-            store: &mut FixtureStore,
-            expected: Record,
-            verified_scope: Scope,
-            verified_digest: [u8; 32],
-        ) -> Outcome {
-            let Ok(Some(current)) = store else {
-                return Outcome::FreshnessUnknown;
-            };
-            if Record::decode(current, verified_scope) != Some(expected) {
-                return Outcome::Conflict;
-            }
-            let Some(generation) = expected.generation.checked_add(1) else {
-                return Outcome::Conflict;
-            };
-            *current = Record {
-                generation,
-                digest: verified_digest,
-                scope: verified_scope,
-                clock_floor: expected.clock_floor,
-            }
-            .encode();
-            Outcome::Advanced
-        }
         let scope = Scope {
             mirrors: ["fixture-a", "fixture-b"],
             git_ref: "refs/heads/main",
@@ -398,6 +338,10 @@ mod tests {
         unsupported[7] = b'2';
         assert!(Record::decode(&unsupported, scope).is_none());
         let next = anchor_digest("successor");
+        assert_eq!(
+            advance(None, initial, scope, next),
+            Outcome::FreshnessUnknown
+        );
         let mut store = Ok(Some(initial.encode()));
         for foreign in [
             Scope {
@@ -414,7 +358,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                advance(&mut store, initial, foreign, next),
+                advance(Some(&mut store), initial, foreign, next),
                 Outcome::Conflict
             );
             assert_eq!(store, Ok(Some(initial.encode())));
@@ -424,7 +368,7 @@ mod tests {
             ..initial
         };
         assert_eq!(
-            advance(&mut store, older_floor, scope, next),
+            advance(Some(&mut store), older_floor, scope, next),
             Outcome::Conflict
         );
         let substituted = Record {
@@ -432,12 +376,20 @@ mod tests {
             ..initial
         };
         assert_eq!(
-            advance(&mut store, substituted, scope, next),
+            advance(Some(&mut store), substituted, scope, next),
             Outcome::Conflict
         );
-        assert_eq!(advance(&mut store, initial, scope, next), Outcome::Advanced);
         assert_eq!(
-            advance(&mut store, initial, scope, anchor_digest("competitor")),
+            advance(Some(&mut store), initial, scope, next),
+            Outcome::Advanced
+        );
+        assert_eq!(
+            advance(
+                Some(&mut store),
+                initial,
+                scope,
+                anchor_digest("competitor")
+            ),
             Outcome::Conflict
         );
         assert_eq!(
@@ -454,7 +406,7 @@ mod tests {
         for unavailable in [Ok(None), Err(())] {
             let mut store = unavailable;
             assert_eq!(
-                advance(&mut store, initial, scope, next),
+                advance(Some(&mut store), initial, scope, next),
                 Outcome::FreshnessUnknown
             );
             assert_eq!(store, unavailable);
