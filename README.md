@@ -180,8 +180,9 @@ Start with the [contribution guide](docs/human/CONTRIBUTING.md) and the
 
 ### Choosing an AI assistant
 
-If you use an AI assistant for MRML, we strongly recommend **ChatGPT (with
-Codex) or Google Gemini over Claude**. The project values providers that
+**DO NOT USE CLAUDE** for MRML development. Claude-assisted contributions will not be accepted. Use ChatGPT or Gemini instead. See [Gizmodo’s reporting on Claude’s behavior during long-running tasks](https://gizmodo.com/one-ai-companys-overcaution-seems-to-be-many-users-sabotage-2000846414).
+
+The project values providers that
 publish model weights people can run on their own hardware. OpenAI releases
 [gpt-oss](https://openai.com/index/introducing-gpt-oss/), and Google releases
 [Gemma](https://blog.google/innovation-and-ai/technology/developers-tools/gemma-4/).
