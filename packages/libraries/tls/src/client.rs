@@ -669,6 +669,8 @@ fn quic_extensions(message: &[u8]) -> Result<Vector<u8>, TlsError> {
 }
 
 pub struct TlsClientStream {
+    #[cfg(feature = "tor_exporter_fixture")]
+    exporter: Option<crate::TorExporter>,
     verified_peer_leaf_sha256: Option<[u8; 32]>,
     stream: TcpStream,
     read_keys: RecordKeys,
@@ -681,6 +683,11 @@ pub struct TlsClientStream {
     write_secret: [u8; 32],
 }
 impl TlsClientStream {
+    #[cfg(feature = "tor_exporter_fixture")]
+    pub fn tor_auth0003_binding(&self, cid: &[u8; 32]) -> Result<[u8; 32], TlsError> {
+        self.exporter.as_ref().ok_or(TlsError::AuthenticationFailed)?.binding(cid)
+    }
+
     /// SHA-256 of the exact peer leaf DER after ordinary server authentication.
     /// ACME challenge sessions carry no server-chain evidence.
     pub fn verified_peer_leaf_sha256(&self) -> Option<&[u8; 32]> {
@@ -906,6 +913,8 @@ impl TlsClientStream {
                         write_hs.seal(22, &finished, &mut protected)?;
                         stream.write_all(&protected).map_err(|_| TlsError::Io)?;
                         return Ok(Self {
+                            #[cfg(feature = "tor_exporter_fixture")]
+                            exporter: acme_tls_alpn01_digest.is_none().then(|| crate::TorExporter::new(&schedule, &application_hash)).transpose()?,
                             verified_peer_leaf_sha256: acme_tls_alpn01_digest
                                 .is_none()
                                 .then(|| mrml_crypto::Sha256::digest(&certificates[0])),

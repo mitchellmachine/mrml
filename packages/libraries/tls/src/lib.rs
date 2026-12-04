@@ -12,18 +12,18 @@ pub use client::{
 pub use crlset::{CrlSet, CrlSetError, CrlSetResult};
 pub use ocsp::verify_stapled_ocsp;
 pub use server::{
-    QuicTlsServerFlight, QuicTlsServerHandshake, TlsServerConfig, TlsServerSigningKey,
-    TlsServerStream, ECDSA_SECP256R1_SHA256, MAX_TLS13_SIGNATURE_BYTES, RSA_PSS_RSAE_SHA256,
+    ECDSA_SECP256R1_SHA256, MAX_TLS13_SIGNATURE_BYTES, QuicTlsServerFlight, QuicTlsServerHandshake,
+    RSA_PSS_RSAE_SHA256, TlsServerConfig, TlsServerSigningKey, TlsServerStream,
 };
 pub use trust::{verify_server_chain, verify_server_chain_at};
 pub use x509::{Certificate, CertificateError};
 
 use core::fmt;
-use mrml_crypto::{aes128_gcm_open, aes128_gcm_seal, hkdf_expand_label, hkdf_extract, Sha256};
 use mrml_crypto::{
-    ml_kem_768_decapsulate, ml_kem_768_encapsulate, ml_kem_768_keygen, x25519_public,
-    x25519_shared, MlKem768Ciphertext, MlKem768DecapsulationKey, MlKem768EncapsulationKey,
+    MlKem768Ciphertext, MlKem768DecapsulationKey, MlKem768EncapsulationKey, ml_kem_768_decapsulate,
+    ml_kem_768_encapsulate, ml_kem_768_keygen, x25519_public, x25519_shared,
 };
+use mrml_crypto::{Sha256, aes128_gcm_open, aes128_gcm_seal, hkdf_expand_label, hkdf_extract};
 use mrml_runtime::Vector;
 
 pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
@@ -165,6 +165,59 @@ impl Default for Transcript {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// RFC 8446 sections 7.1 and 7.5. Retain only the AUTH0003-specific secret.
+#[cfg(any(test, feature = "tor_exporter_fixture"))]
+struct TorExporter([u8; 32]);
+
+#[cfg(any(test, feature = "tor_exporter_fixture"))]
+impl TorExporter {
+    fn new(schedule: &KeySchedule, server_finished_hash: &[u8; 32]) -> Result<Self, TlsError> {
+        let mut master = [0; 32];
+        let mut scoped = Self([0; 32]);
+        let ok = hkdf_expand_label(
+            &schedule.secret,
+            b"exp master",
+            server_finished_hash,
+            &mut master,
+        ) && hkdf_expand_label(
+            &master,
+            b"EXPORTER FOR TOR TLS CLIENT BINDING AUTH0003",
+            &Sha256::digest(&[]),
+            &mut scoped.0,
+        );
+        master.fill(0);
+        ok.then_some(scoped).ok_or(TlsError::AllocationFailed)
+    }
+
+    fn binding(&self, cid: &[u8; 32]) -> Result<[u8; 32], TlsError> {
+        let mut out = [0; 32];
+        hkdf_expand_label(&self.0, b"exporter", &Sha256::digest(cid), &mut out)
+            .then_some(out)
+            .ok_or(TlsError::AllocationFailed)
+    }
+}
+
+#[cfg(any(test, feature = "tor_exporter_fixture"))]
+impl Drop for TorExporter {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tor_exporter_known_answer() {
+    // Independently calculated with Python stdlib HMAC-SHA256 and the RFC HkdfLabel encoding.
+    let scoped = TorExporter::new(&KeySchedule { secret: [1; 32] }, &[2; 32]).unwrap();
+    assert!(
+        scoped.binding(&[3; 32]).unwrap()
+            == [
+                229, 233, 168, 48, 19, 215, 180, 230, 100, 142, 211, 15, 181, 51, 13, 144, 136,
+                183, 174, 226, 212, 13, 231, 94, 87, 67, 199, 44, 122, 174, 199, 113
+            ]
+    );
 }
 
 pub struct KeySchedule {

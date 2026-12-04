@@ -219,4 +219,4 @@ pub(super) fn utc(s: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod key_pin;
+pub(crate) mod key_pin;
