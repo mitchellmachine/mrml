@@ -9,6 +9,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+pub mod update_attempt;
+
 pub const BUFFER_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
