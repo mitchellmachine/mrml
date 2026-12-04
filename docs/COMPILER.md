@@ -116,8 +116,11 @@ field is public. The type remains publicly re-exportable with restricted
 fields. Both bindings remain locally usable. A public re-export requires
 at least one supported public binding. Cross-crate re-export metadata is
 outside this flat-module subset. The hosted experimental frontend admits
-up to 64 total module items and import bindings. It reports the first
-excess declaration or import binding at its source location.
+up to 64 module declarations and 96 import bindings. Its compact import
+table preserves declaration slots for functions, constants, and types.
+The frontend identifies the first declaration or binding beyond its
+respective limit. Compiler library entry points that parse a fixed item
+table still apply the caller's shared item and import limit.
 Each import binds in the namespaces of its target. A type binding
 can share a name with a value binding, and duplicate definitions are checked
 within each namespace. Ordinary function parameters diagnose names that
@@ -478,11 +481,12 @@ implementations. Use `self::` or `crate::` to refer to a module trait with the
 same name.
 Tuple and unit struct imports also bind their constructor names. Imports produce
 no object symbols. Local aliases can target another import declared before
-or after them. Resolution is bounded by the item count and diagnoses cycles.
+or after them. Resolution is bounded by the populated declaration and
+import tables and diagnoses cycles.
 Type imports that shadow primitive type names are outside the supported subset.
 Groups can mix and nest supported paths, as in
 `use {self::{BASE as seed, step as advance}, core::mem::size_of as bytes};`.
-Each imported alias counts toward the module item limit. Groups support trailing
+Each selected alias counts as one import binding. Groups support trailing
 commas and use the source delimiter depth limit.
 Imports of `size_of`, `align_of`, and `offset_of` from `core::mem` can use an
 absolute or relative path, an optional alias, and groups. Public re-exports

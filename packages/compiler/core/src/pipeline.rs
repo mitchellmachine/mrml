@@ -322,6 +322,12 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::TooManyItems) => {
                 "this source exceeds the experimental compiler's module item and import limit. Use the pinned Rust compiler for this source"
             }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyImports) => {
+                "this source exceeds the experimental compiler's hosted import limit. Use the pinned Rust compiler for this source"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyDeclarations) => {
+                "this source exceeds the experimental compiler's hosted declaration limit. Use the pinned Rust compiler for this source"
+            }
             CompileErrorKind::Parse(ParseErrorKind::ExpectedUseSeparator) => {
                 "expected `,` or `}` after an import alias"
             }
@@ -1030,7 +1036,62 @@ pub fn compile_source_function_with_symbol<
     target: TargetLayout,
     options: CodegenOptions,
 ) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
+    compile_source_function_with_import_storage::<
+        MAX_OBJECT_BYTES,
+        MAX_CODE_BYTES,
+        MAX_ITEMS,
+        MAX_PARAMETERS,
+        MAX_CONSTANTS,
+        MAX_EXPRESSION_NODES,
+    >(source, function_name, format, target, options, false)
+}
+
+/// Compiles a hosted source file with an independent bounded import table.
+pub fn compile_hosted_source_function_with_symbol<
+    'source,
+    const MAX_OBJECT_BYTES: usize,
+    const MAX_CODE_BYTES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    source: &'source str,
+    function_name: &str,
+    format: ObjectFormat,
+    target: TargetLayout,
+    options: CodegenOptions,
+) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
+    compile_source_function_with_import_storage::<
+        MAX_OBJECT_BYTES,
+        MAX_CODE_BYTES,
+        MAX_ITEMS,
+        MAX_PARAMETERS,
+        MAX_CONSTANTS,
+        MAX_EXPRESSION_NODES,
+    >(source, function_name, format, target, options, true)
+}
+
+fn compile_source_function_with_import_storage<
+    'source,
+    const MAX_OBJECT_BYTES: usize,
+    const MAX_CODE_BYTES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    source: &'source str,
+    function_name: &str,
+    format: ObjectFormat,
+    target: TargetLayout,
+    options: CodegenOptions,
+    hosted_imports: bool,
+) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
     let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
+    if hosted_imports {
+        module.enable_hosted_import_storage();
+    }
     Parser::new(source)
         .with_target_layout(target)
         .parse_empty_module_into(&mut module)
@@ -6348,6 +6409,114 @@ mod tests {
         assert_eq!(
             &coff.bytes()[60..71],
             &[0x51, 0x48, 0x8b, 0x44, 0x24, 0, 0x48, 0x83, 0xc4, 8, 0xc3]
+        );
+    }
+
+    #[test]
+    fn hosted_imports_use_independent_bounded_storage() {
+        extern crate std;
+
+        use core::fmt::Write;
+        use std::string::String;
+
+        let mut source = String::from("const BASE: i32 = 42; use self::{");
+        for index in 0..crate::parser::MAX_HOSTED_IMPORTS {
+            write!(&mut source, "BASE as binding_{index},").unwrap();
+        }
+        write!(
+            &mut source,
+            "}}; #[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 {{ binding_{} }}",
+            crate::parser::MAX_HOSTED_IMPORTS - 1
+        )
+        .unwrap();
+
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let (hosted, symbol) =
+                compile_hosted_source_function_with_symbol::<1024, 256, 2, 4, 4, 32>(
+                    &source,
+                    "probe",
+                    format,
+                    TargetLayout::X86_64,
+                    CodegenOptions::CHECKED,
+                )
+                .unwrap();
+            let direct = compile(
+                concat!(
+                    "const BASE: i32 = 42; use self::BASE as binding_95; ",
+                    "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { binding_95 }",
+                ),
+                "probe",
+                format,
+            )
+            .unwrap();
+            assert_eq!(symbol, "probe");
+            assert_eq!(hosted.bytes(), direct.bytes());
+        }
+
+        let excess = "use self::BASE as excess;";
+        source.push_str(excess);
+        let error = compile_hosted_source_function_with_symbol::<1024, 256, 2, 4, 4, 32>(
+            &source,
+            "probe",
+            ObjectFormat::Coff,
+            TargetLayout::X86_64,
+            CodegenOptions::CHECKED,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::TooManyImports)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&source[span.start..span.end], "BASE");
+
+        source.truncate(source.len() - excess.len());
+        source.push_str("const EXTRA: i32 = 0;");
+        let error = compile_hosted_source_function_with_symbol::<1024, 256, 2, 4, 4, 32>(
+            &source,
+            "probe",
+            ObjectFormat::Coff,
+            TargetLayout::X86_64,
+            CodegenOptions::CHECKED,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Parse(ParseErrorKind::TooManyDeclarations)
+        );
+    }
+
+    #[test]
+    fn hosted_imports_preserve_resolution_and_collisions() {
+        let source = concat!(
+            "use self::{BASE as second, second as first}; ",
+            "const BASE: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { first }",
+        );
+        let valid = compile_hosted_source_function_with_symbol::<1024, 256, 2, 4, 4, 32>(
+            source,
+            "probe",
+            ObjectFormat::Coff,
+            TargetLayout::X86_64,
+            CodegenOptions::CHECKED,
+        );
+        assert!(valid.is_ok());
+
+        let collision = concat!(
+            "use self::BASE as probe; const BASE: i32 = 42; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { BASE }",
+        );
+        let error = compile_hosted_source_function_with_symbol::<1024, 256, 2, 4, 4, 32>(
+            collision,
+            "probe",
+            ObjectFormat::Coff,
+            TargetLayout::X86_64,
+            CodegenOptions::CHECKED,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(crate::SemanticErrorKind::DuplicateDefinition)
         );
     }
 

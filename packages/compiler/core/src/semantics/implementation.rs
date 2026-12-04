@@ -1,4 +1,5 @@
 use crate::ir::lower_expression_with_expected_integer;
+use crate::parser::{MAX_HOSTED_IMPORTS, ModuleMember};
 use crate::{
     BinaryOperator, ConstEvalError, ConstantResolver, ExecutionError, ExprId, ExprKind,
     ExpressionErrorKind, ExpressionTree, IrErrorKind, Item, Module, Span, UnaryOperator,
@@ -323,6 +324,7 @@ pub fn analyze_constants<
         });
     }
     let mut symbols = [None; MAX_ITEMS];
+    let mut hosted_symbols = [None; MAX_HOSTED_IMPORTS];
     let mut struct_states = [StructFieldState::Unchecked; MAX_ITEMS];
     let mut table = ConstantTable {
         constants: [None; MAX_CONSTANTS],
@@ -354,20 +356,28 @@ pub fn analyze_constants<
         }
     };
 
-    for (item_index, item) in module.items().iter().enumerate() {
-        let Some(item) = item else {
-            continue;
-        };
-        let (name, name_span, namespaces) = match item {
-            Item::Function(function) => (function.name, function.name_span, VALUE_NAMESPACE),
-            Item::Const(constant) if constant.name == "_" => (constant.name, constant.name_span, 0),
-            Item::Const(constant) | Item::Static(constant) => {
+    for (item_index, member) in module.members() {
+        let (name, name_span, namespaces) = match member {
+            ModuleMember::Item(Item::Function(function)) => {
+                (function.name, function.name_span, VALUE_NAMESPACE)
+            }
+            ModuleMember::Item(Item::Const(constant)) if constant.name == "_" => {
+                (constant.name, constant.name_span, 0)
+            }
+            ModuleMember::Item(Item::Const(constant))
+            | ModuleMember::Item(Item::Static(constant)) => {
                 (constant.name, constant.name_span, VALUE_NAMESPACE)
             }
-            Item::Trait(declaration) => (declaration.name, declaration.name_span, TYPE_NAMESPACE),
-            Item::TypeAlias(alias) => (alias.name, alias.name_span, TYPE_NAMESPACE),
-            Item::Enum(declaration) => (declaration.name, declaration.name_span, TYPE_NAMESPACE),
-            Item::Struct(declaration) => {
+            ModuleMember::Item(Item::Trait(declaration)) => {
+                (declaration.name, declaration.name_span, TYPE_NAMESPACE)
+            }
+            ModuleMember::Item(Item::TypeAlias(alias)) => {
+                (alias.name, alias.name_span, TYPE_NAMESPACE)
+            }
+            ModuleMember::Item(Item::Enum(declaration)) => {
+                (declaration.name, declaration.name_span, TYPE_NAMESPACE)
+            }
+            ModuleMember::Item(Item::Struct(declaration)) => {
                 let namespaces = if declaration.has_value_constructor {
                     TYPE_NAMESPACE | VALUE_NAMESPACE
                 } else {
@@ -375,7 +385,7 @@ pub fn analyze_constants<
                 };
                 (declaration.name, declaration.name_span, namespaces)
             }
-            Item::UseAlias(alias) => {
+            ModuleMember::Import(alias) => {
                 let targets = module.import_targets(item_index);
                 let has_value = targets.value.is_some()
                     || targets.builtins.function.is_some()
@@ -416,10 +426,12 @@ pub fn analyze_constants<
                     | (u8::from(has_macro) * MACRO_NAMESPACE);
                 (alias.name, alias.name_span, namespaces)
             }
-            Item::TraitImplementation(_) => continue,
+            ModuleMember::Item(Item::TraitImplementation(_) | Item::UseAlias(_)) => continue,
         };
-        if symbols[..item_index]
+        let hosted_index = item_index.checked_sub(MAX_ITEMS);
+        if symbols[..item_index.min(MAX_ITEMS)]
             .iter()
+            .chain(&hosted_symbols[..hosted_index.unwrap_or(0)])
             .flatten()
             .any(|&(prior_name, prior_namespaces)| {
                 prior_name == name && prior_namespaces & namespaces != 0
@@ -430,7 +442,14 @@ pub fn analyze_constants<
                 span: name_span,
             });
         }
-        symbols[item_index] = Some((name, namespaces));
+        if let Some(hosted_index) = hosted_index {
+            hosted_symbols[hosted_index] = Some((name, namespaces));
+        } else {
+            symbols[item_index] = Some((name, namespaces));
+        }
+        let ModuleMember::Item(item) = member else {
+            continue;
+        };
 
         let constant = match item {
             Item::Const(constant) | Item::Static(constant) => constant,
