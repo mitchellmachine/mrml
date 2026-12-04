@@ -29,7 +29,7 @@ mod installed_pair_budget;
 pub use installed_pair_budget::InstalledPairBudgetSetting;
 #[path = "config/installed_service_images.rs"]
 mod installed_service_images;
-pub use installed_service_images::{InstalledServiceImages, InstalledServiceRead};
+pub use installed_service_images::{CheckpointServiceRead, InstalledServiceImages, InstalledServiceRead, RecoveredServicePairError};
 include!("config/tests.rs");
 
 #[cfg(test)]

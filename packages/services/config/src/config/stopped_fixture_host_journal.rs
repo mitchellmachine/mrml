@@ -173,24 +173,26 @@ pub(crate) fn serve_stopped(
     op: crate::hosted_recovery_probe::broker_fixture::operation::Operation,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    use crate::hosted_recovery_probe::broker_fixture::operation::{BINDING, Operation};
+    use crate::hosted_recovery_probe::broker_fixture::operation::Operation;
     let dir = Path::new("/var/lib/mrml-broker");
-    let mut db = Journal { sqlite: Path::new("/usr/bin/sqlite3"), path: dir.join("journal.db"), binding: BINDING };
+    let binding = op.journal_binding();
+    let name = if op == Operation::ReadServiceFiles { "file-reads.db" } else { "journal.db" };
+    let mut db = Journal { sqlite: Path::new("/usr/bin/sqlite3"), path: dir.join(name), binding };
     let old = state(8, 1);
     let next = state(9, 2);
     match op {
-        Operation::Recover => {
+        Operation::Recover | Operation::ReadServiceFiles => {
             db.initialize(&old)?;
             fs::File::open(dir)?.sync_all()?;
             db.interrupt_writer(&old, &next)?;
             if !db.matches(&old)? { return Err(io::Error::other("interrupted transaction did not roll back")); }
             ready()?;
-            stream.serve_record(&BINDING, &mut db, &old, &next)?;
+            stream.serve_record(&binding, &mut db, &old, &next)?;
         }
         Operation::CheckRestored => {
             if !db.matches(&next)? { return Err(io::Error::other("committed state absent after restart")); }
             ready()?;
-            stream.serve_restored(&BINDING, &mut db, &next)?;
+            stream.serve_restored(&binding, &mut db, &next)?;
         }
     }
     if !db.matches(&next)? { return Err(io::Error::other("unconfirmed durable state")); }

@@ -105,7 +105,7 @@ impl<E> From<HostedRecoveryProbeError> for HostedRecoveryProbeBuildError<E> {
     }
 }
 
-struct SharedCheckpointReader<'a, B>(&'a RefCell<B>);
+struct SharedCheckpointReader<'a, 'b, B>(&'a RefCell<&'b mut B>);
 
 struct DeploymentStateStore {
     bytes: [u8; DEPLOYMENT_RECOVERY_STATE_BYTES],
@@ -137,7 +137,7 @@ impl DeploymentRecoveryStateStore for DeploymentStateStore {
 
 // SAFETY: all verification and copying are delegated to the same selected
 // volume. The two readers access it sequentially and reject overlap.
-unsafe impl<B: FileReadBackend> FileReadBackend for SharedCheckpointReader<'_, B> {
+unsafe impl<B: FileReadBackend> FileReadBackend for SharedCheckpointReader<'_, '_, B> {
     type Error = ();
 
     fn read_verified_extent(
@@ -217,6 +217,17 @@ impl<'disk> ReachableMetadataBackend<'disk> {
         }
         self.disk = Some(file);
         Ok(())
+    }
+
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    fn fixture_digest(&self) -> [u8; 32] {
+        let mut hash = Sha3_256::new();
+        let mut block = [0; BLOCK_BYTES];
+        for index in 0..HOSTED_RECOVERY_BLOCK_COUNT {
+            if !self.fixture_block(index, &mut block) { block.fill(0); }
+            hash.update(&block);
+        }
+        hash.finalize()
     }
 
     fn fixture_block(&self, block: u64, output: &mut [u8; BLOCK_BYTES]) -> bool {
@@ -1172,21 +1183,25 @@ pub unsafe fn recover_distinct_total_control_plane_with_installed_services<'out>
     ))
 }
 
-type HostedControlPlane<'out, const PACKAGES: usize, const SETTINGS: usize> = (
-    RecoveredDeploymentTotalControlPlane<1, SETTINGS, 2, 1, PACKAGES>,
+type HostedControlPlane<'out, const PACKAGES: usize, const SETTINGS: usize, const G: usize = 1> = (
+    RecoveredDeploymentTotalControlPlane<G, SETTINGS, 2, 1, PACKAGES>,
     Option<super::InstalledServiceImages<'out>>,
 );
 
-enum HostedRecoveryOutcome<'out, const PACKAGES: usize, const SETTINGS: usize> {
-    Control(HostedControlPlane<'out, PACKAGES, SETTINGS>),
+enum HostedRecoveryOutcome<'out, const PACKAGES: usize, const SETTINGS: usize, const G: usize = 1> {
+    Control(HostedControlPlane<'out, PACKAGES, SETTINGS, G>),
     #[cfg(all(test, feature = "stopped-replacement-fixture"))]
-    Stopped(StoppedStartup<'out, PACKAGES, SETTINGS>),
+    Stopped(StoppedStartup<'out, PACKAGES, SETTINGS, G>),
+    #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+    FileReadsChecked,
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    IssuedFileReads([u8; 32]),
 
 }
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
-pub(crate) struct StoppedStartup<'out, const D: usize, const S: usize> {
-    control: RecoveredDeploymentTotalControlPlane<1, S, 2, 1, D>,
+pub(crate) struct StoppedStartup<'out, const D: usize, const S: usize, const G: usize = 1> {
+    control: RecoveredDeploymentTotalControlPlane<G, S, 2, 1, D>,
     files: crate::InstalledServiceImages<'out>,
     space: CapabilitySpace<12>,
     reads: [mrml_kernel::Capability; 2],
@@ -1295,7 +1310,7 @@ fn recover_total_control_plane_with_domain_policy<'out, const DOMAINS: usize, co
     )? {
         HostedRecoveryOutcome::Control(control) => Ok(control),
         #[cfg(all(test, feature = "stopped-replacement-fixture"))]
-        HostedRecoveryOutcome::Stopped(_) => Err(HostedRecoveryProbeError::Admission.into()),
+        _ => Err(HostedRecoveryProbeError::Admission.into()),
     }
 }
 
@@ -1314,17 +1329,23 @@ fn recover_hosted_owner<'out, const DOMAINS: usize, const SETTINGS: usize>(
     let mut store = RecoveryStateStore::new_bound(
         ACCEPTED_AUTHORITY_EPOCH, ACCEPTED_HANDLE_GENERATION, volume(), ROOT_GENERATION,
     );
-    recover_hosted_owner_using_store::<DOMAINS, SETTINGS>(
+    recover_hosted_owner_using_store::<DOMAINS, SETTINGS, 1>(
         handoff, release_bytes, expected_release_key, release_output, distinct_domains,
         services, image, budget,
         #[cfg(all(test, feature = "stopped-replacement-fixture"))]
         stopped_supervisor,
         HostedCheckpointAuthority::ControlledProbe(&mut store),
+        #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+        |_, _, _| Err(HostedRecoveryProbeError::Admission),
     )
 }
 
 enum HostedCheckpointAuthority<'store, S> {
     ControlledProbe(&'store mut S),
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    IssueFileReads,
+    #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+    RecoverFileReads { store: &'store mut S, permit: broker_fixture::linux::driver::stopped::FileReadPermit },
 
     #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
     Approved {
@@ -1333,7 +1354,7 @@ enum HostedCheckpointAuthority<'store, S> {
     },
 }
 
-fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: usize>(
+fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: usize, const G: usize>(
     handoff: &BootHandoff,
     release_bytes: &[u8],
     expected_release_key: &[u8; 64],
@@ -1345,7 +1366,11 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
     #[cfg(all(test, feature = "stopped-replacement-fixture"))]
     stopped_supervisor: Option<&crate::stopped_fixture::StoppedFixtureSupervisor<'_>>,
     authority: HostedCheckpointAuthority<'_, impl AuthorityRecoveryStateStore>,
-) -> Result<HostedRecoveryOutcome<'out, DOMAINS, SETTINGS>, HostedRecoveryProbeBuildError<()>> {
+    #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+    inspect_reads: impl FnOnce(&RecoveredDeploymentTotalControlPlane<G, SETTINGS, 2, 1, DOMAINS>,
+        &mut RecoveredInstalledStableTotalSystemSelection<'_, ReachableMetadataBackend<'_>, 1, 1, 1, 7>,
+        [HostedInstalledService<'_, '_>; 2]) -> Result<(), HostedRecoveryProbeError>,
+) -> Result<HostedRecoveryOutcome<'out, DOMAINS, SETTINGS, G>, HostedRecoveryProbeBuildError<()>> {
     if !(1..=2).contains(&DOMAINS) {
         return Err(HostedRecoveryProbeError::Admission.into());
     }
@@ -1516,10 +1541,12 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
     let _supervisor_write = if let Some(verified) = stopped_supervisor {
         if budget.is_none()
             || !match &authority {
+                #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+                HostedCheckpointAuthority::IssueFileReads => matches!(image, Some(HostedRecoveryDisk::WriteFixture(_))),
                 HostedCheckpointAuthority::ControlledProbe(_) => matches!(image, Some(HostedRecoveryDisk::WriteFixture(_))),
 
                 #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
-                HostedCheckpointAuthority::Approved { .. } => matches!(image, Some(HostedRecoveryDisk::Existing(_))),
+                HostedCheckpointAuthority::RecoverFileReads { .. } | HostedCheckpointAuthority::Approved { .. } => matches!(image, Some(HostedRecoveryDisk::Existing(_))),
             }
             || DOMAINS != 2
         {
@@ -1578,29 +1605,71 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
         .map_err(|_| HostedRecoveryProbeError::Configuration)?;
     let configuration_object = object(9);
 
-    let grants = [StorageRecoveryGrant::root(
-        principal(),
-        configuration_object,
-        StorageObjectKind::File,
-        StorageRights::READ,
-    )];
-    let mut authority_bytes = [0; 128];
+    let config_grant = [StorageRecoveryGrant::root(principal(), configuration_object,
+        StorageObjectKind::File, StorageRights::READ)];
+    let grants = config_grant.as_slice();
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    let pair_grants = [9, 13, 14].map(|id| StorageRecoveryGrant::root(
+        principal(), object(id), StorageObjectKind::File, StorageRights::READ,
+    ));
+    #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+    let inspect_pair = matches!(authority, HostedCheckpointAuthority::RecoverFileReads { .. });
+    #[cfg(not(all(test, target_os = "linux", feature = "stopped-replacement-fixture")))]
+    let inspect_pair = false;
+    #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+    let grants = if inspect_pair { pair_grants.as_slice() } else { grants };
+    let mut authority_bytes = [0; 224];
     let authority_length = encode_authority_checkpoint(
         CHECKPOINT_AUTHORITY_EPOCH,
         volume(),
         ROOT_GENERATION,
         CHECKPOINT_HANDLE_GENERATION,
-        &grants,
+        grants,
         &mut authority_bytes,
     )
     .map_err(|_| HostedRecoveryProbeError::AuthorityCheckpoint)?;
     let authority_digest = authority_checkpoint_digest(&authority_bytes[..authority_length])
         .map_err(|_| HostedRecoveryProbeError::AuthorityCheckpoint)?;
-    // SAFETY: the controlled probe owns its fixture policy. For stopped
-    // recovery the caller must present the direct owner's child-bound permit
-    // and match the independent policy digest and activation before issuance.
-    // Storage validates the selected checkpoint and advances the journal
-    // before the recovered Config authority can become usable.
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    if matches!(authority, HostedCheckpointAuthority::IssueFileReads) {
+        use broker_fixture::operation::{AUTHORITY, BINDING, CONFIG};
+        let binding = crate::stopped_fixture::StoppedFixtureSetting::value(active_release)
+            .map_err(|_| HostedRecoveryProbeError::Admission)?;
+        let Some(HostedRecoveryDisk::WriteFixture(disk)) = image else {
+            return Err(HostedRecoveryProbeError::Admission.into());
+        };
+        let Some(pair) = services else { return Err(HostedRecoveryProbeError::Admission.into()); };
+        if stopped_supervisor.is_none() || !distinct_domains || binding.as_bytes() != BINDING
+            || checkpoint.digest != CONFIG || authority_digest != AUTHORITY
+            || installed != installed_boot_identity(ROOT_GENERATION)?
+        {
+            return Err(HostedRecoveryProbeError::Admission.into());
+        }
+        let make = |authority: &[u8; BLOCK_BYTES], length| build_reachable_total_device(
+            ROOT_GENERATION, checkpoint.length, &configuration_bytes, length, authority,
+            deployment_checkpoint.len(), &checkpoint_block, release_bytes,
+            [pair[0].signed_bytes, pair[1].signed_bytes], None,
+        );
+        // Reproduce the owner's independently pinned original volume, including
+        // the ordered signed service envelopes, before making a fresh variant.
+        let mut block = [0; BLOCK_BYTES];
+        block[..authority_length].copy_from_slice(&authority_bytes[..authority_length]);
+        let original = make(&block, authority_length)?;
+        if original.fixture_digest() != broker_fixture::operation::VOLUME_HASH {
+            return Err(HostedRecoveryProbeError::Admission.into());
+        }
+        block.fill(0);
+        let length = encode_authority_checkpoint(CHECKPOINT_AUTHORITY_EPOCH, volume(),
+            ROOT_GENERATION, CHECKPOINT_HANDLE_GENERATION, &pair_grants, &mut block)
+            .map_err(|_| HostedRecoveryProbeError::AuthorityCheckpoint)?;
+        let digest = authority_checkpoint_digest(&block[..length])
+            .map_err(|_| HostedRecoveryProbeError::AuthorityCheckpoint)?;
+        make(&block, length)?.install_disk(disk)?;
+        return Ok(HostedRecoveryOutcome::IssuedFileReads(digest));
+    }
+    // SAFETY: the controlled probe owns only its fixed probe policy. Each broker arm
+    // consumes a distinct child-bound permit and checks its independently pinned policy.
+    // Storage validates the selected checkpoint and commits the journal before publication.
     let issue = |approved_digest| AuthorityCheckpointProofIssuer::new(unsafe {
         OwnerApprovedAuthorityCheckpoint::new(
             CHECKPOINT_AUTHORITY_EPOCH, volume(), ROOT_GENERATION,
@@ -1609,7 +1678,21 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
     });
     let (mut issuer, state_store) = match authority {
 
+        #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+        HostedCheckpointAuthority::IssueFileReads => return Err(HostedRecoveryProbeError::Admission.into()),
         HostedCheckpointAuthority::ControlledProbe(store) => (issue(authority_digest), store),
+        #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+        HostedCheckpointAuthority::RecoverFileReads { store, permit: _permit } => {
+            use broker_fixture::operation::{BINDING, CONFIG, FILE_AUTHORITY};
+            let binding = crate::stopped_fixture::StoppedFixtureSetting::value(active_release)
+                .map_err(|_| HostedRecoveryProbeError::Admission)?;
+            if G != 3 || stopped_supervisor.is_none() || binding.as_bytes() != BINDING
+                || checkpoint.digest != CONFIG || authority_digest != FILE_AUTHORITY
+                || installed != installed_boot_identity(ROOT_GENERATION)? {
+                return Err(HostedRecoveryProbeError::Admission.into());
+            }
+            (issue(FILE_AUTHORITY), store)
+        }
         #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
         HostedCheckpointAuthority::Approved { store, permit: _permit } => {
             use broker_fixture::operation::{AUTHORITY, BINDING, CONFIG};
@@ -1658,7 +1741,8 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
         installed,
         &mut volume_scratch,
     )?;
-    let executables = if let Some([first, second]) = services {
+    let mut pending_services = services;
+    let executables = if let Some([first, second]) = pending_services.take_if(|_| !inspect_pair) {
         let requests = [
             (object(13), CONFIGURATION_GENERATION),
             (object(14), CONFIGURATION_GENERATION),
@@ -1682,9 +1766,9 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
     } else {
         None
     };
-    let (installed_selection, recovered_blocks) = reachable.into_parts();
-    let (selected_root, block_volume) = recovered_blocks.into_parts();
-    let selected = selected_root.selected();
+    let installed_selection = reachable.installed();
+    let selected = reachable.recovered.selected.selected();
+    let block_volume = &mut reachable.recovered.volume;
     let mut bootstrap = StorageAuthorityTable::<1>::new();
     let bootstrap_file = bootstrap
         .insert(
@@ -1730,9 +1814,9 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
         );
     let mut validator =
         StableServiceRecoveryValidator::new(configuration_validator, &supervisor, task);
-    let mut authority_scratch = [0; 128];
+    let mut authority_scratch = [0; 224];
     let (authorities, prepared_service) =
-        boot_admission.recover_selected::<1, 1, 1, _, _, _>(
+        boot_admission.recover_selected::<G, 1, 1, _, _, _>(
             selected.authority_checkpoint(),
             &bootstrap,
             bootstrap_file,
@@ -1744,7 +1828,7 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
             &mut validator,
         )
         .map_err(|_| HostedRecoveryProbeError::Recovery)?;
-    let mut block_volume = shared_volume.into_inner();
+    let block_volume = shared_volume.into_inner();
     let recovered = prepared_service
         .commit(authorities, &capabilities, &mut supervisor, &runtime)
         .map_err(|_| HostedRecoveryProbeError::ServicePublication)?;
@@ -1792,7 +1876,7 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
             release_handle,
             principal(),
             &deployment_state_store,
-            &mut block_volume,
+            block_volume,
             &deployment_capabilities,
             inspect,
             release_output,
@@ -1842,6 +1926,11 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
         {
             return Err(HostedRecoveryProbeError::Admission.into());
         }
+    }
+    #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+    if inspect_pair {
+        inspect_reads(&total, &mut reachable, pending_services.ok_or(HostedRecoveryProbeError::Admission)?)?;
+        return Ok(HostedRecoveryOutcome::FileReadsChecked);
     }
     let executables = if let Some(images) = executables {
         let [first, second] = bindings.as_slice() else {
@@ -2036,6 +2125,52 @@ pub(crate) mod tests {
         Ok((owner, images.ok_or(HostedRecoveryProbeError::ServiceExecutable)?))
     }
 
+    #[cfg(feature = "stopped-replacement-fixture")]
+    pub(crate) fn issue_file_read_volume(
+        handoff: &BootHandoff, release: &[u8], key: &[u8; 64],
+        services: [HostedInstalledService<'_, '_>; 2], budget: [crate::ServiceDomainResources; 2],
+        supervisor: &crate::stopped_fixture::StoppedFixtureSupervisor<'_>, disk: &mut File,
+    ) -> Result<[u8; 32], HostedRecoveryProbeBuildError<()>> {
+        let mut output = std::vec![0; MAX_SYSTEM_RELEASE_BYTES];
+        match recover_hosted_owner_using_store::<2, 6, 1>(handoff, release, key, &mut output, true,
+            Some(services), Some(HostedRecoveryDisk::WriteFixture(disk)), Some(budget),
+            Some(supervisor), HostedCheckpointAuthority::<RecoveryStateStore>::IssueFileReads,
+            #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+            |_, _, _| Err(HostedRecoveryProbeError::Admission),
+        )? {
+            HostedRecoveryOutcome::IssuedFileReads(digest) => Ok(digest),
+            _ => Err(HostedRecoveryProbeError::Admission.into()),
+        }
+    }
+
+    #[cfg(feature = "stopped-replacement-fixture")]
+    pub(crate) fn signed_stopped_read_roles() -> [(crate::TotalServicePreparationBinding, &'static str); 2] {
+        use crate::{IsolationPlacement, IsolationServiceBounds, IsolationServiceIdentity, TotalServicePreparationBinding};
+        use mrml_kernel::TotalMicrovmClass;
+        let domains = [HOSTED_TOTAL_COMPONENT_DOMAIN, HOSTED_TOTAL_SECONDARY_DOMAIN];
+        let vm = IsolationPlacement::Microvm;
+        let bounds = IsolationServiceBounds::new(vm, vm, vm, false, true).unwrap();
+        [0, 1].map(|i| {
+            (
+                TotalServicePreparationBinding::new(
+                    bounds,
+                    IsolationServiceIdentity::new(
+                        domains[i],
+                        ObjectId(0x301 + i as u64),
+                        1,
+                        1,
+                        TotalMicrovmClass::MicrovmEligible,
+                    )
+                    .unwrap(),
+                ),
+                [
+                    "org.mrml.fixture.inline-ping",
+                    "org.mrml.fixture.inline-pong",
+                ][i],
+            )
+        })
+    }
+
     // Test fixture recovery only. The simulated durable proof does not authorize a native VM.
     #[cfg(feature = "stopped-replacement-fixture")]
     pub(crate) type FixtureOwner<'out> = StoppedStartup<'out, 2, 6>;
@@ -2219,21 +2354,20 @@ pub(crate) mod tests {
         // Recheck the selector on the moved dispatch. Recovery independently
         // verifies the selected artifacts, checkpoint and durable journal.
         let selected = dispatch.consume(selection).map_err(|_| HostedRecoveryProbeError::Admission)?;
-        let recovered = with_broker_fixture_recovery(selected, |startup, supervisor| {
+        with_broker_fixture_recovery(selected, |startup, supervisor| {
             if let Some(exchange) = exchange {
                 let request = super::broker_fixture::placement::StartupRequest::checked(startup, supervisor)?;
                 exchange(request)?;
             }
             Ok::<(), std::io::Error>(())
-        })?;
-        Ok(recovered.transpose().map_err(|_| HostedRecoveryProbeError::Admission)?.is_some())
+        })
     }
 
     #[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
-    fn with_broker_fixture_recovery<R>(
+    fn with_broker_fixture_recovery(
         selected: super::broker_fixture::linux::driver::stopped::SelectedRecovery,
-        recovered: impl FnOnce(&mut StoppedStartup<'_, 2, 6>, &crate::stopped_fixture::StoppedFixtureSupervisor<'_>) -> R,
-    ) -> Result<Option<R>, HostedRecoveryProbeBuildError<()>> {
+        recovered: impl FnOnce(&mut StoppedStartup<'_, 2, 6>, &crate::stopped_fixture::StoppedFixtureSupervisor<'_>) -> std::io::Result<()>,
+    ) -> Result<bool, HostedRecoveryProbeBuildError<()>> {
         use super::broker_fixture::linux::driver::stopped::SelectedRecovery;
         use super::broker_fixture::operation::VOLUME_HASH;
         use std::io::Read;
@@ -2252,22 +2386,22 @@ pub(crate) mod tests {
             Ok(bytes)
         };
         let mut disk = File::open(base.join("volume.bin")).map_err(|_| HostedRecoveryProbeError::DiskImage)?;
-        let mut pinned = PinnedFixtureVolume::read(&mut disk, &VOLUME_HASH)?;
+        let volume_pin = if matches!(selected, SelectedRecovery::ReadServiceFiles { .. }) {
+            super::broker_fixture::operation::FILE_VOLUME
+        } else { VOLUME_HASH };
+        let mut pinned = PinnedFixtureVolume::read(&mut disk, &volume_pin)?;
         let (boot_bytes, n) = crate::tests::hosted_handoff_with_override(8, Some(volume().bytes()), ROOT_GENERATION, None);
         let handoff = BootHandoff::decode(&boot_bytes[..n], |_| {}).map_err(|_| admission)?;
-        let (mut broker, permit) = match selected {
-            SelectedRecovery::Recover { journal, permit } => (journal, permit),
-            SelectedRecovery::CheckRestored { mut journal } => {
+        if let SelectedRecovery::CheckRestored { mut journal } = selected {
                 let boot = BootRecoveryAdmission::new(handoff.recovery_state().ok_or(admission)?)
                     .map_err(|_| admission)?;
                 let mut state = [0; AUTHORITY_RECOVERY_STATE_BYTES];
                 return match boot.bind(&mut journal).load_authenticated(&mut state) {
                     Err(mrml_storage::BootRecoveryStateError::HandoffMismatch)
-                        if state.iter().all(|&v| v == 0) => Ok(None),
+                        if state.iter().all(|&v| v == 0) => Ok(false),
                     _ => Err(HostedRecoveryProbeError::Recovery.into()),
                 };
-            }
-        };
+        }
         let manifest = read("stopped-replacement-v1", "boot.mrs", 256*1024)?;
         let package = read("stopped-replacement-v1", "kernel.mrp", 512*1024)?;
         let mut scratch = std::vec![0; 256*1024];
@@ -2296,18 +2430,72 @@ pub(crate) mod tests {
         let budget = [HOSTED_TOTAL_COMPONENT_DOMAIN, HOSTED_TOTAL_SECONDARY_DOMAIN].map(|domain|
             crate::ServiceDomainResources { domain, vcpus: 1, total_pages: 6 });
         let mut output = std::vec![0; MAX_SYSTEM_RELEASE_BYTES];
-        match recover_hosted_owner_using_store::<2, 6>(
+        let (mut broker, permit) = match selected {
+            SelectedRecovery::ReadServiceFiles { mut journal, permit } => {
+                let checked = recover_hosted_owner_using_store::<2, 6, 3>(
+                    &handoff, &release, &key, &mut output, true, Some(inputs),
+                    Some(HostedRecoveryDisk::Existing(&mut pinned)), Some(budget), Some(&verified),
+                    HostedCheckpointAuthority::RecoverFileReads { store: &mut journal, permit },
+                    |owner, session, services| inspect_checkpoint_reads(owner, session, services, &handoff, budget),
+                )?;
+                if !matches!(checked, HostedRecoveryOutcome::FileReadsChecked)
+                    || !po.iter().chain(&qo).all(|&byte| byte == 0) { return Err(admission.into()); }
+                return Ok(true);
+            }
+            SelectedRecovery::Recover { journal, permit } => (journal, permit),
+            SelectedRecovery::CheckRestored { .. } => return Err(admission.into()),
+        };
+        match recover_hosted_owner_using_store::<2, 6, 1>(
             &handoff, &release, &key, &mut output, true, Some(inputs),
             Some(HostedRecoveryDisk::Existing(&mut pinned)), Some(budget), Some(&verified),
             HostedCheckpointAuthority::Approved { store: &mut broker, permit },
+            |_, _, _| Err(admission),
         )? {
             HostedRecoveryOutcome::Stopped(mut owner) => {
                 owner.control.stopped_fixture_recovery(&owner.files, &verified)
                     .map_err(|_| admission)?;
-                Ok(Some(recovered(&mut owner, &verified)))
+                recovered(&mut owner, &verified).map_err(|_| admission)?;
+                Ok(true)
             }
             _ => Err(admission.into()),
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
+    fn inspect_checkpoint_reads(
+        owner: &crate::RecoveredDeploymentTotalControlPlane<3, 6, 2, 1, 2>,
+        session: &mut RecoveredInstalledStableTotalSystemSelection<'_, ReachableMetadataBackend<'_>, 1, 1, 1, 7>,
+        services: [HostedInstalledService<'_, '_>; 2], handoff: &BootHandoff,
+        domains: [crate::ServiceDomainResources; 2],
+    ) -> Result<(), HostedRecoveryProbeError> {
+        use crate::{CheckpointServiceRead, ServicePairProvisionRequest};
+        let err = HostedRecoveryProbeError::Admission;
+        let admission = owner.installed_admission();
+        let request = ServicePairProvisionRequest {
+            activation: admission.release().active_release(), policy: admission.policy(), domains,
+        };
+        let grants = owner.configuration().recovered().authorities();
+        let roles = signed_stopped_read_roles();
+        let [ping, pong] = services;
+        let mut visit = |indices: [usize; 2], generation| {
+            ping.output.fill(0xa5);
+            pong.output.fill(0xa5);
+            let reads = [
+                CheckpointServiceRead { grant_index: indices[0], file: (object(13), generation),
+                    root: ping.root, output: &mut *ping.output },
+                CheckpointServiceRead { grant_index: indices[1], file: (object(14), CONFIGURATION_GENERATION),
+                    root: pong.root, output: &mut *pong.output },
+            ];
+            let result = owner.with_checkpoint_service_pair(grants, session, handoff, &request,
+                roles, reads, |members| members.map(|member| *member.image.artifact().digest()));
+            if !ping.output.iter().chain(&*pong.output).all(|&byte| byte == 0) { return Err(err); }
+            Ok(result)
+        };
+        if grants.len() != 3 || visit([0, 2], 2)?.is_ok() || visit([2, 1], 2)?.is_ok()
+            || visit([1, 2], 1)?.is_ok() { return Err(err); }
+        let expected = crate::stopped_fixture::MEMBERS.map(|(_, digest)| digest);
+        if visit([1, 2], CONFIGURATION_GENERATION)?.map_err(|_| err)? != expected { return Err(err); }
+        Ok(())
     }
 
     impl HostedRecoveryImageFile for File {
@@ -2531,6 +2719,52 @@ pub(crate) mod tests {
         SelectedStableSystemRecovery, SelectedStableSystemRecoveryError,
         SelectedStableTotalSystemRecovery,
     };
+
+    pub(crate) fn check_config_only_owner_pair_refusal<const S: usize>(
+        owner: &crate::RecoveredDeploymentTotalControlPlane<1, S, 2, 1, 2>,
+        request: &crate::ServicePairProvisionRequest,
+        roles: [(crate::TotalServicePreparationBinding, &str); 2],
+    ) {
+        use crate::{InstalledServiceRead, RecoveredServicePairError};
+        let (ping, key) = signed_recovery_service_fixture(0x71);
+        let (pong, other_key) = signed_recovery_service_fixture(0x72);
+        let bytes = [0x42; BLOCK_BYTES];
+        let mut backend = build_reachable_total_device(
+            14, 1, &bytes, 1, &bytes, 1, &bytes, &[0x52], [&ping, &pong], None,
+        ).unwrap();
+        let mut block = recovery_block_service().unwrap();
+        let mut scratch = [0; BLOCK_BYTES];
+        let mut session = recover_reachable_files(
+            &mut block, &mut backend, installed_boot_identity(14).unwrap(), &mut scratch,
+        ).unwrap();
+        let (encoded, n) = crate::tests::hosted_handoff_with_override(8, Some(volume().bytes()), 14, None);
+        let boot = BootHandoff::decode(&encoded[..n], |_| {}).unwrap();
+        let grants = owner.configuration().recovered().authorities();
+        assert_eq!(grants.len(), 1);
+        let handle = grants.handle(0).unwrap();
+        assert_eq!(grants.authority_table().authorize(handle, principal(), StorageObjectKind::File,
+            StorageRights::READ), Ok(object(9)));
+        let mut a = [0xa5; 16];
+        let mut b = [0xa5; 16];
+        let result = owner.with_recovered_service_pair(&mut session, &boot, request, roles, [
+            InstalledServiceRead { file: (object(13), CONFIGURATION_GENERATION),
+                handle, root: &key, output: &mut a },
+            InstalledServiceRead { file: (object(14), CONFIGURATION_GENERATION),
+                handle, root: &other_key, output: &mut b },
+        ], |_| panic!("configuration-only owner reached service visitor"));
+        assert!(matches!(result, Err(RecoveredServicePairError::FileAuthority)));
+        assert_eq!((a, b), ([0; 16], [0; 16]));
+        a.fill(0xa5);
+        b.fill(0xa5);
+        let result = owner.with_checkpoint_service_pair(grants, &mut session, &boot, request, roles, [
+            crate::CheckpointServiceRead { grant_index: 0, file: (object(13), CONFIGURATION_GENERATION),
+                root: &key, output: &mut a },
+            crate::CheckpointServiceRead { grant_index: 1, file: (object(14), CONFIGURATION_GENERATION),
+                root: &other_key, output: &mut b },
+        ], |_| panic!("ungranted checkpoint record reached service visitor"));
+        assert!(matches!(result, Err(RecoveredServicePairError::FileAuthority)));
+        assert_eq!((a, b), ([0; 16], [0; 16]));
+    }
 
     #[test]
     fn scoped_pair_read_checks_boot_root_and_withdraws_both_buffers() {

@@ -46,7 +46,7 @@ fn recover_two_role_fixture(
         release,
         key_id,
         &mut output,
-        crate::HostedComponentImages::MixedPreparation,
+        Some(crate::HostedComponentImages::MixedPreparation),
     )
     .unwrap()
     .0

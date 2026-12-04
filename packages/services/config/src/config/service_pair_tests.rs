@@ -298,6 +298,9 @@ fn check_installed_owner_provisioning<const S: usize>(
         .unwrap(),
         activation.release(),
     );
+    hosted_recovery_probe::tests::check_config_only_owner_pair_refusal(
+        owner, &ServicePairProvisionRequest { activation, policy, domains }, roles,
+    );
     // Preflight uses no capacity ledgers. Provisioning below rechecks the request
     // and refuses absent grants even after a successful image inspection.
     let inspect = |policy, activation, roles| {

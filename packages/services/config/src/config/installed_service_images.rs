@@ -9,6 +9,14 @@ pub struct InstalledServiceRead<'a, 'out> {
     pub output: &'out mut [u8],
 }
 
+/// One owner-selected checkpoint record and its expected installed file generation.
+pub struct CheckpointServiceRead<'a, 'out> {
+    pub grant_index: usize,
+    pub file: (StorageObjectId, u64),
+    pub root: &'a TrustRoot,
+    pub output: &'out mut [u8],
+}
+
 // Own the two exclusive scratch borrows for one verification visit. Verified
 // executables borrow these buffers, so they cannot escape the visitor.
 struct ReadScratch<'a>(&'a mut [u8]);
@@ -89,6 +97,109 @@ impl<'a, B: BlockServiceBackend, const D: usize, const S: usize, const E: usize,
             root_generation: self.selected().root_generation(),
             images,
         })
+    }
+}
+
+/// Refusal from the installed session or from the release-selected pair check.
+#[derive(Debug)]
+pub enum RecoveredServicePairError<E> {
+    OwnerMismatch,
+    FileAuthority,
+    Read(InstalledServiceExecutableError<E>),
+    Pair(ServiceGuestPairError),
+}
+
+impl<const G: usize, const S: usize, const A: usize, const K: usize>
+    RecoveredDeploymentTotalControlPlane<G, S, A, K, 2>
+{
+    /// Select existing read-only handles after durable recovery. The provider
+    /// must lend the same committed table held by Config. The indices locate
+    /// records inside that borrow and no handle leaves this operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_checkpoint_service_pair<B: BlockServiceBackend, const D: usize,
+        const N: usize, const E: usize, const O: usize, R>(
+        &self,
+        committed: &CommittedRecoveredStorageAuthorities<G>,
+        session: &mut RecoveredInstalledStableTotalSystemSelection<'_, B, D, N, E, O>,
+        handoff: &BootHandoff,
+        request: &ServicePairProvisionRequest,
+        roles: [(TotalServicePreparationBinding, &str); 2],
+        reads: [CheckpointServiceRead<'_, '_>; 2],
+        visit: impl FnOnce([ServicePairMember<'_, '_>; 2]) -> R,
+    ) -> Result<R, RecoveredServicePairError<B::Error>> {
+        let handles = if core::ptr::eq(committed, self.configuration().recovered().authorities()) {
+            committed.select_file_read_pair(
+                session.installed().principal,
+                reads.each_ref().map(|read| (read.grant_index, read.file.0)),
+            )
+        } else {
+            None
+        };
+        let Some([first, second]) = handles else {
+            for read in reads { read.output.fill(0); }
+            return Err(RecoveredServicePairError::FileAuthority);
+        };
+        let [a, b] = reads;
+        self.with_recovered_service_pair(session, handoff, request, roles, [
+            InstalledServiceRead { file: a.file, handle: first, root: a.root, output: a.output },
+            InstalledServiceRead { file: b.file, handle: second, root: b.root, output: b.output },
+        ], visit)
+    }
+
+    // Both handles must already be valid in this owner's committed table.
+    // No table, grant index or alternate principal is accepted from the caller.
+    fn check_pair_file_reads(
+        &self,
+        installed: InstalledRecoveryDeviceSelection,
+        files: [(StorageObjectId, StorageHandle); 2],
+    ) -> bool {
+        use mrml_storage::{StorageObjectKind, StorageRights};
+        let grants = self.configuration().recovered().authorities();
+        files[0].0 != files[1].0 && files.iter().all(|&(object, handle)| {
+            grants.authority_table()
+                .authorize(handle, installed.principal, StorageObjectKind::File, StorageRights::READ)
+                == Ok(object)
+        })
+    }
+
+    /// Lend both checked members for one visit. The installed provider retains
+    /// its session and the recovered Config owner retains its file grants.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_recovered_service_pair<B: BlockServiceBackend, const D: usize,
+        const N: usize, const E: usize, const O: usize, R>(
+        &self,
+        session: &mut RecoveredInstalledStableTotalSystemSelection<'_, B, D, N, E, O>,
+        handoff: &BootHandoff,
+        request: &ServicePairProvisionRequest,
+        roles: [(TotalServicePreparationBinding, &str); 2],
+        reads: [InstalledServiceRead<'_, '_>; 2],
+        visit: impl FnOnce([ServicePairMember<'_, '_>; 2]) -> R,
+    ) -> Result<R, RecoveredServicePairError<B::Error>> {
+        let installed = session.installed();
+        let admission = self.installed_admission();
+        let grants = self.configuration().recovered().authorities();
+        let refusal = if installed != admission.installed()
+            || request.activation != admission.release().active_release()
+            || request.policy != admission.policy()
+            || grants.epoch() != request.policy.authority_epoch()
+            || grants.volume() != session.selected().volume()
+            || grants.root_generation() != session.selected().root_generation()
+        {
+            Some(RecoveredServicePairError::OwnerMismatch)
+        } else if !self.check_pair_file_reads(installed, reads.each_ref().map(|r| (r.file.0, r.handle))) {
+            Some(RecoveredServicePairError::FileAuthority)
+        } else {
+            None
+        };
+        if let Some(error) = refusal {
+            for read in reads { read.output.fill(0); }
+            return Err(error);
+        }
+        session.with_verified_service_pair(
+            handoff, reads, grants.authority_table(), installed.principal,
+            |_, files| request.check_images(self, files, roles).map(visit)
+                .map_err(RecoveredServicePairError::Pair),
+        ).map_err(RecoveredServicePairError::Read)?
     }
 }
 
