@@ -1,23 +1,6 @@
 //! Tor directory SHA-256 known answers. This module exists only in crypto unit tests.
 //! https://spec.torproject.org/dir-spec/netdoc.html
-use super::{Sha256, decode, modular_power, rsa_pkcs1_sha256_verify};
-
-// Local fixture profile: full-width RSA-2048 and public exponent 65537.
-fn verify_directory_sha256(modulus: &[u8], signed_bytes: &[u8], signature: &[u8]) -> bool {
-    let mut recovered = [0u8; 256];
-    if modulus.len() != recovered.len()
-        || modulus[0] & 0x80 == 0
-        || modular_power(modulus, &[1, 0, 1], signature, &mut recovered).is_err()
-    {
-        return false;
-    }
-    let mut expected = [0xff; 256];
-    expected[..2].copy_from_slice(&[0, 1]);
-    let separator = expected.len() - 33;
-    expected[separator] = 0;
-    expected[separator + 1..].copy_from_slice(&Sha256::digest(signed_bytes));
-    recovered == expected
-}
+use super::{decode, verify_directory_sha256, rsa_pkcs1_sha256_verify};
 
 #[test]
 fn exact_raw_digest_encoding_only() {

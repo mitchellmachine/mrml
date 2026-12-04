@@ -28,6 +28,7 @@ source = "packages/tests/tor-protocol/src/lib.rs"
 
 [[dependency]]
 alias = "mrml_crypto"
+test_provider_profile = "directoryfixture"
 compile_name = "mrml-crypto"
 package = "org.mrml.library.crypto"
 scope = "compile"

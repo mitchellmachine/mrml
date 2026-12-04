@@ -12,31 +12,7 @@ struct SyntheticVerdict {
     valid: bool,
 }
 
-// Canonical UTC strings have chronological byte ordering after calendar checks.
-fn utc(s: &str) -> Option<&str> {
-    super::super::timestamp(s)?;
-    let year: u32 = s[..4].parse().ok()?;
-    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let days = match &s[5..7] {
-        "02" => {
-            if leap {
-                29
-            } else {
-                28
-            }
-        }
-        "04" | "06" | "09" | "11" => 30,
-        "01" | "03" | "05" | "07" | "08" | "10" | "12" => 31,
-        _ => return None,
-    };
-    let day = s[8..10].parse::<u8>().ok()?;
-    (year > 0
-        && (1..=days).contains(&day)
-        && &s[11..13] < "24"
-        && &s[14..16] < "60"
-        && &s[17..19] < "60")
-        .then_some(s)
-}
+use crate::authority_netdoc::utc;
 
 pub(super) fn live_window(prefix: &str, now: &str) -> Option<()> {
     let time = |field: &str| utc(prefix.lines().find_map(|row| row.strip_prefix(field))?);
@@ -157,4 +133,44 @@ fn window_comes_from_signed_bytes_and_uses_exclusive_expiry() {
         decide(&doc.replace("01:00:00", "02:00:00"), "2026-01-01 00:00:00"),
         None
     );
+}
+
+// Detached signatures from disposable RSA-2048 keys with exponent 65537.
+#[test]
+fn detached_signatures_require_two_selected_keys_on_one_document() {
+    const KEY_0: &str = "9B5F2DDED2A640595DF484E9945ED2E480CC4D75E142B6C72554B14181EC7675FEE4A93D732A8D9FB91B608000E0480ED852497BCA9E6E05DD4597160E8C916E3BCCD68BC1B4783CC053ECB35E2BC5B4FECD15BBDE2ACBE78195C434C3691C42E17219B514BE17C73DAB0CC47885ACA2AF57333C6806DCE25207DE85F7397CE256BF1A5B7FDDFB3F3C84CB9F7EC5B66FBCCB96C5BD7B8176A5AE89BE9825B5327DA4C7299F770A570A1AF7A305D5C1D095A5330F72BFA3230726D78DD8798D65258467F944F07EE0419A01F2E9ED66BB1734A5A921EB54B341BE1588CCFC6BCEF82646EF750F5D8AE73ACC9EEB9CAB8680B44415709F78C503DD570CF9CCB8A5";
+    const SIG_0: &str = "6F04DBDDE4D5EB3D595BEF4E66E7D3E981C7FCD01DCEA8A288DBF071283E86FF7E124B4C3FB9F0BD41A5ABCB15FCFF65065EDA5758E3AD96ED3B09E33AB2E10F6F6E3A1A7D7CB37B668B28A8794CD2F7624845137FCF7BFF53432271631C16B036BD5613A579FC2BA47D48616EF0C3E6D0C93138E001B65D07C7E6D56E3713163043FB10924CCE4BD58B535174C0529AF0F96F284978B446D053FD39CE05F8BD2058F76E07F8B7D127E823CE63D4886DD36B6921F2FE97572FB4316F76A4EB7361FA7365B9A23B5BC3EAE4C1E4568B0BFA519B2ACAF0B9437EA11D62A90833550860B904EEA492B01D2DEAA60AE04894E14CC1C289484DDF93D369F15A242803";
+    const KEY_1: &str = "BFA9DFDCD07BDFC3761739352C239466EA30FD6B5ADF48C1B25407BE17415268346CC5C38C01448340898E6537203B4C83379ABFE2318C747F54890C1768A5795E1F7E24F429AFF0E08A96ED2068D11A4674F2B092DE0ADA61A47496DB74285B32A5B12D2CF1B455ED2429371D204FA2786BDB328E4749B438E5792112DBCE43A760B7D7349C10F9FFA0C72A82EF8561A05F137D2DDB3990D97F463C48C8975552299C725139079E8D30B097AF36CCDBA3E6D52A05F2976DB4B9BF92D9E346DBC36B33C66C7DF168D8ACCEE235046F4BF25C0B271B8A013AA421CBE5D3712364480883B6C6AB1AA3A0422C64566FE1E3155E1FE0549E30E8FE8F92A87C340591";
+    const SIG_1: &str = "25BF1618D619A1CC86542E63A0D951F230712BA08856CD9205EB1DCCA9C5DEE749AC8DA431D24F5FC4C651746BD7DD5B78FC5123B7039D7F2AB60040220A5F26747DCCAB16022EDAEF0F1E0F929732A173ABF7DC98E28BCE00924F78030C6156A4E0DD02D36D09B25034D1A25521C6BB0062E62079129842EC2884E0A0D2BAAEF0C0395DC66A1D1F64BEDFDF681D01081CE533AD4A4FB2291AAE5987292027D72692A404348624AEC18E595FCB254C433D04E87950786535861E44ECFCDC989D87122C5C95186A8E144B83FEEA22C589F7418A214CCC52D6F598E866D3D966133B1827ABA1B19B5A1B6CA42A8CB3EA83133430F42CF5BCD2EAAD12C680D7C0E0";
+    fn bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    let keys = [bytes(KEY_0), bytes(KEY_1)];
+    let signatures = [bytes(SIG_0), bytes(SIG_1)];
+    let pins = keys.each_ref().map(|key| Sha256::digest(key));
+    let (body, suffix) = fixture();
+    let document = body + &suffix;
+    let changed = document.replace("contact Example", "contact Other");
+    let verify = |doc: &str, key: usize, sig: usize| {
+        let signed = parse(doc.as_bytes()).unwrap().signed_bytes;
+        SyntheticVerdict {
+            authority: pins[key],
+            signed_digest: Sha256::digest(signed),
+            valid: mrml_crypto::verify_directory_sha256(&keys[key], signed, &signatures[sig]),
+        }
+    };
+    let decide = |votes: &[SyntheticVerdict]| {
+        quorum(document.as_bytes(), &pins, "2026-01-01 00:00:00", votes)
+    };
+    let a = verify(&document, 0, 0);
+    let b = verify(&document, 1, 1);
+    assert_eq!(decide(&[a, b]), Some(()));
+    assert_eq!(decide(&[a]), None);
+    assert_eq!(decide(&[a, a]), None);
+    assert_eq!(decide(&[a, verify(&document, 1, 0)]), None);
+    let altered = verify(&changed, 1, 1);
+    assert!(!altered.valid);
+    assert_eq!(decide(&[a, altered]), None);
 }
