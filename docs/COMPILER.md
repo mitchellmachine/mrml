@@ -495,11 +495,21 @@ in the value namespace and take explicit type arguments. The `offset_of`
 macro binds in a separate macro namespace and retains its own visibility.
 Scalar module initializers can call all three imports by their local names
 or through `self::` and `crate::`. Hosted compilation can import up to eight
-enum declarations through repeated `--extern-enum CRATE=PATH` arguments and one public Copy struct from
-`--extern-record CRATE=PATH`. The record declaration has a single public
-Boolean field and an inherent implementation containing record constants.
-Both imports can appear in one group and retain their own crate and type
-identity. Other external imports produce a source error.
+enum declarations through repeated `--extern-enum CRATE=PATH` arguments and
+up to eight public Copy records through `--extern-record CRATE=PATH`. A
+public Copy enum with multiple single-field tuple variants can be imported
+and aliased before its layout is available. Its representation is required
+for layout queries and value operations. Public Copy record inputs with up
+to two lifetime parameters can also be imported as names. A type alias can
+instantiate them with explicit `'static` arguments while their layouts are
+unavailable. A record with equally sized scalar fields supports hosted
+x86-64 size and alignment
+queries, including when the fields are private. Public single-Boolean-field
+records can also supply inherent constants. Records whose fields name a type
+dependency can be imported and aliased before their layout is known.
+Layout queries and fields typed with such records require a supported layout.
+The declarations can appear in one import group and retain their crate and type
+identity.
 
 An inherent implementation for a local one-field Boolean struct can declare
 constants of the form `const NAME: Self = Self { field: true };`. An
@@ -508,8 +518,12 @@ initialized from these constants, including public constants of a supplied
 external record. This path folds a Boolean conditional with integer literal
 branches after checking the condition and both result types.
 On hosted x86-64, size and alignment queries also support default Rust structs
-whose fields occupy equal-width primitive scalar slots. Field offsets for
-multi-field default Rust structs still require a supported representation.
+with uniform field layouts, including primitive scalar fields and supported
+imported records. Field offsets for multi-field default Rust structs still
+require a supported representation. Imported private field offsets remain
+unavailable through an enclosing struct. Hosted queries for the prelude
+`Option<T>` also support imported records of uniform integer fields. These
+records require a discriminant because every payload bit pattern is valid.
 Boolean and integer constant initializers, const-helper bodies, and inline
 const blocks can read previously evaluated module constants through their
 aliases. Local bindings keep precedence. Initializers can also call
@@ -764,9 +778,12 @@ The field type must have only unit variants, implicit discriminants, and
 one-byte size and alignment. The field's variants plus the outer unit
 alternatives must fit the 256 byte values. Configuration selects the
 active fields and variants before this check. Local type aliases can name
-the field type. This shape supports size and alignment queries.
+the field type. This shape supports size and alignment queries. Locally
+declared enums with multiple tuple variants can also use layout queries
+when every payload is a single field of the same integer type up to
+64 bits. Local aliases resolve before checking that the field types match.
 
-The field type can be declared locally or imported from the explicitly
+The native enum field type can be declared locally or imported from the explicitly
 supplied Rust declaration at `CRATE=PATH`. The file must define one public
 native enum with implicit one-byte tags and may carry the layout-neutral
 built-in derives `Clone`, `Copy`, `Debug`, `Eq`, and `PartialEq`. The input

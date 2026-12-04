@@ -21,7 +21,7 @@ pub(super) fn fold<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     if function.abi != FunctionAbi::C
         || !function.has_native_export_name()
         || function.parameter_count() != 0
-        || (module.external_bool_record.is_none()
+        || (module.external_records.iter().all(|record| record.implementation.is_none())
             && !module.items().iter().flatten().any(|item| matches!(item, Item::InherentRecordImpl(_))))
         || !Lexer::new(function.body_expression).next_token().ok().flatten()
             .is_some_and(|token| token.text == "let")
@@ -41,7 +41,8 @@ fn record_type<'module, 'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     path: &'source str,
 ) -> Option<&'module StructDeclaration<'source>> {
-    module.external_bool_record_declaration(path)
+    module.external_record_declaration(path)
+        .filter(|external| external.implementation.is_some())
         .map(|external| &external.declaration)
         .or_else(|| module.local_record(path))
 }
@@ -74,9 +75,11 @@ fn fold_body<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             return Ok(None);
         };
         let Some(record) = record_type(module, path) else { return Ok(None) };
-        let member = if let Some(external) = module.external_bool_record_declaration(path) {
-            external.implementation.constants.iter().flatten()
-                .find(|member| member.public && member.name.text == associated.text)
+        let member = if let Some(external) = module.external_record_declaration(path) {
+            external.implementation.as_ref().and_then(|implementation| {
+                implementation.constants.iter().flatten()
+                    .find(|member| member.public && member.name.text == associated.text)
+            })
         } else {
             // A local record with an explicit implementation may require destruction.
             if module.items().iter().flatten().any(|item| {
@@ -149,9 +152,299 @@ mod tests {
     );
 
     #[test]
+    fn option_layout_uses_a_discriminant_for_imported_integer_records() {
+        use crate::{
+            CodegenOptions, ExternalRecord, HostedTypeImports, SemanticErrorKind,
+            compile_hosted_source_function_with_type_imports,
+        };
+        const HEADER: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ";
+        const BODY: &str = concat!(
+            "const SIZE: usize = core::mem::size_of::<Option<Alias>>(); ",
+            "const ALIGN: usize = core::mem::align_of::<Option<Alias,>>(); ",
+        );
+        let target = TargetLayout::X86_64;
+        let span = ExternalRecord::parse(
+            "library", "#[derive(Clone, Copy)] pub struct Span { start: usize, end: usize }", target,
+        ).unwrap();
+        let bits = ExternalRecord::parse(
+            "library", "#[derive(Clone, Copy)] pub struct Bits { left: bool, right: bool }", target,
+        ).unwrap();
+        let records = [span, bits];
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let compile = |source: &str| {
+                compile_hosted_source_function_with_type_imports::<1024, 256, 12, 4, 8, 32>(
+                    source, "answer", format, target, CodegenOptions::CHECKED,
+                    HostedTypeImports { unit_enums: &[], records: &records },
+                ).map(|(object, _)| object)
+            };
+            let source = [
+                "use library::Span as Alias; ", BODY, HEADER, "{ (SIZE * 10 + ALIGN) as i32 }",
+            ].concat();
+            assert_eq!(
+                compile(&source).unwrap().bytes(),
+                compile(&[HEADER, "{ 248 }"].concat()).unwrap().bytes(),
+            );
+            for prefix in [
+                "struct Option; use library::Span as Alias; ",
+                "use library::Span as Option; use library::Span as Alias; ",
+                "use library::Bits as Alias; ",
+            ] {
+                let refused = [prefix, BODY, HEADER, "{ SIZE as i32 }"].concat();
+                assert_eq!(
+                    compile(&refused).unwrap_err().kind,
+                    CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedSizeOfType),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn imported_record_fields_preserve_enclosing_layout_and_privacy() {
+        use crate::{
+            CodegenOptions, ExternalRecord, HostedTypeImports, SemanticErrorKind,
+            compile_hosted_source_function_with_type_imports,
+        };
+        const DECLARATION: &str =
+            "#[derive(Clone, Copy)] pub struct Pair { low: u16, high: u16 }";
+        const IMPORT: &str = "use library::Pair as Foreign; type Alias = Foreign; ";
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ";
+        let target = TargetLayout::X86_64;
+        let records = [ExternalRecord::parse("library", DECLARATION, target).unwrap()];
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let compile = |source: &str| {
+                compile_hosted_source_function_with_type_imports::<1024, 256, 12, 4, 8, 32>(
+                    source, "answer", format, target, CodegenOptions::CHECKED,
+                    HostedTypeImports { unit_enums: &[], records: &records },
+                ).map(|(object, _)| object)
+            };
+            let queries = concat!(
+                "const S: usize = core::mem::size_of::<Outer>(); ",
+                "const A: usize = core::mem::align_of::<Outer>(); ",
+            );
+            let default = [
+                IMPORT, "struct Outer { first: Alias, second: Foreign } ",
+                queries, ENTRY, "{ (S * 10 + A) as i32 }",
+            ].concat();
+            let c_declaration = "#[repr(C)] struct Outer { tag: u16, item: Alias } ";
+            let c_placement = [
+                IMPORT, c_declaration, queries,
+                "const O: usize = core::mem::offset_of!(Outer, item); ",
+                ENTRY, "{ (S * 6 + A * 2 + O) as i32 }",
+            ].concat();
+            for (source, literal) in [(default, "{ 82 }"), (c_placement, "{ 42 }")] {
+                assert_eq!(
+                    compile(&source).unwrap().bytes(),
+                    compile(&[ENTRY, literal].concat()).unwrap().bytes(),
+                );
+            }
+            let private_offset = [
+                IMPORT, c_declaration,
+                "const O: usize = core::mem::offset_of!(Outer, item.low); ",
+                ENTRY, "{ O as i32 }",
+            ].concat();
+            assert_eq!(
+                compile(&private_offset).unwrap_err().kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedOffsetOfField),
+            );
+        }
+    }
+
+    #[test]
+    fn imported_private_scalar_records_have_nominal_layouts() {
+        use crate::{
+            CodegenOptions, ExternalRecord, HostedTypeImports, MAX_HOSTED_EXTERNAL_RECORDS,
+            SemanticErrorKind, compile_hosted_source_function_with_type_imports,
+        };
+        const DECLARATION: &str =
+            "#[derive(Clone, Copy)] pub struct Pair { low: u16, high: u16 }";
+        const IMPORTS: &str =
+            "use first::Pair as Wide; use second::Pair as Narrow; type WideAlias = Wide; ";
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32";
+        let target = TargetLayout::X86_64;
+        let wide = ExternalRecord::parse("first", DECLARATION, target).unwrap();
+        let narrow = ExternalRecord::parse(
+            "second", "#[derive(Clone, Copy)] pub struct Pair { low: u8, high: u8 }", target,
+        ).unwrap();
+        let records = [wide, narrow];
+
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let compile = |source: &str, records: &[ExternalRecord<'_>]| {
+                compile_hosted_source_function_with_type_imports::<1024, 256, 12, 4, 8, 32>(
+                    source, "answer", format, target, CodegenOptions::CHECKED,
+                    HostedTypeImports { unit_enums: &[], records },
+                ).map(|(object, _)| object)
+            };
+            let dimensions = concat!(
+                "const S: usize = core::mem::size_of::<WideAlias>(); ",
+                "const A: usize = core::mem::align_of::<[Narrow; 2]>(); ",
+            );
+            let source = [IMPORTS, dimensions, ENTRY, " { (S * 10 + A + 1) as i32 }"].concat();
+            let expected = [ENTRY, " { 42 }"].concat();
+            for records in [records, [narrow, wide]] {
+                assert_eq!(
+                    compile(&source, &records).unwrap().bytes(),
+                    compile(&expected, &[]).unwrap().bytes(),
+                );
+            }
+            let private_offset = [
+                IMPORTS, "const OFFSET: usize = core::mem::offset_of!(WideAlias, low); ",
+                ENTRY, " { OFFSET as i32 }",
+            ].concat();
+            assert_eq!(
+                compile(&private_offset, &records).unwrap_err().kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedOffsetOfField),
+            );
+            let private_literal = [
+                IMPORTS, ENTRY, " { let _ = WideAlias { low: 1, high: 2 }; 42 }",
+            ].concat();
+            assert!(matches!(
+                compile(&private_literal, &records).unwrap_err().kind,
+                CompileErrorKind::Codegen(_),
+            ));
+            assert_eq!(
+                compile(&expected, &[wide, wide]).unwrap_err().kind,
+                CompileErrorKind::Parse(ParseErrorKind::DuplicateExternalTypeInput),
+            );
+            assert_eq!(
+                compile(&expected, &[wide; MAX_HOSTED_EXTERNAL_RECORDS + 1]).unwrap_err().kind,
+                CompileErrorKind::Parse(ParseErrorKind::TooManyExternalRecordInputs),
+            );
+        }
+        assert_eq!(
+            ExternalRecord::parse(
+                "first", &DECLARATION.replace("high: u16", "high: u32"), target,
+            ).unwrap_err().kind,
+            ParseErrorKind::UnsupportedExternalRecordDeclaration,
+        );
+    }
+
+    #[test]
+    fn imported_lifetime_records_resolve_explicit_static_arguments() {
+        use crate::{
+            CodegenOptions, ExternalRecord, HostedTypeImports, SemanticErrorKind,
+            compile_hosted_source_function_with_type_imports,
+        };
+        const DECLARATION: &str = concat!(
+            "#[derive(Clone, Copy)] pub struct Borrowed<'a, 'b> { ",
+            "items: [Part<'a>; N], chosen: &'b u8 }",
+        );
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 ";
+        let target = TargetLayout::X86_64;
+        let records = [ExternalRecord::parse("library", DECLARATION, target).unwrap()];
+
+        for descriptor in [
+            DECLARATION.replace("'a, 'b", "'a, 'a"),
+            DECLARATION.replace("'a, 'b", "'a: 'b, 'b"),
+            DECLARATION.replace("'a, 'b", "'a, 'b, 'c"),
+            DECLARATION.replace("'a, 'b", "'a, T"),
+            DECLARATION.replace("Part<'a>", "Part<'other>"),
+            DECLARATION.replace("&'b u8", "&'static u8"),
+            DECLARATION.replace("pub struct", "struct"),
+        ] {
+            assert!(ExternalRecord::parse("library", &descriptor, target).is_err(), "{descriptor}");
+        }
+
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let compile = |source: &str| compile_hosted_source_function_with_type_imports::<
+                1024, 256, 12, 4, 8, 32,
+            >(
+                source, "answer", format, target, CodegenOptions::CHECKED,
+                HostedTypeImports { unit_enums: &[], records: &records },
+            ).map(|(object, _)| object);
+            let source = |ty, body| [
+                "use library::Borrowed as Imported; type Alias = ", ty, "; ", ENTRY, body,
+            ].concat();
+            let expected = [ENTRY, "{ 42 }"].concat();
+            assert_eq!(
+                compile(&source("Imported<'static, 'static,>", "{ 42 }")).unwrap().bytes(),
+                compile(&expected).unwrap().bytes(),
+            );
+            for ty in ["Imported", "Imported<'static>", "Imported<'static, 'static, 'static>",
+                "Imported<'static, '_>", "Imported<'static, 'other>"]
+            {
+                assert_eq!(
+                    compile(&source(ty, "{ 42 }")).unwrap_err().kind,
+                    CompileErrorKind::Semantic(SemanticErrorKind::UnknownScalarTypeAliasTarget),
+                    "{ty}",
+                );
+            }
+            let query = concat!(
+                "use library::Borrowed as Imported; type Alias = Imported<'static, 'static>; ",
+                "const N: usize = core::mem::size_of::<Alias>(); ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { N as i32 }",
+            );
+            assert_eq!(
+                compile(query).unwrap_err().kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedSizeOfType),
+            );
+            let same_name = concat!(
+                "use library::Borrowed as Imported; type Alias = Imported<'static, 'static>; ",
+                "struct Borrowed; trait Mark {} impl Mark for Borrowed {} ",
+                "fn needs_mark() where Alias: Mark {} ",
+                "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+            );
+            let error = compile(same_name).unwrap_err();
+            assert!(matches!(error.kind, CompileErrorKind::TraitImplementation(_)));
+            let span = error.span.unwrap();
+            assert_eq!(&same_name[span.start..span.end], "Alias");
+        }
+    }
+
+    #[test]
+    fn imported_records_with_named_fields_resolve_without_a_layout() {
+        use crate::{
+            CodegenOptions, ExternalRecord, HostedTypeImports, SemanticErrorKind,
+            compile_hosted_source_function_with_type_imports,
+        };
+
+        const DECLARATION: &str = concat!(
+            "#[derive(Clone, Copy, Debug, Eq, PartialEq)] ",
+            "pub struct Report { pub kind: Kind, pub location: Option<Span> }",
+        );
+        const IMPORTS: &str = "use library::Report as Imported; type Alias = Imported; ";
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32";
+        let target = TargetLayout::X86_64;
+        let records = [ExternalRecord::parse("library", DECLARATION, target).unwrap()];
+
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let compile = |source: &str| {
+                compile_hosted_source_function_with_type_imports::<1024, 256, 12, 4, 8, 32>(
+                    source, "answer", format, target, CodegenOptions::CHECKED,
+                    HostedTypeImports { unit_enums: &[], records: &records },
+                ).map(|(object, _)| object)
+            };
+            let expected = [ENTRY, " { 42 }"].concat();
+            assert_eq!(
+                compile(&[IMPORTS, &expected].concat()).unwrap().bytes(),
+                compile(&expected).unwrap().bytes(),
+            );
+            assert_eq!(
+                compile(&[IMPORTS.replace("Report", "Missing").as_str(), &expected].concat())
+                    .unwrap_err().kind,
+                CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath),
+            );
+            for name in ["Alias", "*const Alias"] {
+                let source = [
+                    IMPORTS, "const N: usize = core::mem::size_of::<", name, ">(); ",
+                    ENTRY, " { N as i32 }",
+                ].concat();
+                assert_eq!(
+                    compile(&source).unwrap_err().kind,
+                    CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedSizeOfType),
+                );
+            }
+            let enclosing = [IMPORTS, "struct Outer { inner: Alias } ", &expected].concat();
+            assert_eq!(
+                compile(&enclosing).unwrap_err().kind,
+                CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType),
+            );
+        }
+    }
+
+    #[test]
     fn imported_record_constants_use_a_public_nominal_type() {
         use crate::{
-            CodegenOptions, ExternalBoolRecord, ExternalUnitEnum, HostedTypeImports,
+            CodegenOptions, ExternalRecord, ExternalUnitEnum, HostedTypeImports,
             compile_hosted_source_function_with_type_imports,
         };
 
@@ -167,11 +460,12 @@ mod tests {
             "{ let selected: Alias = Settings::ON; if selected.flag { 42 } else { 7 } }",
         );
         let target = TargetLayout::X86_64;
-        let external = ExternalBoolRecord::parse("library", DECLARATION, target).unwrap();
+        let external = ExternalRecord::parse("library", DECLARATION, target).unwrap();
         let enum_source = "#[derive(Clone, Copy)] pub enum Mode { Default, Alternate }";
         let unit_enum = ExternalUnitEnum::parse("library", enum_source, target).unwrap();
         let enums = [unit_enum];
-        let imports = HostedTypeImports { unit_enums: &enums, bool_record: Some(&external) };
+        let records = [external];
+        let imports = HostedTypeImports { unit_enums: &enums, records: &records };
 
         for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
             let compile = |source: &str| {
@@ -216,7 +510,7 @@ mod tests {
             DECLARATION.replace("PartialEq, ", ""),
         ] {
             assert_eq!(
-                ExternalBoolRecord::parse("library", &input, target).unwrap_err().kind,
+                ExternalRecord::parse("library", &input, target).unwrap_err().kind,
                 ParseErrorKind::UnsupportedExternalRecordDeclaration,
             );
         }

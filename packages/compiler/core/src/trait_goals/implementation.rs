@@ -1443,26 +1443,35 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 crate::parser::TypeBinding::Primitive(primitive) => primitive,
                 crate::parser::TypeBinding::SizedMarker
                 | crate::parser::TypeBinding::ExternalUnitEnum(_)
-                | crate::parser::TypeBinding::ExternalBoolRecord
+                | crate::parser::TypeBinding::ExternalRecord(_)
                 | crate::parser::TypeBinding::EnumVariant { .. } => continue,
                 crate::parser::TypeBinding::Declaration(index) => match &module.items()[index] {
                     Some(Item::Struct(structure)) => structure.name,
                     Some(Item::Enum(enumeration)) => enumeration.name,
                     Some(Item::TypeAlias(alias)) => {
                         if module.external_unit_enum_variants(alias.target.text).is_some()
-                            || module.external_bool_record_declaration(alias.target.text).is_some()
+                            || module.external_record_declaration(alias.target.text).is_some()
                         {
                             continue;
                         }
                         if let Some(target) = module.trait_object_alias_target(alias.target.text) {
                             target
                         } else {
-                            crate::semantics::resolve_module_type_name(module, alias.target.text)
-                                .map_err(|_| SourceTraitImplementationError {
-                                    kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
-                                    span: target_span,
-                                })?
-                                .name()
+                            let resolved = crate::semantics::resolve_module_type_name(
+                                module, alias.target.text,
+                            ).map_err(|_| SourceTraitImplementationError {
+                                kind: SourceTraitImplementationErrorKind::UnsupportedSelfType,
+                                span: target_span,
+                            })?;
+                            // A foreign declaration's bare name is not a local type identity.
+                            if matches!(
+                                resolved,
+                                crate::semantics::ResolvedSourceType::ExternalNominalEnum(_)
+                                    | crate::semantics::ResolvedSourceType::ExternalRecord(_)
+                            ) {
+                                continue;
+                            }
+                            resolved.name()
                         }
                     }
                     _ => continue,

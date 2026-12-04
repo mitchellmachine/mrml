@@ -457,7 +457,7 @@ pub fn analyze_constants<
                 // Trait checking validates aliases that resolve to trait object types.
                 if module.trait_object_alias_target(alias.target.text).is_none()
                     && module.external_unit_enum_variants(alias.target.text).is_none()
-                    && module.external_bool_record_declaration(alias.target.text).is_none()
+                    && module.external_record_declaration(alias.target.text).is_none()
                 {
                     resolve_layout_leaf(
                         module,
@@ -651,6 +651,8 @@ pub(crate) enum ResolvedSourceType<'module, 'source> {
         alias_index: Option<usize>,
     },
     Enum(&'module crate::EnumDeclaration<'source>),
+    ExternalRecord(&'module crate::ExternalRecord<'source>),
+    ExternalNominalEnum(&'module crate::ExternalUnitEnum<'source>),
     Tuple {
         source: &'source str,
         alias_index: Option<usize>,
@@ -678,6 +680,8 @@ impl<'source> ResolvedSourceType<'_, 'source> {
             | Self::RawPointer { source, .. }
             | Self::Reference { source, .. } => source,
             Self::Enum(declaration) => declaration.name,
+            Self::ExternalRecord(record) => record.declaration.name,
+            Self::ExternalNominalEnum(enumeration) => enumeration.declaration.name,
             Self::Array { source, .. } | Self::Tuple { source, .. } => source,
             Self::Struct { declaration, .. } => declaration.name,
         }
@@ -783,6 +787,9 @@ fn resolve_module_type_name_with_options<
         {
             return Ok(ResolvedSourceType::FunctionPointer(name));
         }
+        if let Some(record) = module.external_static_record_declaration(name) {
+            return Ok(ResolvedSourceType::ExternalRecord(record));
+        }
         let (identifier, qualified) = crate::parser::flat_type_name(name)
             .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
         if !qualified {
@@ -811,6 +818,14 @@ fn resolve_module_type_name_with_options<
             Some((index, Item::TypeAlias(alias))) => {
                 name = alias.target.text;
                 alias_index = Some(index);
+            }
+            None => {
+                return module.external_record_declaration(name)
+                    .map(ResolvedSourceType::ExternalRecord)
+                    .or_else(|| module.external_unit_enum_declaration(name)
+                        .filter(|enumeration| enumeration.layout_is_unresolved())
+                        .map(ResolvedSourceType::ExternalNominalEnum))
+                    .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget);
             }
             _ => return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget),
         }
@@ -942,6 +957,16 @@ fn resolve_layout_leaf_with_budget<
                 }
                 name = pointee;
                 requires_sized = false;
+            }
+            ResolvedSourceType::ExternalNominalEnum(_)
+                if !matches!(context, LayoutTypeContext::Alias) =>
+            {
+                return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget);
+            }
+            ResolvedSourceType::ExternalRecord(record)
+                if record.layout.is_none() && !matches!(context, LayoutTypeContext::Alias) =>
+            {
+                return Err(SemanticErrorKind::UnknownScalarTypeAliasTarget);
             }
             leaf => return Ok((pointer.unwrap_or(leaf), through_array)),
         }
@@ -1220,7 +1245,9 @@ fn portable_type_size<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             let size = portable_type_size(module, shape.element, target, remaining, constants)?;
             array_layout_byte_size(module, shape, size, target, constants)
         }
-        ResolvedSourceType::Struct { .. } => None,
+        ResolvedSourceType::Struct { .. }
+        | ResolvedSourceType::ExternalRecord(_)
+        | ResolvedSourceType::ExternalNominalEnum(_) => None,
     }
 }
 
@@ -1369,8 +1396,8 @@ fn scalar_byte_size(name: &str, pointer_bits: u8) -> Option<u128> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct CStructLayout {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CStructLayout {
     size: u128,
     alignment: u128,
 }
@@ -1394,6 +1421,9 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     states: &mut [CLayoutState; MAX_ITEMS],
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<CStructLayout> {
+    if let Some(payload) = crate::parser::prelude_option_payload(name) {
+        return x86_64_optional_integer_record_layout(module, payload);
+    }
     match resolve_module_type_name(module, name).ok()? {
         ResolvedSourceType::Scalar(name) | ResolvedSourceType::Float(name) => {
             let size = scalar_byte_size(name, target.pointer_bits())?;
@@ -1443,7 +1473,30 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         ResolvedSourceType::Struct { index, declaration } => {
             x86_64_c_struct_layout(module, index, declaration, target, states, constants)
         }
+        ResolvedSourceType::ExternalRecord(record) => record.layout,
+        ResolvedSourceType::ExternalNominalEnum(_) => None,
     }
+}
+
+fn x86_64_optional_integer_record_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
+    payload: &str,
+) -> Option<CStructLayout> {
+    if !module.resolves_prelude_option() {
+        return None;
+    }
+    let record = module.external_record_declaration(payload)?;
+    if !record.declaration.fields().iter().flatten().all(|field| {
+        crate::IntegerType::from_name(crate::parser::ungrouped_type(field.ty.text)).is_some()
+    }) {
+        return None;
+    }
+    // Every bit pattern of the uniform integer fields is valid, so Option
+    // needs a discriminant in addition to the aligned payload.
+    let layout = record.layout?;
+    let alignment = layout.alignment;
+    let size = align_c_struct_size(layout.size.checked_add(1)?, alignment)?;
+    (size <= i64::MAX as u128).then_some(CStructLayout { size, alignment })
 }
 
 fn x86_64_transparent_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
@@ -1496,9 +1549,9 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             alignment: declaration.minimum_alignment(),
         });
     }
-    // With uniform scalar slots, layout dimensions are independent of field order.
+    // With uniform field layouts, size and alignment are independent of field order.
     if !declaration.c_repr && !declaration.repr_transparent && declaration.fields().len() > 1 {
-        return uniform_native_scalar_struct_layout(module, declaration, target);
+        return uniform_native_struct_layout(module, declaration, target);
     }
     match states[index] {
         CLayoutState::Checking => return None,
@@ -1520,30 +1573,51 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     Some(layout)
 }
 
-fn uniform_native_scalar_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+fn uniform_native_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     declaration: &crate::StructDeclaration<'_>,
     target: TargetLayout,
 ) -> Option<CStructLayout> {
+    uniform_struct_layout(declaration, |name| {
+        match resolve_module_type_name(module, name).ok()? {
+            ResolvedSourceType::Scalar(ty) | ResolvedSourceType::Float(ty) => {
+                scalar_struct_field_layout(ty, target)
+            }
+            ResolvedSourceType::Character => scalar_struct_field_layout("char", target),
+            ResolvedSourceType::ExternalRecord(record) => record.layout,
+            _ => None,
+        }
+    })
+}
+
+fn scalar_struct_field_layout(name: &str, target: TargetLayout) -> Option<CStructLayout> {
+    let size = scalar_byte_size(name, target.pointer_bits())?;
+    Some(CStructLayout { size, alignment: size })
+}
+
+pub(crate) fn standalone_native_scalar_struct_layout(
+    declaration: &crate::StructDeclaration<'_>,
+    target: TargetLayout,
+) -> Option<CStructLayout> {
+    uniform_struct_layout(declaration, |name| {
+        scalar_struct_field_layout(crate::parser::ungrouped_type(name), target)
+    })
+}
+
+fn uniform_struct_layout<'source>(
+    declaration: &crate::StructDeclaration<'source>,
+    field_layout: impl Fn(&'source str) -> Option<CStructLayout>,
+) -> Option<CStructLayout> {
     if declaration.repr_align.is_some() || declaration.repr_pack.is_some() {
         return None;
     }
-    let width = |name| match resolve_module_type_name(module, name).ok()? {
-        ResolvedSourceType::Scalar(ty) | ResolvedSourceType::Float(ty) => {
-            scalar_byte_size(ty, target.pointer_bits())
-        }
-        ResolvedSourceType::Character => Some(4),
-        _ => None,
-    };
     let mut fields = declaration.fields().iter().flatten();
-    let alignment = width(fields.next()?.ty.text)?;
-    if !fields.all(|field| width(field.ty.text) == Some(alignment)) {
+    let field = field_layout(fields.next()?.ty.text)?;
+    if !fields.all(|next| field_layout(next.ty.text) == Some(field)) {
         return None;
     }
-    Some(CStructLayout {
-        size: alignment * declaration.fields().len() as u128,
-        alignment,
-    })
+    let size = field.size.checked_mul(declaration.fields().len() as u128)?;
+    (size <= i64::MAX as u128).then_some(CStructLayout { size, alignment: field.alignment })
 }
 
 pub(crate) fn hosted_enum_payload_struct_layout<'source>(

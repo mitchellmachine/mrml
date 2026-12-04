@@ -3012,6 +3012,36 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         Ok(crate::TypeRef { text, span })
     }
 
+    fn optional_layout_type(
+        &mut self,
+        first: Token<'source>,
+    ) -> Result<crate::TypeRef<'source>, ExpressionError> {
+        self.expect_layout_token("<")?;
+        let token = self.take()?;
+        let payload = token.ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))?;
+        self.flat_type_ref(payload)?;
+        if self.peek()?.is_some_and(|token| token.kind == TokenKind::Comma) {
+            self.take()?;
+        }
+        let token = self.take()?;
+        let close = token.filter(|token| matches!(token.text, ">" | ">>"))
+            .ok_or_else(|| self.error(ExpressionErrorKind::ExpectedExpression, token))?;
+        let end = close.span.start + 1;
+        if close.text == ">>" {
+            self.lookahead = Some(Token {
+                text: &close.text[1..],
+                span: Span { start: end, end: close.span.end },
+                ..close
+            });
+        }
+        let span = Span { start: first.span.start, end };
+        let text = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        Ok(crate::TypeRef { text, span })
+    }
+
     fn layout_indirection_type(
         &mut self,
         outer: Token<'source>,
@@ -3336,6 +3366,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             _ => match token.identifier().map(|name| name.text) {
                 Some("bool") => TypeLayoutOperand::Fixed { name: "bool", size: 1 },
                 Some("char") => TypeLayoutOperand::Fixed { name: "char", size: 4 },
+                Some("Option") if self.peek()?.is_some_and(|token| token.text == "<") => {
+                    TypeLayoutOperand::Named(self.optional_layout_type(token)?)
+                }
                 name => match name.and_then(IntegerType::from_name) {
                     Some(integer_type) => {
                         TypeLayoutOperand::Integer(integer_type, IntegerAssociatedConstant::SizeOf)
