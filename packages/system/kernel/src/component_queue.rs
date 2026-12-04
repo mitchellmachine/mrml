@@ -193,6 +193,34 @@ impl MicrovmInterfaceQueuePair {
         })
     }
 
+    /// Compare the unsplit pair with the owner's selected queue and ordered
+    /// mapping targets, and recheck both reservations in the issuing ledger.
+    /// The caller supplies the original capability space and ledger. Success
+    /// describes only this borrow; it neither installs aliases nor binds tasks.
+    pub fn check_reserved_targets<const P: usize, const O: usize, const M: usize, const C: usize>(
+        &self,
+        selected: (MicrovmInterfaceQueueIdentity, MicrovmPeerPageIdentity),
+        targets: [ObjectId; 2],
+        projection: &MicrovmPeerPageProjection,
+        ledger: &crate::MemoryPoolTable<P, O, M>,
+        object: Capability,
+        capabilities: &CapabilitySpace<C>,
+    ) -> Result<(), MicrovmInterfaceQueueError> {
+        // bind constructs the two halves together; neither can change before split.
+        let bound = self.consumer.projection;
+        if selected != (self.consumer.identity, bound.page)
+            || targets != [bound.first_target, bound.second_target]
+            || !bound.matches(projection)
+        {
+            return Err(MicrovmInterfaceQueueError::InvalidIdentity);
+        }
+        projection
+            .validate_live_reservations(
+                ledger, bound.first_capability, bound.second_capability, object, capabilities,
+            )
+            .map_err(MicrovmInterfaceQueueError::Authority)
+    }
+
     pub fn split(self) -> (MicrovmInterfaceQueueConsumer, MicrovmInterfaceQueueProvider) {
         (self.consumer, self.provider)
     }
@@ -474,15 +502,20 @@ fn authorize_projection<const C: usize>(
             capabilities,
         )
         .map_err(MicrovmInterfaceQueueError::Authority)?;
-    if projection.identity() != expected.page
-        || projection.first_target() != expected.first_target
-        || projection.second_target() != expected.second_target
-        || projection.first_virtual_page() != expected.first_virtual_page
-        || projection.second_virtual_page() != expected.second_virtual_page
-    {
+    if !expected.matches(projection) {
         return Err(MicrovmInterfaceQueueError::InvalidIdentity);
     }
     Ok(())
+}
+
+impl ProjectionIdentity {
+    fn matches(self, projection: &MicrovmPeerPageProjection) -> bool {
+        projection.identity() == self.page
+            && projection.first_target() == self.first_target
+            && projection.second_target() == self.second_target
+            && projection.first_virtual_page() == self.first_virtual_page
+            && projection.second_virtual_page() == self.second_virtual_page
+    }
 }
 
 fn exact_page(page: &[u8]) -> Result<(), MicrovmInterfaceQueueError> {
@@ -603,12 +636,29 @@ mod tests {
         assert_eq!(local.second_mapping(), foreign.second_mapping());
         assert_ne!(local.identity(), foreign.identity());
 
-        let (mut client, mut server) =
-            MicrovmInterfaceQueuePair::bind(identity(), &local, first, second, &caps)
-                .unwrap().split();
-        let (foreign_client, mut foreign_server) =
-            MicrovmInterfaceQueuePair::bind(identity(), &foreign, first, second, &caps)
-                .unwrap().split();
+        let pair = MicrovmInterfaceQueuePair::bind(identity(), &local, first, second, &caps).unwrap();
+        let targets = [ObjectId(0x902), ObjectId(0x903)];
+        let check = |queue, ordered, projection, ledger, object| {
+            pair.check_reserved_targets((queue, local.identity()), ordered, projection, ledger, object, &caps)
+        };
+        let mismatch = Err(MicrovmInterfaceQueueError::InvalidIdentity);
+        let stale = MicrovmInterfaceQueueIdentity { binding_generation: 10, ..identity() };
+        assert_eq!(check(stale, targets, &local, &local_ledger, local_object), mismatch);
+        assert_eq!(check(identity(), [targets[1], targets[0]], &local, &local_ledger, local_object), mismatch);
+        assert_eq!(check(identity(), targets, &foreign, &foreign_ledger, foreign_object), mismatch);
+        assert!(matches!(check(identity(), targets, &local, &foreign_ledger, local_object),
+            Err(MicrovmInterfaceQueueError::Authority(_))));
+        assert!(matches!(check(identity(), targets, &local, &local_ledger, foreign_object),
+            Err(MicrovmInterfaceQueueError::Authority(_))));
+        assert_eq!(check(identity(), targets, &local, &local_ledger, local_object), Ok(()));
+        let (mut client, mut server) = pair.split();
+        let foreign_pair =
+            MicrovmInterfaceQueuePair::bind(identity(), &foreign, first, second, &caps).unwrap();
+        // Replacing the pair and projection together must still fail the owner's pin.
+        assert_eq!(foreign_pair.check_reserved_targets(
+            (identity(), local.identity()), targets, &foreign, &foreign_ledger, foreign_object, &caps,
+        ), mismatch);
+        let (foreign_client, mut foreign_server) = foreign_pair.split();
         let mut page = [0; PAGE_SIZE as usize];
         let mut foreign_page = [0; PAGE_SIZE as usize];
         assert_eq!(
