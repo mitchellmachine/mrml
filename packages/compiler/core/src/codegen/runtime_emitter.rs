@@ -4685,6 +4685,24 @@ impl<
                 self.emit_normalize()?;
                 self.width = previous_width;
             }
+            ExprKind::DerivedEnumClone { receiver, target } => {
+                let unsupported = CodegenErrorKind::UnsupportedDerivedClone;
+                let target = target.ok_or(self.error(unsupported))?;
+                let (representation, discriminant) = self.resolver
+                    .resolve_derived_enum_clone(receiver)
+                    .ok_or(self.error(unsupported))?;
+                let pointer_bits = crate::TargetLayout::X86_64.pointer_bits();
+                let value = crate::expression::cast_integer(discriminant, representation, pointer_bits)
+                    .and_then(|value| crate::expression::cast_integer(value, target, pointer_bits))
+                    .map_err(|_| self.error(unsupported))?;
+                let width = runtime_width(target.name()).ok_or(self.error(unsupported))?;
+                let previous_width = self.width;
+                self.width = width;
+                self.emit(&[0x48, 0xb8])?;
+                self.emit(&(value as u64).to_le_bytes())?;
+                self.emit_normalize()?;
+                self.width = previous_width;
+            }
             ExprKind::TypeLayout { query } => {
                 let value = query
                     .value(self.resolver, crate::TargetLayout::X86_64.pointer_bits())
