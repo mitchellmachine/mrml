@@ -162,10 +162,7 @@ fn verify_mrml(tail: &[Text]) -> Result<()> {
     }
     checked_positionals(&tail[1..])?;
     let urls = match (tail[0].as_str(), tail.len()) {
-        ("--mirrors", 10) => [
-            "https://github.com/mitchellmachine/mrml.git",
-            "https://git.mrml.ca/mrml/mrml.git",
-        ],
+        ("--mirrors", 10) => return Err(anyhow!("public mirror verification requires an authorized fresh Tor stream per connection")),
         ("--fixture-mirrors", 12) => [tail[10].as_str(), tail[11].as_str()],
         _ => return Err(anyhow!("invalid mirror selection")),
     };
