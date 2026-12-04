@@ -111,6 +111,76 @@ mod tests {
         (release, release_length, key_id, active)
     }
 
+    // No production setting has been designated for this purpose.
+    struct SourceTableRule<'a> {
+        signer: [u8; 64],
+        package: &'a str,
+        version: u64,
+        action: [u8; 64],
+    }
+
+    impl SourceTableRule<'_> {
+        fn commitment(&self) -> [u8; 64] {
+            let mut hash = Sha3_512::new();
+            hash.update(b"MRML fixture source-table designation\0");
+            hash.update(&self.signer);
+            hash.update(&(self.package.len() as u64).to_le_bytes());
+            hash.update(self.package.as_bytes());
+            hash.update(&self.version.to_le_bytes());
+            hash.update(&self.action);
+            hash.finalize()
+        }
+
+        // Read the committed value directly. A detached ConfigRecord can be
+        // constructed by callers and cannot establish the owning service.
+        fn matches<const S: usize, const A: usize>(
+            &self,
+            service: &ConfigurationService<S, A>,
+            caps: &impl CapabilityAuthorizer,
+            read: Capability,
+            setting: SettingId,
+            expected_revision: u64,
+            release: &[u8],
+        ) -> bool {
+            let Ok(record) = service.read(caps, read, setting) else { return false };
+            if record.revision != expected_revision ||
+                record.value != ConfigValue::bytes(&self.commitment()).ok() {
+                return false;
+            }
+            let Ok(release) = parse_system_release(release) else { return false };
+            release.key_id() == self.signer && release.generation().package(self.package)
+                .is_some_and(|entry| entry.version() == self.version)
+        }
+    }
+
+    #[test]
+    fn source_designation_tracks_the_committed_owner_setting() {
+        let (bytes, length, signer, _) = configuration_release_records();
+        let release = &bytes[..length];
+        let root = ObjectId(800);
+        let object = ObjectId(801);
+        let setting = SettingId::new(1).unwrap();
+        let schema = SettingSchema::bytes(setting, object, 64).unwrap();
+        let mut service = ConfigurationService::<1, 8>::new(root, &[schema]).unwrap();
+        let mut caps = CapabilitySpace::<3>::new();
+        let control = caps.insert(root, Rights::CONTROL).unwrap();
+        let write = caps.insert(object, Rights::WRITE).unwrap();
+        let read = caps.insert(object, Rights::READ).unwrap();
+        let first = SourceTableRule { signer, package: "org.mrml.service.config",
+            version: 5, action: [1; 64] };
+        let second = SourceTableRule { action: [2; 64], ..first };
+        let mut previous = service.revision();
+        for rule in [&first, &second] {
+            let mut tx = ConfigTransaction::<1>::new(previous);
+            tx.push(ConfigUpdate::new(setting, write, ConfigValue::bytes(&rule.commitment()).unwrap())).unwrap();
+            let revision = service.commit(&caps, control, &tx).unwrap();
+            assert!(rule.matches(&service, &caps, read, setting, revision, release));
+            assert!(!rule.matches(&service, &caps, read, setting, previous, release));
+            assert!(!rule.matches(&service, &caps, control, setting, revision, release));
+            previous = revision;
+        }
+        assert!(!first.matches(&service, &caps, read, setting, previous, release));
+    }
     fn activated_configuration_release(
         domain: ObjectId,
         policy_generation: u64,
