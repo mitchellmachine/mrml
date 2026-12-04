@@ -473,6 +473,7 @@ impl FixtureWorkloadReceiver for () {
 enum ParentPlacement<R = ()> {
     InspectTaskEntries,
     InspectTaskPages,
+    InspectQueueAliases,
     CheckAccounting,
     PrepareWorkloads { constructor: fn(CompletedStoppedWorkloads<'_>, bool) -> Result<(), ()>, refuse: bool },
     InspectPlan { refuse: bool },
@@ -521,7 +522,7 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
         struct Staging([u8; 6 * 4096]);
         let mut storage = std::boxed::Box::new(Staging([0; 6 * 4096]));
         let mut staging = &mut storage.0[..];
-        let layouts = matches!(mode, ParentPlacement::InspectTaskPages)
+        let layouts = matches!(mode, ParentPlacement::InspectTaskPages | ParentPlacement::InspectQueueAliases)
             .then(|| startup.fixture_image_layouts(roles).unwrap());
         let mut exchange = Some(mode);
         // Seven occupied pages leave room for the first supervisor only.
@@ -584,6 +585,11 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
                     } else {
                         match exchange.take().unwrap() {
                             ParentPlacement::CheckAccounting => drop(guard),
+                            ParentPlacement::InspectQueueAliases => {
+                                crate::stopped_local_outcome::image_pages::queue_alias::check(
+                                    &guard, selected, [a, b], layouts.as_ref().unwrap(),
+                                );
+                            }
                             ParentPlacement::InspectTaskPages => {
                                 crate::stopped_local_outcome::image_pages::check_pair(
                                     &guard, selected, [a, b], layouts.as_ref().unwrap(),
@@ -686,6 +692,16 @@ fn signed_pair_checks_committed_blocked_image_pages() {
     exercise_fixture_parent::<()>(
         &dir("MRML_STOPPED_PING_PONG_FIXTURE"), &dir("MRML_STOPPED_SIGNED_BOOT"),
         ParentPlacement::InspectTaskPages,
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned public stopped ping/pong fixture"]
+fn signed_pair_installs_and_withdraws_blocked_queue_aliases() {
+    let dir = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+    exercise_fixture_parent::<()>(
+        &dir("MRML_STOPPED_PING_PONG_FIXTURE"), &dir("MRML_STOPPED_SIGNED_BOOT"),
+        ParentPlacement::InspectQueueAliases,
     );
 }
 

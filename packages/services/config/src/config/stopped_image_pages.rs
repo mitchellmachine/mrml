@@ -1,5 +1,8 @@
 //! Host-only inspection of a construction-pending task. Host addresses identify
 //! live, aligned storage in this process. They are never installed in hardware.
+#[path = "stopped_queue_alias.rs"]
+pub(crate) mod queue_alias;
+
 use crate::stopped_fixture::{MEMBERS, StoppedCustody, StoppedRegistrationIds};
 use mrml_kernel::arch::x86_64::{
     AddressSpace, Mapping, PageTableBuildError, PageTableBuilder, PageTableStore, UserContext,

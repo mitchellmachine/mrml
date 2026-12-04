@@ -146,6 +146,13 @@ pub(crate) fn check_signed_pair<C: StoppedCustody>(
             Err(EntryRefusal::Context)
         );
         runtime.context_mut(workload).unwrap().r14 = relay.token();
+        assert_eq!(check(&route, registration, &runtime), Ok(()));
+        runtime.revoke_capability(workload, send).unwrap();
+        // The saved token and selected endpoint still match, but the task-local grant is gone.
+        assert_eq!(runtime.context(workload).unwrap().r13, send.token());
+        assert_eq!(check(&route, registration, &runtime), Err(EntryRefusal::Endpoint));
+        assert_eq!(runtime.construction_pending(workload), Ok(true));
+        assert!(runtime.current().is_none());
         runtime.quarantine_construction_target(workload).unwrap();
         assert_eq!(
             check(&route, registration, &runtime),
