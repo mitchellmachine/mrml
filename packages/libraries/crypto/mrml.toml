@@ -60,10 +60,10 @@ name = "core"
 targets = ["MRML_NATIVE", "UEFI", "WINDOWS", "LINUX"]
 
 [[feature_profile]]
-name = "directoryfixture"
-features = ["runtime", "tor_directory_fixture"]
-targets = ["WINDOWS", "LINUX"]
 direct_test_consumer = "org.mrml.test.tor-protocol"
+features = ["runtime", "tor_directory_fixture"]
+name = "directoryfixture"
+targets = ["WINDOWS", "LINUX"]
 
 [[projected_build]]
 targets = ["UEFI"]

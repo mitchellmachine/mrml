@@ -54,6 +54,15 @@ impl<'a> ImageStream<'a> {
     }
 }
 
+fn matches_digest(digest: [u8; 32], sha256: &str) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    sha256.len() == 64
+        && digest
+            .iter()
+            .zip(sha256.as_bytes().as_chunks::<2>().0)
+            .all(|(&byte, pair)| *pair == [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,13 +85,4 @@ mod tests {
         assert!(new_delivery.push(b"a") && new_delivery.push(b"bc"));
         assert!(new_delivery.finish());
     }
-}
-
-fn matches_digest(digest: [u8; 32], sha256: &str) -> bool {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    sha256.len() == 64
-        && digest
-            .iter()
-            .zip(sha256.as_bytes().chunks_exact(2))
-            .all(|(&byte, pair)| pair == [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]])
 }

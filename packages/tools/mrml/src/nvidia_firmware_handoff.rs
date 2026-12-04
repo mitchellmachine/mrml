@@ -80,10 +80,7 @@ fn receive(
 ) -> io::Result<Receipt> {
     match rx.recv() {
         Ok(Message::Manifest { target, record })
-            if valid_manifest(target, &record, expected_record) =>
-        {
-            ()
-        }
+            if valid_manifest(target, &record, expected_record) => {}
         _ => return Err(invalid("handoff: missing or mismatched target manifest")),
     }
     let Ok(Message::Runtime(image)) = rx.recv() else {

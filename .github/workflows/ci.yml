@@ -76,6 +76,9 @@ jobs:
       - run: cargo test --locked
       - run: ./target/debug/mrml.exe build --all --target windows --release --output structured --keep-going
       - if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: ./target/debug/mrml.exe test --all --target windows --release --output structured --keep-going
       - run: ./target/debug/mrml.exe build org.mrml.library.tensor --target windows --feature-profile cuda
 
