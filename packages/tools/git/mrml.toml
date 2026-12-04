@@ -419,3 +419,19 @@ kind = "external-command"
 line = 719
 path = "packages/tools/git/src/windows_session_agent.rs"
 reason = "Launch the explicitly selected retained Windows fixture client with fresh inherited pipes for a bounded Git commit grant."
+
+[[build_input]]
+fingerprint = "fnv1a64:75d8d5a0ba5e6f33"
+id = "native-link.inherited-approval.fixture_handles.kernel32"
+kind = "native-link"
+line = 39
+path = "packages/tools/git/tests/windows/fixture_handles.rs"
+reason = "Link kernel32 for the Windows-only inherited approval fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:31218d0e33c01ee6"
+id = "native-link.inherited-approval.fixture_handles.ole32"
+kind = "native-link"
+line = 81
+path = "packages/tools/git/tests/windows/fixture_handles.rs"
+reason = "Link ole32 for the Windows-only inherited approval fixture."
