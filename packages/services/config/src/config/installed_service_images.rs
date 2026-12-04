@@ -51,6 +51,16 @@ impl<'a, B: BlockServiceBackend, const D: usize, const S: usize, const E: usize,
     ) -> Result<R, InstalledServiceExecutableError<B::Error>> {
         let [first, second] = reads;
         let mut buffers = [ReadScratch(first.output), ReadScratch(second.output)];
+        self.check_pair_handoff(boot)?;
+        let [a, b] = &mut buffers;
+        let files = self.read_verified_service_pair([
+            InstalledServiceRead { file: first.file, handle: first.handle, root: first.root, output: a.0 },
+            InstalledServiceRead { file: second.file, handle: second.handle, root: second.root, output: b.0 },
+        ], authorities, principal)?;
+        Ok(visit(self.selected(), &files))
+    }
+
+    fn check_pair_handoff(&self, boot: &BootHandoff) -> Result<(), InstalledServiceExecutableError<B::Error>> {
         let (volume, generation) = validate_installed_selection_for_handoff(self.installed(), boot)
             .map_err(|_| InstalledServiceExecutableError::RecoveryRootMismatch)?;
         let selected = self.selected();
@@ -61,12 +71,7 @@ impl<'a, B: BlockServiceBackend, const D: usize, const S: usize, const E: usize,
         {
             return Err(InstalledServiceExecutableError::RecoveryRootMismatch);
         }
-        let [a, b] = &mut buffers;
-        let files = self.read_verified_service_pair([
-            InstalledServiceRead { file: first.file, handle: first.handle, root: first.root, output: a.0 },
-            InstalledServiceRead { file: second.file, handle: second.handle, root: second.root, output: b.0 },
-        ], authorities, principal)?;
-        Ok(visit(self.selected(), &files))
+        Ok(())
     }
 
     pub fn read_verified_service_pair<'out, const A: usize>(
@@ -146,6 +151,57 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
         ], visit)
     }
 
+    /// Lend the real stopped supervisor constructor only inside the verified file
+    /// borrow. The resource owner must separately supply both policy READs and
+    /// its ledgers before this entry can stage or reserve anything.
+    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    pub(crate) fn with_checkpoint_stopped_entry<B: BlockServiceBackend, const D: usize,
+        const N: usize, const E: usize, const O: usize, R>(
+        &mut self,
+        session: &mut RecoveredInstalledStableTotalSystemSelection<'_, B, D, N, E, O>,
+        handoff: &BootHandoff,
+        request: &ServicePairProvisionRequest,
+        roles: [(TotalServicePreparationBinding, &str); 2],
+        reads: [CheckpointServiceRead<'_, '_>; 2],
+        supervisor: &crate::stopped_fixture::StoppedFixtureSupervisor<'_>,
+        visit: impl FnOnce(crate::stopped_fixture::StoppedFixtureRecovery<'_, G, S, A, K>) -> R,
+    ) -> Result<R, RecoveredServicePairError<B::Error>> {
+        let [first, second] = reads;
+        let mut buffers = [ReadScratch(first.output), ReadScratch(second.output)];
+        self.check_pair_owner(session, request)?;
+        session.check_pair_handoff(handoff).map_err(RecoveredServicePairError::Read)?;
+        let principal = session.installed().principal;
+        let grants = self.configuration().recovered().authorities();
+        let [ping, pong] = grants.select_file_read_pair(principal, [
+            (first.grant_index, first.file.0), (second.grant_index, second.file.0),
+        ]).ok_or(RecoveredServicePairError::FileAuthority)?;
+        let [a, b] = &mut buffers;
+        let files = session.read_verified_service_pair([
+            InstalledServiceRead { file: first.file, handle: ping, root: first.root, output: a.0 },
+            InstalledServiceRead { file: second.file, handle: pong, root: second.root, output: b.0 },
+        ], grants.authority_table(), principal).map_err(RecoveredServicePairError::Read)?;
+        request.check_images(self, &files, roles).map_err(RecoveredServicePairError::Pair)?;
+        self.stopped_fixture_recovery(&files, supervisor).map(visit).map_err(RecoveredServicePairError::Pair)
+    }
+
+    fn check_pair_owner<B: BlockServiceBackend, const D: usize, const N: usize, const E: usize, const O: usize>(
+        &self, session: &RecoveredInstalledStableTotalSystemSelection<'_, B, D, N, E, O>,
+        request: &ServicePairProvisionRequest,
+    ) -> Result<(), RecoveredServicePairError<B::Error>> {
+        let admission = self.installed_admission();
+        let grants = self.configuration().recovered().authorities();
+        if session.installed() != admission.installed()
+            || request.activation != admission.release().active_release()
+            || request.policy != admission.policy()
+            || grants.epoch() != request.policy.authority_epoch()
+            || grants.volume() != session.selected().volume()
+            || grants.root_generation() != session.selected().root_generation()
+        {
+            return Err(RecoveredServicePairError::OwnerMismatch);
+        }
+        Ok(())
+    }
+
     // Both handles must already be valid in this owner's committed table.
     // No table, grant index or alternate principal is accepted from the caller.
     fn check_pair_file_reads(
@@ -176,22 +232,12 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
         visit: impl FnOnce([ServicePairMember<'_, '_>; 2]) -> R,
     ) -> Result<R, RecoveredServicePairError<B::Error>> {
         let installed = session.installed();
-        let admission = self.installed_admission();
         let grants = self.configuration().recovered().authorities();
-        let refusal = if installed != admission.installed()
-            || request.activation != admission.release().active_release()
-            || request.policy != admission.policy()
-            || grants.epoch() != request.policy.authority_epoch()
-            || grants.volume() != session.selected().volume()
-            || grants.root_generation() != session.selected().root_generation()
-        {
-            Some(RecoveredServicePairError::OwnerMismatch)
-        } else if !self.check_pair_file_reads(installed, reads.each_ref().map(|r| (r.file.0, r.handle))) {
-            Some(RecoveredServicePairError::FileAuthority)
-        } else {
-            None
-        };
-        if let Some(error) = refusal {
+        let checked = self.check_pair_owner(session, request).and_then(|()| {
+            self.check_pair_file_reads(installed, reads.each_ref().map(|r| (r.file.0, r.handle)))
+                .then_some(()).ok_or(RecoveredServicePairError::FileAuthority)
+        });
+        if let Err(error) = checked {
             for read in reads { read.output.fill(0); }
             return Err(error);
         }

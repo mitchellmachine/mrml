@@ -1367,7 +1367,7 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
     stopped_supervisor: Option<&crate::stopped_fixture::StoppedFixtureSupervisor<'_>>,
     authority: HostedCheckpointAuthority<'_, impl AuthorityRecoveryStateStore>,
     #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
-    inspect_reads: impl FnOnce(&RecoveredDeploymentTotalControlPlane<G, SETTINGS, 2, 1, DOMAINS>,
+    inspect_reads: impl FnOnce(&mut RecoveredDeploymentTotalControlPlane<G, SETTINGS, 2, 1, DOMAINS>,
         &mut RecoveredInstalledStableTotalSystemSelection<'_, ReachableMetadataBackend<'_>, 1, 1, 1, 7>,
         [HostedInstalledService<'_, '_>; 2]) -> Result<(), HostedRecoveryProbeError>,
 ) -> Result<HostedRecoveryOutcome<'out, DOMAINS, SETTINGS, G>, HostedRecoveryProbeBuildError<()>> {
@@ -1929,7 +1929,8 @@ fn recover_hosted_owner_using_store<'out, const DOMAINS: usize, const SETTINGS: 
     }
     #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
     if inspect_pair {
-        inspect_reads(&total, &mut reachable, pending_services.ok_or(HostedRecoveryProbeError::Admission)?)?;
+        let mut total = total;
+        inspect_reads(&mut total, &mut reachable, pending_services.ok_or(HostedRecoveryProbeError::Admission)?)?;
         return Ok(HostedRecoveryOutcome::FileReadsChecked);
     }
     let executables = if let Some(images) = executables {
@@ -2269,6 +2270,37 @@ pub(crate) mod tests {
                     generation.source_object(), generation.source_generation(),
                 ).unwrap(), activation.release(),
             );
+            // Reopen this Config-only fixture volume. Matching policy READs do
+            // not authorize a service file or reach the supervisor visitor.
+            let data = [0; BLOCK_BYTES];
+            let mut backend = build_reachable_total_device(
+                ROOT_GENERATION, 1, &data, 1, &data, 1, &data, &[0x52], [&ping, &pong], None,
+            ).unwrap();
+            backend.use_existing_disk(&mut disk).unwrap();
+            let mut block = recovery_block_service().unwrap();
+            let mut sector = [0; BLOCK_BYTES];
+            let mut session = recover_reachable_files(&mut block, &mut backend,
+                installed_boot_identity(ROOT_GENERATION).unwrap(), &mut sector).unwrap();
+            for selected in [other, activation] {
+                let request = crate::ServicePairProvisionRequest {
+                    activation: selected, policy: owner.control.policy(), domains: request,
+                };
+                let mut outputs = [[0xa5; 16]; 2];
+                let [p, q] = &mut outputs;
+                let reads = [
+                    crate::CheckpointServiceRead { grant_index: 1, file: (object(13), CONFIGURATION_GENERATION), root: &roots[0], output: p },
+                    crate::CheckpointServiceRead { grant_index: 2, file: (object(14), CONFIGURATION_GENERATION), root: &roots[1], output: q },
+                ];
+                let result = owner.control.with_checkpoint_stopped_entry(&mut session, &handoff, &request,
+                    signed_stopped_read_roles(), reads, &supervisor, |_| panic!("unapproved entry"));
+                if selected == other {
+                    assert!(matches!(result, Err(crate::RecoveredServicePairError::OwnerMismatch)));
+                } else {
+                    assert!(matches!(result, Err(crate::RecoveredServicePairError::FileAuthority)));
+                }
+                assert_eq!(outputs, [[0; 16]; 2]);
+            }
+
             let config = owner.control.configuration().recovered().configuration();
             let pair = InstalledPairBudgetSetting(SettingId::new(5).unwrap());
             let entry = StoppedFixtureSetting(SettingId::new(6).unwrap());
@@ -2436,7 +2468,7 @@ pub(crate) mod tests {
                     &handoff, &release, &key, &mut output, true, Some(inputs),
                     Some(HostedRecoveryDisk::Existing(&mut pinned)), Some(budget), Some(&verified),
                     HostedCheckpointAuthority::RecoverFileReads { store: &mut journal, permit },
-                    |owner, session, services| inspect_checkpoint_reads(owner, session, services, &handoff, budget),
+                    |owner, session, services| inspect_checkpoint_reads(owner, session, services, &handoff, budget, &verified),
                 )?;
                 if !matches!(checked, HostedRecoveryOutcome::FileReadsChecked)
                     || !po.iter().chain(&qo).all(|&byte| byte == 0) { return Err(admission.into()); }
@@ -2463,10 +2495,11 @@ pub(crate) mod tests {
 
     #[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
     fn inspect_checkpoint_reads(
-        owner: &crate::RecoveredDeploymentTotalControlPlane<3, 6, 2, 1, 2>,
+        owner: &mut crate::RecoveredDeploymentTotalControlPlane<3, 6, 2, 1, 2>,
         session: &mut RecoveredInstalledStableTotalSystemSelection<'_, ReachableMetadataBackend<'_>, 1, 1, 1, 7>,
         services: [HostedInstalledService<'_, '_>; 2], handoff: &BootHandoff,
         domains: [crate::ServiceDomainResources; 2],
+        supervisor: &crate::stopped_fixture::StoppedFixtureSupervisor<'_>,
     ) -> Result<(), HostedRecoveryProbeError> {
         use crate::{CheckpointServiceRead, ServicePairProvisionRequest};
         let err = HostedRecoveryProbeError::Admission;
@@ -2474,7 +2507,7 @@ pub(crate) mod tests {
         let request = ServicePairProvisionRequest {
             activation: admission.release().active_release(), policy: admission.policy(), domains,
         };
-        let grants = owner.configuration().recovered().authorities();
+        if owner.configuration().recovered().authorities().len() != 3 { return Err(err); }
         let roles = signed_stopped_read_roles();
         let [ping, pong] = services;
         let mut visit = |indices: [usize; 2], generation| {
@@ -2486,15 +2519,14 @@ pub(crate) mod tests {
                 CheckpointServiceRead { grant_index: indices[1], file: (object(14), CONFIGURATION_GENERATION),
                     root: pong.root, output: &mut *pong.output },
             ];
-            let result = owner.with_checkpoint_service_pair(grants, session, handoff, &request,
-                roles, reads, |members| members.map(|member| *member.image.artifact().digest()));
+            let result = owner.with_checkpoint_stopped_entry(session, handoff, &request,
+                roles, reads, supervisor, |entry| entry.activation());
             if !ping.output.iter().chain(&*pong.output).all(|&byte| byte == 0) { return Err(err); }
             Ok(result)
         };
-        if grants.len() != 3 || visit([0, 2], 2)?.is_ok() || visit([2, 1], 2)?.is_ok()
+        if visit([0, 2], 2)?.is_ok() || visit([2, 1], 2)?.is_ok()
             || visit([1, 2], 1)?.is_ok() { return Err(err); }
-        let expected = crate::stopped_fixture::MEMBERS.map(|(_, digest)| digest);
-        if visit([1, 2], CONFIGURATION_GENERATION)?.map_err(|_| err)? != expected { return Err(err); }
+        if visit([1, 2], CONFIGURATION_GENERATION)?.map_err(|_| err)? != request.activation { return Err(err); }
         Ok(())
     }
 
