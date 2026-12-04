@@ -59,6 +59,19 @@ pub(super) struct RegisteredImage {
 }
 
 impl RegisteredImage {
+    fn copy_workload(bytes: &[u8], page_count: usize) -> Result<Self, KvmError> {
+        if bytes.is_empty() || bytes.len().div_ceil(PAGE_SIZE as usize) != page_count {
+            return Err(KvmError::InvalidMapping);
+        }
+        let mut pages = Vector::with_capacity(page_count).map_err(|_| KvmError::MemoryOverflow)?;
+        pages.try_resize(page_count, PrivatePage([0; PAGE_SIZE as usize]))
+            .map_err(|_| KvmError::MemoryOverflow)?;
+        for (page, source) in pages.iter_mut().zip(bytes.chunks(PAGE_SIZE as usize)) {
+            page.0[..source.len()].copy_from_slice(source);
+        }
+        Self::from_pages(pages)
+    }
+
     fn from_pages(pages: Vector<PrivatePage>) -> Result<Self, KvmError> {
         let bytes = (pages.len() as u64)
             .checked_mul(PAGE_SIZE)
@@ -69,6 +82,44 @@ impl RegisteredImage {
 
     pub(super) fn conflicts(&self, candidate: KvmMemoryRegion) -> bool {
         candidate.conflicts_with_reservation(self.region)
+    }
+}
+
+/// Host-private slot-zero backing for two stopped VMs. The input is consumed
+/// exactly once. Its borrow prevents this owner from escaping Config withdrawal.
+pub struct PreparedStoppedWorkloads<'a> {
+    images: [RegisteredImage; 2],
+    custody: mrml_config::CompletedStoppedWorkloads<'a>,
+}
+
+impl<'a> PreparedStoppedWorkloads<'a> {
+    /// Prepare only the two workload slots. No device or runtime handle is required.
+    pub fn with_completed<T>(
+        custody: mrml_config::CompletedStoppedWorkloads<'a>, inspect: impl FnOnce(&Self) -> T,
+    ) -> Result<T, KvmError> {
+        let members = custody.members();
+        for (member, slot) in members.iter().zip(custody.slot_zero()) {
+            let bytes = member.pages().checked_mul(PAGE_SIZE).ok_or(KvmError::MemoryOverflow)?;
+            if slot.start != PAGE_SIZE || slot.start.checked_add(bytes) != Some(slot.end)
+                || u64::try_from(member.image().image().len()) != Ok(bytes) {
+                return Err(KvmError::InvalidMapping);
+            }
+        }
+        let copy = |member: &mrml_config::StoppedServiceImage<'_>| {
+            let pages = usize::try_from(member.pages()).map_err(|_| KvmError::MemoryOverflow)?;
+            RegisteredImage::copy_workload(member.image().image(), pages)
+        };
+        let [first, second] = members;
+        // If the second allocation fails, the first image erases on drop
+        // before the issuing owner can observe refusal or withdraw its charges.
+        let images = [copy(first)?, copy(second)?];
+        let prepared = Self { images, custody };
+        Ok(inspect(&prepared))
+    }
+
+    /// Report the original workload RAM generation and materialized page count.
+    pub fn workload_pages(&self) -> [(MemoryObjectId, usize); 2] {
+        core::array::from_fn(|i| (self.custody.members()[i].ram(), self.images[i]._pages.len()))
     }
 }
 
@@ -121,18 +172,8 @@ impl RegisteredStoppedVm {
         let page_count = member
             .claim_image_pages()
             .map_err(|_| KvmError::InvalidMapping)?;
-        let mut pages = Vector::with_capacity(page_count).map_err(|_| KvmError::MemoryOverflow)?;
-        pages
-            .try_resize(page_count, PrivatePage([0; PAGE_SIZE as usize]))
-            .map_err(|_| KvmError::MemoryOverflow)?;
         let image = member.image();
-        for (page, source) in pages
-            .iter_mut()
-            .zip(image.image().chunks(PAGE_SIZE as usize))
-        {
-            page.0[..source.len()].copy_from_slice(source);
-        }
-        let registered_image = RegisteredImage::from_pages(pages)?;
+        let registered_image = RegisteredImage::copy_workload(image.image(), page_count)?;
         let vm = system.create_vm()?;
         vm.register_memory(registered_image.region)?;
         // The vCPU fd belongs to precisely the VM above. Local failure here

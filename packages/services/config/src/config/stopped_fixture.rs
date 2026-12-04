@@ -494,7 +494,9 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
 // borrows it needs. Only its read-only placement identity can be lent.
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 mod custody_seal {
-    pub trait Sealed {}
+    pub trait Sealed {
+        fn completed_images(&self) -> &[crate::StoppedServiceImage<'_>; 2];
+    }
 }
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
@@ -520,6 +522,16 @@ pub(crate) struct PlannedPair<C: StoppedCustody> {
 }
 
 impl<C: StoppedCustody> PlannedPair<C> {
+    /// Spend this plan on workload-slot preparation. Both supervisor charges
+    /// remain held while the constructor borrows the original completed images.
+    pub(crate) fn prepare_workloads<T, E>(self, build: impl FnOnce(CompletedStoppedWorkloads<'_>) -> Result<T, E>)
+        -> Result<T, RefusedPlan<C, E>>
+    {
+        let ranges = self.members.each_ref().map(|member| member.slots[0].gpa.clone());
+        let input = CompletedStoppedWorkloads::new(self.custody.completed_images(), ranges);
+        build(input).map_err(|error| RefusedPlan { custody: self.custody, error })
+    }
+
     /// Spend the inspection once. The visitor gets metadata only. A refusal
     /// returns a cleanup-only owner with both reservations still held.
     pub(crate) fn inspect<T, E>(self, visit: impl FnOnce(&[MemberSlots; 2]) -> Result<T, E>)
@@ -566,7 +578,9 @@ struct OwnedStopped<'a, F: FnOnce()> {
 }
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
-impl<F: FnOnce()> custody_seal::Sealed for OwnedStopped<'_, F> {}
+impl<F: FnOnce()> custody_seal::Sealed for OwnedStopped<'_, F> {
+    fn completed_images(&self) -> &[StoppedServiceImage<'_>; 2] { &self.members }
+}
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 impl<F: FnOnce()> StoppedCustody for OwnedStopped<'_, F> {

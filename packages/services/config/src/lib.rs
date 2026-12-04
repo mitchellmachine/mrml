@@ -21,7 +21,7 @@ pub use service_pair::{ServicePairMember, ServicePairPool, ServicePairError, Res
 #[path = "config/service_guest_pair.rs"]
 mod service_guest_pair;
 pub use service_guest_pair::{
-    ReservedServiceGuest, ServiceDomainResources, ServiceGuestCpuBudget, ServiceGuestPair,
+    CompletedStoppedWorkloads, StoppedServiceImage, ReservedServiceGuest, ServiceDomainResources, ServiceGuestCpuBudget, ServiceGuestPair,
     ServiceGuestPairError, ServicePairCapacity, ServicePairProvisionRequest, StoppedServiceRegistrations,
 };
 #[path = "config/installed_pair_budget.rs"]
@@ -39,3 +39,6 @@ mod firmware_receiver_contract;
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 #[path = "config/stopped_fixture.rs"]
 mod stopped_fixture;
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+pub use tests::check_completed_pair_constructor;
