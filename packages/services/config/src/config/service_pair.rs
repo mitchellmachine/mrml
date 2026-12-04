@@ -9,6 +9,13 @@ pub struct ServicePairMember<'a, 'image> {
     pub image: &'a VerifiedExecutable<'image>,
 }
 
+impl ServicePairMember<'_, '_> {
+    /// The staged PE image and the separate stopped guest image each occupy this many pages.
+    pub fn stopped_image_pages_per_copy(&self) -> u64 {
+        u64::from(self.image.image().image_size()).div_ceil(PAGE_SIZE)
+    }
+}
+
 /// An existing allocation authority. This path cannot create a pool or grant
 /// either service access to it.
 pub struct ServicePairPool<'a, const P: usize, const O: usize, const M: usize, const C: usize> {

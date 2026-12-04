@@ -9,6 +9,16 @@ pub struct InstalledServiceRead<'a, 'out> {
     pub output: &'out mut [u8],
 }
 
+// Own the two exclusive scratch borrows for one verification visit. Verified
+// executables borrow these buffers, so they cannot escape the visitor.
+struct ReadScratch<'a>(&'a mut [u8]);
+
+impl Drop for ReadScratch<'_> {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
 pub struct InstalledServiceImages<'out> {
     installed: InstalledRecoveryDeviceSelection,
     volume: VolumeId,
@@ -19,6 +29,38 @@ pub struct InstalledServiceImages<'out> {
 impl<'a, B: BlockServiceBackend, const D: usize, const S: usize, const E: usize, const O: usize>
     RecoveredInstalledStableTotalSystemSelection<'a, B, D, S, E, O>
 {
+    /// Read both files through this session and lend their evidence alongside
+    /// the four control files selected by the same recovered graph. The caller
+    /// retains the session and existing file rights. Both scratch slices are
+    /// cleared on return, including a read or visitor refusal.
+    pub fn with_verified_service_pair<const A: usize, R>(
+        &mut self,
+        boot: &BootHandoff,
+        reads: [InstalledServiceRead<'_, '_>; 2],
+        authorities: &StorageAuthorityTable<A>,
+        principal: StoragePrincipal,
+        visit: impl FnOnce(SelectedStableTotalSystemRecovery<'_, E>, &InstalledServiceImages<'_>) -> R,
+    ) -> Result<R, InstalledServiceExecutableError<B::Error>> {
+        let [first, second] = reads;
+        let mut buffers = [ReadScratch(first.output), ReadScratch(second.output)];
+        let (volume, generation) = validate_installed_selection_for_handoff(self.installed(), boot)
+            .map_err(|_| InstalledServiceExecutableError::RecoveryRootMismatch)?;
+        let selected = self.selected();
+        let root_block = self.recovered.selected.reachable().selected().block();
+        if selected.volume() != volume
+            || selected.root_generation() != generation
+            || root_block != self.installed().active_superblock()
+        {
+            return Err(InstalledServiceExecutableError::RecoveryRootMismatch);
+        }
+        let [a, b] = &mut buffers;
+        let files = self.read_verified_service_pair([
+            InstalledServiceRead { file: first.file, handle: first.handle, root: first.root, output: a.0 },
+            InstalledServiceRead { file: second.file, handle: second.handle, root: second.root, output: b.0 },
+        ], authorities, principal)?;
+        Ok(visit(self.selected(), &files))
+    }
+
     pub fn read_verified_service_pair<'out, const A: usize>(
         &mut self,
         reads: [InstalledServiceRead<'_, 'out>; 2],

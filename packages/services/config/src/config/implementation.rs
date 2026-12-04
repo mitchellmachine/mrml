@@ -1804,6 +1804,7 @@ pub enum InstalledServiceFileReadError<E> {
 
 #[derive(Debug)]
 pub enum InstalledServiceExecutableError<E> {
+    RecoveryRootMismatch,
     File(InstalledServiceFileReadError<E>),
     InvalidLength,
     BufferTooSmall,

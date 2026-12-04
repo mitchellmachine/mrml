@@ -41,7 +41,7 @@ fn recover_two_role_fixture(
     .unwrap();
     let handoff = BootHandoff::decode(encoded.as_slice(), |_| {}).unwrap();
     let mut output = vec![0; MAX_SYSTEM_RELEASE_BYTES];
-    crate::recover_hosted_component_owner(
+    crate::recover_hosted_probe(
         &handoff,
         release,
         key_id,

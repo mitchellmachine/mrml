@@ -721,11 +721,13 @@ impl<'a, const G: usize, const S: usize, const A: usize, const K: usize>
             .map_err(ServiceGuestPairError::BudgetPolicy)?;
         let budgets = InstalledPairBudgetSetting(SettingId::new(5).unwrap()).read(config, caps, reads[0], selected)
             .map_err(ServiceGuestPairError::BudgetPolicy)?;
-        let members = files.select_members(owner, roles).map_err(ServiceGuestPairError::Admission)?;
-        for ((member, budget), (domain, digest)) in members.iter().zip(budgets).zip(MEMBERS) {
+        let request = crate::ServicePairProvisionRequest {
+            activation: selected, policy: owner.policy(), domains: budgets,
+        };
+        let members = request.check_images(owner, files, roles)?;
+        for (member, (domain, digest)) in members.iter().zip(MEMBERS) {
             if member.binding.domain() != domain || member.image.artifact().digest() != &digest
-                || budget.domain != domain || budget.vcpus != 1 || budget.total_pages != 6
-                || u64::from(member.image.image().image_size()).div_ceil(PAGE_SIZE) != 3 {
+                || member.stopped_image_pages_per_copy() != 3 {
                 return Err(ServiceGuestPairError::RequestMismatch);
             }
         }

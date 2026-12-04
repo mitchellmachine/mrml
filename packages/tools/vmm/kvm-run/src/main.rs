@@ -629,7 +629,24 @@ enum HostedComponentImages<'src, 'out, 'file> {
 }
 
 #[cfg(target_os = "linux")]
-fn recover_hosted_component_owner<'out>(
+fn recover_hosted_component_owner(
+    handoff: &BootHandoff,
+    release: &[u8],
+    release_key: &[u8; 64],
+    scratch: &mut [u8],
+) -> core::result::Result<
+    RecoveredDeploymentTotalControlPlane<1, 4, 2, 1, 2>,
+    mrml_config::hosted_recovery_probe::HostedRecoveryProbeBuildError<()>,
+> {
+    // This launcher path owns only the hosted policy. The caller can reclaim
+    // the entire release scratch on either return, including recovery refusal.
+    let result = recover_hosted_probe(handoff, release, release_key, scratch, HostedComponentImages::Services(None));
+    scratch.fill(0);
+    result.map(|(owner, _)| owner)
+}
+
+#[cfg(target_os = "linux")]
+fn recover_hosted_probe<'out>(
     handoff: &BootHandoff,
     release: &[u8],
     release_key: &[u8; 64],
@@ -3179,12 +3196,11 @@ fn application_main() -> Result<()> {
         release_output
             .try_resize(MAX_SYSTEM_RELEASE_BYTES, 0)
             .map_err(|_| anyhow!("KVM release recovery scratch initialization failed"))?;
-        let (total, _) = recover_hosted_component_owner(
+        let total = recover_hosted_component_owner(
             &decoded_boot_handoff,
             release_bytes,
             expected_release_key,
             &mut release_output,
-            HostedComponentImages::Services(None),
         )
         .map_err(|error| anyhow!("KVM recovered boot Total admission failed: {:?}", error))?;
         println!(
@@ -6164,7 +6180,7 @@ mod tests {
                     output: second,
                 },
             ];
-            let (owner, executables) = recover_hosted_component_owner(
+            let (owner, executables) = recover_hosted_probe(
                 handoff,
                 release,
                 release_key,
@@ -6608,6 +6624,18 @@ mod tests {
         assert_eq!(decoded.framebuffer().base().get(), FRAMEBUFFER);
         assert_eq!(decoded.framebuffer().byte_length(), 8192);
         assert!(boot_handoff(20, [0x36; 32], [0xa8; 64], 3, None, None, false).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hosted_policy_refusal_withdraws_release_scratch() {
+        let recovery = RecoveryStateMetadata::new(8, 1, Some([0x51; 16]), 14).unwrap();
+        let encoded = boot_handoff(21, [0x38; 32], [0xaa; 64], 1, Some(recovery), None, false).unwrap();
+        let boot = BootHandoff::decode(encoded.as_slice(), |_| {}).unwrap();
+        assert!(boot.isolation_override().is_none());
+        let mut scratch = [0xa5; 512];
+        assert!(recover_hosted_component_owner(&boot, &[], &[0; 64], &mut scratch).is_err());
+        assert_eq!(scratch, [0; 512]);
     }
 
     #[test]

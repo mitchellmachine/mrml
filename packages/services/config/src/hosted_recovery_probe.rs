@@ -2533,6 +2533,87 @@ pub(crate) mod tests {
     };
 
     #[test]
+    fn scoped_pair_read_checks_boot_root_and_withdraws_both_buffers() {
+        use crate::{InstalledServiceExecutableError, InstalledServiceRead};
+        let (ping, ping_key) = signed_recovery_service_fixture(0x71);
+        let (pong, pong_key) = signed_recovery_service_fixture(0x72);
+        let block_bytes = [0x42; BLOCK_BYTES];
+        let mut backend = build_reachable_total_device(
+            14, 1, &block_bytes, 1, &block_bytes, 1, &block_bytes, &[0x52],
+            [&ping, &pong], None,
+        ).unwrap();
+        let mut block = recovery_block_service().unwrap();
+        let mut scratch = [0; BLOCK_BYTES];
+        let mut session = recover_reachable_files(
+            &mut block, &mut backend, installed_boot_identity(14).unwrap(), &mut scratch,
+        ).unwrap();
+        let mut rights = StorageAuthorityTable::<2>::new();
+        let [ping_read, pong_read] = [13, 14].map(|id| rights.insert(
+            object(id), StorageObjectKind::File, StorageRights::READ, principal(),
+        ).unwrap());
+        let mut first = std::vec![0; ping.len()];
+        let mut second = std::vec![0; pong.len()];
+        for (volume, generation, handle, signer, accept_visit) in [
+            (None, 0, pong_read, &pong_key, false),
+            (Some([0x51; 16]), 13, pong_read, &pong_key, false),
+            (Some([0x51; 16]), 14, ping_read, &pong_key, false),
+            (Some([0x51; 16]), 14, pong_read, &ping_key, false),
+            (Some([0x51; 16]), 14, pong_read, &pong_key, false),
+            (Some([0x51; 16]), 14, pong_read, &pong_key, true),
+        ] {
+            let (bytes, n) = crate::tests::hosted_handoff_with_override(8, volume, generation, None);
+            let boot = BootHandoff::decode(&bytes[..n], |_| {}).unwrap();
+            assert!(boot.isolation_override().is_none());
+            first.fill(0xa5);
+            second.fill(0xa5);
+            let mut visited = false;
+            let result = session.with_verified_service_pair(&boot, [
+                InstalledServiceRead { file: (object(13), CONFIGURATION_GENERATION),
+                    handle: ping_read, root: &ping_key, output: &mut first },
+                InstalledServiceRead { file: (object(14), CONFIGURATION_GENERATION),
+                    handle, root: signer, output: &mut second },
+            ], &rights, principal(), |selected, _files| {
+                visited = true;
+                assert_eq!(selected.root_generation(), 14);
+                assert_eq!(selected.system_release().object(), object(12));
+                accept_visit
+            });
+            if generation != 14 {
+                assert!(matches!(result, Err(InstalledServiceExecutableError::RecoveryRootMismatch)));
+                assert!(!visited);
+            } else if handle != pong_read || !core::ptr::eq(signer, &pong_key) {
+                assert!(result.is_err());
+                assert!(!visited);
+            } else {
+                assert_eq!(result.unwrap(), accept_visit);
+                assert!(visited);
+            }
+            assert!(first.iter().chain(second.iter()).all(|byte| *byte == 0));
+        }
+        // A redundant copy can recover the same volume and generation. Only
+        // the block pinned by the boot handoff is eligible for this read.
+        drop(session);
+        backend.secondary = backend.primary;
+        backend.primary.fill(0);
+        let mut block = recovery_block_service().unwrap();
+        let mut fallback = recover_reachable_files(
+            &mut block, &mut backend, installed_boot_identity(14).unwrap(), &mut scratch,
+        ).unwrap();
+        let (bytes, n) = crate::tests::hosted_handoff_with_override(8, Some([0x51; 16]), 14, None);
+        let boot = BootHandoff::decode(&bytes[..n], |_| {}).unwrap();
+        first.fill(0xa5);
+        second.fill(0xa5);
+        let denied = fallback.with_verified_service_pair(&boot, [
+            InstalledServiceRead { file: (object(13), CONFIGURATION_GENERATION),
+                handle: ping_read, root: &ping_key, output: &mut first },
+            InstalledServiceRead { file: (object(14), CONFIGURATION_GENERATION),
+                handle: pong_read, root: &pong_key, output: &mut second },
+        ], &rights, principal(), |_, _| panic!("unexpected visit to redundant root"));
+        assert!(matches!(denied, Err(InstalledServiceExecutableError::RecoveryRootMismatch)));
+        assert!(first.iter().chain(second.iter()).all(|byte| *byte == 0));
+    }
+
+    #[test]
     fn stable_system_selection_requires_distinct_files_from_one_exact_root() {
         let configuration = [0x31; BLOCK_BYTES];
         let authority = [0x41; BLOCK_BYTES];

@@ -29,6 +29,39 @@ pub struct ServicePairProvisionRequest {
     pub domains: [ServiceDomainResources; 2],
 }
 
+impl ServicePairProvisionRequest {
+    /// Compare both requested image charges with the signed images selected by
+    /// the recovered owner. This read-only check neither reserves capacity nor
+    /// checks the caller's CPU or RAM grants. Provisioning repeats it in scope.
+    pub fn check_images<'a, 'image, const G: usize, const S: usize, const A: usize, const K: usize>(
+        &self,
+        owner: &RecoveredDeploymentTotalControlPlane<G, S, A, K, 2>,
+        installed: &'a InstalledServiceImages<'image>,
+        roles: [(TotalServicePreparationBinding, &'a str); 2],
+    ) -> Result<[ServicePairMember<'a, 'image>; 2], ServiceGuestPairError> {
+        let admission = owner.installed_admission();
+        if self.activation != admission.release().active_release()
+            || self.policy != admission.policy()
+        {
+            return Err(ServiceGuestPairError::RequestMismatch);
+        }
+        let members = installed
+            .select_members(owner, roles)
+            .map_err(ServiceGuestPairError::Admission)?;
+        for (requested, member) in self.domains.iter().zip(&members) {
+            let pages = member.stopped_image_pages_per_copy();
+            if requested.domain != member.binding.domain()
+                || requested.vcpus != 1
+                || pages == 0
+                || pages.checked_mul(2) != Some(requested.total_pages)
+            {
+                return Err(ServiceGuestPairError::RequestMismatch);
+            }
+        }
+        Ok(members)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServiceGuestPairError {
     BudgetPolicy(ConfigError),
@@ -310,25 +343,7 @@ impl<
         scratch: &mut [u8],
         bind: impl FnOnce(ServiceGuestPair<'_>) -> T,
     ) -> Result<T, ServiceGuestPairError> {
-        let admission = owner.installed_admission();
-        if request.activation != admission.release().active_release()
-            || request.policy != admission.policy()
-        {
-            return Err(ServiceGuestPairError::RequestMismatch);
-        }
-        let members = installed
-            .select_members(owner, roles)
-            .map_err(ServiceGuestPairError::Admission)?;
-        for (requested, member) in request.domains.iter().zip(&members) {
-            let pages = u64::from(member.image.image().image_size()).div_ceil(PAGE_SIZE);
-            if requested.domain != member.binding.domain()
-                || requested.vcpus != 1
-                || pages == 0
-                || pages.checked_mul(2) != Some(requested.total_pages)
-            {
-                return Err(ServiceGuestPairError::RequestMismatch);
-            }
-        }
+        let members = request.check_images(owner, installed, roles)?;
         owner.with_guest_charges(
             members,
             &mut self.memory,
