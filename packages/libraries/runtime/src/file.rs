@@ -807,6 +807,21 @@ impl File {
         Ok(Self { inner, position: 0 })
     }
 
+    /// Checks whether two retained Windows directory handles name the same directory.
+    #[cfg(windows)]
+    pub fn same_open_directory(&self, other: &Self) -> bool {
+        self.inner.same_open_directory(&other.inner)
+    }
+
+    /// Retains a plain Windows directory, distinguishing a missing final component.
+    #[cfg(windows)]
+    pub fn try_pin_directory(path: &str) -> Result<Option<Self>, FileError> {
+        let path = encode_windows_path(path).ok_or(FileError::InvalidPath)?;
+        mrml_windows::NativeFile::try_open_pinned(&path, true)
+            .map(|file| file.map(|inner| Self { inner, position: 0 }))
+            .map_err(|_| FileError::OpenFailed)
+    }
+
     /// Opens an existing regular file without following a final path link.
     #[cfg(windows)]
     pub fn try_open_regular(path: &str) -> Result<Option<Self>, FileError> {

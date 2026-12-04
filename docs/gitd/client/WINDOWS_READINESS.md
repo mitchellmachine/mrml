@@ -225,3 +225,62 @@ or directory paths. Quote paths containing spaces. The staged form also
 accepts `diff --staged -- PATH`. Pathspec magic, globs, and paths outside
 the worktree are refused. Pass `--path-detail` to the Rust fixture for the
 Windows path selection comparison.
+
+## Recovery status with a branch header
+
+Run `mrml-git status --short --branch` from the root or an ordinary nested
+directory of a supported checkout. It shows that checkout's branch, detached
+HEAD, or unborn branch above the ordinary short file status. The scan covers
+the whole checkout using its own HEAD and index. Displayed paths are relative
+to the invocation directory. On Windows, the client checks the spelling
+against the retained directory identity. It refuses ambiguous case matches.
+
+Use the same isolated configuration scope as the release status command.
+Set `GIT_CONFIG_NOSYSTEM=1`, `GIT_ATTR_NOSYSTEM=1`, and
+`GIT_CONFIG_GLOBAL=NUL` on Windows or `/dev/null` on Linux. Set
+`XDG_CONFIG_HOME` to an existing private directory with an empty `git`
+subdirectory. These settings are scoped to the invocation.
+
+For an ordinary configured upstream, the command reads the corresponding
+local remote-tracking ref. It supports equal, ahead, behind, diverged, and
+gone with one standard `refs/heads/*:refs/remotes/REMOTE/*` fetch mapping
+and an unambiguous branch remote and merge ref. Counts use verified local
+commit ancestry only, with a limit of 16,384 commits per side. The command
+does not contact the remote. Custom or duplicate mappings, local-branch
+upstreams, shallow history, alternate object stores, replacement refs,
+grafts, and missing commit objects are refused.
+
+In-progress merge, rebase, cherry-pick, revert, or bisect states are outside
+the profile. The file status uses the existing bounded porcelain rules, so
+conflicts and unsupported filters, path encodings, or rename detection also
+cause refusal.
+
+Run the Rust `shadow-selected-history.rs` fixture with absolute stock Git,
+native Git, and fresh scratch paths followed by `--short-branch`.
+
+## Inspecting recent local history
+
+The recovery guide's `mrml-git log --oneline --decorate -20` form
+reads the current checkout's HEAD, including a registered linked checkout.
+It shows the last 20 commits in default revision order with unambiguous
+abbreviated IDs and local branch, tag and remote-tracking decorations.
+It accepts ordinary local loose objects and pack/index pairs and supports the
+usual symbolic remote HEAD within the same remote's tracking namespace.
+It uses default presentation and refuses customized log or abbreviation
+settings, shallow history, replacement refs and unsupported object layouts.
+It does not modify refs, indexes or working files.
+
+## Listing Windows worktrees during recovery
+
+Run `mrml-git worktree list --porcelain` from the primary checkout or a
+registered linked checkout. This read-only form lists the primary and
+registered same-drive local Windows worktrees, including attached, detached,
+unborn and locked entries. It checks each present checkout's reciprocal
+registration and reports a missing checkout or marker with Git's
+`prunable` line. It leaves the registration in place.
+
+The profile requires ordinary absolute paths and a readable registry. It
+refuses ambiguous names, reparse points, alternate-drive registrations and
+inconsistent metadata. Lock reasons are single-line printable ASCII.
+The command describes observed metadata and does not guarantee a future
+prune would be safe.
