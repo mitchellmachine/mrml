@@ -182,3 +182,85 @@ pub fn evaluate(
         Ok("freshness: within signed 24-hour publication window")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mrml_crypto::{ed25519_public, ed25519_sign};
+
+    fn encoded(bytes: &[u8]) -> Text {
+        let mut out = Text::new();
+        for b in bytes {
+            out.push_str(&f!("{b:02x}"));
+        }
+        out
+    }
+
+    #[test]
+    fn maintenance_window_requires_current_pinned_policy_and_repository() {
+        let seed = [37; 32];
+        let owner = ed25519_public(&seed);
+        let urls = ["fixture-a", "fixture-b"];
+        let roots: [&[u8]; 3] = [b"ssh", b"pq", b"log"];
+        let digest = |s: &[u8]| encoded(&Sha256::digest(s));
+        for ids in [
+            [ObjectId::Sha1([1; 20]), ObjectId::Sha1([2; 20])],
+            [ObjectId::Sha256([1; 32]), ObjectId::Sha256([2; 32])],
+        ] {
+            let records = |version: u64, windows: &str| {
+                let policy = f!(
+                    "MRML cadence policy v1\nmirror-a fixture-a\nmirror-b fixture-b\nref refs/heads/main\ncommit-ssh-sha256 {}\ncommit-pq-sha256 {}\nlog-pq-sha256 {}\nversion {version}\nactivation-commit {}\nactivation-utc 1\nexpires-utc 99999\ninterval-seconds 86400\n{windows}",
+                    digest(roots[0]),
+                    digest(roots[1]),
+                    digest(roots[2]),
+                    ids[0].to_hex()
+                );
+                let pin = digest(policy.as_bytes());
+                let publication = f!(
+                    "MRML daily publication v1\npolicy-sha256 {pin}\nmailbox-sha256 {}\ncommit {}\nissued-utc 10\nexpires-utc 86410\n",
+                    digest(b"fixture"),
+                    ids[1].to_hex()
+                );
+                let anchor = f!(
+                    "MRML independent cadence anchor v1\npolicy-sha256 {pin}\npublication-sha256 {}\npolicy-observed 2\nclock-floor 10\n",
+                    digest(publication.as_bytes())
+                );
+                let record = f!(
+                    "{policy}policy-signature {}\n{publication}publication-signature {}\n",
+                    encoded(&ed25519_sign(&seed, policy.as_bytes())),
+                    encoded(&ed25519_sign(&seed, publication.as_bytes()))
+                );
+                (record, anchor)
+            };
+            let (old, old_pin) = records(1, "exception 86500 86600\n");
+            let (new, new_pin) = records(2, "");
+            let check = |record: &str, pin: &str, peers, now| {
+                evaluate(
+                    record,
+                    Some(pin),
+                    &owner,
+                    "fixture",
+                    peers,
+                    "main",
+                    &ids,
+                    Some(now),
+                    roots,
+                )
+            };
+            assert_eq!(
+                check(&old, &old_pin, urls, 86500),
+                Ok("freshness: within a pinned owner-signed exception")
+            );
+            assert_eq!(check(&old, &old_pin, urls, 86600), Ok(WARNING));
+            assert_eq!(
+                check(&old, &old_pin, ["other", urls[1]], 86500),
+                Err("cadence scope mismatch")
+            );
+            assert_eq!(check(&new, &new_pin, urls, 86500), Ok(WARNING));
+            assert_eq!(
+                check(&old, &new_pin, urls, 86500),
+                Err("rollback or mismatch with independently pinned records")
+            );
+        }
+    }
+}
