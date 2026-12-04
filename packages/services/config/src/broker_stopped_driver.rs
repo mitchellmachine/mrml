@@ -129,7 +129,9 @@ fn grant(role: Role) -> io::Result<(Operation, UnixStream)> {
 
 #[test]
 #[ignore = "private journal worker launched by the stopped fixture owner"]
-fn journal_worker() {
+fn journal_worker() { fixture_journal_worker(); }
+
+pub fn fixture_journal_worker() {
     let stream = broker_session().unwrap();
     let (op, mut owner) = grant(Role::Broker).unwrap();
     assert_eq!(
@@ -143,15 +145,15 @@ fn journal_worker() {
 
 #[test]
 #[ignore = "private Config worker launched by the stopped fixture owner"]
-fn config_worker() {
-    recover_worker(false);
-}
+fn config_worker() { fixture_config_worker(); }
+
+pub fn fixture_config_worker() { recover_worker(false); }
 
 #[test]
 #[ignore = "private request worker selected only by the stopped pair owner"]
-fn placement_request_worker() {
-    recover_worker(true);
-}
+fn placement_request_worker() { fixture_placement_request_worker(); }
+
+pub fn fixture_placement_request_worker() { recover_worker(true); }
 
 fn recover_worker(propose: bool) {
     use super::super::super::placement;
@@ -388,29 +390,63 @@ impl FixturePlacementOwner {
         Ok(Self(lock))
     }
 
-    pub(crate) fn place<C: crate::stopped_fixture::StoppedCustody>(self, guard: C) -> io::Result<()> {
+    /// Separate opt-in operation. Success here is before any restore, after
+    /// the exact exchange and both workers' checked completion and reaping.
+    pub(crate) fn recover_for_registration<C: crate::stopped_fixture::StoppedCustody>(
+        self, guard: C, transaction: super::super::super::placement::Transaction,
+    ) -> Result<
+        io::Result<(crate::RecoveredStoppedWorkloads<(crate::stopped_fixture::PlannedPair<C>, fs::File)>, [(u32, u32); 2])>,
+        RetainedWorkers<(crate::hosted_recovery_probe::ApprovedBrokerLoan<C>, fs::File)>,
+    > {
+        let accounts = checked_fixture_accounts();
+        let lease = guard.lease();
+        let expected = (lease.activation(), lease.registrations(), lease.charges());
+        let loan = crate::hosted_recovery_probe::ApprovedBrokerLoan::issue(guard, transaction);
+        let ((loan, lock), operation) = check_placement_request((loan, self.0), accounts)?;
+        Ok(operation.and_then(|()| {
+            if loan.pending.get().is_some() { return Err(invalid()); }
+            let plan = loan.guard.into_plan(expected.0, expected.1, expected.2)
+                .map_err(|_| invalid())?;
+            let recovered = crate::RecoveredStoppedWorkloads::new((plan, lock), |owner| owner.0.completed_workloads());
+            Ok((recovered, accounts))
+        }))
+    }
+
+    fn transaction() -> io::Result<super::super::super::placement::Transaction> {
         use std::hash::{BuildHasher, RandomState};
         use super::super::super::placement::Transaction;
         // Public transaction correlation. Authority remains the one-use loan
         // on the connection checked against this worker's pidfd.
-        let tx = Transaction::new(u128::from(RandomState::new().hash_one(std::process::id())) + 1)
-            .ok_or_else(invalid)?;
-        let loan = crate::hosted_recovery_probe::ApprovedBrokerLoan::issue(guard, tx);
-        match exercise_recovery_fixture(loan, self.0, check_placement_request) {
-            Ok(((loan, _lock), outcome)) => {
-                outcome?;
-                if loan.take_request().is_some() { return Err(invalid()); }
-                Ok(())
-            }
-            Err(retained) => {
-                // A later reap can release the ledgers but cannot complete a
-                // skipped restore/restart phase. Preserve the failed outcome.
-                let (_custody, original) = retained.retry()
-                    .map_err(|_| io::Error::other("worker custody retained"))?;
-                original?;
-                Err(io::Error::other("worker retirement required a retry"))
-            }
-        }
+        Transaction::new(u128::from(RandomState::new().hash_one(std::process::id())) + 1)
+            .ok_or_else(invalid)
+    }
+
+    pub(crate) fn register<C: crate::stopped_fixture::StoppedCustody, R: crate::FixtureWorkloadReceiver>(
+        self, guard: C, receiver: R,
+    ) -> io::Result<()> {
+        let (recovered, _) = self.recover_for_registration(guard, Self::transaction()?)
+            .map_err(retirement_error)??;
+        receiver.receive(recovered)
+    }
+
+    pub(crate) fn place<C: crate::stopped_fixture::StoppedCustody>(self, guard: C) -> io::Result<()> {
+        let (recovered, accounts) = self.recover_for_registration(guard, Self::transaction()?)
+            .map_err(retirement_error)??;
+        // The hosted path performs no registration. Keep the entire recovered
+        // owner, including its lock, across the restored-volume worker pair.
+        restore_volume()?;
+        let (_recovered, outcome) = run_pair(recovered, accounts, Operation::CheckRestored)
+            .map_err(retirement_error)?;
+        outcome
+    }
+}
+
+// Successful cleanup after an uncertain stop cannot attest the missed phase.
+fn retirement_error<C>(retained: RetainedWorkers<C>) -> io::Error {
+    match retained.retry() {
+        Ok((_owner, Ok(()))) => io::Error::other("worker retirement required a retry"),
+        Ok((_owner, Err(original))) => original,
+        Err(_) => io::Error::other("worker custody retained"),
     }
 }
 
@@ -429,6 +465,16 @@ fn exercise_recovery_fixture<C>(
     capacity: C, lock: fs::File,
     recover: impl FnOnce((C, fs::File), [(u32, u32); 2]) -> PairRun<(C, fs::File)>,
 ) -> PairRun<(C, fs::File)> {
+    let accounts = checked_fixture_accounts();
+    // Retain the lock through worker retirement and the restored-volume check.
+    let (custody, operation) = recover((capacity, lock), accounts)?;
+    if let Err(error) = operation.and_then(|()| restore_volume()) {
+        return Ok((custody, Err(error)));
+    }
+    run_pair(custody, accounts, Operation::CheckRestored)
+}
+
+fn checked_fixture_accounts() -> [(u32, u32); 2] {
     let accounts = super::super::super::fixture_accounts(&fs::read_to_string("/etc/passwd").unwrap()).unwrap();
     let policy = Path::new("/var/lib/mrml-owner/owner-selection.txt");
     let md = protected(&policy).unwrap();
@@ -454,12 +500,5 @@ fn exercise_recovery_fixture<C>(
     assert_eq!((journal.uid(), journal.gid(), journal.mode() & 0o7777), (accounts[0].0, accounts[0].1, 0o700));
     assert_eq!(fs::read_dir("/var/lib/mrml-broker").unwrap().count(), 0);
     check_cases(&CASES);
-    // Keep the exclusive fixture lock alongside the resource owner's custody,
-    // including across any failed observation or later retirement retry.
-    let custody = (capacity, lock);
-    let (custody, operation) = recover(custody, accounts)?;
-    if let Err(error) = operation.and_then(|()| restore_volume()) {
-        return Ok((custody, Err(error)));
-    }
-    run_pair(custody, accounts, Operation::CheckRestored)
+    accounts
 }

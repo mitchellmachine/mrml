@@ -458,19 +458,35 @@ fn check_signed_supervisor_pair(
 }
 
 #[cfg(feature = "stopped-replacement-fixture")]
-enum ParentPlacement {
+pub trait FixtureWorkloadReceiver {
+    fn receive<C>(self, recovered: RecoveredStoppedWorkloads<C>) -> std::io::Result<()>;
+}
+
+#[cfg(feature = "stopped-replacement-fixture")]
+impl FixtureWorkloadReceiver for () {
+    fn receive<C>(self, _: RecoveredStoppedWorkloads<C>) -> std::io::Result<()> {
+        Err(std::io::Error::other("no registration receiver selected"))
+    }
+}
+
+#[cfg(feature = "stopped-replacement-fixture")]
+enum ParentPlacement<R = ()> {
     CheckAccounting,
     PrepareWorkloads { constructor: fn(CompletedStoppedWorkloads<'_>, bool) -> Result<(), ()>, refuse: bool },
     InspectPlan { refuse: bool },
     #[cfg(target_os = "linux")]
     Exchange(hosted_recovery_probe::broker_fixture::linux::driver::stopped::FixturePlacementOwner),
+    #[cfg(target_os = "linux")]
+    Register(hosted_recovery_probe::broker_fixture::linux::driver::stopped::FixturePlacementOwner, R),
+    #[cfg(not(target_os = "linux"))]
+    Unavailable(core::convert::Infallible, core::marker::PhantomData<R>),
 }
 
 // All roots and registrations are local to this fixture invocation. The
 // independently recovered worker must still verify its own Config READs and
 // checkpoint before the single-use loan can be consumed.
 #[cfg(feature = "stopped-replacement-fixture")]
-fn exercise_fixture_parent(service: &std::path::Path, boot: &std::path::Path, mode: ParentPlacement) {
+fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path, boot: &std::path::Path, mode: ParentPlacement<R>) {
     use crate::stopped_fixture::{StoppedCustody, StoppedFixtureSetting};
     use hosted_recovery_probe::broker_fixture::operation::BINDING;
     use mrml_kernel::{CpuBudgetSpec, CpuBudgetTable};
@@ -608,6 +624,10 @@ fn exercise_fixture_parent(service: &std::path::Path, boot: &std::path::Path, mo
                             }
                             #[cfg(target_os = "linux")]
                             ParentPlacement::Exchange(owner) => owner.place(guard).unwrap(),
+                            #[cfg(target_os = "linux")]
+                            ParentPlacement::Register(owner, receiver) => owner.register(guard, receiver).unwrap(),
+                            #[cfg(not(target_os = "linux"))]
+                            ParentPlacement::Unavailable(never, _) => match never {},
                         }
                     }
                 }
@@ -638,7 +658,7 @@ pub fn check_completed_pair_constructor(
     constructor: fn(CompletedStoppedWorkloads<'_>, bool) -> Result<(), ()>,
 ) {
     for refuse in [false, true] {
-        exercise_fixture_parent(public, boot, ParentPlacement::PrepareWorkloads { constructor, refuse });
+        exercise_fixture_parent::<()>(public, boot, ParentPlacement::PrepareWorkloads { constructor, refuse });
     }
 }
 
@@ -648,7 +668,7 @@ pub fn check_completed_pair_constructor(
 fn fixture_parent_inspects_completed_pair_once_and_withdraws() {
     let dir = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
     for refuse in [false, true] {
-        exercise_fixture_parent(&dir("MRML_STOPPED_PING_PONG_FIXTURE"), &dir("MRML_STOPPED_SIGNED_BOOT"),
+        exercise_fixture_parent::<()>(&dir("MRML_STOPPED_PING_PONG_FIXTURE"), &dir("MRML_STOPPED_SIGNED_BOOT"),
             ParentPlacement::InspectPlan { refuse });
     }
 }
@@ -658,8 +678,19 @@ fn fixture_parent_inspects_completed_pair_once_and_withdraws() {
 #[ignore = "uses signed public fixture files only"]
 fn fixture_parent_reserves_and_rolls_back_the_signed_pair() {
     let dir = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
-    exercise_fixture_parent(&dir("MRML_STOPPED_PING_PONG_FIXTURE"), &dir("MRML_STOPPED_SIGNED_BOOT"),
+    exercise_fixture_parent::<()>(&dir("MRML_STOPPED_PING_PONG_FIXTURE"), &dir("MRML_STOPPED_SIGNED_BOOT"),
         ParentPlacement::CheckAccounting);
+}
+
+/// Dedicated stopped registration entry. Only the authenticated recovery path
+/// can transfer its owner to the receiver. This entry does not run a guest.
+#[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
+pub fn with_fixture_registration<R: FixtureWorkloadReceiver>(receiver: R) {
+    use hosted_recovery_probe::broker_fixture::linux::driver::stopped::FixturePlacementOwner;
+    let owner = FixturePlacementOwner::open().unwrap();
+    let volume = std::path::Path::new("/var/lib/mrml-volume");
+    exercise_fixture_parent(&volume.join("stopped-public-inputs"), &volume.join("stopped-replacement-v1"),
+        ParentPlacement::Register(owner, receiver));
 }
 
 #[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
@@ -669,6 +700,6 @@ fn fixture_parent_places_and_withdraws_after_authenticated_recovery() {
     use hosted_recovery_probe::broker_fixture::linux::driver::stopped::FixturePlacementOwner;
     let owner = FixturePlacementOwner::open().unwrap();
     let volume = std::path::Path::new("/var/lib/mrml-volume");
-    exercise_fixture_parent(&volume.join("stopped-public-inputs"), &volume.join("stopped-replacement-v1"),
+    exercise_fixture_parent::<()>(&volume.join("stopped-public-inputs"), &volume.join("stopped-replacement-v1"),
         ParentPlacement::Exchange(owner));
 }

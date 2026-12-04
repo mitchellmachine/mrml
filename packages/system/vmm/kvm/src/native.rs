@@ -465,7 +465,7 @@ pub struct KvmSystem {
 
 mod private_image;
 mod stopped_service_pair;
-pub use stopped_service_pair::{PreparedStoppedWorkloads, StoppedKvmService, StoppedServiceBinding, StoppedServicePairError};
+pub use stopped_service_pair::{PreparedStoppedWorkloads, PreparedWorkloadSlots, RetainedWorkloadSlots, StoppedWorkloadTransferError, StoppedKvmService, StoppedServiceBinding, StoppedServicePairError};
 pub use private_image::PrivateKvmImage;
 
 impl KvmSystem {

@@ -527,9 +527,12 @@ impl<C: StoppedCustody> PlannedPair<C> {
     pub(crate) fn prepare_workloads<T, E>(self, build: impl FnOnce(CompletedStoppedWorkloads<'_>) -> Result<T, E>)
         -> Result<T, RefusedPlan<C, E>>
     {
+        build(self.completed_workloads()).map_err(|error| RefusedPlan { custody: self.custody, error })
+    }
+
+    pub(crate) fn completed_workloads(&self) -> CompletedStoppedWorkloads<'_> {
         let ranges = self.members.each_ref().map(|member| member.slots[0].gpa.clone());
-        let input = CompletedStoppedWorkloads::new(self.custody.completed_images(), ranges);
-        build(input).map_err(|error| RefusedPlan { custody: self.custody, error })
+        CompletedStoppedWorkloads::new(self.custody.completed_images(), ranges)
     }
 
     /// Spend the inspection once. The visitor gets metadata only. A refusal
