@@ -1664,7 +1664,9 @@ where
             cluster_scratch.fill(0);
             return Err(Fat32Error::DirectoryRead);
         }
-        if let Err(error) = append_fat32_short_directory(
+        // This batch is private until the whole directory succeeds. A parse error
+        // drops it, so rollback does not require another full batch on the stack.
+        if let Err(error) = append_fat32_short_directory_inner(
             geometry,
             &mut directory,
             cluster_scratch,
