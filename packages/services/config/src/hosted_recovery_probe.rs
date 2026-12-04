@@ -2378,15 +2378,32 @@ pub(crate) mod tests {
     }
 
     #[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
+    pub(crate) struct FileStartupRequest<'a> {
+        entry: crate::stopped_fixture::StoppedFixtureRecovery<'a, 3, 6, 2, 1>,
+        policy: crate::RecoveredBootIsolationPolicy,
+    }
+
+    #[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
+    impl FileStartupRequest<'_> {
+        // The caller can ask a resource owner about this selection during
+        // the file borrow. This exposes no executable or Storage handle.
+        pub(crate) fn selection(&self) -> ([u8; 32], mrml_package_format::ActivatedSystemRelease,
+            crate::RecoveredBootIsolationPolicy) {
+            (super::broker_fixture::operation::FILE_SELECTION, self.entry.activation(), self.policy)
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
     pub(crate) fn recover_broker_fixture(
         dispatch: super::broker_fixture::linux::driver::stopped::RecoveryDispatch,
         selection: &super::broker_fixture::linux::driver::stopped::RecoverySelection,
+        ask_file_startup: Option<&mut dyn FnMut(FileStartupRequest<'_>) -> std::io::Result<()>>,
         exchange: Option<impl FnOnce(super::broker_fixture::placement::StartupRequest<'_, '_>) -> std::io::Result<()>>,
     ) -> Result<bool, HostedRecoveryProbeBuildError<()>> {
         // Recheck the selector on the moved dispatch. Recovery independently
         // verifies the selected artifacts, checkpoint and durable journal.
-        let selected = dispatch.consume(selection).map_err(|_| HostedRecoveryProbeError::Admission)?;
-        with_broker_fixture_recovery(selected, |startup, supervisor| {
+        let selected = dispatch.consume(selection, exchange.is_some(), ask_file_startup.is_some()).map_err(|_| HostedRecoveryProbeError::Admission)?;
+        with_broker_fixture_recovery(selected, ask_file_startup, |startup, supervisor| {
             if let Some(exchange) = exchange {
                 let request = super::broker_fixture::placement::StartupRequest::checked(startup, supervisor)?;
                 exchange(request)?;
@@ -2398,6 +2415,7 @@ pub(crate) mod tests {
     #[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
     fn with_broker_fixture_recovery(
         selected: super::broker_fixture::linux::driver::stopped::SelectedRecovery,
+        ask_file_startup: Option<&mut dyn FnMut(FileStartupRequest<'_>) -> std::io::Result<()>>,
         recovered: impl FnOnce(&mut StoppedStartup<'_, 2, 6>, &crate::stopped_fixture::StoppedFixtureSupervisor<'_>) -> std::io::Result<()>,
     ) -> Result<bool, HostedRecoveryProbeBuildError<()>> {
         use super::broker_fixture::linux::driver::stopped::SelectedRecovery;
@@ -2468,7 +2486,7 @@ pub(crate) mod tests {
                     &handoff, &release, &key, &mut output, true, Some(inputs),
                     Some(HostedRecoveryDisk::Existing(&mut pinned)), Some(budget), Some(&verified),
                     HostedCheckpointAuthority::RecoverFileReads { store: &mut journal, permit },
-                    |owner, session, services| inspect_checkpoint_reads(owner, session, services, &handoff, budget, &verified),
+                    |owner, session, services| inspect_checkpoint_reads(owner, session, services, &handoff, budget, &verified, ask_file_startup),
                 )?;
                 if !matches!(checked, HostedRecoveryOutcome::FileReadsChecked)
                     || !po.iter().chain(&qo).all(|&byte| byte == 0) { return Err(admission.into()); }
@@ -2500,6 +2518,7 @@ pub(crate) mod tests {
         services: [HostedInstalledService<'_, '_>; 2], handoff: &BootHandoff,
         domains: [crate::ServiceDomainResources; 2],
         supervisor: &crate::stopped_fixture::StoppedFixtureSupervisor<'_>,
+        mut ask_file_startup: Option<&mut dyn FnMut(FileStartupRequest<'_>) -> std::io::Result<()>>,
     ) -> Result<(), HostedRecoveryProbeError> {
         use crate::{CheckpointServiceRead, ServicePairProvisionRequest};
         let err = HostedRecoveryProbeError::Admission;
@@ -2510,7 +2529,7 @@ pub(crate) mod tests {
         if owner.configuration().recovered().authorities().len() != 3 { return Err(err); }
         let roles = signed_stopped_read_roles();
         let [ping, pong] = services;
-        let mut visit = |indices: [usize; 2], generation| {
+        let mut visit = |indices: [usize; 2], generation, request_startup| {
             ping.output.fill(0xa5);
             pong.output.fill(0xa5);
             let reads = [
@@ -2520,14 +2539,22 @@ pub(crate) mod tests {
                     root: pong.root, output: &mut *pong.output },
             ];
             let result = owner.with_checkpoint_stopped_entry(session, handoff, &request,
-                roles, reads, supervisor, |entry| entry.activation());
+                roles, reads, supervisor, |entry| {
+                    let proposal = FileStartupRequest { entry, policy: request.policy };
+                    if proposal.selection().1 != request.activation { return Err(err); }
+                    if request_startup && let Some(ask) = ask_file_startup.take() {
+                        ask(proposal).map_err(|_| err)?;
+                    }
+                    Ok(())
+                });
             if !ping.output.iter().chain(&*pong.output).all(|&byte| byte == 0) { return Err(err); }
             Ok(result)
         };
-        if visit([0, 2], 2)?.is_ok() || visit([2, 1], 2)?.is_ok()
-            || visit([1, 2], 1)?.is_ok() { return Err(err); }
-        if visit([1, 2], CONFIGURATION_GENERATION)?.map_err(|_| err)? != request.activation { return Err(err); }
-        Ok(())
+        if visit([0, 2], 2, false)?.is_ok() || visit([2, 1], 2, false)?.is_ok()
+            || visit([1, 2], 1, false)?.is_ok() { return Err(err); }
+        // Inspect both wiped buffers before returning either a read failure
+        // or an owner's refusal from inside the borrowed-file callback.
+        visit([1, 2], CONFIGURATION_GENERATION, true)?.map_err(|_| err)?
     }
 
     impl HostedRecoveryImageFile for File {

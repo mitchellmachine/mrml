@@ -459,6 +459,8 @@ enum ParentPlacement<R = ()> {
     InspectTaskPages,
     InspectQueueAliases,
     CheckAccounting,
+    #[cfg(target_os = "linux")]
+    FileStartup { refuse: bool },
     PrepareWorkloads { constructor: fn(CompletedStoppedWorkloads<'_>, bool) -> Result<(), ()>, refuse: bool },
     InspectPlan { refuse: bool },
     #[cfg(target_os = "linux")]
@@ -577,6 +579,14 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
                     } else {
                         match exchange.take().unwrap() {
                             ParentPlacement::CheckAccounting => drop(guard),
+                            #[cfg(target_os = "linux")]
+                            ParentPlacement::FileStartup { refuse } => {
+                                use hosted_recovery_probe::broker_fixture::linux::driver::stopped::exercise_file_startup;
+                                let ((loan, _lock), result) = exercise_file_startup(guard, refuse).ok().unwrap();
+                                result.unwrap();
+                                assert!(loan.take_request().is_none());
+                                drop(loan);
+                            }
                             ParentPlacement::InspectQueueAliases => {
                                 crate::stopped_local_outcome::image_pages::queue_alias::check(
                                     &guard,
@@ -766,3 +776,20 @@ fn fixture_parent_places_and_withdraws_after_authenticated_recovery() {
     exercise_fixture_parent::<()>(&volume.join("stopped-public-inputs"), &volume.join("stopped-replacement-v1"),
         ParentPlacement::Exchange(owner));
 }
+
+#[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
+fn run_file_startup_fixture(refuse: bool) {
+    let volume = std::path::Path::new("/var/lib/mrml-volume");
+    exercise_fixture_parent::<()>(&volume.join("stopped-public-inputs"), &volume.join("stopped-replacement-v1"),
+        ParentPlacement::FileStartup { refuse });
+}
+
+#[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
+#[test]
+#[ignore = "requires the isolated file-read owner and two worker identities"]
+fn fixture_parent_authorizes_file_startup_once() { run_file_startup_fixture(false); }
+
+#[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
+#[test]
+#[ignore = "requires the isolated file-read owner and two worker identities"]
+fn fixture_parent_refuses_file_startup_and_withdraws() { run_file_startup_fixture(true); }
