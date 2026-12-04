@@ -133,9 +133,9 @@ pub use pipeline::{
     compile_source_function_with_options, compile_source_function_with_symbol,
 };
 pub use semantics::{
-    Constant, ConstantTable, MAX_CONST_CALL_DEPTH, MAX_CONST_FUNCTION_EXPRESSION_NODES,
-    MAX_CONST_LOOP_ITERATIONS, MAX_CONSTANT_IR_INSTRUCTIONS, MAX_CONSTANT_STACK_VALUES,
-    SemanticError, SemanticErrorKind, TargetLayout, analyze_constants,
+    Constant, ConstantTable, HostedTargetOs, MAX_CONST_CALL_DEPTH,
+    MAX_CONST_FUNCTION_EXPRESSION_NODES, MAX_CONST_LOOP_ITERATIONS, MAX_CONSTANT_IR_INSTRUCTIONS,
+    MAX_CONSTANT_STACK_VALUES, SemanticError, SemanticErrorKind, TargetLayout, analyze_constants,
 };
 pub use trait_goals::{
     BoundImplementedTraitGoal, BoundProjectionBearingTraitGoal, BoundTraitGoalTerm,

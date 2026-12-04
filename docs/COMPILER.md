@@ -573,9 +573,9 @@ Oracle 5's default warning for those placements announces a future error.
 Supported default and implemented trait methods accept the same hints and
 check each body under the trait-method rules. Applying a hint to a required
 signature without a body is rejected, as in Oracle 5 with `unused_attributes`
-denied. Configuration attributes select supported method declarations and
-definitions before duplicate and implementation checks. A selected
-`cfg_attr` can apply those method hints.
+denied. Configuration attributes select supported methods, associated
+types, and associated constants before duplicate and implementation checks.
+A selected `cfg_attr` can apply the method hints.
 
 Function, constant, static, and parameter names use the reserved keyword
 check shared with value imports. Raw identifiers keep their normalized
@@ -596,19 +596,29 @@ selects the entry declaration explicitly.
 Item-level `#[cfg(...)]` supports `true` and `false` literals and can
 combine predicates with `all`, `any`, and `not`. Raw identifier spellings
 refer to named predicates. The `test` predicate is false in the non-test
-artifact frontend. The `target_pointer_width` and `target_arch` predicates
-match raw or unescaped strings against the explicit target. The hosted
-x86-64 target supplies `target_arch = "x86_64"`. Layouts with no declared
-architecture report that the property is required. Multiple attributes
-combine as a conjunction. Disabled items
+artifact frontend. The `target_pointer_width`, `target_arch`, and
+`target_endian` predicates match raw or unescaped strings against the
+explicit target. The x86-64 layout supplies `target_arch = "x86_64"`
+and `target_endian = "little"`. Layouts without the requested property
+report that it is required. Multiple attributes combine as a conjunction.
+Disabled items
 within the supported item syntax are omitted before name resolution.
 Disabled inline and external module declarations are accepted, with
 balanced delimiters required for inline bodies. Disabled `extern crate`
 declarations are parsed and omitted before dependency resolution.
 Disabled `use` declarations accept ordinary path trees, including nested
 groups and glob leaves, without resolving them or introducing bindings.
-Platform and feature predicates, enabled module and external crate loading,
-and test artifact compilation remain outside this source subset.
+The public hosted x86-64 frontend accepts `--target-os windows` for
+PE/COFF output and `--target-os linux` for ELF output. This selects
+`target_os`, `target_family`, and the named `windows` and `unix` predicates
+from the output target. The predicates require an explicit OS selection.
+Feature predicates, enabled module and external crate loading, and test
+artifact compilation remain outside this source subset.
+Scalar module initializers and module-resolved array lengths accept
+unqualified `cfg!` with one supported predicate and an optional trailing
+comma. It produces a Boolean with the same target configuration as the
+item attributes. Hosted size, alignment and field offset queries retain
+that target while resolving lengths, which require `usize`.
 Named and tuple struct fields and enum variants accept `#[cfg(...)]` and
 `#[cfg_attr(...)]` that generates `cfg` guards. The selected fields determine
 names, tuple indices, and layout. The selected variants determine names,
@@ -618,7 +628,8 @@ A payload with no selected fields keeps its tuple or record constructor form,
 including in enums with the default Rust representation.
 Layout and discriminant lookups replay the declaration's configuration.
 The same guards select parameters of supported free functions, including
-const helpers. Selected parameters determine arity and argument order.
+const helpers, and non-receiver parameters of checked trait methods.
+Selected parameters determine arity and argument order.
 Item-level `#[cfg_attr(...)]` uses the same predicates to apply supported
 `cfg`, `repr`, `inline`, and `cold` attributes. Lists can be nested and
 accept trailing commas. Inactive attributes are read as delimited source
