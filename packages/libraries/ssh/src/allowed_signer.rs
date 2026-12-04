@@ -42,6 +42,15 @@ impl AllowedSigningKey {
         Ok(Self::Ed25519(key))
     }
 
+    pub fn ed25519_fingerprint(&self) -> Result<mrml_runtime::Text, ProtocolError> {
+        let Self::Ed25519(key) = self else { return Err(ProtocolError::InvalidPublicKey); };
+        let mut wire = BinaryWriter::new();
+        wire.string(b"ssh-ed25519")?;
+        wire.string(key)?;
+        let encoded = crate::keyfile::base64_encode(&Sha256::digest(&wire.finish()));
+        Ok(mrml_runtime::mrml_format!("SHA256:{}", encoded.trim_end_matches('=')))
+    }
+
     pub fn verify_git(&self, message: &[u8], armor: &str) -> Result<(), ProtocolError> {
         match self {
             Self::Rsa(key) => verify_sshsig(key, "git", message, armor),

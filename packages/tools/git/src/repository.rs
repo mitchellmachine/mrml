@@ -523,7 +523,19 @@ impl Repository {
             Some(name) => (name, true),
             None => (revision, false),
         };
-        let id = if name == "HEAD" || ObjectId::parse_for(repo.object_format, name).is_some() {
+        let id = if name == "FETCH_HEAD" {
+            let file = File::open_regular(&join_path(repo.worktree_admin(), "FETCH_HEAD"))?;
+            let bytes = read_open_file_bounded(file, 8192)?;
+            let line = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
+            let line = line.strip_suffix('\n').unwrap_or(line);
+            let (oid, description) = line.split_once("\t\t").ok_or(RepositoryError::InvalidReference)?;
+            if description.is_empty() || description.chars().any(char::is_control) {
+                return Err(RepositoryError::InvalidReference);
+            }
+            let id = ObjectId::parse_for(repo.object_format, oid).ok_or(RepositoryError::InvalidReference)?;
+            repo.read_object(id)?;
+            id
+        } else if name == "HEAD" || ObjectId::parse_for(repo.object_format, name).is_some() {
             repo.resolve_revision(name)?
         } else if name.starts_with("refs/") {
             repo.read_reference(name)?.ok_or(RepositoryError::ReferenceMissing)?
@@ -1003,17 +1015,27 @@ impl Repository {
     where
         F: FnMut(ObjectId) -> Result<Option<Object>, RepositoryError>,
     {
-        let mut pending = Vector::new();
-        for tip in tips {
-            if tip.format() != self.object_format {
-                return Err(RepositoryError::InvalidReference);
-            }
-            pending.push((*tip, ObjectKind::Commit));
+        if tips.iter().any(|id| id.format() != self.object_format) {
+            return Err(RepositoryError::InvalidReference);
         }
+        self.validate_object_links(
+            tips.iter().map(|id| (*id, Some(ObjectKind::Commit))).collect(),
+            &mut candidate,
+        )
+    }
+
+    fn validate_object_links<F>(
+        &self,
+        mut pending: Vector<(ObjectId, Option<ObjectKind>)>,
+        candidate: &mut F,
+    ) -> Result<(), RepositoryError>
+    where
+        F: FnMut(ObjectId) -> Result<Option<Object>, RepositoryError>,
+    {
         let mut seen = Vector::new();
         while let Some((id, expected_kind)) = pending.pop() {
             let object = candidate(id)?.map_or_else(|| self.read_object(id), Ok)?;
-            if object.kind != expected_kind {
+            if expected_kind.is_some_and(|kind| object.kind != kind) {
                 return Err(RepositoryError::InvalidReference);
             }
             if seen.contains(&id) {
@@ -1028,12 +1050,12 @@ impl Repository {
                     if commit.parents.len() > MAX_WORKTREE_ENTRIES - seen.len() {
                         return Err(RepositoryError::TooManyFiles);
                     }
-                    pending.push((commit.tree, ObjectKind::Tree));
+                    pending.push((commit.tree, Some(ObjectKind::Tree)));
                     pending.extend(
                         commit
                             .parents
                             .iter()
-                            .map(|parent| (*parent, ObjectKind::Commit)),
+                            .map(|parent| (*parent, Some(ObjectKind::Commit))),
                     );
                 }
                 ObjectKind::Tree => {
@@ -1048,13 +1070,347 @@ impl Repository {
                             0o160000 => return Err(RepositoryError::UnsupportedFileType),
                             _ => return Err(RepositoryError::InvalidReference),
                         };
-                        pending.push((entry.id, kind));
+                        pending.push((entry.id, Some(kind)));
                     }
                 }
-                ObjectKind::Tag => return Err(RepositoryError::InvalidReference),
+                ObjectKind::Tag => {
+                    let invalid = RepositoryError::InvalidReference;
+                    let text = core::str::from_utf8(&object.contents).map_err(|_| invalid)?;
+                    let mut lines = text.lines();
+                    let target = lines.next().and_then(|line| line.strip_prefix("object "))
+                        .and_then(|hex| ObjectId::parse_for(self.object_format, hex)).ok_or(invalid)?;
+                    let kind = match lines.next().and_then(|line| line.strip_prefix("type ")) {
+                        Some("commit") => ObjectKind::Commit,
+                        Some("tree") => ObjectKind::Tree,
+                        Some("blob") => ObjectKind::Blob,
+                        Some("tag") => ObjectKind::Tag,
+                        _ => return Err(invalid),
+                    };
+                    pending.push((target, Some(kind)));
+                }
                 ObjectKind::Blob => {}
             }
             seen.push(id);
+        }
+        Ok(())
+    }
+
+
+    pub fn verify_named_pack(&self, checksum: ObjectId) -> Result<usize, RepositoryError> {
+        let stem = mrml_runtime::mrml_format!("objects/pack/pack-{}", checksum.to_hex());
+        let open = |suffix: &str| -> Result<Vector<u8>, RepositoryError> {
+            let path = join_path(&self.git_dir, &mrml_runtime::mrml_format!("{stem}.{suffix}"));
+            Ok(read_open_file_bounded(File::open_regular(&path)?, 64 * 1024 * 1024)?)
+        };
+        let pack = open("pack")?;
+        let (objects, entries) = crate::parse_pack_with_index(&pack, self.object_format)?;
+        if !pack.ends_with(checksum.as_bytes()) { return Err(RepositoryError::InvalidReference); }
+        let expected = crate::build_pack_index_v2(self.object_format, &entries, checksum)
+            .map_err(|_| RepositoryError::InvalidReference)?;
+        if open("idx")? != expected { return Err(RepositoryError::InvalidReference); }
+        Ok(objects.len())
+    }
+
+    /// Default revision order selects the newest pending committer time, retaining
+    /// insertion order for equal times and enqueuing parents in commit-header order.
+    pub fn log_commit_order(&self, tip: ObjectId) -> Result<Vector<ObjectId>, RepositoryError> {
+        let mut pending = Vector::from([(tip, 0u64)]);
+        let mut seen = Vector::from([tip]);
+        let mut ordered = Vector::new();
+        while !pending.is_empty() {
+            let mut newest = 0;
+            for n in 1..pending.len() {
+                if pending[n].1 > pending[newest].1 { newest = n; }
+            }
+            let (id, _) = pending.remove(newest);
+            ordered.push(id);
+            for parent in self.read_commit(id)?.parents {
+                if seen.contains(&parent) { continue; }
+                if seen.len() >= 16_384 { return Err(RepositoryError::TooManyFiles); }
+                let raw = self.read_object(parent)?;
+                let end = raw.contents.windows(2).position(|w| w == b"\n\n").ok_or(RepositoryError::InvalidReference)?;
+                let headers = core::str::from_utf8(&raw.contents[..end]).map_err(|_| RepositoryError::InvalidReference)?;
+                let mut fields = headers.lines().filter_map(|line| line.strip_prefix("committer "));
+                let date = fields.next().and_then(|s| s.split_ascii_whitespace().rev().nth(1))
+                    .and_then(|v| v.parse::<u64>().ok()).ok_or(RepositoryError::InvalidReference)?;
+                if fields.next().is_some() { return Err(RepositoryError::InvalidReference); }
+                seen.push(parent);
+                pending.push((parent, date));
+            }
+        }
+        Ok(ordered)
+    }
+
+    fn storage_names(&self, include_packs: bool) -> Result<(Vector<ObjectId>, Vector<ObjectId>), RepositoryError> {
+        let root = join_path(&self.git_dir, "objects");
+        if !read_directory(&self.git_dir)?.iter().any(|e| e.name == "objects" && e.is_directory && !e.is_symlink) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let lower_hex = |name: &str| name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let mut loose = Vector::new();
+        let mut packs = Vector::new();
+        let mut indexes = Vector::new();
+        for prefix in read_directory(&root)? {
+            if prefix.is_symlink || !prefix.is_directory { return Err(RepositoryError::UnsupportedLayout); }
+            let dir = join_path(&root, &prefix.name);
+            {
+                if !matches!(prefix.name.as_str(), "info" | "pack") && (prefix.name.len()!=2 || !lower_hex(&prefix.name)) {
+                    return Err(RepositoryError::InvalidReference);
+                }
+            }
+            for entry in read_directory(&dir)? {
+                if entry.is_symlink || entry.is_directory || prefix.name == "info" {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                if prefix.name == "pack" {
+                    if !include_packs { return Err(RepositoryError::UnsupportedLayout); }
+                    let (hex, ext) = entry.name.strip_prefix("pack-").and_then(|s| s.split_once('.'))
+                        .ok_or(RepositoryError::UnsupportedLayout)?;
+                    let list = match ext {
+                        "pack" => &mut packs,
+                        "idx" => &mut indexes,
+                        _ => return Err(RepositoryError::UnsupportedLayout),
+                    };
+                    if list.len() >= 32 || !lower_hex(hex) { return Err(RepositoryError::UnsupportedLayout); }
+                    list.push(ObjectId::parse_for(self.object_format, hex).ok_or(RepositoryError::InvalidReference)?);
+                } else {
+                    if loose.len() >= MAX_WORKTREE_ENTRIES || !lower_hex(&entry.name) { return Err(RepositoryError::InvalidReference); }
+                    let hex = mrml_runtime::mrml_format!("{}{}", prefix.name, entry.name);
+                    loose.push(ObjectId::parse_for(self.object_format, &hex).ok_or(RepositoryError::InvalidReference)?);
+                }
+            }
+        }
+        for list in [&mut loose, &mut packs, &mut indexes] {
+            list.sort_unstable_by(|a,b| a.as_bytes().cmp(b.as_bytes()));
+        }
+        if packs != indexes { return Err(RepositoryError::UnsupportedLayout); }
+        Ok((loose, packs))
+    }
+
+    pub fn check_object_storage(&self, include_packs: bool) -> Result<(usize,usize), RepositoryError> {
+        let names = self.storage_names(include_packs)?;
+        let root = join_path(&self.git_dir, "objects");
+        for id in &names.0 {
+            let hex = id.to_hex();
+            let path = join_path(&join_path(&root,&hex[..2]),&hex[2..]);
+            decode_retained_object(File::open_regular(&path)?, *id, self.object_format)?;
+        }
+        for id in &names.1 { self.verify_named_pack(*id)?; }
+        if self.storage_names(include_packs)? != names { return Err(RepositoryError::CheckpointChanged); }
+        Ok((names.0.len(),names.1.len()))
+    }
+
+    pub fn check_loose_hashes(&self) -> Result<usize, RepositoryError> {
+        self.check_object_storage(false).map(|counts| counts.0)
+    }
+
+    /// Walk physical refs and HEAD. Packed rows shadowed by loose refs are
+    /// outside the active graph, just as in Git's files ref backend.
+    pub fn check_ref_graph_at(start: &str, selected_worktree: bool) -> Result<usize, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        if !selected_worktree && read_directory(&repo.git_dir)?.iter().any(|entry| entry.name == "worktrees") {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        repo.check_object_storage(true)?;
+        repo.check_ref_graph()
+    }
+
+    pub fn check_ref_graph(&self) -> Result<usize, RepositoryError> {
+        let roots = self.ref_graph_roots()?;
+        let mut pending: Vector<_> = roots.iter().map(|(name, id)| {
+            let kind = if name == "HEAD" || name.starts_with("refs/heads/") {
+                Some(ObjectKind::Commit)
+            } else {
+                None
+            };
+            (*id, kind)
+        }).collect();
+        let auxiliary = self.index_and_reflog_roots()?;
+        if auxiliary.len() > MAX_WORKTREE_ENTRIES.saturating_sub(pending.len()) {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        pending.extend(auxiliary.iter().copied());
+        self.validate_object_links(pending, &mut |_| Ok(None))?;
+        if self.ref_graph_roots()? != roots || self.index_and_reflog_roots()? != auxiliary {
+            return Err(RepositoryError::CheckpointChanged);
+        }
+        Ok(roots.len())
+    }
+
+    fn index_and_reflog_roots(&self) -> Result<Vector<(ObjectId, Option<ObjectKind>)>, RepositoryError> {
+        let mut roots = Vector::new();
+        let private = self.worktree_admin();
+        for entry in read_directory(private)? {
+            let path = join_path(private, &entry.name);
+            match entry.name.as_str() {
+                "index.lock" => return Err(RepositoryError::UnsupportedLayout),
+                "refs" if self.linked_admin.is_some() && entry.is_directory && !entry.is_symlink
+                    && read_directory(&path)?.is_empty() => {}
+                "refs" | "packed-refs" if self.linked_admin.is_some() => {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                "index" if !entry.is_directory && !entry.is_symlink => {
+                    let bytes = read_open_file_bounded(File::open_regular(&path)?, MAX_INDEX_BYTES)?;
+                    for entry in Index::parse_with_format(&bytes, self.object_format)?.entries {
+                        if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000) || entry.id.is_zero() {
+                            return Err(RepositoryError::UnsupportedFileType);
+                        }
+                        roots.push((entry.id, Some(ObjectKind::Blob)));
+                    }
+                }
+                "index" => return Err(RepositoryError::UnsupportedLayout),
+                _ => {}
+            }
+        }
+        let mut budget = MAX_INDEX_BYTES;
+        let linked = self.linked_admin.is_some();
+        self.read_graph_logs(&self.git_dir, !linked, true, &mut budget, &mut roots)?;
+        if linked {
+            self.read_graph_logs(private, true, false, &mut budget, &mut roots)?;
+        }
+        if roots.len() > MAX_WORKTREE_ENTRIES {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        roots.sort_unstable_by(|a,b| a.0.as_bytes().cmp(b.0.as_bytes()).then_with(|| a.1.is_some().cmp(&b.1.is_some())));
+        Ok(roots)
+    }
+
+    fn read_graph_logs(
+        &self, admin: &str, include_head: bool, include_refs: bool, budget: &mut usize,
+        roots: &mut Vector<(ObjectId, Option<ObjectKind>)>,
+    ) -> Result<(), RepositoryError> {
+        if let Some(logs) = read_directory(admin)?.into_iter().find(|e| e.name == "logs") {
+            if !logs.is_directory || logs.is_symlink {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            self.inventory_reflogs(admin, "logs", 0, include_head, include_refs, budget, roots)?;
+        }
+        Ok(())
+    }
+
+    fn inventory_reflogs(
+        &self, admin: &str, prefix: &str, depth: usize,
+        include_head: bool, include_refs: bool, budget: &mut usize,
+        roots: &mut Vector<(ObjectId, Option<ObjectKind>)>,
+    ) -> Result<(), RepositoryError> {
+        if depth > MAX_DEPTH {
+            return Err(RepositoryError::TooDeep);
+        }
+        for entry in read_directory(&join_path(admin, prefix))? {
+            let name = mrml_runtime::mrml_format!("{prefix}/{}", entry.name);
+            let relative = &name[5..];
+            if relative == "HEAD" && !include_head {
+                continue;
+            }
+            if relative != "HEAD" && !include_refs {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            if entry.is_symlink {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            if relative != "HEAD" && relative != "refs" {
+                validate_reference(relative)?;
+            }
+            if *budget == 0 {
+                return Err(RepositoryError::TooManyFiles);
+            }
+            *budget -= 1;
+            if entry.is_directory && relative != "HEAD" {
+                self.inventory_reflogs(admin, &name, depth + 1, include_head, include_refs, budget, roots)?;
+                continue;
+            }
+            if relative == "refs" {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            let file = File::open_regular(&join_path(admin, &name))?;
+            let bytes = read_open_file_bounded(file, (*budget).min(8 * 1024 * 1024))?;
+            *budget -= bytes.len();
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                return Err(RepositoryError::InvalidReference);
+            }
+            for line in bytes.strip_suffix(b"\n").into_iter().flat_map(|body| body.split(|b| *b == b'\n')) {
+                let mut fields = line.splitn(3, |b| *b == b' ');
+                for _ in 0..2 {
+                    let id = fields.next().and_then(|field| core::str::from_utf8(field).ok())
+                        .and_then(|hex| ObjectId::parse_for(self.object_format, hex))
+                        .ok_or(RepositoryError::InvalidReference)?;
+                    if !id.is_zero() {
+                        if roots.len() >= MAX_WORKTREE_ENTRIES {
+                            return Err(RepositoryError::TooManyFiles);
+                        }
+                        roots.push((id, None));
+                    }
+                }
+                if fields.next().is_none_or(|metadata| metadata.is_empty()) {
+                    return Err(RepositoryError::InvalidReference);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ref_graph_roots(&self) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
+        let admin = read_directory(&self.git_dir)?;
+        for entry in &admin {
+            if matches!(entry.name.as_str(), "shallow" | "commondir" | "reftable" | "packed-refs.lock")
+                || (matches!(entry.name.as_str(), "HEAD" | "packed-refs") && (entry.is_symlink || entry.is_directory))
+                || (entry.name == "refs" && (entry.is_symlink || !entry.is_directory))
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        let mut refs = Vector::new();
+        if admin.iter().any(|entry| entry.name == "refs") {
+            self.inventory_loose_refs("refs", 0, &mut refs)?;
+        }
+        for (name, id, peeled) in self.packed_reference_records()? {
+            if let Some(expected) = peeled {
+                self.verify_packed_peel(id, expected)?;
+            }
+            if !refs.iter().any(|(loose, _)| loose == &name) {
+                refs.push((name, id));
+            }
+        }
+        let head_path = join_path(self.worktree_admin(), "HEAD");
+        let head = read_open_file_bounded(File::open_regular(&head_path)?, 4096)?;
+        let value = core::str::from_utf8(&head).map_err(|_| RepositoryError::InvalidReference)?.trim_end_matches(['\r','\n']);
+        let id = if let Some(target) = value.strip_prefix("ref: ") {
+            validate_reference(target)?;
+            if !target.starts_with("refs/heads/") {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            refs.iter().find(|(name, _)| name == target).map(|(_, id)| *id)
+                .ok_or(RepositoryError::ReferenceMissing)?
+        } else {
+            ObjectId::parse_for(self.object_format, value).ok_or(RepositoryError::InvalidReference)?
+        };
+        refs.push(("HEAD".into(), id));
+        refs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        Ok(refs)
+    }
+
+    fn inventory_loose_refs(
+        &self, prefix: &str, depth: usize, refs: &mut Vector<(Text, ObjectId)>,
+    ) -> Result<(), RepositoryError> {
+        if depth > MAX_DEPTH {
+            return Err(RepositoryError::TooDeep);
+        }
+        for entry in read_directory(&join_path(&self.git_dir, prefix))? {
+            if entry.is_symlink || refs.len() >= MAX_WORKTREE_ENTRIES {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            let name = mrml_runtime::mrml_format!("{prefix}/{}", entry.name);
+            validate_reference(&name)?;
+            if entry.is_directory {
+                self.inventory_loose_refs(&name, depth + 1, refs)?;
+            } else {
+                let path = join_path(&self.git_dir, &name);
+                let bytes = read_open_file_bounded(File::open_regular(&path)?, 4096)?;
+                let value = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
+                let id = ObjectId::parse_for(self.object_format, value.trim_end_matches(['\r','\n']))
+                    .ok_or(RepositoryError::InvalidReference)?;
+                refs.push((name, id));
+            }
         }
         Ok(())
     }
@@ -1195,12 +1551,42 @@ impl Repository {
     }
 
     fn packed_references(&self) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
+        Ok(self.packed_reference_records()?.into_iter().map(|(name, id, _)| (name, id)).collect())
+    }
+
+    fn verify_packed_peel(&self, mut id: ObjectId, expected: ObjectId) -> Result<(), RepositoryError> {
+        let invalid = RepositoryError::InvalidReference;
+        let mut target_kind = ObjectKind::Tag;
+        for _ in 0..128 {
+            let object = self.read_object(id)?;
+            if object.kind != target_kind {
+                return Err(invalid);
+            }
+            if target_kind != ObjectKind::Tag {
+                return if id == expected { Ok(()) } else { Err(invalid) };
+            }
+            let text = core::str::from_utf8(&object.contents).map_err(|_| invalid)?;
+            let mut lines = text.lines();
+            id = lines.next().and_then(|line| line.strip_prefix("object "))
+                .and_then(|hex| ObjectId::parse_for(self.object_format, hex)).ok_or(invalid)?;
+            target_kind = match lines.next().and_then(|line| line.strip_prefix("type ")) {
+                Some("commit") => ObjectKind::Commit,
+                Some("tree") => ObjectKind::Tree,
+                Some("blob") => ObjectKind::Blob,
+                Some("tag") => ObjectKind::Tag,
+                _ => return Err(invalid),
+            };
+        }
+        Err(RepositoryError::TooDeep)
+    }
+
+    fn packed_reference_records(&self) -> Result<Vector<(Text, ObjectId, Option<ObjectId>)>, RepositoryError> {
         let path = join_path(&self.git_dir, "packed-refs");
         if !path_is_file(&path) {
             return Ok(Vector::new());
         }
         let text = read_file_text_bounded(&path, MAX_PACKED_REFS_BYTES)?;
-        let mut output = Vector::new();
+        let mut output: Vector<(Text, ObjectId, Option<ObjectId>)> = Vector::new();
         let mut can_peel = false;
         for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
@@ -1211,6 +1597,8 @@ impl Repository {
                 if !can_peel || ObjectId::parse_for(self.object_format, hex).is_none() {
                     return Err(RepositoryError::InvalidReference);
                 }
+                output.last_mut().ok_or(RepositoryError::InvalidReference)?.2 =
+                    ObjectId::parse_for(self.object_format, hex);
                 can_peel = false;
                 continue;
             }
@@ -1221,11 +1609,11 @@ impl Repository {
             let id = ObjectId::parse_for(self.object_format, hex)
                 .ok_or(RepositoryError::InvalidReference)?;
             if output.len() >= MAX_WORKTREE_ENTRIES
-                || output.iter().any(|(existing, _)| existing == reference)
+                || output.iter().any(|(existing, _, _)| existing == reference)
             {
                 return Err(RepositoryError::InvalidReference);
             }
-            output.push((reference.into(), id));
+            output.push((reference.into(), id, None));
             can_peel = reference.starts_with("refs/tags/");
         }
         Ok(output)
@@ -2911,7 +3299,44 @@ impl Repository {
         )))
     }
 
-    fn reachable_commits(&self, start: ObjectId) -> Result<Vector<ObjectId>, RepositoryError> {
+    pub fn selected_blob(&self, commit: ObjectId, path: &str) -> Result<Vector<u8>, RepositoryError> {
+        validate_worktree_path(path)?;
+        if path.len() > 4096 || path.split('/').count() > MAX_DEPTH {
+            return Err(RepositoryError::TooDeep);
+        }
+        let mut tree = self.read_commit(commit)?.tree;
+        let mut parts = path.split('/').peekable();
+        while let Some(name) = parts.next() {
+            let object = self.read_object(tree)?;
+            if object.kind != ObjectKind::Tree {
+                return Err(RepositoryError::InvalidReference);
+            }
+            let entries = parse_tree_with_format(&object.contents, self.object_format)?;
+            let mut matching = entries.iter().filter(|entry| entry.name == name);
+            let entry = matching.next().ok_or(RepositoryError::ReferenceMissing)?;
+            if matching.next().is_some() {
+                return Err(RepositoryError::InvalidReference);
+            }
+            if parts.peek().is_none() && matches!(entry.mode, 0o100644 | 0o100755) {
+                let blob = self.read_object(entry.id)?;
+                if blob.kind == ObjectKind::Blob {
+                    return Ok(blob.contents);
+                }
+                return Err(RepositoryError::InvalidReference);
+            }
+            if entry.mode != 0o40000 {
+                return Err(RepositoryError::UnsupportedFileType);
+            }
+            tree = entry.id;
+        }
+        Err(RepositoryError::UnsupportedFileType)
+    }
+
+    pub fn reachable_commit_count(&self, start: ObjectId) -> Result<usize, RepositoryError> {
+        Ok(self.reachable_commits(start)?.len())
+    }
+
+    pub fn reachable_commits(&self, start: ObjectId) -> Result<Vector<ObjectId>, RepositoryError> {
         let mut pending = Vector::from([start]);
         let mut seen = Vector::new();
         while let Some(id) = pending.pop() {
@@ -3905,7 +4330,6 @@ fn read_capability_file(
     read_open_file_bounded(directory.open_regular(name)?, maximum)
 }
 
-#[cfg(target_os = "linux")]
 fn decode_retained_object(
     file: File,
     id: ObjectId,
