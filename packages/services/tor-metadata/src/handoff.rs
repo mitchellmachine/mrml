@@ -2,6 +2,7 @@
 use super::{Capability, CapabilitySpace, ObjectId, ReadError, TorMetadataService};
 use core::{num::NonZeroU64, time::Duration};
 use mrml_runtime::Instant;
+use mrml_network_lease::StreamOperation;
 
 /// These correlation fields are local to the provider and never enter the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,13 +11,16 @@ pub struct Selection {
     pub consumer: ObjectId,
     pub attempt: NonZeroU64,
     pub circuit: NonZeroU64,
+    pub operation: StreamOperation,
     pub started: Instant,
     pub budget: Duration,
 }
 
 impl Selection {
-    fn require(&self, endpoint: ObjectId, issued: Self) -> Result<(), ReadError> {
-        if self.endpoint != endpoint || *self != issued {
+    fn require(
+        &self, endpoint: ObjectId, issued: Self, admitted_operation: StreamOperation,
+    ) -> Result<(), ReadError> {
+        if self.endpoint != endpoint || *self != issued || self.operation != admitted_operation {
             return Err(ReadError::Denied);
         }
         self.check_deadline()
@@ -44,7 +48,7 @@ impl TorMetadataService {
     ) -> Result<usize, ReadError> {
         self.authorize_read(caps, read)?;
         let admitted = admitted.ok_or(ReadError::Unavailable)?;
-        expected.require(self.endpoint, *admitted.binding())?;
+        expected.require(self.endpoint, *admitted.binding(), admitted.operation())?;
         // No provider or owner-approved destination policy is installed.
         Err(ReadError::Unavailable)
     }
@@ -64,6 +68,12 @@ mod tests {
             consumer: ObjectId(2),
             attempt: NonZeroU64::MIN,
             circuit: NonZeroU64::MIN,
+            operation: StreamOperation {
+                provider_generation: NonZeroU64::MIN,
+                stream: NonZeroU64::MIN,
+                operation: NonZeroU64::MIN,
+                scratch: NonZeroU64::MIN,
+            },
             started: Instant::now(),
             budget: Duration::from_secs(1),
         };
@@ -89,11 +99,17 @@ mod tests {
             consumer: ObjectId(9),
             attempt: NonZeroU64::MIN,
             circuit: NonZeroU64::MIN,
+            operation: StreamOperation {
+                provider_generation: NonZeroU64::MIN,
+                stream: NonZeroU64::MIN,
+                operation: NonZeroU64::MIN,
+                scratch: NonZeroU64::MIN,
+            },
             started: Instant::now(),
             budget: Duration::from_secs(30),
         };
         let other = NonZeroU64::new(2).unwrap();
-        assert_eq!(base.require(base.endpoint, base), Ok(()));
+        assert_eq!(base.require(base.endpoint, base, base.operation), Ok(()));
         for changed in [
             Selection {
                 endpoint: ObjectId(8),
@@ -116,14 +132,22 @@ mod tests {
                 ..base
             },
         ] {
-            assert_eq!(base.require(base.endpoint, changed), Err(ReadError::Denied));
+            assert_eq!(base.require(base.endpoint, changed, base.operation), Err(ReadError::Denied));
+        }
+        for operation in [
+            StreamOperation { provider_generation: other, ..base.operation },
+            StreamOperation { stream: other, ..base.operation },
+            StreamOperation { operation: other, ..base.operation },
+            StreamOperation { scratch: other, ..base.operation },
+        ] {
+            assert_eq!(base.require(base.endpoint, base, operation), Err(ReadError::Denied));
         }
         let expired = Selection {
             budget: Duration::ZERO,
             ..base
         };
         assert_eq!(
-            expired.require(expired.endpoint, expired),
+            expired.require(expired.endpoint, expired, expired.operation),
             Err(ReadError::Unavailable)
         );
     }

@@ -160,10 +160,9 @@ pub(super) fn exercise_fresh(
     ];
     for outcome in outcomes {
         let (signals, [first_steps, middle_steps, exit_steps]) = super::relay::schedule();
-        let (port, pin, onion, exit, worker) =
-            super::relay::spawn_second(middle_steps, exit_steps, outcome);
-        clients.push((onion, port, exit, signals, worker));
-        servers.push((port, pin, first_steps));
+        let relay = super::relay::spawn_second(middle_steps, exit_steps, outcome);
+        servers.push((relay.port, relay.pin, first_steps));
+        clients.push((relay, signals));
     }
     let onion_secret = fresh_scalar();
     let onion = x25519_public(onion_secret);
@@ -241,40 +240,31 @@ pub(super) fn exercise_fresh(
     let mut evidence = Vec::new();
     let mut selected = None;
     let mut previous = None;
-    for (attempt, (onion, port, exit, signals, worker)) in clients.into_iter().enumerate() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    for (attempt, (relay, signals)) in clients.into_iter().enumerate() {
         let ticket = exchange(channel).unwrap();
-        if let Some(sequence) = previous {
-            assert_ne!(sequence, ticket.sequence);
-        }
-        previous = Some(ticket.sequence);
         channel
             .exercise_extension(
                 &ticket,
-                onion,
-                port,
-                exit,
+                relay,
                 &signals,
                 outcomes[attempt],
                 &mut selected,
             )
             .unwrap();
-        worker.join().unwrap();
         evidence.push(channel.evidence(&ticket).unwrap());
-        assert!(channel.retire(&ticket));
-        assert!(
-            channel
-                .exercise_extension(
-                    &ticket,
-                    onion,
-                    port,
-                    exit,
-                    &signals,
-                    outcomes[attempt],
-                    &mut selected
-                )
-                .is_err()
-        );
+        assert!(!channel.retire(&ticket));
+        assert!(channel.reserve().is_none());
+        if let Some(old) = &previous {
+            assert!(channel.finish_retirement(old).is_err());
+        }
+        while !channel.finish_retirement(&ticket).unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(channel.finish_retirement(&ticket).is_err());
         assert!(channel.evidence(&ticket).is_none());
+        previous = Some(ticket);
     }
     assert!(evidence[0] != evidence[1]);
     assert!(matches!(exchange(channel), Err(Error::Signature)));

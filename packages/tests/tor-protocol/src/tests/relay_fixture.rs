@@ -361,11 +361,19 @@ pub(super) fn server(
 }
 
 // The only permitted exit maps this synthetic destination to an ephemeral loopback listener.
+pub(super) struct FixtureRelay {
+    pub(super) port: u16,
+    pub(super) pin: [u8; 32],
+    pub(super) onion: [u8; 32],
+    pub(super) exit: Exit,
+    pub(super) worker: std::thread::JoinHandle<()>,
+}
+
 pub(super) fn spawn_second(
     steps: Steps,
     exit_steps: Steps,
     outcome: Outcome,
-) -> (u16, [u8; 32], [u8; 32], Exit, std::thread::JoinHandle<()>) {
+) -> FixtureRelay {
     let (exit, exit_pin, exit_worker) = spawn_exit(exit_steps, outcome);
     let dir = std::path::PathBuf::from(std::env::var_os("MRML_TLS_LEAF_FIXTURE").unwrap());
     let config = super::TlsServerConfig::from_pem(
@@ -433,7 +441,7 @@ pub(super) fn spawn_second(
         }
         exit_worker.join().unwrap();
     });
-    (port, pin, onion, exit, worker)
+    FixtureRelay { port, pin, onion, exit, worker }
 }
 
 #[test]
