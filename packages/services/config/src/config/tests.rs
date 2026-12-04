@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn hosted_recovery_source_is_independent_of_the_decoded_handoff_epoch() {
         let (release, release_length, key_id, _) = configuration_release_records();
-        let mut release_output = [0; mrml_package_format::MAX_SYSTEM_RELEASE_BYTES];
+        let mut release_output = vec![0; mrml_package_format::MAX_SYSTEM_RELEASE_BYTES];
         let (current_bytes, current_length) = hosted_total_handoff(8, Some([0x51; 16]), 14);
         let current = BootHandoff::decode(&current_bytes[..current_length], |_| {}).unwrap();
         // SAFETY: this is the controlled hosted fixture named by the helper's
@@ -545,7 +545,7 @@ mod tests {
     ) -> RecoveredDeploymentTotalControlPlane<1, 4, 2, 1, 2> {
         let (handoff_bytes, handoff_length) = hosted_total_handoff(8, Some([0x51; 16]), 14);
         let handoff = BootHandoff::decode(&handoff_bytes[..handoff_length], |_| {}).unwrap();
-        let mut release_output = [0; mrml_package_format::MAX_SYSTEM_RELEASE_BYTES];
+        let mut release_output = vec![0; mrml_package_format::MAX_SYSTEM_RELEASE_BYTES];
         // SAFETY: the helper's private controlled hosted fixture does not
         // establish owner presence, durable recovery, or a backend guest.
         unsafe {

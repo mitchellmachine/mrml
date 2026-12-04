@@ -513,13 +513,19 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
         let check_rollback = matches!(exchange, Some(ParentPlacement::CheckAccounting));
         let mut retired = None;
         // A second ordinary reservation reuses the same pools with fresh generations.
-        enum Attempt { ShortSupervisor, ShortWorkload, CaptureGeneration, Complete }
+        enum Attempt { BusyCpu, ShortSupervisor, ShortWorkload, CaptureGeneration, Complete }
         let attempts: &[Attempt] = if check_rollback {
-            &[Attempt::ShortSupervisor, Attempt::ShortWorkload, Attempt::CaptureGeneration, Attempt::Complete]
+            &[Attempt::BusyCpu, Attempt::ShortSupervisor, Attempt::ShortWorkload, Attempt::CaptureGeneration, Attempt::Complete]
         } else {
             &[Attempt::Complete]
         };
         for attempt in attempts {
+            let prior_cpu = if matches!(attempt, Attempt::BusyCpu) {
+                staging.fill(0xa5);
+                Some(cpu.reserve_vcpus(cp.0, cp.1, roles[0].0.domain(), 1, &ccaps).unwrap())
+            } else {
+                None
+            };
             let prior_workload = matches!(attempt, Attempt::ShortWorkload).then(|| workload.allocate_object(
                 wp.0, wp.1, 1, MemoryBackingKind::Anonymous, Rights::CONTROL, &mut wcaps,
             ).unwrap());
@@ -537,7 +543,9 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
                 };
                 let guard = startup.reserve_for_broker(selected, supervisor, &mut capacity,
                     &mut supervisor_pool, roles, &mut staging);
-                if existing.is_some() || prior_workload.is_some() {
+                if prior_cpu.is_some() {
+                    assert!(matches!(guard, Err(ServiceGuestPairError::RequestMismatch)));
+                } else if existing.is_some() || prior_workload.is_some() {
                     assert!(matches!(guard, Err(ServiceGuestPairError::Memory(MemoryResourceError::PoolExhausted))));
                 } else {
                     let guard = guard.unwrap();
@@ -657,10 +665,19 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
                 workload.release_object(object, control, &mut wcaps).unwrap();
             }
             assert_eq!(workload.usage(wp.0, wp.1, &wcaps).unwrap().object_pages(), 0);
+            if let Some(reservation) = prior_cpu {
+                let usage = cpu.usage(cp.0, cp.1, &ccaps).unwrap();
+                assert_eq!(usage.active_reservations(), 1);
+                assert_eq!(usage.reserved_parallelism(), 1);
+                assert_eq!(usage.runtime_period_start_micros(), None);
+                assert!(staging.iter().all(|&byte| byte == 0xa5));
+                assert_eq!(cpu.release_vcpus(reservation, cp.1, &ccaps).unwrap(), 1);
+            } else {
+                assert!(staging.iter().all(|&byte| byte == 0));
+            }
             let usage = cpu.usage(cp.0, cp.1, &ccaps).unwrap();
             assert_eq!(usage.active_reservations(), 0);
             assert_eq!(usage.runtime_period_start_micros(), None);
-            assert!(staging.iter().all(|byte| *byte == 0));
         }
         assert!(exchange.is_none());
     });
