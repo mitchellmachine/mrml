@@ -1966,6 +1966,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        "branch" if tail.len() == 1 && tail[0] == "--show-current" => {
+            if let Some(name) = Repository::branch_name_at(repository.unwrap_or("."))
+                .map_err(|error| anyhow!("{}", error))?
+            {
+                println!("{}", name);
+            }
+            Ok(())
+        }
         "branch" if tail.is_empty() => {
             let repository = native_repository(repository)?;
             let current = repository
@@ -2726,6 +2734,21 @@ fn dispatch(cli: &Cli) -> Result<()> {
             println!("Signed tag {} at {}", tail[0], &id.to_hex()[..12]);
             Ok(())
         }
+        "rev-parse" if tail.len() == 1 && tail[0] == "--absolute-git-dir" => {
+            let path = Repository::absolute_git_dir_at(repository.unwrap_or("."))
+                .map_err(|error| anyhow!("{}", error))?;
+            #[cfg(target_os = "windows")]
+            let path = path.replace("\\", "/");
+            println!("{}", path);
+            Ok(())
+        }
+        "rev-parse" if tail.len() == 2 && tail[0] == "--verify" => {
+            checked_positionals(&tail[1..])?;
+            let id = Repository::verified_revision_at(repository.unwrap_or("."), &tail[1])
+                .map_err(|error| anyhow!("{}", error))?;
+            println!("{}", id);
+            Ok(())
+        }
         "rev-parse" if tail.len() == 1 => {
             checked_positionals(tail)?;
             let id = native_repository(repository)?
@@ -2735,6 +2758,20 @@ fn dispatch(cli: &Cli) -> Result<()> {
             Ok(())
         }
         "ls-files" => eol::list(native_repository(repository)?, tail),
+        "archive" if tail.len() == 3 && tail[0] == "--format=tar" => {
+            let prefix = tail[1].strip_prefix("--prefix=").ok_or_else(|| anyhow!("expected review archive prefix"))?;
+            let bytes = Repository::review_tar_at(repository.unwrap_or("."), prefix, &tail[2])
+                .map_err(|e| anyhow!("review tar refused: {}", e))?;
+            if !mrml_runtime::write_stdout_bytes(&bytes) { return Err(anyhow!("archive output incomplete")); }
+            Ok(())
+        }
+        "ls-tree" if tail.len() == 3 && tail[0] == "-r" && tail[1] == "--name-only" => {
+            checked_positionals(&tail[2..])?;
+            let names = Repository::review_tree_names_at(repository.unwrap_or("."), &tail[2])
+                .map_err(|error| anyhow!("{}", error))?;
+            mrml_runtime::write_stdout(format_args!("{}", names)).map_err(|error| anyhow!("{}", error))?;
+            Ok(())
+        }
         "ls-tree" if tail.len() == 1 => {
             checked_positionals(tail)?;
             let repo = native_repository(repository)?;
@@ -2917,7 +2954,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
 fn application_main() -> Result<()> {
     let cli =
         Cli::parse(mrml_runtime::command_arguments()).map_err(|error| anyhow!("{}", error))?;
-    dispatch(&cli).context("mrml-git")
+    let result = dispatch(&cli).context("mrml-git");
+    if cli.command == "rev-parse" && cli.arguments.first().is_some_and(|arg| arg == "--verify") {
+        if let Err(error) = &result {
+            let _ = mrml_runtime::write_stderr(format_args!("error: {error}\n"));
+            mrml_runtime::exit_process(128);
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -3069,6 +3113,11 @@ mod tests {
             ("signing", &["status"][..]),
             ("stash", &["list"][..]),
             ("rev-parse", &["HEAD"][..]),
+            ("branch", &["--show-current"][..]),
+            ("rev-parse", &["--verify", "HEAD"][..]),
+            ("rev-parse", &["--verify", "HEAD^{commit}"][..]),
+            ("rev-parse", &["--absolute-git-dir"][..]),
+            ("ls-tree", &["-r", "--name-only", "HEAD"][..]),
             ("ls-tree", &["HEAD"][..]),
             ("cat-file", &["-t", "HEAD"][..]),
             ("cat-file", &["-s", "HEAD"][..]),
