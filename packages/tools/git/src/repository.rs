@@ -1,3 +1,6 @@
+#[path = "checkpoint_plan.rs"]
+mod checkpoint_plan;
+pub use checkpoint_plan::{CheckpointPlan, PlannedCheckpointObject};
 #[path = "diff_stat.rs"]
 mod diff_stat;
 #[path = "release_porcelain.rs"]
@@ -3593,13 +3596,24 @@ impl Repository {
     }
 
     fn write_tree_from_index(&self, index: &Index) -> Result<ObjectId, RepositoryError> {
+        Self::encode_tree_from_index(index, &mut |bytes| self.write_object(ObjectKind::Tree, &bytes))
+    }
+
+    fn encode_tree_from_index(
+        index: &Index,
+        record_tree: &mut impl FnMut(Vector<u8>) -> Result<ObjectId, RepositoryError>,
+    ) -> Result<ObjectId, RepositoryError> {
         if index.entries.iter().any(|entry| entry.stage != 0) {
             return Err(RepositoryError::ConflictedIndex);
         }
-        self.write_tree_prefix(index, "")
+        Self::encode_tree_prefix(index, "", record_tree)
     }
 
-    fn write_tree_prefix(&self, index: &Index, prefix: &str) -> Result<ObjectId, RepositoryError> {
+    fn encode_tree_prefix(
+        index: &Index,
+        prefix: &str,
+        record_tree: &mut impl FnMut(Vector<u8>) -> Result<ObjectId, RepositoryError>,
+    ) -> Result<ObjectId, RepositoryError> {
         let mut items: Vector<TreeItem> = Vector::new();
         for entry in &index.entries {
             let Some(remainder) = entry.path.strip_prefix(prefix) else {
@@ -3613,7 +3627,7 @@ impl Repository {
                 let mut child_prefix = Text::from(prefix);
                 child_prefix.push_str(name);
                 child_prefix.push('/');
-                let id = self.write_tree_prefix(index, &child_prefix)?;
+                let id = Self::encode_tree_prefix(index, &child_prefix, record_tree)?;
                 items.push(TreeItem {
                     name: name.into(),
                     mode: 0o40000,
@@ -3641,7 +3655,7 @@ impl Repository {
             contents.push(0);
             contents.extend(item.id.as_bytes().iter().copied());
         }
-        self.write_object(ObjectKind::Tree, &contents)
+        record_tree(contents)
     }
 
     pub fn commit(
