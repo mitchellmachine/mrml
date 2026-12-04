@@ -18,25 +18,76 @@ enum CDataLayout {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostedTargetOs {
+    Linux,
+    Windows,
+}
+
+impl HostedTargetOs {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+        }
+    }
+
+    pub(crate) const fn family(self) -> &'static str {
+        match self {
+            Self::Linux => "unix",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetLayout {
     pointer_bits: u8,
     c_data_layout: CDataLayout,
+    operating_system: Option<HostedTargetOs>,
 }
 impl TargetLayout {
     pub const X86_64: Self = Self {
         pointer_bits: 64,
         c_data_layout: CDataLayout::X86_64,
+        operating_system: None,
     };
     pub const NVPTX64: Self = Self {
         pointer_bits: 64,
         c_data_layout: CDataLayout::Unspecified,
+        operating_system: None,
     };
+
+    pub const fn hosted_x86_64(operating_system: HostedTargetOs) -> Self {
+        Self {
+            operating_system: Some(operating_system),
+            ..Self::X86_64
+        }
+    }
+
+    pub(crate) const fn operating_system(self) -> Option<HostedTargetOs> {
+        self.operating_system
+    }
+
+    pub(crate) const fn architecture_name(self) -> Option<&'static str> {
+        match self.c_data_layout {
+            CDataLayout::X86_64 => Some("x86_64"),
+            CDataLayout::Unspecified => None,
+        }
+    }
+
+    pub(crate) const fn endianness_name(self) -> Option<&'static str> {
+        match self.c_data_layout {
+            CDataLayout::X86_64 => Some("little"),
+            CDataLayout::Unspecified => None,
+        }
+    }
 
     pub const fn new(pointer_bits: u8) -> Option<Self> {
         if matches!(pointer_bits, 16 | 32 | 64) {
             Some(Self {
                 pointer_bits,
                 c_data_layout: CDataLayout::Unspecified,
+                operating_system: None,
             })
         } else {
             None
@@ -487,7 +538,13 @@ pub fn analyze_constants<
                     span: declaration.name_span,
                 });
             }
-            x86_64_transparent_struct_layout(module, declaration, &mut layout_states, &lookup)?;
+            x86_64_transparent_struct_layout(
+                module,
+                declaration,
+                target,
+                &mut layout_states,
+                &lookup,
+            )?;
         }
     }
     Ok(table)
@@ -1030,6 +1087,7 @@ pub(crate) fn resolve_array_length<const MAX_ITEMS: usize, const MAX_PARAMETERS:
     let builtin_names = |name: &str| module.builtin_names(name);
     let mut expression = crate::ExpressionParser::<MAX_CONST_FUNCTION_EXPRESSION_NODES>::new(text)
         .without_block_bindings()
+        .with_configuration_target(target)
         .parse_module_initializer(
             Some(&scalar_types),
             Some(&builtin_names),
@@ -1100,7 +1158,7 @@ pub(crate) fn resolve_module_type_size<
 ) -> Option<u128> {
     if target.c_data_layout == CDataLayout::X86_64 {
         let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
-        return Some(x86_64_c_field_layout(module, name, &mut states, constants)?.size);
+        return Some(x86_64_c_field_layout(module, name, target, &mut states, constants)?.size);
     }
     portable_type_size(module, name, target, module.item_count().saturating_add(1), constants)
 }
@@ -1158,7 +1216,9 @@ pub(crate) fn resolve_module_type_alignment<
 ) -> Option<u128> {
     if target.c_data_layout == CDataLayout::X86_64 {
         let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
-        return Some(x86_64_c_field_layout(module, name, &mut states, constants)?.alignment);
+        return Some(
+            x86_64_c_field_layout(module, name, target, &mut states, constants)?.alignment,
+        );
     }
     let (leaf, through_array) = resolve_layout_leaf(module, name, target, LayoutTypeContext::Query, None).ok()?;
     if through_array {
@@ -1199,7 +1259,8 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
         return None;
     };
     let mut states = [CLayoutState::Unchecked; MAX_ITEMS];
-    let mut struct_layout = x86_64_c_struct_layout(module, index, declaration, &mut states, constants)?;
+    let mut struct_layout =
+        x86_64_c_struct_layout(module, index, declaration, target, &mut states, constants)?;
     let mut path = crate::Lexer::new(fields);
     let mut total_offset = 0u128;
     loop {
@@ -1218,7 +1279,8 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
                 .position(|field| field.is_some_and(|field| field.name == Some(name)))?
         };
         let member = declaration.fields().get(index)?.as_ref()?;
-        let field_layout = x86_64_c_field_layout(module, member.ty.text, &mut states, constants)?;
+        let field_layout =
+            x86_64_c_field_layout(module, member.ty.text, target, &mut states, constants)?;
         let offset = if declaration.repr_transparent {
             if field_layout.size == 0 && field_layout.alignment == 1 {
                 struct_layout.size
@@ -1228,7 +1290,8 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
         } else {
             let mut offset = 0;
             for earlier in declaration.fields()[..index].iter().flatten() {
-                let layout = x86_64_c_field_layout(module, earlier.ty.text, &mut states, constants)?;
+                let layout =
+                    x86_64_c_field_layout(module, earlier.ty.text, target, &mut states, constants)?;
                 offset = align_c_struct_size(offset, declaration.field_alignment(layout.alignment))?
                     .checked_add(layout.size)?;
             }
@@ -1244,7 +1307,8 @@ pub(crate) fn resolve_module_field_offset<const MAX_ITEMS: usize, const MAX_PARA
                     return None;
                 };
                 declaration = nested;
-                struct_layout = x86_64_c_struct_layout(module, index, nested, &mut states, constants)?;
+                struct_layout =
+                    x86_64_c_struct_layout(module, index, nested, target, &mut states, constants)?;
             }
             Some(_) => return None,
         }
@@ -1303,12 +1367,13 @@ fn align_c_struct_size(size: u128, alignment: u128) -> Option<u128> {
 fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
+    target: TargetLayout,
     states: &mut [CLayoutState; MAX_ITEMS],
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<CStructLayout> {
     match resolve_module_type_name(module, name).ok()? {
         ResolvedSourceType::Scalar(name) | ResolvedSourceType::Float(name) => {
-            let size = scalar_byte_size(name, TargetLayout::X86_64.pointer_bits())?;
+            let size = scalar_byte_size(name, target.pointer_bits())?;
             Some(CStructLayout { size, alignment: size })
         }
         ResolvedSourceType::Character => Some(CStructLayout { size: 4, alignment: 4 }),
@@ -1317,12 +1382,12 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
         | ResolvedSourceType::Slice { .. }
         | ResolvedSourceType::Tuple { .. } => None,
         ResolvedSourceType::FunctionPointer(_) => {
-            let size = u128::from(TargetLayout::X86_64.pointer_bits() / 8);
+            let size = u128::from(target.pointer_bits() / 8);
             Some(CStructLayout { size, alignment: size })
         }
         ResolvedSourceType::RawPointer { .. } | ResolvedSourceType::Reference { .. } => {
-            let size = indirection_byte_size(module, name, TargetLayout::X86_64, constants)?;
-            let alignment = u128::from(TargetLayout::X86_64.pointer_bits() / 8);
+            let size = indirection_byte_size(module, name, target, constants)?;
+            let alignment = u128::from(target.pointer_bits() / 8);
             Some(CStructLayout { size, alignment })
         }
         ResolvedSourceType::Enum(declaration) => {
@@ -1342,15 +1407,9 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
                     CLayoutState::Unchecked => states[index] = CLayoutState::Checking,
                 }
             }
-            let element = x86_64_c_field_layout(module, shape.element, states, constants)?;
+            let element = x86_64_c_field_layout(module, shape.element, target, states, constants)?;
             let layout = CStructLayout {
-                size: array_layout_byte_size(
-                    module,
-                    shape,
-                    element.size,
-                    TargetLayout::X86_64,
-                    constants,
-                )?,
+                size: array_layout_byte_size(module, shape, element.size, target, constants)?,
                 alignment: element.alignment,
             };
             if let Some(index) = alias_index {
@@ -1359,7 +1418,7 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
             Some(layout)
         }
         ResolvedSourceType::Struct { index, declaration } => {
-            x86_64_c_struct_layout(module, index, declaration, states, constants)
+            x86_64_c_struct_layout(module, index, declaration, target, states, constants)
         }
     }
 }
@@ -1367,11 +1426,12 @@ fn x86_64_c_field_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
 fn x86_64_transparent_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     declaration: &crate::StructDeclaration<'_>,
+    target: TargetLayout,
     states: &mut [CLayoutState; MAX_ITEMS],
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Result<CStructLayout, SemanticError> {
     x86_64_transparent_struct_field_placement(declaration, |field| {
-        x86_64_c_field_layout(module, field, states, constants)
+        x86_64_c_field_layout(module, field, target, states, constants)
     })
 }
 
@@ -1403,6 +1463,7 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     module: &Module<'_, MAX_ITEMS, MAX_PARAMETERS>,
     index: usize,
     declaration: &crate::StructDeclaration<'_>,
+    target: TargetLayout,
     states: &mut [CLayoutState; MAX_ITEMS],
     constants: &dyn Fn(&str) -> Option<u128>,
 ) -> Option<CStructLayout> {
@@ -1423,12 +1484,14 @@ fn x86_64_c_struct_layout<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
     }
     states[index] = CLayoutState::Checking;
     if declaration.repr_transparent {
-        let layout = x86_64_transparent_struct_layout(module, declaration, states, constants).ok()?;
+        let layout =
+            x86_64_transparent_struct_layout(module, declaration, target, states, constants)
+                .ok()?;
         states[index] = CLayoutState::Complete(layout);
         return Some(layout);
     }
     let layout = x86_64_struct_field_placement(declaration, |field| {
-        x86_64_c_field_layout(module, field, states, constants)
+        x86_64_c_field_layout(module, field, target, states, constants)
     })?;
     states[index] = CLayoutState::Complete(layout);
     Some(layout)
@@ -2556,6 +2619,7 @@ fn evaluate_module_constant<
         crate::expression::ModuleInitializerMode::Scalar
     };
     let mut tree = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(constant.initializer)
+        .with_configuration_target(target)
         .with_value_binding_conflicts(&binding_conflicts)
         .with_const_binding_statements(&value_types)
         .parse_module_initializer(Some(&scalar_types), Some(&builtin_names), mode)

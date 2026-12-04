@@ -331,13 +331,22 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedVisibilityDelimiter) => {
                 "expected `)` after the root visibility scope"
             }
-            CompileErrorKind::Parse(ParseErrorKind::InvalidConfigurationPredicate) => {
+            CompileErrorKind::Parse(ParseErrorKind::InvalidConfigurationPredicate)
+            | CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidConfigurationPredicate,
+            )) => {
                 "expected one configuration predicate with valid operands"
             }
-            CompileErrorKind::Parse(ParseErrorKind::UnsupportedConfigurationPredicate) => {
-                "supported configuration predicates use Boolean literals, `test`, `target_arch`, `target_pointer_width`, `all`, `any`, or `not`"
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedConfigurationPredicate)
+            | CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::UnsupportedConfigurationPredicate,
+            )) => {
+                "supported configuration predicates use Boolean literals, `test`, `windows`, `unix`, `target_arch`, `target_endian`, `target_pointer_width`, `target_os`, `target_family`, `all`, `any`, or `not`"
             }
-            CompileErrorKind::Parse(ParseErrorKind::ConfigurationTargetRequired) => {
+            CompileErrorKind::Parse(ParseErrorKind::ConfigurationTargetRequired)
+            | CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::ConfigurationTargetRequired,
+            )) => {
                 "this configuration predicate requires an explicit target with the requested property"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidConditionalAttribute) => {
@@ -1547,6 +1556,138 @@ mod tests {
     }
 
     #[test]
+    fn module_array_lengths_evaluate_cfg_macros() {
+        use crate::HostedTargetOs;
+
+        const ENTRY: &str = concat!(
+            "const VALUE: i32 = (core::mem::size_of::<Packet>() ",
+            "+ core::mem::align_of::<Packet>() + core::mem::offset_of!(Packet, tail)) as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE }",
+        );
+        let ordinary = [
+            "#[repr(C)] struct Packet { payload: [u8; 1], tail: u8 } ",
+            ENTRY,
+        ]
+        .concat();
+        let configured = [
+            "#[repr(C)] struct Packet { ",
+            "payload: [u8; cfg![any(windows, unix)] as usize], tail: u8 } ",
+            ENTRY,
+        ]
+        .concat();
+        let wrong = [
+            "#[repr(C)] struct Packet { payload: [u8; cfg!(true)], tail: u8 } ",
+            ENTRY,
+        ]
+        .concat();
+        for (format, os) in [
+            (ObjectFormat::Coff, HostedTargetOs::Windows),
+            (ObjectFormat::Elf64, HostedTargetOs::Linux),
+        ] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let selected = compile_source_function::<1024, 256, 8, 4, 8, 32>(
+                &configured,
+                "probe",
+                format,
+                TargetLayout::hosted_x86_64(os),
+            )
+            .unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+            assert!(compile(&wrong, "probe", format).is_err());
+        }
+    }
+
+    #[test]
+    fn scalar_module_initializers_evaluate_cfg_macros() {
+        const ENTRY: &str = concat!(
+            "const VALUE: i32 = if SELECTED { 42 } else { 7 }; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE }",
+        );
+        let ordinary = ["const SELECTED: bool = true; ", ENTRY].concat();
+        let configured = [
+            "const SELECTED: bool = cfg![target_arch = r\"x86_64\",] ",
+            "&& !cfg!{test}; ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let selected = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+
+        let invalid = ["const SELECTED: bool = cfg!(true, false); ", ENTRY].concat();
+        let error = compile(&invalid, "probe", ObjectFormat::Coff).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::InvalidConfigurationPredicate
+            ))
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&invalid[span.start..span.end], "false");
+    }
+
+    #[test]
+    fn source_cfg_uses_explicit_target_endianness() {
+        const ENTRY: &str = concat!(
+            "const VALUE: i32 = Marker::Next as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { VALUE }",
+        );
+        let ordinary = ["#[repr(u8)] enum Marker { Start = 41, Next } ", ENTRY].concat();
+        let configured = [
+            "#[cfg_attr(target_endian = \"little\", repr(u8))] ",
+            "enum Marker { #[cfg(target_endian = \"big\")] Start = 1, ",
+            "#[cfg(target_endian = r\"little\")] Start = 41, Next } ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let selected = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+
+        let unknown = Parser::new(&configured)
+            .with_target_layout(TargetLayout::new(64).unwrap())
+            .parse_module::<4, 0>()
+            .unwrap_err();
+        assert_eq!(unknown.kind, ParseErrorKind::ConfigurationTargetRequired);
+    }
+
+    #[test]
+    fn source_cfg_uses_explicit_hosted_target_os() {
+        use crate::HostedTargetOs;
+
+        const SOURCE: &str = concat!(
+            "#[cfg(all(windows, target_family = \"windows\", target_os = \"windows\"))] ",
+            "fn windows_target() {} ",
+            "#[cfg(all(unix, target_family = \"unix\", target_os = r\"linux\"))] ",
+            "fn linux_target() {}",
+        );
+        for (os, expected) in [
+            (HostedTargetOs::Windows, "windows_target"),
+            (HostedTargetOs::Linux, "linux_target"),
+        ] {
+            let module = Parser::new(SOURCE)
+                .with_target_layout(TargetLayout::hosted_x86_64(os))
+                .parse_module::<1, 0>()
+                .unwrap();
+            assert_eq!(module.item_count(), 1);
+            let Some(Item::Function(function)) = module.items()[0] else {
+                panic!("expected the configured function");
+            };
+            assert_eq!(function.name, expected);
+        }
+
+        let unknown = Parser::new(SOURCE)
+            .with_target_layout(TargetLayout::X86_64)
+            .parse_module::<1, 0>()
+            .unwrap_err();
+        assert_eq!(unknown.kind, ParseErrorKind::ConfigurationTargetRequired);
+    }
+
+    #[test]
     fn source_cfg_uses_explicit_target_architecture() {
         const ENTRY: &str = concat!(
             "#[repr(u8)] enum Choice { ",
@@ -1677,6 +1818,71 @@ mod tests {
                 assert_eq!(error.kind, CompileErrorKind::Parse(kind));
             }
         }
+    }
+
+    #[test]
+    fn source_cfg_selects_checked_trait_parameters() {
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { 42 }";
+        let ordinary = [
+            "trait Reward { fn pick<'a>(&self, value: &'a u8) -> &'a u8; } ",
+            "struct Chosen; impl Reward for Chosen { ",
+            "fn pick<'a>(&self, value: &'a u8) -> &'a u8 { value } } ",
+            ENTRY,
+        ]
+        .concat();
+        let configured = [
+            "trait Reward { fn pick<'a>(&self, #[cfg(test)] unused: Missing, ",
+            "value: &'a u8) -> &'a u8; } ",
+            "struct Chosen; impl Reward for Chosen { ",
+            "fn pick<'a>(&self, #[cfg_attr(true, cfg(false))] value: Missing, ",
+            "value: &'a u8) -> &'a u8 { value } } ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let selected = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+    }
+
+    #[test]
+    fn source_cfg_selects_trait_associated_types_and_constants() {
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn probe() -> i32 { 42 }";
+        let ordinary = [
+            "trait Reward { type Value; const TOTAL: i32; } struct Chosen; ",
+            "impl Reward for Chosen { type Value = u8; const TOTAL: i32 = 42; } ",
+            ENTRY,
+        ]
+        .concat();
+        let configured = [
+            "trait Reward { #[cfg(test)] type Hidden; ",
+            "#[cfg(false)] const TOTAL: Unknown; type Value; const TOTAL: i32; } ",
+            "struct Chosen; impl Reward for Chosen { ",
+            "#[cfg(false)] type Value = Missing; type Value = u8; ",
+            "#[cfg_attr(not(test), cfg(false))] const TOTAL: Missing = 0; ",
+            "const TOTAL: i32 = 42; } ",
+            ENTRY,
+        ]
+        .concat();
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let direct = compile(&ordinary, "probe", format).unwrap();
+            let selected = compile(&configured, "probe", format).unwrap();
+            assert_eq!(direct.bytes(), selected.bytes());
+        }
+
+        let module = Parser::new(&configured).parse_module::<8, 4>().unwrap();
+        let Some(Item::TraitImplementation(implementation)) = module.items()[2] else {
+            panic!("expected the configured trait implementation");
+        };
+        let [Some(ty)] = implementation.associated_types() else {
+            panic!("expected one associated type");
+        };
+        let [Some(constant)] = implementation.associated_constants() else {
+            panic!("expected one associated constant");
+        };
+        assert_eq!(ty.value.text, "u8");
+        assert_eq!(constant.ty.text, "i32");
     }
 
     #[test]
