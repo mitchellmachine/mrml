@@ -743,6 +743,16 @@ size and alignment when all discriminants fit one C `int` or C
 `unsigned int` range. Literals use the Rust `isize` discriminant type.
 Wider discriminants require an explicit integer representation, following
 rustc's future-compatibility lint `repr_c_enums_larger_than_int`.
+
+On hosted x86-64, the default Rust layout supports one tuple variant
+carrying a single local native enum and at least one unit alternative.
+The field type must have only unit variants, implicit discriminants, and
+one-byte size and alignment. The field's variants plus the outer unit
+alternatives must fit the 256 byte values. Configuration selects the
+active fields and variants before this check. Local type aliases can name
+the field type. This shape supports size and alignment queries. Payload
+values, pattern binding, and payload derives remain unsupported.
+
 On hosted x86-64, an enum with an integer or C representation can have
 up to eight fields in each tuple or named-field variant. Fields can use
 primitive scalars, unit, zero-field structs, and fieldless enums.

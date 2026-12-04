@@ -2774,6 +2774,39 @@ mod tests {
     }
 
     #[test]
+    fn native_enum_layout_requires_one_local_niche_payload() {
+        let source = concat!(
+            "enum EmitKind { Pe, Object(#[cfg(any())] Missing, Output), ElfExecutable } ",
+            "type Output = Format; enum Format { Elf, Coff } ",
+            "#[cfg(any())] #[derive(Clone)] enum Hidden { Object(Missing), Empty }",
+        );
+        let module = Parser::new(source).parse_module::<3, 0>().unwrap();
+        let Some(Item::Enum(declaration)) = module.items()[0] else {
+            panic!("expected enum");
+        };
+        assert_eq!(
+            declaration.hosted_data_layout,
+            Some(HostedEnumLayout { size: 1, alignment: 1 }),
+        );
+        assert!(!declaration.allows_numeric_discriminant_cast());
+
+        for source in [
+            "enum Format { Elf, Coff } enum EmitKind { Object(Format), Other(Format), Pe }",
+            "enum Format { Elf, Coff } enum EmitKind { Object(Format, Format), Pe }",
+            "enum Format { Elf, Coff } enum EmitKind { Object(Format) }",
+            "enum Format { Elf, Coff } enum EmitKind { Object(Format), Pe() }",
+            "enum Format { Elf = 4, Coff = 9 } enum EmitKind { Object(Format), Pe }",
+            "enum Format { Elf } enum EmitKind { Object(Format), Pe }",
+            "#[repr(u8)] enum Format { Elf, Coff } enum EmitKind { Object(Format), Pe }",
+            "#[repr(align(2))] enum Format { Elf, Coff } enum EmitKind { Object(Format), Pe }",
+            "type Format = u8; enum EmitKind { Object(Format), Pe }",
+        ] {
+            let error = Parser::new(source).parse_module::<2, 0>().unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::UnsupportedNativeEnumPayload, "{source}");
+        }
+    }
+
+    #[test]
     fn locates_missing_struct_and_enum_names_or_bodies() {
         for (source, kind, offending_token) in [
             ("struct { x: u8 }", ParseErrorKind::ExpectedStructName, "{"),
