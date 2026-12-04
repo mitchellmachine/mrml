@@ -618,14 +618,13 @@ where
     Ok(([bootstrap_exit, application_exit], ends))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 enum HostedComponentImages<'src, 'out, 'file> {
-    #[cfg(test)]
     MixedPreparation,
-    Services(Option<(
+    Services(
         [mrml_config::hosted_recovery_probe::HostedInstalledService<'src, 'out>; 2],
         mrml_config::hosted_recovery_probe::HostedRecoveryDisk<'file>,
-    )>),
+    ),
 }
 
 #[cfg(target_os = "linux")]
@@ -640,7 +639,11 @@ fn recover_hosted_component_owner(
 > {
     // This launcher path owns only the hosted policy. The caller can reclaim
     // the entire release scratch on either return, including recovery refusal.
-    let result = recover_hosted_probe(handoff, release, release_key, scratch, HostedComponentImages::Services(None));
+    let result = recover_hosted_probe(
+        handoff, release, release_key, scratch,
+        #[cfg(test)]
+        None,
+    );
     scratch.fill(0);
     result.map(|(owner, _)| owner)
 }
@@ -651,7 +654,7 @@ fn recover_hosted_probe<'out>(
     release: &[u8],
     release_key: &[u8; 64],
     output: &mut [u8],
-    installed: HostedComponentImages<'_, 'out, '_>,
+    #[cfg(test)] installed: Option<HostedComponentImages<'_, 'out, '_>>,
 ) -> core::result::Result<
     (
         RecoveredDeploymentTotalControlPlane<1, 4, 2, 1, 2>,
@@ -662,17 +665,21 @@ fn recover_hosted_probe<'out>(
     // SAFETY: both modes build only controlled hosted fixtures. Their synthesized
     // approval is not production recovery or physical evidence.
     unsafe {
-        match installed {
-            HostedComponentImages::Services(Some((services, image))) => mrml_config::hosted_recovery_probe::recover_distinct_total_control_plane_with_installed_services(
-                handoff, release, release_key, output, services, image,
-            ).map(|(owner, executables)| (owner, Some(executables))),
-            HostedComponentImages::Services(None) => recover_total_control_plane::<2>(handoff, release, release_key, output)
-                .map(|owner| (owner, None)),
-            #[cfg(test)]
-            HostedComponentImages::MixedPreparation => mrml_config::hosted_recovery_probe::recover_distinct_total_control_plane(
-                handoff, release, release_key, output,
-            ).map(|owner| (owner, None)),
+        #[cfg(test)]
+        if let Some(images) = installed {
+            return match images {
+                HostedComponentImages::Services(services, image) =>
+                    mrml_config::hosted_recovery_probe::recover_distinct_total_control_plane_with_installed_services(
+                        handoff, release, release_key, output, services, image,
+                    ).map(|(owner, files)| (owner, Some(files))),
+                HostedComponentImages::MixedPreparation =>
+                    mrml_config::hosted_recovery_probe::recover_distinct_total_control_plane(
+                        handoff, release, release_key, output,
+                    ).map(|owner| (owner, None)),
+            };
         }
+        recover_total_control_plane::<2>(handoff, release, release_key, output)
+            .map(|owner| (owner, None))
     }
 }
 
@@ -6185,7 +6192,7 @@ mod tests {
                 release,
                 release_key,
                 &mut output,
-                HostedComponentImages::Services(Some((services, image))),
+                Some(HostedComponentImages::Services(services, image)),
             )?;
             Ok((
                 owner,

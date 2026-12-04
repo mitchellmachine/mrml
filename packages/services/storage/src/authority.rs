@@ -364,6 +364,15 @@ impl<const N: usize> StorageAuthorityTable<N> {
         }
         entry.object.ok_or(StorageAuthorityError::InvalidHandle)
     }
+    pub(crate) fn is_read_only_file(
+        &self, handle: StorageHandle, principal: StoragePrincipal, object: StorageObjectId,
+    ) -> bool {
+        self.entry(handle).is_ok_and(|entry| {
+            entry.owner == Some(principal) && entry.object == Some(object)
+                && entry.kind == StorageObjectKind::File && entry.rights == StorageRights::READ
+        })
+    }
+
     pub(crate) fn authorize_file_child(
         &self, parent: StorageHandle, child: StorageHandle, owner: StoragePrincipal,
     ) -> Result<StorageObjectId, StorageAuthorityError> {

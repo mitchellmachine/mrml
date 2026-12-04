@@ -677,6 +677,24 @@ impl<const N: usize> RecoveredStorageAuthorities<N> {
 }
 
 impl<const N: usize> CommittedRecoveredStorageAuthorities<N> {
+    /// Resolve both fresh read-only handles from explicit records in this
+    /// committed checkpoint. Neither handle is lent for an incomplete pair.
+    pub fn select_file_read_pair(
+        &self,
+        principal: StoragePrincipal,
+        records: [(usize, StorageObjectId); 2],
+    ) -> Option<[StorageHandle; 2]> {
+        let [(first, first_object), (second, second_object)] = records;
+        if first_object == second_object {
+            return None;
+        }
+        let resolve = |index, object| {
+            let handle = self.handle(index)?;
+            self.authority_table().is_read_only_file(handle, principal, object).then_some(handle)
+        };
+        Some([resolve(first, first_object)?, resolve(second, second_object)?])
+    }
+
     pub const fn authority_table(&self) -> &StorageAuthorityTable<N> {
         self.recovered.authority_table()
     }
@@ -1898,12 +1916,12 @@ mod tests {
         .unwrap()
     }
 
-    fn proof(
+    fn test_issuer(
         bytes: &[u8],
         epoch: u64,
         root_generation: u64,
         handle_generation: u32,
-    ) -> AuthenticatedAuthorityCheckpoint {
+    ) -> AuthorityCheckpointProofIssuer {
         let digest = authority_checkpoint_digest(bytes).unwrap();
         let admission = unsafe {
             OwnerApprovedAuthorityCheckpoint::new(
@@ -1915,8 +1933,65 @@ mod tests {
             )
         };
         AuthorityCheckpointProofIssuer::new(admission)
-            .issue::<16>(bytes)
-            .unwrap()
+    }
+
+    fn proof(
+        bytes: &[u8],
+        epoch: u64,
+        root_generation: u64,
+        handle_generation: u32,
+    ) -> AuthenticatedAuthorityCheckpoint {
+        test_issuer(bytes, epoch, root_generation, handle_generation).issue::<16>(bytes).unwrap()
+    }
+
+    #[test]
+    fn committed_file_reads_resolve_only_the_selected_read_only_records() {
+        // Use the ordinary encoder and durable commit path with a test store.
+        // Index zero is a wider parent; the second file has its own root grant.
+        let grants = [
+            StorageRecoveryGrant::root(principal(2), object(13), StorageObjectKind::File,
+                StorageRights::READ.union(StorageRights::DELEGATE)),
+            StorageRecoveryGrant::derived(principal(2), object(13), StorageObjectKind::File,
+                StorageRights::READ, 0),
+            StorageRecoveryGrant::root(principal(2), object(14), StorageObjectKind::File,
+                StorageRights::READ),
+        ];
+        let mut encoded = [0; AUTHORITY_CHECKPOINT_HEADER_BYTES + 3 * AUTHORITY_CHECKPOINT_GRANT_BYTES];
+        encode_authority_checkpoint(9, volume(), 14, 2, &grants, &mut encoded).unwrap();
+        let (_, extents, _, _) = stable_layout(&encoded);
+        let file = FileState::new(object(90), 2, encoded.len() as u64, extents).unwrap();
+        let mut backend = StableBackend {
+            bytes: [0; BLOCK_BYTES], writes: 0, reads: 0, fail_read: false,
+        };
+        backend.bytes[..encoded.len()].copy_from_slice(&encoded);
+        let mut bootstrap = StorageAuthorityTable::<1>::new();
+        let checkpoint_read = bootstrap.insert(object(90), StorageObjectKind::File,
+            StorageRights::READ, principal(7)).unwrap();
+        let mut scratch = [0xa5; 256];
+        let mut store = RecoveryStateBackend::new(8, 1);
+        let before = store.state;
+        let committed = recover_stable_authorities_and_commit::<3, _, _, _, _>(
+            &file, &bootstrap, checkpoint_read, principal(7), 2,
+            &mut test_issuer(&encoded, 9, 14, 2), &mut scratch, &mut backend, &mut store,
+        ).ok().unwrap();
+        assert_ne!(before, store.state);
+        assert!(scratch.iter().all(|byte| *byte == 0));
+        let pair = [(1, object(13)), (2, object(14))];
+        let reads = committed.select_file_read_pair(principal(2), pair).unwrap();
+        assert_eq!(reads.map(Some), [committed.handle(1), committed.handle(2)]);
+        for read in reads {
+            assert!(committed.authority_table().authorize(read, principal(2),
+                StorageObjectKind::File, StorageRights::DELEGATE).is_err());
+        }
+        for records in [
+            [(0, object(13)), pair[1]], // wider first grant
+            [pair[0], (3, object(14))], // missing second grant
+            [(2, object(13)), (1, object(14))],
+            [pair[0], pair[0]],
+        ] {
+            assert!(committed.select_file_read_pair(principal(2), records).is_none());
+        }
+        assert!(committed.select_file_read_pair(principal(3), pair).is_none());
     }
 
     fn guard(epoch: u64, handle_generation: u32) -> AuthorityRecoveryGuard {

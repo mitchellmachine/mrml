@@ -9,7 +9,26 @@ pub(crate) const CONFIG: [u8; 32] = [0x4d, 0x3b, 0x26, 0x57, 0xbd, 0x43, 0x94, 0
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Operation { Recover = 1, CheckRestored = 2 }
+pub(crate) enum Operation { Recover = 1, CheckRestored = 2, ReadServiceFiles = 3 }
+
+// Pins issued separately from the Config-only volume at the same activation.
+pub(crate) const FILE_SELECTION: [u8; 32] = [0x89, 0x0c, 0x36, 0xcf, 0xe6, 0x49, 0x08, 0xba, 0xf5, 0x18, 0xe4, 0x81, 0x47, 0x2b, 0xf7, 0x12, 0xc8, 0xe5, 0xd4, 0xbd, 0x34, 0xb4, 0x68, 0x20, 0xb9, 0x1a, 0x1d, 0xa0, 0xd9, 0x13, 0xaa, 0x1a];
+pub(crate) const FILE_VOLUME: [u8; 32] = [0x1d, 0x33, 0x2b, 0xbe, 0x78, 0xc6, 0xd2, 0xa0, 0x03, 0x20, 0x50, 0x92, 0x4e, 0x36, 0xdf, 0xa2, 0xf1, 0x4d, 0x73, 0x9c, 0xdb, 0xd4, 0xd1, 0xa5, 0x79, 0xd8, 0x1a, 0x8f, 0xbc, 0x62, 0x97, 0x6b];
+pub(crate) const FILE_AUTHORITY: [u8; 32] = [0xd4, 0x07, 0xd3, 0x8c, 0xdc, 0x04, 0xb3, 0x9d, 0x41, 0x2a, 0x09, 0x7b, 0x5f, 0x31, 0x0d, 0xac, 0xc9, 0x9d, 0xdb, 0xda, 0xa3, 0x71, 0xe0, 0x9f, 0x4b, 0x16, 0x1c, 0x62, 0xe1, 0xb4, 0xf2, 0x33];
+
+impl Operation {
+    pub(crate) fn selection(self) -> [u8; 32] {
+        if self == Self::ReadServiceFiles { FILE_SELECTION } else { SELECTION }
+    }
+
+    pub(crate) fn journal_binding(self) -> [u8; 40] {
+        if self != Self::ReadServiceFiles { return BINDING; }
+        let mut binding = [0; 40];
+        binding[..8].copy_from_slice(b"MRMLFR01");
+        binding[8..].copy_from_slice(&FILE_SELECTION);
+        binding
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
@@ -23,14 +42,31 @@ pub(crate) fn frame(op: Operation, role: Role, pid: u32) -> [u8; 46] {
     bytes[8] = op as u8;
     bytes[9] = role as u8;
     bytes[10..14].copy_from_slice(&pid.to_le_bytes());
-    bytes[14..].copy_from_slice(&SELECTION);
+    bytes[14..].copy_from_slice(&op.selection());
     bytes
 }
 
 pub(crate) fn decode(bytes: &[u8; 46], role: Role, pid: u32) -> io::Result<Operation> {
-    let op = match bytes[8] { 1 => Operation::Recover, 2 => Operation::CheckRestored, _ => return Err(invalid()) };
+    let op = match bytes[8] { 1 => Operation::Recover, 2 => Operation::CheckRestored, 3 => Operation::ReadServiceFiles, _ => return Err(invalid()) };
     if pid <= 1 || *bytes != frame(op, role, pid) { return Err(invalid()); }
     Ok(op)
+}
+
+#[test]
+fn file_reads_require_the_separate_owner_selection_and_journal() {
+    let op = Operation::ReadServiceFiles;
+    let exact = frame(op, Role::Recovery, 42);
+    assert_eq!(decode(&exact, Role::Recovery, 42).unwrap(), op);
+    assert_ne!(op.journal_binding(), Operation::Recover.journal_binding());
+    assert!(decode(&exact, Role::Broker, 42).is_err());
+    for other in [Operation::Recover, Operation::CheckRestored] {
+        let mut mixed = frame(other, Role::Recovery, 42);
+        mixed[8] = op as u8;
+        assert!(decode(&mixed, Role::Recovery, 42).is_err());
+        mixed = exact;
+        mixed[8] = other as u8;
+        assert!(decode(&mixed, Role::Recovery, 42).is_err());
+    }
 }
 
 #[test]

@@ -1,3 +1,7 @@
+#[cfg(feature = "stopped-replacement-fixture")]
+#[path = "stopped_read_checkpoint.rs"]
+mod stopped_read_checkpoint;
+
 // Private fixture roots describe the parent's accounting selection. Only the
 // authenticated worker can dispatch a journal transaction or request a loan.
 fn with_signed_fixture_startup<R>(
@@ -56,27 +60,7 @@ fn with_signed_fixture_startup<R>(
         &handoff, &release, &signer, inputs, budget, &verified,
     )
     .unwrap();
-    let vm = IsolationPlacement::Microvm;
-    let bounds = IsolationServiceBounds::new(vm, vm, vm, false, true).unwrap();
-    let roles = [0, 1].map(|i| {
-        (
-            TotalServicePreparationBinding::new(
-                bounds,
-                IsolationServiceIdentity::new(
-                    domains[i],
-                    ObjectId(0x301 + i as u64),
-                    1,
-                    1,
-                    TotalMicrovmClass::MicrovmEligible,
-                )
-                .unwrap(),
-            ),
-            [
-                "org.mrml.fixture.inline-ping",
-                "org.mrml.fixture.inline-pong",
-            ][i],
-        )
-    });
+    let roles = hosted_recovery_probe::tests::signed_stopped_read_roles();
     visit(recovered, &verified, roles)
 }
 

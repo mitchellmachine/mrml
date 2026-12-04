@@ -441,13 +441,19 @@ fn retirement_stops_both_on_operation_error() {
 #[test]
 #[ignore = "requires an unprivileged Linux host worker"]
 fn retirement_retains_unobserved_child_and_owner_until_retry() {
-    use core::cell::Cell;
-    struct Charge<'a>(&'a Cell<bool>);
-    impl Drop for Charge<'_> {
-        fn drop(&mut self) { self.0.set(true); }
-    }
-    let released = Cell::new(false);
-    let mut held = RetainedWorkers::new(Charge(&released));
+    // The file-read owner passes an exclusively locked directory to run_pair.
+    // Separate opens give the contender its own file description on Linux.
+    let path = env::temp_dir().join(std::format!("mrml-retirement-lock-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let lock = fs::File::open(&path).unwrap();
+    let contender = fs::File::open(&path).unwrap();
+    lock.try_lock().unwrap();
+    let assert_exclusive = || {
+        let error = io::Error::from(contender.try_lock().unwrap_err());
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    };
+    let mut held = RetainedWorkers::new(lock);
+    held.operation = Err(io::ErrorKind::InvalidData.into());
     held.workers = [Some(inert_worker()), Some(inert_worker())];
     let unobserved = held.workers[0].as_ref().unwrap().process.id();
     let result = held.retire_until(Instant::now() + LIMIT, |child| {
@@ -460,14 +466,17 @@ fn retirement_retains_unobserved_child_and_owner_until_retry() {
     let held = result.err().unwrap();
     assert!(matches!(&held.errors, [Some(RetirementError::Observe(e)), None] if e.kind() == io::ErrorKind::Unsupported));
     assert!(held.workers[0].is_some() && held.workers[1].is_none());
-    assert!(!released.get());
+    assert_exclusive();
     let held = held.retire_until(Instant::now(), |_| Ok(None)).err().unwrap();
     assert!(matches!(held.errors[0], Some(RetirementError::Timeout)));
-    assert!(!released.get());
-    let (charge, operation) = held.retry().unwrap();
-    operation.unwrap();
-    drop(charge);
-    assert!(released.get());
+    assert_exclusive();
+    let (lock, operation) = held.retry().unwrap();
+    assert_eq!(operation.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_exclusive();
+    drop(lock);
+    contender.try_lock().unwrap();
+    drop(contender);
+    fs::remove_dir(&path).unwrap();
 }
 
 #[test]
