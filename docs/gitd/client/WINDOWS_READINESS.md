@@ -284,3 +284,22 @@ refuses ambiguous names, reparse points, alternate-drive registrations and
 inconsistent metadata. Lock reasons are single-line printable ASCII.
 The command describes observed metadata and does not guarantee a future
 prune would be safe.
+
+## Read-only checkpoint preparation
+
+The Rust `Repository::prepare_checkpoint` API builds prospective blob and
+tree IDs and uncompressed payloads in memory for supported checkouts.
+On Windows, `Repository::prepare_checkpoint_at` also discovers registered linked
+checkouts. It retains and revalidates the registration, reads the linked HEAD
+and index, and resolves a symbolic HEAD only through an exactly spelled loose
+branch in the common directory. Detached HEAD uses the exact private object ID.
+Its index input is limited to 2 MiB and 1,024 entries. It bounds path depth
+to 16 components, tracked worktree reads to 32 MiB per observation, and
+retained planned payloads to 32 MiB and 4,096 objects. It also limits the total
+of the decoded staged blobs it verifies to 32 MiB.
+
+It compares a second observation of tracked file contents, index and HEAD
+bytes, resolved HEAD, and line-ending mode before returning a dirty plan.
+The sequential recheck is non-atomic and cannot detect every change reverted between
+reads. The plan is data for a later independent publication decision.
+The CLI's stash and restore paths do not consume this API.
