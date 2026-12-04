@@ -26,7 +26,7 @@ use mrml_ssh::{RsaPrivateKey, RsaPublicKey, sign_sshsig, verify_sshsig};
 
 use crate::{
     Commit, FileDiff, Index, IndexEntry, IndexError, Object, ObjectError, ObjectFormat, ObjectId,
-    ObjectKind, PackError, PackObject, decode_loose_object, encode_loose_object_with_format,
+    ObjectKind, PackError, PackObject, TreeEntry, decode_loose_object, encode_loose_object_with_format,
     encode_pack_with_format, parse_pack_with_format, parse_tree_with_format,
 };
 
@@ -1021,6 +1021,7 @@ impl Repository {
         self.validate_object_links(
             tips.iter().map(|id| (*id, Some(ObjectKind::Commit))).collect(),
             &mut candidate,
+            false,
         )
     }
 
@@ -1028,6 +1029,7 @@ impl Repository {
         &self,
         mut pending: Vector<(ObjectId, Option<ObjectKind>)>,
         candidate: &mut F,
+        check_tree_order: bool,
     ) -> Result<(), RepositoryError>
     where
         F: FnMut(ObjectId) -> Result<Option<Object>, RepositoryError>,
@@ -1059,9 +1061,12 @@ impl Repository {
                     );
                 }
                 ObjectKind::Tree => {
-                    let entries = parse_tree_with_format(&object.contents, self.object_format)?;
+                    let mut entries = parse_tree_with_format(&object.contents, self.object_format)?;
                     if entries.len() > MAX_WORKTREE_ENTRIES - seen.len() {
                         return Err(RepositoryError::TooManyFiles);
+                    }
+                    if check_tree_order {
+                        validate_local_tree_order(&mut entries)?;
                     }
                     for entry in entries {
                         let kind = match entry.mode {
@@ -1208,15 +1213,14 @@ impl Repository {
     /// outside the active graph, just as in Git's files ref backend.
     pub fn check_ref_graph_at(start: &str, selected_worktree: bool) -> Result<usize, RepositoryError> {
         let repo = Self::discover_layout(start, true)?;
-        if !selected_worktree && read_directory(&repo.git_dir)?.iter().any(|entry| entry.name == "worktrees") {
-            return Err(RepositoryError::UnsupportedLayout);
-        }
         repo.check_object_storage(true)?;
-        repo.check_ref_graph()
+        repo.check_ref_graph(selected_worktree)
     }
 
-    pub fn check_ref_graph(&self) -> Result<usize, RepositoryError> {
+    fn check_ref_graph(&self, selected_worktree: bool) -> Result<usize, RepositoryError> {
         let roots = self.ref_graph_roots()?;
+        let admins = self.graph_worktree_admins(selected_worktree)?;
+        let auxiliary = self.index_and_reflog_roots(&admins, &roots)?;
         let mut pending: Vector<_> = roots.iter().map(|(name, id)| {
             let kind = if name == "HEAD" || name.starts_with("refs/heads/") {
                 Some(ObjectKind::Commit)
@@ -1225,48 +1229,104 @@ impl Repository {
             };
             (*id, kind)
         }).collect();
-        let auxiliary = self.index_and_reflog_roots()?;
         if auxiliary.len() > MAX_WORKTREE_ENTRIES.saturating_sub(pending.len()) {
             return Err(RepositoryError::TooManyFiles);
         }
         pending.extend(auxiliary.iter().copied());
-        self.validate_object_links(pending, &mut |_| Ok(None))?;
-        if self.ref_graph_roots()? != roots || self.index_and_reflog_roots()? != auxiliary {
+        self.validate_object_links(pending, &mut |_| Ok(None), true)?;
+        if self.ref_graph_roots()? != roots
+            || self.graph_worktree_admins(selected_worktree)? != admins
+            || self.index_and_reflog_roots(&admins, &roots)? != auxiliary
+        {
             return Err(RepositoryError::CheckpointChanged);
         }
         Ok(roots.len())
     }
 
-    fn index_and_reflog_roots(&self) -> Result<Vector<(ObjectId, Option<ObjectKind>)>, RepositoryError> {
-        let mut roots = Vector::new();
-        let private = self.worktree_admin();
-        for entry in read_directory(private)? {
-            let path = join_path(private, &entry.name);
-            match entry.name.as_str() {
-                "index.lock" => return Err(RepositoryError::UnsupportedLayout),
-                "refs" if self.linked_admin.is_some() && entry.is_directory && !entry.is_symlink
-                    && read_directory(&path)?.is_empty() => {}
-                "refs" | "packed-refs" if self.linked_admin.is_some() => {
+    fn graph_worktree_admins(&self, selected_worktree: bool) -> Result<Vector<Text>, RepositoryError> {
+        if selected_worktree {
+            return Ok(Vector::from([self.worktree_admin().into()]));
+        }
+        let mut admins = Vector::from([self.git_dir.clone()]);
+        let Some(registry) = read_directory(&self.git_dir)?.into_iter().find(|e| e.name == "worktrees") else {
+            return Ok(admins);
+        };
+        if !registry.is_directory || registry.is_symlink {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let registry = join_path(&self.git_dir, "worktrees");
+        for entry in read_directory(&registry)? {
+            if !entry.is_directory || entry.is_symlink || admins.len() >= 128 {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            let admin = join_path(&registry, &entry.name);
+            let file = File::open_regular(&join_path(&admin, "gitdir"))?;
+            let bytes = read_open_file_bounded(file, 4096)?;
+            let line = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::UnsupportedLayout)?;
+            let marker = line.trim_end_matches(['\r', '\n']);
+            if !mrml_runtime::path_is_absolute(marker) || marker.chars().any(char::is_control)
+                || !Text::from(marker).replace("\\", "/").ends_with("/.git")
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                let root = parent_path(marker).ok_or(RepositoryError::UnsupportedLayout)?;
+                let marker = join_path(&canonical_path(root)?, ".git");
+                let (common, linked) = linked_status_directories(&marker)?;
+                if common != canonical_path(&self.git_dir)? || canonical_path(&admin)? != linked {
                     return Err(RepositoryError::UnsupportedLayout);
                 }
-                "index" if !entry.is_directory && !entry.is_symlink => {
-                    let bytes = read_open_file_bounded(File::open_regular(&path)?, MAX_INDEX_BYTES)?;
-                    for entry in Index::parse_with_format(&bytes, self.object_format)?.entries {
-                        if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000) || entry.id.is_zero() {
-                            return Err(RepositoryError::UnsupportedFileType);
-                        }
-                        roots.push((entry.id, Some(ObjectKind::Blob)));
-                    }
-                }
-                "index" => return Err(RepositoryError::UnsupportedLayout),
-                _ => {}
+                admins.push(linked);
             }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            return Err(RepositoryError::UnsupportedLayout);
         }
+        admins.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        if !admins.iter().any(|admin| admin == self.worktree_admin()) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(admins)
+    }
+
+    fn index_and_reflog_roots(&self, admins: &[Text], refs: &[(Text, ObjectId)]) -> Result<Vector<(ObjectId, Option<ObjectKind>)>, RepositoryError> {
+        let mut roots = Vector::new();
         let mut budget = MAX_INDEX_BYTES;
-        let linked = self.linked_admin.is_some();
-        self.read_graph_logs(&self.git_dir, !linked, true, &mut budget, &mut roots)?;
-        if linked {
-            self.read_graph_logs(private, true, false, &mut budget, &mut roots)?;
+        let primary_included = admins.iter().any(|admin| admin == &self.git_dir);
+        self.read_graph_logs(&self.git_dir, primary_included, true, &mut budget, &mut roots)?;
+        for private in admins {
+            let linked = private != &self.git_dir;
+            if private.as_str() != self.worktree_admin() {
+                roots.push((self.graph_head(private, refs)?, Some(ObjectKind::Commit)));
+            }
+            for entry in read_directory(private)? {
+                let path = join_path(private, &entry.name);
+                match entry.name.as_str() {
+                    "index.lock" | "config.worktree" => return Err(RepositoryError::UnsupportedLayout),
+                    "refs" if linked && entry.is_directory && !entry.is_symlink
+                        && read_directory(&path)?.is_empty() => {}
+                    "refs" | "packed-refs" if linked => {
+                        return Err(RepositoryError::UnsupportedLayout);
+                    }
+                    "index" if !entry.is_directory && !entry.is_symlink => {
+                        let bytes = read_open_file_bounded(File::open_regular(&path)?, MAX_INDEX_BYTES)?;
+                        for entry in Index::parse_with_format(&bytes, self.object_format)?.entries {
+                            if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000) || entry.id.is_zero() {
+                                return Err(RepositoryError::UnsupportedFileType);
+                            }
+                            if roots.len() >= MAX_WORKTREE_ENTRIES {
+                                return Err(RepositoryError::TooManyFiles);
+                            }
+                            roots.push((entry.id, Some(ObjectKind::Blob)));
+                        }
+                    }
+                    "index" => return Err(RepositoryError::UnsupportedLayout),
+                    _ => {}
+                }
+            }
+            if linked {
+                self.read_graph_logs(private, true, false, &mut budget, &mut roots)?;
+            }
         }
         if roots.len() > MAX_WORKTREE_ENTRIES {
             return Err(RepositoryError::TooManyFiles);
@@ -1371,22 +1431,25 @@ impl Repository {
                 refs.push((name, id));
             }
         }
-        let head_path = join_path(self.worktree_admin(), "HEAD");
+        refs.push(("HEAD".into(), self.graph_head(self.worktree_admin(), &refs)?));
+        refs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        Ok(refs)
+    }
+
+    fn graph_head(&self, admin: &str, refs: &[(Text, ObjectId)]) -> Result<ObjectId, RepositoryError> {
+        let head_path = join_path(admin, "HEAD");
         let head = read_open_file_bounded(File::open_regular(&head_path)?, 4096)?;
         let value = core::str::from_utf8(&head).map_err(|_| RepositoryError::InvalidReference)?.trim_end_matches(['\r','\n']);
-        let id = if let Some(target) = value.strip_prefix("ref: ") {
+        if let Some(target) = value.strip_prefix("ref: ") {
             validate_reference(target)?;
             if !target.starts_with("refs/heads/") {
                 return Err(RepositoryError::UnsupportedLayout);
             }
             refs.iter().find(|(name, _)| name == target).map(|(_, id)| *id)
-                .ok_or(RepositoryError::ReferenceMissing)?
+                .ok_or(RepositoryError::ReferenceMissing)
         } else {
-            ObjectId::parse_for(self.object_format, value).ok_or(RepositoryError::InvalidReference)?
-        };
-        refs.push(("HEAD".into(), id));
-        refs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        Ok(refs)
+            ObjectId::parse_for(self.object_format, value).ok_or(RepositoryError::InvalidReference)
+        }
     }
 
     fn inventory_loose_refs(
@@ -3481,7 +3544,9 @@ impl Repository {
                 });
             }
         }
-        items.sort_unstable_by(|left, right| tree_name_cmp(left, right));
+        items.sort_unstable_by(|left, right| {
+            tree_name_cmp(&left.name, left.directory, &right.name, right.directory)
+        });
         let mut contents = Vector::new();
         for item in items {
             let mode = mrml_runtime::mrml_format!("{:o}", item.mode);
@@ -3912,13 +3977,8 @@ impl Repository {
             return Err(RepositoryError::InvalidReference);
         }
         let roots = self.checkpoint_roots(id)?;
-        for tree in [roots.1, roots.2] {
-            let object = self.read_object(tree)?;
-            if object.kind != ObjectKind::Tree {
-                return Err(RepositoryError::InvalidReference);
-            }
-            parse_tree_with_format(&object.contents, self.object_format)?;
-        }
+        self.tree_index(roots.1)?;
+        self.tree_index(roots.2)?;
         Ok(roots)
     }
 
@@ -4643,29 +4703,25 @@ struct TreeItem {
     directory: bool,
 }
 
-fn tree_name_cmp(left: &TreeItem, right: &TreeItem) -> core::cmp::Ordering {
-    let mut index = 0;
-    loop {
-        let left_byte = left
-            .name
-            .as_bytes()
-            .get(index)
-            .copied()
-            .or_else(|| left.directory.then_some(b'/'));
-        let right_byte = right
-            .name
-            .as_bytes()
-            .get(index)
-            .copied()
-            .or_else(|| right.directory.then_some(b'/'));
-        match (left_byte, right_byte) {
-            (Some(a), Some(b)) if a == b => index += 1,
-            (Some(a), Some(b)) => return a.cmp(&b),
-            (None, None) => return core::cmp::Ordering::Equal,
-            (None, Some(_)) => return core::cmp::Ordering::Less,
-            (Some(_), None) => return core::cmp::Ordering::Greater,
-        }
+fn tree_name_cmp(left: &str, left_dir: bool, right: &str, right_dir: bool) -> core::cmp::Ordering {
+    left.bytes().chain(left_dir.then_some(b'/'))
+        .cmp(right.bytes().chain(right_dir.then_some(b'/')))
+}
+
+fn validate_local_tree_order(entries: &mut [TreeEntry]) -> Result<(), RepositoryError> {
+    if entries.windows(2).any(|pair| {
+        let [left, right] = [&pair[0], &pair[1]];
+        !tree_name_cmp(&left.name, left.mode == 0o40000, &right.name, right.mode == 0o40000)
+            .is_lt()
+    }) {
+        return Err(RepositoryError::InvalidReference);
     }
+    // A file and a directory with the same name need not be adjacent in Git order.
+    entries.sort_unstable_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+    if entries.windows(2).any(|pair| pair[0].name == pair[1].name) {
+        return Err(RepositoryError::InvalidReference);
+    }
+    Ok(())
 }
 
 fn validate_identity(name: &str, email: &str) -> Result<(), RepositoryError> {
