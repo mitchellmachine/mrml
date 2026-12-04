@@ -97,6 +97,10 @@ impl<'a> PreparedStoppedWorkloads<'a> {
     pub fn with_completed<T>(
         custody: mrml_config::CompletedStoppedWorkloads<'a>, inspect: impl FnOnce(&Self) -> T,
     ) -> Result<T, KvmError> {
+        Ok(inspect(&Self::prepare(custody)?))
+    }
+
+    fn prepare(custody: mrml_config::CompletedStoppedWorkloads<'a>) -> Result<Self, KvmError> {
         let members = custody.members();
         for (member, slot) in members.iter().zip(custody.slot_zero()) {
             let bytes = member.pages().checked_mul(PAGE_SIZE).ok_or(KvmError::MemoryOverflow)?;
@@ -113,8 +117,7 @@ impl<'a> PreparedStoppedWorkloads<'a> {
         // If the second allocation fails, the first image erases on drop
         // before the issuing owner can observe refusal or withdraw its charges.
         let images = [copy(first)?, copy(second)?];
-        let prepared = Self { images, custody };
-        Ok(inspect(&prepared))
+        Ok(Self { images, custody })
     }
 
     /// Report the original workload RAM generation and materialized page count.
@@ -222,6 +225,9 @@ pub enum StoppedServicePairError {
     Reservation(ServiceGuestPairError),
     Backend(KvmError),
 }
+
+mod completed_binding;
+pub use completed_binding::{PreparedWorkloadSlots, RetainedWorkloadSlots, StoppedWorkloadTransferError};
 
 impl KvmSystem {
     /// Bind both stopped guests using the budgets committed in the recovered

@@ -13,5 +13,5 @@ pub use native::{
     FirmwareFirstStop, FirmwareProbeLayout, KvmGuestMemory, KvmLaunchLayout, KvmLoadedHandoff, KvmLoadedImage,
     KvmPageTableStore, KvmPageWalk, KvmPeerPageError, KvmPeerPagePrepareFailure,
     KvmServiceEraser, KvmSystem, KvmVcpuSnapshot, PreparedKvmFirmware, PreparedKvmGuest,
-    PreparedKvmPeerPage, PrivateKvmImage, PreparedStoppedWorkloads, StoppedKvmService, StoppedServiceBinding, StoppedServicePairError, map_loaded_handoff, map_loaded_pe,
+    PreparedKvmPeerPage, PrivateKvmImage, PreparedStoppedWorkloads, PreparedWorkloadSlots, RetainedWorkloadSlots, StoppedWorkloadTransferError, StoppedKvmService, StoppedServiceBinding, StoppedServicePairError, map_loaded_handoff, map_loaded_pe,
 };

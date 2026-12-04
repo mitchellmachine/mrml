@@ -116,6 +116,26 @@ impl<'a> CompletedStoppedWorkloads<'a> {
     pub fn slot_zero(&self) -> &[core::ops::Range<u64>; 2] { &self.slot_zero }
 }
 
+/// Issued only by the stopped fixture's authenticated post-retirement owner.
+pub struct RecoveredStoppedWorkloads<C> {
+    owner: C,
+    lend: for<'a> fn(&'a C) -> CompletedStoppedWorkloads<'a>,
+}
+
+impl<C> RecoveredStoppedWorkloads<C> {
+    #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
+    pub(crate) fn new(owner: C, lend: for<'a> fn(&'a C) -> CompletedStoppedWorkloads<'a>) -> Self {
+        Self { owner, lend }
+    }
+
+    /// Consume this handoff. The recipient must retain the returned owner
+    /// (including its independent supervisor leases) throughout registration.
+    pub fn prepare<T>(self, build: impl FnOnce(CompletedStoppedWorkloads<'_>) -> T) -> (T, C) {
+        let result = build((self.lend)(&self.owner));
+        (result, self.owner)
+    }
+}
+
 /// A complete one-use budget for native construction. Its private constructor
 /// prevents mixing images or reservations from separate activations. Borrowed
 /// staging prevents retaining this value after the original owner withdraws.
