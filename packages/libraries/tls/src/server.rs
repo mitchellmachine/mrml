@@ -1317,4 +1317,43 @@ mod tests {
         assert_eq!(client.read(&mut response).unwrap(), 4);
         assert_eq!(&response, b"pong");
     }
+
+    // The opt-in fixture provides two distinct localhost leaves and a temporary CA
+    // bundle. Both clients and servers use the ordinary first-party handshake.
+    #[test]
+    fn verified_leaf_belongs_to_its_completed_session_when_configured() {
+        let Some(dir) = environment_variable("MRML_TLS_LEAF_FIXTURE") else {
+            return;
+        };
+        let load = |name: &str| read_file(&mrml_runtime::mrml_format!("{dir}/{name}")).unwrap();
+        let connect = |cert: &str, key: &str, host: &str| {
+            let config = TlsServerConfig::from_pem(&load(cert), &load(key)).unwrap();
+            let listener = TcpListener::bind([127, 0, 0, 1], 0).unwrap();
+            let port = listener.local_port().unwrap();
+            assert!(
+                mrml_runtime::spawn_detached(move || {
+                    let socket = listener.accept().unwrap();
+                    let _ = TlsServerStream::accept(socket, &config);
+                })
+                .is_ok()
+            );
+            TlsClientStream::connect_resolved(host, [127, 0, 0, 1], port)
+        };
+        let a = connect("a-chain.pem", "a.key", "localhost").unwrap();
+        let b = connect("b-chain.pem", "b.key", "localhost").unwrap();
+        let digest_a = mrml_crypto::Sha256::digest(&load("a.der"));
+        let digest_b = mrml_crypto::Sha256::digest(&load("b.der"));
+        assert_ne!(digest_a, digest_b);
+        assert_eq!(a.verified_peer_leaf_sha256(), Some(&digest_a));
+        assert_eq!(b.verified_peer_leaf_sha256(), Some(&digest_b));
+        assert!(matches!(
+            connect("a-chain.pem", "a.key", "other.invalid"),
+            Err(TlsError::Certificate)
+        ));
+        assert!(matches!(
+            connect("a-chain.pem", "b.key", "localhost"),
+            Err(TlsError::AuthenticationFailed)
+        ));
+        assert_eq!(a.verified_peer_leaf_sha256(), Some(&digest_a));
+    }
 }
