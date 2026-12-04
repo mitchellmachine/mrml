@@ -223,46 +223,9 @@ pub fn inspect_archive(path: &str) -> Result<InspectedArchive> {
         signature_bundle,
     })
 }
-fn set_octal(field: &mut [u8], value: u64) -> Result<()> {
-    field.fill(b'0');
-    let last = field.len() - 1;
-    field[last] = 0;
-    let mut remaining = value;
-    for i in (0..last).rev() {
-        field[i] = b'0' + (remaining & 7) as u8;
-        remaining >>= 3;
-    }
-    if remaining != 0 {
-        return Err(ReleaseError::Limit);
-    }
-    Ok(())
-}
 fn header(path: &str, size: u64, mode: u32) -> Result<[u8; 512]> {
     safe_path(path)?;
-    let mut out = [0; 512];
-    if path.len() <= 100 {
-        out[..path.len()].copy_from_slice(path.as_bytes());
-    } else {
-        let split = path
-            .rmatch_indices('/')
-            .find(|(i, _)| *i <= 155 && path.len() - i - 1 <= 100)
-            .map(|(i, _)| i)
-            .ok_or(ReleaseError::UnsafePath)?;
-        out[..path.len() - split - 1].copy_from_slice(&path.as_bytes()[split + 1..]);
-        out[345..345 + split].copy_from_slice(&path.as_bytes()[..split]);
-    }
-    set_octal(&mut out[100..108], u64::from(mode))?;
-    set_octal(&mut out[108..116], 0)?;
-    set_octal(&mut out[116..124], 0)?;
-    set_octal(&mut out[124..136], size)?;
-    set_octal(&mut out[136..148], 0)?;
-    out[148..156].fill(b' ');
-    out[156] = b'0';
-    out[257..263].copy_from_slice(b"ustar\0");
-    out[263..265].copy_from_slice(b"00");
-    let checksum = out.iter().map(|b| u64::from(*b)).sum();
-    set_octal(&mut out[148..156], checksum)?;
-    Ok(out)
+    crate::ustar::header(path, size, mode, 0, b'0').ok_or(ReleaseError::UnsafePath)
 }
 fn read_metadata(root: &DirectoryCapability, path: &str) -> Result<Vector<u8>> {
     let mut file = checked_file(root, path)?;
