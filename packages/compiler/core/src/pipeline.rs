@@ -4751,6 +4751,48 @@ mod tests {
     }
 
     #[test]
+    fn default_enum_layout_reuses_unused_discriminants_of_local_payload() {
+        const DECLARATIONS: &str = concat!(
+            "enum EmitKind { Object(Kind), Pe, ElfExecutable } ",
+            "type Kind = crate::ObjectFormat; ",
+            "#[repr(Rust)] enum ObjectFormat { Elf64, Coff } ",
+        );
+        let source = [
+            DECLARATIONS,
+            "const SIZE: usize = core::mem::size_of::<EmitKind>(); ",
+            "const ALIGN: usize = core::mem::align_of::<EmitKind>(); ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { (SIZE * 40 + ALIGN * 2) as i32 }",
+        ]
+        .concat();
+        let control = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }";
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            let object = compile(&source, "answer", format).unwrap();
+            assert_eq!(object.bytes(), compile(control, "answer", format).unwrap().bytes());
+        }
+
+        let invalid_cast = [
+            DECLARATIONS,
+            "const TAG: i32 = EmitKind::Pe as i32; ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { TAG }",
+        ]
+        .concat();
+        assert_eq!(
+            compile(&invalid_cast, "answer", ObjectFormat::Elf64).unwrap_err().kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::EnumVariantCastRequiresFieldlessEnum),
+        );
+
+        let clone = concat!(
+            "#[derive(Clone)] enum Format { Elf, Coff } ",
+            "#[derive(Clone)] enum EmitKind { Object(Format), Pe } ",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }",
+        );
+        assert_eq!(
+            compile(clone, "answer", ObjectFormat::Elf64).unwrap_err().kind,
+            CompileErrorKind::Parse(ParseErrorKind::DeriveCloneRequiresFieldlessEnum),
+        );
+    }
+
+    #[test]
     fn enum_payloads_lay_out_zero_field_structs() {
         let source = concat!(
             "#[repr(C, align(8))] struct Marker {} ",
