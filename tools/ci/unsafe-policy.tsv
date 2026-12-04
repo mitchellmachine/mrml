@@ -213,3 +213,4 @@ packages/tools/vmm/desktop/src/reader_linux.rs	11	0	0	3	0	0	Opt-in GTK 3 and ATK
 packages/tools/vmm/desktop/src/reader_uia.rs	15	0	0	3	0	0	Reference-counted UI Automation provider interfaces, read-only public values, scoped native focus and bounded BSTR events with invalidation before HWND teardown.
 packages/tools/vmm/desktop/src/reader_windows.rs	13	0	0	3	0	0	STA-owned HWNDs, pinned subclass bindings and native read-only text control mirror validated visible public nodes; local keyboard uses the existing seat.
 packages/tools/zipformer-lab/src/recognizer.rs	9	0	0	10	0	0	Opt-in x86-64 Linux recorded-speech lab only: pins the sherpa-onnx 2.0.3 CPU libraries and C layout, owns its resolved function table, and bounds synchronous PCM calls to borrowed stream/result lifetimes.
+packages/tools/git/tests/windows/fixture_handles.rs	7	0	0	2	0	0	Windows-only test owns anonymous pipes, restricted duplicates and bounded cleanup of its exact created child.

@@ -144,3 +144,102 @@ fn broker_checks_issuer_challenge_scope_and_limits() {
     broker.expected.target_ref.push('x');
     assert!(!broker.redeem(&valid, 10, 2));
 }
+
+// The display itself is the canonical payload. This closed fixture alphabet
+// excludes separators, line breaks and invisible characters. The audit receipt
+// encoder has a different purpose/domain and cannot identify this transcript.
+fn consent_display(request: &Request) -> Option<String> {
+    let name = request.target_ref.strip_prefix("refs/heads/")?;
+    if name.is_empty()
+        || request.target_ref.len() > 128
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let hex = |id: &[u8; 32]| {
+        id.iter()
+            .map(|b| std::format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let operation = match request.operation {
+        Operation::DualSignCommit => "dual-sign-commit",
+        Operation::Inspect => "inspect",
+    };
+    Some(std::format!(
+        "Repository ID: {}\nRef: {}\nOperation: {}\nSigning pair ID: {}\nMaximum bytes: {}\nUses: 1\nExpiry (Unix seconds): {}\n",
+        hex(&request.repo),
+        request.target_ref,
+        operation,
+        hex(&request.signing_identity),
+        request.max_bytes,
+        request.expires_at
+    ))
+}
+
+fn consent_transcript(
+    request: &Request,
+    broker_challenge: &[u8; 32],
+) -> Option<(String, [u8; 32])> {
+    let display = consent_display(request)?;
+    let mut hash = mrml_crypto::Sha256::new();
+    hash.update(b"MRML-Git-Fixture-Consent-v1\0");
+    hash.update(broker_challenge);
+    hash.update(&u16::try_from(display.len()).ok()?.to_be_bytes());
+    hash.update(display.as_bytes());
+    Some((display, hash.finalize()))
+}
+
+#[test]
+fn consent_transcript_binds_every_display_field_and_challenge() {
+    let (_, broker) = fixture();
+    let request = &broker.expected;
+    let challenge = [3; 32];
+    let original = consent_transcript(request, &challenge).unwrap();
+    assert_eq!(
+        original.0,
+        std::format!(
+            "Repository ID: {}\nRef: refs/heads/fixture\nOperation: dual-sign-commit\nSigning pair ID: {}\nMaximum bytes: 128\nUses: 1\nExpiry (Unix seconds): 100\n",
+            "01".repeat(32),
+            "02".repeat(32)
+        )
+    );
+    let changes: &[fn(&mut Request)] = &[
+        |r| r.repo[31] ^= 1,
+        |r| r.target_ref.push('A'),
+        |r| r.operation = Operation::Inspect,
+        |r| r.signing_identity[31] ^= 1,
+        |r| r.max_bytes += 1,
+        |r| r.expires_at += 1,
+    ];
+    for change in changes {
+        let mut changed = request.clone();
+        change(&mut changed);
+        let other = consent_transcript(&changed, &challenge).unwrap();
+        assert_ne!(original.0, other.0);
+        assert_ne!(original.1, other.1);
+    }
+    let renewed = consent_transcript(request, &[4; 32]).unwrap();
+    assert_eq!(original.0, renewed.0);
+    assert_ne!(original.1, renewed.1);
+    // Digest binding detects stale challenges. The existing Broker test
+    // enforces one-use consumption; a public digest alone grants no authority.
+}
+
+#[test]
+fn consent_display_refuses_ambiguous_or_oversized_refs() {
+    let (_, broker) = fixture();
+    let mut request = broker.expected;
+    request.target_ref = std::format!("refs/heads/{}", "a".repeat(117));
+    assert!(consent_display(&request).is_some());
+    request.target_ref.push('a');
+    assert!(consent_display(&request).is_none());
+    for name in [
+        "refs/heads/",
+        "refs/heads/a\nUses: 2",
+        "refs/heads/a\u{202e}",
+        "HEAD",
+    ] {
+        request.target_ref = name.into();
+        assert!(consent_display(&request).is_none());
+    }
+}
