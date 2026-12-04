@@ -337,6 +337,15 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::ExpectedVisibilityDelimiter) => {
                 "expected `)` after the root visibility scope"
             }
+            CompileErrorKind::Parse(ParseErrorKind::InvalidDeriveAttribute) => {
+                "expected #[derive(...)] with the trait list in parentheses"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DeriveRequiresDataDeclaration) => {
+                "derive attributes require a struct or enum in this compiler"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedDeriveExpansion) => {
+                "derive expansion requires the pinned Rust compiler"
+            }
             CompileErrorKind::Parse(ParseErrorKind::InvalidConfigurationPredicate)
             | CompileErrorKind::Semantic(SemanticErrorKind::Expression(
                 crate::ExpressionErrorKind::InvalidConfigurationPredicate,

@@ -996,6 +996,72 @@ mod tests {
     }
 
     #[test]
+    fn parses_empty_derive_on_structs_and_enums() {
+        for source in [
+            "#[derive()] struct Marker;",
+            "#[derive(/* empty */)] enum Level { Low, High }",
+            "#[cfg_attr(all(), derive())] enum Level { Low, High }",
+            "#[cfg_attr(any(), derive(Clone))] #[derive()] struct Marker;",
+        ] {
+            let module = Parser::new(source).parse_module::<1, 0>().unwrap();
+            assert_eq!(module.item_count(), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn disabled_items_do_not_apply_derive_attributes() {
+        for source in [
+            "#[cfg(any())] #[derive(missing::Unknown)] enum Marker { Value }",
+            "#[derive(missing::Unknown)] #[cfg(any())] enum Marker { Value }",
+            "#[cfg_attr(all(), derive(missing::Unknown), cfg(any()))] struct Marker;",
+            "#[derive(Clone(Debug))] #[cfg(any())] struct Marker;",
+            "#[derive = \"Clone\"] #[cfg(any())] struct Marker;",
+            "#[cfg(any())] #[derive(Clone)] fn marker() {}",
+        ] {
+            let module = Parser::new(source).parse_module::<1, 0>().unwrap();
+            assert_eq!(module.item_count(), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn active_derives_diagnose_unsupported_expansion_or_invalid_use() {
+        for (source, kind) in [
+            (
+                "#[derive(Clone)] enum Level { Low }",
+                ParseErrorKind::UnsupportedDeriveExpansion,
+            ),
+            (
+                "#[derive()] #[derive(Clone)] struct Marker;",
+                ParseErrorKind::UnsupportedDeriveExpansion,
+            ),
+            (
+                "#[cfg_attr(all(), derive(Clone))] struct Marker;",
+                ParseErrorKind::UnsupportedDeriveExpansion,
+            ),
+            (
+                "#[derive()] fn marker() {}",
+                ParseErrorKind::DeriveRequiresDataDeclaration,
+            ),
+            (
+                "#[derive] struct Marker;",
+                ParseErrorKind::InvalidDeriveAttribute,
+            ),
+            (
+                "#[derive {}] struct Marker;",
+                ParseErrorKind::InvalidDeriveAttribute,
+            ),
+            (
+                "#[derive []] struct Marker;",
+                ParseErrorKind::InvalidDeriveAttribute,
+            ),
+        ] {
+            let error = Parser::new(source).parse_module::<1, 0>().unwrap_err();
+            assert_eq!(error.kind, kind, "{source}");
+            assert_eq!(&source[error.span.start..error.span.end], "derive");
+        }
+    }
+
+    #[test]
     fn rejects_unknown_attributes_and_abis() {
         let attribute = Parser::new("#[unsafe(unrecognized)] fn answer() {}")
             .parse_module::<2, 2>()
