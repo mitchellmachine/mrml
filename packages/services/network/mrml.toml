@@ -36,3 +36,11 @@ source = "packages/services/network/src/lib.rs"
 
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
+
+[[dependency]]
+alias = "mrml_linux"
+compile_name = "mrml-linux"
+package = "org.mrml.library.linux"
+scope = "compile"
+targets = ["LINUX"]
+test_only = true
