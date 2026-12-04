@@ -19,7 +19,7 @@ use mrml_rustc::{
     MAX_LINK_RELOCATIONS, MAX_PE_READONLY_RELOCATIONS, MAX_PE_RUNTIME_FUNCTIONS, ObjectFormat,
     PeDataKind, PeImageRelativeTarget, PeReadonlyAbsoluteRelocation, PeRuntimeFunction,
     PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, TargetLayout,
-    compile_source_function_with_symbol, decode_unix_archive,
+    compile_hosted_source_function_with_symbol, decode_unix_archive,
     decode_x86_64_coff_readonly_absolute_relocations_with_section_identities_from_inventory,
     decode_x86_64_coff_runtime_functions_with_section_identities,
     decode_x86_64_coff_section_identity_readonly_fragment,
@@ -389,7 +389,7 @@ fn application_main() -> Result<()> {
         (Some(_), _) => return Err(anyhow!("target OS must be linux or windows")),
     };
     let source = mrml_runtime::read_file_text_bounded(input, MAX_SOURCE_BYTES)?;
-    let (object, symbol) = compile_source_function_with_symbol::<
+    let (object, symbol) = compile_hosted_source_function_with_symbol::<
         MAX_OBJECT_BYTES,
         MAX_CODE_BYTES,
         MAX_ITEMS,

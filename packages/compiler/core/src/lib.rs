@@ -129,8 +129,9 @@ pub use parser::{
     UseAlias, WhileLoop,
 };
 pub use pipeline::{
-    CompileError, CompileErrorKind, ObjectFormat, compile_source_function,
-    compile_source_function_with_options, compile_source_function_with_symbol,
+    CompileError, CompileErrorKind, ObjectFormat, compile_hosted_source_function_with_symbol,
+    compile_source_function, compile_source_function_with_options,
+    compile_source_function_with_symbol,
 };
 pub use semantics::{
     Constant, ConstantTable, HostedTargetOs, MAX_CONST_CALL_DEPTH,
