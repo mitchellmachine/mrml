@@ -2412,28 +2412,30 @@ impl FixedArrayType<'_> {
         pointer_bits: u8,
         resolve_length: impl Fn(&str) -> Option<u128>,
     ) -> Option<u128> {
-        let mut tokens = Lexer::new(self.lengths);
+        let mut lengths = Parser::new(self.lengths);
         let mut size = element_size;
         // Dimensions close from the innermost array to the outermost.
         for _ in 0..self.dimensions {
-            if tokens.next_token().ok()??.kind != TokenKind::Semicolon {
-                return None;
-            }
-            let first = tokens.next_token().ok()??;
-            let mut close = tokens.next_token().ok()??;
-            let length =
-                if first.kind == TokenKind::Integer && close.kind == TokenKind::CloseBracket {
-                    array_length_literal(first)?
-                } else {
-                    while close.kind != TokenKind::CloseBracket {
-                        close = tokens.next_token().ok()??;
-                    }
-                    let expression = self.lengths.get(first.span.start..close.span.start)?;
-                    resolve_length(expression)?
-                };
+            lengths.take_text(";").ok()??;
+            let first = lengths.peek().ok()??;
+            let length = if first.kind == TokenKind::Integer
+                && lengths.lexer.clone().next_token().ok()??.kind == TokenKind::CloseBracket
+            {
+                lengths.take().ok()??;
+                array_length_literal(first)?
+            } else {
+                let (expression, _) = lengths
+                    .initializer_until(
+                        &[TokenKind::CloseBracket],
+                        ParseErrorKind::UnterminatedDelimiter,
+                    )
+                    .ok()?;
+                resolve_length(expression)?
+            };
+            lengths.take_text("]").ok()??;
             size = crate::expression::array_byte_size(size, length, pointer_bits)?;
         }
-        tokens.next_token().ok()?.is_none().then_some(size)
+        lengths.peek().ok()?.is_none().then_some(size)
     }
 }
 
@@ -6607,7 +6609,20 @@ impl<'source> Parser<'source> {
             .ok_or_else(|| self.error(invalid, token))?;
         match name.text {
             "test" => Ok(false),
-            "target_pointer_width" | "target_arch" => {
+            "windows" | "unix" => {
+                let os = self
+                    .configuration_target
+                    .and_then(crate::TargetLayout::operating_system)
+                    .ok_or_else(|| {
+                        self.error(ParseErrorKind::ConfigurationTargetRequired, Some(name))
+                    })?;
+                Ok(os.family() == name.text)
+            }
+            "target_pointer_width"
+            | "target_arch"
+            | "target_endian"
+            | "target_os"
+            | "target_family" => {
                 let equals = self.take()?;
                 if !equals.is_some_and(|token| token.text == "=") {
                     return Err(self.error(invalid, equals));
@@ -6618,16 +6633,17 @@ impl<'source> Parser<'source> {
                     .ok_or_else(|| self.error(invalid, value))?;
                 let expected = self
                     .configuration_target
-                    .and_then(|target| {
-                        if name.text == "target_arch" {
-                            return (target == crate::TargetLayout::X86_64).then_some("x86_64");
-                        }
-                        match target.pointer_bits() {
+                    .and_then(|target| match name.text {
+                        "target_arch" => target.architecture_name(),
+                        "target_endian" => target.endianness_name(),
+                        "target_os" => target.operating_system().map(|os| os.name()),
+                        "target_family" => target.operating_system().map(|os| os.family()),
+                        _ => match target.pointer_bits() {
                             16 => Some("16"),
                             32 => Some("32"),
                             64 => Some("64"),
                             _ => None,
-                        }
+                        },
                     })
                     .ok_or_else(|| {
                         self.error(ParseErrorKind::ConfigurationTargetRequired, Some(name))
@@ -6664,6 +6680,21 @@ impl<'source> Parser<'source> {
                 Some(name),
             )),
         }
+    }
+
+    pub(crate) fn parse_configuration_expression(
+        mut self,
+        lexer: Lexer<'source>,
+        closing: &str,
+    ) -> Result<(bool, Token<'source>, Lexer<'source>), ParseError> {
+        self.lexer = lexer;
+        let enabled = self.configuration_predicate(0)?;
+        self.take_text(",")?;
+        let token = self.take()?;
+        let close = token
+            .filter(|token| token.text == closing)
+            .ok_or_else(|| self.error(ParseErrorKind::InvalidConfigurationPredicate, token))?;
+        Ok((enabled, close, self.lexer))
     }
 
     fn cfg_attribute_condition(&mut self) -> Result<bool, ParseError> {
@@ -7899,7 +7930,8 @@ impl<'source> Parser<'source> {
                 .peek()?
                 .is_some_and(|token| token.kind != TokenKind::CloseParen)
         {
-            if parameter_count == parameters.len() {
+            let enabled = parameter_mut.is_some() || self.cfg_attributes_enabled()?;
+            if enabled && parameter_count == parameters.len() {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyParameters, token));
             }
@@ -7912,29 +7944,31 @@ impl<'source> Parser<'source> {
             } else {
                 (0, None)
             };
-            first_grouped_binding = first_grouped_binding.or(opening);
             if groups != 0 {
                 binding = self.take_text("mut")?;
             }
             let name = self.value_identifier()?;
             let parameter = self.parameter_after_name(name, groups)?;
-            if let Some(binding) = binding {
-                if parameter.name == "_" {
-                    return Err(self.error(
-                        ParseErrorKind::MutableWildcardMethodParameter,
-                        Some(binding),
-                    ));
-                }
-                first_mutable_binding.get_or_insert(binding);
-            }
-            if parameter.name != "_"
-                && parameter_names[..parameter_count].contains(&Some(parameter.name))
+            if let Some(binding) = binding
+                && parameter.name == "_"
             {
-                duplicate_parameter.get_or_insert(parameter.span);
+                return Err(self.error(
+                    ParseErrorKind::MutableWildcardMethodParameter,
+                    Some(binding),
+                ));
             }
-            parameter_names[parameter_count] = Some(parameter.name);
-            parameters[parameter_count] = Some(parameter.ty);
-            parameter_count += 1;
+            if enabled {
+                first_grouped_binding = first_grouped_binding.or(opening);
+                first_mutable_binding = first_mutable_binding.or(binding);
+                if parameter.name != "_"
+                    && parameter_names[..parameter_count].contains(&Some(parameter.name))
+                {
+                    duplicate_parameter.get_or_insert(parameter.span);
+                }
+                parameter_names[parameter_count] = Some(parameter.name);
+                parameters[parameter_count] = Some(parameter.ty);
+                parameter_count += 1;
+            }
             if self.take_text(",")?.is_none() {
                 break;
             }
@@ -8046,26 +8080,29 @@ impl<'source> Parser<'source> {
         methods: &[Option<TraitMethodSignature<'source>>],
         trait_parameters: &[Option<&'source str>],
         requires_initializer: bool,
+        enabled: bool,
     ) -> Result<(), ParseError> {
         let name = self.value_identifier()?;
         let error = |kind| ParseError {
             kind,
             span: name.span,
         };
-        if *count == constants.len() {
-            return Err(error(ParseErrorKind::TooManyAssociatedConstants));
-        }
-        if constants[..*count]
-            .iter()
-            .flatten()
-            .any(|item| item.name == name.text)
-            || methods.iter().flatten().any(|item| item.name == name.text)
-        {
-            return Err(error(ParseErrorKind::DuplicateTraitValue));
+        if enabled {
+            if *count == constants.len() {
+                return Err(error(ParseErrorKind::TooManyAssociatedConstants));
+            }
+            if constants[..*count]
+                .iter()
+                .flatten()
+                .any(|item| item.name == name.text)
+                || methods.iter().flatten().any(|item| item.name == name.text)
+            {
+                return Err(error(ParseErrorKind::DuplicateTraitValue));
+            }
         }
         self.expect_kind(TokenKind::Colon, ParseErrorKind::ExpectedType)?;
         let ty = self.type_until_kinds_or_text(&[TokenKind::Semicolon], "=")?;
-        if let Ok(Some(projection)) = ty.parse_trait_projection() {
+        if enabled && let Ok(Some(projection)) = ty.parse_trait_projection() {
             self.validate_trait_reference_scope(
                 projection.trait_name,
                 projection.trait_name_span,
@@ -8082,17 +8119,19 @@ impl<'source> Parser<'source> {
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
             None
         };
-        constants[*count] = Some(TraitAssociatedConstant {
-            name: name.text,
-            name_span: name.span,
-            ty,
-            initializer,
-        });
-        *count += 1;
+        if enabled {
+            constants[*count] = Some(TraitAssociatedConstant {
+                name: name.text,
+                name_span: name.span,
+                ty,
+                initializer,
+            });
+            *count += 1;
+        }
         Ok(())
     }
 
-    fn trait_method_attribute(
+    fn trait_item_attribute(
         &mut self,
         name: Token<'source>,
         depth: usize,
@@ -8103,7 +8142,7 @@ impl<'source> Parser<'source> {
             "cfg" => *enabled &= self.cfg_attribute_condition()?,
             "cfg_attr" => {
                 self.conditional_attributes(name, depth, |parser, attribute| {
-                    parser.trait_method_attribute(attribute, depth + 1, enabled, hint)
+                    parser.trait_item_attribute(attribute, depth + 1, enabled, hint)
                 })?;
             }
             _ if self.parse_optimization_hint(name, depth != 0)? => {
@@ -8114,14 +8153,7 @@ impl<'source> Parser<'source> {
         Ok(())
     }
 
-    fn trait_method_item(
-        &mut self,
-        methods: &mut [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS],
-        method_count: &mut usize,
-        constants: &[Option<TraitAssociatedConstant<'source>>],
-        parameters: &[Option<&'source str>],
-        requires_body: bool,
-    ) -> Result<(), ParseError> {
+    fn trait_item_attributes(&mut self) -> Result<(bool, Option<Token<'source>>), ParseError> {
         let mut enabled = true;
         let mut hint = None;
         while self.take_text("#")?.is_some() {
@@ -8130,16 +8162,26 @@ impl<'source> Parser<'source> {
                 ParseErrorKind::ExpectedAttributeDelimiter,
             )?;
             let name = self.identifier()?;
-            self.trait_method_attribute(name, 0, &mut enabled, &mut hint)?;
+            self.trait_item_attribute(name, 0, &mut enabled, &mut hint)?;
             self.expect_kind(
                 TokenKind::CloseBracket,
                 ParseErrorKind::ExpectedAttributeDelimiter,
             )?;
         }
-        let keyword = self.take()?;
-        if !keyword.is_some_and(|token| token.text == "fn") {
-            return Err(self.error(ParseErrorKind::OptimizationHintRequiresMethodBody, hint));
-        }
+        Ok((enabled, hint))
+    }
+
+    fn trait_method_item(
+        &mut self,
+        methods: &mut [Option<TraitMethodSignature<'source>>; MAX_TRAIT_METHODS],
+        method_count: &mut usize,
+        constants: &[Option<TraitAssociatedConstant<'source>>],
+        parameters: &[Option<&'source str>],
+        requires_body: bool,
+        attributes: (bool, Option<Token<'source>>),
+    ) -> Result<(), ParseError> {
+        let (enabled, hint) = attributes;
+        self.take()?;
 
         let method = self.trait_method_signature(parameters)?;
         if !enabled {
@@ -8326,18 +8368,24 @@ impl<'source> Parser<'source> {
             {
                 break self.take()?.unwrap();
             }
-            if self
-                .peek()?
-                .is_some_and(|token| token.text == "fn" || token.kind == TokenKind::Pound)
-            {
+            let attributes = self.trait_item_attributes()?;
+            let (enabled, hint) = attributes;
+            if self.peek()?.is_some_and(|token| token.text == "fn") {
                 self.trait_method_item(
                     &mut methods,
                     &mut method_count,
                     &associated_constants[..associated_constant_count],
                     &generic_parameters[..generic_parameter_count],
                     false,
+                    attributes,
                 )?;
                 continue;
+            }
+            if enabled && let Some(hint) = hint {
+                return Err(self.error(
+                    ParseErrorKind::OptimizationHintRequiresMethodBody,
+                    Some(hint),
+                ));
             }
             if self.take_text("const")?.is_some() {
                 self.trait_constant_item(
@@ -8346,10 +8394,11 @@ impl<'source> Parser<'source> {
                     &methods[..method_count],
                     &generic_parameters[..generic_parameter_count],
                     false,
+                    enabled,
                 )?;
                 continue;
             }
-            if associated_type_count == MAX_TRAIT_ASSOCIATED_TYPES {
+            if enabled && associated_type_count == MAX_TRAIT_ASSOCIATED_TYPES {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyAssociatedTypes, token));
             }
@@ -8395,17 +8444,19 @@ impl<'source> Parser<'source> {
                 None => self.associated_type_receiver_bound()?,
             };
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
-            associated_types[associated_type_count] = Some(TraitAssociatedTypeDeclaration {
-                name: associated.text,
-                span: associated.span,
-                default,
-                receiver_bound,
-                requires_sized: explicit_sized || relaxed_sized.parameters == 0,
-                sized_marker_scopes: relaxed_sized.marker_scopes,
-                named_sized_relaxation: relaxed_sized.named_marker_spans[0],
-                named_sized_requirements,
-            });
-            associated_type_count += 1;
+            if enabled {
+                associated_types[associated_type_count] = Some(TraitAssociatedTypeDeclaration {
+                    name: associated.text,
+                    span: associated.span,
+                    default,
+                    receiver_bound,
+                    requires_sized: explicit_sized || relaxed_sized.parameters == 0,
+                    sized_marker_scopes: relaxed_sized.marker_scopes,
+                    named_sized_relaxation: relaxed_sized.named_marker_spans[0],
+                    named_sized_requirements,
+                });
+                associated_type_count += 1;
+            }
         };
         Ok(TraitDeclaration {
             public,
@@ -8515,18 +8566,24 @@ impl<'source> Parser<'source> {
             {
                 break self.take()?.unwrap();
             }
-            if self
-                .peek()?
-                .is_some_and(|token| token.text == "fn" || token.kind == TokenKind::Pound)
-            {
+            let attributes = self.trait_item_attributes()?;
+            let (enabled, hint) = attributes;
+            if self.peek()?.is_some_and(|token| token.text == "fn") {
                 self.trait_method_item(
                     &mut methods,
                     &mut method_count,
                     &associated_constants[..associated_constant_count],
                     &generic_parameters[..generic_parameter_count],
                     true,
+                    attributes,
                 )?;
                 continue;
+            }
+            if enabled && let Some(hint) = hint {
+                return Err(self.error(
+                    ParseErrorKind::OptimizationHintRequiresMethodBody,
+                    Some(hint),
+                ));
             }
             if self.take_text("const")?.is_some() {
                 self.trait_constant_item(
@@ -8535,10 +8592,11 @@ impl<'source> Parser<'source> {
                     &methods[..method_count],
                     &generic_parameters[..generic_parameter_count],
                     true,
+                    enabled,
                 )?;
                 continue;
             }
-            if associated_type_count == MAX_TRAIT_ASSOCIATED_TYPES {
+            if enabled && associated_type_count == MAX_TRAIT_ASSOCIATED_TYPES {
                 let token = self.peek()?;
                 return Err(self.error(ParseErrorKind::TooManyAssociatedTypes, token));
             }
@@ -8557,7 +8615,8 @@ impl<'source> Parser<'source> {
                 Some(bound) => Some(bound),
                 None => self.associated_type_receiver_bound()?,
             };
-            if generic_parameter_count != 0
+            if enabled
+                && generic_parameter_count != 0
                 && let Ok(Some(projection)) = value.parse_trait_projection()
             {
                 self.validate_trait_reference_scope(
@@ -8567,13 +8626,15 @@ impl<'source> Parser<'source> {
                 )?;
             }
             self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
-            associated_types[associated_type_count] = Some(TraitAssociatedTypeImplementation {
-                name: associated.text,
-                name_span: associated.span,
-                value,
-                receiver_bound,
-            });
-            associated_type_count += 1;
+            if enabled {
+                associated_types[associated_type_count] = Some(TraitAssociatedTypeImplementation {
+                    name: associated.text,
+                    name_span: associated.span,
+                    value,
+                    receiver_bound,
+                });
+                associated_type_count += 1;
+            }
         };
         Ok(TraitImplementation {
             generic_parameters,

@@ -338,10 +338,10 @@ fn print_help() {
         "       mrml compiler mrml-rustc-experimental link-elf INPUT... --entry NAME -o OUTPUT [--release]"
     );
     println!(
-        "       mrml compiler mrml-rustc-experimental compile-elf INPUT --function NAME -o OUTPUT [--release]"
+        "       mrml compiler mrml-rustc-experimental <compile-elf|compile-pe> INPUT --function NAME -o OUTPUT [--target-os linux|windows] [--release]"
     );
     println!(
-        "       mrml compiler mrml-rustc-experimental <compile-elf-object|compile-coff-object> INPUT --function NAME -o OUTPUT [--release]"
+        "       mrml compiler mrml-rustc-experimental <compile-elf-object|compile-coff-object> INPUT --function NAME -o OUTPUT [--target-os linux|windows] [--release]"
     );
     println!(
         "       mrml compiler mrml-rustc-experimental <link-pe INPUT... --entry NAME|compile-pe INPUT --function NAME> -o OUTPUT [--release]"
@@ -1022,6 +1022,7 @@ struct ExperimentalCompileRequest<'a> {
     input: &'a str,
     function: &'a str,
     output: &'a str,
+    target_os: Option<&'a str>,
     release: bool,
 }
 
@@ -1104,21 +1105,26 @@ fn parse_experimental_compile_request<'a>(
             "CompilerOperationInvalid {{ expected: {expected_operation} }}"
         ));
     }
-    let release = args.iter().any(|argument| argument == "--release");
-    if args
-        .iter()
-        .filter(|argument| *argument == "--release")
-        .count()
-        > 1
-    {
-        return Err("InvalidOption { option: --release }".into());
+    let mut release = false;
+    let mut target_os = None;
+    let mut filtered = Vec::with_capacity(5);
+    let mut remaining = args.iter().skip(2).map(String::as_str);
+    while let Some(argument) = remaining.next() {
+        match argument {
+            "--release" if release => return Err("InvalidOption { option: --release }".into()),
+            "--release" => release = true,
+            "--target-os" if target_os.is_some() => {
+                return Err("InvalidOption { option: --target-os }".into());
+            }
+            "--target-os" => {
+                let Some(os @ ("linux" | "windows")) = remaining.next() else {
+                    return Err("target OS must be linux or windows".into());
+                };
+                target_os = Some(os);
+            }
+            _ => filtered.push(argument),
+        }
     }
-    let filtered = args
-        .iter()
-        .skip(2)
-        .filter(|argument| argument.as_str() != "--release")
-        .map(String::as_str)
-        .collect::<Vec<_>>();
     if filtered.len() != 5 || filtered[1] != "--function" || filtered[3] != "-o" {
         return Err("CompilerCompileSyntaxError".into());
     }
@@ -1138,13 +1144,14 @@ fn parse_experimental_compile_request<'a>(
         input,
         function,
         output,
+        target_os,
         release,
     })
 }
 
 fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String> {
     let operation = args.get(1).map(String::as_str);
-    let (release, driver_arguments, failure, format, linker) = match operation {
+    let (release, driver_arguments, failure, format, linker, target_os) = match operation {
         Some(operation @ ("link-elf" | "link-pe")) => {
             let request = parse_experimental_link_request(args, operation)?;
             let (driver_operation, format) = if operation == "link-elf" {
@@ -1166,6 +1173,7 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
                 "CompilerLinkFailed",
                 format,
                 "mrml-rustc",
+                None,
             )
         }
         Some(
@@ -1182,20 +1190,25 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
                 "compile-coff-object" => ("coff", "COFF", "none"),
                 _ => unreachable!("operation is matched above"),
             };
+            let mut arguments = vec![
+                "--emit".to_owned(),
+                emit.to_owned(),
+                "--function".to_owned(),
+                request.function.to_owned(),
+                request.input.to_owned(),
+                "-o".to_owned(),
+                request.output.to_owned(),
+            ];
+            if let Some(os) = request.target_os {
+                arguments.extend(["--target-os".to_owned(), os.to_owned()]);
+            }
             (
                 request.release,
-                vec![
-                    "--emit".to_owned(),
-                    emit.to_owned(),
-                    "--function".to_owned(),
-                    request.function.to_owned(),
-                    request.input.to_owned(),
-                    "-o".to_owned(),
-                    request.output.to_owned(),
-                ],
+                arguments,
                 "CompilerCompileFailed",
                 format,
                 linker,
+                request.target_os,
             )
         }
         _ => {
@@ -1244,8 +1257,9 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
             status.code()
         ));
     }
+    let target = target_os.map_or_else(String::new, |os| format!(" target_os={os}"));
     println!(
-        "mrml compiler: mode=MrmlRustcExperimental operation={} linker={linker} format={format} status=PASS",
+        "mrml compiler: mode=MrmlRustcExperimental operation={} linker={linker} format={format}{target} status=PASS",
         operation.unwrap_or("invalid")
     );
     Ok(())
@@ -6646,6 +6660,8 @@ mod tests {
             "-o",
             "image",
             "--release",
+            "--target-os",
+            "linux",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -6654,6 +6670,7 @@ mod tests {
                 input: "source.rs",
                 function: "start",
                 output: "image",
+                target_os: Some("linux"),
                 release: true,
             }
         );
@@ -6705,6 +6722,7 @@ mod tests {
                 input: "source.rs",
                 function: "start",
                 output: "image.exe",
+                target_os: None,
                 release: false,
             }
         );
@@ -6728,6 +6746,7 @@ mod tests {
                     input: "source.rs",
                     function: "start",
                     output,
+                    target_os: None,
                     release: false,
                 }
             );

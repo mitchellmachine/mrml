@@ -13,7 +13,7 @@ use mrml_rustc::{PeImportTarget, compile_source_function_with_options};
 use mrml_rustc::{
     CodegenOptions, CoffObjectSymbolKind, CoffSectionIdentity, CoffShortImportKind,
     CoffTextComdatSelection, CompileError, CompileErrorKind, ElfSelectedDefinitions,
-    ElfSelectedObject, ElfSelectedRelocations, ElfSelectedSections, LinkDefinition,
+    ElfSelectedObject, ElfSelectedRelocations, ElfSelectedSections, HostedTargetOs, LinkDefinition,
     LinkDefinitionTarget, LinkInput, LinkRelocation, LinkRelocationTarget, MAX_ARCHIVE_MEMBERS,
     MAX_ARCHIVE_SYMBOLS, MAX_LINK_DEFINITIONS, MAX_LINK_FRAGMENTS, MAX_LINK_INPUTS,
     MAX_LINK_RELOCATIONS, MAX_PE_READONLY_RELOCATIONS, MAX_PE_RUNTIME_FUNCTIONS, ObjectFormat,
@@ -337,9 +337,13 @@ fn application_main() -> Result<()> {
             output,
         );
     }
+    let (arguments, target_os) = match &arguments[..] {
+        [arguments @ .., option, os] if option == "--target-os" => (arguments, Some(os.as_str())),
+        arguments => (arguments, None),
+    };
     if arguments.len() < 8 || arguments[1] != "--emit" || arguments[3] != "--function" {
         return Err(anyhow!(
-            "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
+            "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
         ));
     }
     let emit = parse_emit_kind(&arguments[2])?;
@@ -359,19 +363,32 @@ fn application_main() -> Result<()> {
         ),
         _ => {
             return Err(anyhow!(
-                "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
+                "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
             ));
         }
     };
     if mrml_runtime::path_exists(output) {
         return Err(anyhow!("refusing to overwrite compiler output"));
     }
-    let source = mrml_runtime::read_file_text_bounded(input, MAX_SOURCE_BYTES)?;
     let object_format = match emit {
         EmitKind::Object(format) => format,
         EmitKind::Pe => ObjectFormat::Coff,
         EmitKind::ElfExecutable => ObjectFormat::Elf64,
     };
+    let target = match (target_os, object_format) {
+        (None, _) => TargetLayout::X86_64,
+        (Some("windows"), ObjectFormat::Coff) => {
+            TargetLayout::hosted_x86_64(HostedTargetOs::Windows)
+        }
+        (Some("linux"), ObjectFormat::Elf64) => TargetLayout::hosted_x86_64(HostedTargetOs::Linux),
+        (Some("linux" | "windows"), _) => {
+            return Err(anyhow!(
+                "use linux with ELF output or windows with PE/COFF output"
+            ));
+        }
+        (Some(_), _) => return Err(anyhow!("target OS must be linux or windows")),
+    };
+    let source = mrml_runtime::read_file_text_bounded(input, MAX_SOURCE_BYTES)?;
     let (object, symbol) = compile_source_function_with_symbol::<
         MAX_OBJECT_BYTES,
         MAX_CODE_BYTES,
@@ -379,13 +396,7 @@ fn application_main() -> Result<()> {
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(
-        &source,
-        function,
-        object_format,
-        TargetLayout::X86_64,
-        options,
-    )
+    >(&source, function, object_format, target, options)
     .map_err(|error| format_compile_error(input, &source, error))?;
     match emit {
         EmitKind::Object(_) => {

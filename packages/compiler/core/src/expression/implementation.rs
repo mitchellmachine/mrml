@@ -1192,6 +1192,9 @@ pub enum ExpressionErrorKind {
     UnsupportedInlineConstAssignment,
     NestingLimitExceeded,
     InvalidExpressionTree,
+    InvalidConfigurationPredicate,
+    UnsupportedConfigurationPredicate,
+    ConfigurationTargetRequired,
     InvalidLoopBreakTarget,
     InvalidLoopLabel,
     UnknownLoopLabel,
@@ -2359,6 +2362,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     builtin_names: Option<BuiltinNameResolver<'source>>,
     module_scalar_types: Option<ModuleScalarTypeResolver<'source>>,
     value_binding_conflicts: Option<&'source (dyn Fn(&str) -> bool + Sync)>,
+    configuration_target: Option<crate::TargetLayout>,
 }
 
 impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
@@ -2378,7 +2382,13 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             builtin_names: None,
             module_scalar_types: None,
             value_binding_conflicts: None,
+            configuration_target: None,
         }
+    }
+
+    pub(crate) const fn with_configuration_target(mut self, target: crate::TargetLayout) -> Self {
+        self.configuration_target = Some(target);
+        self
     }
 
     pub(crate) fn parse_module_initializer(
@@ -3091,6 +3101,49 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
         }
     }
 
+    fn configuration_macro(
+        &mut self,
+        start: usize,
+        target: crate::TargetLayout,
+    ) -> Result<ExprId, ExpressionError> {
+        self.expect_layout_token("!")?;
+        let closing = self.macro_group_end()?;
+        let source = self
+            .lexer
+            .source_text(Span {
+                start: 0,
+                end: self.source_len,
+            })
+            .ok_or_else(|| self.error(ExpressionErrorKind::InvalidExpressionTree, None))?;
+        let (enabled, close, lexer) = crate::Parser::new(source)
+            .with_target_layout(target)
+            .parse_configuration_expression(self.lexer.clone(), closing)
+            .map_err(|error| ExpressionError {
+                kind: match error.kind {
+                    crate::ParseErrorKind::Lexical(error) => ExpressionErrorKind::Lexical(error),
+                    crate::ParseErrorKind::NestingLimitExceeded => {
+                        ExpressionErrorKind::NestingLimitExceeded
+                    }
+                    crate::ParseErrorKind::UnsupportedConfigurationPredicate => {
+                        ExpressionErrorKind::UnsupportedConfigurationPredicate
+                    }
+                    crate::ParseErrorKind::ConfigurationTargetRequired => {
+                        ExpressionErrorKind::ConfigurationTargetRequired
+                    }
+                    _ => ExpressionErrorKind::InvalidConfigurationPredicate,
+                },
+                span: error.span,
+            })?;
+        self.lexer = lexer;
+        self.push(Expr {
+            kind: ExprKind::Bool(enabled),
+            span: Span {
+                start,
+                end: close.span.end,
+            },
+        })
+    }
+
     fn offset_of(
         &mut self,
         start: usize,
@@ -3604,6 +3657,14 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             Some(token) if token.identifier().is_some() => {
                 let name = token.identifier().unwrap().text;
+                if name == "cfg"
+                    && let Some(target) = self.configuration_target
+                    && self
+                        .peek()?
+                        .is_some_and(|next| next.kind == TokenKind::Bang)
+                {
+                    return self.configuration_macro(token.span.start, target);
+                }
                 if let Some(query) = self.named_layout_query(token.span.start, name)? {
                     return Ok(query);
                 }
