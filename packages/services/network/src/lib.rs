@@ -140,6 +140,56 @@ impl HostedEndpoint {
     }
 }
 
+/// A single hosted request owns its pipe endpoint and deadline across retries.
+/// Attempt numbers are endpoint-local. They never leave this process.
+pub struct HostedRequest {
+    endpoint: HostedEndpoint,
+    deadline: std::time::Instant,
+}
+
+impl HostedRequest {
+    pub fn private(binding: Binding, deadline: std::time::Instant) -> Self {
+        Self {
+            endpoint: HostedEndpoint::private(binding),
+            deadline,
+        }
+    }
+
+    /// Each successful submission owns a new anonymous pipe. A future native
+    /// provider must separately establish a fresh circuit for each submission.
+    pub fn begin(&mut self, buffer: NonZeroU64) -> io::Result<(Operation, PipeWriter)> {
+        if std::time::Instant::now() >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let next = self
+            .endpoint
+            .last_attempt
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| io::Error::other("attempt counter exhausted"))?;
+        self.endpoint.begin(next, next, buffer)
+    }
+
+    /// Fencing and draining stay available after expiry. A still-running read
+    /// retains its buffer until the original worker exits.
+    pub fn fence(&mut self, key: &Operation) -> bool {
+        self.endpoint.fence(key)
+    }
+
+    pub fn poll_retirement(&mut self, key: &Operation) -> Option<Retirement> {
+        self.endpoint.poll_retirement(key)
+    }
+
+    pub fn release(&mut self, ack: &Retirement) -> Option<ReadResult> {
+        let mut result = self.endpoint.release(ack)?;
+        if std::time::Instant::now() >= self.deadline {
+            result.bytes.fill(0);
+            result.outcome = Err(io::ErrorKind::TimedOut.into());
+        }
+        Some(result)
+    }
+}
+
 fn read_buffer(mut reader: PipeReader) -> ReadResult {
     let mut bytes = [0; BUFFER_BYTES];
     let outcome = reader.read_exact(&mut bytes);
@@ -164,6 +214,41 @@ mod tests {
             assert!(Instant::now() < limit, "pipe worker did not finish");
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn retries_share_deadline_and_require_retirement() {
+        let mut request = HostedRequest::private(
+            Binding {
+                provider_generation: id(1),
+                consumer_instance: id(2),
+            },
+            Instant::now() + Duration::from_secs(5),
+        );
+        let (first, writer) = request.begin(id(3)).unwrap();
+        assert!(request.fence(&first));
+        assert!(request.poll_retirement(&first).is_none());
+        assert_eq!(
+            request.begin(id(3)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(writer);
+        let ack = drained(&mut request.endpoint, &first);
+        assert!(request.release(&ack).is_some());
+        let (second, mut writer) = request.begin(id(3)).unwrap();
+        assert_ne!(first.stream, second.stream);
+        assert!(request.release(&ack).is_none());
+        writer.write_all(&[7; BUFFER_BYTES]).unwrap();
+        request.deadline = Instant::now(); // deterministic expiry in the fixture
+        assert!(request.fence(&second));
+        let ack = drained(&mut request.endpoint, &second);
+        let result = request.release(&ack).unwrap();
+        assert_eq!(result.outcome.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(result.bytes, [0; BUFFER_BYTES]);
+        assert_eq!(
+            request.begin(id(3)).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 
     #[test]
