@@ -100,6 +100,13 @@ or sources of training data. Technology serves people and preserves dignity.
   undocumented privileged exceptions and targeted delivery of altered
   updates. This is a design requirement, not a claim that bugs or tampering
   are impossible.
+- **Resist coercion through infrastructure design.** MRML’s update servers
+  must not use account, device, or network identifiers to select what a person
+  receives. Every supported release channel must publish the same signed
+  metadata and reproducible artifacts for everyone on that channel. Clients
+  must reject releases they cannot verify against an independently witnessed
+  public history, even if a distribution server is compromised or pressured to
+  serve a different build.
 - **No owner-hostile DRM:** publisher identity, signatures, licenses, or metadata
   describe policy requests but do not create kernel authority against the owner.
 - **Freedom to understand:** preserve whole-system traceability, readable source,
