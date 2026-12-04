@@ -52,3 +52,7 @@ pub use tests::with_fixture_registration;
 pub use hosted_recovery_probe::broker_fixture::linux::driver::stopped::{
     fixture_config_worker, fixture_journal_worker, fixture_placement_request_worker,
 };
+
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+#[path = "config/relay_fixture/mod.rs"]
+mod relay_fixture;
