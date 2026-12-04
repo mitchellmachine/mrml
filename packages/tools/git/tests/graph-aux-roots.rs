@@ -74,5 +74,53 @@ fn main() {
             ok(graph());
             println!("PASS {format}: missing {label} root refused by both clients");
         }
+        let sibling = root.join(format!("{format} sibling"));
+        let sibling_path = sibling.to_str().unwrap();
+        ok(git(&["worktree", "add", "--detach", sibling_path, &base]));
+        let sibling_git = |args: &[&str]| {
+            let mut command = vec!["-C", sibling_path];
+            command.extend_from_slice(args);
+            git(&command)
+        };
+        ok(sibling_git(&[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "sibling reflog only",
+        ]));
+        let sibling_reflog = ok(sibling_git(&["rev-parse", "HEAD"]));
+        ok(sibling_git(&["reset", "--soft", &base]));
+        ok(sibling_git(&[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "sibling detached tip",
+        ]));
+        let sibling_head = ok(sibling_git(&["rev-parse", "HEAD"]));
+        fs::write(sibling.join("stage"), b"sibling index only\n").unwrap();
+        ok(sibling_git(&["add", "stage"]));
+        let sibling_index = ok(sibling_git(&["rev-parse", ":stage"]));
+        ok(git(&["pack-refs", "--all"]));
+        ok(git(&["fsck", "--full", "--strict"]));
+        ok(graph());
+        for (label, oid) in [
+            ("head", sibling_head),
+            ("reflog", sibling_reflog),
+            ("index", sibling_index),
+        ] {
+            let file = repo.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+            let held = repo.join("held-sibling-object");
+            fs::rename(&file, &held).unwrap();
+            let native_missing = graph();
+            let stock_missing = git(&["fsck", "--full", "--strict"]);
+            let scoped = run(native, &["fsck", "--ref-graph", "--current-worktree"]);
+            fs::rename(&held, &file).unwrap();
+            assert!(!native_missing.status.success() && native_missing.stdout.is_empty());
+            assert!(!stock_missing.status.success());
+            ok(scoped);
+            fs::write(repo.join(format!("oracle-sibling-{label}")), oid).unwrap();
+            ok(graph());
+            println!("PASS {format}: missing sibling {label} refused by both clients");
+        }
     }
 }

@@ -168,4 +168,9 @@ These are sequential observations. Edits reverted between observations, edits af
 
 ## Inspecting the source of a checkpoint
 
-Run `mrml-git -C REPO stash inspect-checkpoint FULL_ID` for a retained dirty host checkpoint. The command checks the exact local retention ref, two-parent checkpoint and saved-index ancestry, and the types and encoding of the two saved root trees. It prints the checkpoint, original base commit, staged tree and working tree IDs. Inspection reads no tracked files and leaves any interrupted operation and locks in place. It does not validate descendant blobs, classify a recovery journal or assess the destination. Native restore remains disabled.
+Run `mrml-git -C REPO stash inspect-checkpoint FULL_ID` for a retained dirty host checkpoint. The command checks the exact local retention ref, two-parent checkpoint and saved-index ancestry, and the types and encoding of both saved trees and their descendants. It prints the checkpoint, original base commit, staged tree and working tree IDs. Inspection reads no tracked files and leaves any interrupted operation and locks in place. It does not classify a recovery journal or assess the destination. Native restore remains disabled.
+
+
+Local `mrml-git fsck --ref-graph` checks canonical byte ordering and unique names
+in reachable trees. A directory sorts as though its name ends in `/`.
+Continue to use stock Git for `git fsck --full --strict`.

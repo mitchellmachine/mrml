@@ -2968,7 +2968,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             if tail.len() == 2 {
                 println!("validated links from shared refs and selected worktree HEAD, index and reflogs");
             } else {
-                println!("validated object links from {count} physical ref roots including HEAD, plus index and reflog entries");
+                println!("validated object links from {count} ref roots including HEAD, plus registered worktree HEADs, indexes and reflogs");
             }
             Ok(())
         }
