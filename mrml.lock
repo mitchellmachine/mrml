@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 313
+compile_edges = 318
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 257
+package_edges = 262
 system_release_edges = 3
 
 [[package]]
@@ -492,6 +492,19 @@ boot_bound = []
 system_release_bound = []
 
 [[package]]
+id = "org.mrml.library.network-lease"
+path = "packages/libraries/network-lease"
+isolation_default = "in-process"
+isolation_minimum = "in-process"
+isolation_maximum = "in-process"
+isolation_supported = ["in-process"]
+compile_dependencies = []
+
+static_runtime = []
+boot_bound = []
+system_release_bound = []
+
+[[package]]
 id = "org.mrml.library.openpgp"
 path = "packages/libraries/openpgp"
 isolation_default = "in-process"
@@ -654,9 +667,9 @@ isolation_default = "in-process"
 isolation_minimum = "in-process"
 isolation_maximum = "in-process"
 isolation_supported = ["in-process"]
-compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.runtime"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.network-lease", "org.mrml.library.runtime"]
 
-static_runtime = ["org.mrml.library.crypto", "org.mrml.library.runtime"]
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.network-lease", "org.mrml.library.runtime"]
 boot_bound = []
 system_release_bound = []
 
@@ -982,6 +995,19 @@ isolation_supported = ["native-service"]
 compile_dependencies = ["org.mrml.interface.storage.block-provider", "org.mrml.interface.storage.filesystem", "org.mrml.library.crypto", "org.mrml.library.model-cpu", "org.mrml.library.storage.fat32", "org.mrml.library.storage.usb", "org.mrml.system.kernel"]
 
 static_runtime = ["org.mrml.library.crypto", "org.mrml.system.kernel"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.service.tor-metadata"
+path = "packages/services/tor-metadata"
+isolation_default = "microvm"
+isolation_minimum = "microvm"
+isolation_maximum = "microvm"
+isolation_supported = ["microvm"]
+compile_dependencies = ["org.mrml.library.network-lease", "org.mrml.library.package-format", "org.mrml.library.runtime", "org.mrml.system.kernel"]
+
+static_runtime = ["org.mrml.library.network-lease", "org.mrml.library.package-format", "org.mrml.library.runtime", "org.mrml.system.kernel"]
 boot_bound = []
 system_release_bound = []
 

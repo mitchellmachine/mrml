@@ -203,13 +203,11 @@ impl TlsRecordStream for TcpStream {
 }
 
 /// Aggregate encrypted I/O budget for one metadata exchange, including handshake.
-#[cfg(feature = "tor_exporter_fixture")]
 struct MetadataStream<S> {
     stream: S,
     remaining: usize,
 }
 
-#[cfg(feature = "tor_exporter_fixture")]
 impl<S: TlsRecordStream> TlsRecordStream for MetadataStream<S> {
     fn read_exact(&mut self, output: &mut [u8]) -> Result<(), TlsError> {
         self.remaining = self
@@ -804,30 +802,49 @@ impl TlsClientStream {
 
 /// Authenticate the fixed update origin over a caller-provided stream with
 /// explicitly supplied DER trust anchors and trusted UTC seconds.
-#[cfg(feature = "tor_exporter_fixture")]
 pub struct MetadataResponse<S>(TlsClientStream<MetadataStream<S>>);
-#[cfg(feature = "tor_exporter_fixture")]
 impl<S: TlsRecordStream> MetadataResponse<S> {
     pub fn read(&mut self, output: &mut [u8]) -> Result<usize, TlsError> {
         self.0.read(output)
     }
 }
+/// Destination policy is provisioned separately from Network stream admission.
+/// There is no policy issuer in this revision.
+pub struct MetadataOriginPolicy<'a> {
+    roots: &'a [&'a [u8]],
+    trusted_seconds: u64,
+}
+
+impl MetadataOriginPolicy<'_> {
+    pub fn request<S: TlsRecordStream, B>(
+        &self,
+        lease: mrml_network_lease::UpdateStreamLease<S, B>,
+    ) -> Result<MetadataResponse<S>, TlsError> {
+        update_request(lease.into_stream(), self.roots, self.trusted_seconds, UpdateObject::Metadata)
+    }
+}
+
+enum UpdateObject {
+    Metadata,
+    #[cfg(feature = "tor_exporter_fixture")]
+    FixturePayload,
+}
+
 #[cfg(feature = "tor_exporter_fixture")]
 pub fn metadata_tls<S: TlsRecordStream>(
     stream: S,
     roots: &[&[u8]],
     now: u64,
 ) -> Result<MetadataResponse<S>, TlsError> {
-    fixture_update_request(stream, roots, now, false)
+    update_request(stream, roots, now, UpdateObject::Metadata)
 }
 
 #[cfg(feature = "tor_exporter_fixture")]
 pub fn fixture_payload_tls<S: TlsRecordStream>(stream:S, roots:&[&[u8]], now:u64) -> Result<MetadataResponse<S>,TlsError> {
-    fixture_update_request(stream, roots, now, true)
+    update_request(stream, roots, now, UpdateObject::FixturePayload)
 }
 
-#[cfg(feature = "tor_exporter_fixture")]
-fn fixture_update_request<S: TlsRecordStream>(stream:S, roots:&[&[u8]], now:u64, payload:bool) -> Result<MetadataResponse<S>,TlsError> {
+fn update_request<S: TlsRecordStream>(stream:S, roots:&[&[u8]], now:u64, object: UpdateObject) -> Result<MetadataResponse<S>,TlsError> {
     if roots.is_empty() {
         return Err(TlsError::Certificate);
     }
@@ -841,7 +858,11 @@ fn fixture_update_request<S: TlsRecordStream>(stream:S, roots:&[&[u8]], now:u64,
         None,
         Some((roots, now)),
     )?;
-    let request:&[u8]=if payload { b"GET /updates/fixtures/org.mrml.zstd/3 HTTP/1.1\r\nHost: mrml.ca\r\nConnection: close\r\n\r\n" } else { b"GET /updates/metadata HTTP/1.1\r\nHost: mrml.ca\r\nConnection: close\r\n\r\n" };
+    let request: &[u8] = match object {
+        UpdateObject::Metadata => b"GET /updates/metadata HTTP/1.1\r\nHost: mrml.ca\r\nConnection: close\r\n\r\n",
+        #[cfg(feature = "tor_exporter_fixture")]
+        UpdateObject::FixturePayload => b"GET /updates/fixtures/org.mrml.zstd/3 HTTP/1.1\r\nHost: mrml.ca\r\nConnection: close\r\n\r\n",
+    };
     tls.write_all(request)?;
     Ok(MetadataResponse(tls))
 }
@@ -1209,5 +1230,52 @@ mod tests {
         let read = tls.read(&mut response).unwrap();
         assert!(read >= 12);
         assert_eq!(&response[..5], b"HTTP/");
+    }
+}
+
+#[cfg(test)]
+mod metadata_contract {
+    extern crate std;
+    use super::*;
+
+    // Exercises the transport underneath the handoff. No admission token is issued.
+    #[test]
+    #[ignore = "requires disposable origin and unrelated CA fixture files"]
+    fn fixed_origin_on_an_established_loopback_stream() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MRML_UPDATE_TLS_FIXTURE").unwrap());
+        let root = std::fs::read(dir.join("root.der")).unwrap();
+        let unrelated = std::fs::read(std::env::var_os("MRML_LOOPBACK_CA_DER").unwrap()).unwrap();
+        for allowed in [true, false] {
+            let config = crate::TlsServerConfig::from_pem(
+                &std::fs::read(dir.join("chain.pem")).unwrap(),
+                &std::fs::read(dir.join("public-test-only.key")).unwrap(),
+            ).unwrap().require_server_name("mrml.ca").unwrap();
+            let listener = mrml_runtime::TcpListener::bind([127, 0, 0, 1], 0).unwrap();
+            let port = listener.local_port().unwrap();
+            let peer = std::thread::spawn(move || {
+                let tls = crate::TlsServerStream::accept(listener.accept().unwrap(), &config);
+                if !allowed {
+                    assert!(tls.is_err());
+                    return;
+                }
+                let mut tls = tls.unwrap();
+                let expected = b"GET /updates/metadata HTTP/1.1\r\nHost: mrml.ca\r\nConnection: close\r\n\r\n";
+                let mut request = [0; 128];
+                let n = tls.read(&mut request).unwrap();
+                assert_eq!(&request[..n], expected);
+                tls.write_all(b"ok").unwrap();
+            });
+            let socket = TcpStream::connect([127, 0, 0, 1], port).unwrap();
+            let anchor = if allowed { &root } else { &unrelated };
+            let result = update_request(socket, &[anchor], 1830297600, UpdateObject::Metadata);
+            if allowed {
+                let mut reply = [0; 2];
+                assert_eq!(result.unwrap().read(&mut reply).unwrap(), 2);
+                assert_eq!(&reply, b"ok");
+            } else {
+                assert!(matches!(result, Err(TlsError::Certificate)));
+            }
+            peer.join().unwrap();
+        }
     }
 }
