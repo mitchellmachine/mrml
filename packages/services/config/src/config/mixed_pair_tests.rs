@@ -1,3 +1,6 @@
+#[cfg(feature = "stopped-replacement-fixture")]
+pub use mixed_images::check_completed_pair_constructor;
+
 mod mixed_images {
     use super::*;
     use mrml_kernel::IsolationApplicationSpec;

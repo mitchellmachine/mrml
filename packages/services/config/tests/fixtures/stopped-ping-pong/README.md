@@ -27,7 +27,11 @@ On the opt-in host fixture, `StoppedCustody::into_plan` takes the owner by value
 
 ### Boundary for native refusal
 
-The native transaction must have a different cleanup contract as soon as a VM or registration exists. The existing `RegisteredStoppedVm::bind` accepts an incomplete `ReservedServiceGuest` and calls `claim_image_pages`. The fixture guard already holds both completed reservations. A native adapter must take the authenticated owner's guard once, preserve the original checked members, and avoid claiming or reserving their pages again. Keep the inspection-only interface free of device handles.
+The Linux KVM constructor `PreparedStoppedWorkloads::with_completed` consumes the checked pair through `PlannedPair::prepare_workloads`. It validates both slot-zero extents before copying either image into page-aligned private backing. The inspection borrows both prepared images. Their pages erase on scope exit while Config still holds the original workload and supervisor reservations. Visitor refusal returns the cleanup-only pair guard. This step makes no VM or memory-slot registration.
+
+The cross-crate host test is `packages/system/vmm/kvm/tests/completed_stopped_workloads.rs`, case `signed_completed_workloads_prepare_and_withdraw_before_device_access`. Build the ordinary Linux KVM release, then compile the Config test library with `--cfg test` and `feature="stopped-replacement-fixture"`. Compile the KVM library and the test against that exact Config library and the same release dependencies. Run the exact case with the two pinned public fixture directories and `RUST_MIN_STACK=67108864`. It prepares both images on acceptance and visitor refusal, compares the charged workload objects and page counts, then checks both ledgers, staging erasure and the absence of a CPU runtime period.
+
+Once a VM or registration exists, withdrawal also requires confirmation from the backend owner.
 
 | Point of refusal | Required disposition at the native owner |
 | --- | --- |
