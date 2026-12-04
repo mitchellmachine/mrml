@@ -2334,6 +2334,29 @@ mod tests {
     }
 
     #[test]
+    fn native_uniform_integer_payloads_have_hosted_layouts() {
+        let source = concat!(
+            "enum Reply { Pending(Word), Complete(u16), Empty } type Word = u16; ",
+            "const W: usize = core::mem::size_of::<Reply>(); ",
+            "const A: usize = core::mem::align_of::<Reply>();",
+        );
+        let module = Parser::new(source).parse_module::<4, 0>().unwrap();
+        let values = analyze_constants::<2, 12, 4, 0>(&module, TargetLayout::X86_64).unwrap();
+        assert_eq!(values.resolve("W"), Some(4));
+        assert_eq!(values.resolve("A"), Some(2));
+
+        for (from, to, token) in [
+            ("Complete(u16)", "Complete(u32)", "u32"),
+            ("type Word = u16", "type Word = bool", "Word"),
+        ] {
+            let invalid = source.replace(from, to);
+            let error = Parser::new(&invalid).parse_module::<4, 0>().unwrap_err();
+            assert_eq!(error.kind, crate::ParseErrorKind::UnsupportedNativeEnumPayload);
+            assert_eq!(&invalid[error.span.start..error.span.end], token);
+        }
+    }
+
+    #[test]
     fn scalar_tuple_payload_enums_use_integer_tags_and_checked_variant_layout() {
         let module = Parser::new(concat!(
             "#[repr(u8)] enum Small { Word(u16), Empty } ",

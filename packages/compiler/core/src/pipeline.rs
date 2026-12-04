@@ -3,7 +3,7 @@ mod closed_record;
 
 use crate::semantics::{evaluate_scalar_const_function, resolve_module_scalar_type_name};
 use crate::{
-    CodegenErrorKind, CodegenOptions, ConstantResolver, ConstantTable, ExternalBoolRecord,
+    CodegenErrorKind, CodegenOptions, ConstantResolver, ConstantTable, ExternalRecord,
     ExternalUnitEnum, Item,
     Module, ObjectError, ObjectFile, ParseErrorKind, Parser, SemanticErrorKind, SourceTraitDeclarationError,
     SourceTraitDeclarationTable, SourceTraitImplementationError, SourceTraitImplementationTable,
@@ -345,13 +345,16 @@ impl CompileError {
                 "expected a local alias, a supported unit enum variant, an explicitly supplied external type, or a supported `core` import"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedExternalRecordDeclaration) => {
-                "expected a standalone public Copy struct with one public bool field and its inherent constants"
+                "expected a standalone public Copy struct with uniform scalar fields or a single public Boolean field with inherent constants"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExternalRecordTargetMismatch) => {
                 "external struct declaration was checked for a different target"
             }
             CompileErrorKind::Parse(ParseErrorKind::TooManyExternalEnumInputs) => {
                 "too many explicitly supplied external enum declarations"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyExternalRecordInputs) => {
+                "too many explicitly supplied external record declarations"
             }
             CompileErrorKind::Parse(ParseErrorKind::DuplicateExternalTypeInput) => {
                 "two external type inputs declare the same crate and type name"
@@ -1218,11 +1221,14 @@ pub fn compile_hosted_source_function_with_enum_import<
 /// Maximum number of independently supplied external enum declarations.
 pub const MAX_HOSTED_EXTERNAL_ENUMS: usize = 8;
 
+/// Maximum number of independently supplied external record declarations.
+pub const MAX_HOSTED_EXTERNAL_RECORDS: usize = 8;
+
 /// Explicit standalone type inputs for hosted source compilation.
 #[derive(Clone, Copy, Default)]
 pub struct HostedTypeImports<'source> {
     pub unit_enums: &'source [ExternalUnitEnum<'source>],
-    pub bool_record: Option<&'source ExternalBoolRecord<'source>>,
+    pub records: &'source [ExternalRecord<'source>],
 }
 
 /// Compiles a hosted source file with scoped external declarations.
@@ -1283,7 +1289,13 @@ fn compile_source_function_with_import_storage<
             span: None,
         });
     }
-    if imports.bool_record.is_some_and(|external| external.target != target) {
+    if imports.records.len() > MAX_HOSTED_EXTERNAL_RECORDS {
+        return Err(CompileError {
+            kind: CompileErrorKind::Parse(ParseErrorKind::TooManyExternalRecordInputs),
+            span: None,
+        });
+    }
+    if imports.records.iter().any(|external| external.target != target) {
         return Err(CompileError {
             kind: CompileErrorKind::Parse(ParseErrorKind::ExternalRecordTargetMismatch),
             span: None,
@@ -1292,7 +1304,12 @@ fn compile_source_function_with_import_storage<
     if enums().enumerate().any(|(index, unit_enum)| {
         let key = (unit_enum.crate_name, unit_enum.declaration.name);
         enums().take(index).any(|earlier| key == (earlier.crate_name, earlier.declaration.name))
-            || imports.bool_record.is_some_and(|record| key == (record.crate_name, record.declaration.name))
+    }) || imports.records.iter().enumerate().any(|(index, record)| {
+        let key = (record.crate_name, record.declaration.name);
+        enums().any(|unit_enum| key == (unit_enum.crate_name, unit_enum.declaration.name))
+            || imports.records[..index].iter().any(|earlier| {
+                key == (earlier.crate_name, earlier.declaration.name)
+            })
     }) {
         return Err(CompileError {
             kind: CompileErrorKind::Parse(ParseErrorKind::DuplicateExternalTypeInput),
@@ -1302,7 +1319,7 @@ fn compile_source_function_with_import_storage<
     let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
     module.external_unit_enum = legacy_enum;
     module.additional_external_enums = imports.unit_enums;
-    module.external_bool_record = imports.bool_record;
+    module.external_records = imports.records;
     if hosted_imports {
         module.enable_hosted_import_storage();
     }
