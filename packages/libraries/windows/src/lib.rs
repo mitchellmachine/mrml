@@ -665,6 +665,7 @@ pub fn fill_random(mut output: &mut [u8]) -> bool {
 #[cfg(windows)]
 #[link(name = "ws2_32")]
 unsafe extern "system" {
+    fn WSAGetLastError() -> i32;
     fn WSAStartup(version: u16, data: *mut WsaData) -> i32;
     fn socket(domain: i32, kind: i32, protocol: i32) -> usize;
     fn bind(socket: usize, address: *const SockAddr, length: i32) -> i32;
@@ -1153,17 +1154,23 @@ impl NativeTcpStream {
     }
 
     pub fn read(&mut self, buffer: &mut [u8]) -> Option<usize> {
-        let amount = unsafe {
-            recv(
-                self.0,
-                buffer.as_mut_ptr().cast(),
-                buffer.len().min(i32::MAX as usize) as i32,
-                0,
-            )
-        };
-        (amount >= 0).then_some(amount as usize)
+        self.read_classified(buffer).ok()
     }
 
+    /// Performs one synchronous receive. For a nonempty buffer, zero means EOF.
+    pub fn read_classified(&mut self, buffer: &mut [u8]) -> Result<usize, TcpReceiveError> {
+        // SAFETY: self owns the socket and the exclusive slice covers the capped
+        // length for this synchronous call. Capture the calling thread's Winsock
+        // error immediately on failure, before any other platform operation.
+        unsafe {
+            let count = recv(self.0, buffer.as_mut_ptr().cast(), buffer.len().min(i32::MAX as usize) as i32, 0);
+            if count < 0 {
+                Err(TcpReceiveError::from_code(WSAGetLastError()))
+            } else {
+                Ok(count as usize)
+            }
+        }
+    }
     pub fn write(&mut self, buffer: &[u8]) -> Option<usize> {
         let amount = unsafe {
             send(
@@ -2719,5 +2726,65 @@ mod tests {
         assert!(unsafe { super::unmap_file(mapping, 14) });
         drop(file);
         assert!(super::delete_file_wide(path));
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpReceiveError {
+    WouldBlock,
+    ConnectionReset,
+    TimedOut,
+    Other(i32),
+}
+
+#[cfg(windows)]
+impl TcpReceiveError {
+    fn from_code(code: i32) -> Self {
+        match code {
+            10035 => Self::WouldBlock,
+            10054 => Self::ConnectionReset,
+            10060 => Self::TimedOut,
+            other => Self::Other(other),
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod receive_tests {
+    use super::*;
+
+    #[test]
+    fn classify_winsock_receive_errors() {
+        assert_eq!(TcpReceiveError::from_code(10035), TcpReceiveError::WouldBlock);
+        assert_eq!(TcpReceiveError::from_code(10054), TcpReceiveError::ConnectionReset);
+        assert_eq!(TcpReceiveError::from_code(10060), TcpReceiveError::TimedOut);
+        assert_eq!(TcpReceiveError::from_code(10053), TcpReceiveError::Other(10053));
+    }
+
+    #[test]
+    #[ignore = "explicit one-shot loopback diagnostic"]
+    fn idle_receive_then_independent_orderly_eof() {
+        extern crate std;
+        let listener = NativeTcpListener::bind([127, 0, 0, 1], 0).unwrap();
+        let connect = || NativeTcpStream::connect([127, 0, 0, 1], listener.local_port().unwrap()).unwrap();
+        let mut idle = connect();
+        let peer = listener.accept().unwrap();
+        assert!(idle.set_timeout_millis(true, 50));
+        let start = std::time::Instant::now();
+        let observed = idle.read_classified(&mut [0]);
+        std::println!("idle peer held open, budget 50ms, elapsed {:?}, recv {:?}", start.elapsed(), observed);
+        drop(idle);
+        drop(peer);
+        assert_eq!(observed, Err(TcpReceiveError::TimedOut));
+        let mut reader = connect();
+        let mut writer = listener.accept().unwrap();
+        assert!(reader.set_timeout_millis(true, 1000));
+        assert_eq!(writer.write(b"x"), Some(1));
+        drop(writer);
+        let mut byte = [0];
+        assert_eq!(reader.read_classified(&mut byte), Ok(1));
+        assert_eq!(&byte, b"x");
+        assert_eq!(reader.read_classified(&mut byte), Ok(0));
     }
 }
