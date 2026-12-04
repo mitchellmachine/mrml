@@ -6948,5 +6948,31 @@ mod tests {
 
 // Pending the native source-custody handoff. Only the frontend test target
 // has an issuer or an external action resolver.
+// Preparation only. Authentication and action admission belong to the caller.
+// Keep ownership across the seal query and positional comparison.
+#[cfg(all(target_os = "linux", not(mrml_stage_zero)))]
+#[allow(dead_code)] // Awaiting the authenticated release selection caller.
+fn prepare_immutable_source(file: std::fs::File, expected: &[u8]) -> Option<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::fs::FileExt};
+    if !mrml_linux::has_immutable_file_seals(file.as_raw_fd()) {
+        return None;
+    }
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+        return None;
+    }
+    let mut offset = 0;
+    let mut buffer = [0; 4096];
+    for chunk in expected.chunks(buffer.len()) {
+        let slice = &mut buffer[..chunk.len()];
+        file.read_exact_at(slice, offset).ok()?;
+        if slice != chunk {
+            return None;
+        }
+        offset += chunk.len() as u64;
+    }
+    Some(file)
+}
+
 #[cfg(test)]
 mod external_library;

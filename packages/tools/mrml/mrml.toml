@@ -44,6 +44,13 @@ package = "org.mrml.library.http"
 scope = "compile"
 targets = ["WINDOWS", "LINUX"]
 
+[[dependency]]
+alias = "mrml_linux"
+compile_name = "mrml-linux"
+package = "org.mrml.library.linux"
+scope = "compile"
+targets = ["LINUX"]
+
 [[binary]]
 crate_name = "mrml"
 output = "mrml"
