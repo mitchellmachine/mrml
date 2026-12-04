@@ -438,3 +438,21 @@ mod tests {
         );
     }
 }
+
+// Local fixture profile: full-width RSA-2048 and public exponent 65537.
+#[cfg(any(test, feature = "tor_directory_fixture"))]
+pub fn verify_directory_sha256(modulus: &[u8], signed_bytes: &[u8], signature: &[u8]) -> bool {
+    let mut recovered = [0u8; 256];
+    if modulus.len() != recovered.len()
+        || modulus[0] & 0x80 == 0
+        || modular_power(modulus, &[1, 0, 1], signature, &mut recovered).is_err()
+    {
+        return false;
+    }
+    let mut expected = [0xff; 256];
+    expected[..2].copy_from_slice(&[0, 1]);
+    let separator = expected.len() - 33;
+    expected[separator] = 0;
+    expected[separator + 1..].copy_from_slice(&Sha256::digest(signed_bytes));
+    recovered == expected
+}

@@ -27,6 +27,9 @@ name = "default"
 [[feature]]
 name = "runtime"
 
+[[feature]]
+name = "tor_directory_fixture"
+
 [[artifact]]
 kind = "lib"
 name = "mrml_crypto"
@@ -55,6 +58,12 @@ targets = ["MRML_NATIVE"]
 features = [""]
 name = "core"
 targets = ["MRML_NATIVE", "UEFI", "WINDOWS", "LINUX"]
+
+[[feature_profile]]
+name = "directoryfixture"
+features = ["runtime", "tor_directory_fixture"]
+targets = ["WINDOWS", "LINUX"]
+direct_test_consumer = "org.mrml.test.tor-protocol"
 
 [[projected_build]]
 targets = ["UEFI"]
