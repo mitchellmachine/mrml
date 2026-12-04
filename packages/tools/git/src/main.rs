@@ -1921,11 +1921,90 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(windows)]
+        "diff"
+            if (tail.len() == 1 && tail[0] == "--cached")
+                || matches!(tail, [flag, separator, ..]
+                    if (flag == "--cached" || flag == "--staged") && separator == "--") =>
+        {
+            let paths = tail.get(2..).unwrap_or(&[]);
+            let detail = Repository::staged_diff_detail_at(repository.unwrap_or("."), paths)
+                .map_err(|error| anyhow!("{}", error))?;
+            mrml_runtime::write_stdout(format_args!("{detail}"))
+                .map_err(|_| anyhow!("diff output failed"))
+        }
+        "diff"
+            if tail.first().is_some_and(|arg| {
+                arg == "--stat"
+                    || arg == "--cached"
+                    || (arg == "--staged" && tail.get(1).is_some_and(|next| next == "--stat"))
+            }) =>
+        {
+            let (staged, rest) = match tail {
+                [flag, stat, rest @ ..]
+                    if (flag == "--cached" || flag == "--staged") && stat == "--stat" =>
+                {
+                    (true, rest)
+                }
+                [stat, flag, rest @ ..]
+                    if stat == "--stat" && (flag == "--cached" || flag == "--staged") =>
+                {
+                    (true, rest)
+                }
+                [stat, rest @ ..] if stat == "--stat" => (false, rest),
+                _ => return Err(anyhow!("expected diff --stat or diff --cached --stat")),
+            };
+            let paths = match rest {
+                [] => &[][..],
+                [separator, paths @ ..] if separator == "--" => paths,
+                _ => return Err(anyhow!("expected -- followed by literal relative paths")),
+            };
+            let start = repository.unwrap_or(".");
+            let stat = if staged {
+                Repository::staged_diff_stat_at(start, paths)
+            } else {
+                Repository::worktree_diff_stat_at(start, paths)
+            }
+            .map_err(|error| anyhow!("{}", error))?;
+            mrml_runtime::write_stdout(format_args!("{stat}"))
+                .map_err(|_| anyhow!("diff --stat output failed"))?;
+            Ok(())
+        }
         "diff" => {
+            let start = repository.unwrap_or(".");
+            #[cfg(windows)]
+            {
+                let selection = match tail {
+                    [separator, paths @ ..] if separator == "--" => Some((false, paths)),
+                    [revision, separator, paths @ ..] if revision == "HEAD" && separator == "--" => {
+                        Some((true, paths))
+                    }
+                    _ => None,
+                };
+                if let Some((against_head, paths)) = selection {
+                    let detail = Repository::linked_worktree_diff_at(start, paths, against_head)
+                        .map_err(|error| anyhow!("{}", error))?;
+                    return mrml_runtime::write_stdout(format_args!("{detail}"))
+                        .map_err(|_| anyhow!("diff output failed"));
+                }
+            }
             let staged = tail.first().is_some_and(|argument| argument == "--staged");
             let paths = if staged { &tail[1..] } else { tail };
             checked_positionals(paths)?;
-            let diffs = native_repository(repository)?
+            let repo = match Repository::discover(start) {
+                Ok(repo) => repo,
+                #[cfg(windows)]
+                Err(mrml_git::RepositoryError::UnsupportedLayout)
+                    if tail.is_empty() || (tail.len() == 1 && tail[0] == "HEAD") =>
+                {
+                    let detail = Repository::linked_worktree_diff_at(start, &[], !tail.is_empty())
+                        .map_err(|error| anyhow!("{}", error))?;
+                    return mrml_runtime::write_stdout(format_args!("{detail}"))
+                        .map_err(|_| anyhow!("diff output failed"));
+                }
+                Err(error) => return Err(anyhow!("{}", error)),
+            };
+            let diffs = repo
                 .diff(staged, paths)
                 .map_err(|error| anyhow!("{}", error))?;
             for diff in diffs {

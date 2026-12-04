@@ -174,3 +174,54 @@ Run `mrml-git -C REPO stash inspect-checkpoint FULL_ID` for a retained dirty hos
 Local `mrml-git fsck --ref-graph` checks canonical byte ordering and unique names
 in reachable trees. A directory sorts as though its name ends in `/`.
 Continue to use stock Git for `git fsck --full --strict`.
+
+## Worktree diff summary
+
+Run `mrml-git diff --stat` for the index-to-working-tree summary, or append
+`--` and one or more literal relative file or directory paths. Path selections
+are relative to the working directory, including in a registered linked
+checkout. The summary covers regular tracked files, deletions and binary byte
+counts. Untracked and staged-only changes are outside this projection.
+
+The bounded profile uses ordinary path names, supports MRML's root text/EOL
+rules and rejects unsupported index entries, attributes, configuration,
+pathspecs and output that would require graph scaling. A refusal prints no
+summary. Run the standalone Rust `worktree-diff-stat.rs` fixture with absolute
+paths to stock Git, the native release executable and a new scratch directory.
+The fixture invokes stock Git as an oracle and leaves the native process PATH
+empty.
+
+For the staged summary from the recovery guide, use `mrml-git diff --cached
+--stat` or `mrml-git diff --staged --stat`, optionally followed by `--` and
+literal relative paths. The comparison uses the checkout's HEAD tree and its
+private index, including detached HEAD and an empty base for an unborn branch.
+It uses stored blob bytes for the statistics. The bounded profile refuses
+revision arguments and selections containing both additions and deletions,
+which can require rename detection. Run the Rust fixture with a fourth
+argument of `--cached` for the staged comparison cases.
+
+On native Windows, the host can also run its literal `git diff` detail
+command in a registered linked checkout. It uses that checkout's private
+index and emits the existing MRML display format, with bounded output and
+the same file and attribute checks as the summary. Run the Rust fixture with
+`--linked-detail` for the focused stock Git comparison.
+
+On native Windows, `mrml-git diff --cached` displays staged changes against
+the selected checkout's own HEAD. It reads that checkout's private index
+and compares stored blob contents, so unstaged edits to a staged file are
+outside the result. Detail refuses mode changes and selections containing
+both additions and deletions. Pass
+`--cached-detail` to the Rust fixture to verify linked checkout behavior.
+
+In a registered linked checkout on native Windows, `mrml-git diff HEAD`
+compares the tracked working copy against that checkout's own HEAD. The
+private index identifies tracked paths and the working copy supplies their
+current contents. The bounded display refuses unsupported modes and mixed
+additions and deletions that can require rename detection. Pass
+`--head-detail` to the Rust fixture for the stock Git comparison.
+
+For these linked detail commands, append `--` and literal relative file
+or directory paths. Quote paths containing spaces. The staged form also
+accepts `diff --staged -- PATH`. Pathspec magic, globs, and paths outside
+the worktree are refused. Pass `--path-detail` to the Rust fixture for the
+Windows path selection comparison.

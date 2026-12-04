@@ -181,11 +181,17 @@ impl Tool for GitDiffTool {
             .current_dir(workspace_root)
             .output()?;
 
+        if !output.status.success() {
+            return Err(anyhow!("git diff --stat failed"));
+        }
         let stat = Text::from_utf8_lossy(&output.stdout);
         let detail_output = Command::new("git")
             .args(["diff"])
             .current_dir(workspace_root)
             .output()?;
+        if !detail_output.status.success() {
+            return Err(anyhow!("git diff failed"));
+        }
         let detail = Text::from_utf8_lossy(&detail_output.stdout);
 
         if stat.trim().is_empty() && detail.trim().is_empty() {
@@ -203,6 +209,25 @@ impl Tool for GitDiffTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_diff_refuses_to_report_clean_when_git_failed() {
+        use mrml_runtime::{
+            create_new_directory, join_path, process_id, remove_dir_all, temporary_directory,
+            write_file,
+        };
+
+        let root = join_path(
+            &temporary_directory(),
+            &format!("mrml-host-diff-failure-{}", process_id()),
+        );
+        create_new_directory(&root).unwrap();
+        write_file(&join_path(&root, ".git"), b"gitdir: absent\n").unwrap();
+
+        let result = crate::block_on(GitDiffTool.execute(&root, json!({})));
+        remove_dir_all(&root).unwrap();
+        assert_eq!(format!("{}", result.unwrap_err()), "git diff --stat failed");
+    }
 
     #[test]
     fn git_diff_runs_through_native_process_capture() {

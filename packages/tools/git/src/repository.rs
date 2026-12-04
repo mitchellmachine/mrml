@@ -1,3 +1,5 @@
+#[path = "diff_stat.rs"]
+mod diff_stat;
 #[path = "release_porcelain.rs"]
 mod release_porcelain;
 #[path = "review_tar.rs"]
@@ -333,6 +335,7 @@ impl Repository {
         if path_exists(&git_dir) {
             return Err(RepositoryError::AlreadyExists);
         }
+        create_dir_all(&join_path(&git_dir, "info"))?;
         create_dir_all(&join_path(&git_dir, "objects/info"))?;
         create_dir_all(&join_path(&git_dir, "objects/pack"))?;
         create_dir_all(&join_path(&git_dir, "refs/heads"))?;
@@ -1649,6 +1652,13 @@ impl Repository {
             return Ok(Vector::new());
         }
         let text = read_file_text_bounded(&path, MAX_PACKED_REFS_BYTES)?;
+        self.parse_packed_reference_records(&text)
+    }
+
+    fn parse_packed_reference_records(
+        &self,
+        text: &str,
+    ) -> Result<Vector<(Text, ObjectId, Option<ObjectId>)>, RepositoryError> {
         let mut output: Vector<(Text, ObjectId, Option<ObjectId>)> = Vector::new();
         let mut can_peel = false;
         for line in text.lines() {
