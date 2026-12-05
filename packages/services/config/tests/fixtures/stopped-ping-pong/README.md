@@ -42,3 +42,34 @@ Once a VM or registration exists, withdrawal also requires confirmation from the
 | Both VM lifetimes have ended and erasure is confirmed | Release both charges and retire the operation. An earlier failure remains a failure. |
 
 The next native test requires a protected owner call **after** successful current-activation authentication and worker retirement, **before** deliberate stale-volume restore, plus exclusive stopped VM owners which accept the completed phases. Once those interfaces exist, select one construct-and-withdraw case. It should observe VM/vCPU creation, five matching slots in each VM, disjoint actual backing and developer-fixture charges, confirmed bilateral teardown, and zero vCPU run attempts. A hosted plan, spent request, or successful stale-volume refusal cannot establish that result.
+
+### Inputs for resident control and rollback accounting
+
+The host layout test packs one endpoint and one queue role beside the
+fixture-shaped runtime with their actual Rust alignments. This fits in the
+seven-page runtime span in the tested build. Queue role structs hold
+identity and sequence state separately from the shared physical queue
+frame. Charge that frame once while both VM aliases are held. The ordinary
+component boot path accounts `AccountedTaskRuntime<3, 9>` and
+`AccountedServiceSupervisor<3>` as separate memory objects. Its runtime
+alone uses ten pages in the tested layout.
+
+For an installed placement, the owner must supply the admitted build's
+runtime and supervisor types and capacities, each resident object's size,
+alignment, VM-local range, permissions, and charge identity. Packing
+requires verified placement in the same owner-owned private extent. The
+queue input must bind both role objects, each exact mapping generation and
+the shared frame's single charge. Neither the host layout nor the
+descriptor-only PE identifies where the installed dispatcher or queue
+control would reside.
+
+`PreparedWorkloadSlots::from_recovered` copies each staged image and retains
+the Config owner. The slot transaction retains both VM descriptors, both
+copied allocations and that owner across install and withdrawal. Attempted
+slots remain pending until positive detach, including after a failed install.
+On confirmed withdrawal the VM descriptors and copied allocations drop before
+the Config owner. Uncertain detach retains that whole group for cleanup or
+quarantine. Account the original staging charge and registered copy together
+from copy completion through that boundary. A future earlier release needs
+an explicit owner operation that proves the staging borrow has ended,
+erasure completed and the staging charge was returned.
