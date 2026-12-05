@@ -147,6 +147,57 @@ pub struct Repository {
     retained_git: Option<RetainedGitDirectory>,
 }
 
+/// Read-only access to the state used by local commit verification.
+pub struct LocalCommitVerification<'a> {
+    repository: &'a Repository,
+}
+
+impl LocalCommitVerification<'_> {
+    pub fn worktree(&self) -> &str {
+        &self.repository.worktree
+    }
+
+    pub fn config_value(&self, section: &str, key: &str) -> Result<Option<Text>, RepositoryError> {
+        self.repository.config_value(section, key)
+    }
+
+    pub fn is_shallow(&self) -> Result<bool, RepositoryError> {
+        self.repository.is_shallow()
+    }
+
+
+    pub fn reachable_commits(&self, start: ObjectId) -> Result<Vector<ObjectId>, RepositoryError> {
+        self.repository.reachable_commits(start)
+    }
+
+    pub fn log_commit_order(&self, start: ObjectId) -> Result<Vector<ObjectId>, RepositoryError> {
+        self.repository.log_commit_order(start)
+    }
+
+    pub fn read_object(&self, id: ObjectId) -> Result<Object, RepositoryError> {
+        self.repository.read_object(id)
+    }
+
+    pub fn verify_commit_signature_with(
+        &self,
+        id: ObjectId,
+        format: GitSignatureFormat,
+        verifier: impl FnOnce(&[u8], &str) -> Result<(), RepositoryError>,
+    ) -> Result<(), RepositoryError> {
+        self.repository.verify_commit_signature_with(id, format, verifier)
+    }
+
+    pub fn verify_dual_commit(
+        &self,
+        id: ObjectId,
+        ssh: &mrml_ssh::AllowedSigningKey,
+        pq: &[u8; mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES],
+    ) -> Result<(), RepositoryError> {
+        self.repository.verify_dual_commit(id, ssh, pq)
+    }
+}
+
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeChangeKind {
     Modified,
@@ -260,6 +311,23 @@ impl Repository {
 
     pub fn discover(start: &str) -> Result<Self, RepositoryError> {
         Self::discover_layout(start, false)
+    }
+
+    pub fn commit_verification(&self) -> LocalCommitVerification<'_> {
+        LocalCommitVerification { repository: self }
+    }
+
+
+    /// Resolve a revision for a local read-only verification operation. Linked
+    /// checkouts use their own HEAD and the registered common object store.
+    pub fn verify_selected_history_at<T, E>(
+        start: &str,
+        revision: &str,
+        verify: impl FnOnce(&LocalCommitVerification<'_>, ObjectId) -> Result<T, E>,
+    ) -> Result<Result<T, E>, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let id = repo.resolve_revision(revision)?;
+        Ok(verify(&repo.commit_verification(), id))
     }
 
     pub fn status_snapshot(start: &str) -> Result<StatusSnapshot, RepositoryError> {
@@ -1576,6 +1644,18 @@ impl Repository {
         }
         self.validate_commit_tips(&tips)?;
         Ok(tips.len())
+    }
+
+    /// Inspect an object's type without allowing linked-worktree mutation.
+    pub fn object_kind_at(start: &str, revision: &str) -> Result<ObjectKind, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let id = if repo.linked_admin.is_some() {
+            ObjectId::parse_for(repo.object_format, revision)
+                .ok_or(RepositoryError::InvalidReference)?
+        } else {
+            repo.resolve_revision(revision)?
+        };
+        Ok(repo.read_object(id)?.kind)
     }
 
     pub fn resolve_revision(&self, revision: &str) -> Result<ObjectId, RepositoryError> {

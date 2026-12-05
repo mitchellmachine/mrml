@@ -29,6 +29,15 @@ independently trusted channel. The second file holds exactly 1952 raw bytes.
 A successful result requires both signatures. Failure to obtain or verify
 the note is an error. Local verification does not establish GitHub badge state.
 
+On a registered Windows or Linux linked worktree, local `verify-dual`,
+`verify-commit`, and the verification guide’s SSH log projection resolve
+`HEAD` from that checkout and read shared Git objects and refs. Use
+independently trusted key files. The configured relative allowed-signers
+path for `verify-commit` is resolved from the selected worktree root.
+`verify-dual --all` requires complete history. Public mirror verification
+still requires an authorized fresh Tor stream for each connection.
+
+
 ## Runnable Windows fixture broker
 
 Build the Git package for Windows and run
