@@ -1,0 +1,34 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.test.network-updater-lease"
+kind = "test"
+name = "mrml-network-updater-lease"
+profile = "test"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_network_updater_lease"
+
+[rust]
+crate_name = "mrml_network_updater_lease"
+crate_type = "lib"
+source = "packages/tests/network-updater-lease/src/lib.rs"
+
+[[dependency]]
+alias = "mrml_network_lease"
+compile_name = "mrml-network-lease"
+package = "org.mrml.library.network-lease"
+scope = "compile"
+test_only = true

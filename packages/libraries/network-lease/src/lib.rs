@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 //! Ownership contract for a single Network-admitted updater stream.
-//! Issuance requires a future Network provider that fences I/O and drains retirement.
+//! Network retains the stream selection until fenced I/O has drained.
+pub mod guest;
+
 use core::num::NonZeroU64;
 
 /// Local provider labels. Only the provider can attest to their association
