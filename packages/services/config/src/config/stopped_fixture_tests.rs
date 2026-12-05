@@ -499,7 +499,8 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
         let mut workload = MemoryPoolTable::<1, 4, 1>::new(101).unwrap();
         let wp = workload.create_root(12, 1, 0, rights, &mut wcaps).unwrap();
         let mut ecaps = CapabilitySpace::<5>::new();
-        let mut entries = MemoryPoolTable::<1, 3, 1>::new(102).unwrap();
+        const PRIVATE_LEDGER: u16 = 102;
+        let mut entries = MemoryPoolTable::<1, 3, 1>::new(PRIVATE_LEDGER).unwrap();
         let ep = entries.create_root(206, 1, 0, rights, &mut ecaps).unwrap();
         let mut ccaps = CapabilitySpace::<1>::new();
         let mut cpu = CpuBudgetTable::<1, 2>::new(103).unwrap();
@@ -518,6 +519,8 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
         enum Attempt { BusyCpu, ShortSupervisor, ShortWorkload, CaptureGeneration, Complete }
         let attempts: &[Attempt] = if check_rollback {
             &[Attempt::BusyCpu, Attempt::ShortSupervisor, Attempt::ShortWorkload, Attempt::CaptureGeneration, Attempt::Complete]
+        } else if matches!(exchange, Some(ParentPlacement::InspectQueueAliases)) {
+            &[Attempt::CaptureGeneration, Attempt::Complete]
         } else {
             &[Attempt::Complete]
         };
@@ -597,6 +600,9 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
                                         assert_eq!(ping.queue(), pong.queue());
                                         assert_ne!(ping.reservation, pong.reservation);
                                         assert_ne!(ping.root, pong.root);
+                                        crate::stopped_fixture::stopped_inventory::compare_fixture_inventory(
+                                            selected, [a, b], retired.unwrap().0, PRIVATE_LEDGER, charges, &[ping, pong],
+                                        );
                                     },
                                 );
                             }
