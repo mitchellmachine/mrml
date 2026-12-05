@@ -772,3 +772,7 @@ pub(crate) mod host_journal;
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 #[path = "stopped_budget_tests.rs"]
 mod stopped_budget_tests;
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+#[path = "stopped_inventory.rs"]
+pub(crate) mod stopped_inventory;

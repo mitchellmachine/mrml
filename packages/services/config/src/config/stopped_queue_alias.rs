@@ -8,6 +8,8 @@ use mrml_kernel::{
     reserve_microvm_peer_page_projection,
 };
 
+pub(crate) const FIXTURE_QUEUE_LEDGER: u16 = 0x914;
+
 struct Member<'a, C> {
     image: BlockedImage<'a, C>,
     target: ObjectId,
@@ -38,6 +40,10 @@ pub(crate) struct InstalledAlias<'a> {
 }
 
 impl InstalledAlias<'_> {
+    pub(crate) fn projection(&self) -> &MicrovmPeerPageProjection {
+        self.projection
+    }
+
     pub(crate) fn queue(&self) -> mrml_kernel::MicrovmPeerPageIdentity {
         self.projection.identity()
     }
@@ -70,7 +76,7 @@ impl<'a, C: StoppedCustody> Installer<'a, C> {
             )
             .unwrap()
         });
-        let mut ledger = MemoryPoolTable::new(0x914).unwrap();
+        let mut ledger = MemoryPoolTable::new(FIXTURE_QUEUE_LEDGER).unwrap();
         let (pool, quota) = ledger
             .create_root(
                 1,
