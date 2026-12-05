@@ -1020,8 +1020,12 @@ fn dns_matches(pattern: &[u8], hostname: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn fixture_certificate_valid_at(not_before: u64, not_after: u64) -> Certificate<'static> {
+        Certificate { not_before, not_after, ..certificate_with_extensions(&[]) }
+    }
 
     fn certificate_with_extensions(extensions: &[u8]) -> Certificate<'_> {
         Certificate {
