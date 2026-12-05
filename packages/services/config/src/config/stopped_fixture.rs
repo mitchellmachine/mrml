@@ -768,3 +768,7 @@ impl<'a, const G: usize, const S: usize, const A: usize, const K: usize>
 #[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
 #[path = "stopped_fixture_host_journal.rs"]
 pub(crate) mod host_journal;
+
+#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+#[path = "stopped_budget_tests.rs"]
+mod stopped_budget_tests;
