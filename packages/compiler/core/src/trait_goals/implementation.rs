@@ -1913,6 +1913,7 @@ impl<'source> SourceTraitImplementationTable<'source> {
                 | Item::UseAlias(_)
                 | Item::Struct(_)
                 | Item::Enum(_)
+                | Item::ForeignCFunction(_)
                 | Item::InherentRecordImpl(_) => {}
             }
         }
