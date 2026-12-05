@@ -1,6 +1,9 @@
 #[path = "checkpoint_plan.rs"]
 mod checkpoint_plan;
 pub use checkpoint_plan::{CheckpointPlan, PlannedCheckpointObject};
+#[path = "local_clone_plan.rs"]
+mod local_clone_plan;
+pub use local_clone_plan::LocalClonePlan;
 #[path = "diff_stat.rs"]
 mod diff_stat;
 #[path = "release_porcelain.rs"]
