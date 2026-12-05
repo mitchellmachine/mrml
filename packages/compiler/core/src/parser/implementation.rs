@@ -247,6 +247,7 @@ pub enum FunctionAbi {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Function<'source, const MAX_PARAMETERS: usize> {
     pub public: bool,
+    generic_parameters: &'source str,
     pub constant: bool,
     pub unsafe_function: bool,
     pub abi: FunctionAbi,
@@ -276,6 +277,29 @@ impl<'source, const MAX_PARAMETERS: usize> Function<'source, MAX_PARAMETERS> {
 
     pub fn parameters(&self) -> &[Option<Parameter<'source>>] {
         &self.parameters[..self.parameter_count]
+    }
+
+    pub const fn is_generic(&self) -> bool {
+        !self.generic_parameters.is_empty()
+    }
+
+    pub(crate) fn const_integer_parameter(&self) -> Option<(&'source str, crate::IntegerType)> {
+        let mut tokens = Lexer::new(self.generic_parameters);
+        if tokens.next_token().ok()??.text != "const" {
+            return None;
+        }
+        let name = tokens.next_token().ok()??.value_identifier()?.text;
+        if tokens.next_token().ok()??.kind != TokenKind::Colon {
+            return None;
+        }
+        let ty = crate::IntegerType::from_name(tokens.next_token().ok()??.text)?;
+        match tokens.next_token().ok()? {
+            None => Some((name, ty)),
+            Some(comma) if comma.kind == TokenKind::Comma && tokens.next_token().ok()?.is_none() => {
+                Some((name, ty))
+            }
+            _ => None,
+        }
     }
 
     pub const fn parameter_count(&self) -> usize {
@@ -1048,7 +1072,9 @@ impl<'source, const MAX_LOCALS: usize> FunctionBody<'source, MAX_LOCALS> {
     pub fn parse_tail<const MAX_NODES: usize>(
         &self,
     ) -> Result<ExpressionTree<'source, MAX_NODES>, ExpressionError> {
-        ExpressionParser::new(self.tail_expression).parse()
+        ExpressionParser::new(self.tail_expression)
+            .with_local_const_generic_calls()
+            .parse()
     }
 }
 
@@ -1585,6 +1611,7 @@ enum ExternalUse {
     Assertion { relative_root: Option<Span> },
     UnitEnum { declaration: usize, relative_root: Option<Span> },
     Record { declaration: usize, relative_root: Option<Span> },
+    Constant { declaration: u8, relative_root: Option<Span> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2680,12 +2707,12 @@ impl HostedEnumLayout {
 }
 
 #[derive(Clone, Copy)]
-enum EnumPayloadLayout {
+enum EnumPayloadLayout<'source> {
     Fields { tag_size: u16 },
     Transparent,
     Fieldless,
     NativeTuple,
-    NominalExternal,
+    NominalExternal(Option<&'source str>),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2717,6 +2744,7 @@ struct ParsedEnumVariant<'source> {
 struct ParsedEnumPayload<'source> {
     layout: HostedEnumLayout,
     needs_type_resolution: bool,
+    uses_nominal_lifetime: bool,
     native_field: Option<TypeRef<'source>>,
 }
 
@@ -2734,6 +2762,7 @@ pub struct ExternalUnitEnum<'source> {
     pub(crate) crate_name: &'source str,
     pub(crate) declaration: EnumDeclaration<'source>,
     pub(crate) derives_copy: bool,
+    has_lifetime: bool,
     pub(crate) target: crate::TargetLayout,
 }
 
@@ -2772,20 +2801,130 @@ impl<'source> ExternalUnitEnum<'source> {
         let keyword = keyword
             .filter(|token| public && token.text == "enum")
             .ok_or_else(|| parser.error(invalid, keyword))?;
+        let mut has_lifetime = false;
         let declaration = parser.enum_declaration(
-            keyword, public, None, &ItemAttributes::default(), allow_nominal_payloads && derives_copy,
+            keyword, public, None, &ItemAttributes::default(),
+            (allow_nominal_payloads && derives_copy).then_some(&mut has_lifetime),
         )?;
         let trailing = parser.take()?;
         let nominal = matches!(declaration.pending_payload, Some(PendingEnumPayload::NominalExternal));
         if trailing.is_some() || (!nominal && declaration.native_byte_unit_variants().is_none()) {
             return Err(parser.error(invalid, trailing.or(Some(keyword))));
         }
-        Ok(Self { crate_name, declaration, derives_copy, target })
+        Ok(Self { crate_name, declaration, derives_copy, has_lifetime, target })
     }
 
     pub(crate) fn layout_is_unresolved(&self) -> bool {
         self.declaration.pending_payload.is_some()
     }
+}
+
+fn local_value_path(name: &str) -> Option<&str> {
+    if !name.contains("::") {
+        return Some(name);
+    }
+    let mut tokens = Lexer::new(name);
+    let root = tokens.next_token().ok()??;
+    let separator = tokens.next_token().ok()??;
+    if !matches!(root.text, "self" | "crate") || separator.kind != TokenKind::PathSeparator {
+        return None;
+    }
+    let member = tokens.next_token().ok()??.value_identifier()?;
+    (member.text != "_" && tokens.next_token().ok()?.is_none()).then_some(member.text)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExternalUsizeInitializer<'source> {
+    Literal(u128),
+    Reference(&'source str),
+}
+
+/// One explicitly supplied public `usize` constant with a literal or same-crate reference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExternalUsizeConstant<'source> {
+    pub(crate) crate_name: &'source str,
+    pub(crate) name: &'source str,
+    initializer: ExternalUsizeInitializer<'source>,
+    pub(crate) target: crate::TargetLayout,
+}
+
+impl<'source> ExternalUsizeConstant<'source> {
+    pub fn parse(
+        crate_name: &'source str,
+        source: &'source str,
+        target: crate::TargetLayout,
+    ) -> Result<Self, ParseError> {
+        let mut parser = Parser::new(source);
+        let invalid = ParseErrorKind::UnsupportedExternalConstantDeclaration;
+        if flat_type_name(crate_name) != Some((crate_name, false)) || crate_name == "core" {
+            return Err(parser.error(invalid, None));
+        }
+        parser.lexer.skip_source_header();
+        if parser.visibility()? != Some(true) {
+            return Err(parser.error(invalid, None));
+        }
+        let keyword = parser.take()?;
+        if !keyword.is_some_and(|token| token.text == "const") {
+            return Err(parser.error(invalid, keyword));
+        }
+        let name = parser.named_identifier()?.text;
+        parser.expect_kind(TokenKind::Colon, invalid)?;
+        for required in ["usize", "="] {
+            let token = parser.take()?;
+            if !token.is_some_and(|token| token.text == required) {
+                return Err(parser.error(invalid, token));
+            }
+        }
+        let token = parser.take()?;
+        let initializer = if let Some(value) = token.and_then(array_length_literal)
+            .filter(|value| *value < (1u128 << target.pointer_bits()))
+        {
+            ExternalUsizeInitializer::Literal(value)
+        } else {
+            let reference = token.and_then(Token::value_identifier)
+                .filter(|reference| reference.text != "_")
+                .ok_or_else(|| parser.error(invalid, token))?;
+            ExternalUsizeInitializer::Reference(reference.text)
+        };
+        parser.expect_kind(TokenKind::Semicolon, invalid)?;
+        if let Some(trailing) = parser.take()? {
+            return Err(parser.error(invalid, Some(trailing)));
+        }
+        Ok(Self { crate_name, name, initializer, target })
+    }
+
+    pub(crate) fn resolve_value(&self, descriptors: &[Self]) -> Result<u128, ParseErrorKind> {
+        let mut current = self;
+        // A chain with no literal after visiting this many declarations contains a cycle.
+        for _ in descriptors {
+            match current.initializer {
+                ExternalUsizeInitializer::Literal(value) => return Ok(value),
+                ExternalUsizeInitializer::Reference(name) => {
+                    current = descriptors.iter().find(|descriptor| {
+                        descriptor.crate_name == current.crate_name && descriptor.name == name
+                    }).ok_or(ParseErrorKind::UnresolvedExternalConstantDependency)?;
+                }
+            }
+        }
+        Err(ParseErrorKind::CyclicExternalConstantDependency)
+    }
+}
+
+fn nominal_enum_field_lifetime(text: &str, declared: Option<&str>) -> Option<bool> {
+    if flat_type_name(text).is_some() {
+        return Some(false);
+    }
+    let declared = declared?;
+    let lifetime = if let Some((reference, lifetime)) = reference_type_parts(text) {
+        if reference.mutable || flat_type_name(reference.pointee).is_none() {
+            return None;
+        }
+        lifetime?.reference_lifetime_name()?
+    } else {
+        let (_, 1, _) = record_lifetime_application(text)? else { return None };
+        Lexer::new(text.split_once('<')?.1).next_token().ok()??.reference_lifetime_name()?
+    };
+    (lifetime == declared || lifetime == "static").then_some(lifetime == declared)
 }
 
 enum EnumPayloadResolution {
@@ -3394,6 +3533,7 @@ pub(crate) enum TypeBinding<'source> {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ImportTargets<'source> {
+    pub(crate) external_constant: Option<u8>,
     pub(crate) value: Option<&'source str>,
     pub(crate) type_binding: Option<TypeBinding<'source>>,
     pub(crate) builtins: crate::expression::BuiltinNames,
@@ -3424,6 +3564,7 @@ pub struct Module<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize> 
     pub(crate) external_unit_enum: Option<ExternalUnitEnum<'source>>,
     pub(crate) additional_external_enums: &'source [ExternalUnitEnum<'source>],
     pub(crate) external_records: &'source [ExternalRecord<'source>],
+    pub(crate) external_constants: &'source [ExternalUsizeConstant<'source>],
     pub(crate) relative_core_layout_import: Option<Span>,
     pub(crate) relative_core_primitive_import: Option<Span>,
     item_count: usize,
@@ -3440,6 +3581,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
             external_unit_enum: None,
             additional_external_enums: &[],
             external_records: &[],
+            external_constants: &[],
             relative_core_layout_import: None,
             relative_core_primitive_import: None,
             item_count: 0,
@@ -3470,7 +3612,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     }
 
     pub(crate) fn binding_conflicts_with_value(&self, name: &str) -> bool {
-        if self.imported_enum_variant(name).is_some() {
+        if self.imported_enum_variant(name).is_some() || self.imported_constant(name).is_some() {
             return true;
         }
         let Some(name) = self.value_name(name) else {
@@ -3574,6 +3716,24 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         })
     }
 
+    pub(crate) fn imported_constant(&self, name: &str) -> Option<crate::Constant<'source>> {
+        let name = local_value_path(name)?;
+        self.members().find_map(|(index, member)| {
+            let ModuleMember::Import(alias) = member else { return None };
+            if !alias.binds_name() || alias.name != name {
+                return None;
+            }
+            let declaration = self.import_targets(index).external_constant?;
+            let descriptor = self.external_constants.get(usize::from(declaration))?;
+            Some(crate::Constant {
+                name: alias.name,
+                ty: "usize",
+                value: descriptor.resolve_value(self.external_constants).ok()?,
+                span: alias.name_span,
+            })
+        })
+    }
+
     fn declared_type_index(&self, name: &str) -> Option<usize> {
         self.items().iter().position(|item| match item {
             Some(Item::TypeAlias(alias)) => alias.name == name,
@@ -3607,10 +3767,17 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         &'name self,
         name: &'name str,
     ) -> Option<&'name ExternalUnitEnum<'source>> {
-        let TypeBinding::ExternalUnitEnum(index) = self.external_type_binding(name)? else {
+        let application = record_lifetime_application(name);
+        let binding = match application {
+            None => name,
+            Some((base, 1, true)) => base,
+            Some(_) => return None,
+        };
+        let TypeBinding::ExternalUnitEnum(index) = self.external_type_binding(binding)? else {
             return None;
         };
-        self.external_enums().nth(index)
+        let declaration = self.external_enums().nth(index)?;
+        (declaration.has_lifetime == application.is_some()).then_some(declaration)
     }
 
     fn external_type_binding<'name>(
@@ -3793,6 +3960,9 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                 Some(ExternalUse::Record { declaration, relative_root: Some(span) }) => {
                     self.external_records.get(declaration).map(|item| (item.crate_name, span))
                 }
+                Some(ExternalUse::Constant { declaration, relative_root: Some(span) }) => {
+                    self.external_constants.get(usize::from(declaration)).map(|item| (item.crate_name, span))
+                }
                 _ => None,
             };
             if let Some((root, span)) = relative_external_root
@@ -3855,6 +4025,11 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                             public_type: alias.public,
                             ..ImportTargets::default()
                         },
+                        ExternalUse::Constant { declaration, .. } => ImportTargets {
+                            external_constant: Some(declaration),
+                            public_value: alias.public,
+                            ..ImportTargets::default()
+                        },
                         ExternalUse::SizedMarker { .. } => ImportTargets {
                             type_binding: Some(TypeBinding::SizedMarker),
                             public_type: alias.public,
@@ -3899,6 +4074,11 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                 });
                 let imported_builtins = self.imported_builtin_names(alias.target);
                 let mut current = ImportTargets {
+                    external_constant: if !self.declares_value(alias.target) && constructor.is_none() {
+                        self.imported_target(alias.target, |targets| targets.external_constant)
+                    } else {
+                        None
+                    },
                     // Constructor names participate in import binding and duplicate checks.
                     // The scalar evaluator still only looks up functions, constants, and statics.
                     value: previous.value.or_else(|| {
@@ -3937,7 +4117,11 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
                         .imported_target(alias.target, |targets| {
                             targets.builtins.function.filter(|_| targets.public_value)
                         })
-                        .is_some();
+                        .is_some()
+                        || current.external_constant.is_some()
+                            && self.imported_target(alias.target, |targets| {
+                                targets.external_constant.filter(|_| targets.public_value)
+                            }).is_some();
                     current.public_macro = self
                         .imported_target(alias.target, |targets| targets.public_macro.then_some(()))
                         .is_some();
@@ -3965,22 +4149,9 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         }
     }
 
-    pub(crate) fn value_name<'name>(&'name self, mut name: &'name str) -> Option<&'name str> {
-        if name.contains("::") {
-            let mut tokens = Lexer::new(name);
-            let root = tokens.next_token().ok()??;
-            let separator = tokens.next_token().ok()??;
-            if !matches!(root.text, "self" | "crate") || separator.kind != TokenKind::PathSeparator
-            {
-                return None;
-            }
-            let member = tokens.next_token().ok()??.value_identifier()?;
-            if member.text == "_" || tokens.next_token().ok()?.is_some() {
-                return None;
-            }
-            name = member.text;
-        }
-        if self.declares_value(name) {
+    pub(crate) fn value_name<'name>(&'name self, name: &'name str) -> Option<&'name str> {
+        let mut name = local_value_path(name)?;
+        if self.declares_value(name) || self.imported_constant(name).is_some() {
             return Some(name);
         }
         if let Some(target) = self.imported_target(name, |targets| targets.value) {
@@ -4047,6 +4218,12 @@ pub enum ParseErrorKind {
     ExpectedEnumVariantSeparator,
     UnsupportedEnumPayload,
     UnsupportedNativeEnumPayload,
+    UnsupportedExternalConstantDeclaration,
+    ExternalConstantTargetMismatch,
+    DuplicateExternalConstantInput,
+    UnresolvedExternalConstantDependency,
+    CyclicExternalConstantDependency,
+    TooManyExternalConstantInputs,
     UnsupportedExternalEnumDeclaration,
     ExternalEnumTargetMismatch,
     UnsupportedExternalRecordDeclaration,
@@ -4068,6 +4245,10 @@ pub enum ParseErrorKind {
     UnsupportedEnumDeclaration,
     UnsupportedUsePath,
     UnsupportedExternCrate,
+    UnsupportedFunctionGenericParameter,
+    UnsupportedConstGenericParameterType,
+    DuplicateFunctionGenericParameter,
+    TooManyFunctionGenericParameters,
     UnsupportedPublicUseTarget,
     UnsupportedScalarTypeAlias,
     ExpectedUseSeparator,
@@ -4201,6 +4382,17 @@ impl ParseErrorKind {
             ),
             Self::UnsupportedNativeEnumPayload => Some(
                 "unsupported native enum layout: use one tuple field of a native unit-variant enum with spare byte values, or multiple tuple variants with a single field of the same integer type up to 64 bits",
+            ),
+            Self::UnsupportedFunctionGenericParameter => Some(
+                "expected a named lifetime before const parameters, or a const parameter without a default",
+            ),
+            Self::UnsupportedConstGenericParameterType => Some(
+                "expected a primitive integer, bool, or char const parameter type",
+            ),
+            Self::DuplicateFunctionGenericParameter => Some("duplicate generic parameter name"),
+            Self::TooManyFunctionGenericParameters => Some("a local function can declare at most eight generic parameters"),
+            Self::UnsupportedExternalConstantDeclaration => Some(
+                "expected one public usize constant initialized by an in-range literal or a single constant name",
             ),
             Self::UnsupportedExternalEnumDeclaration => Some(
                 "expected one public native enum with implicit byte tags or a Copy enum with single-field tuple or named-field variants, using only supported built-in derives",
@@ -6782,6 +6974,49 @@ impl<'source> Parser<'source> {
         Ok(abi)
     }
 
+    fn function_generic_parameters(&mut self) -> Result<&'source str, ParseError> {
+        let Some(opening) = self.take_text("<")? else {
+            return Ok("");
+        };
+        let invalid = ParseErrorKind::UnsupportedFunctionGenericParameter;
+        let mut names = [None; 8];
+        let mut seen_const = false;
+        for index in 0..names.len() {
+            let parameter = self.take()?;
+            let (name, lifetime) = if parameter.is_some_and(|token| token.text == "const") {
+                seen_const = true;
+                let name = self.named_identifier()?;
+                self.expect_kind(TokenKind::Colon, invalid)?;
+                let ty = self.take()?;
+                if !ty.is_some_and(|token| {
+                    crate::IntegerType::from_name(token.text).is_some()
+                        || matches!(token.text, "bool" | "char")
+                }) {
+                    return Err(self.error(ParseErrorKind::UnsupportedConstGenericParameterType, ty));
+                }
+                (name.text, false)
+            } else {
+                let name = parameter.and_then(Token::lifetime_identifier)
+                    .filter(|name| !seen_const && *name != "static" && *name != "_")
+                    .ok_or_else(|| self.error(invalid, parameter))?;
+                (name, true)
+            };
+            if names[..index].contains(&Some((name, lifetime))) {
+                return Err(self.error(ParseErrorKind::DuplicateFunctionGenericParameter, parameter));
+            }
+            names[index] = Some((name, lifetime));
+            if let Some(close) = self.take_text(">")? {
+                return Ok(&self.source[opening.span.end..close.span.start]);
+            }
+            self.expect_kind(TokenKind::Comma, invalid)?;
+            if let Some(close) = self.take_text(">")? {
+                return Ok(&self.source[opening.span.end..close.span.start]);
+            }
+        }
+        let parameter = self.peek()?;
+        Err(self.error(ParseErrorKind::TooManyFunctionGenericParameters, parameter))
+    }
+
     fn function<const MAX_PARAMETERS: usize>(
         &mut self,
         public: bool,
@@ -6792,6 +7027,7 @@ impl<'source> Parser<'source> {
         naked: bool,
     ) -> Result<Function<'source, MAX_PARAMETERS>, ParseError> {
         let name = self.value_identifier()?;
+        let generic_parameters = self.function_generic_parameters()?;
         self.expect_kind(
             TokenKind::OpenParen,
             ParseErrorKind::ExpectedParameterSeparator,
@@ -6845,6 +7081,7 @@ impl<'source> Parser<'source> {
             body.start + 1 + (untrimmed.len() - untrimmed.trim_start().len());
         Ok(Function {
             public,
+            generic_parameters,
             constant,
             unsafe_function,
             abi,
@@ -9424,7 +9661,7 @@ impl<'source> Parser<'source> {
     fn enum_variant_payload(
         &mut self,
         opening: Token<'source>,
-        representation: EnumPayloadLayout,
+        representation: EnumPayloadLayout<'source>,
         resolve_layout: Option<&dyn Fn(&'source str) -> Option<HostedEnumLayout>>,
     ) -> Result<Option<ParsedEnumPayload<'source>>, ParseError> {
         let tag_size = match representation {
@@ -9432,7 +9669,7 @@ impl<'source> Parser<'source> {
             EnumPayloadLayout::Transparent
             | EnumPayloadLayout::Fieldless
             | EnumPayloadLayout::NativeTuple
-            | EnumPayloadLayout::NominalExternal => 0,
+            | EnumPayloadLayout::NominalExternal(_) => 0,
         };
         let named = opening.kind == TokenKind::OpenBrace;
         let (closing_kind, closing_text) = if named {
@@ -9447,6 +9684,7 @@ impl<'source> Parser<'source> {
         let mut payload = ParsedEnumPayload {
             layout,
             needs_type_resolution: false,
+            uses_nominal_lifetime: false,
             native_field: None,
         };
         let mut names = [None; MAX_STRUCT_FIELDS];
@@ -9478,13 +9716,17 @@ impl<'source> Parser<'source> {
                         span: ty.span,
                     });
                 }
-                if matches!(representation, EnumPayloadLayout::NominalExternal) {
-                    if (!named && count != 0) || flat_type_name(ungrouped_type(ty.text)).is_none() {
-                        return Err(ParseError {
-                            kind: ParseErrorKind::UnsupportedExternalEnumDeclaration,
-                            span: ty.span,
-                        });
+                if let EnumPayloadLayout::NominalExternal(lifetime) = representation {
+                    let invalid = ParseError {
+                        kind: ParseErrorKind::UnsupportedExternalEnumDeclaration,
+                        span: ty.span,
+                    };
+                    if !named && count != 0 {
+                        return Err(invalid);
                     }
+                    payload.uses_nominal_lifetime |=
+                        nominal_enum_field_lifetime(ungrouped_type(ty.text), lifetime)
+                            .ok_or(invalid)?;
                 } else if matches!(representation, EnumPayloadLayout::NativeTuple) {
                     if flat_type_name(ty.text).is_none() || payload.native_field.replace(ty).is_some() {
                         return Err(ParseError {
@@ -9586,7 +9828,7 @@ impl<'source> Parser<'source> {
         zero: u128,
         maximum: u128,
         previous: Option<u128>,
-        payload_representation: Option<EnumPayloadLayout>,
+        payload_representation: Option<EnumPayloadLayout<'source>>,
         resolve_layout: Option<&dyn Fn(&'source str) -> Option<HostedEnumLayout>>,
     ) -> Result<Option<ParsedEnumVariant<'source>>, ParseError> {
         let enabled = self.cfg_attributes_enabled()?;
@@ -9658,7 +9900,7 @@ impl<'source> Parser<'source> {
         public: bool,
         enum_repr: Option<(crate::IntegerType, u8)>,
         attributes: &ItemAttributes<'source>,
-        nominal_external: bool,
+        external_lifetime: Option<&mut bool>,
     ) -> Result<EnumDeclaration<'source>, ParseError> {
         let ItemAttributes {
             c_repr,
@@ -9678,6 +9920,24 @@ impl<'source> Parser<'source> {
         let unsupported = || ParseError {
             kind: ParseErrorKind::UnsupportedEnumDeclaration,
             span: Span { start: keyword.span.start, end: name.span.end },
+        };
+        let nominal_external = external_lifetime.is_some();
+        let lifetime = if let Some(has_lifetime) = external_lifetime
+            && self.take_text("<")?.is_some()
+        {
+            let parameter = self.take()?;
+            let lifetime = parameter.and_then(Token::lifetime_identifier)
+                .filter(|name| *name != "static")
+                .ok_or_else(|| self.error(ParseErrorKind::UnsupportedExternalEnumDeclaration, parameter))?;
+            self.take_text(",")?;
+            if self.take_text(">")?.is_none() {
+                let token = self.peek()?;
+                return Err(self.error(ParseErrorKind::UnsupportedExternalEnumDeclaration, token));
+            }
+            *has_lifetime = true;
+            Some(lifetime)
+        } else {
+            None
         };
         if self.peek()?.is_some_and(|token| matches!(token.text, "<" | "where")) {
             return Err(unsupported());
@@ -9700,7 +9960,7 @@ impl<'source> Parser<'source> {
         let hosted_tag_size = if c_only { 4 } else { u16::from(bits / 8) };
         // Integer representations put the tag in each variant. C puts it before the union.
         let payload_representation = if nominal_external {
-            Some(EnumPayloadLayout::NominalExternal)
+            Some(EnumPayloadLayout::NominalExternal(lifetime))
         } else if repr_transparent {
             Some(EnumPayloadLayout::Transparent)
         } else if native_repr {
@@ -9713,6 +9973,7 @@ impl<'source> Parser<'source> {
         let mut needs_type_resolution = false;
         let mut native_payload_field = None;
         let mut multiple_native_payloads = false;
+        let mut uses_nominal_lifetime = false;
         let mut first_explicit_discriminant = None;
         let mut has_nonunit_variant = false;
         let mut has_explicit_nonunit_discriminant = false;
@@ -9753,6 +10014,7 @@ impl<'source> Parser<'source> {
                 ));
             }
             let nonunit = form != EnumVariantForm::Unit;
+            uses_nominal_lifetime |= payload_layout.as_ref().is_some_and(|payload| payload.uses_nominal_lifetime);
             if let Some(field) = payload_layout.as_ref().and_then(|payload| payload.native_field) {
                 if has_nonunit_variant && native_payload_field.is_none() {
                     return Err(ParseError {
@@ -9866,6 +10128,9 @@ impl<'source> Parser<'source> {
         } else {
             None
         };
+        if lifetime.is_some() && !uses_nominal_lifetime {
+            return Err(self.error(ParseErrorKind::UnsupportedExternalEnumDeclaration, Some(name)));
+        }
         let pending_payload = if nominal_external && has_nonunit_variant {
             Some(PendingEnumPayload::NominalExternal)
         } else if multiple_native_payloads {
@@ -10368,7 +10633,7 @@ impl<'source> Parser<'source> {
                         public,
                         enum_repr,
                         &item_attributes,
-                        false,
+                        None,
                     )?)
                 } else {
                     Item::Struct(

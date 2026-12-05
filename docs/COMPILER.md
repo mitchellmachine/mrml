@@ -501,10 +501,18 @@ cover the production driver's eleven compiler enums and its eighteen
 compiler and three runtime records. The driver limits each declaration
 source to 1 MiB and their combined source bytes to 17 MiB. Declaration
 parsing uses separate frames, and compilation borrows the heap-backed
-descriptors. Public Copy enums with single-field tuple variants or
+descriptors. Hosted compilation also accepts up to eleven `--extern-const CRATE=PATH`
+inputs within the same source budget. Each file supplies one public `usize`
+constant with an in-range literal initializer or a single name from the same
+supplied crate. References can point to later inputs. Missing dependencies and
+cycles are rejected before compilation. The source can import or alias its name
+and use it in scalar expressions and array lengths. Public Copy enums with single-field tuple variants or
 record variants with named type fields can be imported and aliased before
-their layouts are available. Layout queries and value operations require
-a supported representation. Public Copy records can name the built-in
+their layouts are available. A hosted Copy enum can declare one lifetime
+used by a shared reference to a named type or by a named payload applied
+to that lifetime. An alias can supply an explicit `'static` argument.
+Layout queries and value operations require a supported representation.
+Public Copy records can name the built-in
 `Default` derive and declare up to three lifetime parameters. Importing a
 declaration supplies no derived methods. A type alias can
 instantiate them with explicit `'static` arguments while their layouts are
@@ -853,6 +861,21 @@ alignment and rounds the enum size. A packed struct caps placement alignment
 for an enum field and uses the full enum size. A supported transparent enum
 has one variant. At most one field can contribute nonzero size or alignment
 greater than one. A zero-length array retains its element alignment.
+The local function parser accepts up to eight generic parameters. Named
+lifetimes precede const parameters, whose types are primitive integers,
+`bool`, or `char`. The parser checks duplicate names and recognizes their
+syntax in signatures. A constant initializer can call a safe local Rust
+`const fn` with one integer const parameter by supplying one explicit
+nonnegative integer literal. Its suffix, if present, must match the
+declared type, and its value must fit. The checked const evaluator binds
+the argument without emitting a callable generic function. A function-tail
+expression can also call a safe local Rust helper with one integer const
+parameter, one runtime integer input and an integer result. Runtime calls
+support single-word integers and use the existing bounded inline call
+path. Its const argument uses the same literal checks as the const
+evaluator. Other generic substitutions and exporting a generic function
+remain unsupported.
+
 Explicit discriminants can use closed integer arithmetic, bitwise operations,
 and the primitive associated constants
 `MIN`, `MAX`, and `BITS`. An integer cast retains a known operand type.

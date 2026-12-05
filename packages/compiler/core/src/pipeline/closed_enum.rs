@@ -208,6 +208,38 @@ pub(super) fn check_object_format_closed_matches(declaration: &str) {
 
 #[cfg(test)]
 #[test]
+fn hosted_lifetime_enum_imports_are_nominal() {
+    use crate::{CodegenOptions, ExternalUnitEnum, HostedTypeImports, ObjectFormat, TargetLayout,
+        compile_hosted_source_function_with_type_imports};
+
+    let target = TargetLayout::X86_64;
+    let declaration = "#[derive(Clone, Copy)] pub enum Notice<'a> {
+        Text(&'a str), Cached { state: State<'a>, bytes: usize }, Missing,
+    }";
+    let enumeration = ExternalUnitEnum::parse_hosted("document", declaration, target).unwrap();
+    assert!(ExternalUnitEnum::parse("document", declaration, target).is_err());
+    for invalid in [
+        declaration.replace("&'a str", "&'b str"),
+        declaration.replace("State<'a>", "State<'b>"),
+        declaration.replace("'a> {", "'a, 'b> {"),
+        declaration.replace("&'a str", "&'a mut str"),
+        declaration.replace("&'a str", "u8").replace("State<'a>", "u8"),
+    ] {
+        assert!(ExternalUnitEnum::parse_hosted("document", &invalid, target).is_err());
+    }
+    let enums = [enumeration];
+    for application in ["View<'static>", "View", "View<'static, 'static>"] {
+        let source = ["use document::Notice as View; type Named = ", application,
+            "; #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }"].concat();
+        let result = compile_hosted_source_function_with_type_imports::<1024, 256, 12, 4, 8, 32>(
+            &source, "answer", ObjectFormat::Elf64, target, CodegenOptions::CHECKED,
+            HostedTypeImports { unit_enums: &enums, records: &[] },
+        );
+        assert_eq!(result.is_ok(), application == "View<'static>", "{application}");
+    }
+}
+
+#[test]
 fn hosted_mixed_payload_enum_imports_are_nominal() {
     use crate::{
         CodegenOptions, ExternalUnitEnum, HostedTypeImports, ParseErrorKind, SemanticErrorKind,

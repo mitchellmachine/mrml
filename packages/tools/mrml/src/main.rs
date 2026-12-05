@@ -340,10 +340,10 @@ fn print_help() {
         "       mrml compiler mrml-rustc-experimental link-elf INPUT... --entry NAME -o OUTPUT [--release]"
     );
     println!(
-        "       mrml compiler mrml-rustc-experimental <compile-elf|compile-pe> INPUT --function NAME -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--target-os linux|windows] [--release]"
+        "       mrml compiler mrml-rustc-experimental <compile-elf|compile-pe> INPUT --function NAME -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--extern-const CRATE=PATH]... [--target-os linux|windows] [--release]"
     );
     println!(
-        "       mrml compiler mrml-rustc-experimental <compile-elf-object|compile-coff-object> INPUT --function NAME -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--target-os linux|windows] [--release]"
+        "       mrml compiler mrml-rustc-experimental <compile-elf-object|compile-coff-object> INPUT --function NAME -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--extern-const CRATE=PATH]... [--target-os linux|windows] [--release]"
     );
     println!(
         "       mrml compiler mrml-rustc-experimental <link-pe INPUT... --entry NAME|compile-pe INPUT --function NAME> -o OUTPUT [--release]"
@@ -1027,6 +1027,7 @@ struct ExperimentalCompileRequest<'a> {
     target_os: Option<&'a str>,
     external_enums: Vec<&'a str>,
     external_records: Vec<&'a str>,
+    external_constants: Vec<&'a str>,
     release: bool,
 }
 
@@ -1113,6 +1114,7 @@ fn parse_experimental_compile_request<'a>(
     let mut target_os = None;
     let mut external_enums = Vec::new();
     let mut external_records = Vec::new();
+    let mut external_constants = Vec::new();
     let mut filtered = Vec::with_capacity(5);
     let mut remaining = args.iter().skip(2).map(String::as_str);
     while let Some(argument) = remaining.next() {
@@ -1128,7 +1130,7 @@ fn parse_experimental_compile_request<'a>(
                 };
                 target_os = Some(os);
             }
-            "--extern-enum" | "--extern-record" => {
+            "--extern-enum" | "--extern-record" | "--extern-const" => {
                 let declaration = remaining.next()
                     .filter(|value| {
                         value.split_once('=').is_some_and(|(name, path)| {
@@ -1136,10 +1138,10 @@ fn parse_experimental_compile_request<'a>(
                         })
                     })
                     .ok_or_else(|| format!("expected {argument} CRATE=PATH"))?;
-                let inputs = if argument == "--extern-enum" {
-                    &mut external_enums
-                } else {
-                    &mut external_records
+                let inputs = match argument {
+                    "--extern-enum" => &mut external_enums,
+                    "--extern-record" => &mut external_records,
+                    _ => &mut external_constants,
                 };
                 if inputs.contains(&declaration) {
                     return Err(format!("InvalidOption {{ option: {argument} }}"));
@@ -1171,6 +1173,7 @@ fn parse_experimental_compile_request<'a>(
         target_os,
         external_enums,
         external_records,
+        external_constants,
         release,
     })
 }
@@ -1230,6 +1233,9 @@ fn compiler_command(workspace: &Workspace, args: &[String]) -> Result<(), String
             }
             for declaration in request.external_records {
                 arguments.extend(["--extern-record".to_owned(), declaration.to_owned()]);
+            }
+            for declaration in request.external_constants {
+                arguments.extend(["--extern-const".to_owned(), declaration.to_owned()]);
             }
             if let Some(os) = request.target_os {
                 arguments.extend(["--target-os".to_owned(), os.to_owned()]);
@@ -7001,6 +7007,7 @@ mod tests {
                 target_os: Some("linux"),
                 external_enums: Vec::new(),
                 external_records: Vec::new(),
+                external_constants: Vec::new(),
                 release: true,
             }
         );
@@ -7055,6 +7062,7 @@ mod tests {
                 target_os: None,
                 external_enums: Vec::new(),
                 external_records: Vec::new(),
+                external_constants: Vec::new(),
                 release: false,
             }
         );
@@ -7081,6 +7089,7 @@ mod tests {
                     target_os: None,
                     external_enums: Vec::new(),
                     external_records: Vec::new(),
+                    external_constants: Vec::new(),
                     release: false,
                 }
             );
@@ -7092,7 +7101,9 @@ mod tests {
             ["mrml_rustc=object_format.rs"],
         );
         external.extend(["--extern-record".into(), "mrml_rustc=options.rs".into()]);
+        external.extend(["--extern-const".into(), "limits=count.rs".into()]);
         let request = parse_experimental_compile_request(&external, "compile-pe").unwrap();
+        assert_eq!(request.external_constants, ["limits=count.rs"]);
         assert_eq!(request.external_enums, ["mrml_rustc=object_format.rs"]);
         assert_eq!(request.external_records, ["mrml_rustc=options.rs"]);
         external.extend(["--extern-record".into(), "mrml_rustc=other.rs".into()]);
