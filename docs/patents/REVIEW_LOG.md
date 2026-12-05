@@ -12792,3 +12792,52 @@ supports neither a clearance finding nor an inference about the absence of
 Canadian rights.
 [OASIS VirtIO TC disclosures](https://github.com/oasis-tcs/virtio-admin/blob/master/IPR.md)
 · [OASIS IPR Policy, §§2, 9–11](https://www.oasis-open.org/policies-guidelines/ipr/)
+
+## 2026-12-05 - Canadian technical screen for fixed-peer inline packet IPC
+
+The project authorized work on this narrow first-party design while Canadian
+status remains unresolved. This is a provisional technical decision. The
+separate VirtIO-net hold continues.
+
+**Scope.** Two pre-admitted task incarnations use one native IPC mechanism.
+The kernel copies up to 1,500 data bytes and 32 header bytes into the fixed
+recipient's authenticated inbox. Each direction permits one outstanding
+delivery until exact generation and sequence retirement. The design excludes
+recipient selection from packet bytes, intermediary user-space forwarding,
+proxy translation, transferable authority, guest-mapped packet buffers,
+virtual NICs and link-rate controls.
+
+**Huawei.** The earlier WO2017202325A1 claims describe user-space
+buffer-process forwarding between isolated user spaces. The related
+WO2017219941A1 claims describe a pair of user-space proxies transferring a
+message by a second messaging mechanism. Direct transfer between the two
+proxies is also disclosed, so omitting a router alone does not distinguish
+that path. The proposed kernel inbox is the final delivery target and uses
+the same IPC mechanism between the admitted endpoints.
+[Earlier PCT publication](https://patents.google.com/patent/WO2017202325A1/en)
+· [Related PCT publication](https://patents.google.com/patent/WO2017219941A1/en)
+
+The bounded Canadian priority-archive and Patent Office Record searches
+produced no exact Canadian confirmation for the two families
+(PCT/CN2017/085633 and US15/167,676, and PCT/CN2017/088984 and US15/187,443).
+The archive indexes recorded priority claims and the Gazette search covered
+a sample of issues. The lack of an exact match in those sources leaves
+Canadian national-phase entry, latest claims and current status unverified.
+A PCT designation alone does not establish Canadian entry.
+[CIPO priority archive](https://open.canada.ca/data/en/dataset/fe1dfbb9-0fc3-42ca-b2a9-6ca4c05dbac9/resource/cb593c67-af12-4fb7-ae19-22e3a5c1cebc)
+· [Canadian Patent Office Record example](https://publications.gc.ca/collections/collection_2019/opic-cipo/RG42-1-147-3.pdf)
+
+**BlackBerry.** The technical comparison uses published CA2955585A1
+claims 1, 12 and 19. The proposed path uses kernel route authorization
+and contains no separate application-specific keystore or key withholding.
+A dated official archive records deemed abandonment effective
+November 12, 2025. The monitored sample yielded no later exact match.
+The review treats this file as provisionally abandoned. Current disposition
+and the latest Canadian claim set remain unverified.
+[Canadian publication notice](https://publications.gc.ca/collections/collection_2017/isde-ised/RG42-1-145-32.pdf#page=71)
+· [Published claims](https://patents.google.com/patent/CA2955585A1/en#claims)
+
+Reassess if a Canadian file with claims that map more directly to the
+design is identified. Record that file's current claims and event history
+before relying on it. The screen provides no conclusion of Canadian
+non-entry or legal clearance.
