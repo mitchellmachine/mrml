@@ -571,6 +571,9 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::TooManyInherentConstants) => {
                 "this impl exceeds the supported number of inherent constants"
             }
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedForeignCDeclaration) => {
+                "expected one safe zero-argument function declaration in this C foreign block"
+            }
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",
@@ -665,6 +668,9 @@ impl CompileError {
                 SemanticErrorKind::ShadowedCoreLayoutPath
                 | SemanticErrorKind::ShadowedCorePrimitivePath,
             ) => "local type name `core` shadows this path. Use `::core` for the external crate",
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedForeignCResultType) => {
+                "the C foreign function result must resolve to a local repr(C) record"
+            }
             CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedStructFieldType) => {
                 "unknown or unsupported struct field type"
             }
@@ -1605,6 +1611,35 @@ fn compile_source_function_with_import_storage<
                 &relocations[..count],
             ),
         }
+    } else if let Some(value) = closed_record::WindowsCRecordReturn::resolve(&module, function, format, target)
+        .and_then(|descriptor| descriptor.constant_value(&module, function.body_expression))
+    {
+        let code = match value {
+            closed_record::WindowsCRecordValue::Direct(bytes) =>
+                crate::codegen::emit_windows_c_byte_pair_return::<MAX_CODE_BYTES>(bytes),
+            closed_record::WindowsCRecordValue::Indirect(bytes) =>
+                crate::codegen::emit_windows_c_byte_triple_return::<MAX_CODE_BYTES>(bytes),
+        }.map_err(|kind| CompileError {
+                kind: CompileErrorKind::Codegen(kind),
+                span: Some(function.body_expression_span),
+            })?;
+        emit_x86_64_coff(symbol, &code)
+    } else if let Some(call) = closed_record::checked_indirect_call(&module, function, format, target) {
+        let code = crate::codegen::emit_windows_c_record_field_call::<MAX_CODE_BYTES>(
+            call.result_offset, call.field_offset, call.frame_size,
+        ).map_err(|kind| CompileError {
+            kind: CompileErrorKind::Codegen(kind),
+            span: Some(call.span),
+        })?;
+        crate::object::emit_x86_64_coff_with_stack_allocation(
+            symbol, &code,
+            X86_64PcRelativeRelocation {
+                offset: 14,
+                symbol: call.callee,
+                kind: X86_64PcRelativeRelocationKind::Branch,
+            },
+            call.frame_size as u8,
+        )
     } else if let Some(value) = closed_enum::fold(&module, function)?
         .map_or_else(|| closed_record::fold(&module, function), |value| Ok(Some(value)))?
     {
@@ -2833,6 +2868,60 @@ mod tests {
                 assert_eq!(error.kind, CompileErrorKind::Parse(kind));
             }
         }
+    }
+
+    #[test]
+    fn safe_c_foreign_record_producer_binds_its_declared_result() {
+        const RECORD: &str = "#[repr(C)] struct Reading { level: u8, status: u8, channel: u8 } ";
+        const DECLARATION: &str = "unsafe extern \"C\" { safe fn read_sample() -> Reading; } ";
+        const ENTRY: &str = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> u8 { 42 }";
+        let compile_source = |source: &str| compile_source_function::<1024, 256, 8, 4, 8, 32>(
+            source, "answer", ObjectFormat::Coff, TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows),
+        );
+        let control = compile_source(ENTRY).unwrap();
+        let source = [DECLARATION, RECORD, ENTRY].concat();
+        assert_eq!(compile_source(&source).unwrap().bytes(), control.bytes());
+
+        let unknown = source.replace("-> Reading", "-> Missing");
+        let error = compile_source(&unknown).unwrap_err();
+        assert_eq!(
+            error.kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedForeignCResultType)
+        );
+        let span = error.span.unwrap();
+        assert_eq!(&unknown[span.start..span.end], "Missing");
+
+        let duplicate = [RECORD, DECLARATION, DECLARATION, ENTRY].concat();
+        assert_eq!(
+            compile_source(&duplicate).unwrap_err().kind,
+            CompileErrorKind::Semantic(SemanticErrorKind::DuplicateDefinition)
+        );
+        let default_unsafe = source.replace("safe fn", "fn");
+        assert_eq!(
+            compile_source(&default_unsafe).unwrap_err().kind,
+            CompileErrorKind::Parse(ParseErrorKind::UnsupportedForeignCDeclaration)
+        );
+        let caller = source.replace("{ 42 }", "{ let sample: Reading = read_sample(); sample.channel }");
+        let object = compile_source(&caller).unwrap();
+        let bytes = object.bytes();
+        let u32_at = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        assert_eq!(&bytes[2..4], &[3, 0]);
+        assert_eq!(&bytes[60..66], b".xdata");
+        assert_eq!(&bytes[100..106], b".pdata");
+        let unwind = u32_at(80) as usize;
+        assert_eq!(&bytes[unwind..unwind + 8], &[1, 8, 1, 0, 8, 0x42, 0, 0]);
+        let runtime_function = u32_at(120) as usize;
+        assert_eq!(u32_at(runtime_function + 4), 28);
+        let relocations = u32_at(124) as usize;
+        for (index, target) in [0, 0, 2].into_iter().enumerate() {
+            let entry = relocations + 10 * index;
+            assert_eq!(u32_at(entry), 4 * index as u32);
+            assert_eq!(u32_at(entry + 4), target);
+            assert_eq!(&bytes[entry + 8..entry + 10], &[3, 0]);
+        }
+
+        let unsupported = source.replace("{ 42 }", "{ read_sample().level }");
+        assert!(compile_source(&unsupported).is_err());
     }
 
     #[test]

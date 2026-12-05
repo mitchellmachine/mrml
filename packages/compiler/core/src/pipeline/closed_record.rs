@@ -7,6 +7,236 @@ use crate::{
     FunctionAbi, IntegerType, Item, Lexer, Module, Span, StructDeclaration,
 };
 
+// These outcomes describe placement for the checked Windows x64 C layout.
+// Two bytes are returned in AX. Three bytes use the hidden result pointer.
+pub(super) enum WindowsCRecordValue {
+    Direct(u16),
+    Indirect([u8; 3]),
+}
+
+pub(super) struct WindowsCRecordReturn<'module, 'source> {
+    declaration: &'module StructDeclaration<'source>,
+    fields: [(&'source str, usize); 3],
+    size: usize,
+    alignment: usize,
+}
+
+struct WindowsCRecordResultSlot<'module, 'source> {
+    record: WindowsCRecordReturn<'module, 'source>,
+    offset: usize,
+    frame_size: usize,
+}
+
+impl WindowsCRecordResultSlot<'_, '_> {
+    fn field_stack_offset(&self, name: &str) -> Option<usize> {
+        let &(_, field_offset) = self.record.fields[..self.record.size]
+            .iter()
+            .find(|(field, _)| *field == name)?;
+        Some(self.offset + field_offset).filter(|offset| *offset < self.frame_size)
+    }
+}
+
+impl<'module, 'source> WindowsCRecordReturn<'module, 'source> {
+    pub(super) fn resolve<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        function: &Function<'source, MAX_PARAMETERS>,
+        format: crate::ObjectFormat,
+        target: crate::TargetLayout,
+    ) -> Option<Self> {
+        if function.abi != FunctionAbi::C
+            || !function.has_native_export_name()
+            || function.parameter_count() != 0
+            || function.naked
+        {
+            return None;
+        }
+        Self::resolve_type(module, function.return_type?.text, format, target)
+    }
+
+    fn resolve_type<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        ty: &'source str,
+        format: crate::ObjectFormat,
+        target: crate::TargetLayout,
+    ) -> Option<Self> {
+        if format != crate::ObjectFormat::Coff
+            || target != crate::TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows)
+        {
+            return None;
+        }
+        // Local declarations on this frontend reject lifetime parameters.
+        // Imported and unresolved types cannot resolve to a local record.
+        let declaration = module.local_record(ty)?;
+        if !declaration.c_repr || declaration.repr_transparent
+            || declaration.repr_align.is_some() || declaration.repr_pack.is_some()
+            || module.items().iter().flatten().any(|item| {
+                matches!(item, Item::TraitImplementation(implementation)
+                    if module.local_record(implementation.self_type.text)
+                        .is_some_and(|owner| core::ptr::eq(owner, declaration)))
+            })
+        {
+            return None;
+        }
+        let size = declaration.fields().len();
+        let alignment = usize::try_from(crate::semantics::resolve_module_type_alignment(
+            module, ty, target, &|_| None,
+        )?).ok()?;
+        if !matches!(size, 2 | 3)
+            || crate::semantics::resolve_module_type_size(module, ty, target, &|_| None)? != size as u128
+            || alignment != 1
+        {
+            return None;
+        }
+        let mut fields = [("", 0); 3];
+        let mut seen_offsets = [false; 3];
+        for (slot, field) in fields.iter_mut().zip(declaration.fields()) {
+            let field = field.as_ref()?;
+            if field.ty.text != "u8" || module.type_item("u8").is_some()
+                || module.imported_primitive("u8").is_some()
+                || module.imported_external_type("u8")
+            {
+                return None;
+            }
+            let name = field.name?;
+            let offset = crate::semantics::resolve_module_field_offset(module, ty, name, target, &|_| None)?;
+            let offset = usize::try_from(offset).ok().filter(|offset| *offset < size)?;
+            if seen_offsets[offset] {
+                return None;
+            }
+            seen_offsets[offset] = true;
+            *slot = (name, offset);
+        }
+        Some(Self { declaration, fields, size, alignment })
+    }
+
+    fn caller_result_slot(self) -> Option<WindowsCRecordResultSlot<'module, 'source>> {
+        if self.size != 3 {
+            return None;
+        }
+        // Four register home slots precede caller-owned storage. The incoming
+        // return address accounts for eight bytes of the stack alignment.
+        const HOME_BYTES: usize = 32;
+        const RETURN_ADDRESS_BYTES: usize = 8;
+        const STACK_ALIGNMENT: usize = 16;
+        let offset = HOME_BYTES.next_multiple_of(self.alignment);
+        let frame_size = (offset + self.size + RETURN_ADDRESS_BYTES)
+            .next_multiple_of(STACK_ALIGNMENT) - RETURN_ADDRESS_BYTES;
+        Some(WindowsCRecordResultSlot { record: self, offset, frame_size })
+    }
+
+    pub(super) fn constant_value<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        &self,
+        module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+        body: &'source str,
+    ) -> Option<WindowsCRecordValue> {
+        let mut lexer = Lexer::new(body);
+        let mut next = || lexer.next_token().ok();
+        let constructor = next()??.value_identifier()?;
+        if !module.local_record(constructor.text).is_some_and(|owner| core::ptr::eq(owner, self.declaration))
+            || next()??.text != "{"
+        {
+            return None;
+        }
+        let mut values = [None; 3];
+        for index in 0..self.size {
+            let name = next()??.value_identifier()?.text;
+            let (_, offset) = self.fields[..self.size].iter().find(|(field, _)| *field == name)?;
+            if values[*offset].is_some() || next()??.text != ":" {
+                return None;
+            }
+            values[*offset] = Some(next()??.text.parse::<u8>().ok()?);
+            let separator = next()??.text;
+            if index + 1 < self.size {
+                if separator != "," {
+                    return None;
+                }
+            } else if separator != "}" && (separator != "," || next()??.text != "}") {
+                return None;
+            }
+        }
+        if next()?.is_some() {
+            return None;
+        }
+        match values[..self.size] {
+            [Some(first), Some(second)] =>
+                Some(WindowsCRecordValue::Direct(u16::from_le_bytes([first, second]))),
+            [Some(first), Some(second), Some(third)] =>
+                Some(WindowsCRecordValue::Indirect([first, second, third])),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct WindowsCRecordFieldCall<'source> {
+    pub(super) callee: &'source str,
+    pub(super) result_offset: usize,
+    pub(super) field_offset: usize,
+    pub(super) frame_size: usize,
+    pub(super) span: Span,
+}
+
+#[inline(never)]
+pub(super) fn checked_indirect_call<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+    module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
+    function: &Function<'source, MAX_PARAMETERS>,
+    format: crate::ObjectFormat,
+    target: crate::TargetLayout,
+) -> Option<WindowsCRecordFieldCall<'source>> {
+    if function.naked || function.parameter_count() != 0 || function.abi != FunctionAbi::C
+        || !function.has_native_export_name()
+        || !module.items().iter().flatten().any(|item| matches!(item, Item::ForeignCFunction(_)))
+    {
+        return None;
+    }
+    let body = function.parse_body::<1>().ok()?;
+    if body.statement_count() != 1 || function.return_type?.text != "u8" {
+        return None;
+    }
+    let [Some(local)] = body.locals() else { return None };
+    if !local.initialized || local.mutable || module.binding_conflicts_with_value(local.name) {
+        return None;
+    }
+    let initializer = ExpressionParser::<1>::new(local.initializer).parse().ok()?;
+    let crate::ExprKind::Call { callee, argument_count: 0, .. } =
+        initializer.expression(initializer.root())?.kind
+    else {
+        return None;
+    };
+    let Item::ForeignCFunction(callee) = module.value_item(module.value_name(callee)?)? else {
+        return None;
+    };
+    if callee.name == function.object_symbol() {
+        return None;
+    }
+    let descriptor = WindowsCRecordReturn::resolve_type(module, callee.return_type.text, format, target)?;
+    if !core::ptr::eq(module.local_record(local.ty?.text)?, descriptor.declaration) {
+        return None;
+    }
+    let slot = descriptor.caller_result_slot()?;
+    let mut tail = Lexer::new(body.tail_expression);
+    if tail.next_token().ok()??.value_identifier()?.text != local.name
+        || tail.next_token().ok()??.text != "."
+    {
+        return None;
+    }
+    let field = tail.next_token().ok()??.value_identifier()?;
+    let field_offset = slot.field_stack_offset(field.text)?;
+    if tail.next_token().ok()?.is_some() {
+        return None;
+    }
+    let start = function.body_expression_span.start;
+    Some(WindowsCRecordFieldCall {
+        callee: callee.name,
+        result_offset: slot.offset,
+        field_offset,
+        frame_size: slot.frame_size,
+        span: Span {
+            start: start + local.initializer_span.start,
+            end: start + local.initializer_span.end,
+        },
+    })
+}
+
 fn error(start: usize, error: ExpressionError) -> CompileError {
     CompileError {
         kind: CompileErrorKind::Codegen(CodegenErrorKind::Expression(error.kind)),
@@ -150,6 +380,24 @@ mod tests {
         "{ let on = Alias::ON; let off: self::Options = crate::Alias::OFF; ",
         "if on.flag && !off.flag { 42i32 } else { -1 } }",
     );
+
+    #[test]
+    fn windows_indirect_record_result_is_outside_the_register_home_area() {
+        let source = concat!(
+            "#[repr(C)] struct Reading { level: u8, status: u8, channel: u8 } ",
+            "#[repr(C)] struct Pair { first: u8, second: u8 }",
+        );
+        let module = crate::Parser::new(source).parse_module::<4, 1>().unwrap();
+        let target = TargetLayout::hosted_x86_64(crate::HostedTargetOs::Windows);
+        let resolve = |name| WindowsCRecordReturn::resolve_type(&module, name, ObjectFormat::Coff, target);
+        let slot = resolve("Reading").unwrap().caller_result_slot().unwrap();
+        assert_eq!((slot.record.size, slot.record.alignment), (3, 1));
+        assert_eq!((slot.offset, slot.frame_size), (32, 40));
+        assert_eq!(slot.field_stack_offset("level"), Some(32));
+        assert_eq!(slot.field_stack_offset("channel"), Some(34));
+        assert_eq!(slot.field_stack_offset("unknown"), None);
+        assert!(resolve("Pair").unwrap().caller_result_slot().is_none());
+    }
 
     #[test]
     fn option_layout_uses_a_discriminant_for_imported_integer_records() {
