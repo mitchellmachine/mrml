@@ -1197,6 +1197,8 @@ pub enum ExpressionErrorKind {
     IntegerOverflow,
     TooManyNodes,
     TooManyCallArguments,
+    LocalConstGenericArgumentCount,
+    UnsupportedLocalConstGenericArgument,
     TooManyArrayElements,
     TooManyTupleElements,
     TooManyInlineConstBindings,
@@ -2161,6 +2163,14 @@ pub trait ConstantResolver {
         false
     }
 
+    fn runtime_const_argument(
+        &self,
+        _: &str,
+        _: usize,
+    ) -> Result<Option<(&str, IntegerType, u64)>, crate::CodegenErrorKind> {
+        Ok(None)
+    }
+
     fn resolve_runtime_call<const MAX_PARAMETERS: usize>(
         &self,
         _: &str,
@@ -2377,6 +2387,7 @@ pub struct ExpressionParser<'source, const MAX_NODES: usize> {
     range_validation_count: usize,
     source_len: usize,
     enum_variant_paths: bool,
+    local_const_generic_calls: bool,
     record_fields: &'source [Option<ClosedRecordBinding<'source>>],
     allow_block_bindings: bool,
     const_binding_value_types: Option<ConstBindingValueTypes<'source>>,
@@ -2398,6 +2409,7 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             range_validation_count: 0,
             source_len: source.len(),
             enum_variant_paths: false,
+            local_const_generic_calls: false,
             record_fields: &[],
             allow_block_bindings: true,
             const_binding_value_types: None,
@@ -2407,6 +2419,11 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             value_binding_conflicts: None,
             configuration_target: None,
         }
+    }
+
+    pub(crate) const fn with_local_const_generic_calls(mut self) -> Self {
+        self.local_const_generic_calls = true;
+        self
     }
 
     pub(crate) const fn with_configuration_target(mut self, target: crate::TargetLayout) -> Self {
@@ -2803,6 +2820,51 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
             }
             _ => false,
         }
+    }
+
+    fn local_const_generic_call(
+        &mut self,
+        start: usize,
+        depth: usize,
+    ) -> Result<Option<ExprId>, ExpressionError> {
+        if !self.local_const_generic_calls
+            || !self.peek()?.is_some_and(|token| token.kind == TokenKind::PathSeparator)
+            || !self.lexer.clone().next_token().map_err(Self::lexical)?
+                .is_some_and(|token| token.text == "<")
+        {
+            return Ok(None);
+        }
+        self.expect_layout_token("::")?;
+        self.expect_layout_token("<")?;
+        let actual = self.take()?;
+        if !actual.is_some_and(|token| token.kind == TokenKind::Integer
+            || token.kind == TokenKind::Character || matches!(token.text, "true" | "false"))
+        {
+            let kind = if actual.is_some_and(|token| token.text == ">") {
+                ExpressionErrorKind::LocalConstGenericArgumentCount
+            } else {
+                ExpressionErrorKind::UnsupportedLocalConstGenericArgument
+            };
+            return Err(self.error(kind, actual));
+        }
+        let mut close = self.take()?;
+        if close.is_some_and(|token| token.kind == TokenKind::Comma) {
+            close = self.take()?;
+            if !close.is_some_and(|token| token.text == ">") {
+                return Err(self.error(ExpressionErrorKind::LocalConstGenericArgumentCount, close));
+            }
+        }
+        let close = close.filter(|token| token.text == ">")
+            .ok_or_else(|| self.error(ExpressionErrorKind::UnsupportedLocalConstGenericArgument, close))?;
+        if !self.peek()?.is_some_and(|token| token.kind == TokenKind::OpenParen) {
+            return Err(self.error(ExpressionErrorKind::UnsupportedLocalConstGenericArgument, Some(close)));
+        }
+        let span = Span { start, end: close.span.end };
+        let callee = self.lexer.source_text(span).ok_or(ExpressionError {
+            kind: ExpressionErrorKind::InvalidExpressionTree,
+            span,
+        })?;
+        self.identifier_or_call(callee, span, depth).map(Some)
     }
 
     fn identifier_or_call(
@@ -3724,6 +3786,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 if let Some(value) = self.named_scalar_associated_value(span.start, name)? {
                     return Ok(value);
                 }
+                if let Some(call) = self.local_const_generic_call(span.start, depth)? {
+                    return Ok(call);
+                }
                 if self.peek()?.is_some_and(|next| next.kind == TokenKind::PathSeparator)
                     && (self.enum_variant_paths || self.enum_variant_followed_by_clone()?)
                 {
@@ -3746,6 +3811,9 @@ impl<'source, const MAX_NODES: usize> ExpressionParser<'source, MAX_NODES> {
                 }
                 if let Some(value) = self.named_scalar_associated_value(token.span.start, name)? {
                     return Ok(value);
+                }
+                if let Some(call) = self.local_const_generic_call(token.span.start, depth)? {
+                    return Ok(call);
                 }
                 if let Some(integer_type) = IntegerType::from_name(name)
                     && self

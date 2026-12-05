@@ -14,15 +14,15 @@ use mrml_rustc::{
     CodegenOptions, CoffObjectSymbolKind, CoffSectionIdentity, CoffShortImportKind,
     CoffTextComdatSelection, CompileError, CompileErrorKind, ElfSelectedDefinitions,
     ElfSelectedObject, ElfSelectedRelocations, ElfSelectedSections, ExternalRecord,
-    ExternalUnitEnum, HostedTargetOs, HostedTypeImports, LinkDefinition,
+    ExternalUnitEnum, ExternalUsizeConstant, HostedTargetOs, HostedTypeImports, LinkDefinition,
     LinkDefinitionTarget, LinkInput, LinkRelocation, LinkRelocationTarget, MAX_ARCHIVE_MEMBERS,
-    MAX_ARCHIVE_SYMBOLS, MAX_HOSTED_EXTERNAL_ENUMS, MAX_HOSTED_EXTERNAL_RECORDS,
+    MAX_ARCHIVE_SYMBOLS, MAX_HOSTED_EXTERNAL_CONSTANTS, MAX_HOSTED_EXTERNAL_ENUMS, MAX_HOSTED_EXTERNAL_RECORDS,
     MAX_LINK_DEFINITIONS, MAX_LINK_FRAGMENTS,
     MAX_LINK_INPUTS,
     MAX_LINK_RELOCATIONS, MAX_PE_READONLY_RELOCATIONS, MAX_PE_RUNTIME_FUNCTIONS, ObjectFormat,
     PeDataKind, PeImageRelativeTarget, PeReadonlyAbsoluteRelocation, PeRuntimeFunction,
     PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, TargetLayout,
-    compile_hosted_source_function_with_type_imports, decode_unix_archive,
+    compile_hosted_source_function_with_imports, decode_unix_archive,
     decode_x86_64_coff_readonly_absolute_relocations_with_section_identities_from_inventory,
     decode_x86_64_coff_runtime_functions_with_section_identities,
     decode_x86_64_coff_section_identity_readonly_fragment,
@@ -350,10 +350,12 @@ fn application_main() -> Result<()> {
     let mut arguments = arguments;
     let mut external_enums = Vector::new();
     let mut external_records = Vector::new();
+    let mut external_constants = Vector::new();
     while let [remaining @ .., option, declaration] = arguments {
         let (inputs, limit) = match option.as_str() {
             "--extern-enum" => (&mut external_enums, MAX_HOSTED_EXTERNAL_ENUMS),
             "--extern-record" => (&mut external_records, MAX_HOSTED_EXTERNAL_RECORDS),
+            "--extern-const" => (&mut external_constants, MAX_HOSTED_EXTERNAL_CONSTANTS),
             _ => break,
         };
         let binding = declaration.split_once('=')
@@ -370,9 +372,10 @@ fn application_main() -> Result<()> {
     }
     external_enums.reverse();
     external_records.reverse();
+    external_constants.reverse();
     if arguments.len() < 8 || arguments[1] != "--emit" || arguments[3] != "--function" {
         return Err(anyhow!(
-            "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
+            "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--extern-const CRATE=PATH]... [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
         ));
     }
     let emit = parse_emit_kind(&arguments[2])?;
@@ -392,7 +395,7 @@ fn application_main() -> Result<()> {
         ),
         _ => {
             return Err(anyhow!(
-                "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
+                "usage: mrml-rustc --emit elf64|coff|pe|elf-executable --function NAME [-C overflow-checks=yes|no] INPUT -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--extern-const CRATE=PATH]... [--target-os linux|windows]; or mrml-rustc --link-coff|--link-elf INPUT... --entry NAME -o OUTPUT"
             ));
         }
     };
@@ -427,15 +430,19 @@ fn application_main() -> Result<()> {
     let records = parse_external_declarations(
         &external_records, &record_sources, target, ExternalRecord::parse,
     )?;
+    let constant_sources = read_external_type_sources(&external_constants, &mut remaining_type_bytes)?;
+    let usize_constants = parse_external_declarations(
+        &external_constants, &constant_sources, target, ExternalUsizeConstant::parse,
+    )?;
     let imports = HostedTypeImports { unit_enums: &unit_enums, records: &records };
-    let (object, symbol) = compile_hosted_source_function_with_type_imports::<
+    let (object, symbol) = compile_hosted_source_function_with_imports::<
         MAX_OBJECT_BYTES,
         MAX_CODE_BYTES,
         MAX_ITEMS,
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(&source, function, object_format, target, options, imports)
+    >(&source, function, object_format, target, options, imports, &usize_constants)
     .map_err(|error| format_compile_error(input, &source, error))?;
     match emit {
         EmitKind::Object(_) => {

@@ -420,6 +420,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
     fn supplies_external_crate(&self, crate_name: &str) -> bool {
         self.external_enums().any(|item| item.crate_name == crate_name)
             || self.external_records.iter().any(|item| item.crate_name == crate_name)
+            || self.external_constants.iter().any(|item| item.crate_name == crate_name)
     }
 
     fn external_type_import(
@@ -437,7 +438,10 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         }) {
             Some(ExternalUse::Record { declaration, relative_root })
         } else {
-            None
+            let declaration = self.external_constants.iter().position(|item| {
+                item.crate_name == crate_name && item.name == name
+            })?;
+            Some(ExternalUse::Constant { declaration: u8::try_from(declaration).ok()?, relative_root })
         }
     }
 }

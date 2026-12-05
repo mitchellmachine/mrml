@@ -7120,6 +7120,11 @@ fn preanalyze_runtime_source_reads<
     expression_use: SourceExpressionUse,
 ) -> Result<(), CodegenError> {
     let parser = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(expression);
+    let parser = if expression_use == SourceExpressionUse::Return {
+        parser.with_local_const_generic_calls()
+    } else {
+        parser
+    };
     let tree = match expression_use {
         SourceExpressionUse::ControlCondition => parser.parse_condition(),
         SourceExpressionUse::Value | SourceExpressionUse::Return => parser.parse(),
@@ -19161,6 +19166,7 @@ fn runtime_non_binary_expression_type<
             if let Some(target) =
                 resolver.resolve_runtime_call::<MAX_PARAMETERS>(callee, argument_count)
             {
+                resolver.runtime_const_argument(callee, argument_count)?;
                 Ok(runtime_type_from_scalar(target.return_type))
             } else if resolver.call_resolves_bool(callee, argument_count) {
                 Ok(RuntimeExpressionType::Bool)
