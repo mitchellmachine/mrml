@@ -340,7 +340,7 @@ impl Repository {
                 if short_branch {
                     let inner = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                         .ok_or(RepositoryError::UnsupportedLayout)?;
-                    if !matches!(inner, "core" | "extensions" | "user") {
+                    if !matches!(inner, "core" | "extensions" | "user" | "gpg" | "gpg \"ssh\"") {
                         let (kind, name) = inner.split_once(" \"").ok_or(RepositoryError::UnsupportedLayout)?;
                         let name = name.strip_suffix('"').ok_or(RepositoryError::UnsupportedLayout)?;
                         if !matches!(kind, "branch" | "remote") || !ordinary(name) || name.contains(' ') {
@@ -362,6 +362,13 @@ impl Repository {
                 },
                 "[extensions]" => key == "objectformat" && value == "sha256",
                 "[user]" => matches!(key,"name"|"email"),
+                // Status never signs or verifies. Accept the exact SSH settings
+                // used by the verification workflow without resolving the file.
+                "[gpg]" => key.eq_ignore_ascii_case("format") && value == "ssh",
+                "[gpg \"ssh\"]" => key.eq_ignore_ascii_case("allowedSignersFile")
+                    && !value.is_empty()
+                    && !value.contains(['"', '\\', '#', ';'])
+                    && !value.chars().any(char::is_control),
                 _ if short_branch && section.starts_with("[branch \"") =>
                     matches!(key, "remote" | "merge") && !value.contains(['"', '\\', '#', ';']),
                 _ if short_branch && section.starts_with("[remote \"") =>
@@ -546,5 +553,61 @@ impl Repository {
             } else { out.push(path); }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_ignores_only_the_supported_ssh_signing_settings() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let root = join_path(
+                &mrml_runtime::temporary_directory(),
+                &mrml_runtime::mrml_format!(
+                    "mrml-status-ssh-{format:?}-{}",
+                    mrml_runtime::process_id(),
+                ),
+            );
+            let repo = Repository::init_with_format(&root, format).unwrap();
+            repo.set_config_value("core", "filemode", "false").unwrap();
+            write_file(&join_path(&root, "tracked"), b"initial\n").unwrap();
+            repo.stage(&Vector::from([Text::from("tracked")])).unwrap();
+            repo.commit("fixture", "fixture", "fixture@example.invalid", 1)
+                .unwrap();
+            write_file(&join_path(&root, "tracked"), b"edited\n").unwrap();
+            let config_path = join_path(&repo.git_dir, "config");
+            let config = read_file_text_bounded(&config_path, 4096).unwrap();
+            let before_short = Repository::short_branch_status_at(&root).unwrap();
+            let before_porcelain = Repository::release_porcelain_at(&root, false).unwrap();
+
+            let supported = mrml_runtime::mrml_format!(
+                "{config}\n[gpg]\nformat = ssh\n[gpg \"ssh\"]\nallowedSignersFile = absent file\n",
+            );
+            write_file(&config_path, supported.as_bytes()).unwrap();
+            assert_eq!(Repository::short_branch_status_at(&root).unwrap(), before_short);
+            assert_eq!(Repository::release_porcelain_at(&root, false).unwrap(), before_porcelain);
+            assert_eq!(read_file_text_bounded(&config_path, 4096).unwrap(), supported);
+
+            for unsupported in [
+                "[gpg]\nprogram = inert\n",
+                "[gpg \"ssh\"]\nprogram = inert\n",
+                "[gpg \"ssh\"]\ndefaultKeyCommand = inert\n",
+                "[include]\npath = absent.conf\n",
+                "[gpg \"ssh\"]\nallowedSignersFile = continued\\\n",
+            ] {
+                let rejected = mrml_runtime::mrml_format!("{supported}{unsupported}");
+                write_file(&config_path, rejected.as_bytes()).unwrap();
+                assert_eq!(
+                    Repository::release_porcelain_at(&root, false),
+                    Err(RepositoryError::UnsupportedLayout),
+                );
+                assert_eq!(
+                    Repository::short_branch_status_at(&root),
+                    Err(RepositoryError::UnsupportedLayout),
+                );
+            }
+        }
     }
 }
