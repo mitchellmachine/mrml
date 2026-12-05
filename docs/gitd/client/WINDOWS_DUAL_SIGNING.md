@@ -114,6 +114,14 @@ blob from the broker receipt. MRML then runs `verify-dual` against that
 commit. Atomic publication to a remote and a fresh receiver fetch remain
 separate transport acceptance tests.
 
+For a local proof inventory, run
+`mrml-git -C REPO notes --ref=mrml-ml-dsa-65-v1 list FULL_COMMIT_ID` in a
+primary checkout. The full ref spelling `refs/notes/mrml-ml-dsa-65-v1` also
+works. The command prints the proof blob ID and checks that the selected commit
+and blob exist. To authenticate both signatures, use `verify-dual` with
+independently trusted keys.
+
+
 ## Production acceptance checks
 
 - Start an ordinary interactive process in the user's logon session with an
