@@ -45,6 +45,10 @@ fn main() {
         }
         c.output().unwrap()
     };
+    if a.first().is_some_and(|arg| arg == "--proof-note-list") {
+        proof_note_list(&a[1..], invoke);
+        return;
+    }
     if a.first().is_some_and(|arg| arg == "--linked-verification") {
         linked_verification(&a[1..], invoke);
         return;
@@ -456,4 +460,54 @@ fn linked_verification(
     assert!(!admin.join("index.lock").exists());
     assert!(!common.join("index.lock").exists());
     println!("PASS {}-hex linked SSH and dual verification, independent pins, shared proof and shallow refusals, mirror gate and unchanged repository", tip.len());
+}
+
+// Pass NATIVE REPO COMMIT UNANNOTATED_COMMIT EXPECTED [STOCK]. The Windows
+// oracle records the exact stdout for replay on a host without stock Git.
+fn proof_note_list(
+    args: &[String],
+    invoke: impl Fn(&[String], &Path, bool, &[&str]) -> Output,
+) {
+    assert!(matches!(args.len(), 5 | 6));
+    let [native, repo, commit, unannotated, expected] = &args[..5] else {
+        unreachable!()
+    };
+    assert!(matches!(commit.len(), 40 | 64) && unannotated.len() == commit.len());
+    let repo = Path::new(repo);
+    let admin = repo.join(".git");
+    let notes = admin.join("refs/notes/mrml-ml-dsa-65-v1");
+    let ref_file = if notes.is_file() { notes } else { admin.join("packed-refs") };
+    let before = [admin.join("HEAD"), admin.join("index"), admin.join("config"), ref_file]
+        .map(|path| {
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        });
+    let stock = args.get(5);
+    let binaries = [native.clone(), stock.cloned().unwrap_or_default()];
+    let run = |native, values: &[&str]| invoke(&binaries, repo, native, values);
+    let short = "--ref=mrml-ml-dsa-65-v1";
+    let full = "--ref=refs/notes/mrml-ml-dsa-65-v1";
+    if stock.is_some() {
+        let answer = ok(run(false, &["notes", short, "list", commit]));
+        let id = answer.strip_suffix(b"\n").unwrap();
+        assert_eq!(id.len(), commit.len());
+        assert!(id.iter().all(u8::is_ascii_hexdigit));
+        assert_eq!(ok(run(false, &["notes", full, "list", commit])), answer);
+        refuse(run(false, &["notes", short, "list", unannotated]));
+        fs::write(expected, answer).unwrap();
+    }
+    let answer = fs::read(expected).unwrap();
+    for reference in [short, full] {
+        assert_eq!(ok(run(true, &["notes", reference, "list", commit])), answer);
+    }
+    refuse(run(true, &["notes", short, "list", unannotated]));
+    refuse(run(true, &["notes", short, "list", &"1".repeat(commit.len())]));
+    refuse(run(true, &["notes", short, "list", "HEAD"]));
+    refuse(run(true, &["notes", "--ref=notes", "list", commit]));
+    refuse(run(true, &["notes", short, "list"]));
+    for (path, bytes) in before {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    assert!(!admin.join("index.lock").exists());
+    println!("PASS {}-hex exact proof note ID, bounded refusals and unchanged repository", commit.len());
 }

@@ -70,11 +70,39 @@ impl Repository {
             pq,
         )
     }
+    /// Locate the regular proof blob for one exact commit. This does not verify
+    /// either signature or grant authority to publish or change a note.
+    pub fn commit_proof_blob_id(
+        &self,
+        reference: &str,
+        revision: &str,
+    ) -> Result<ObjectId, RepositoryError> {
+        if reference != NOTES && Some(reference) != NOTES.strip_prefix("refs/notes/") {
+            return Err(RepositoryError::InvalidReference);
+        }
+        let id = ObjectId::parse_for(self.object_format(), revision)
+            .ok_or(RepositoryError::InvalidReference)?;
+        if self.read_object(id)?.kind != ObjectKind::Commit {
+            return Err(RepositoryError::InvalidReference);
+        }
+        let tip = self.resolve_revision(NOTES)?;
+        Ok(self.commit_proof_blob_at(id, tip)?.0)
+    }
+
+
     pub(super) fn commit_proof_at(
         &self,
         id: ObjectId,
         tip: ObjectId,
     ) -> Result<mrml_runtime::Vector<u8>, RepositoryError> {
+        Ok(self.commit_proof_blob_at(id, tip)?.1)
+    }
+
+    fn commit_proof_blob_at(
+        &self,
+        id: ObjectId,
+        tip: ObjectId,
+    ) -> Result<(ObjectId, mrml_runtime::Vector<u8>), RepositoryError> {
         let mut tree = self.read_commit(tip)?.tree;
         let hex = id.to_hex();
         let mut remaining = hex.as_str();
@@ -102,7 +130,7 @@ impl Repository {
                     if note.kind != ObjectKind::Blob {
                         return Err(RepositoryError::Signing);
                     }
-                    return Ok(note.contents);
+                    return Ok((id, note.contents));
                 }
                 (None, Some(next)) => {
                     tree = next;
