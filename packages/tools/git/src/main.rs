@@ -596,6 +596,7 @@ fn help() {
         "[-C PATH] ssh <add|set|auth|info|check> ...",
         "[-C PATH] signing configure-openpgp <seed> [public-key [primary-fingerprint [sha256|sha384|sha512]]]",
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
+        "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name]",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
@@ -2800,6 +2801,17 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "migrate-sha256" => migration_command(tail),
         "verify-mrml" => verify_mrml(tail),
+        "notes" if tail.len() == 3 && tail[1] == "list" => {
+            let reference = tail[0]
+                .strip_prefix("--ref=")
+                .ok_or_else(|| anyhow!("expected an explicit MRML proof notes ref"))?;
+            checked_positionals(&tail[2..])?;
+            let id = native_repository(repository)?
+                .commit_proof_blob_id(reference, &tail[2])
+                .map_err(|error| anyhow!("{}", error))?;
+            println!("{}", id);
+            Ok(())
+        }
         "format-patch" | "am" | "verify-mailbox" => mailbox_command(cli.command.as_str(), tail, repository),
         "verify-dual" if tail.len() == 3 || (tail.len() == 4 && tail[0] == "--all") => {
             require_experimental_ssh()?;
