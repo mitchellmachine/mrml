@@ -1210,15 +1210,29 @@ mod tests {
         assert_eq!(tcp_hello[38], 32);
     }
 
+    fn live_test_host(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|host| !host.is_empty())
+    }
+
     #[test]
+    fn live_tls_host_requires_nonblank_opt_in() {
+        assert_eq!(live_test_host(None), None);
+        assert_eq!(live_test_host(Some("")), None);
+        assert_eq!(live_test_host(Some(" \t\r\n\u{2003}")), None);
+        assert_eq!(live_test_host(Some("  tls-fixture.invalid  ")), Some("tls-fixture.invalid"));
+    }
+
+    #[test]
+    #[ignore = "requires explicit selection and a configured live TLS endpoint"]
     fn live_authenticated_handshake_when_configured() {
-        let Some(host) = mrml_runtime::environment_variable("MRML_TLS_LIVE_HOST") else {
+        let configured = mrml_runtime::environment_variable("MRML_TLS_LIVE_HOST");
+        let Some(host) = live_test_host(configured.as_deref()) else {
             return;
         };
         let port = mrml_runtime::environment_variable("MRML_TLS_LIVE_PORT")
             .and_then(|p| p.parse().ok())
             .unwrap_or(443);
-        let mut tls = TlsClientStream::connect(&host, port).unwrap();
+        let mut tls = TlsClientStream::connect(host, port).unwrap();
         if mrml_runtime::environment_variable("MRML_TLS_REQUIRE_HYBRID").is_some() {
             assert_eq!(tls.negotiated_group(), X25519_MLKEM768);
         }
