@@ -3474,12 +3474,20 @@ impl<'source> EnumDeclaration<'source> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForeignCFunction<'source> {
+    pub name: &'source str,
+    pub name_span: Span,
+    pub return_type: TypeRef<'source>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Item<'source, const MAX_PARAMETERS: usize> {
     UseAlias(UseAlias<'source>),
     TypeAlias(TypeAlias<'source>),
     Struct(StructDeclaration<'source>),
     Enum(EnumDeclaration<'source>),
     Function(Function<'source, MAX_PARAMETERS>),
+    ForeignCFunction(ForeignCFunction<'source>),
     Const(ConstItem<'source>),
     Static(ConstItem<'source>),
     Trait(TraitDeclaration<'source>),
@@ -3606,6 +3614,7 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         }
         self.items().iter().flatten().find(|item| match item {
             Item::Function(function) => function.name == name,
+            Item::ForeignCFunction(function) => function.name == name,
             Item::Const(constant) | Item::Static(constant) => constant.name == name,
             _ => false,
         })
@@ -4274,6 +4283,7 @@ pub enum ParseErrorKind {
     ExportNameRequiresFunction,
     ConflictingExportName,
     UnsupportedAbi,
+    UnsupportedForeignCDeclaration,
     ExpectedAttributeDelimiter,
     ExpectedIdentifier,
     ExpectedAssignmentTarget,
@@ -6972,6 +6982,24 @@ impl<'source> Parser<'source> {
             return Err(self.error(ParseErrorKind::ExpectedItem, keyword));
         }
         Ok(abi)
+    }
+
+    fn foreign_c_function(&mut self) -> Result<ForeignCFunction<'source>, ParseError> {
+        let error = ParseErrorKind::UnsupportedForeignCDeclaration;
+        for qualifier in ["safe", "fn"] {
+            let token = self.take()?;
+            if !token.is_some_and(|token| token.text == qualifier) {
+                return Err(self.error(error, token));
+            }
+        }
+        let name = self.named_identifier()?;
+        self.expect_kind(TokenKind::OpenParen, error)?;
+        self.expect_kind(TokenKind::CloseParen, error)?;
+        self.expect_kind(TokenKind::Arrow, error)?;
+        let return_type = self.type_until(&[TokenKind::Semicolon, TokenKind::CloseBrace])?;
+        self.expect_kind(TokenKind::Semicolon, ParseErrorKind::ExpectedSemicolon)?;
+        self.expect_kind(TokenKind::CloseBrace, error)?;
+        Ok(ForeignCFunction { name: name.text, name_span: name.span, return_type })
     }
 
     fn function_generic_parameters(&mut self) -> Result<&'source str, ParseError> {
@@ -10755,20 +10783,27 @@ impl<'source> Parser<'source> {
                             }) {
                                 return Err(self.error(ParseErrorKind::UnsupportedAbi, abi));
                             }
-                            let function_keyword = self.take()?;
-                            if !function_keyword.is_some_and(|token| token.text == "fn") {
-                                return Err(
-                                    self.error(ParseErrorKind::ExpectedItem, function_keyword)
-                                );
+                            if self.take_text("{")?.is_some() {
+                                if visibility.is_some() || no_mangle || naked || function_hint.is_some() {
+                                    return Err(self.error(ParseErrorKind::UnsupportedForeignCDeclaration, abi));
+                                }
+                                Item::ForeignCFunction(self.foreign_c_function()?)
+                            } else {
+                                let function_keyword = self.take()?;
+                                if !function_keyword.is_some_and(|token| token.text == "fn") {
+                                    return Err(
+                                        self.error(ParseErrorKind::ExpectedItem, function_keyword)
+                                    );
+                                }
+                                Item::Function(self.function(
+                                    public,
+                                    false,
+                                    true,
+                                    FunctionAbi::C,
+                                    no_mangle,
+                                    naked,
+                                )?)
                             }
-                            Item::Function(self.function(
-                                public,
-                                false,
-                                true,
-                                FunctionAbi::C,
-                                no_mangle,
-                                naked,
-                            )?)
                         }
                         _ => return Err(self.error(ParseErrorKind::ExpectedItem, qualifier)),
                     }

@@ -17,6 +17,7 @@ pub enum ObjectError {
     OffsetOverflow,
     InvalidRelocationOffset,
     InvalidReadonlyDataOffset,
+    InvalidStackAllocation,
     TooManyRelocations,
 }
 
@@ -683,22 +684,69 @@ pub fn emit_x86_64_coff_with_relocations<
     code: &MachineCode<MAX_CODE_BYTES>,
     relocations: &[X86_64PcRelativeRelocation<'_>],
 ) -> Result<ObjectFile<MAX_OBJECT_BYTES>, ObjectError> {
+    emit_x86_64_coff_relocatable(symbol, code, relocations, None)
+}
+
+pub(crate) fn emit_x86_64_coff_with_stack_allocation<
+    const MAX_OBJECT_BYTES: usize,
+    const MAX_CODE_BYTES: usize,
+>(
+    symbol: &str,
+    code: &MachineCode<MAX_CODE_BYTES>,
+    call: X86_64PcRelativeRelocation<'_>,
+    stack_allocation: u8,
+) -> Result<ObjectFile<MAX_OBJECT_BYTES>, ObjectError> {
+    let prologue = [0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x83, 0xec, stack_allocation];
+    let epilogue = [0x48, 0x83, 0xc4, stack_allocation, 0xc3];
+    if stack_allocation != 40 || !code.bytes().starts_with(&prologue)
+        || !code.bytes().ends_with(&epilogue)
+    {
+        return Err(ObjectError::InvalidStackAllocation);
+    }
+    let prologue_size = prologue.len() as u8;
+    // Version 1, one UWOP_ALLOC_SMALL, no handler or frame register.
+    let allocation_code = ((stack_allocation / 8 - 1) << 4) | 2;
+    let unwind_info = [1, prologue_size, 1, 0, prologue_size, allocation_code, 0, 0];
+    emit_x86_64_coff_relocatable(symbol, code, &[call], Some(unwind_info))
+}
+
+fn emit_x86_64_coff_relocatable<const MAX_OBJECT_BYTES: usize, const MAX_CODE_BYTES: usize>(
+    symbol: &str,
+    code: &MachineCode<MAX_CODE_BYTES>,
+    relocations: &[X86_64PcRelativeRelocation<'_>],
+    unwind_info: Option<[u8; 8]>,
+) -> Result<ObjectFile<MAX_OBJECT_BYTES>, ObjectError> {
     validate_symbol(symbol)?;
-    if relocations.is_empty() {
+    if relocations.is_empty() && unwind_info.is_none() {
         return emit_x86_64_coff(symbol, code);
     }
     validate_relocations(code, relocations)?;
-    let raw_data_offset = COFF_HEADER_BYTES + COFF_SECTION_HEADER_BYTES;
+    let section_count = if unwind_info.is_some() { 3 } else { 1 };
+    let raw_data_offset = COFF_HEADER_BYTES + COFF_SECTION_HEADER_BYTES * section_count;
     let relocation_offset = raw_data_offset
         .checked_add(code.len())
         .ok_or(ObjectError::OffsetOverflow)?;
-    let symbol_offset = relocation_offset
+    let relocations_end = relocation_offset
         .checked_add(
             10usize
                 .checked_mul(relocations.len())
                 .ok_or(ObjectError::OffsetOverflow)?,
         )
         .ok_or(ObjectError::OffsetOverflow)?;
+    // The unwind info and the three RVA fields of its runtime-function entry.
+    let unwind_offsets = if unwind_info.is_some() {
+        let xdata = relocations_end.checked_add(3).ok_or(ObjectError::OffsetOverflow)? & !3;
+        let pdata = xdata.checked_add(8).ok_or(ObjectError::OffsetOverflow)?;
+        let pdata_relocations = pdata.checked_add(12).ok_or(ObjectError::OffsetOverflow)?;
+        Some((xdata, pdata, pdata_relocations))
+    } else {
+        None
+    };
+    let symbol_offset = if let Some((_, _, pdata_relocations)) = unwind_offsets {
+        pdata_relocations.checked_add(30).ok_or(ObjectError::OffsetOverflow)?
+    } else {
+        relocations_end
+    };
     let symbol_long = symbol.len() > 8;
     let symbol_string_bytes = if symbol_long {
         symbol
@@ -722,11 +770,11 @@ pub fn emit_x86_64_coff_with_relocations<
     let mut writer = Writer::new();
 
     writer.u16(0x8664)?;
-    writer.u16(1)?;
+    writer.u16(section_count as u16)?;
     writer.u32(0)?;
     writer.u32(to_u32(symbol_offset)?)?;
     writer.u32(to_u32(
-        1usize
+        (1usize + usize::from(unwind_info.is_some()))
             .checked_add(relocations.len())
             .ok_or(ObjectError::OffsetOverflow)?,
     )?)?;
@@ -743,6 +791,10 @@ pub fn emit_x86_64_coff_with_relocations<
     writer.u16(u16::try_from(relocations.len()).map_err(|_| ObjectError::OffsetOverflow)?)?;
     writer.u16(0)?;
     writer.u32(0x6000_0020)?;
+    if let Some((xdata, pdata, pdata_relocations)) = unwind_offsets {
+        emit_coff_unwind_section(&mut writer, b".xdata\0\0", xdata, 8, 0, 0)?;
+        emit_coff_unwind_section(&mut writer, b".pdata\0\0", pdata, 12, pdata_relocations, 3)?;
+    }
     writer.write(code.bytes())?;
     for (index, relocation) in relocations.iter().enumerate() {
         writer.u32(to_u32(relocation.offset)?)?;
@@ -752,6 +804,20 @@ pub fn emit_x86_64_coff_with_relocations<
                 .ok_or(ObjectError::OffsetOverflow)?,
         )?)?;
         writer.u16(4)?;
+    }
+
+    if let Some(unwind_info) = unwind_info {
+        writer.align(4)?;
+        writer.write(&unwind_info)?;
+        writer.u32(0)?;
+        writer.u32(to_u32(code.len())?)?;
+        writer.u32(0)?;
+        let unwind_symbol = to_u32(1 + relocations.len())?;
+        for (offset, target) in [(0, 0), (4, 0), (8, unwind_symbol)] {
+            writer.u32(offset)?;
+            writer.u32(target)?;
+            writer.u16(3)?; // IMAGE_REL_AMD64_ADDR32NB
+        }
     }
 
     coff_symbol_name(&mut writer, symbol, 4)?;
@@ -778,6 +844,13 @@ pub fn emit_x86_64_coff_with_relocations<
                 .ok_or(ObjectError::OffsetOverflow)?;
         }
     }
+    if unwind_info.is_some() {
+        writer.write(b".xdata\0\0")?;
+        writer.u32(0)?;
+        writer.i16(2)?;
+        writer.u16(0)?;
+        writer.write(&[3, 0])?;
+    }
     writer.u32(to_u32(string_table_size)?)?;
     if symbol_long {
         writer.write(symbol.as_bytes())?;
@@ -790,6 +863,26 @@ pub fn emit_x86_64_coff_with_relocations<
         }
     }
     Ok(writer.finish())
+}
+
+fn emit_coff_unwind_section<const MAX_BYTES: usize>(
+    writer: &mut Writer<MAX_BYTES>,
+    name: &[u8; 8],
+    offset: usize,
+    size: u32,
+    relocation_offset: usize,
+    relocation_count: u16,
+) -> Result<(), ObjectError> {
+    writer.write(name)?;
+    writer.u32(0)?;
+    writer.u32(0)?;
+    writer.u32(size)?;
+    writer.u32(to_u32(offset)?)?;
+    writer.u32(to_u32(relocation_offset)?)?;
+    writer.u32(0)?;
+    writer.u16(relocation_count)?;
+    writer.u16(0)?;
+    writer.u32(0x4030_0040) // Read-only initialized data, aligned to four bytes.
 }
 
 pub fn emit_x86_64_coff_with_readonly_data<

@@ -4535,3 +4535,45 @@ fn x86_64_naked_register(register: &str) -> Option<u8> {
         _ => return None,
     })
 }
+
+pub(crate) fn emit_windows_c_byte_pair_return<const MAX_BYTES: usize>(
+    value: u16,
+) -> Result<MachineCode<MAX_BYTES>, CodegenErrorKind> {
+    let [low, high] = value.to_le_bytes();
+    // Windows x64 C ABI returns the complete two-byte aggregate in AX.
+    MachineCode::from_bytes(&[0xf3, 0x0f, 0x1e, 0xfa, 0xb8, low, high, 0, 0, 0xc3])
+}
+
+pub(crate) fn emit_windows_c_record_field_call<const MAX_BYTES: usize>(
+    result_offset: usize,
+    field_offset: usize,
+    stack_allocation: usize,
+) -> Result<MachineCode<MAX_BYTES>, CodegenErrorKind> {
+    if stack_allocation != 40 || !(32..=37).contains(&result_offset)
+        || !(result_offset..result_offset + 3).contains(&field_offset)
+    {
+        return Err(CodegenErrorKind::UnsupportedRuntimeType);
+    }
+    let stack_allocation = stack_allocation as u8;
+    MachineCode::from_bytes(&[
+        0xf3, 0x0f, 0x1e, 0xfa,                  // endbr64
+        0x48, 0x83, 0xec, stack_allocation,      // sub rsp, 40
+        0x48, 0x8d, 0x4c, 0x24, result_offset as u8, // lea rcx, [rsp + result]
+        0xe8, 0, 0, 0, 0,                       // call producer
+        0x0f, 0xb6, 0x44, 0x24, field_offset as u8,  // movzx eax, byte [rsp + field]
+        0x48, 0x83, 0xc4, stack_allocation,      // add rsp, 40
+        0xc3,                                  // ret
+    ])
+}
+
+pub(crate) fn emit_windows_c_byte_triple_return<const MAX_BYTES: usize>(
+    [first, second, third]: [u8; 3],
+) -> Result<MachineCode<MAX_BYTES>, CodegenErrorKind> {
+    MachineCode::from_bytes(&[
+        0xf3, 0x0f, 0x1e, 0xfa,          // endbr64
+        0x66, 0xc7, 0x01, first, second, // mov word ptr [rcx], first two bytes
+        0xc6, 0x41, 0x02, third,         // mov byte ptr [rcx + 2], third byte
+        0x48, 0x89, 0xc8,                // mov rax, rcx (return the result pointer)
+        0xc3,                            // ret
+    ])
+}

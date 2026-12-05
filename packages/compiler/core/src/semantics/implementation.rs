@@ -243,6 +243,7 @@ pub enum SemanticErrorKind {
     CyclicImport,
     UnknownScalarTypeAliasTarget,
     UnsupportedStructFieldType,
+    UnsupportedForeignCResultType,
     TransparentLayoutRequiresHostedTarget,
     TooManyTransparentLayoutFields,
     UnsupportedSizeOfType,
@@ -374,6 +375,9 @@ pub fn analyze_constants<
     for (item_index, member) in module.members() {
         let (name, name_span, namespaces) = match member {
             ModuleMember::Item(Item::Function(function)) => {
+                (function.name, function.name_span, VALUE_NAMESPACE)
+            }
+            ModuleMember::Item(Item::ForeignCFunction(function)) => {
                 (function.name, function.name_span, VALUE_NAMESPACE)
             }
             ModuleMember::Item(Item::Const(constant)) if constant.name == "_" => {
@@ -535,6 +539,15 @@ pub fn analyze_constants<
                             span: parameter.span,
                         });
                     }
+                }
+                continue;
+            }
+            Item::ForeignCFunction(function) => {
+                if !module.local_record(function.return_type.text).is_some_and(|record| record.c_repr) {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::UnsupportedForeignCResultType,
+                        span: function.return_type.span,
+                    });
                 }
                 continue;
             }
