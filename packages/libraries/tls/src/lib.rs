@@ -8,6 +8,8 @@ mod ocsp;
 mod server;
 mod trust;
 mod x509;
+#[cfg(test)]
+mod local_console_clock_fixture;
 pub use client::{
     MetadataOriginPolicy, MetadataResponse, QuicApplicationSecrets, QuicHandshakeSecrets, QuicTlsClientHandshake, TlsClientStream,
 };
