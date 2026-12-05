@@ -239,7 +239,7 @@ pub use remote::{
     fetch_https_authenticated, fetch_dual_https, fetch_mirror_objects, publish_dual_https, fetch_ssh, inspect_ssh, push_https_authenticated,
     push_https_protected_authenticated, push_ssh,
 };
-pub use repository::{CheckpointPlan, PlannedCheckpointObject, mailbox, migration};
+pub use repository::{CheckpointPlan, LocalClonePlan, PlannedCheckpointObject, mailbox, migration};
 pub use repository::{DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, dual_commit_binding,
     BlameLine, FetchPackLimits, GitSignatureFormat, LocalCommitVerification, MergeOutcome, NativeChange, NativeChangeKind,
     RebaseOutcome, Repository, RepositoryError,
