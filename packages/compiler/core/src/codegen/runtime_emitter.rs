@@ -1831,6 +1831,7 @@ impl<
         caller_tree: &crate::ExpressionTree<'_, MAX_NODES>,
         arguments: &[Option<crate::ExprId>],
         target: crate::RuntimeCallTarget<'tree, MAX_PARAMETERS>,
+        const_argument: Option<(&'tree str, crate::IntegerType, u64)>,
         depth: usize,
     ) -> Result<(), CodegenError> {
         const MAX_RUNTIME_CALL_DEPTH: usize = 8;
@@ -1842,7 +1843,8 @@ impl<
             return Err(self.error(CodegenErrorKind::RuntimeExpressionUnsupported));
         }
         if self.runtime_call_depth == MAX_RUNTIME_CALL_DEPTH
-            || target.parameter_count > MAX_PARAMETERS - self.saved_locals
+            || target.parameter_count + usize::from(const_argument.is_some())
+                > MAX_PARAMETERS - self.saved_locals
         {
             return Err(self.error(CodegenErrorKind::TooManyRuntimeLocals));
         }
@@ -1917,6 +1919,19 @@ impl<
             )?;
         }
         self.evaluation_depth -= argument_slots;
+        if let Some((name, ty, value)) = const_argument {
+            self.emit(&[0x48, 0xb8])?;
+            self.emit(&value.to_le_bytes())?;
+            self.emit(&[0x50])?;
+            self.push_runtime_local(
+                name,
+                RuntimeExpressionType::Integer(Some(ty)),
+                false,
+                true,
+                1,
+                None,
+            )?;
+        }
         let body =
             crate::parser::parse_function_body::<MAX_PARAMETERS, MAX_NODES>(target.body_expression)
                 .map_err(|error| self.error(CodegenErrorKind::Body(error.kind)))?;
@@ -5801,7 +5816,9 @@ impl<
                     .resolver
                     .resolve_runtime_call::<MAX_PARAMETERS>(callee, argument_count)
                 {
-                    return self.emit_runtime_call(tree, &arguments, target, depth + 1);
+                    let const_argument = self.resolver.runtime_const_argument(callee, argument_count)
+                        .map_err(|kind| self.error(kind))?;
+                    return self.emit_runtime_call(tree, &arguments, target, const_argument, depth + 1);
                 }
                 let arguments =
                     evaluate_runtime_call_arguments(tree, arguments, argument_count, self.resolver)
@@ -7473,7 +7490,9 @@ impl<
                 ) {
                     return Err(self.error(CodegenErrorKind::RuntimeTypeMismatch));
                 }
-                return self.emit_runtime_call(tree, &arguments, target, 1);
+                let const_argument = self.resolver.runtime_const_argument(callee, argument_count)
+                    .map_err(|kind| self.error(kind))?;
+                return self.emit_runtime_call(tree, &arguments, target, const_argument, 1);
             }
             let RuntimeExpressionType::Integer(Some(expected_integer_type)) = expected_type else {
                 return Err(self.error(CodegenErrorKind::RuntimeTypeMismatch));

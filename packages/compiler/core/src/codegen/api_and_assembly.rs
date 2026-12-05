@@ -140,6 +140,7 @@ pub enum CodegenErrorKind {
     UnsupportedRuntimeOperator,
     UnknownRuntimeName,
     RuntimeTypeMismatch,
+    LocalConstGenericArgumentType,
     InvalidRangeType,
     InvalidRangeBounds,
     RangeEndpointOutOfRange,

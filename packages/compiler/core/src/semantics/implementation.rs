@@ -274,6 +274,9 @@ pub enum SemanticErrorKind {
     ScalarConstCallArgumentTypeMismatch,
     TooManyConstants,
     UnsupportedConstantType,
+    UnsupportedGenericFunction,
+    LocalConstGenericArgumentCount,
+    LocalConstGenericArgumentType,
     ConstantAssertionFailed,
     ConstantOutOfRange,
     Expression(ExpressionErrorKind),
@@ -330,7 +333,19 @@ pub fn analyze_constants<
         constants: [None; MAX_CONSTANTS],
         count: 0,
     };
-    let mut declared_count = 0;
+    for (index, member) in module.members() {
+        let ModuleMember::Import(alias) = member else { continue };
+        if !alias.binds_name() || module.import_targets(index).external_constant.is_none() {
+            continue;
+        }
+        let Some(constant) = module.imported_constant(alias.name) else { continue };
+        if table.count == MAX_CONSTANTS {
+            return Err(SemanticError { kind: SemanticErrorKind::TooManyConstants, span: alias.name_span });
+        }
+        table.constants[table.count] = Some(constant);
+        table.count += 1;
+    }
+    let mut declared_count = table.count;
     let mut deferred: [Option<(&crate::ConstItem<'source>, &str)>; MAX_CONSTANTS] =
         [None; MAX_CONSTANTS];
     let mut deferred_count = 0;
@@ -388,6 +403,7 @@ pub fn analyze_constants<
             ModuleMember::Import(alias) => {
                 let targets = module.import_targets(item_index);
                 let has_value = targets.value.is_some()
+                    || targets.external_constant.is_some()
                     || targets.builtins.function.is_some()
                     || matches!(
                         targets.type_binding,
@@ -489,6 +505,29 @@ pub fn analyze_constants<
                 continue;
             }
             Item::Function(function) => {
+                if function.is_generic() {
+                    let machine_integer = |name| {
+                        crate::IntegerType::from_name(name)
+                            .is_some_and(|ty| !matches!(ty, crate::IntegerType::I128 | crate::IntegerType::U128))
+                    };
+                    let scalar_runtime_helper = function.parameter_count() == 1
+                        && function.parameters().iter().flatten().all(|parameter| machine_integer(parameter.ty.text))
+                        && function.return_type.is_some_and(|ty| machine_integer(ty.text));
+                    let supported = (function.constant || scalar_runtime_helper)
+                        && !function.unsafe_function
+                        && function.abi == crate::FunctionAbi::Rust
+                        && !function.no_mangle && function.where_predicate_count() == 0
+                        && function.const_integer_parameter().is_some_and(|(name, ty)| {
+                            (function.constant || machine_integer(ty.name()))
+                                && function.parameters().iter().flatten().all(|parameter| parameter.name != name)
+                        });
+                    if !supported {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::UnsupportedGenericFunction,
+                            span: function.name_span,
+                        });
+                    }
+                }
                 for parameter in function.parameters().iter().flatten() {
                     if module.binding_conflicts_with_value(parameter.name) {
                         return Err(SemanticError {
@@ -790,6 +829,12 @@ fn resolve_module_type_name_with_options<
         if let Some(record) = module.external_static_record_declaration(name) {
             return Ok(ResolvedSourceType::ExternalRecord(record));
         }
+        if name.contains('<')
+            && let Some(enumeration) = module.external_unit_enum_declaration(name)
+            && enumeration.layout_is_unresolved()
+        {
+            return Ok(ResolvedSourceType::ExternalNominalEnum(enumeration));
+        }
         let (identifier, qualified) = crate::parser::flat_type_name(name)
             .ok_or(SemanticErrorKind::UnknownScalarTypeAliasTarget)?;
         if !qualified {
@@ -1014,6 +1059,9 @@ fn module_array_length_binding<'source, const MAX_ITEMS: usize, const MAX_PARAME
     module: &Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
 ) -> Option<(&'source str, ScalarConstantType)> {
+    if let Some(constant) = module.imported_constant(name) {
+        return Some((constant.name, ScalarConstantType::Integer(Some(crate::IntegerType::Usize))));
+    }
     let constant = declared_module_constant(module, module.value_name(name)?)?;
     let ty = resolve_module_scalar_type_name(module, constant.ty.text).ok()?;
     Some((constant.name, ScalarConstantType::from_name(ty)?))
@@ -1740,7 +1788,7 @@ fn check_scalar_const_dependencies<
         let (name, span) = match expression.kind {
             ExprKind::Identifier(name) => (name, expression.span),
             ExprKind::Call { callee, .. } => (
-                callee,
+                const_call_parts(callee).0,
                 Span {
                     start: expression.span.start,
                     end: expression.span.start + callee.len(),
@@ -1766,6 +1814,8 @@ fn check_scalar_const_dependencies<
                 pending = Some(dependency.name);
             }
             Some(_) => {}
+            None if matches!(expression.kind, ExprKind::Identifier(_))
+                && module.imported_constant(name).is_some() => {}
             None => {
                 unresolved.get_or_insert(span);
             }
@@ -2235,7 +2285,10 @@ fn check_scalar_constant_types<
                 .map_or(expression.span, |operand| operand.span)
         };
         let inferred = match expression.kind {
-            ExprKind::Identifier(name) => match local_type(name) {
+            ExprKind::Identifier(name) => match local_type(name).or_else(|| {
+                module?.imported_constant(name)?;
+                Some(ScalarConstantType::Integer(Some(IntegerType::Usize)))
+            }) {
                 Some(ty) => Some(ty),
                 None => match declaration(name) {
                     Some(Item::Const(constant) | Item::Static(constant)) => {
@@ -2255,7 +2308,7 @@ fn check_scalar_constant_types<
                 arguments,
                 argument_count,
             } => {
-                let function = if local_type(callee).is_some() {
+                let function = if local_type(const_call_parts(callee).0).is_some() {
                     None
                 } else {
                     module.and_then(|module| find_declared_const_function(module, callee))
@@ -2267,6 +2320,10 @@ fn check_scalar_constant_types<
                             end: expression.span.start + callee.len(),
                         },
                     })?;
+                const_call_argument(function, callee, literal_pointer_bits).map_err(|kind| SemanticError {
+                    kind,
+                    span: expression.span,
+                })?;
                 if function.parameter_count() != argument_count {
                     return Err(SemanticError {
                         kind: SemanticErrorKind::ScalarConstCallArityMismatch,
@@ -2725,7 +2782,8 @@ fn evaluate_module_constant<
                 declaration.ty
             }
             ExprKind::Call { callee, .. } => {
-                let Item::Function(function) = module.value_item(module.value_name(callee)?)? else {
+                let name = module.value_name(const_call_parts(callee).0)?;
+                let Item::Function(function) = module.value_item(name)? else {
                     return None;
                 };
                 function.return_type?
@@ -2744,6 +2802,7 @@ fn evaluate_module_constant<
         crate::expression::ModuleInitializerMode::Scalar
     };
     let mut tree = crate::ExpressionParser::<MAX_EXPRESSION_NODES>::new(constant.initializer)
+        .with_local_const_generic_calls()
         .with_configuration_target(target)
         .with_value_binding_conflicts(&binding_conflicts)
         .with_const_binding_statements(&value_types)
@@ -3188,11 +3247,71 @@ impl<'source, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
         name: &str,
         constants: &ConstCallResolver<'_, '_>,
     ) -> Option<&crate::Function<'source, MAX_PARAMETERS>> {
-        if constants.has_nonconstant_binding(name) {
+        if constants.has_nonconstant_binding(const_call_parts(name).0) {
             return None;
         }
         find_declared_const_function(self.module, name)
     }
+}
+
+pub(crate) fn const_call_parts(callee: &str) -> (&str, Option<crate::Token<'_>>) {
+    if !callee.contains('<') {
+        return (callee, None);
+    }
+    let mut tokens = crate::Lexer::new(callee);
+    while let Ok(Some(token)) = tokens.next_token() {
+        if token.kind == crate::TokenKind::PathSeparator
+            && tokens.clone().next_token().ok().flatten().is_some_and(|open| open.text == "<")
+        {
+            let _ = tokens.next_token();
+            let name = &callee[..token.span.start];
+            let name = crate::parser::flat_type_name(name).map_or(name, |(name, _)| name);
+            return (name, tokens.next_token().ok().flatten());
+        }
+    }
+    (callee, None)
+}
+
+fn const_call_argument<'source, const MAX_PARAMETERS: usize>(
+    function: &crate::Function<'source, MAX_PARAMETERS>,
+    callee: &str,
+    pointer_bits: Option<u8>,
+) -> Result<Option<ConstCallArgument<'source>>, SemanticErrorKind> {
+    Ok(checked_integer_const_argument(function, callee, pointer_bits)?.map(
+        |(name, ty, value)| ConstCallArgument {
+            name,
+            ty: ConstCallType::Integer(ty),
+            value,
+            mutable: false,
+        },
+    ))
+}
+
+pub(crate) fn checked_integer_const_argument<'source, const MAX_PARAMETERS: usize>(
+    function: &crate::Function<'source, MAX_PARAMETERS>,
+    callee: &str,
+    pointer_bits: Option<u8>,
+) -> Result<Option<(&'source str, crate::IntegerType, u128)>, SemanticErrorKind> {
+    let actual = const_call_parts(callee).1;
+    let parameter = function.const_integer_parameter();
+    let (name, ty, actual) = match (parameter, actual) {
+        (None, None) if !function.is_generic() => return Ok(None),
+        (Some((name, ty)), Some(actual)) => (name, ty, actual),
+        _ => return Err(SemanticErrorKind::LocalConstGenericArgumentCount),
+    };
+    let invalid = SemanticErrorKind::LocalConstGenericArgumentType;
+    if actual.kind != crate::TokenKind::Integer {
+        return Err(invalid);
+    }
+    let literal = crate::expression::decode_integer(actual).map_err(|_| invalid)?;
+    if literal.suffix.is_some_and(|suffix| suffix != ty.name()) {
+        return Err(invalid);
+    }
+    let bits = ty.bits(pointer_bits.unwrap_or(64)).ok_or(invalid)? - u8::from(ty.is_signed());
+    if literal.value > signed_mask(bits) {
+        return Err(SemanticErrorKind::ConstantOutOfRange);
+    }
+    Ok(Some((name, ty, literal.value)))
 }
 
 fn find_declared_const_function<
@@ -3204,7 +3323,7 @@ fn find_declared_const_function<
     module: &'module Module<'source, MAX_ITEMS, MAX_PARAMETERS>,
     name: &str,
 ) -> Option<&'module crate::Function<'source, MAX_PARAMETERS>> {
-    let name = module.value_name(name)?;
+    let name = module.value_name(const_call_parts(name).0)?;
     module.items().iter().flatten().find_map(|item| match item {
         Item::Function(function)
             if function.name == name
@@ -3235,6 +3354,9 @@ pub(crate) fn evaluate_scalar_const_function<
     let function = context.find_const_function(name, &resolver)?;
     if function.parameter_count() != arguments.len() {
         return None;
+    }
+    if let Some(argument) = const_call_argument(function, name, Some(target.pointer_bits())).ok()? {
+        resolver.push(argument).ok()?;
     }
     for (parameter, value) in function.parameters().iter().flatten().zip(arguments) {
         let parameter_type = context.scalar_type_name(parameter.ty.text)?;
@@ -3404,6 +3526,9 @@ fn evaluate_integer_const_call<
     }
     let mut resolver = *constants;
     resolver.truncate(constants.constant_count)?;
+    if let Some(argument) = const_call_argument(function, callee, Some(context.target.pointer_bits()))? {
+        resolver.push(argument)?;
+    }
     for value in values[..argument_count].iter().flatten() {
         resolver.push(*value)?;
     }
@@ -3496,6 +3621,9 @@ fn evaluate_boolean_const_call<
     }
     let mut resolver = *constants;
     resolver.truncate(constants.constant_count)?;
+    if let Some(argument) = const_call_argument(function, callee, Some(context.target.pointer_bits()))? {
+        resolver.push(argument)?;
+    }
     for value in values[..argument_count].iter().flatten() {
         resolver.push(*value)?;
     }

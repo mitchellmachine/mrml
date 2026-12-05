@@ -1,10 +1,13 @@
 mod closed_enum;
 mod closed_record;
 
-use crate::semantics::{evaluate_scalar_const_function, resolve_module_scalar_type_name};
+use crate::semantics::{
+    checked_integer_const_argument, const_call_parts, evaluate_scalar_const_function,
+    resolve_module_scalar_type_name,
+};
 use crate::{
     CodegenErrorKind, CodegenOptions, ConstantResolver, ConstantTable, ExternalRecord,
-    ExternalUnitEnum, Item,
+    ExternalUnitEnum, ExternalUsizeConstant, Item,
     Module, ObjectError, ObjectFile, ParseErrorKind, Parser, SemanticErrorKind, SourceTraitDeclarationError,
     SourceTraitDeclarationTable, SourceTraitImplementationError, SourceTraitImplementationTable,
     SourceTraitObligationError, Span, TargetLayout, X86_64Abi, X86_64PcRelativeRelocation,
@@ -188,6 +191,32 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         })
     }
 
+    fn runtime_const_argument(
+        &self,
+        callee: &str,
+        argument_count: usize,
+    ) -> Result<Option<(&str, crate::IntegerType, u64)>, CodegenErrorKind> {
+        let Some(function) = self.local_runtime_function(callee, argument_count) else {
+            return Ok(None);
+        };
+        let argument =
+            checked_integer_const_argument(function, callee, Some(self.target.pointer_bits()))
+            .map_err(|kind| match kind {
+                SemanticErrorKind::LocalConstGenericArgumentCount => CodegenErrorKind::Expression(
+                    crate::ExpressionErrorKind::LocalConstGenericArgumentCount,
+                ),
+                SemanticErrorKind::ConstantOutOfRange => CodegenErrorKind::ValueOutOfRange,
+                _ => CodegenErrorKind::LocalConstGenericArgumentType,
+            })?;
+        argument
+            .map(|(name, ty, value)| {
+                u64::try_from(value)
+                    .map(|value| (name, ty, value))
+                    .map_err(|_| CodegenErrorKind::ValueOutOfRange)
+            })
+            .transpose()
+    }
+
     fn resolve_runtime_call<const CALL_PARAMETERS: usize>(
         &self,
         name: &str,
@@ -196,24 +225,7 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
         if argument_count > CALL_PARAMETERS {
             return None;
         }
-        let name = self.module.value_name(name)?;
-        let function = self
-            .module
-            .items()
-            .iter()
-            .flatten()
-            .find_map(|item| match item {
-                Item::Function(function)
-                    if function.name == name
-                        && !function.constant
-                        && !function.unsafe_function
-                        && function.abi == crate::FunctionAbi::Rust
-                        && function.parameter_count() == argument_count =>
-                {
-                    Some(function)
-                }
-                _ => None,
-            })?;
+        let function = self.local_runtime_function(name, argument_count)?;
         let return_type_name = function
             .return_type
             .map_or("()", |ty| runtime_type_name(self.module, ty.text));
@@ -237,6 +249,30 @@ impl<const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: u
             return_type,
             return_type_name,
             body_expression: function.body_expression,
+        })
+    }
+}
+
+impl<'source, const MAX_CONSTANTS: usize, const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>
+    PipelineResolver<'_, 'source, MAX_CONSTANTS, MAX_ITEMS, MAX_PARAMETERS>
+{
+    fn local_runtime_function(
+        &self,
+        callee: &str,
+        argument_count: usize,
+    ) -> Option<&crate::Function<'source, MAX_PARAMETERS>> {
+        let name = self.module.value_name(const_call_parts(callee).0)?;
+        self.module.items().iter().flatten().find_map(|item| match item {
+            Item::Function(function)
+                if function.name == name
+                    && !function.constant
+                    && !function.unsafe_function
+                    && function.abi == crate::FunctionAbi::Rust
+                    && function.parameter_count() == argument_count =>
+            {
+                Some(function)
+            }
+            _ => None,
         })
     }
 }
@@ -341,14 +377,46 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedPublicUseTarget) => {
                 "public re-exports currently require at least one supported public binding"
             }
+            CompileErrorKind::Semantic(SemanticErrorKind::LocalConstGenericArgumentCount)
+            | CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::LocalConstGenericArgumentCount,
+            ))
+            | CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                crate::ExpressionErrorKind::LocalConstGenericArgumentCount,
+            )) => "expected exactly one explicit const argument for a supported local function",
+            CompileErrorKind::Semantic(SemanticErrorKind::LocalConstGenericArgumentType)
+            | CompileErrorKind::Codegen(CodegenErrorKind::LocalConstGenericArgumentType) => {
+                "const argument does not match the declared integer parameter type"
+            }
+            CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::UnsupportedLocalConstGenericArgument,
+            )) => "expected a literal const argument in a local const function call",
+            CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedGenericFunction) => {
+                "function generic parameters parsed successfully, but hosted compilation requires monomorphization"
+            }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath) => {
-                "expected a local alias, a supported unit enum variant, an explicitly supplied external type, or a supported `core` import"
+                "expected a local alias, a supported unit enum variant, an explicitly supplied external declaration, or a supported `core` import"
             }
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedExternalRecordDeclaration) => {
                 "expected a standalone public Copy struct with uniform scalar fields or a single public Boolean field with inherent constants"
             }
             CompileErrorKind::Parse(ParseErrorKind::ExternalRecordTargetMismatch) => {
                 "external struct declaration was checked for a different target"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnresolvedExternalConstantDependency) => {
+                "external usize constant references a name missing from its supplied crate declarations"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::CyclicExternalConstantDependency) => {
+                "cycle in external usize constant dependencies"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::TooManyExternalConstantInputs) => {
+                "too many explicitly supplied external constant declarations"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExternalConstantTargetMismatch) => {
+                "the external constant declaration was checked for a different target"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::DuplicateExternalConstantInput) => {
+                "the external constant declaration duplicates a supplied crate and name"
             }
             CompileErrorKind::Parse(ParseErrorKind::TooManyExternalEnumInputs) => {
                 "too many explicitly supplied external enum declarations"
@@ -1159,7 +1227,7 @@ pub fn compile_source_function_with_symbol<
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(source, function_name, format, target, options, false, None, HostedTypeImports::default())
+    >(source, function_name, format, target, options, false, None, HostedTypeImports::default(), &[])
 }
 
 /// Compiles a hosted source file with an independent bounded import table.
@@ -1185,7 +1253,7 @@ pub fn compile_hosted_source_function_with_symbol<
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(source, function_name, format, target, options, true, None, HostedTypeImports::default())
+    >(source, function_name, format, target, options, true, None, HostedTypeImports::default(), &[])
 }
 
 /// Compiles a hosted source file with an explicitly supplied external enum layout.
@@ -1215,6 +1283,7 @@ pub fn compile_hosted_source_function_with_enum_import<
     >(
         source, function_name, format, target, options, true, external_unit_enum,
         HostedTypeImports::default(),
+        &[],
     )
 }
 
@@ -1224,11 +1293,89 @@ pub const MAX_HOSTED_EXTERNAL_ENUMS: usize = 11;
 /// The driver imports eighteen compiler records and three runtime records.
 pub const MAX_HOSTED_EXTERNAL_RECORDS: usize = 21;
 
+/// The production driver imports eleven compiler constants, including this limit.
+pub const MAX_HOSTED_EXTERNAL_CONSTANTS: usize = 11;
+
 /// Explicit standalone type inputs for hosted source compilation.
 #[derive(Clone, Copy, Default)]
 pub struct HostedTypeImports<'source> {
     pub unit_enums: &'source [ExternalUnitEnum<'source>],
     pub records: &'source [ExternalRecord<'source>],
+}
+
+#[test]
+fn hosted_usize_constant_imports_resolve_in_values_and_array_lengths() {
+    let target = TargetLayout::X86_64;
+    let constant = ExternalUsizeConstant::parse("limits", "pub const COUNT: usize = 0x2ausize;", target)
+        .unwrap();
+    let descriptors = [constant];
+    let compile = |source| compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+        source, "answer", ObjectFormat::Elf64, target, CodegenOptions::CHECKED,
+        HostedTypeImports::default(), &descriptors,
+    );
+    let entry = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32";
+    let imported = [ "use limits::COUNT as LENGTH; use self::LENGTH as N; ",
+        "type Buffer = [u8; N]; const SIZE: usize = core::mem::size_of::<Buffer>(); ",
+        "const ANSWER: i32 = (SIZE + N - 42) as i32; ",
+        entry, " { ANSWER }"].concat();
+    let literal = [entry, " { 42 }"].concat();
+    assert_eq!(compile(&imported).unwrap().0.bytes(), compile(&literal).unwrap().0.bytes());
+    let invalid = [ "use limits::MISSING;", entry, " { 42 }"].concat();
+    assert_eq!(
+        compile(&invalid).unwrap_err().kind,
+        CompileErrorKind::Parse(ParseErrorKind::UnsupportedUsePath),
+    );
+    for declaration in ["const COUNT: usize = 42;", "pub const COUNT: usize = 42u8;",
+        "pub const COUNT: usize = 18446744073709551616;", "pub const COUNT: usize = 42 + 1;"]
+    {
+        assert!(ExternalUsizeConstant::parse("limits", declaration, target).is_err());
+    }
+}
+
+#[test]
+fn hosted_usize_constant_dependencies_are_bounded_by_supplied_crate() {
+    let target = TargetLayout::X86_64;
+    let descriptor = |crate_name, source| ExternalUsizeConstant::parse(crate_name, source, target)
+        .unwrap();
+    let first = descriptor("limits", "pub const COUNT: usize = NEXT;");
+    let next = descriptor("limits", "pub const NEXT: usize = BASE;");
+    let base = descriptor("limits", "pub const BASE: usize = 42usize;");
+    let foreign = descriptor("another", "pub const NEXT: usize = 19;");
+    let cycle = descriptor("limits", "pub const BASE: usize = COUNT;");
+    let source = "use limits::COUNT; #[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { COUNT as i32 }";
+    let compile = |constants| compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+        source, "answer", ObjectFormat::Elf64, target, CodegenOptions::CHECKED,
+        HostedTypeImports::default(), constants,
+    ).map(|(object, _)| object);
+    let valid = [first, foreign, next, base];
+    let missing = [first, foreign];
+    let cyclic = [first, next, cycle];
+    assert!(compile(&valid).is_ok());
+    assert_eq!(
+        compile(&missing).unwrap_err().kind,
+        CompileErrorKind::Parse(ParseErrorKind::UnresolvedExternalConstantDependency),
+    );
+    assert_eq!(
+        compile(&cyclic).unwrap_err().kind,
+        CompileErrorKind::Parse(ParseErrorKind::CyclicExternalConstantDependency),
+    );
+
+    let maximum = descriptor("limits", "pub const NEXT: usize = 18446744073709551615;");
+    let descriptors = [first, maximum];
+    let source = concat!(
+        "use limits::COUNT; const SUM: usize = COUNT + 1; ",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { SUM as i32 }",
+    );
+    let error = compile_hosted_source_function_with_imports::<1024, 256, 12, 4, 8, 32>(
+        source, "answer", ObjectFormat::Elf64, target, CodegenOptions::CHECKED,
+        HostedTypeImports::default(), &descriptors,
+    ).unwrap_err();
+    assert_eq!(
+        error.kind,
+        CompileErrorKind::Semantic(SemanticErrorKind::Execution(
+            crate::ExecutionError::Arithmetic(crate::ConstEvalError::Overflow),
+        )),
+    );
 }
 
 /// Compiles a hosted source file with scoped external declarations.
@@ -1248,6 +1395,34 @@ pub fn compile_hosted_source_function_with_type_imports<
     options: CodegenOptions,
     imports: HostedTypeImports<'source>,
 ) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
+    compile_hosted_source_function_with_imports::<
+        MAX_OBJECT_BYTES,
+        MAX_CODE_BYTES,
+        MAX_ITEMS,
+        MAX_PARAMETERS,
+        MAX_CONSTANTS,
+        MAX_EXPRESSION_NODES,
+    >(source, function_name, format, target, options, imports, &[])
+}
+
+/// Compiles a hosted source file with explicit type and constant inputs.
+pub fn compile_hosted_source_function_with_imports<
+    'source,
+    const MAX_OBJECT_BYTES: usize,
+    const MAX_CODE_BYTES: usize,
+    const MAX_ITEMS: usize,
+    const MAX_PARAMETERS: usize,
+    const MAX_CONSTANTS: usize,
+    const MAX_EXPRESSION_NODES: usize,
+>(
+    source: &'source str,
+    function_name: &str,
+    format: ObjectFormat,
+    target: TargetLayout,
+    options: CodegenOptions,
+    imports: HostedTypeImports<'source>,
+    usize_constants: &'source [ExternalUsizeConstant<'source>],
+) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
     compile_source_function_with_import_storage::<
         MAX_OBJECT_BYTES,
         MAX_CODE_BYTES,
@@ -1255,7 +1430,7 @@ pub fn compile_hosted_source_function_with_type_imports<
         MAX_PARAMETERS,
         MAX_CONSTANTS,
         MAX_EXPRESSION_NODES,
-    >(source, function_name, format, target, options, true, None, imports)
+    >(source, function_name, format, target, options, true, None, imports, usize_constants)
 }
 
 fn compile_source_function_with_import_storage<
@@ -1275,6 +1450,7 @@ fn compile_source_function_with_import_storage<
     hosted_imports: bool,
     legacy_enum: Option<ExternalUnitEnum<'source>>,
     imports: HostedTypeImports<'source>,
+    usize_constants: &'source [ExternalUsizeConstant<'source>],
 ) -> Result<(ObjectFile<MAX_OBJECT_BYTES>, &'source str), CompileError> {
     let enums = || legacy_enum.iter().chain(imports.unit_enums);
     if imports.unit_enums.len() > MAX_HOSTED_EXTERNAL_ENUMS - usize::from(legacy_enum.is_some()) {
@@ -1316,7 +1492,28 @@ fn compile_source_function_with_import_storage<
             span: None,
         });
     }
+    let constant_error = |kind| CompileError { kind: CompileErrorKind::Parse(kind), span: None };
+    if usize_constants.len() > MAX_HOSTED_EXTERNAL_CONSTANTS {
+        return Err(constant_error(ParseErrorKind::TooManyExternalConstantInputs));
+    }
+    for (index, constant) in usize_constants.iter().enumerate() {
+        if constant.target != target {
+            return Err(constant_error(ParseErrorKind::ExternalConstantTargetMismatch));
+        }
+        let key = (constant.crate_name, constant.name);
+        if usize_constants[..index].iter().any(|earlier| {
+            key == (earlier.crate_name, earlier.name)
+        }) || enums().any(|enumeration| key == (enumeration.crate_name, enumeration.declaration.name))
+            || imports.records.iter().any(|record| key == (record.crate_name, record.declaration.name))
+        {
+            return Err(constant_error(ParseErrorKind::DuplicateExternalConstantInput));
+        }
+    }
+    for constant in usize_constants {
+        constant.resolve_value(usize_constants).map_err(constant_error)?;
+    }
     let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
+    module.external_constants = usize_constants;
     module.external_unit_enum = legacy_enum;
     module.additional_external_enums = imports.unit_enums;
     module.external_records = imports.records;
@@ -1350,6 +1547,12 @@ fn compile_source_function_with_import_storage<
             kind: CompileErrorKind::FunctionNotFound,
             span: None,
         })?;
+    if function.is_generic() {
+        return Err(CompileError {
+            kind: CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedGenericFunction),
+            span: Some(function.name_span),
+        });
+    }
     validate_function_module_traits(&module, &constants, target)?;
     let abi = match format {
         ObjectFormat::Elf64 => X86_64Abi::SystemV,
@@ -2265,6 +2468,96 @@ mod tests {
                 CompileErrorKind::TraitImplementation(_)
             ));
         }
+    }
+
+    #[test]
+    fn local_const_generic_argument_uses_checked_scalar_evaluation() {
+        let entry = "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { ANSWER as i32 }";
+        let helper = "const fn add<const N: u32>(value: u32) -> u32 { N + value }";
+        let compile = |initializer: &str| {
+            let source = [helper, "const ANSWER: u32 = ", initializer, ";", entry].concat();
+            compile_hosted_source_function_with_symbol::<1024, 256, 12, 4, 8, 32>(
+                &source, "answer", ObjectFormat::Elf64, TargetLayout::X86_64, CodegenOptions::CHECKED,
+            ).map(|(object, _)| object).map_err(|error| error.kind)
+        };
+        assert_eq!(compile("add::<40u32>(2)").unwrap().bytes(),
+            compile("42").unwrap().bytes());
+        assert_eq!(compile("self::add::<40,>(2)").unwrap().bytes(),
+            compile("42").unwrap().bytes());
+        assert_eq!(compile("add::<40u64>(2)").unwrap_err(),
+            CompileErrorKind::Semantic(SemanticErrorKind::LocalConstGenericArgumentType));
+        assert_eq!(compile("add::<40, 41>(2)").unwrap_err(),
+            CompileErrorKind::Semantic(SemanticErrorKind::Expression(
+                crate::ExpressionErrorKind::LocalConstGenericArgumentCount,
+            )));
+        assert_eq!(compile("add(2)").unwrap_err(),
+            CompileErrorKind::Semantic(SemanticErrorKind::LocalConstGenericArgumentCount));
+        assert!(compile("add::<4294967295>(1)").is_err());
+    }
+
+    #[test]
+    fn local_runtime_const_generic_arguments_are_checked() {
+        let helper = "fn add<const N: u32>(value: u32) -> u32 { value + N }";
+        let entry = "#[unsafe(no_mangle)] pub extern \"C\" fn probe(value: u32) -> u32 { ";
+        let compile = |call: &str, format| {
+            let source = [helper, entry, call, " }"].concat();
+            compile_hosted_source_function_with_symbol::<1024, 256, 12, 4, 8, 32>(
+                &source, "probe", format, TargetLayout::X86_64, CodegenOptions::CHECKED,
+            )
+            .map(|(object, _)| object)
+            .map_err(|error| error.kind)
+        };
+        for format in [ObjectFormat::Coff, ObjectFormat::Elf64] {
+            assert!(compile("self::add::<40u32>(value)", format).is_ok());
+            assert_eq!(
+                compile("add::<40u64>(value)", format).unwrap_err(),
+                CompileErrorKind::Codegen(CodegenErrorKind::LocalConstGenericArgumentType),
+            );
+            for call in ["add(value)", "add::<40, 41>(value)"] {
+                assert_eq!(
+                    compile(call, format).unwrap_err(),
+                    CompileErrorKind::Codegen(CodegenErrorKind::Expression(
+                        crate::ExpressionErrorKind::LocalConstGenericArgumentCount,
+                    )),
+                );
+            }
+            assert!(compile("add::<40>(true)", format).is_err());
+            assert!(compile("add::<40>()", format).is_err());
+        }
+    }
+
+    #[test]
+    fn local_generic_function_headers_parse_before_instantiation() {
+        let source = "fn width<'a, const N: usize, const FLAG: bool, const LABEL: char>(
+            bytes: &'a [u8; N],
+        ) -> usize { if FLAG && LABEL == 'x' { bytes.len() } else { 0 } }";
+        let module = Parser::new(source).parse_module::<4, 2>().unwrap();
+        let Item::Function(function) = module.items()[0].as_ref().unwrap() else {
+            panic!("expected a local function");
+        };
+        assert!(function.is_generic());
+        assert_eq!(function.parameters()[0].unwrap().ty.text, "&'a [u8; N]");
+        assert_eq!(function.return_type.unwrap().text, "usize");
+
+        for (invalid, expected) in [
+            ("fn f<const N: f32>() {}", ParseErrorKind::UnsupportedConstGenericParameterType),
+            ("fn f<const N: usize, const N: usize>() {}", ParseErrorKind::DuplicateFunctionGenericParameter),
+            ("fn f<const N: usize, 'a>() {}", ParseErrorKind::UnsupportedFunctionGenericParameter),
+            ("fn f<const N: usize = 1>() {}", ParseErrorKind::UnsupportedFunctionGenericParameter),
+            ("fn f<const A: usize, const B: usize, const C: usize, const D: usize,
+                const E: usize, const F: usize, const G: usize, const H: usize,
+                const I: usize>() {}", ParseErrorKind::TooManyFunctionGenericParameters),
+        ] {
+            assert_eq!(Parser::new(invalid).parse_module::<4, 2>().unwrap_err().kind, expected);
+        }
+
+        let source = [source, "#[unsafe(no_mangle)] pub extern \"C\" fn answer() -> i32 { 42 }"]
+            .join("\n");
+        let error = compile_hosted_source_function_with_type_imports::<1024, 256, 12, 4, 8, 32>(
+            &source, "answer", ObjectFormat::Elf64, TargetLayout::X86_64, CodegenOptions::CHECKED,
+            HostedTypeImports::default(),
+        ).unwrap_err();
+        assert_eq!(error.kind, CompileErrorKind::Semantic(SemanticErrorKind::UnsupportedGenericFunction));
     }
 
     #[test]
