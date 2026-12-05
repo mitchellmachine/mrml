@@ -12703,3 +12703,92 @@ unverified. The ray implementation remains pending that review.
 [Published application and claims](https://patents.google.com/patent/CA2609283A1/en)
 · [CIPO record](https://brevets-patents.ic.gc.ca/opic-cipo/cpd/eng/patent/2609283/summary.html)
 · [Ray contract](../gpu/graphics-api/PROFILES.md)
+
+## 2026-12-05 - Canadian technical screen for baseline VirtIO-net
+
+**Patent review: TRIGGERED.** Keep implementation on hold. This entry records
+a bounded Canadian technical screen and the remaining evidence needed under
+the repository patent-review policy.
+
+**Scope screened.** The proposed guest path uses modern feature negotiation
+and device initialization, one split RX/TX queue pair, direct buffers with
+direction and length bounds, and whole-device reset. It requires
+`VIRTIO_F_VERSION_1` and checks device acceptance of `FEATURES_OK` before
+queue setup. The baseline excludes packed rings, indirect descriptors,
+notification optimization, offloads, merged RX buffers, multiqueue, RSS,
+guest or host link-rate configuration, adaptive host buffering, and backend
+switching. The bus transport remains to be selected and screened.
+[OASIS VirtIO 1.2 Committee Specification 01, §§2.1–2.2, 2.6–2.7, 3.1, 3.3 and 5.1](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html)
+
+**Searches performed.** Public indexing was searched for the Canadian patent
+domain with `virtio`, `virtqueue`, `"feature driven backend switching"`, and
+`3063781`. CIPO's basic and advanced forms and the individual record were
+inaccessible in the initial pass. No query ran on the Canadian Patents
+Database. WIPO indexing corroborated publication `WO2018233252` for family
+discovery. The follow-up checked the Open Government Portal's English and
+French dataset views and public CKAN `package_show` metadata, including the
+documented language-prefixed endpoint. The indexed catalog described priority
+claims, but the pages and metadata request did not yield a usable download
+route. Direct HTTPS requests to the public catalog and HEAD requests to the
+listed CIPO archive hosts failed to connect. A separate browser check
+opened the official October 11, 2024 priority-claims catalog resource.
+Its CIPO ZIP download did not start. The exact CIPO public record for
+`3063781` returned HTTP 429 in that browser check.
+[Open Government patent dataset](https://open.canada.ca/data/en/dataset/fe1dfbb9-0fc3-42ca-b2a9-6ca4c05dbac9)
+· [October 11, 2024 priority-claims archive resource](https://open.canada.ca/data/en/dataset/fe1dfbb9-0fc3-42ca-b2a9-6ca4c05dbac9/resource/cb593c67-af12-4fb7-ae19-22e3a5c1cebc)
+· [Open Government API](https://open.canada.ca/en/access-our-application-programming-interface-api)
+· [CIPO search help](https://ised-isde.canada.ca/site/canadian-intellectual-property-office/en/patents/patent-applications-examination-and-patents/canadian-patents-database-help/canadian-patents-database-help-search)
+· [WIPO publication](https://patentscope.wipo.int/search/en/WO2018233252)
+
+**Dataset limits.** CIPO lists `PT_priority_claim_2000001_to_4000000_2024-05-21.zip`
+at 13,774 KB. `PT_Priority_Claim` links the Canadian patent number to the
+foreign application or patent number, priority country, kind code and date.
+The researcher catalog reports an October 11, 2024 extraction and a missed
+January–March 2025 refresh. The ZIP was not obtained and the priority match
+was not performed. A historical priority match identifies a filing for
+follow-up. Present status requires CIPO event and maintenance records.
+The historical ST.96 range `3060001–3069809` was produced November 22, 2025
+and is 256.78 MB. The November 30, 2026 weekly volumes are change batches.
+CIPO warns of missing or erroneous data and identifies the OCR text as
+non-legal copies. No bulk archive was downloaded.
+[CIPO researcher catalog](https://ised-isde.canada.ca/site/canadian-intellectual-property-office/en/canadian-intellectual-property-statistics/patent-data-bibliographic-and-full-text-csv-and-txt)
+· [Data dictionary](https://ised-isde.canada.ca/site/canadian-intellectual-property-office/en/canadian-intellectual-property-statistics/patent-data-bibliographic-and-full-text-csv-and-txt/patent-researcher-datasets-data-dictionary)
+· [CIPO ST.96 catalog](https://ised-isde.canada.ca/site/canadian-intellectual-property-office/en/patent-data-st96-xml)
+
+**Canadian evidence.** The Canadian Patent Office Record confirms issuance of
+`CA3063781C` on September 12, 2023 to 10353744 Canada Ltd., with national
+entry November 15, 2019 and family identifiers `PCT/CN2017/117514` and
+`WO2018/233252`. The grant transcription on a secondary service was used
+to screen independent claims 1, 20, 35 and 50. They describe configuring
+and storing an initial virtual NIC transmission rate, then obtaining a
+replacement rate from a host interface and applying it in the guest when
+a change is needed. The baseline only bounds packet size and queue depth.
+That distinction still needs confirmation against CIPO's grant copy.
+Post-grant events and current status remain unverified.
+[Canadian Patent Office Record, vol. 151 no. 37, p. 80](https://publications.gc.ca/collections/collection_2023/opic-cipo/RG42-1-151-37.pdf#page=83)
+· [Canadian grant transcription](https://patents.google.com/patent/CA3063781C/en#claims)
+
+**Outstanding comparisons.** Start the priority lookup with Red Hat
+`US9727364` (US application `14/479202`, hypervisor receive queue memory
+limits), `US8522238` and `US9563456` (priority `13/012042`, feature-driven
+backend switching), `US10545697` (`16/116514`, reverse driver publication)
+and `US10649784` and `US11237836` (priority `15/991490`, reverse device
+updates). Keep `US10051087` (event suppression), `US8914803` (flow-controlled
+request queuing), `US9961023` and `US10608963` (buffer size adjustment), and
+`US9934058` and `US10255099` (guest-influenced transmit) in the follow-up
+screen. Canadian counterparts and status for these leads remain unverified.
+Run CIPO Claims and Abstract searches across both filing languages and all
+statuses using feature negotiation, descriptor ring, receive and transmit
+queues and French equivalents, both independently and with IPC `G06F 9/455`,
+`G06F 13/*` and `H04L 49/90`. These direct queries remain pending.
+
+Map material Canadian independent claims to the exact baseline and selected
+bus. The TC's Non-Assertion Mode applies to obligated parties' essential
+claims for compliant portions of eligible final deliverables, subject to
+the policy's contribution, participation, defensive suspension and
+termination provisions. Applicability to the contemplated path and any
+material Canadian claim remains to be established. The available evidence
+supports neither a clearance finding nor an inference about the absence of
+Canadian rights.
+[OASIS VirtIO TC disclosures](https://github.com/oasis-tcs/virtio-admin/blob/master/IPR.md)
+· [OASIS IPR Policy, §§2, 9–11](https://www.oasis-open.org/policies-guidelines/ipr/)
