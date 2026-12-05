@@ -241,7 +241,7 @@ pub use remote::{
 };
 pub use repository::{CheckpointPlan, PlannedCheckpointObject, mailbox, migration};
 pub use repository::{DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, dual_commit_binding,
-    BlameLine, FetchPackLimits, GitSignatureFormat, MergeOutcome, NativeChange, NativeChangeKind,
+    BlameLine, FetchPackLimits, GitSignatureFormat, LocalCommitVerification, MergeOutcome, NativeChange, NativeChangeKind,
     RebaseOutcome, Repository, RepositoryError,
 };
 pub use repository_view::{

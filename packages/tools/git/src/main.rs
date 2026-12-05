@@ -5,7 +5,7 @@
 use mrml_error::{Context, Result, anyhow};
 use mrml_git::{
     Cli, GitSignatureFormat, HttpsCredentialError, HttpsCredentialProvider, HttpsCredentialScope,
-    HttpsRemote, HttpsTransport, MergeOutcome, NativeChangeKind, ObjectFormat,
+    HttpsRemote, HttpsTransport, LocalCommitVerification, MergeOutcome, NativeChangeKind, ObjectFormat,
     OpenPgpDigestAlgorithm, OpenPgpFingerprint, OpenPgpPublicKey, OpenPgpSigningKey,
     OpenPgpVerificationPolicy, RebaseOutcome, Repository, ScopedBearerCredential, check_ssh,
     fetch_https, fetch_https_authenticated, fetch_ssh, inspect_ssh, parse_public_key_ascii,
@@ -994,19 +994,19 @@ fn repository_ssh_signing_key(repository: &Repository) -> Result<RsaPrivateKey> 
         .ok_or_else(|| anyhow!("development SSH signer is incomplete"))?;
     load_development_rsa_key(&path)
 }
-fn repository_ssh_verification_key(repository: &Repository) -> Result<mrml_ssh::AllowedSigningKey> {
+fn repository_ssh_verification_key(repository: &LocalCommitVerification<'_>) -> Result<mrml_ssh::AllowedSigningKey> {
     require_experimental_ssh()?;
     let path = repository
         .config_value("gpg.ssh", "allowedSignersFile")
         .map_err(|error| anyhow!("{}", error))?
         .ok_or_else(|| anyhow!("signing verification requires an allowed signer file"))?;
-    let path = join_path(&repository.worktree, &path);
+    let path = join_path(repository.worktree(), &path);
     let text = read_file_text_bounded(&path, 64 * 1024)
         .map_err(|_| anyhow!("cannot read allowed signer"))?;
     mrml_ssh::AllowedSigningKey::parse(&text).map_err(|error| anyhow!("invalid allowed signer: {}", error))
 }
 
-fn repository_signature_format(repository: &Repository) -> Result<GitSignatureFormat> {
+fn repository_signature_format(repository: &LocalCommitVerification<'_>) -> Result<GitSignatureFormat> {
     let configured = repository
         .config_value("gpg", "format")
         .map_err(|error| anyhow!("{}", error))?;
@@ -1037,7 +1037,7 @@ fn repository_signature_format(repository: &Repository) -> Result<GitSignatureFo
     }
 }
 
-fn repository_openpgp_public_key(repository: &Repository) -> Result<Text> {
+fn repository_openpgp_public_key(repository: &LocalCommitVerification<'_>) -> Result<Text> {
     let configured = repository
         .config_value("gpg.openpgp", "publicKeyFile")
         .map_err(|error| anyhow!("{}", error))?;
@@ -1045,7 +1045,7 @@ fn repository_openpgp_public_key(repository: &Repository) -> Result<Text> {
     let path = if mrml_runtime::path_is_absolute(&path) {
         path
     } else {
-        join_path(&repository.worktree, &path)
+        join_path(repository.worktree(), &path)
     };
     if !path_is_file(&path) {
         return Err(anyhow!(
@@ -1082,14 +1082,14 @@ fn repository_openpgp_seed(repository: &Repository) -> Result<Text> {
     Ok(path)
 }
 
-fn repository_openpgp_fingerprint_text(repository: &Repository) -> Result<Text> {
+fn repository_openpgp_fingerprint_text(repository: &LocalCommitVerification<'_>) -> Result<Text> {
     repository
         .config_value("gpg.openpgp", "allowedFingerprint")
         .map_err(|error| anyhow!("{}", error))
         .map(|value| value.unwrap_or_else(|| MRML_OPENPGP_FINGERPRINT.into()))
 }
 
-fn repository_openpgp_fingerprint(repository: &Repository) -> Result<OpenPgpFingerprint> {
+fn repository_openpgp_fingerprint(repository: &LocalCommitVerification<'_>) -> Result<OpenPgpFingerprint> {
     let value = repository_openpgp_fingerprint_text(repository)?;
     OpenPgpFingerprint::parse_hex(&value)
         .map_err(|error| anyhow!("invalid primary fingerprint: {}", error))
@@ -1105,7 +1105,7 @@ fn openpgp_fingerprint_text(fingerprint: OpenPgpFingerprint) -> Text {
         .into()
 }
 
-fn repository_openpgp_revoked(repository: &Repository) -> Result<bool> {
+fn repository_openpgp_revoked(repository: &LocalCommitVerification<'_>) -> Result<bool> {
     let configured = repository
         .config_value("gpg.openpgp", "revoked")
         .map_err(|error| anyhow!("{}", error))?;
@@ -1117,7 +1117,7 @@ fn repository_openpgp_revoked(repository: &Repository) -> Result<bool> {
 }
 
 fn repository_openpgp_key_not_after(
-    repository: &Repository,
+    repository: &LocalCommitVerification<'_>,
     fingerprint: OpenPgpFingerprint,
 ) -> Result<Option<u64>> {
     let configured = repository
@@ -1175,7 +1175,7 @@ const fn signing_interface_digest(
     }
 }
 
-fn load_openpgp_public_key(repository: &Repository) -> Result<OpenPgpPublicKey> {
+fn load_openpgp_public_key(repository: &LocalCommitVerification<'_>) -> Result<OpenPgpPublicKey> {
     let path = repository_openpgp_public_key(repository)?;
     let public = read_file_bounded(&path, mrml_openpgp::MAX_OPENPGP_PUBLIC_KEY_BYTES)
         .map_err(|_| anyhow!("cannot read OpenPGP public key"))?;
@@ -1191,7 +1191,7 @@ fn load_openpgp_public_key(repository: &Repository) -> Result<OpenPgpPublicKey> 
 }
 
 fn load_openpgp_signing_key(repository: &Repository) -> Result<OpenPgpSigningKey> {
-    let public = load_openpgp_public_key(repository)?;
+    let public = load_openpgp_public_key(&repository.commit_verification())?;
     let path = repository_openpgp_seed(repository)?;
     let mut bytes = load_development_secret(&path, 32)?;
     if bytes.len() != 32 {
@@ -1217,9 +1217,9 @@ fn sign_openpgp(
         ));
     }
     let key = load_openpgp_signing_key(repository)?;
-    let fingerprint = repository_openpgp_fingerprint(repository)?;
-    let not_after = repository_openpgp_key_not_after(repository, fingerprint)?;
-    let revoked = repository_openpgp_revoked(repository)?;
+    let fingerprint = repository_openpgp_fingerprint(&repository.commit_verification())?;
+    let not_after = repository_openpgp_key_not_after(&repository.commit_verification(), fingerprint)?;
+    let revoked = repository_openpgp_revoked(&repository.commit_verification())?;
     let public_key = key.public_key();
     let armor = sign_git_payload_via_interface(
         key,
@@ -1253,7 +1253,7 @@ fn sign_openpgp(
     Ok(armor.into())
 }
 
-fn verify_openpgp(repository: &Repository, payload: &[u8], armor: &str) -> Result<()> {
+fn verify_openpgp(repository: &LocalCommitVerification<'_>, payload: &[u8], armor: &str) -> Result<()> {
     let public_key = load_openpgp_public_key(repository)?;
     let fingerprint = repository_openpgp_fingerprint(repository)?;
     let not_after = repository_openpgp_key_not_after(repository, fingerprint)?;
@@ -1297,7 +1297,7 @@ fn repository_signed_commit(
     email: &str,
     timestamp: u64,
 ) -> Result<mrml_git::ObjectId> {
-    match repository_signature_format(repository)? {
+    match repository_signature_format(&repository.commit_verification())? {
         GitSignatureFormat::Ssh => {
             let key = repository_ssh_signing_key(repository)?;
             repository
@@ -1324,7 +1324,7 @@ fn repository_signed_commit(
                     }
                 },
                 |payload, armor| {
-                    verify_openpgp(repository, payload, armor)
+                    verify_openpgp(&repository.commit_verification(), payload, armor)
                         .map_err(|_| mrml_git::RepositoryError::Signing)
                 },
             );
@@ -1341,7 +1341,7 @@ fn repository_signed_tag(
     email: &str,
     timestamp: u64,
 ) -> Result<mrml_git::ObjectId> {
-    match repository_signature_format(repository)? {
+    match repository_signature_format(&repository.commit_verification())? {
         GitSignatureFormat::Ssh => {
             let key = repository_ssh_signing_key(repository)?;
             repository
@@ -1369,7 +1369,7 @@ fn repository_signed_tag(
                     }
                 },
                 |payload, armor| {
-                    verify_openpgp(repository, payload, armor)
+                    verify_openpgp(&repository.commit_verification(), payload, armor)
                         .map_err(|_| mrml_git::RepositoryError::Signing)
                 },
             );
@@ -1378,7 +1378,7 @@ fn repository_signed_tag(
     }
 }
 
-fn repository_verify_commit(repository: &Repository, id: mrml_git::ObjectId) -> Result<Text> {
+fn repository_verify_commit(repository: &LocalCommitVerification<'_>, id: mrml_git::ObjectId) -> Result<Text> {
     match repository_signature_format(repository)? {
         GitSignatureFormat::Ssh => {
             let key = repository_ssh_verification_key(repository)?;
@@ -1409,9 +1409,9 @@ fn repository_verify_commit(repository: &Repository, id: mrml_git::ObjectId) -> 
 }
 
 fn repository_verify_tag(repository: &Repository, id: mrml_git::ObjectId) -> Result<Text> {
-    match repository_signature_format(repository)? {
+    match repository_signature_format(&repository.commit_verification())? {
         GitSignatureFormat::Ssh => {
-            let key = repository_ssh_verification_key(repository)?;
+            let key = repository_ssh_verification_key(&repository.commit_verification())?;
             repository
                 .verify_tag_signature_with(id, GitSignatureFormat::Ssh, |payload, armor| {
                     key.verify_git(payload, armor).map_err(|_| mrml_git::RepositoryError::Signing)
@@ -1424,7 +1424,7 @@ fn repository_verify_tag(repository: &Repository, id: mrml_git::ObjectId) -> Res
             let result = repository.verify_tag_signature_with(
                 id,
                 GitSignatureFormat::OpenPgp,
-                |payload, armor| match verify_openpgp(repository, payload, armor) {
+                |payload, armor| match verify_openpgp(&repository.commit_verification(), payload, armor) {
                     Ok(()) => Ok(()),
                     Err(error) => {
                         verification_error = Some(format!("{}", error));
@@ -1724,7 +1724,7 @@ fn config_value(repository: Option<&str>, key: &str) -> Option<Text> {
 
 fn print_signing_status(repository: Option<&str>) -> Result<()> {
     let repo = native_repository(repository)?;
-    let signature_format = repository_signature_format(&repo)?;
+    let signature_format = repository_signature_format(&repo.commit_verification())?;
     println!(
         "{} {}",
         "object format".green().bold(),
@@ -1751,7 +1751,7 @@ fn print_signing_status(repository: Option<&str>) -> Result<()> {
     }
     match signature_format {
         GitSignatureFormat::OpenPgp => {
-            match repository_openpgp_public_key(&repo) {
+            match repository_openpgp_public_key(&repo.commit_verification()) {
                 Ok(path) => println!("{} {}", "public key".green().bold(), path),
                 Err(error) => println!("{} {}", "public key".yellow().bold(), error),
             }
@@ -1767,7 +1767,7 @@ fn print_signing_status(repository: Option<&str>) -> Result<()> {
             println!(
                 "{} {}",
                 "primary fingerprint".green().bold(),
-                repository_openpgp_fingerprint_text(&repo)?
+                repository_openpgp_fingerprint_text(&repo.commit_verification())?
             );
             let digest = repository_openpgp_digest(&repo)?;
             println!(
@@ -1776,18 +1776,18 @@ fn print_signing_status(repository: Option<&str>) -> Result<()> {
                 openpgp_digest_name(digest),
                 signing_interface_digest(digest).wire()
             );
-            let fingerprint = repository_openpgp_fingerprint(&repo)?;
+            let fingerprint = repository_openpgp_fingerprint(&repo.commit_verification())?;
             println!(
                 "{} {}",
                 "key not after".green().bold(),
-                repository_openpgp_key_not_after(&repo, fingerprint)?
+                repository_openpgp_key_not_after(&repo.commit_verification(), fingerprint)?
                     .map(|value| format!("{}", value))
                     .unwrap_or_else(|| "not configured".into())
             );
             println!(
                 "{} {}",
                 "owner revocation".green().bold(),
-                if repository_openpgp_revoked(&repo)? {
+                if repository_openpgp_revoked(&repo.commit_verification())? {
                     "revoked"
                 } else {
                     "not revoked"
@@ -2710,7 +2710,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "signing" if tail.len() == 1 && tail[0] == "auto" => {
             let repo = native_repository(repository)?;
-            match repository_signature_format(&repo)? {
+            match repository_signature_format(&repo.commit_verification())? {
                 GitSignatureFormat::Ssh => {
                     repository_ssh_signing_key(&repo)?;
                 }
@@ -2739,7 +2739,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let id = repo
                 .resolve_revision(&tail[1])
                 .map_err(|error| anyhow!("{}", error))?;
-            let format = repository_verify_commit(&repo, id)?;
+            let format = repository_verify_commit(&repo.commit_verification(), id)?;
             println!(
                 "{} commit {}",
                 format!("valid {} signature", format).green().bold(),
@@ -2805,39 +2805,41 @@ fn dispatch(cli: &Cli) -> Result<()> {
             require_experimental_ssh()?;
             let all = tail.len() == 4;
             let tail = if all { &tail[1..] } else { tail };
-            if all && Repository::is_shallow_at(repository.unwrap_or(".")).map_err(|e| anyhow!("{}", e))? {
-                return Err(anyhow!("complete history required for --all"));
-            }
             checked_positionals(tail)?;
-            let repo = native_repository(repository)?;
-            let id = repo.resolve_revision(&tail[0]).map_err(|err| anyhow!("{}", err))?;
-            let allowed = read_file_text_bounded(&tail[1], 65536)
-                .map_err(|_| anyhow!("cannot read trusted SSH signer"))?;
-            let ssh = mrml_ssh::AllowedSigningKey::parse(&allowed)
-                .map_err(|_| anyhow!("invalid trusted SSH signer"))?;
-            let pq = read_file_bounded(&tail[2], mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
-                .map_err(|_| anyhow!("cannot read trusted ML-DSA public key"))?;
-            let pq = pq[..].try_into().map_err(|_| anyhow!("invalid ML-DSA public key length"))?;
-            if all {
-                let commits = repo.reachable_commits(id).map_err(|err| anyhow!("{}", err))?;
-                for commit in &commits {
-                    repo.verify_dual_commit(*commit, &ssh, pq)
-                        .map_err(|err| anyhow!("commit {}: {}", commit, err))?;
+            Repository::verify_selected_history_at(repository.unwrap_or("."), &tail[0], |repo, id| {
+                if all && repo.is_shallow().map_err(|err| anyhow!("{}", err))? {
+                    return Err(anyhow!("complete history required for --all"));
                 }
-                println!("verified Ed25519 and ML-DSA-65 for {} reachable commits at {}", commits.len(), id);
-                return Ok(());
-            }
-            repo.verify_dual_commit(id, &ssh, pq).map_err(|err| anyhow!("{}", err))?;
-            println!("valid Ed25519 and ML-DSA-65 signatures for commit {}", id);
-            Ok(())
+                let allowed = read_file_text_bounded(&tail[1], 65536)
+                    .map_err(|_| anyhow!("cannot read trusted SSH signer"))?;
+                let ssh = mrml_ssh::AllowedSigningKey::parse(&allowed)
+                    .map_err(|_| anyhow!("invalid trusted SSH signer"))?;
+                let pq = read_file_bounded(&tail[2], mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)
+                    .map_err(|_| anyhow!("cannot read trusted ML-DSA public key"))?;
+                let pq = pq[..].try_into().map_err(|_| anyhow!("invalid ML-DSA public key length"))?;
+                if all {
+                    let commits = repo.reachable_commits(id).map_err(|err| anyhow!("{}", err))?;
+                    for commit in &commits {
+                        repo.verify_dual_commit(*commit, &ssh, pq)
+                            .map_err(|err| anyhow!("commit {}: {}", commit, err))?;
+                    }
+                    println!("verified Ed25519 and ML-DSA-65 for {} reachable commits at {}", commits.len(), id);
+                    return Ok(());
+                }
+                repo.verify_dual_commit(id, &ssh, pq).map_err(|err| anyhow!("{}", err))?;
+                println!("valid Ed25519 and ML-DSA-65 signatures for commit {}", id);
+                Ok(())
+            })
+            .map_err(|err| anyhow!("{}", err))?
         }
         "verify-commit" if tail.len() == 1 => {
             checked_positionals(tail)?;
-            let repo = native_repository(repository)?;
-            let id = repo
-                .resolve_revision(&tail[0])
-                .map_err(|error| anyhow!("{}", error))?;
-            let format = repository_verify_commit(&repo, id)?;
+            let (id, format) = Repository::verify_selected_history_at(
+                repository.unwrap_or("."),
+                &tail[0],
+                |repo, id| repository_verify_commit(repo, id).map(|format| (id, format)),
+            )
+            .map_err(|error| anyhow!("{}", error))??;
             println!("valid {} signature for commit {}", format, id);
             Ok(())
         }
@@ -3030,6 +3032,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        "cat-file" if tail.len() == 2 && tail[0] == "-t" => {
+            let kind = Repository::object_kind_at(repository.unwrap_or("."), &tail[1])
+                .map_err(|error| anyhow!("{}", error))?;
+            println!("{}", kind.name());
+            Ok(())
+        }
         "cat-file" if tail.len() == 2 => {
             let repo = native_repository(repository)?;
             let id = repo
@@ -3037,7 +3045,6 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 .map_err(|error| anyhow!("{}", error))?;
             let object = repo.read_object(id).map_err(|error| anyhow!("{}", error))?;
             match tail[0].as_str() {
-                "-t" => println!("{}", object.kind.name()),
                 "-s" => println!("{}", object.contents.len()),
                 "-p" => match object.kind {
                     mrml_git::ObjectKind::Tree => {
@@ -3130,25 +3137,27 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let text = read_file_text_bounded(path, 65536).map_err(|_| anyhow!("cannot read allowed signer"))?;
             let key = mrml_ssh::AllowedSigningKey::parse(&text).map_err(|_| anyhow!("invalid allowed signer"))?;
             let fingerprint = key.ed25519_fingerprint().map_err(|_| anyhow!("expected Ed25519 signer"))?;
-            let repo = native_repository(repository)?;
-            let id = repo.resolve_revision(&tail[7]).map_err(|e| anyhow!("{}", e))?;
-            let mut rows = Text::new();
-            for id in repo.log_commit_order(id).map_err(|e| anyhow!("{}", e))? {
-                let raw = repo.read_object(id).map_err(|e| anyhow!("{}", e))?;
-                let header = raw.contents.windows(2).position(|p| p == b"\n\n")
-                    .ok_or_else(|| anyhow!("invalid commit headers"))?;
-                let signed = raw.contents[..header].split(|b| *b == b'\n')
-                    .any(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 "));
-                if signed {
-                    repo.verify_commit_signature_with(id, GitSignatureFormat::Ssh, |payload, armor|
-                        key.verify_git(payload, armor).map_err(|_| mrml_git::RepositoryError::Signing))
-                        .map_err(|_| anyhow!("signature could not be verified with the selected trusted key for {}", id))?;
-                    rows.push_str(&format!("{id} G {fingerprint}\n"));
-                } else {
-                    rows.push_str(&format!("{id} N \n"));
+            let rows = Repository::verify_selected_history_at(repository.unwrap_or("."), &tail[7], |repo, id| -> Result<Text> {
+                let mut rows = Text::new();
+                for id in repo.log_commit_order(id).map_err(|e| anyhow!("{}", e))? {
+                    let raw = repo.read_object(id).map_err(|e| anyhow!("{}", e))?;
+                    let header = raw.contents.windows(2).position(|p| p == b"\n\n")
+                        .ok_or_else(|| anyhow!("invalid commit headers"))?;
+                    let signed = raw.contents[..header].split(|b| *b == b'\n')
+                        .any(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 "));
+                    if signed {
+                        repo.verify_commit_signature_with(id, GitSignatureFormat::Ssh, |payload, armor|
+                            key.verify_git(payload, armor).map_err(|_| mrml_git::RepositoryError::Signing))
+                            .map_err(|_| anyhow!("signature could not be verified with the selected trusted key for {}", id))?;
+                        rows.push_str(&format!("{id} G {fingerprint}\n"));
+                    } else {
+                        rows.push_str(&format!("{id} N \n"));
+                    }
+                    if rows.len() > 8 * 1024 * 1024 { return Err(anyhow!("signature projection exceeds output limit")); }
                 }
-                if rows.len() > 8 * 1024 * 1024 { return Err(anyhow!("signature projection exceeds output limit")); }
-            }
+                Ok(rows)
+            })
+            .map_err(|error| anyhow!("{}", error))??;
             if !mrml_runtime::write_stdout_bytes(rows.as_bytes()) { return Err(anyhow!("incomplete signature output")); }
             Ok(())
         }

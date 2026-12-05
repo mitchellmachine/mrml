@@ -29,6 +29,26 @@ fn refuse(o: Output) {
 }
 fn main() {
     let a: Vec<String> = env::args().skip(1).collect();
+    let invoke = |a: &[String], dst: &Path, native: bool, args: &[&str]| {
+        let mut c = Command::new(&a[if native { 0 } else { 1 }]);
+        c.current_dir(dst)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .env("HOME", dst)
+            .env("USERPROFILE", dst)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dst.join("empty-config"))
+            .env_remove("SSH_AUTH_SOCK");
+        if native {
+            c.env("PATH", dst.join("empty-path"))
+                .env("MRML_GIT_EXPERIMENTAL_SSH", "1");
+        }
+        c.output().unwrap()
+    };
+    if a.first().is_some_and(|arg| arg == "--linked-verification") {
+        linked_verification(&a[1..], invoke);
+        return;
+    }
     assert_eq!(a.len(), 7);
     let src = Path::new(&a[2]).join(".git");
     let tip = &a[3];
@@ -55,21 +75,7 @@ fn main() {
     fs::write(admin.join("refs/heads/main"), format!("{tip}\n")).unwrap();
     let fetch = format!("{tip}\t\tbranch 'main' of disposable\n");
     fs::write(admin.join("FETCH_HEAD"), &fetch).unwrap();
-    let run = |native: bool, args: &[&str]| {
-        let mut c = Command::new(&a[if native { 0 } else { 1 }]);
-        c.current_dir(dst)
-            .args(args)
-            .env("HOME", dst)
-            .env("USERPROFILE", dst)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", dst.join("empty-config"))
-            .env_remove("SSH_AUTH_SOCK");
-        if native {
-            c.env("PATH", dst.join("empty-path"))
-                .env("MRML_GIT_EXPERIMENTAL_SSH", "1");
-        }
-        c.output().unwrap()
-    };
+    let run = |native, args: &[&str]| invoke(&a, dst, native, args);
     let allowed = Path::new(&a[4]).join("allowed-signers");
     let wrong = Path::new(&a[5]).join("allowed-signers");
     let pq = Path::new(&a[4]).join("ml-dsa.pub");
@@ -319,4 +325,135 @@ fn main() {
     assert!(!stock_missing.status.success());
     ok(graph());
     println!("PASS {}-hex tip: oracle verified both SSH signatures; native verified both dual proofs and rejected either wrong pin",tip.len());
+}
+
+// Use fixture-only signed objects, explicitly provisioned public pins, and a
+// disposable registered worktree. The optional stock oracle provisions the
+// expected SSH log; an offline replay uses those same bytes.
+fn linked_verification(
+    args: &[String],
+    invoke: impl Fn(&[String], &Path, bool, &[&str]) -> Output,
+) {
+    assert!(matches!(args.len(), 7 | 8));
+    let [native, primary, linked, pins, wrong, oracle_rows, tracked] = &args[..7] else {
+        unreachable!()
+    };
+    let primary = Path::new(primary);
+    let linked = Path::new(linked);
+    let common = primary.join(".git");
+    let marker = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(marker.trim().strip_prefix("gitdir: ").unwrap());
+    let tip = fs::read_to_string(admin.join("HEAD")).unwrap();
+    let tip = tip.trim();
+    let main = fs::read_to_string(common.join("refs/heads/main")).unwrap();
+    let main = main.trim();
+    assert!(matches!(tip.len(), 40 | 64) && main.len() == tip.len());
+    assert_ne!(tip, main);
+
+    let ssh = Path::new(pins).join("allowed-signers");
+    let pq = Path::new(pins).join("ml-dsa.pub");
+    let wrong_ssh = Path::new(wrong).join("allowed-signers");
+    let wrong_pq = Path::new(wrong).join("ml-dsa.pub");
+    let local_pin = linked.join("fixture-signers");
+    let expected_pin = fs::read(&local_pin).unwrap();
+    assert_eq!(fs::read(&ssh).unwrap(), expected_pin);
+    let proof_ref = common.join("refs/notes/mrml-ml-dsa-65-v1");
+    let proof_storage = if proof_ref.is_file() {
+        proof_ref
+    } else {
+        common.join("packed-refs")
+    };
+    let stable = [
+        common.join("HEAD"),
+        common.join("index"),
+        common.join("config"),
+        common.join("refs/heads/main"),
+        proof_storage.clone(),
+        linked.join(".git"),
+        linked.join(tracked),
+        admin.join("HEAD"),
+        admin.join("index"),
+        admin.join("gitdir"),
+    ];
+    let before: Vec<_> = stable.iter().map(|path| fs::read(path).unwrap()).collect();
+    let stock = args.get(7);
+    let binaries = [native.clone(), stock.cloned().unwrap_or_default()];
+    let run = |native, cwd: &Path, values: &[&str]| invoke(&binaries, cwd, native, values);
+    let ssh_output = |id: &str| format!("valid SSH signature for commit {id}\n").into_bytes();
+    assert_eq!(ok(run(true, primary, &["verify-commit", "HEAD"])), ssh_output(main));
+    for id in ["HEAD", tip] {
+        if stock.is_some() {
+            ok(run(false, linked, &["verify-commit", id]));
+        }
+        assert_eq!(ok(run(true, linked, &["verify-commit", id])), ssh_output(tip));
+    }
+
+    let setting = format!("gpg.ssh.allowedSignersFile={}", ssh.display());
+    let log = [
+        "-c", "gpg.format=ssh", "-c", "log.showSignature=false", "-c", &setting,
+        "log", "--format=%H %G? %GF", "HEAD",
+    ];
+    if stock.is_some() {
+        let rows = ok(run(false, linked, &log));
+        let text = std::str::from_utf8(&rows).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.starts_with(&format!("{tip} G SHA256:")));
+        assert!(text.lines().all(|line| line.contains(" G SHA256:")));
+        fs::write(oracle_rows, rows).unwrap();
+    }
+    assert_eq!(ok(run(true, linked, &log)), fs::read(oracle_rows).unwrap());
+
+    let dual = |all: bool, ssh: &Path, pq: &Path| {
+        let mut values = vec!["verify-dual"];
+        if all {
+            values.push("--all");
+        }
+        values.extend(["HEAD", ssh.to_str().unwrap(), pq.to_str().unwrap()]);
+        run(true, linked, &values)
+    };
+    ok(dual(false, &ssh, &pq));
+    assert_eq!(
+        ok(dual(true, &ssh, &pq)),
+        format!("verified Ed25519 and ML-DSA-65 for 2 reachable commits at {tip}\n").into_bytes()
+    );
+    refuse(dual(false, &wrong_ssh, &pq));
+    refuse(dual(false, &ssh, &wrong_pq));
+
+    let wrong_pin = fs::read(wrong_ssh).unwrap();
+    assert_ne!(wrong_pin, expected_pin);
+    fs::write(&local_pin, wrong_pin).unwrap();
+    let untrusted = run(true, linked, &["verify-commit", "HEAD"]);
+    fs::write(&local_pin, &expected_pin).unwrap();
+    refuse(untrusted);
+    assert_eq!(ok(run(true, primary, &["verify-commit", "HEAD"])), ssh_output(main));
+
+    let shallow = common.join("shallow");
+    assert!(!shallow.exists());
+    fs::write(&shallow, format!("{tip}\n")).unwrap();
+    let incomplete = dual(true, &ssh, &pq);
+    fs::remove_file(shallow).unwrap();
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("complete history required"));
+    refuse(incomplete);
+
+    let hidden_proof = common.join("fixture-hidden-proof-ref");
+    assert!(!hidden_proof.exists());
+    fs::rename(&proof_storage, &hidden_proof).unwrap();
+    let missing = dual(false, &ssh, &pq);
+    fs::rename(hidden_proof, &proof_storage).unwrap();
+    refuse(missing);
+
+    let public = run(true, linked, &[
+        "verify-mrml", "--mirrors", main, tip, "main", "missing-mailbox", "missing-ssh-pin",
+        "missing-commit-pin", "missing-log-pin", "unused-store-a", "unused-store-b",
+    ]);
+    assert!(String::from_utf8_lossy(&public.stderr).contains("requires an authorized fresh Tor stream"));
+    refuse(public);
+    assert!(!linked.join("unused-store-a").exists());
+    assert!(!linked.join("unused-store-b").exists());
+    for (path, bytes) in stable.iter().zip(before) {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    assert!(!admin.join("index.lock").exists());
+    assert!(!common.join("index.lock").exists());
+    println!("PASS {}-hex linked SSH and dual verification, independent pins, shared proof and shallow refusals, mirror gate and unchanged repository", tip.len());
 }

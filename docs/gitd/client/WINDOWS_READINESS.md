@@ -186,6 +186,14 @@ checkout is clean or authorize saving a checkpoint. The Rust
 Run `mrml-git -C REPO stash inspect-checkpoint FULL_ID` for a retained dirty host checkpoint. The command checks the exact local retention ref, two-parent checkpoint and saved-index ancestry, and the types and encoding of both saved trees and their descendants. It prints the checkpoint, original base commit, staged tree and working tree IDs. Inspection reads no tracked files and leaves any interrupted operation and locks in place. It does not classify a recovery journal or assess the destination. Native restore remains disabled.
 
 
+The host checks checkpoint object types with `git cat-file -t FULL_ID` before
+accepting the clean HEAD or storing a dirty snapshot. Native `cat-file -t`
+accepts exact object IDs in registered linked checkouts and reads their common
+object store. The host requires a `commit` result. Native checkpoint creation
+and rollback from a linked checkout require separate support. Use the Rust
+`linked-checkpoint-kind.rs` fixture with absolute paths to stock Git, native
+Git and a new scratch directory to verify the read-only check.
+
 Local `mrml-git fsck --ref-graph` checks canonical byte ordering and unique names
 in reachable trees. A directory sorts as though its name ends in `/`.
 Continue to use stock Git for `git fsck --full --strict`.
