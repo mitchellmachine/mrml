@@ -826,7 +826,7 @@ scopes matched routed and bypassed virtual roots; no segment-wide coverage
 was added. The separate read-only diagnostic must preserve that distinction.
 
 For the experimental Rust toolchain and the default pin, see
-[Toolchain and test-platform forks](human/CONTRIBUTING.md#toolchain-and-test-platform-forks).
+[Toolchain and test-platform forks](human/GETTING_STARTED.md#toolchain-and-test-platform-forks).
 
 ## Kernel hardening order
 
