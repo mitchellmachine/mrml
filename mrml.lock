@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 320
+compile_edges = 324
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 262
+package_edges = 264
 system_release_edges = 3
 
 [[package]]
@@ -979,9 +979,9 @@ isolation_default = "microvm"
 isolation_minimum = "microvm"
 isolation_maximum = "microvm"
 isolation_supported = ["microvm"]
-compile_dependencies = ["org.mrml.library.linux"]
+compile_dependencies = ["org.mrml.library.linux", "org.mrml.library.network-lease", "org.mrml.library.task-ipc"]
 
-static_runtime = []
+static_runtime = ["org.mrml.library.network-lease", "org.mrml.library.task-ipc"]
 boot_bound = []
 system_release_bound = []
 
@@ -1122,7 +1122,7 @@ isolation_default = "native-process"
 isolation_minimum = "native-process"
 isolation_maximum = "native-process"
 isolation_supported = ["native-process"]
-compile_dependencies = ["org.mrml.library.network-lease"]
+compile_dependencies = ["org.mrml.library.network-lease", "org.mrml.service.network", "org.mrml.system.kernel"]
 
 static_runtime = []
 boot_bound = []

@@ -1,3 +1,7 @@
+#[path = "fixed_peer.rs"]
+mod fixed_peer;
+pub use fixed_peer::{FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError, NetworkPacketDispatcher};
+
 use core::array;
 use core::mem::size_of;
 use core::ops::{Deref, DerefMut};
@@ -130,6 +134,7 @@ pub struct IpcDeliveryObservation {
 }
 
 pub struct ReceivedMessage {
+    fixed_peer_generation: Option<u64>,
     endpoint: ObjectId,
     sender: TaskId,
     sequence: u64,
@@ -2190,6 +2195,22 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         payload: &[u8],
         requested: &[(Capability, Rights)],
     ) -> Result<IpcDeliveryObservation, TaskRuntimeError> {
+        self.deliver_ipc_tagged(
+            sender, receiver, endpoint, endpoint_capability, payload, requested, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_ipc_tagged(
+        &mut self,
+        sender: TaskId,
+        receiver: TaskId,
+        endpoint: &mut Endpoint,
+        endpoint_capability: Capability,
+        payload: &[u8],
+        requested: &[(Capability, Rights)],
+        fixed_peer_generation: Option<u64>,
+    ) -> Result<IpcDeliveryObservation, TaskRuntimeError> {
         self.ensure_no_device_quiescence()?;
         if !self.scheduler.contains(sender) {
             return Err(TaskRuntimeError::IntegrityFailure);
@@ -2250,6 +2271,7 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
             .as_mut()
             .ok_or(TaskRuntimeError::IntegrityFailure)?;
         domain.inbox[inbox_plan.slot] = Some(ReceivedMessage {
+            fixed_peer_generation,
             endpoint: endpoint.object(),
             sender,
             sequence,
@@ -5990,6 +6012,7 @@ mod tests {
                         for index in 0..TASK_INBOX_MESSAGES {
                             domain.inbox[index] =
                                 ((occupied >> index) & 1 == 1).then(|| ReceivedMessage {
+                                    fixed_peer_generation: None,
                                     endpoint: ObjectId(1),
                                     sender: task,
                                     sequence: 1,

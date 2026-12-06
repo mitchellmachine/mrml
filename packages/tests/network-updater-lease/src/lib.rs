@@ -6,3 +6,6 @@
 mod guest_dispatch;
 #[cfg(test)]
 mod guest_update;
+
+#[cfg(test)]
+mod packet;

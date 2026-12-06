@@ -13,9 +13,13 @@ profile = "system-service"
 default = "microvm"
 minimum = "microvm"
 must_run = false
-reason = "Private hosted pipe endpoint only; native route and Tor backend unavailable"
+reason = "Unsigned guest entry available; authenticated launch and isolated circuit projection are pending"
 runtime_class = "unsupported-blocker"
 supported = ["microvm"]
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
 
 [[target]]
 arch = "x86_64"
@@ -34,6 +38,28 @@ crate_name = "mrml_network"
 crate_type = "lib"
 source = "packages/services/network/src/lib.rs"
 
+[[artifact]]
+kind = "bin"
+name = "mrml-network-service"
+
+[[binary]]
+crate_name = "mrml_network_service"
+output = "mrml-network-service"
+self_extern = true
+source = "packages/services/network/src/guest_main.rs"
+targets = ["MRML_NATIVE"]
+
+[[target_triple]]
+target = "MRML_NATIVE"
+triple = "x86_64-unknown-uefi"
+
+[[dependency]]
+alias = "mrml_task_ipc"
+compile_name = "mrml-task-ipc"
+package = "org.mrml.library.task-ipc"
+scope = "compile"
+targets = ["MRML_NATIVE"]
+
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
 
@@ -44,3 +70,9 @@ package = "org.mrml.library.linux"
 scope = "compile"
 targets = ["LINUX"]
 test_only = true
+
+[[dependency]]
+alias = "mrml_network_lease"
+compile_name = "mrml-network-lease"
+package = "org.mrml.library.network-lease"
+scope = "compile"
