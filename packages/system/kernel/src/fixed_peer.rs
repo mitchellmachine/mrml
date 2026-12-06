@@ -1,7 +1,7 @@
 use core::sync::atomic::AtomicU64;
 
 use super::{TaskRuntime, TaskRuntimeError, allocate_task_runtime_identity};
-use crate::{Capability, Endpoint, ReceivedMessage, Rights, TaskId};
+use crate::{Capability, Endpoint, ObjectId, ReceivedMessage, Rights, TaskId};
 
 static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
 
@@ -57,6 +57,16 @@ impl FixedPeerDelivery {
 
     pub const fn sequence(self) -> u64 {
         self.sequence
+    }
+}
+
+/// Proof that the current receiver retired one exact kernel-delivered payload.
+#[derive(Debug, Eq, PartialEq)]
+pub struct FixedPeerReceipt(FixedPeerDelivery);
+
+impl FixedPeerReceipt {
+    pub const fn delivery(&self) -> FixedPeerDelivery {
+        self.0
     }
 }
 
@@ -172,6 +182,24 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         })
     }
 
+    /// Confirm an exact completion on the current receiver's retained route.
+    /// The expected bytes correlate the operation. Authority comes from the
+    /// consumed kernel envelope and the pending delivery in the owned binding.
+    pub fn confirm_fixed_peer_receipt(
+        &self,
+        binding: &mut FixedPeerBinding,
+        delivery: FixedPeerDelivery,
+        envelope: &ReceivedMessage,
+        expected: &[u8],
+    ) -> Result<FixedPeerReceipt, FixedPeerError> {
+        let receiver = self.current().ok_or(FixedPeerError::Unauthorized)?;
+        if envelope.message().payload() != expected {
+            return Err(FixedPeerError::StaleDelivery);
+        }
+        self.retire_fixed_peer(binding, receiver, delivery, envelope)?;
+        Ok(FixedPeerReceipt(delivery))
+    }
+
     /// The authenticated receiver acknowledges a consumed kernel envelope.
     /// Revocation stops new sends immediately and still permits exact drain.
     pub fn retire_fixed_peer(
@@ -200,6 +228,54 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         }
         direction.pending = None;
         Ok(())
+    }
+}
+
+/// Borrow of the startup owner's installed route for one exact release.
+/// Only a consumed envelope can complete the release. The borrow lasts
+/// through receipt processing and never supplies a new endpoint or grant.
+pub struct LauncherReceiptRoute<'a> {
+    binding: &'a mut FixedPeerBinding,
+    launcher: TaskId,
+    network: TaskId,
+    expected: &'a [u8],
+}
+
+impl<'a> LauncherReceiptRoute<'a> {
+    pub fn from_startup<const TASKS: usize, const CAPS: usize>(
+        runtime: &TaskRuntime<TASKS, CAPS>,
+        binding: &'a mut FixedPeerBinding,
+        launcher: TaskId,
+        network: TaskId,
+        control_object: ObjectId,
+        reply_object: ObjectId,
+        expected: &'a [u8],
+    ) -> Result<Self, FixedPeerError> {
+        runtime.authorize_fixed_peer(binding)?;
+        if launcher == network
+            || !binding.directions.iter().any(|direction|
+                direction.sender == launcher && direction.endpoint.object() == control_object)
+            || !binding.directions.iter().any(|direction|
+                direction.sender == network && direction.endpoint.object() == reply_object)
+        {
+            return Err(FixedPeerError::Unauthorized);
+        }
+        if expected.is_empty() || expected.len() > MAX_HEADER + MAX_DATA {
+            return Err(FixedPeerError::PacketSize);
+        }
+        Ok(Self { binding, launcher, network, expected })
+    }
+
+    pub fn confirm<const TASKS: usize, const CAPS: usize>(
+        &mut self,
+        runtime: &TaskRuntime<TASKS, CAPS>,
+        delivery: FixedPeerDelivery,
+        envelope: &ReceivedMessage,
+    ) -> Result<FixedPeerReceipt, FixedPeerError> {
+        if runtime.current() != Some(self.launcher) || envelope.sender() != self.network {
+            return Err(FixedPeerError::Unauthorized);
+        }
+        runtime.confirm_fixed_peer_receipt(self.binding, delivery, envelope, self.expected)
     }
 }
 
@@ -482,8 +558,29 @@ mod tests {
             .unwrap();
         let received = runtime.receive_ipc_envelope_bounded(left, 5, 0).unwrap();
         assert_eq!(received.message().payload(), b"reply");
-        runtime
-            .retire_fixed_peer(&mut pair, left, reverse, &received)
+        // Dequeuing a frame cannot confirm it before the Launcher is current.
+        assert_eq!(
+            runtime.confirm_fixed_peer_receipt(&mut pair, reverse, &received, b"reply"),
+            Err(FixedPeerError::Unauthorized)
+        );
+        runtime.yield_current().unwrap();
+        runtime.yield_current().unwrap();
+        assert_eq!(runtime.current(), Some(left));
+        assert_eq!(
+            runtime.confirm_fixed_peer_receipt(&mut pair, reverse, &received, b"wrong"),
+            Err(FixedPeerError::StaleDelivery)
+        );
+        assert_eq!(
+            runtime.deliver_fixed_peer(&mut pair, right, b"after revocation", 0),
+            Err(FixedPeerError::Unauthorized)
+        );
+        let receipt = runtime
+            .confirm_fixed_peer_receipt(&mut pair, reverse, &received, b"reply")
             .unwrap();
+        assert_eq!(receipt.delivery(), reverse);
+        assert_eq!(
+            runtime.confirm_fixed_peer_receipt(&mut pair, reverse, &received, b"reply"),
+            Err(FixedPeerError::StaleDelivery)
+        );
     }
 }

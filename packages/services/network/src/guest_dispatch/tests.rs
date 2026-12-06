@@ -868,6 +868,379 @@ mod bridge {
     }
 
     #[test]
+    fn startup_withdraws_before_readiness_and_accepts_fresh_reoffer() {
+        use crate::guest_dispatch::driver::{DriverError, Progress};
+        use crate::guest_dispatch::projection::{Control, ProjectionError, Step};
+        use crate::guest_dispatch::startup::{
+            BootstrapIo, InstalledRoutes, LaunchHandoff, ReleaseCompletion, Startup, StartupError,
+        };
+
+        use mrml_kernel::arch::x86_64::UserContext;
+        use mrml_kernel::{
+            Endpoint, FixedPeerBinding, FixedPeerDirection, LauncherReceiptRoute, ObjectId, PhysAddr, Priority, Rights,
+            TaskId, TaskRuntime,
+        };
+
+        struct CompletionRoute {
+            runtime: TaskRuntime<2, 3>,
+            binding: FixedPeerBinding,
+            launcher: TaskId,
+            network: TaskId,
+            scope: InstalledRoutes,
+        }
+
+        impl CompletionRoute {
+            fn install(scope: InstalledRoutes) -> (Self, InstalledRoutes) {
+                let mut runtime = TaskRuntime::new(1000, 1).unwrap();
+                let mut create = |root| {
+                    runtime
+                        .create(
+                            Priority::NORMAL,
+                            UserContext::new(PhysAddr::new(root).unwrap(), 0x40_0000, 0x70_0000)
+                                .unwrap(),
+                        )
+                        .unwrap()
+                };
+                let launcher = create(0x20_0000);
+                let network = create(0x30_0000);
+                let mut direction = |sender, object| {
+                    let object = ObjectId(object);
+                    let control = runtime
+                        .capabilities_mut(launcher)
+                        .unwrap()
+                        .insert(object, Rights::CONTROL)
+                        .unwrap();
+                    let signal = runtime
+                        .capabilities_mut(sender)
+                        .unwrap()
+                        .insert(object, Rights::SIGNAL)
+                        .unwrap();
+                    FixedPeerDirection::new(sender, Endpoint::new(object), signal, control)
+                };
+                let control = direction(launcher, scope.control_object.get());
+                let completion = direction(network, scope.reply_object.get());
+                let binding = runtime
+                    .install_fixed_peer(launcher, control, completion)
+                    .unwrap();
+                runtime.start();
+                let scope = InstalledRoutes {
+                    launcher: Peer::from_task_token(launcher.token()).unwrap(),
+                    guest: Peer::from_task_token(network.token()).unwrap(),
+                    ..scope
+                };
+                (
+                    Self {
+                        runtime,
+                        binding,
+                        launcher,
+                        network,
+                        scope,
+                    },
+                    scope,
+                )
+            }
+
+            fn receive(
+                &mut self,
+                completion: ReleaseCompletion,
+                expected: ReleaseCompletion,
+            ) -> Option<ReleaseCompletion> {
+                if completion != expected
+                    || completion.control_object != self.scope.control_object
+                    || completion.reply_object != self.scope.reply_object
+                    || completion.updater != self.scope.updater
+                    || completion.launcher.task_token() != self.launcher.token()
+                    || completion.network.task_token() != self.network.token()
+                {
+                    return None;
+                }
+                let binding = completion.binding.encode();
+                let mut payload = [0; Binding::BYTES + 5 * 8];
+                payload[..Binding::BYTES].copy_from_slice(&binding);
+                for (field, bytes) in [
+                    completion.network.task_token(),
+                    completion.launcher.task_token(),
+                    completion.updater.task_token(),
+                    completion.control_object.get(),
+                    completion.reply_object.get(),
+                ]
+                .into_iter()
+                .zip(payload[Binding::BYTES..].chunks_exact_mut(8))
+                {
+                    bytes.copy_from_slice(&field.to_le_bytes());
+                }
+                let delivery = self
+                    .runtime
+                    .deliver_fixed_peer(&mut self.binding, self.network, &payload, 0)
+                    .ok()?;
+                let envelope = self
+                    .runtime
+                    .receive_ipc_envelope_bounded(self.launcher, payload.len(), 0)
+                    .ok()?;
+                let control = ObjectId(self.scope.control_object.get());
+                let reply = ObjectId(self.scope.reply_object.get());
+                assert!(LauncherReceiptRoute::from_startup(
+                    &self.runtime, &mut self.binding, self.launcher, self.network,
+                    reply, control, &payload,
+                ).is_err());
+                let mut registrar = LauncherReceiptRoute::from_startup(
+                    &self.runtime, &mut self.binding, self.launcher, self.network,
+                    control, reply, &payload,
+                ).ok()?;
+                let receipt = registrar.confirm(&self.runtime, delivery, &envelope).ok()?;
+                (receipt.delivery() == delivery).then_some(completion)
+            }
+        }
+
+        // Hosted Launcher endpoint. The fixture supplies authenticated
+        // delivery separately from the completion published by Network.
+        struct LauncherRelease<R> {
+            expected: ReleaseCompletion,
+            held: Option<(InstalledRoutes, R)>,
+        }
+
+        impl<R> LauncherRelease<R> {
+            fn confirm(
+                &mut self,
+                routes: &InstalledRoutes,
+                published: ReleaseCompletion,
+                received: Option<ReleaseCompletion>,
+            ) -> Option<ReleaseCompletion> {
+                let (held_routes, _) = self.held.as_ref()?;
+                if held_routes != routes
+                    || published != self.expected
+                    || received != Some(self.expected)
+                {
+                    return None;
+                }
+                self.held.take();
+                Some(published)
+            }
+        }
+
+        struct Script<'a, 'b>(
+            &'a core::cell::RefCell<Delivery<'b>>,
+            &'a Cell<Option<ReleaseCompletion>>,
+            &'a Cell<Option<ReleaseCompletion>>,
+            &'a core::cell::RefCell<LauncherRelease<&'a mut [u8; 16]>>,
+        );
+        impl BootstrapIo for Script<'_, '_> {
+            fn authorizes(&self, _: &InstalledRoutes) -> bool {
+                true // Inert route fixture.
+            }
+            fn receive(&mut self, _: &InstalledRoutes, frame: &mut [u8]) -> Option<Receipt> {
+                self.0.borrow_mut().receive(frame)
+            }
+            fn reply(&mut self, _: &InstalledRoutes, frame: &[u8]) -> bool {
+                self.0.borrow_mut().reply(frame)
+            }
+            fn poll_release_confirmation(
+                &mut self,
+                routes: &InstalledRoutes,
+                completion: ReleaseCompletion,
+            ) -> Option<ReleaseCompletion> {
+                self.1.set(Some(completion));
+                self.3
+                    .borrow_mut()
+                    .confirm(routes, completion, self.2.take())
+            }
+        }
+
+        let z = |value| NonZeroU64::new(value).unwrap();
+        let scope = InstalledRoutes {
+            guest: Peer::from_task_token((7 << 32) + 2).unwrap(),
+            launcher: Peer::from_task_token((11 << 32) + 5).unwrap(),
+            updater: Peer::from_task_token(UPDATER).unwrap(),
+            control_object: z(17),
+            reply_object: z(18),
+            reply_token: z(5 << 32),
+        };
+        let successor = Binding {
+            operation: StreamOperation {
+                provider_generation: z(ID.get() + 1),
+                ..BINDING.operation
+            },
+            ..BINDING
+        };
+        for installed_before_cancel in [false, true] {
+            let (mut completion_route, scope) = CompletionRoute::install(scope);
+            let old = Inert::default();
+            let next = Inert::default();
+            let mut old_key = OwnerKey::new(ID);
+            let mut stale_key = OwnerKey::new(ID);
+            let mut next_key = OwnerKey::new(successor.operation.provider_generation);
+            let updater = Dispatcher::from_launch(UPDATER).unwrap().updater;
+            let now = || 2;
+            let select = |(provider, admission), binding| {
+                Selected::new(provider, admission)
+                    .with_binding(binding)
+                    .unwrap()
+            };
+            let old_offer = select(
+                Provider::bind(&mut old_key, updater, 10, &old, now),
+                BINDING,
+            );
+            let stale_offer = select(
+                Provider::bind(&mut stale_key, updater, 10, &next, now),
+                BINDING,
+            );
+            let next_offer = select(
+                Provider::bind(&mut next_key, updater, 10, &next, now),
+                successor,
+            );
+            let install = Control::Install.encode(BINDING);
+            let abandon = Control::Abandon.encode(BINDING);
+            let release = Control::Release.encode(BINDING);
+            let drain = Control::Drain.encode(BINDING);
+            let next_install = Control::Install.encode(successor);
+            let next_abandon = Control::Abandon.encode(successor);
+            let next_release = Control::Release.encode(successor);
+            let canceled_acquire = frame_for(ACQUIRE_BOUND, 1, 0, BINDING);
+            let acquire = frame_for(ACQUIRE_BOUND, 1, 0, successor);
+            let old_event =
+                core::cell::RefCell::new(Delivery::new(scope.launcher.task_token(), &install));
+            let new_event =
+                core::cell::RefCell::new(Delivery::new(scope.launcher.task_token(), &next_install));
+            let expected = ReleaseCompletion {
+                binding: BINDING,
+                network: scope.guest,
+                launcher: scope.launcher,
+                updater: scope.updater,
+                control_object: scope.control_object,
+                reply_object: scope.reply_object,
+            };
+            let mut reservation = [0xa5; 16];
+            let launcher_release = core::cell::RefCell::new(LauncherRelease {
+                expected,
+                held: Some((scope, &mut reservation)),
+            });
+            let published = Cell::new(None);
+            let receipt = Cell::new(None);
+            let mut offer = Some(LaunchHandoff::from_installed(
+                scope,
+                Some(old_offer),
+                Script(&old_event, &published, &receipt, &launcher_release),
+            ));
+            let mut stale = Some(LaunchHandoff::from_installed(
+                scope,
+                Some(stale_offer),
+                Script(&old_event, &published, &receipt, &launcher_release),
+            ));
+            let mut replacement = Some(LaunchHandoff::from_installed(
+                scope,
+                Some(next_offer),
+                Script(&new_event, &published, &receipt, &launcher_release),
+            ));
+            let mut service = Startup::take_handoff(scope.guest, &mut offer).unwrap();
+            assert_eq!(
+                service.replace_handoff(&mut replacement),
+                Err(StartupError::HandoffOccupied)
+            );
+            if installed_before_cancel {
+                assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Armed(10))));
+            }
+            // Drive the same authenticated projection through the caller's route.
+            *old_event.borrow_mut() = Delivery::new(scope.launcher.task_token(), &abandon);
+            assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Draining)));
+            *old_event.borrow_mut() = Delivery::new(UPDATER, &canceled_acquire);
+            assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+            old_event
+                .borrow()
+                .assert_reply(1, Status::Retired, 0, &BINDING.encode());
+            *old_event.borrow_mut() = Delivery::new(scope.launcher.task_token(), &release);
+            assert_eq!(
+                service.serve_once(),
+                Err(ProjectionError::Driver(DriverError::DrainPending))
+            );
+            assert_eq!(
+                service.replace_handoff(&mut replacement),
+                Err(StartupError::HandoffOccupied)
+            );
+            old.ack.set(true);
+            *old_event.borrow_mut() = Delivery::new(scope.launcher.task_token(), &drain);
+            assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Drained)));
+            assert_eq!(
+                service.replace_handoff(&mut replacement),
+                Err(StartupError::HandoffOccupied)
+            );
+            *old_event.borrow_mut() = Delivery::new(scope.launcher.task_token(), &release);
+            assert_eq!(service.serve_once(), Ok(Step::Released));
+            assert_eq!(
+                service.replace_handoff(&mut replacement),
+                Err(StartupError::HandoffOccupied)
+            );
+            assert!(!service.poll_release_completion());
+            assert_eq!(published.get(), Some(expected));
+            assert!(launcher_release.borrow().held.is_some());
+            for unrelated in [
+                ReleaseCompletion {
+                    binding: successor,
+                    ..expected
+                },
+                ReleaseCompletion {
+                    launcher: scope.updater,
+                    ..expected
+                },
+                ReleaseCompletion {
+                    reply_object: scope.control_object,
+                    ..expected
+                },
+            ] {
+                receipt.set(Some(unrelated));
+                assert!(!service.poll_release_completion());
+                assert!(launcher_release.borrow().held.is_some());
+                assert_eq!(
+                    service.replace_handoff(&mut replacement),
+                    Err(StartupError::HandoffOccupied)
+                );
+            }
+
+            let wrong_route = ReleaseCompletion {
+                reply_object: scope.control_object,
+                ..expected
+            };
+            assert_eq!(completion_route.receive(wrong_route, expected), None);
+            assert!(launcher_release.borrow().held.is_some());
+            receipt.set(completion_route.receive(published.get().unwrap(), expected));
+            assert!(service.poll_release_completion());
+            assert!(launcher_release.borrow().held.is_none());
+            assert_eq!(
+                service.replace_handoff(&mut stale),
+                Err(StartupError::StaleReplacement)
+            );
+            assert!(stale.is_some());
+            service.replace_handoff(&mut replacement).unwrap();
+            assert!(replacement.is_none());
+            *new_event.borrow_mut() = Delivery::new(scope.launcher.task_token(), &abandon);
+            assert_eq!(
+                service.serve_once(),
+                Err(ProjectionError::StaleNotification)
+            );
+            *new_event.borrow_mut() = Delivery::new(scope.launcher.task_token(), &next_install);
+            assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Armed(10))));
+            *new_event.borrow_mut() = Delivery::new(UPDATER, &acquire);
+            assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+            new_event
+                .borrow()
+                .assert_reply(1, Status::Ready, 0, &successor.encode());
+            *new_event.borrow_mut() = Delivery::new(UPDATER, &acquire);
+            assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+            new_event
+                .borrow()
+                .assert_reply(1, Status::Refused, 0, &successor.encode());
+            next.ack.set(true);
+            *new_event.borrow_mut() = Delivery::new(scope.launcher.task_token(), &next_abandon);
+            assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Drained)));
+            *new_event.borrow_mut() = Delivery::new(scope.launcher.task_token(), &next_release);
+            assert_eq!(service.serve_once(), Ok(Step::Released));
+            assert_eq!(
+                (old.calls.get(), old.fences.get(), next.fences.get()),
+                (0, 1, 1)
+            );
+        }
+    }
+
+    #[test]
     fn startup_moves_the_exact_route_once_and_keeps_custody_until_drain() {
         use crate::guest_dispatch::driver::{DriverError, Progress};
         use crate::guest_dispatch::projection::{
@@ -1197,5 +1570,560 @@ mod bridge {
         events[4].assert_reply(1, Status::Ready, 0, &BINDING.encode());
         assert_eq!(events[1].reply_len, 0);
         assert_eq!((inert.calls.get(), inert.fences.get()), (0, 1));
+    }
+
+
+
+    #[test]
+    fn hosted_kernel_inbox_retires_and_restarts_with_fresh_authority() {
+        use core::cell::RefCell;
+
+        use crate::guest_dispatch::driver::Progress;
+        use crate::guest_dispatch::packet::{
+            Delivery as PacketDelivery, InstalledPacketIo, PacketPort, PacketReply, WIRE_VERSION,
+        };
+        use crate::guest_dispatch::projection::{Control, LeaseReadinessError, Step};
+        use crate::guest_dispatch::startup::{
+            BootstrapIo, InstalledRoutes, LaunchHandoff, PacketStartupError, ReleaseCompletion,
+            Startup,
+        };
+        use mrml_kernel::arch::x86_64::UserContext;
+        use mrml_kernel::{
+            Capability, Endpoint, FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection,
+            LauncherReceiptRoute, NetworkPacketDispatcher, ObjectId, PhysAddr, Priority,
+            ReceivedMessage, Rights, TaskId, TaskRuntime,
+        };
+
+        type Runtime = TaskRuntime<3, 5>;
+
+        struct Bootstrap<'a> {
+            runtime: &'a RefCell<Runtime>,
+            scope: InstalledRoutes,
+            launcher_control: Capability,
+            updater_control: Capability,
+            reply: Endpoint,
+            release_route: FixedPeerBinding,
+            expected: ReleaseCompletion,
+            pending_release: Option<FixedPeerDelivery>,
+        }
+
+        impl BootstrapIo for Bootstrap<'_> {
+            fn authorizes(&self, routes: &InstalledRoutes) -> bool {
+                if *routes != self.scope {
+                    return false;
+                }
+                let runtime = self.runtime.borrow();
+                let control = ObjectId(routes.control_object.get());
+                [
+                    (routes.launcher, self.launcher_control, control),
+                    (routes.updater, self.updater_control, control),
+                    (
+                        routes.guest,
+                        Capability::from_token(routes.reply_token.get()),
+                        ObjectId(routes.reply_object.get()),
+                    ),
+                ]
+                .into_iter()
+                .all(|(peer, handle, object)| {
+                    runtime
+                        .authorize_capability_exact(
+                            TaskId::from_token(peer.task_token()),
+                            handle,
+                            Rights::SIGNAL,
+                            object,
+                        )
+                        .is_ok()
+                })
+            }
+
+            fn receive(&mut self, routes: &InstalledRoutes, frame: &mut [u8]) -> Option<Receipt> {
+                if !self.authorizes(routes) {
+                    return None;
+                }
+                let envelope = self
+                    .runtime
+                    .borrow_mut()
+                    .receive_ipc_envelope_bounded(
+                        TaskId::from_token(routes.guest.task_token()),
+                        frame.len(),
+                        0,
+                    )
+                    .ok()?;
+                if envelope.endpoint() != ObjectId(routes.control_object.get()) {
+                    return None;
+                }
+                let payload = envelope.message().payload();
+                frame[..payload.len()].copy_from_slice(payload);
+                Some(Receipt {
+                    sender: envelope.sender().token(),
+                    bytes: payload.len(),
+                })
+            }
+
+            fn reply(&mut self, routes: &InstalledRoutes, frame: &[u8]) -> bool {
+                self.authorizes(routes)
+                    && self
+                        .runtime
+                        .borrow_mut()
+                        .deliver_ipc(
+                            TaskId::from_token(routes.guest.task_token()),
+                            TaskId::from_token(routes.updater.task_token()),
+                            &mut self.reply,
+                            Capability::from_token(routes.reply_token.get()),
+                            frame,
+                            &[],
+                        )
+                        .is_ok()
+            }
+            fn poll_release_confirmation(
+                &mut self,
+                routes: &InstalledRoutes,
+                completion: ReleaseCompletion,
+            ) -> Option<ReleaseCompletion> {
+                if !self.authorizes(routes) || completion != self.expected {
+                    return None;
+                }
+                let mut bytes = [0; Binding::BYTES + 40];
+                bytes[..Binding::BYTES].copy_from_slice(&completion.binding.encode());
+                for (field, out) in [
+                    completion.network.task_token(),
+                    completion.launcher.task_token(),
+                    completion.updater.task_token(),
+                    completion.control_object.get(),
+                    completion.reply_object.get(),
+                ]
+                .into_iter()
+                .zip(bytes[Binding::BYTES..].chunks_exact_mut(8))
+                {
+                    out.copy_from_slice(&field.to_le_bytes());
+                }
+                let network = TaskId::from_token(routes.guest.task_token());
+                let launcher = TaskId::from_token(routes.launcher.task_token());
+                let mut runtime = self.runtime.borrow_mut();
+                if runtime.current() == Some(network) && self.pending_release.is_none() {
+                    self.pending_release = Some(
+                        runtime
+                            .deliver_fixed_peer(&mut self.release_route, network, &bytes, 0)
+                            .ok()?,
+                    );
+                    return None;
+                }
+                if runtime.current() != Some(launcher) {
+                    return None;
+                }
+                let delivery = self.pending_release?;
+                let envelope = runtime
+                    .receive_ipc_envelope_bounded(launcher, bytes.len(), 0)
+                    .ok()?;
+                let receipt = LauncherReceiptRoute::from_startup(
+                    &runtime,
+                    &mut self.release_route,
+                    launcher,
+                    network,
+                    ObjectId(routes.control_object.get()),
+                    ObjectId(routes.reply_object.get()),
+                    &bytes,
+                )
+                .ok()?
+                .confirm(&runtime, delivery, &envelope)
+                .ok()?;
+                assert_eq!(receipt.delivery(), delivery);
+                self.pending_release = None;
+                Some(completion)
+            }
+        }
+
+        struct PacketAdapter<'a> {
+            runtime: &'a RefCell<Runtime>,
+            dispatcher: &'a RefCell<NetworkPacketDispatcher<'a>>,
+            scope: InstalledRoutes,
+            consumed: &'a RefCell<Option<ReceivedMessage>>,
+            binding: Binding,
+        }
+
+        impl InstalledPacketIo for PacketAdapter<'_> {
+            fn authorizes(&self, network: Peer, peer: Peer) -> bool {
+                self.dispatcher.borrow().authorizes_network(
+                    &self.runtime.borrow(),
+                    TaskId::from_token(network.task_token()),
+                    TaskId::from_token(peer.task_token()),
+                )
+            }
+
+            fn authorizes_startup(&self, routes: &InstalledRoutes, binding: Binding) -> bool {
+                *routes == self.scope && binding == self.binding
+            }
+
+            fn send(&mut self, bytes: &[u8], header_length: usize) -> Option<PacketDelivery> {
+                let mut runtime = self.runtime.borrow_mut();
+                if runtime.current()?.token() != self.scope.guest.task_token() {
+                    return None;
+                }
+                let delivery = self
+                    .dispatcher
+                    .borrow_mut()
+                    .send(&mut runtime, bytes, header_length)
+                    .ok()?;
+                Some(PacketDelivery {
+                    generation: NonZeroU64::new(delivery.generation())?,
+                    sequence: NonZeroU64::new(delivery.sequence())?,
+                })
+            }
+
+            fn retire(&mut self, delivery: PacketDelivery) -> bool {
+                let mut consumed = self.consumed.borrow_mut();
+                let Some(envelope) = consumed.as_ref() else {
+                    return false;
+                };
+                if self
+                    .dispatcher
+                    .borrow_mut()
+                    .retire_consumed(
+                        &self.runtime.borrow(),
+                        delivery.generation.get(),
+                        delivery.sequence.get(),
+                        envelope,
+                    )
+                    .is_err()
+                {
+                    return false;
+                }
+                consumed.take();
+                true
+            }
+        }
+
+        let context =
+            |root| UserContext::new(PhysAddr::new(root).unwrap(), 0x40_0000, 0x70_0000).unwrap();
+        let mut runtime = Runtime::new(1000, 1).unwrap();
+        let launcher = runtime
+            .create(Priority::NORMAL, context(0x20_0000))
+            .unwrap();
+        let network = runtime
+            .create(Priority::NORMAL, context(0x30_0000))
+            .unwrap();
+        let mut updater = runtime
+            .create(Priority::NORMAL, context(0x40_0000))
+            .unwrap();
+        let control_object = ObjectId(17);
+        let reply_object = ObjectId(18);
+        let packet_object = ObjectId(19);
+        let reverse_object = ObjectId(20);
+        let runtime = RefCell::new(runtime);
+        runtime.borrow_mut().start();
+        let mut old_request = None;
+        let mut old_retire: Option<(NonZeroU64, [u8; 18])> = None;
+        for (generation, data) in [(ID.get(), b'x'), (ID.get() + 1, b'y')] {
+            let binding = Binding {
+                operation: StreamOperation {
+                    provider_generation: NonZeroU64::new(generation).unwrap(),
+                    ..BINDING.operation
+                },
+                ..BINDING
+            };
+            let capability = |task, object, rights| {
+                runtime
+                    .borrow_mut()
+                    .capabilities_mut(task)
+                    .unwrap()
+                    .insert(object, rights)
+                    .unwrap()
+            };
+            let launcher_control = capability(launcher, control_object, Rights::SIGNAL);
+            let updater_control = capability(updater, control_object, Rights::SIGNAL);
+            let reply = capability(network, reply_object, Rights::SIGNAL);
+            let packet_control = capability(launcher, packet_object, Rights::CONTROL);
+            let packet_signal = capability(network, packet_object, Rights::SIGNAL);
+            let reverse_control = capability(launcher, reverse_object, Rights::CONTROL);
+            let reverse_signal = capability(updater, reverse_object, Rights::SIGNAL);
+            let control_owner = capability(launcher, control_object, Rights::CONTROL);
+            let reply_owner = capability(launcher, reply_object, Rights::CONTROL);
+            let release_route = runtime
+                .borrow()
+                .install_fixed_peer(
+                    launcher,
+                    FixedPeerDirection::new(
+                        launcher,
+                        Endpoint::new(control_object),
+                        launcher_control,
+                        control_owner,
+                    ),
+                    FixedPeerDirection::new(
+                        network,
+                        Endpoint::new(reply_object),
+                        reply,
+                        reply_owner,
+                    ),
+                )
+                .unwrap();
+            let mut pair = runtime
+                .borrow()
+                .install_fixed_peer(
+                    launcher,
+                    FixedPeerDirection::new(
+                        network,
+                        Endpoint::new(packet_object),
+                        packet_signal,
+                        packet_control,
+                    ),
+                    FixedPeerDirection::new(
+                        updater,
+                        Endpoint::new(reverse_object),
+                        reverse_signal,
+                        reverse_control,
+                    ),
+                )
+                .unwrap();
+
+            let scope = InstalledRoutes {
+                guest: Peer::from_task_token(network.token()).unwrap(),
+                launcher: Peer::from_task_token(launcher.token()).unwrap(),
+                updater: Peer::from_task_token(updater.token()).unwrap(),
+                control_object: NonZeroU64::new(17).unwrap(),
+                reply_object: NonZeroU64::new(18).unwrap(),
+                reply_token: NonZeroU64::new(reply.token()).unwrap(),
+            };
+            let consumed = RefCell::new(None);
+            let dispatcher =
+                NetworkPacketDispatcher::from_startup(&runtime.borrow(), network, Some(&mut pair))
+                    .unwrap();
+            let dispatcher = RefCell::new(dispatcher);
+            let packet_offer = || PacketAdapter {
+                runtime: &runtime,
+                dispatcher: &dispatcher,
+                scope,
+                consumed: &consumed,
+                binding,
+            };
+            let mut adapter = Some(packet_offer());
+            let inert = Inert::default();
+            let mut key = OwnerKey::new(binding.operation.provider_generation);
+            let identity = Dispatcher::from_launch(updater.token()).unwrap().updater;
+            let (provider, admission) = Provider::bind(&mut key, identity, 10, &inert, || 2);
+            let selected = Selected::new(provider, admission)
+                .with_binding(binding)
+                .unwrap();
+            let bootstrap = Bootstrap {
+                runtime: &runtime,
+                scope,
+                launcher_control,
+                updater_control,
+                reply: Endpoint::new(reply_object),
+                release_route,
+                expected: ReleaseCompletion {
+                    binding,
+                    network: scope.guest,
+                    launcher: scope.launcher,
+                    updater: scope.updater,
+                    control_object: scope.control_object,
+                    reply_object: scope.reply_object,
+                },
+                pending_release: None,
+            };
+            let mut offer = Some(LaunchHandoff::from_installed(
+                scope,
+                Some(selected),
+                bootstrap,
+            ));
+            let mut service = Startup::take_handoff(scope.guest, &mut offer).unwrap();
+            assert_eq!(
+                service.take_packet_port(binding, &mut adapter).err(),
+                Some(PacketStartupError::Lease(LeaseReadinessError::NotInstalled)),
+            );
+
+            let mut control = Endpoint::new(control_object);
+            let mut post = |sender, handle, bytes: &[u8]| {
+                runtime
+                    .borrow_mut()
+                    .deliver_ipc(sender, network, &mut control, handle, bytes, &[])
+                    .unwrap();
+            };
+            post(
+                launcher,
+                launcher_control,
+                &Control::Install.encode(binding),
+            );
+            runtime.borrow_mut().yield_current().unwrap();
+            assert_eq!(runtime.borrow().current(), Some(network));
+            assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Armed(10))));
+            let expect_reply = |sequence, status: Status, binding: Binding| {
+                let reply = runtime
+                    .borrow_mut()
+                    .receive_ipc_envelope_bounded(updater, FRAME_BYTES, 0)
+                    .unwrap();
+                assert_eq!((reply.sender(), reply.endpoint()), (network, reply_object));
+                assert_eq!(
+                    reply.message().payload()[..HEADER_BYTES],
+                    header(status as u8, sequence, 0)
+                );
+                assert_eq!(reply.message().payload()[HEADER_BYTES..], binding.encode());
+            };
+            if let Some((stale_updater, stale_handle)) = old_request {
+                assert!(
+                    runtime
+                        .borrow_mut()
+                        .deliver_ipc(
+                            stale_updater,
+                            network,
+                            &mut Endpoint::new(control_object),
+                            stale_handle,
+                            &frame_for(ACQUIRE_BOUND, 1, 0, BINDING),
+                            &[],
+                        )
+                        .is_err()
+                );
+                post(
+                    updater,
+                    updater_control,
+                    &frame_for(ACQUIRE_BOUND, 1, 0, BINDING),
+                );
+                assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+                expect_reply(1, Status::Refused, BINDING);
+            }
+            post(
+                updater,
+                updater_control,
+                &frame_for(ACQUIRE_BOUND, 1, 0, binding),
+            );
+            assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+            expect_reply(1, Status::Ready, binding);
+
+            let mut port = service.take_packet_port(binding, &mut adapter).unwrap();
+            let send = [WIRE_VERSION, 1, 1, b'h', data];
+            let PacketReply::Sent(delivery) = port.dispatch(&send).unwrap() else {
+                panic!("authenticated packet was refused");
+            };
+            assert_eq!(port.dispatch(&send), Ok(PacketReply::Refused));
+            let retire_frame = |sequence: u64| {
+                let mut frame = [0; 18];
+                frame[..2].copy_from_slice(&[WIRE_VERSION, 2]);
+                frame[2..10].copy_from_slice(&delivery.generation.get().to_le_bytes());
+                frame[10..].copy_from_slice(&sequence.to_le_bytes());
+                frame
+            };
+            let exact = retire_frame(delivery.sequence.get());
+            assert_eq!(port.dispatch(&exact), Ok(PacketReply::Refused));
+            runtime.borrow_mut().yield_current().unwrap();
+            assert_eq!(runtime.borrow().current(), Some(updater));
+            assert_eq!(port.dispatch(&exact), Ok(PacketReply::Refused));
+            let envelope = runtime
+                .borrow_mut()
+                .receive_ipc_envelope_bounded(updater, 2, 0)
+                .unwrap();
+            assert_eq!(
+                (envelope.sender(), envelope.endpoint()),
+                (network, packet_object)
+            );
+            assert_eq!(envelope.sequence(), delivery.sequence.get());
+            assert_eq!(envelope.message().payload(), &[b'h', data]);
+            consumed.replace(Some(envelope));
+            if let Some((old_generation, old_frame)) = old_retire {
+                assert_ne!(old_generation, delivery.generation);
+                assert_eq!(port.dispatch(&old_frame), Ok(PacketReply::Refused));
+            }
+            assert_eq!(
+                port.dispatch(&retire_frame(delivery.sequence.get() + 1)),
+                Ok(PacketReply::Refused)
+            );
+            assert_eq!(port.dispatch(&exact), Ok(PacketReply::Retired));
+            assert_eq!(port.dispatch(&exact), Ok(PacketReply::Refused));
+
+            post(updater, updater_control, &frame_for(RETIRE, 2, 0, binding));
+            runtime.borrow_mut().yield_current().unwrap();
+            runtime.borrow_mut().yield_current().unwrap();
+            assert_eq!(runtime.borrow().current(), Some(network));
+            assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+            expect_reply(2, Status::Pending, binding);
+            post(
+                launcher,
+                launcher_control,
+                &Control::Release.encode(binding),
+            );
+            assert_eq!(
+                service.serve_once(),
+                Err(crate::guest_dispatch::projection::ProjectionError::Driver(
+                    crate::guest_dispatch::driver::DriverError::DrainPending,
+                ))
+            );
+            inert.ack.set(true);
+            post(launcher, launcher_control, &Control::Drain.encode(binding));
+            assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Drained)));
+            post(updater, updater_control, &frame_for(RETIRE, 3, 0, binding));
+            assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+            expect_reply(3, Status::Ready, binding);
+            post(
+                launcher,
+                launcher_control,
+                &Control::Release.encode(binding),
+            );
+            assert_eq!(service.serve_once(), Ok(Step::Released));
+            assert!(!service.poll_release_completion());
+            assert!(!service.poll_release_completion());
+            runtime.borrow_mut().yield_current().unwrap();
+            runtime.borrow_mut().yield_current().unwrap();
+            assert_eq!(runtime.borrow().current(), Some(launcher));
+            assert!(service.poll_release_completion());
+            assert!(service.poll_release_completion());
+            assert_eq!(inert.fences.get(), 1);
+            drop(service);
+
+            for (task, handle) in [
+                (launcher, packet_control),
+                (launcher, reverse_control),
+                (launcher, control_owner),
+                (launcher, reply_owner),
+                (launcher, launcher_control),
+                (network, packet_signal),
+                (network, reply),
+            ] {
+                runtime
+                    .borrow_mut()
+                    .revoke_capability(task, handle)
+                    .unwrap();
+            }
+            assert!(!packet_offer().authorizes(scope.guest, scope.updater));
+            runtime.borrow_mut().yield_current().unwrap();
+            assert_eq!(runtime.borrow().current(), Some(network));
+            assert_eq!(port.dispatch(&send), Ok(PacketReply::Refused));
+            drop(port);
+
+            // Park the surviving hosted tasks so the normal idle dispatch
+            // can retire the updater without entering a guest context.
+            runtime.borrow_mut().yield_current().unwrap();
+            runtime.borrow_mut().yield_current().unwrap();
+            assert_eq!(runtime.borrow().current(), Some(launcher));
+            let Err(launcher_wait) = runtime.borrow_mut().receive_or_block_current().unwrap()
+            else {
+                panic!("hosted inbox was not empty");
+            };
+            assert_eq!(runtime.borrow().current(), Some(network));
+            let Err(network_wait) = runtime.borrow_mut().receive_or_block_current().unwrap() else {
+                panic!("hosted inbox was not empty");
+            };
+            assert_eq!(runtime.borrow().current(), Some(updater));
+            let terminated = runtime.borrow_mut().terminate_current().unwrap();
+            let mut active = runtime.borrow_mut();
+            let idle = active.dispatch_after_termination(terminated).unwrap();
+            active.consume_idle_dispatch(idle).unwrap();
+            active.cancel_blocked_receive(launcher_wait).unwrap();
+            active.cancel_blocked_receive(network_wait).unwrap();
+            if generation == ID.get() {
+                let replacement = active.create(Priority::NORMAL, context(0x50_0000)).unwrap();
+                assert_eq!(replacement.token() as u32, updater.token() as u32);
+                assert_ne!(replacement, updater);
+                let replacement_peer = Peer::from_task_token(replacement.token()).unwrap();
+                drop(active);
+                let mut stale = Some(packet_offer());
+                assert!(
+                    PacketPort::take_installed(scope.guest, replacement_peer, &mut stale).is_none()
+                );
+                assert!(stale.is_some());
+                old_request = Some((updater, updater_control));
+                old_retire = Some((delivery.generation, exact));
+                updater = replacement;
+                runtime.borrow_mut().start();
+                assert_eq!(runtime.borrow().current(), Some(launcher));
+            }
+        }
     }
 }

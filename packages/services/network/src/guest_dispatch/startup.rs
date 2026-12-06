@@ -20,6 +20,17 @@ pub struct InstalledRoutes {
     pub reply_token: NonZeroU64,
 }
 
+/// Correlates release completion without carrying the task-local reply token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReleaseCompletion {
+    pub binding: Binding,
+    pub network: Peer,
+    pub launcher: Peer,
+    pub updater: Peer,
+    pub control_object: NonZeroU64,
+    pub reply_object: NonZeroU64,
+}
+
 /// Implemented by the installed runtime adapter. Authorization must check
 /// the kernel's installed task incarnations and receive route, and the reply
 /// token's exact object and SIGNAL right. The supplied scope cannot grant them.
@@ -27,6 +38,18 @@ pub trait BootstrapIo {
     fn authorizes(&self, routes: &InstalledRoutes) -> bool;
     fn receive(&mut self, routes: &InstalledRoutes, frame: &mut [u8]) -> Option<Receipt>;
     fn reply(&mut self, routes: &InstalledRoutes, frame: &[u8]) -> bool;
+
+    /// Drive idempotent publication on a launcher-directed route and return
+    /// only authenticated confirmation of receipt. The adapter must bind the
+    /// sender and recipient incarnations and exact route using kernel custody.
+    /// The ordinary updater reply path does not provide this confirmation.
+    fn poll_release_confirmation(
+        &mut self,
+        _routes: &InstalledRoutes,
+        _completion: ReleaseCompletion,
+    ) -> Option<ReleaseCompletion> {
+        None
+    }
 }
 
 struct ScopedRoute<I> {
@@ -70,6 +93,8 @@ pub enum StartupError {
     InvalidRoutes,
     MissingSelection,
     InvalidHandoff,
+    HandoffOccupied,
+    StaleReplacement,
 }
 
 /// Local startup diagnostics for the trusted registration consumer.
@@ -89,6 +114,7 @@ pub struct Startup<'a, T, D: IsolatedDuplex<T>, C, I> {
     projection: Projection<'a, T, D, C>,
     route: ScopedRoute<I>,
     packet_taken: bool,
+    release_confirmed: bool,
 }
 
 impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo>
@@ -124,7 +150,60 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo>
             projection,
             route,
             packet_taken: false,
+            release_confirmed: false,
         })
+    }
+
+    /// Retry publication after local release. Keep the old route and its
+    /// custody until the installed adapter confirms receipt of this record.
+    pub fn poll_release_completion(&mut self) -> bool {
+        if self.release_confirmed {
+            return true;
+        }
+        let Some(binding) = self.projection.released_binding() else {
+            return false;
+        };
+        let scope = self.route.scope;
+        if !self.route.io.authorizes(&scope) {
+            return false;
+        }
+        let completion = ReleaseCompletion {
+            binding,
+            network: scope.guest,
+            launcher: scope.launcher,
+            updater: scope.updater,
+            control_object: scope.control_object,
+            reply_object: scope.reply_object,
+        };
+        self.release_confirmed =
+            self.route.io.poll_release_confirmation(&scope, completion) == Some(completion);
+        self.release_confirmed
+    }
+
+    /// Re-offer to the same guest after the authenticated owner released the
+    /// old selection. A packet port already taken has its own retirement path.
+    /// Refusal leaves both the old startup and the replacement in custody.
+    pub fn replace_handoff(
+        &mut self,
+        pending: &mut Option<LaunchHandoff<'a, T, D, C, I>>,
+    ) -> Result<(), StartupError> {
+        let released = self
+            .projection
+            .released_binding()
+            .filter(|_| self.release_confirmed && !self.packet_taken)
+            .ok_or(StartupError::HandoffOccupied)?;
+        let handoff = pending.as_ref().ok_or(StartupError::MissingHandoff)?;
+        let binding = handoff
+            .selection
+            .as_ref()
+            .ok_or(StartupError::MissingSelection)?
+            .binding
+            .ok_or(StartupError::InvalidHandoff)?;
+        if binding.operation.provider_generation <= released.operation.provider_generation {
+            return Err(StartupError::StaleReplacement);
+        }
+        *self = Self::take_handoff(self.route.scope.guest, pending)?;
+        Ok(())
     }
 
     /// The verified startup owner supplies the exact updater lease correlation
