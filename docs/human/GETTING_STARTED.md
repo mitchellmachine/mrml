@@ -30,10 +30,11 @@ tests, and dated evidence to determine what works.
 ## 3. Select the pinned Rust toolchain
 
 For x86-64 Linux and Windows development, install the signed standalone
-[Oracle 6 bundle](../compiler/oracles/ORACLE-0006.md) and verify its checksums
-before unpacking. Point `MRML_ORACLE6_ROOT` at the absolute installation
-directory containing `bin` before sourcing the setup helper. For example,
-on Linux:
+[Oracle 6 bundle](../compiler/oracles/ORACLE-0006.md). Download Linux from
+`oracle-6-r2` or Windows from `oracle-6`, then verify either archive against
+the signed r2 manifest before unpacking. Before sourcing the setup helper,
+point `MRML_ORACLE6_ROOT` at the absolute installation directory
+containing `bin`. On Linux:
 
 ```sh
 export MRML_ORACLE6_ROOT=/absolute/path/to/oracle-6
@@ -131,9 +132,9 @@ For the complete build model, read
   [rustc fork](https://github.com/mitchellmachine/rustc-cet), not MRML's own
   experimental compiler. Set `MRML_ORACLE6_ROOT` to the verified installation;
   the build tool and differential tests reject any other compiler identity.
-  Hosted CI verifies and installs Oracle 6. For local Oracle 4 comparison, use
-  the pin in [rust-toolchain.toml](../../rust-toolchain.toml). Record linked CET metadata,
-  process activation, and guest boot as separate observations.
+  Hosted CI requires the signed Oracle 6 r2 manifest. For local Oracle 4
+  comparison, use [rust-toolchain.toml](../../rust-toolchain.toml). Record linked
+  CET metadata, process activation, and guest boot as separate observations.
 - **OVMF security controls:** Use the [archived patched firmware fork](https://github.com/mitchellmachine/ovmf-secure)
   ([development prerelease](https://github.com/mitchellmachine/ovmf-secure/releases/tag/edk2-stable202608-q35-ecam-dev.1)) only as an opt-in,
   disposable Q35 fixture for the PCIe configuration-space (ECAM) check.
