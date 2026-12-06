@@ -872,7 +872,8 @@ mod bridge {
         use crate::guest_dispatch::driver::{DriverError, Progress};
         use crate::guest_dispatch::projection::{Control, ProjectionError, Step};
         use crate::guest_dispatch::startup::{
-            BootstrapIo, InstalledRoutes, LaunchHandoff, ReleaseCompletion, Startup, StartupError,
+            BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, ReleaseCompletion,
+            Startup, StartupError,
         };
 
         use mrml_kernel::arch::x86_64::UserContext;
@@ -1028,8 +1029,15 @@ mod bridge {
             fn authorizes(&self, _: &InstalledRoutes) -> bool {
                 true // Inert route fixture.
             }
-            fn receive(&mut self, _: &InstalledRoutes, frame: &mut [u8]) -> Option<Receipt> {
-                self.0.borrow_mut().receive(frame)
+            fn receive_control(
+                &mut self,
+                routes: &InstalledRoutes,
+                frame: &mut [u8],
+            ) -> Option<ControlReceipt> {
+                Some(ControlReceipt {
+                    endpoint: routes.control_object,
+                    receipt: self.0.borrow_mut().receive(frame)?,
+                })
             }
             fn reply(&mut self, _: &InstalledRoutes, frame: &[u8]) -> bool {
                 self.0.borrow_mut().reply(frame)
@@ -1247,7 +1255,8 @@ mod bridge {
             Control, LeaseReadinessError, ProjectionError, Step,
         };
         use crate::guest_dispatch::startup::{
-            BootstrapIo, InstalledRoutes, LaunchHandoff, PacketStartupError, Startup, StartupError,
+            BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, PacketStartupError,
+            Startup, StartupError,
             serve_uninstalled,
         };
 
@@ -1319,11 +1328,18 @@ mod bridge {
                 *routes == self.authorized.get()
             }
 
-            fn receive(&mut self, routes: &InstalledRoutes, frame: &mut [u8]) -> Option<Receipt> {
+            fn receive_control(
+                &mut self,
+                routes: &InstalledRoutes,
+                frame: &mut [u8],
+            ) -> Option<ControlReceipt> {
                 assert!(self.authorizes(routes));
                 let event = self.events.get_mut(self.received)?;
                 self.received += 1;
-                event.receive(frame)
+                Some(ControlReceipt {
+                    endpoint: self.authorized.get().control_object,
+                    receipt: event.receive(frame)?,
+                })
             }
 
             fn reply(&mut self, routes: &InstalledRoutes, frame: &[u8]) -> bool {
@@ -1582,10 +1598,10 @@ mod bridge {
         use crate::guest_dispatch::packet::{
             Delivery as PacketDelivery, InstalledPacketIo, PacketPort, PacketReply, WIRE_VERSION,
         };
-        use crate::guest_dispatch::projection::{Control, LeaseReadinessError, Step};
+        use crate::guest_dispatch::projection::{Control, LeaseReadinessError, ProjectionError, Step};
         use crate::guest_dispatch::startup::{
-            BootstrapIo, InstalledRoutes, LaunchHandoff, PacketStartupError, ReleaseCompletion,
-            Startup,
+            BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, PacketStartupError,
+            ReleaseCompletion, Startup,
         };
         use mrml_kernel::arch::x86_64::UserContext;
         use mrml_kernel::{
@@ -1636,10 +1652,11 @@ mod bridge {
                 })
             }
 
-            fn receive(&mut self, routes: &InstalledRoutes, frame: &mut [u8]) -> Option<Receipt> {
-                if !self.authorizes(routes) {
-                    return None;
-                }
+            fn receive_control(
+                &mut self,
+                routes: &InstalledRoutes,
+                frame: &mut [u8],
+            ) -> Option<ControlReceipt> {
                 let envelope = self
                     .runtime
                     .borrow_mut()
@@ -1649,14 +1666,14 @@ mod bridge {
                         0,
                     )
                     .ok()?;
-                if envelope.endpoint() != ObjectId(routes.control_object.get()) {
-                    return None;
-                }
                 let payload = envelope.message().payload();
                 frame[..payload.len()].copy_from_slice(payload);
-                Some(Receipt {
-                    sender: envelope.sender().token(),
-                    bytes: payload.len(),
+                Some(ControlReceipt {
+                    endpoint: NonZeroU64::new(envelope.endpoint().0)?,
+                    receipt: Receipt {
+                        sender: envelope.sender().token(),
+                        bytes: payload.len(),
+                    },
                 })
             }
 
@@ -1980,11 +1997,26 @@ mod bridge {
                 assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
                 expect_reply(1, Status::Refused, BINDING);
             }
-            post(
-                updater,
-                updater_control,
-                &frame_for(ACQUIRE_BOUND, 1, 0, binding),
-            );
+            let acquire = frame_for(ACQUIRE_BOUND, 1, 0, binding);
+            // The same live updater can signal the packet endpoint, but that
+            // endpoint cannot carry a control request into Startup.
+            runtime
+                .borrow_mut()
+                .deliver_ipc(
+                    updater,
+                    network,
+                    &mut Endpoint::new(reverse_object),
+                    reverse_signal,
+                    &acquire,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(service.serve_once(), Err(ProjectionError::Receive));
+            assert!(matches!(
+                runtime.borrow().peek_ipc_shape(updater),
+                Err(mrml_kernel::TaskRuntimeError::InboxEmpty)
+            ));
+            post(updater, updater_control, &acquire);
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(1, Status::Ready, binding);
 

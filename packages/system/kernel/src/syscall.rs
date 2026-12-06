@@ -92,6 +92,7 @@ pub struct BufferCompletion {
     payload_length: u16,
     capability_count: u8,
     sender_token: u64,
+    endpoint_object: u64,
 }
 
 impl BufferCompletion {
@@ -112,6 +113,7 @@ impl BufferCompletion {
             payload_length: payload_length as u16,
             capability_count: capability_count as u8,
             sender_token: 0,
+            endpoint_object: 0,
         })
     }
 
@@ -128,6 +130,21 @@ impl BufferCompletion {
         )?;
         completion.sender_token = received.sender().token();
         Ok(completion)
+    }
+
+    /// Completion for the endpoint-aware, zero-capability receive ABI.
+    pub fn from_received_with_endpoint(
+        received: &ReceivedMessage,
+        payload_capacity: usize,
+    ) -> Result<Self, SyscallError> {
+        let mut completion = Self::from_received(received, payload_capacity, 0)?;
+        completion.endpoint_object = received.endpoint().0;
+        Ok(completion)
+    }
+
+    /// Kernel-recorded route identity. Zero denotes a legacy completion.
+    pub const fn endpoint_object(self) -> u64 {
+        self.endpoint_object
     }
 
     pub const fn sender_token(self) -> u64 {
@@ -259,7 +276,7 @@ impl UserCallFrame {
         self.rdx = u64::from(completion.payload_length());
         self.r10 = u64::from(completion.capability_count());
         self.r8 = completion.sender_token();
-        self.r9 = 0;
+        self.r9 = completion.endpoint_object();
     }
 
     pub fn complete_authorization(&mut self, authorized: bool) {
@@ -359,6 +376,7 @@ pub enum SyscallRequest {
         payload_capacity: u16,
         capabilities_address: u64,
         capability_capacity: u8,
+        include_endpoint: bool,
     },
     AuthorizeCapability {
         capability: Capability,
@@ -483,7 +501,13 @@ impl SyscallRequest {
                     capability_count: capability_count as u8,
                 })
             }
-            5 => {
+            // Operation 15 returns the delivered endpoint in r9 and accepts
+            // no capability buffer. Operation 5 retains its original layout.
+            5 | 15 => {
+                let include_endpoint = operation == 15;
+                if include_endpoint && (rdx | r10) != 0 {
+                    return Err(SyscallError::ReservedArgument);
+                }
                 let payload_capacity =
                     usize::try_from(rsi).map_err(|_| SyscallError::PayloadTooLarge)?;
                 if payload_capacity == 0 || payload_capacity > MAX_INLINE_PAYLOAD {
@@ -509,6 +533,7 @@ impl SyscallRequest {
                     payload_capacity: payload_capacity as u16,
                     capabilities_address: rdx,
                     capability_capacity: capability_capacity as u8,
+                    include_endpoint,
                 })
             }
             6 => {
@@ -870,6 +895,68 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_aware_completion_distinguishes_identical_deliveries_on_two_routes() {
+        use crate::arch::x86_64::UserContext;
+        use crate::{Endpoint, PhysAddr, Priority, TaskRuntime};
+
+        let mut runtime = TaskRuntime::<2, 2>::new(1_000, 1).unwrap();
+        let context =
+            UserContext::new(PhysAddr::new(0x20_0000).unwrap(), 0x40_0000, 0x70_0000).unwrap();
+        let sender = runtime.create(Priority::NORMAL, context).unwrap();
+        let receiver = runtime.create(Priority::NORMAL, context).unwrap();
+        let control = ObjectId(0x45);
+        let other = ObjectId(0x46);
+        for object in [control, other] {
+            let handle = runtime
+                .capabilities_mut(sender)
+                .unwrap()
+                .insert(object, Rights::SIGNAL)
+                .unwrap();
+            runtime
+                .deliver_ipc(
+                    sender,
+                    receiver,
+                    &mut Endpoint::new(object),
+                    handle,
+                    b"x",
+                    &[],
+                )
+                .unwrap();
+        }
+
+        for (endpoint, matches_control) in [(control, true), (other, false)] {
+            let received = runtime
+                .receive_ipc_envelope_bounded(receiver, 1, 0)
+                .unwrap();
+            assert_eq!(received.message().payload(), b"x");
+            let mut frame = valid_yield_frame();
+            let mut resumed = context;
+            let completion = BufferCompletion::from_received_with_endpoint(&received, 1).unwrap();
+            frame.complete_buffer(completion);
+            resumed.complete_buffer(completion);
+            assert_eq!(
+                (frame.rax, frame.rdx, frame.r10, frame.r8),
+                (0, 1, 0, sender.token())
+            );
+            assert_eq!(frame.r9, endpoint.0);
+            assert_eq!(frame.r9 == control.0, matches_control);
+            assert_eq!(
+                (
+                    resumed.rax,
+                    resumed.rdx,
+                    resumed.r10,
+                    resumed.r8,
+                    resumed.r9
+                ),
+                (frame.rax, frame.rdx, frame.r10, frame.r8, frame.r9)
+            );
+
+            frame.complete_buffer(BufferCompletion::from_received(&received, 1, 0).unwrap());
+            assert_eq!(frame.r9, 0);
+        }
+    }
+
+    #[test]
     fn buffer_completion_requires_exact_receive_capacities() {
         assert_eq!(
             BufferCompletion::new(112, 1, 112, 1)
@@ -1001,6 +1088,7 @@ mod tests {
                 payload_capacity: 112,
                 capabilities_address: 0x9000,
                 capability_capacity: 8,
+                include_endpoint: false,
             })
         );
         assert_eq!(
@@ -1054,6 +1142,7 @@ mod tests {
                 payload_capacity: 112,
                 capabilities_address: (1 << 47) - 8,
                 capability_capacity: 1,
+                include_endpoint: false,
             })
         );
         assert_eq!(
@@ -1079,6 +1168,30 @@ mod tests {
         assert_eq!(
             SyscallRequest::decode(5, 0x8000, 112, 0, MAX_CAPABILITIES as u64 + 1, 0, 0),
             Err(SyscallError::TooManyCapabilities)
+        );
+    }
+
+    #[test]
+    fn endpoint_aware_receive_reserves_all_non_payload_arguments() {
+        assert_eq!(
+            SyscallRequest::decode(15, 0x8000, 112, 0, 0, 0, 0),
+            Ok(SyscallRequest::ReceiveBuffer {
+                payload_address: 0x8000,
+                payload_capacity: 112,
+                capabilities_address: 0,
+                capability_capacity: 0,
+                include_endpoint: true,
+            })
+        );
+        for [rdx, r10, r8, r9] in [[0x9000, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]] {
+            assert_eq!(
+                SyscallRequest::decode(15, 0x8000, 112, rdx, r10, r8, r9),
+                Err(SyscallError::ReservedArgument)
+            );
+        }
+        assert_eq!(
+            SyscallRequest::decode(15, (1 << 47) - 64, 112, 0, 0, 0, 0),
+            Err(SyscallError::InvalidBuffer)
         );
     }
 
