@@ -1,0 +1,153 @@
+//! Startup links trusted launch custody to the Network projection.
+
+use super::packet::{InstalledPacketIo, PacketPort};
+use super::projection::{Projection, ProjectionError, Step};
+use super::{DispatchError, Dispatcher, GuestIo, Receipt, Selected};
+use crate::guest_update::IsolatedDuplex;
+use core::num::NonZeroU64;
+use mrml_network_lease::guest::{Binding, Peer};
+
+/// Identity and endpoint scope installed by the service bootstrap. The control
+/// object identifies the guest's receive route. The reply token is task-local
+/// and must authorize SIGNAL for the exact reply object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstalledRoutes {
+    pub guest: Peer,
+    pub launcher: Peer,
+    pub updater: Peer,
+    pub control_object: NonZeroU64,
+    pub reply_object: NonZeroU64,
+    pub reply_token: NonZeroU64,
+}
+
+/// Implemented by the installed runtime adapter. Authorization must check
+/// the kernel's installed task incarnations and receive route, and the reply
+/// token's exact object and SIGNAL right. The supplied scope cannot grant them.
+pub trait BootstrapIo {
+    fn authorizes(&self, routes: &InstalledRoutes) -> bool;
+    fn receive(&mut self, routes: &InstalledRoutes, frame: &mut [u8]) -> Option<Receipt>;
+    fn reply(&mut self, routes: &InstalledRoutes, frame: &[u8]) -> bool;
+}
+
+struct ScopedRoute<I> {
+    scope: InstalledRoutes,
+    io: I,
+}
+
+impl<I: BootstrapIo> GuestIo for ScopedRoute<I> {
+    fn receive(&mut self, frame: &mut [u8]) -> Option<Receipt> {
+        self.io.receive(&self.scope, frame)
+    }
+
+    fn reply(&mut self, frame: &[u8]) -> bool {
+        self.io.reply(&self.scope, frame)
+    }
+}
+
+/// An in-process runtime offer. Route readiness and an admitted duplex
+/// selection are separate inputs. Neither can come from an IPC frame.
+pub struct LaunchHandoff<'a, T, D: IsolatedDuplex<T>, C, I> {
+    selection: Option<Selected<'a, T, D, C>>,
+    route: ScopedRoute<I>,
+}
+
+impl<'a, T, D: IsolatedDuplex<T>, C, I: BootstrapIo> LaunchHandoff<'a, T, D, C, I> {
+    pub fn from_installed(
+        scope: InstalledRoutes,
+        selection: Option<Selected<'a, T, D, C>>,
+        io: I,
+    ) -> Self {
+        Self {
+            selection,
+            route: ScopedRoute { scope, io },
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum StartupError {
+    MissingHandoff,
+    InvalidRoutes,
+    MissingSelection,
+    InvalidHandoff,
+}
+
+/// Retained by the guest event loop across authenticated updater and
+/// launcher deliveries. An error from a delivery does not release custody.
+pub struct Startup<'a, T, D: IsolatedDuplex<T>, C, I> {
+    projection: Projection<'a, T, D, C>,
+    route: ScopedRoute<I>,
+    packet_taken: bool,
+}
+
+impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo>
+    Startup<'a, T, D, C, I>
+{
+    /// The guest identity is supplied by trusted startup, independently of the
+    /// offer. Refusal leaves the routes and selection in the caller's custody.
+    /// Success moves them once. The launcher must still deliver exact Install.
+    pub fn take_handoff(
+        guest: Peer,
+        pending: &mut Option<LaunchHandoff<'a, T, D, C, I>>,
+    ) -> Result<Self, StartupError> {
+        let handoff = pending.as_mut().ok_or(StartupError::MissingHandoff)?;
+        let scope = handoff.route.scope;
+        if guest != scope.guest
+            || guest == scope.launcher
+            || guest == scope.updater
+            || scope.launcher == scope.updater
+            || scope.control_object == scope.reply_object
+            || scope.reply_token.get() >> 32 == 0
+            || !handoff.route.io.authorizes(&scope)
+        {
+            return Err(StartupError::InvalidRoutes);
+        }
+        if handoff.selection.is_none() {
+            return Err(StartupError::MissingSelection);
+        }
+        let projection =
+            Projection::from_launch(scope.updater, scope.launcher, &mut handoff.selection)
+                .ok_or(StartupError::InvalidHandoff)?;
+        let LaunchHandoff { route, .. } = pending.take().ok_or(StartupError::MissingHandoff)?;
+        Ok(Self {
+            projection,
+            route,
+            packet_taken: false,
+        })
+    }
+
+    /// The verified startup owner supplies the exact updater lease correlation
+    /// and a separately authorized packet adapter. Once admitted, the port
+    /// retains its own receipt retirement even if the stream drains first.
+    pub fn take_packet_port<P: InstalledPacketIo>(
+        &mut self,
+        expected: Binding,
+        installed: &mut Option<P>,
+    ) -> Option<PacketPort<P>> {
+        let scope = self.route.scope;
+        if self.packet_taken
+            || !self.route.io.authorizes(&scope)
+            || !self.projection.has_live_binding(expected)
+        {
+            return None;
+        }
+        if !installed.as_ref()?.authorizes_startup(&scope, expected) {
+            return None;
+        }
+        let port = PacketPort::take_installed(scope.guest, scope.updater, installed)?;
+        self.packet_taken = true;
+        Some(port)
+    }
+
+    pub fn serve_once(&mut self) -> Result<Step<T>, ProjectionError> {
+        self.projection.serve_once(&mut self.route)
+    }
+}
+
+/// The raw task entry retains the historical one-shot service. Its route and
+/// peer arguments cannot supply a selection or construct a LaunchHandoff.
+pub fn serve_uninstalled(updater: u64, io: &mut impl GuestIo) -> Result<(), DispatchError> {
+    Dispatcher::from_launch(updater)
+        .ok_or(DispatchError::UnexpectedPeer)?
+        .serve_once(io)
+}

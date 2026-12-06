@@ -1,0 +1,489 @@
+use core::sync::atomic::AtomicU64;
+
+use super::{TaskRuntime, TaskRuntimeError, allocate_task_runtime_identity};
+use crate::{Capability, Endpoint, ReceivedMessage, Rights, TaskId};
+
+static NEXT_BINDING: AtomicU64 = AtomicU64::new(1);
+
+const MAX_DATA: usize = 1500;
+const MAX_HEADER: usize = 32;
+
+/// One direction of an owner-installed pair. The endpoint is moved into kernel
+/// custody and its SIGNAL capability must already belong to the sending task.
+pub struct FixedPeerDirection {
+    sender: TaskId,
+    endpoint: Endpoint,
+    signal: Capability,
+    control: Capability,
+    pending: Option<u64>,
+}
+
+impl FixedPeerDirection {
+    pub const fn new(
+        sender: TaskId,
+        endpoint: Endpoint,
+        signal: Capability,
+        control: Capability,
+    ) -> Self {
+        Self {
+            sender,
+            endpoint,
+            signal,
+            control,
+            pending: None,
+        }
+    }
+}
+
+/// Kernel-owned state. There is no user representation of this binding.
+pub struct FixedPeerBinding {
+    runtime: u64,
+    generation: u64,
+    owner: TaskId,
+    directions: [FixedPeerDirection; 2],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FixedPeerDelivery {
+    generation: u64,
+    direction: usize,
+    sequence: u64,
+}
+
+impl FixedPeerDelivery {
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    pub const fn sequence(self) -> u64 {
+        self.sequence
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixedPeerError {
+    Unauthorized,
+    StaleDelivery,
+    Pending,
+    PacketSize,
+    Runtime(TaskRuntimeError),
+}
+
+impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
+    /// Called by trusted owner installation with two already-issued endpoint
+    /// objects and task-local handles. Both CONTROL handles must resolve in
+    /// the same owner's capability space. No capability is created or copied.
+    pub fn install_fixed_peer(
+        &self,
+        owner: TaskId,
+        forward: FixedPeerDirection,
+        reverse: FixedPeerDirection,
+    ) -> Result<FixedPeerBinding, FixedPeerError> {
+        if forward.sender == reverse.sender
+            || forward.endpoint.object() == reverse.endpoint.object()
+        {
+            return Err(FixedPeerError::Unauthorized);
+        }
+        let mut binding = FixedPeerBinding {
+            runtime: self.identity(),
+            generation: 0,
+            owner,
+            directions: [forward, reverse],
+        };
+        self.authorize_fixed_peer(&binding)?;
+        binding.generation =
+            allocate_task_runtime_identity(&NEXT_BINDING).map_err(FixedPeerError::Runtime)?;
+        Ok(binding)
+    }
+
+    fn authorize_fixed_peer(&self, binding: &FixedPeerBinding) -> Result<(), FixedPeerError> {
+        if binding.runtime != self.identity() || !self.scheduler.contains(binding.owner) {
+            return Err(FixedPeerError::Unauthorized);
+        }
+        for direction in &binding.directions {
+            let object = direction.endpoint.object();
+            if !self.scheduler.contains(direction.sender)
+                || self
+                    .authorize_capability_exact(
+                        binding.owner,
+                        direction.control,
+                        Rights::CONTROL,
+                        object,
+                    )
+                    .is_err()
+                || self
+                    .authorize_capability_exact(
+                        direction.sender,
+                        direction.signal,
+                        Rights::SIGNAL,
+                        object,
+                    )
+                    .is_err()
+            {
+                return Err(FixedPeerError::Unauthorized);
+            }
+        }
+        Ok(())
+    }
+
+    /// The trusted syscall or service entry supplies the authenticated sender.
+    /// There is no receiver parameter and no capability transfer.
+    pub fn deliver_fixed_peer(
+        &mut self,
+        binding: &mut FixedPeerBinding,
+        sender: TaskId,
+        bytes: &[u8],
+        header_length: usize,
+    ) -> Result<FixedPeerDelivery, FixedPeerError> {
+        self.authorize_fixed_peer(binding)?;
+        let index = binding
+            .directions
+            .iter()
+            .position(|direction| direction.sender == sender)
+            .ok_or(FixedPeerError::Unauthorized)?;
+        let Some(data_length) = bytes.len().checked_sub(header_length) else {
+            return Err(FixedPeerError::PacketSize);
+        };
+        if header_length > MAX_HEADER || data_length > MAX_DATA {
+            return Err(FixedPeerError::PacketSize);
+        }
+        let receiver = binding.directions[1 - index].sender;
+        let direction = &mut binding.directions[index];
+        if direction.pending.is_some() {
+            return Err(FixedPeerError::Pending);
+        }
+        let delivery = self
+            .deliver_ipc_tagged(
+                sender,
+                receiver,
+                &mut direction.endpoint,
+                direction.signal,
+                bytes,
+                &[],
+                Some(binding.generation),
+            )
+            .map_err(FixedPeerError::Runtime)?;
+        let sequence = delivery.sequence;
+        direction.pending = Some(sequence);
+        Ok(FixedPeerDelivery {
+            generation: binding.generation,
+            direction: index,
+            sequence,
+        })
+    }
+
+    /// The authenticated receiver acknowledges a consumed kernel envelope.
+    /// Revocation stops new sends immediately and still permits exact drain.
+    pub fn retire_fixed_peer(
+        &self,
+        binding: &mut FixedPeerBinding,
+        receiver: TaskId,
+        delivery: FixedPeerDelivery,
+        envelope: &ReceivedMessage,
+    ) -> Result<(), FixedPeerError> {
+        if binding.runtime != self.identity() || delivery.generation != binding.generation {
+            return Err(FixedPeerError::StaleDelivery);
+        }
+        if receiver != binding.directions[1 - delivery.direction].sender
+            || !self.scheduler.contains(receiver)
+        {
+            return Err(FixedPeerError::Unauthorized);
+        }
+        let direction = &mut binding.directions[delivery.direction];
+        if direction.pending != Some(delivery.sequence)
+            || envelope.fixed_peer_generation != Some(binding.generation)
+            || envelope.endpoint() != direction.endpoint.object()
+            || envelope.sender() != direction.sender
+            || envelope.sequence() != delivery.sequence
+        {
+            return Err(FixedPeerError::StaleDelivery);
+        }
+        direction.pending = None;
+        Ok(())
+    }
+}
+
+/// Trusted native startup lends an already admitted binding for one Network
+/// task incarnation. The default dispatcher has no packet route.
+#[derive(Default)]
+pub struct NetworkPacketDispatcher<'a> {
+    network: Option<TaskId>,
+    binding: Option<&'a mut FixedPeerBinding>,
+}
+
+impl<'a> NetworkPacketDispatcher<'a> {
+    pub fn from_startup<const TASKS: usize, const CAPS: usize>(
+        runtime: &TaskRuntime<TASKS, CAPS>,
+        network: TaskId,
+        installed: Option<&'a mut FixedPeerBinding>,
+    ) -> Result<Self, FixedPeerError> {
+        if let Some(binding) = installed.as_deref() {
+            runtime.authorize_fixed_peer(binding)?;
+            if !binding
+                .directions
+                .iter()
+                .any(|direction| direction.sender == network)
+            {
+                return Err(FixedPeerError::Unauthorized);
+            }
+        }
+        Ok(Self {
+            network: installed.as_ref().map(|_| network),
+            binding: installed,
+        })
+    }
+
+    /// The trap or native dispatcher supplies the active runtime. The sender
+    /// comes from that runtime and the destination from the installed binding.
+    pub fn send<const TASKS: usize, const CAPS: usize>(
+        &mut self,
+        runtime: &mut TaskRuntime<TASKS, CAPS>,
+        bytes: &[u8],
+        header_length: usize,
+    ) -> Result<FixedPeerDelivery, FixedPeerError> {
+        let binding = self
+            .binding
+            .as_deref_mut()
+            .ok_or(FixedPeerError::Unauthorized)?;
+        let sender = runtime.current().ok_or(FixedPeerError::Unauthorized)?;
+        runtime.deliver_fixed_peer(binding, sender, bytes, header_length)
+    }
+
+    /// Only the current recipient may acknowledge the kernel-owned envelope.
+    pub fn retire<const TASKS: usize, const CAPS: usize>(
+        &mut self,
+        runtime: &TaskRuntime<TASKS, CAPS>,
+        delivery: FixedPeerDelivery,
+        envelope: &ReceivedMessage,
+    ) -> Result<(), FixedPeerError> {
+        let binding = self
+            .binding
+            .as_deref_mut()
+            .ok_or(FixedPeerError::Unauthorized)?;
+        let receiver = runtime.current().ok_or(FixedPeerError::Unauthorized)?;
+        runtime.retire_fixed_peer(binding, receiver, delivery, envelope)
+    }
+
+    /// Resolves guest correlation in the issuer layer. The dispatcher must
+    /// receive the consumed envelope from kernel custody, never request bytes.
+    pub fn retire_consumed<const TASKS: usize, const CAPS: usize>(
+        &mut self,
+        runtime: &TaskRuntime<TASKS, CAPS>,
+        generation: u64,
+        sequence: u64,
+        envelope: &ReceivedMessage,
+    ) -> Result<(), FixedPeerError> {
+        let binding = self
+            .binding
+            .as_deref_mut()
+            .ok_or(FixedPeerError::Unauthorized)?;
+        let receiver = runtime.current().ok_or(FixedPeerError::Unauthorized)?;
+        let receiver_index = binding
+            .directions
+            .iter()
+            .position(|direction| direction.sender == receiver)
+            .ok_or(FixedPeerError::Unauthorized)?;
+        runtime.retire_fixed_peer(
+            binding,
+            receiver,
+            FixedPeerDelivery {
+                generation,
+                direction: 1 - receiver_index,
+                sequence,
+            },
+            envelope,
+        )
+    }
+
+    /// Checks that verified startup is presenting the same Network registration
+    /// and live endpoint authorities that this dispatcher was admitted with.
+    pub fn authorizes_network<const TASKS: usize, const CAPS: usize>(
+        &self,
+        runtime: &TaskRuntime<TASKS, CAPS>,
+        network: TaskId,
+        peer: TaskId,
+    ) -> bool {
+        self.network == Some(network)
+            && self.binding.as_deref().is_some_and(|binding| {
+                network != peer
+                    && binding
+                        .directions
+                        .iter()
+                        .any(|direction| direction.sender == peer)
+                    && runtime.authorize_fixed_peer(binding).is_ok()
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::x86_64::UserContext;
+    use crate::{ObjectId, PhysAddr, Priority};
+
+    fn task(runtime: &mut TaskRuntime<3, 2>, root: u64) -> TaskId {
+        runtime
+            .create(
+                Priority::NORMAL,
+                UserContext::new(PhysAddr::new(root).unwrap(), 0x40_0000, 0x70_0000).unwrap(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn installed_pair_uses_authenticated_inbox_and_exact_retirement() {
+        let mut runtime = TaskRuntime::<3, 2>::new(1000, 1).unwrap();
+        let owner = task(&mut runtime, 0x20_0000);
+        let left = task(&mut runtime, 0x30_0000);
+        let right = task(&mut runtime, 0x40_0000);
+        let a = ObjectId(101);
+        let b = ObjectId(102);
+        let a_control = runtime
+            .capabilities_mut(owner)
+            .unwrap()
+            .insert(a, Rights::CONTROL)
+            .unwrap();
+        let b_control = runtime
+            .capabilities_mut(owner)
+            .unwrap()
+            .insert(b, Rights::CONTROL)
+            .unwrap();
+        let a_signal = runtime
+            .capabilities_mut(left)
+            .unwrap()
+            .insert(a, Rights::SIGNAL)
+            .unwrap();
+        let b_signal = runtime
+            .capabilities_mut(right)
+            .unwrap()
+            .insert(b, Rights::SIGNAL)
+            .unwrap();
+        assert!(matches!(
+            runtime.install_fixed_peer(
+                owner,
+                FixedPeerDirection::new(left, Endpoint::new(a), a_signal, b_control),
+                FixedPeerDirection::new(right, Endpoint::new(b), b_signal, a_control),
+            ),
+            Err(FixedPeerError::Unauthorized)
+        ));
+        let mut pair = runtime
+            .install_fixed_peer(
+                owner,
+                FixedPeerDirection::new(left, Endpoint::new(a), a_signal, a_control),
+                FixedPeerDirection::new(right, Endpoint::new(b), b_signal, b_control),
+            )
+            .unwrap();
+
+        assert_eq!(
+            runtime.deliver_fixed_peer(&mut pair, owner, b"x", 0),
+            Err(FixedPeerError::Unauthorized)
+        );
+        assert_eq!(
+            runtime.deliver_fixed_peer(&mut pair, left, &[0; 1501], 0),
+            Err(FixedPeerError::PacketSize)
+        );
+        assert_eq!(
+            runtime.deliver_fixed_peer(&mut pair, left, &[0; 33], 33),
+            Err(FixedPeerError::PacketSize)
+        );
+
+        runtime.start();
+        assert_eq!(runtime.current(), Some(owner));
+        let mut closed = NetworkPacketDispatcher::from_startup(&runtime, right, None).unwrap();
+        assert_eq!(
+            closed.send(&mut runtime, b"closed", 0),
+            Err(FixedPeerError::Unauthorized)
+        );
+        assert!(matches!(
+            NetworkPacketDispatcher::from_startup(&runtime, owner, Some(&mut pair)),
+            Err(FixedPeerError::Unauthorized)
+        ));
+        {
+            let mut dispatcher =
+                NetworkPacketDispatcher::from_startup(&runtime, right, Some(&mut pair)).unwrap();
+            assert_eq!(
+                dispatcher.send(&mut runtime, b"wrong current task", 0),
+                Err(FixedPeerError::Unauthorized)
+            );
+            runtime.yield_current().unwrap();
+            assert_eq!(runtime.current(), Some(left));
+            let delivery = dispatcher.send(&mut runtime, b"inline", 0).unwrap();
+            assert_eq!(
+                dispatcher.send(&mut runtime, b"busy", 0),
+                Err(FixedPeerError::Pending)
+            );
+            runtime.yield_current().unwrap();
+            assert_eq!(runtime.current(), Some(right));
+            let envelope = runtime.receive_ipc_envelope_bounded(right, 6, 0).unwrap();
+            assert_eq!(envelope.sender(), left);
+            assert_eq!(envelope.message().payload(), b"inline");
+            assert_eq!(
+                closed.retire(&runtime, delivery, &envelope),
+                Err(FixedPeerError::Unauthorized)
+            );
+            dispatcher.retire(&runtime, delivery, &envelope).unwrap();
+            assert_eq!(
+                dispatcher.retire(&runtime, delivery, &envelope),
+                Err(FixedPeerError::StaleDelivery)
+            );
+        }
+
+        let data = [7; MAX_HEADER + MAX_DATA];
+        let forward = runtime
+            .deliver_fixed_peer(&mut pair, left, &data, MAX_HEADER)
+            .unwrap();
+        let reverse = runtime
+            .deliver_fixed_peer(&mut pair, right, b"reply", 0)
+            .unwrap();
+        assert_eq!(
+            runtime.deliver_fixed_peer(&mut pair, left, b"busy", 0),
+            Err(FixedPeerError::Pending)
+        );
+        let received = runtime
+            .receive_ipc_envelope_bounded(right, data.len(), 0)
+            .unwrap();
+        assert_eq!(received.sender(), left);
+        assert_eq!(received.endpoint(), a);
+        assert_eq!(received.message().payload(), &data);
+        assert_eq!(
+            runtime.deliver_fixed_peer(&mut pair, left, b"still busy", 0),
+            Err(FixedPeerError::Pending)
+        );
+        assert_eq!(
+            runtime.retire_fixed_peer(&mut pair, left, forward, &received),
+            Err(FixedPeerError::Unauthorized)
+        );
+        let stale = FixedPeerDelivery {
+            generation: forward.generation + 1,
+            ..forward
+        };
+        assert_eq!(
+            runtime.retire_fixed_peer(&mut pair, right, stale, &received),
+            Err(FixedPeerError::StaleDelivery)
+        );
+        runtime
+            .retire_fixed_peer(&mut pair, right, forward, &received)
+            .unwrap();
+        let next = runtime
+            .deliver_fixed_peer(&mut pair, left, b"next", 0)
+            .unwrap();
+        assert_eq!(
+            runtime.retire_fixed_peer(&mut pair, right, forward, &received),
+            Err(FixedPeerError::StaleDelivery)
+        );
+        runtime.revoke_capability(owner, a_control).unwrap();
+        assert_eq!(
+            runtime.deliver_fixed_peer(&mut pair, left, b"revoked", 0),
+            Err(FixedPeerError::Unauthorized)
+        );
+        let received = runtime.receive_ipc_envelope_bounded(right, 4, 0).unwrap();
+        runtime
+            .retire_fixed_peer(&mut pair, right, next, &received)
+            .unwrap();
+        let received = runtime.receive_ipc_envelope_bounded(left, 5, 0).unwrap();
+        assert_eq!(received.message().payload(), b"reply");
+        runtime
+            .retire_fixed_peer(&mut pair, left, reverse, &received)
+            .unwrap();
+    }
+}

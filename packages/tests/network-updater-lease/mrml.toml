@@ -32,3 +32,17 @@ compile_name = "mrml-network-lease"
 package = "org.mrml.library.network-lease"
 scope = "compile"
 test_only = true
+
+[[dependency]]
+alias = "mrml_kernel"
+compile_name = "mrml-kernel"
+package = "org.mrml.system.kernel"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_network"
+compile_name = "mrml-network"
+package = "org.mrml.service.network"
+scope = "compile"
+test_only = true
