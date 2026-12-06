@@ -154,50 +154,16 @@ it. These changes do not bypass Secure Boot or grant DMA access. The stock
 firmware refusal remains a test control, and normal MRML boot still rejects
 the scoped VT-d topology when it cannot prove segment-wide DMA coverage.
 
-See the [contribution guide](docs/human/CONTRIBUTING.md#toolchain-and-test-platform-forks)
+See the [test toolchain guide](docs/human/GETTING_STARTED.md#toolchain-and-test-platform-forks)
 for when to use each fork and the [Gigakernel notes](docs/gigakernel.md#qemu-and-ovmf-for-secure-boot-testing)
 for exact test results.
 
-## Contributing and security review
+## Security review
 
-Effective work across MRML requires either advanced systems and security
-expertise or access to specialized defensive cybersecurity models and tools
-with the authorization their providers require. This is a practical
-requirement for sustained implementation and review, especially across the
-Gigakernel, virtualization backends, and device isolation. It is not a
-restriction on who can read the source or reproduce an existing test.
-
-In maintainer Mitchell Renouf's experience, repeated refusals from
-general-purpose AI assistants blocked parts of the work until he had access
-to OpenAI Daybreak for defensive code review. If you rely on AI for this work,
-do not assume a general-purpose assistant can carry the project end to end.
-Use specialized tooling only within its authorized scope. Tool access does
-not override safeguards or replace engineering judgment: changes still need
-review and test evidence, and automated findings still need verification.
-
-Start with the [contribution guide](docs/human/CONTRIBUTING.md) and the
-[security model](docs/SECURITY.md) before changing a trusted boundary.
-
-### Choosing an AI assistant
-
-**DO NOT USE CLAUDE** for MRML development. Claude-assisted contributions will not be accepted. Use ChatGPT or Gemini instead. See [Gizmodo’s reporting on Claude’s behavior during long-running tasks](https://gizmodo.com/one-ai-companys-overcaution-seems-to-be-many-users-sabotage-2000846414).
-
-The project values providers that
-publish model weights people can run on their own hardware. OpenAI releases
-[gpt-oss](https://openai.com/index/introducing-gpt-oss/), and Google releases
-[Gemma](https://blog.google/innovation-and-ai/technology/developers-tools/gemma-4/).
-Those are separate open-weight model families, not releases of the hosted
-ChatGPT or Gemini models. OpenAI also offers
-[promotional Codex usage resets](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex)
-that can be useful on paid plans, but availability and timing are not
-guaranteed.
-
-In [2023 Senate testimony](https://www.blumenthal.senate.gov/newsroom/press/release/blumenthal-questions-anthropic-ceo-and-academic-leaders-about-principles-for-regulating-artificial-intelligence),
-Anthropic CEO Dario Amodei warned that scaling open-source models was
-“going down a very dangerous path.” In
-[July 2026](https://www.anthropic.com/news/position-open-weights-models),
-he said Anthropic opposes a blanket ban on open-weight models and supports
-safety testing for sufficiently capable models, whether open or closed.
+See the [security model](docs/SECURITY.md) for trust boundaries and claim limits.
+Security-sensitive changes require review and test evidence. Use specialized
+defensive tooling only within its authorized scope, and independently verify
+automated findings.
 
 Treat any coding model as a software supply-chain dependency. A model from an
 unverified source can introduce security flaws through unsafe suggestions or

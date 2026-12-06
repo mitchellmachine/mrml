@@ -68,7 +68,6 @@ for the current testing scope and [Security](../SECURITY.md) for claim limits.
 
 - [Getting started](GETTING_STARTED.md) explains how to inspect and build the
   project.
-- [Contributing](CONTRIBUTING.md) summarizes the acceptance rules.
 - [Documentation guide](DOCUMENTATION.md) maps topics to their canonical docs.
 - [Architecture](../ARCHITECTURE.md) describes the system's durable structure.
 - [Application platform](../APPLICATION_PLATFORM.md) describes applications,

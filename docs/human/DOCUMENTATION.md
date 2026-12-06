@@ -8,8 +8,6 @@ reading every technical document in order.
 
 - [Overview](OVERVIEW.md): purpose, scope, values, and current limitations.
 - [Getting started](GETTING_STARTED.md): clone, toolchain, build, and test steps.
-- [Contributing](CONTRIBUTING.md): contribution, security, accessibility, and
-  evidence rules.
 - [Verify commits](VERIFY_COMMITS.md): verify repository history with the
   project SSH signing key (Ed25519).
 
@@ -87,7 +85,7 @@ or implementation status.
 
 ## Documentation quality checklist
 
-Before submitting documentation:
+Before publishing documentation:
 
 1. Confirm every technical claim against source or a canonical document.
 2. Separate current behavior from plans and aspirations.
