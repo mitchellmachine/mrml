@@ -5591,12 +5591,19 @@ fn apply_rust_compile_target(command: &mut Command, compile_target: &str) -> Res
     match compile_target {
         "x86_64-pc-windows-gnullvm" => {
             if let Some(prefix) = env::var_os("MRML_ORACLE6_ROOT") {
-                let lib = Path::new(&prefix).join("llvm-mingw/x86_64-w64-mingw32/lib");
-                command.arg("-L").arg(format!("native={}", lib.display()));
+                let prefix = Path::new(&prefix);
+                let linker = prefix.join("lib/rustlib/x86_64-pc-windows-gnullvm/bin/rust-lld.exe");
+                let lib = prefix.join("llvm-mingw/x86_64-w64-mingw32/lib");
+                // An external rust-lld on PATH would otherwise disable MinGW CRT inference.
+                command
+                    .arg("-C")
+                    .arg(format!("linker={}", linker.display()))
+                    .args(["-C", "link-self-contained=yes", "-L"])
+                    .arg(format!("native={}", lib.display()));
+            } else {
+                command.args(["-C", "linker=rust-lld"]);
             }
             command.args([
-                "-C",
-                "linker=rust-lld",
                 "-C",
                 "link-arg=--no-insert-timestamp",
                 "-C",
