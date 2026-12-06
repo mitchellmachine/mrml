@@ -158,7 +158,7 @@ selection.
   (`Bound runtime place projection facts`), `308c781`
   (`Record stable runtime identifier reads`), and `099b11c` (`Retain bounded
   runtime place facts`).
-- Current standalone development oracle: [Oracle 5](oracles/ORACLE-0005.md),
+- Current standalone development oracle: [Oracle 6](oracles/ORACLE-0006.md),
   selected by verified install prefix on Windows and Linux.
 - Previous upstream oracle and current hosted CI fallback:
   `docs/compiler/oracles/ORACLE-0004.md`, rustc

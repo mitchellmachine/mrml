@@ -89,7 +89,7 @@ const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_COMPONENTS: usize = 256;
 const MAX_DISCOVERY_DIRECTORIES: usize = 4096;
 const PINNED_NIGHTLY: &str = "nightly-2026-11-26";
-const ORACLE5_RUSTC_COMMIT: &str = "df75c16c97e310baa8accd9e056daa44cc2450c2";
+const ORACLE6_RUSTC_COMMIT: &str = "725c06fe9f32c87125361fadd06faa19be82ee0a";
 const TARGET_FAMILIES: [&str; 5] = ["WINDOWS", "LINUX", "MRML_NATIVE", "UEFI", "CUDA"];
 
 #[derive(Clone, Debug)]
@@ -5590,6 +5590,10 @@ fn apply_rust_sanitizer(
 fn apply_rust_compile_target(command: &mut Command, compile_target: &str) -> Result<(), String> {
     match compile_target {
         "x86_64-pc-windows-gnullvm" => {
+            if let Some(prefix) = env::var_os("MRML_ORACLE6_ROOT") {
+                let lib = Path::new(&prefix).join("llvm-mingw/x86_64-w64-mingw32/lib");
+                command.arg("-L").arg(format!("native={}", lib.display()));
+            }
             command.args([
                 "-C",
                 "linker=rust-lld",
@@ -6147,8 +6151,8 @@ fn pinned_tool(tool: &str) -> Result<PathBuf, String> {
         "LINUX" => "x86_64-unknown-linux-gnu",
         _ => unreachable!(),
     };
-    if let Some(prefix) = env::var_os("MRML_ORACLE5_ROOT") {
-        return standalone_oracle5_rustc(Path::new(&prefix), tool, host_triple);
+    if let Some(prefix) = env::var_os("MRML_ORACLE6_ROOT") {
+        return standalone_oracle6_rustc(Path::new(&prefix), tool, host_triple);
     }
     let toolchain = format!("{PINNED_NIGHTLY}-{host_triple}");
     let output = Command::new("rustup")
@@ -6175,29 +6179,29 @@ fn pinned_tool(tool: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn standalone_oracle5_rustc(prefix: &Path, tool: &str, host: &str) -> Result<PathBuf, String> {
+fn standalone_oracle6_rustc(prefix: &Path, tool: &str, host: &str) -> Result<PathBuf, String> {
     if !prefix.is_absolute() || tool != "rustc" {
-        return Err("Oracle5RequiresAbsolutePrefixAndRustc".to_owned());
+        return Err("Oracle6RequiresAbsolutePrefixAndRustc".to_owned());
     }
     let bin = prefix.join("bin");
     let path = bin.join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
     if !path.is_file() {
-        return Err("Oracle5RustcMissing".to_owned());
+        return Err("Oracle6RustcMissing".to_owned());
     }
     let version = tool_version(&path, tool)?;
-    if !oracle5_rustc_matches(&version, host) {
-        return Err("Oracle5RustcIdentityMismatch".to_owned());
+    if !oracle6_rustc_matches(&version, host) {
+        return Err("Oracle6RustcIdentityMismatch".to_owned());
     }
     Ok(path)
 }
 
-fn oracle5_rustc_matches(version: &str, host: &str) -> bool {
+fn oracle6_rustc_matches(version: &str, host: &str) -> bool {
     let single_field = |prefix: &str, expected: &str| {
         let mut matches = version.lines().filter_map(|line| line.strip_prefix(prefix));
         matches.next() == Some(expected) && matches.next().is_none()
     };
     single_field("binary: ", "rustc")
-        && single_field("commit-hash: ", ORACLE5_RUSTC_COMMIT)
+        && single_field("commit-hash: ", ORACLE6_RUSTC_COMMIT)
         && single_field("host: ", host)
 }
 
@@ -6223,14 +6227,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oracle5_requires_the_exact_host_and_compiler_revision() {
+    fn oracle6_requires_the_exact_host_and_compiler_revision() {
         let host = "x86_64-pc-windows-gnullvm";
-        let version = format!("binary: rustc\ncommit-hash: {ORACLE5_RUSTC_COMMIT}\nhost: {host}\n");
-        assert!(oracle5_rustc_matches(&version, host));
-        assert!(!oracle5_rustc_matches(&version, "x86_64-unknown-linux-gnu"));
-        assert!(!oracle5_rustc_matches(&version.replace(ORACLE5_RUSTC_COMMIT, "upstream"), host));
-        assert!(!oracle5_rustc_matches(&format!("{version}host: {host}\n"), host));
-        assert!(standalone_oracle5_rustc(Path::new("relative"), "rustc", host).is_err());
+        let version = format!("binary: rustc\ncommit-hash: {ORACLE6_RUSTC_COMMIT}\nhost: {host}\n");
+        assert!(oracle6_rustc_matches(&version, host));
+        assert!(!oracle6_rustc_matches(&version, "x86_64-unknown-linux-gnu"));
+        assert!(!oracle6_rustc_matches(&version.replace(ORACLE6_RUSTC_COMMIT, "upstream"), host));
+        assert!(!oracle6_rustc_matches(&format!("{version}host: {host}\n"), host));
+        assert!(standalone_oracle6_rustc(Path::new("relative"), "rustc", host).is_err());
     }
 
     fn component(package: &str, dependencies: &[&str]) -> Component {

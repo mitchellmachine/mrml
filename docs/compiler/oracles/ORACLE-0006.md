@@ -1,0 +1,51 @@
+# MRML Rust oracle generation 0006
+
+Oracle 6 is the standalone MRML development oracle for x86-64 Windows
+GNU LLVM and x86-64 Linux GNU. The bootstrap and differential tests
+select it with `MRML_ORACLE6_ROOT`. Hosted CI uses the upstream Oracle 4
+fallback pinned by `rust-toolchain.toml`. This covers the assurance, Linux,
+Windows, and MRML-native jobs in `ci.yml` and the address-sanitizer
+job in `sanitizers.yml`. Those jobs do not provision the standalone bundle.
+
+- full compiler commit: `725c06fe9f32c87125361fadd06faa19be82ee0a`
+- compiler: `rustc 1.102.0-nightly`, LLVM 23.1.7
+- signed tag object: `0a5e6c1578ade974541ff1bc60388f259cfc888e`
+- signed source commit: `e28ea1c8b6a9ea6620019e597a2b1b5babc1339e`
+- shared source tree: `b3dcd71d8b3333099fd0fee19add0d5c211436e5`
+- signed checksum manifest SHA-256: `e6125b2432151bbb9ed23558aecb52e3f24e4f3f1adf8d27f8d2dcf9131159ab`
+
+The release tag binds the checksum manifest to an SSH-signed source commit.
+The shipped compiler reports the original binary build commit. Both commits
+have the same Git source tree.
+
+## Install and verify
+
+Download the appropriate archive, `SHA256SUMS`, `SHA256SUMS.sig`, and
+`oracle-6-signers` from the [Oracle 6 release](https://github.com/mitchellmachine/rustc-cet/releases/tag/oracle-6).
+Confirm the release signing fingerprint
+`SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc` against a trusted
+copy of the maintainer's public key. Follow the release instructions for
+`ssh-keygen -Y verify` and compare the archive digest against the verified manifest.
+
+| Archive | SHA-256 |
+| --- | --- |
+| `rust-oracle-6-x86_64-pc-windows-gnullvm.tar.xz` | `63ae2830ba9f0e1f54178f9ab6c9e536a6cb4a8a9864d5cd8a8c112e14787744` |
+| `rust-oracle-6-x86_64-unknown-linux-gnu.tar.xz` | `2f9282ad478f507cbffb26188fb57f1e113baa89a61d1bea71135625bd42069c` |
+
+Extract beside the existing installation. Follow [Getting started](../../human/GETTING_STARTED.md#3-select-the-pinned-rust-toolchain)
+to set the absolute prefix, load the host-specific setup helper, and bootstrap
+the frontend. Check `rustc -Vv` and run `mrml doctor --output structured`
+from the checkout using that frontend.
+
+Both archives include the AMD64 UEFI, freestanding x86-64, and NVPTX
+sysroots. Windows uses the bundled LLVM-MinGW. Linux uses the host's native
+linking tools. Compiling EFI and PTX fixtures establishes linker and code
+generation coverage. Firmware boot, runtime CET enforcement, UEFI KCFI,
+and GPU execution require separate validation.
+
+## Roll back
+
+Keep the [Oracle 5 prefix](ORACLE-0005.md). Open a new shell from the prior
+MRML revision, set `MRML_ORACLE5_ROOT` to that verified prefix, and source
+that revision's setup helper. With a fresh build directory, bootstrap and
+run doctor again to confirm it reports `df75c16c97e310baa8accd9e056daa44cc2450c2`.
