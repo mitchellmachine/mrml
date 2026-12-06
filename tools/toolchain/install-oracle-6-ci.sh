@@ -3,7 +3,8 @@ set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
-release_url=https://github.com/mitchellmachine/rustc-cet/releases/download/oracle-6
+release_root=https://github.com/mitchellmachine/rustc-cet/releases/download
+revision_url="$release_root/oracle-6-r2"
 manifest_hash=81fffa86a0a1cb59900138d561aed2909ba69e37af400e9b2d31cde9fb580823
 signer=361605294+mitchellmachine@users.noreply.github.com
 fingerprint=SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc
@@ -15,8 +16,8 @@ fail() {
 }
 
 case "${RUNNER_OS:?RUNNER_OS is required}" in
-    Linux) host=x86_64-unknown-linux-gnu ;;
-    Windows) host=x86_64-pc-windows-gnullvm ;;
+    Linux) host=x86_64-unknown-linux-gnu; archive_url=$revision_url ;;
+    Windows) host=x86_64-pc-windows-gnullvm; archive_url="$release_root/oracle-6" ;;
     *) fail "unsupported host: $RUNNER_OS" ;;
 esac
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}" "${GITHUB_ENV:?GITHUB_ENV is required}"
@@ -42,12 +43,12 @@ download() {
         fail 'download requires a release asset name and destination'
     fi
     curl --fail --silent --show-error --location --retry 3 \
-        --proto '=https' --proto-redir '=https' "$release_url/$1" -o "$2"
+        --proto '=https' --proto-redir '=https' "$1" -o "$2"
 }
 
 if [ "$#" -eq 0 ]; then
-    download SHA256SUMS "$assets/SHA256SUMS"
-    download SHA256SUMS.sig "$assets/SHA256SUMS.sig"
+    download "$revision_url/SHA256SUMS" "$assets/SHA256SUMS"
+    download "$revision_url/SHA256SUMS.sig" "$assets/SHA256SUMS.sig"
 fi
 actual_fingerprint=$(ssh-keygen -E sha256 -lf "$allowed_signers" | awk '{print $2}')
 [ "$actual_fingerprint" = "$fingerprint" ] || fail 'unexpected owner signing fingerprint'
@@ -65,7 +66,7 @@ digest=$(awk -v archive="$archive_name" '
     }
 ' "$assets/SHA256SUMS") || fail "missing or ambiguous digest for $archive_name"
 if [ "$#" -eq 0 ]; then
-    download "$archive_name" "$assets/$archive_name"
+    download "$archive_url/$archive_name" "$assets/$archive_name"
 fi
 printf '%s  %s\n' "$digest" "$assets/$archive_name" | sha256sum --check --status ||
     fail "archive checksum mismatch for $archive_name"
