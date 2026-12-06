@@ -609,11 +609,71 @@ impl Repository {
         Ok(repo.worktree_admin().into())
     }
 
+    /// Reports the root of the selected ordinary checkout.
+    pub fn worktree_root_at(start: &str) -> Result<Text, RepositoryError> {
+        let directory = canonical_path(start)?;
+        if !path_is_directory(&directory) {
+            return Err(RepositoryError::NotRepository);
+        }
+        let repo = Self::discover_from_directory(directory.clone(), true)?;
+        let relative = directory.strip_prefix(repo.worktree.as_str())
+            .ok_or(RepositoryError::UnsupportedLayout)?;
+        if relative.split(['/', '\\']).any(|part| {
+            part == ".git" || (cfg!(windows) && part.eq_ignore_ascii_case(".git"))
+        }) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        repo.check_worktree_inspection_config()?;
+        Ok(repo.worktree)
+    }
+
+    /// Reports the supported single object format of a discovered worktree.
+    pub fn worktree_object_format_at(start: &str) -> Result<ObjectFormat, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        repo.check_worktree_inspection_config()?;
+        Ok(repo.object_format)
+    }
+
+    fn check_worktree_inspection_config(&self) -> Result<(), RepositoryError> {
+        let file = File::open_regular(&join_path(&self.git_dir, "config"))?;
+        let bytes = read_open_file_bounded(file, 1024 * 1024)?;
+        let config = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::UnsupportedLayout)?;
+        if config.lines().map(str::trim).any(|line| {
+            line.ends_with('\\')
+                || line.strip_prefix('[')
+                    .and_then(|header| header.trim_start().split([']', ' ', '\t', '.']).next())
+                    .is_some_and(|section| {
+                        section.eq_ignore_ascii_case("include")
+                            || section.eq_ignore_ascii_case("includeif")
+                    })
+                || line.split(['#', ';']).next().is_some_and(|key| {
+                    key.trim_end().eq_ignore_ascii_case("bare")
+                        || key.trim_end().eq_ignore_ascii_case("worktree")
+                })
+        }) || config_text_value(config, "core", "worktree").is_some()
+            || config_text_value(config, "core", "bare")
+                .is_some_and(|value| !value.eq_ignore_ascii_case("false"))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let format = parse_repository_object_format(config)?;
+        if format != self.object_format {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(())
+    }
+
     pub fn verified_revision_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
         let repo = Self::discover_layout(start, true)?;
+        if revision == "HEAD^1" {
+            let parent = repo.resolve_revision(revision)?;
+            repo.read_commit(parent)?;
+            return Ok(parent);
+        }
+        let tag_only = revision.strip_suffix("^{tag}");
         let (name, commit_only) = match revision.strip_suffix("^{commit}") {
             Some(name) => (name, true),
-            None => (revision, false),
+            None => (tag_only.unwrap_or(revision), false),
         };
         let id = if name == "FETCH_HEAD" {
             let file = File::open_regular(&join_path(repo.worktree_admin(), "FETCH_HEAD"))?;
@@ -643,7 +703,25 @@ impl Repository {
             }
             found.ok_or(RepositoryError::ReferenceMissing)?
         };
+        if tag_only.is_some() && repo.read_object(id)?.kind != ObjectKind::Tag {
+            return Err(RepositoryError::InvalidReference);
+        }
         if commit_only { repo.peel_commit(id) } else { Ok(id) }
+    }
+
+    /// Verify the stored target of a fully qualified local branch or tag ref.
+    pub fn verified_local_ref_at(start: &str, reference: &str) -> Result<Option<ObjectId>, RepositoryError> {
+        if reference.len() > 4096
+            || !(reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
+        {
+            return Err(RepositoryError::InvalidReference);
+        }
+        let repo = Self::discover_layout(start, true)?;
+        let id = repo.read_reference(reference)?;
+        if let Some(id) = id {
+            repo.read_object(id)?;
+        }
+        Ok(id)
     }
 
     pub fn branch_name_at(start: &str) -> Result<Option<Text>, RepositoryError> {
@@ -1652,6 +1730,42 @@ impl Repository {
     /// Inspect an object's type without allowing linked-worktree mutation.
     pub fn object_kind_at(start: &str, revision: &str) -> Result<ObjectKind, RepositoryError> {
         let repo = Self::discover_layout(start, true)?;
+        if repo.linked_admin.is_some() && revision == "HEAD" {
+            repo.read_commit(repo.resolve_revision(revision)?)?;
+            return Ok(ObjectKind::Commit);
+        }
+        let (name, expected_kind) = if let Some(name) = revision.strip_suffix("^{commit}") {
+            (name, Some(ObjectKind::Commit))
+        } else if let Some(name) = revision.strip_suffix("^{tag}") {
+            (name, Some(ObjectKind::Tag))
+        } else {
+            (revision, None)
+        };
+        let tag = if name.starts_with("refs/tags/") {
+            Some(repo.read_reference(name)?.ok_or(RepositoryError::ReferenceMissing)?)
+        } else if name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            && ObjectId::parse_for(repo.object_format, name).is_none()
+        {
+            let reference = mrml_runtime::mrml_format!("refs/tags/{name}");
+            let tag = repo.read_reference(&reference)?;
+            if tag.is_some()
+                && repo.read_reference(&mrml_runtime::mrml_format!("refs/{name}"))?.is_some()
+            {
+                return Err(RepositoryError::InvalidReference);
+            }
+            tag
+        } else {
+            None
+        };
+        if let Some(id) = tag {
+            let id = if expected_kind == Some(ObjectKind::Commit) { repo.peel_commit(id)? } else { id };
+            let kind = repo.read_object(id)?.kind;
+            if expected_kind.is_some_and(|expected| expected != kind) {
+                return Err(RepositoryError::InvalidReference);
+            }
+            return Ok(kind);
+        }
         let id = if repo.linked_admin.is_some() {
             ObjectId::parse_for(repo.object_format, revision)
                 .ok_or(RepositoryError::InvalidReference)?
@@ -4618,8 +4732,8 @@ fn decode_retained_object(
 // checks in linked_write. General writable discovery remains restricted.
 #[cfg(target_os = "linux")]
 fn linked_status_directories(marker: &str) -> Result<(Text, Text), RepositoryError> {
-    use crate::offline_release::{invoking_uid, trusted_parent_capability};
-    let uid = invoking_uid().map_err(|_| RepositoryError::UnsupportedLayout)?;
+    use crate::offline_release::trusted_parent_capability;
+    let uid = mrml_runtime::effective_user_id().ok_or(RepositoryError::UnsupportedLayout)?;
     let directory = |path: &str| -> Result<DirectoryCapability, RepositoryError> {
         let dir = trusted_parent_capability(path, uid).map_err(|_| RepositoryError::UnsupportedLayout)?;
         let meta = dir.metadata()?;
@@ -5418,6 +5532,43 @@ mod tests {
         write_file(&backlink, join_path(&primary, ".git").as_bytes()).unwrap();
         assert!(Repository::status_snapshot(&linked).is_err());
         assert!(Repository::branch_name_at(&linked).is_err());
+        remove_dir_all(&path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linked_discovery_uses_effective_owner_and_checks_the_backlink() {
+        let path = root("linked-effective-owner");
+        let primary = join_path(&path, "primary");
+        let linked = join_path(&path, "linked");
+        let repo = Repository::init(&primary).unwrap();
+        let names = Vector::from([Text::from("tracked")]);
+        write_file(&join_path(&primary, "tracked"), b"fixture").unwrap();
+        repo.stage(&names).unwrap();
+        let id = repo.commit("fixture", "fixture", "f@example.invalid", 1).unwrap();
+        let primary = canonical_path(&primary).unwrap();
+        let linked = {
+            create_dir_all(&linked).unwrap();
+            canonical_path(&linked).unwrap()
+        };
+        let common = join_path(&primary, ".git");
+        let admin = join_path(&common, "worktrees/linked");
+        create_dir_all(&admin).unwrap();
+        let marker = join_path(&linked, ".git");
+        write_file(&marker, mrml_runtime::mrml_format!("gitdir: {admin}\n").as_bytes()).unwrap();
+        write_file(&join_path(&admin, "commondir"), b"../..\n").unwrap();
+        let backlink = join_path(&admin, "gitdir");
+        write_file(&backlink, marker.as_bytes()).unwrap();
+        write_file(&join_path(&admin, "HEAD"), id.to_hex().as_bytes()).unwrap();
+        let index = read_file_bounded(&join_path(&common, "index"), 4096).unwrap();
+        write_file(&join_path(&admin, "index"), &index).unwrap();
+        assert_eq!(Repository::verified_revision_at(&linked, "HEAD"), Ok(id));
+
+        write_file(&backlink, join_path(&primary, ".git").as_bytes()).unwrap();
+        assert_eq!(
+            Repository::verified_revision_at(&linked, "HEAD"),
+            Err(RepositoryError::UnsupportedLayout),
+        );
         remove_dir_all(&path).unwrap();
     }
 

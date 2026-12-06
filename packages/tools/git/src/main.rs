@@ -2959,6 +2959,35 @@ fn dispatch(cli: &Cli) -> Result<()> {
             println!("{}", path);
             Ok(())
         }
+        "rev-parse" if matches!(tail, [flag] if matches!(
+            flag.as_str(),
+            "--show-toplevel" | "--show-object-format" | "--show-object-format=storage"
+                | "--show-object-format=input" | "--show-object-format=output"
+        )) => {
+            for key in [
+                "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES",
+                "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS",
+            ] {
+                if mrml_runtime::environment_variable(key).is_some() {
+                    return Err(anyhow!("unsupported Git repository environment override"));
+                }
+            }
+            let start = repository.unwrap_or(".");
+            if tail[0] == "--show-toplevel" {
+                let path = Repository::worktree_root_at(start)
+                    .map_err(|error| anyhow!("{}", error))?;
+                #[cfg(windows)]
+                let path = path.replace("\\", "/");
+                println!("{}", path);
+            } else {
+                let format = Repository::worktree_object_format_at(start)
+                    .map_err(|error| anyhow!("{}", error))?;
+                println!("{}", format);
+            }
+            Ok(())
+        }
         "rev-parse" if matches!(tail, [head] if head == "HEAD")
             || matches!(tail, [flag, _] if flag == "--verify") =>
         {
@@ -3093,6 +3122,31 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             for (name, id) in repo.tags().map_err(|error| anyhow!("{}", error))? {
                 println!("{} refs/tags/{}", id, name);
+            }
+            Ok(())
+        }
+        "show-ref" => {
+            let (quiet, args) = match tail {
+                [quiet, verify, args @ ..] | [verify, quiet, args @ ..]
+                    if verify == "--verify" && matches!(quiet.as_str(), "--quiet" | "-q") =>
+                {
+                    (true, args)
+                }
+                [verify, args @ ..] if verify == "--verify" => (false, args),
+                _ => return Err(anyhow!("expected show-ref --verify with one local branch or tag ref")),
+            };
+            let reference = match args {
+                [reference] => reference,
+                [separator, reference] if separator == "--" => reference,
+                _ => return Err(anyhow!("expected one fully qualified local branch or tag ref")),
+            };
+            match Repository::verified_local_ref_at(repository.unwrap_or("."), reference)
+                .map_err(|error| anyhow!("{}", error))?
+            {
+                Some(id) if !quiet => println!("{} {}", id, reference),
+                Some(_) => {}
+                None if quiet => mrml_runtime::exit_process(1),
+                None => return Err(anyhow!("'{}' - not a valid ref", reference)),
             }
             Ok(())
         }
@@ -3272,7 +3326,18 @@ fn application_main() -> Result<()> {
     let cli =
         Cli::parse(mrml_runtime::command_arguments()).map_err(|error| anyhow!("{}", error))?;
     let result = dispatch(&cli).context("mrml-git");
-    if cli.command == "rev-parse" && cli.arguments.first().is_some_and(|arg| arg == "--verify") {
+    let verify_revision = cli.command == "rev-parse"
+        && cli.arguments.first().is_some_and(|arg| arg == "--verify");
+    let inspect_tag_kind = cli.command == "cat-file"
+        && matches!(&cli.arguments[..], [flag, selector] if flag == "-t"
+            && (selector.starts_with("refs/tags/") || selector.ends_with("^{commit}") || selector.ends_with("^{tag}"))
+            && !selector.strip_suffix("^{commit}").or_else(|| selector.strip_suffix("^{tag}")).unwrap_or(selector).contains('^'));
+    let verify_ref = cli.command == "show-ref" && match &cli.arguments[..] {
+        [verify, ..] if verify == "--verify" => true,
+        [quiet, verify, ..] => matches!(quiet.as_str(), "--quiet" | "-q") && verify == "--verify",
+        _ => false,
+    };
+    if verify_revision || inspect_tag_kind || verify_ref {
         if let Err(error) = &result {
             let _ = mrml_runtime::write_stderr(format_args!("error: {error}\n"));
             mrml_runtime::exit_process(128);
