@@ -160,7 +160,7 @@ selection.
   runtime place facts`).
 - Current standalone development oracle: [Oracle 6](oracles/ORACLE-0006.md),
   selected by verified install prefix on Windows and Linux.
-- Previous upstream oracle and current hosted CI fallback:
+- Previous upstream oracle and local comparison fallback:
   `docs/compiler/oracles/ORACLE-0004.md`, rustc
   `1.102.0-nightly`, full commit `6c709eb428d472a3c3d93681c1ba37d44a1c27cf`,
   dated 2026-11-25 and distributed as `nightly-2026-11-26`. Arch WSL2

@@ -59,8 +59,8 @@ default behavior, Polonius state, trait-solver state, relevant unstable feature
 state, MRML-relevant semantic deltas, and conformance outcome under
 `docs/compiler/oracles/`. Preserve the initial
 [ORACLE-0001](compiler/oracles/ORACLE-0001.md). Windows and Linux development
-use standalone [ORACLE-0006](compiler/oracles/ORACLE-0006.md). Hosted CI can use
-[ORACLE-0004](compiler/oracles/ORACLE-0004.md) as its recorded fallback.
+and hosted CI use standalone [ORACLE-0006](compiler/oracles/ORACLE-0006.md).
+[ORACLE-0004](compiler/oracles/ORACLE-0004.md) remains available for local comparisons.
 
 An oracle is a reproducible observation point, not a permanent compatibility
 ceiling. To advance it:

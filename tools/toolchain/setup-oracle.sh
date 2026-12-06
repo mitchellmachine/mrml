@@ -14,7 +14,7 @@ die() {
 
 
 # Oracle 6 is installed and signature-checked separately; do not bootstrap
-# rustup on a standalone host. Hosted CI's upstream fallback remains Oracle 4.
+# rustup on a standalone host. The upstream fallback is local-only.
 if [ -n "${MRML_ORACLE6_ROOT:-}" ]; then
     case "$MRML_ORACLE6_ROOT" in
         /*) ;;
@@ -46,6 +46,11 @@ if [ -n "${MRML_ORACLE6_ROOT:-}" ]; then
     fi
     printf 'MRML standalone Oracle 6 ready\n'
     return 0 2>/dev/null || exit 0
+fi
+
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    die "GitHub Actions requires a verified Oracle 6 installation prefix"
+    return 1 2>/dev/null || exit 1
 fi
 
 export PATH="$HOME/.cargo/bin:$PATH"
