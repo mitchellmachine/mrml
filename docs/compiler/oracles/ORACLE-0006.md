@@ -61,7 +61,7 @@ Its artifact checks and compiler lint are useful for controlled fixtures.
 They grant no admission or capabilities and require separate evidence for
 production use, runtime CET, service imports, and UEFI KCFI.
 
-## Combined Linux CI candidate
+## Oracle 6 r2 packaging revision
 
 The combined Linux archive keeps the original rustc and Cargo payloads.
 It includes the matched ASan runtime in the host sysroot and a relocatable
