@@ -597,6 +597,100 @@ mod bridge {
     }
 
     #[test]
+    fn owner_driver_completes_retirement_reply_before_replacement() {
+        use crate::guest_dispatch::driver::{DriverError, OwnerDriver, Progress};
+
+        let old = Inert::default();
+        let next = Inert::default();
+        let mut old_key = OwnerKey::new(ID);
+        let generation = NonZeroU64::new(ID.get() + 1).unwrap();
+        let mut next_key = OwnerKey::new(generation);
+        let successor = Binding {
+            operation: StreamOperation {
+                provider_generation: generation,
+                ..BINDING.operation
+            },
+            ..BINDING
+        };
+        let updater = Dispatcher::from_launch(UPDATER).unwrap().updater;
+        let now = || 2;
+        let (provider, admission) = Provider::bind(&mut old_key, updater, 10, &old, now);
+        let mut offer = Some(
+            Selected::new(provider, admission)
+                .with_binding(BINDING)
+                .unwrap(),
+        );
+        let (provider, admission) = Provider::bind(&mut next_key, updater, 20, &next, now);
+        let mut replacement = Some(
+            Selected::new(provider, admission)
+                .with_binding(successor)
+                .unwrap(),
+        );
+        let mut driver = OwnerDriver::from_launch(UPDATER).unwrap();
+
+        let acquire = frame_for(ACQUIRE_BOUND, 1, 0, BINDING);
+        let mut delivery = Delivery::new(UPDATER, &acquire);
+        driver.serve_once(&mut delivery).unwrap();
+        delivery.assert_reply(1, Status::Unavailable, 0, &BINDING.encode());
+        let handle = driver.install(&mut offer).unwrap();
+        assert!(offer.is_none());
+        assert!(!driver.has_live_lease(&handle));
+        let mut delivery = Delivery::new(UPDATER, &acquire);
+        driver.serve_once(&mut delivery).unwrap();
+        delivery.assert_reply(1, Status::Ready, 0, &BINDING.encode());
+        assert!(driver.has_live_lease(&handle));
+
+        let retire = frame_for(RETIRE, 2, 0, BINDING);
+        let mut delivery = Delivery::new(UPDATER, &retire);
+        driver.serve_once(&mut delivery).unwrap();
+        delivery.assert_reply(2, Status::Pending, 0, &BINDING.encode());
+        assert!(!driver.has_live_lease(&handle));
+        assert_eq!(driver.release(&handle), Err(DriverError::DrainPending));
+        assert!(matches!(
+            driver.install(&mut replacement),
+            Err(DriverError::Occupied)
+        ));
+        old.ack.set(true);
+        assert_eq!(driver.poll(&handle), Ok(Progress::Drained));
+        assert_eq!(
+            driver.release(&handle),
+            Err(DriverError::RetirementReplyPending)
+        );
+
+        let retire = frame_for(RETIRE, 3, 0, BINDING);
+        let mut delivery = Delivery::new(UPDATER, &retire);
+        delivery.fail_reply = true;
+        assert_eq!(
+            driver.serve_once(&mut delivery),
+            Err(DispatchError::ReplyUncertain)
+        );
+        assert_eq!(
+            driver.release(&handle),
+            Err(DriverError::RetirementReplyPending)
+        );
+        assert!(matches!(
+            driver.install(&mut replacement),
+            Err(DriverError::Occupied)
+        ));
+        let retire = frame_for(RETIRE, 4, 0, BINDING);
+        let mut delivery = Delivery::new(UPDATER, &retire);
+        driver.serve_once(&mut delivery).unwrap();
+        delivery.assert_reply(4, Status::Ready, 0, &BINDING.encode());
+        driver.release(&handle).unwrap();
+
+        let new_handle = driver.install(&mut replacement).unwrap();
+        assert_eq!(driver.poll(&handle), Err(DriverError::WrongOwner));
+        let mut delivery = Delivery::new(UPDATER, &acquire);
+        driver.serve_once(&mut delivery).unwrap();
+        delivery.assert_reply(1, Status::Refused, 0, &BINDING.encode());
+        let acquire = frame_for(ACQUIRE_BOUND, 1, 0, successor);
+        let mut delivery = Delivery::new(UPDATER, &acquire);
+        driver.serve_once(&mut delivery).unwrap();
+        delivery.assert_reply(1, Status::Ready, 0, &successor.encode());
+        assert!(driver.has_live_lease(&new_handle));
+    }
+
+    #[test]
     fn owner_driver_abandon_keeps_custody_until_transport_acknowledges() {
         use crate::guest_dispatch::driver::{DriverError, OwnerDriver, Progress};
 
@@ -712,7 +806,13 @@ mod bridge {
         assert_eq!(projection.serve_once(&mut delivery), Ok(Step::UpdaterReply));
         delivery.assert_reply(3, Status::Ready, 1, &BINDING.encode());
 
+        assert_eq!(projection.check_live_binding(BINDING), Ok(()));
         tick.set(10);
+        assert_eq!(
+            projection.check_live_binding(BINDING),
+            Err(super::super::projection::LeaseReadinessError::Unavailable)
+        );
+        assert_eq!(inert.fences.get(), 0);
         let timer = Control::Timer.encode(BINDING);
         let mut delivery = Delivery::new(launcher.task_token(), &timer);
         assert_eq!(
