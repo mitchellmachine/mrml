@@ -4,7 +4,7 @@ set -euo pipefail
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
 release_url=https://github.com/mitchellmachine/rustc-cet/releases/download/oracle-6
-manifest_hash=e6125b2432151bbb9ed23558aecb52e3f24e4f3f1adf8d27f8d2dcf9131159ab
+manifest_hash=81fffa86a0a1cb59900138d561aed2909ba69e37af400e9b2d31cde9fb580823
 signer=361605294+mitchellmachine@users.noreply.github.com
 fingerprint=SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc
 allowed_signers="$repo_root/docs/keys/mrml-ssh-allowed-signers"

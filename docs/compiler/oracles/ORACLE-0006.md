@@ -61,6 +61,23 @@ Its artifact checks and compiler lint are useful for controlled fixtures.
 They grant no admission or capabilities and require separate evidence for
 production use, runtime CET, service imports, and UEFI KCFI.
 
+## Combined Linux CI candidate
+
+The combined Linux archive keeps the original rustc and Cargo payloads.
+It includes the matched ASan runtime in the host sysroot and a relocatable
+Cargo launcher that supplies the verified OpenSSL ABI 4 libraries to
+Cargo and its subprocesses. Windows archive bytes are identical to
+the original release.
+
+- combined Linux archive SHA-256: `3eb800fcd34a0205bf09082e5a99a5b210d261065a9ba2d73b59216589322d7d`
+- combined checksum manifest SHA-256: `81fffa86a0a1cb59900138d561aed2909ba69e37af400e9b2d31cde9fb580823`
+
+The original Oracle 6 tag authenticates the original manifest above.
+This candidate has a distinct manifest and needs separate signed
+publication provenance before CI can accept it. CI retains the owner
+signature check and the full address-sanitizer workflow.
+
+
 ## Roll back
 
 Keep the [Oracle 5 prefix](ORACLE-0005.md). Open a new shell from the prior
