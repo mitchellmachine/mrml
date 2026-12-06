@@ -1,7 +1,7 @@
 //! Startup links trusted launch custody to the Network projection.
 
 use super::packet::{InstalledPacketIo, PacketPort};
-use super::projection::{Projection, ProjectionError, Step};
+use super::projection::{LeaseReadinessError, Projection, ProjectionError, Step};
 use super::{DispatchError, Dispatcher, GuestIo, Receipt, Selected};
 use crate::guest_update::IsolatedDuplex;
 use core::num::NonZeroU64;
@@ -72,6 +72,17 @@ pub enum StartupError {
     InvalidHandoff,
 }
 
+/// Local startup diagnostics for the trusted registration consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketStartupError {
+    AlreadyTaken,
+    InvalidRoutes,
+    MissingRegistration,
+    Lease(LeaseReadinessError),
+    RegistrationMismatch,
+    EndpointMismatch,
+}
+
 /// Retained by the guest event loop across authenticated updater and
 /// launcher deliveries. An error from a delivery does not release custody.
 pub struct Startup<'a, T, D: IsolatedDuplex<T>, C, I> {
@@ -123,20 +134,27 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo>
         &mut self,
         expected: Binding,
         installed: &mut Option<P>,
-    ) -> Option<PacketPort<P>> {
+    ) -> Result<PacketPort<P>, PacketStartupError> {
         let scope = self.route.scope;
-        if self.packet_taken
-            || !self.route.io.authorizes(&scope)
-            || !self.projection.has_live_binding(expected)
-        {
-            return None;
+        if self.packet_taken {
+            return Err(PacketStartupError::AlreadyTaken);
         }
-        if !installed.as_ref()?.authorizes_startup(&scope, expected) {
-            return None;
+        if !self.route.io.authorizes(&scope) {
+            return Err(PacketStartupError::InvalidRoutes);
         }
-        let port = PacketPort::take_installed(scope.guest, scope.updater, installed)?;
+        let offer = installed
+            .as_ref()
+            .ok_or(PacketStartupError::MissingRegistration)?;
+        self.projection
+            .check_live_binding(expected)
+            .map_err(PacketStartupError::Lease)?;
+        if !offer.authorizes_startup(&scope, expected) {
+            return Err(PacketStartupError::RegistrationMismatch);
+        }
+        let port = PacketPort::take_installed(scope.guest, scope.updater, installed)
+            .ok_or(PacketStartupError::EndpointMismatch)?;
         self.packet_taken = true;
-        Some(port)
+        Ok(port)
     }
 
     pub fn serve_once(&mut self) -> Result<Step<T>, ProjectionError> {

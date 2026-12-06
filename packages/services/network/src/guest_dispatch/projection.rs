@@ -72,6 +72,14 @@ pub enum Step<T> {
     Released,
 }
 
+/// Local owner-side readiness for an exact stream binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaseReadinessError {
+    NotInstalled,
+    BindingMismatch,
+    Unavailable,
+}
+
 /// One authenticated launch scope. The staged selection is affine and is
 /// consumed once. A replacement requires a fresh launch-owned projection.
 pub struct Projection<'a, T, D: IsolatedDuplex<T>, C> {
@@ -165,10 +173,15 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> Projection<'a, T, D,
         }
     }
 
-    pub(super) fn has_live_binding(&self, expected: Binding) -> bool {
-        self.active.is_some_and(|(binding, handle)| {
-            binding == expected && self.driver.has_live_lease(&handle)
-        })
+    pub(super) fn check_live_binding(&self, expected: Binding) -> Result<(), LeaseReadinessError> {
+        let (binding, handle) = self.active.ok_or(LeaseReadinessError::NotInstalled)?;
+        if binding != expected {
+            return Err(LeaseReadinessError::BindingMismatch);
+        }
+        if !self.driver.has_live_lease(&handle) {
+            return Err(LeaseReadinessError::Unavailable);
+        }
+        Ok(())
     }
 
     fn matches_offer(&self, binding: Binding) -> bool {
