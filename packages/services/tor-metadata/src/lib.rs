@@ -3,10 +3,8 @@
 //! Dormant consumer of public update metadata.
 //! Transport requires an owner-issued stream and a reviewed TLS request entry point.
 
-use mrml_kernel::{Capability, CapabilitySpace, ObjectId};
-
 #[cfg(test)]
-use mrml_kernel::Rights;
+use mrml_kernel::{CapabilitySpace, ObjectId, Rights};
 
 mod intake;
 pub use intake::{ReadError, TorMetadataService};

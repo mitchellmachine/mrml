@@ -3,8 +3,7 @@
 use super::*;
 extern crate std;
 
-#[path = "../../../tor-metadata/src/intake.rs"]
-mod read_only_metadata;
+use mrml_tor_metadata::TorMetadataService;
 
 #[path = "../../../deployment/src/witnessed_history_fixture.rs"]
 mod witnessed_history_fixture;
@@ -870,7 +869,7 @@ fn check_owner_checkpoint(independent: Option<(&[u8], &[u8])>) {
     };
     // Use the same read-only intake as the service without linking its hosted transport.
     let endpoint = ObjectId(0x8110);
-    let intake = read_only_metadata::TorMetadataService::new(endpoint);
+    let intake = TorMetadataService::new(endpoint);
     let mut transport_caps = CapabilitySpace::<1>::new();
     let endpoint_read = transport_caps.insert(endpoint, Rights::READ).unwrap();
     let frame = |bytes: &[u8], signature: &[u8; 64]| {

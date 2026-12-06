@@ -122,7 +122,7 @@ impl ReceiveJournalDirectory {
         self.sync()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn temporary_path(&self, transaction: QuarantineTransactionId) -> Text {
         let mut name = record_name(transaction);
         name.push_str(".new");

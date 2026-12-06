@@ -192,6 +192,7 @@ fn run(mode: &'static str) {
         .arg(mode)
         .output()
         .unwrap();
+    watchdog.join().expect("accept watchdog failed");
     assert!(server.join().is_ok(), "live H2 server failed for {mode}");
     assert!(
         output.status.success(),

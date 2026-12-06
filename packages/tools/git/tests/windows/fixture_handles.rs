@@ -5,7 +5,6 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
 };
-pub(crate) const SYNCHRONIZE: u32 = 0x0010_0000;
 pub(crate) const GENERIC_READ: u32 = 0x8000_0000;
 pub(crate) const GENERIC_WRITE: u32 = 0x4000_0000;
 pub(crate) const HANDLE_LIST: usize = 0x20002;

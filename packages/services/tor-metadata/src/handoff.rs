@@ -1,5 +1,6 @@
 //! Consumer side of a future owner-issued stream. There is no issuer in this revision.
-use super::{Capability, CapabilitySpace, ObjectId, ReadError, TorMetadataService};
+use super::{ReadError, TorMetadataService};
+use mrml_kernel::{Capability, CapabilitySpace, ObjectId};
 use core::{num::NonZeroU64, time::Duration};
 use mrml_runtime::Instant;
 use mrml_network_lease::StreamOperation;

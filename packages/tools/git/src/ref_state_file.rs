@@ -87,7 +87,11 @@ impl ActiveRefFile {
         }
         store.persist_manifest(manifest, &state.pack_set_digest)?;
         let encoded = encode_active_ref_state(state).map_err(|_| DurableFailure::VerifierCrash)?;
-        let mut temporary = store.create_new(&store.temporary, "active.refs.new")?;
+        let mut temporary = store.create_new(
+            &store.temporary,
+            #[cfg(target_os = "linux")]
+            "active.refs.new",
+        )?;
         temporary
             .write_all(&encoded)
             .map_err(|_| DurableFailure::ShortWrite)?;
@@ -178,7 +182,11 @@ impl ActiveRefFile {
     }
 
     pub fn load(&self) -> Result<ActiveRefState, ActiveRefStateError> {
-        let mut file = self.open_regular(&self.active, "active.refs")?;
+        let mut file = self.open_regular(
+            &self.active,
+            #[cfg(target_os = "linux")]
+            "active.refs",
+        )?;
         let length = usize::try_from(file.len().map_err(|_| ActiveRefStateError::Malformed)?)
             .map_err(|_| ActiveRefStateError::Resource)?;
         if length > MAX_ACTIVE_REF_STATE_BYTES {
@@ -225,7 +233,11 @@ impl ActiveRefFile {
         &self,
         verified: &VerifiedRefTransaction,
     ) -> Result<ActiveRefState, DurableFailure> {
-        let lock = self.create_new(&self.lock, "active.refs.lock")?;
+        let lock = self.create_new(
+            &self.lock,
+            #[cfg(target_os = "linux")]
+            "active.refs.lock",
+        )?;
         lock.sync().map_err(|_| DurableFailure::Fsync)?;
         drop(lock);
         self.sync_directory()?;
@@ -233,7 +245,11 @@ impl ActiveRefFile {
         let result = self.activate_while_locked(verified);
         match result {
             Ok(next) => {
-                self.remove(&self.lock, "active.refs.lock")?;
+                self.remove(
+                    &self.lock,
+                    #[cfg(target_os = "linux")]
+                    "active.refs.lock",
+                )?;
                 self.sync_directory()?;
                 Ok(next)
             }
@@ -247,7 +263,11 @@ impl ActiveRefFile {
                         | DurableFailure::DiskFull
                         | DurableFailure::ShortWrite
                 ) {
-                    let _ = self.remove(&self.lock, "active.refs.lock");
+                    let _ = self.remove(
+                        &self.lock,
+                        #[cfg(target_os = "linux")]
+                        "active.refs.lock",
+                    );
                     let _ = self.sync_directory();
                 }
                 Err(error)
@@ -261,7 +281,11 @@ impl ActiveRefFile {
         trust_generation: TrustGeneration,
         revocation_generation: RevocationGeneration,
     ) -> Result<ActiveRefState, DurableFailure> {
-        let lock = self.create_new(&self.lock, "active.refs.lock")?;
+        let lock = self.create_new(
+            &self.lock,
+            #[cfg(target_os = "linux")]
+            "active.refs.lock",
+        )?;
         lock.sync().map_err(|_| DurableFailure::Fsync)?;
         drop(lock);
         self.sync_directory()?;
@@ -272,7 +296,11 @@ impl ActiveRefFile {
         );
         match result {
             Ok(next) => {
-                self.remove(&self.lock, "active.refs.lock")?;
+                self.remove(
+                    &self.lock,
+                    #[cfg(target_os = "linux")]
+                    "active.refs.lock",
+                )?;
                 self.sync_directory()?;
                 Ok(next)
             }
@@ -283,7 +311,11 @@ impl ActiveRefFile {
                         | DurableFailure::DiskFull
                         | DurableFailure::ShortWrite
                 ) {
-                    let _ = self.remove(&self.lock, "active.refs.lock");
+                    let _ = self.remove(
+                        &self.lock,
+                        #[cfg(target_os = "linux")]
+                        "active.refs.lock",
+                    );
                     let _ = self.sync_directory();
                 }
                 Err(error)
@@ -300,7 +332,11 @@ impl ActiveRefFile {
         verified: &VerifiedRefTransaction,
         manifest: &PackSetManifest,
     ) -> Result<ActiveRefState, DurableFailure> {
-        let lock = self.create_new(&self.lock, "active.refs.lock")?;
+        let lock = self.create_new(
+            &self.lock,
+            #[cfg(target_os = "linux")]
+            "active.refs.lock",
+        )?;
         lock.sync().map_err(|_| DurableFailure::Fsync)?;
         drop(lock);
         self.sync_directory()?;
@@ -308,7 +344,11 @@ impl ActiveRefFile {
         let result = self.activate_pack_set_while_locked(verified, manifest);
         match result {
             Ok(next) => {
-                self.remove(&self.lock, "active.refs.lock")?;
+                self.remove(
+                    &self.lock,
+                    #[cfg(target_os = "linux")]
+                    "active.refs.lock",
+                )?;
                 self.sync_directory()?;
                 Ok(next)
             }
@@ -319,7 +359,11 @@ impl ActiveRefFile {
                         | DurableFailure::DiskFull
                         | DurableFailure::ShortWrite
                 ) {
-                    let _ = self.remove(&self.lock, "active.refs.lock");
+                    let _ = self.remove(
+                        &self.lock,
+                        #[cfg(target_os = "linux")]
+                        "active.refs.lock",
+                    );
                     let _ = self.sync_directory();
                 }
                 Err(error)
@@ -334,14 +378,22 @@ impl ActiveRefFile {
         &self,
         manifest: &PackSetManifest,
     ) -> Result<ActiveRefState, DurableFailure> {
-        let lock = self.create_new(&self.lock, "active.refs.lock")?;
+        let lock = self.create_new(
+            &self.lock,
+            #[cfg(target_os = "linux")]
+            "active.refs.lock",
+        )?;
         lock.sync().map_err(|_| DurableFailure::Fsync)?;
         drop(lock);
         self.sync_directory()?;
         let result = self.activate_compaction_while_locked(manifest);
         match result {
             Ok(next) => {
-                self.remove(&self.lock, "active.refs.lock")?;
+                self.remove(
+                    &self.lock,
+                    #[cfg(target_os = "linux")]
+                    "active.refs.lock",
+                )?;
                 self.sync_directory()?;
                 Ok(next)
             }
@@ -352,7 +404,11 @@ impl ActiveRefFile {
                         | DurableFailure::DiskFull
                         | DurableFailure::ShortWrite
                 ) {
-                    let _ = self.remove(&self.lock, "active.refs.lock");
+                    let _ = self.remove(
+                        &self.lock,
+                        #[cfg(target_os = "linux")]
+                        "active.refs.lock",
+                    );
                     let _ = self.sync_directory();
                 }
                 Err(error)
@@ -367,9 +423,15 @@ impl ActiveRefFile {
         limits: PackSetLimits,
     ) -> Result<PackSetManifest, ActiveRefStateError> {
         let state = self.load()?;
+        #[cfg(target_os = "linux")]
         let name = Self::pack_set_name(&state.pack_set_digest);
         let path = self.pack_set_path(&state.pack_set_digest);
-        let bytes = self.read_bounded(&path, &name, MAX_PACK_SET_MANIFEST_BYTES)?;
+        let bytes = self.read_bounded(
+            &path,
+            #[cfg(target_os = "linux")]
+            &name,
+            MAX_PACK_SET_MANIFEST_BYTES,
+        )?;
         let manifest =
             parse_pack_set_manifest(&bytes, limits).map_err(|_| ActiveRefStateError::Integrity)?;
         if manifest
@@ -398,7 +460,11 @@ impl ActiveRefFile {
                 _ => DurableFailure::VerifierCrash,
             })?;
         let encoded = encode_active_ref_state(&next).map_err(|_| DurableFailure::VerifierCrash)?;
-        let mut temporary = self.create_new(&self.temporary, "active.refs.new")?;
+        let mut temporary = self.create_new(
+            &self.temporary,
+            #[cfg(target_os = "linux")]
+            "active.refs.new",
+        )?;
         temporary
             .write_all(&encoded)
             .map_err(|_| DurableFailure::ShortWrite)?;
@@ -406,8 +472,10 @@ impl ActiveRefFile {
         drop(temporary);
         self.rename(
             &self.temporary,
+            #[cfg(target_os = "linux")]
             "active.refs.new",
             &self.active,
+            #[cfg(target_os = "linux")]
             "active.refs",
         )?;
         self.sync_directory()?;
@@ -440,7 +508,11 @@ impl ActiveRefFile {
             return Ok(current);
         }
         let encoded = encode_active_ref_state(&next).map_err(|_| DurableFailure::VerifierCrash)?;
-        let mut temporary = self.create_new(&self.temporary, "active.refs.new")?;
+        let mut temporary = self.create_new(
+            &self.temporary,
+            #[cfg(target_os = "linux")]
+            "active.refs.new",
+        )?;
         temporary
             .write_all(&encoded)
             .map_err(|_| DurableFailure::ShortWrite)?;
@@ -448,8 +520,10 @@ impl ActiveRefFile {
         drop(temporary);
         self.rename(
             &self.temporary,
+            #[cfg(target_os = "linux")]
             "active.refs.new",
             &self.active,
+            #[cfg(target_os = "linux")]
             "active.refs",
         )?;
         self.sync_directory()?;
@@ -474,11 +548,21 @@ impl ActiveRefFile {
             })?;
         let manifest_bytes =
             encode_pack_set_manifest(manifest).map_err(|_| DurableFailure::VerifierCrash)?;
+        #[cfg(target_os = "linux")]
         let manifest_name = Self::pack_set_name(&next.pack_set_digest);
         let manifest_path = self.pack_set_path(&next.pack_set_digest);
-        self.persist_manifest_bytes(&manifest_path, &manifest_name, &manifest_bytes)?;
+        self.persist_manifest_bytes(
+            &manifest_path,
+            #[cfg(target_os = "linux")]
+            &manifest_name,
+            &manifest_bytes,
+        )?;
         let encoded = encode_active_ref_state(&next).map_err(|_| DurableFailure::VerifierCrash)?;
-        let mut temporary = self.create_new(&self.temporary, "active.refs.new")?;
+        let mut temporary = self.create_new(
+            &self.temporary,
+            #[cfg(target_os = "linux")]
+            "active.refs.new",
+        )?;
         temporary
             .write_all(&encoded)
             .map_err(|_| DurableFailure::ShortWrite)?;
@@ -486,8 +570,10 @@ impl ActiveRefFile {
         drop(temporary);
         self.rename(
             &self.temporary,
+            #[cfg(target_os = "linux")]
             "active.refs.new",
             &self.active,
+            #[cfg(target_os = "linux")]
             "active.refs",
         )?;
         self.sync_directory()?;
@@ -519,14 +605,20 @@ impl ActiveRefFile {
         })?;
         let manifest_bytes =
             encode_pack_set_manifest(manifest).map_err(|_| DurableFailure::VerifierCrash)?;
+        #[cfg(target_os = "linux")]
         let manifest_name = Self::pack_set_name(&next.pack_set_digest);
         self.persist_manifest_bytes(
             &self.pack_set_path(&next.pack_set_digest),
+            #[cfg(target_os = "linux")]
             &manifest_name,
             &manifest_bytes,
         )?;
         let encoded = encode_active_ref_state(&next).map_err(|_| DurableFailure::VerifierCrash)?;
-        let mut temporary = self.create_new(&self.temporary, "active.refs.new")?;
+        let mut temporary = self.create_new(
+            &self.temporary,
+            #[cfg(target_os = "linux")]
+            "active.refs.new",
+        )?;
         temporary
             .write_all(&encoded)
             .map_err(|_| DurableFailure::ShortWrite)?;
@@ -534,8 +626,10 @@ impl ActiveRefFile {
         drop(temporary);
         self.rename(
             &self.temporary,
+            #[cfg(target_os = "linux")]
             "active.refs.new",
             &self.active,
+            #[cfg(target_os = "linux")]
             "active.refs",
         )?;
         self.sync_directory()?;
@@ -579,6 +673,7 @@ impl ActiveRefFile {
             encode_pack_set_manifest(manifest).map_err(|_| DurableFailure::VerifierCrash)?;
         self.persist_manifest_bytes(
             &self.pack_set_path(digest),
+            #[cfg(target_os = "linux")]
             &Self::pack_set_name(digest),
             &bytes,
         )
@@ -587,19 +682,35 @@ impl ActiveRefFile {
     fn persist_manifest_bytes(
         &self,
         path: &str,
-        name: &str,
+        #[cfg(target_os = "linux")] name: &str,
         bytes: &[u8],
     ) -> Result<(), DurableFailure> {
-        if self.open_regular(path, name).is_ok() {
+        if self
+            .open_regular(
+                path,
+                #[cfg(target_os = "linux")]
+                name,
+            )
+            .is_ok()
+        {
             let existing = self
-                .read_bounded(path, name, MAX_PACK_SET_MANIFEST_BYTES)
+                .read_bounded(
+                    path,
+                    #[cfg(target_os = "linux")]
+                    name,
+                    MAX_PACK_SET_MANIFEST_BYTES,
+                )
                 .map_err(|_| DurableFailure::VerifierCrash)?;
             if existing != bytes {
                 return Err(DurableFailure::VerifierCrash);
             }
             return Ok(());
         }
-        let mut file = self.create_new(path, name)?;
+        let mut file = self.create_new(
+            path,
+            #[cfg(target_os = "linux")]
+            name,
+        )?;
         file.write_all(bytes)
             .map_err(|_| DurableFailure::ShortWrite)?;
         file.sync().map_err(|_| DurableFailure::Fsync)?;
@@ -622,7 +733,11 @@ impl ActiveRefFile {
         })
     }
 
-    fn open_regular(&self, path: &str, name: &str) -> Result<File, ActiveRefStateError> {
+    fn open_regular(
+        &self,
+        path: &str,
+        #[cfg(target_os = "linux")] name: &str,
+    ) -> Result<File, ActiveRefStateError> {
         #[cfg(target_os = "linux")]
         if let Some(capability) = &self.capability {
             let file = capability
@@ -646,7 +761,11 @@ impl ActiveRefFile {
         File::open_regular(path).map_err(|_| ActiveRefStateError::Malformed)
     }
 
-    fn create_new(&self, path: &str, name: &str) -> Result<File, DurableFailure> {
+    fn create_new(
+        &self,
+        path: &str,
+        #[cfg(target_os = "linux")] name: &str,
+    ) -> Result<File, DurableFailure> {
         #[cfg(target_os = "linux")]
         if let Some(capability) = &self.capability {
             return capability
@@ -659,9 +778,9 @@ impl ActiveRefFile {
     fn rename(
         &self,
         existing_path: &str,
-        existing_name: &str,
+        #[cfg(target_os = "linux")] existing_name: &str,
         replacement_path: &str,
-        replacement_name: &str,
+        #[cfg(target_os = "linux")] replacement_name: &str,
     ) -> Result<(), DurableFailure> {
         #[cfg(target_os = "linux")]
         if let Some(capability) = &self.capability {
@@ -672,7 +791,11 @@ impl ActiveRefFile {
         rename_file(existing_path, replacement_path).map_err(|_| DurableFailure::Rename)
     }
 
-    fn remove(&self, path: &str, name: &str) -> Result<(), DurableFailure> {
+    fn remove(
+        &self,
+        path: &str,
+        #[cfg(target_os = "linux")] name: &str,
+    ) -> Result<(), DurableFailure> {
         #[cfg(target_os = "linux")]
         if let Some(capability) = &self.capability {
             return capability
@@ -693,15 +816,19 @@ impl ActiveRefFile {
     fn read_bounded(
         &self,
         path: &str,
-        name: &str,
+        #[cfg(target_os = "linux")] name: &str,
         maximum: usize,
     ) -> Result<Vector<u8>, ActiveRefStateError> {
-        let mut file = self.open_regular(path, name)?;
+        let mut file = self.open_regular(
+            path,
+            #[cfg(target_os = "linux")]
+            name,
+        )?;
         read_bounded_file(&mut file, maximum)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn read_bounded(path: &str, maximum: usize) -> Result<Vector<u8>, ActiveRefStateError> {
     let mut file = File::open_regular(path).map_err(|_| ActiveRefStateError::Malformed)?;
     read_bounded_file(&mut file, maximum)

@@ -196,6 +196,7 @@ pub struct FrameInfo {
 }
 
 pub const HTTP_MAX_WINDOW: usize = 8 * 1024 * 1024;
+#[cfg(any(windows, unix, test))]
 const MAX_BLOCK: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
