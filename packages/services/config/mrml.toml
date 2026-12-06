@@ -38,6 +38,14 @@ crate_type = "lib"
 source = "packages/services/config/src/lib.rs"
 
 [[dependency]]
+alias = "mrml_tor_metadata"
+compile_name = "mrml-tor-metadata"
+package = "org.mrml.service.tor-metadata"
+scope = "compile"
+targets = ["WINDOWS", "LINUX"]
+test_only = true
+
+[[dependency]]
 alias = "mrml_crypto"
 compile_name = "mrml-crypto"
 package = "org.mrml.library.crypto"

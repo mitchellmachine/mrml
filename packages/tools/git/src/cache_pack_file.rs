@@ -144,7 +144,7 @@ impl ImmutablePackCacheDirectory {
         name
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn path(&self, key: &PackCacheKey) -> Text {
         join_path(&self.root, &self.name(key))
     }

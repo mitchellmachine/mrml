@@ -32,11 +32,11 @@ impl AccountP256SigningKey {
         account_generation: u64,
         entropy: impl FnMut(&mut [u8]) -> Result<(), P256Error>,
     ) -> Result<Self, P256Error> {
-        Ok(Self {
-            key: P256SecretKey::generate_with(entropy)?,
+        Ok(Self::from_secret_key(
+            P256SecretKey::generate_with(entropy)?,
             directory_generation,
             account_generation,
-        })
+        ))
     }
 
     pub fn public_jwk(&self) -> Result<P256Jwk, P256Error> {

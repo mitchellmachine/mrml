@@ -630,10 +630,14 @@ fn sync_directory(_: &str) -> Result<(), DurableFailure> {
 mod tests {
     use super::*;
     extern crate std;
+    #[cfg(unix)]
     use crate::{
-        ActiveRefFile, ActiveRefState, FullRefName, LinuxDurableReceiveStore, ObjectFormat,
-        ObjectId, PackGeneration, QuarantinePhase, ReceiveJournalRecord, RepositoryGeneration,
-        RepositoryIdentity, RevocationGeneration, TrustGeneration,
+        ActiveRefFile, ActiveRefState, LinuxDurableReceiveStore, ObjectFormat, PackGeneration,
+        QuarantinePhase, ReceiveJournalRecord,
+    };
+    use crate::{
+        FullRefName, ObjectId, RepositoryGeneration, RepositoryIdentity, RevocationGeneration,
+        TrustGeneration,
     };
 
     struct DigestAuthority {

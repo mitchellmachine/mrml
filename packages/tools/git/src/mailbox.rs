@@ -1,7 +1,7 @@
 //! Authenticated linear mailbox profile. Original signed objects are evidence;
 //! mail application constructs a fresh unsigned history.
 use super::{
-    Commit, Index, IndexEntry, ObjectFormat, ObjectId, ObjectKind, Repository, dual_commit,
+    Commit, Index, IndexEntry, ObjectId, ObjectKind, Repository, dual_commit,
 };
 use mrml_crypto::{
     ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES, Sha256, ml_dsa_65_verify,
@@ -624,6 +624,7 @@ impl Verified {
 
 #[cfg(test)]
 mod timezone_tests {
+    use crate::ObjectFormat;
     use super::*;
 
     #[test]

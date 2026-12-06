@@ -58,7 +58,7 @@ impl<'a> Endpoint<'a> {
         )
         .unwrap();
         let write = caps.insert(object, Rights::WRITE).unwrap();
-        let (mut consumer, provider) = CpuRenderProvider::bind(
+        let (consumer, provider) = CpuRenderProvider::bind(
             RenderTarget {
                 descriptor,
                 private_bytes: pixels,

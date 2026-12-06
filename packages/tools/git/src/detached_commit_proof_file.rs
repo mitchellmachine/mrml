@@ -158,7 +158,7 @@ impl DurableDetachedCommitProofDirectory {
         Ok(name)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(all(test, unix))]
     fn path(
         &self,
         context: ProtectedHistoryContext<'_>,

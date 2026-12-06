@@ -848,7 +848,6 @@ pub fn total_inventory_from_system_release_assignments<const N: usize>(
 mod tests {
     use super::*;
     use mrml_crypto::{LAMPORT_PRIVATE_KEY_BYTES, LAMPORT_PUBLIC_KEY_BYTES, lamport_public_key};
-    use mrml_crypto::Sha3_256;
 use mrml_package_format::{
         ComponentInterfaceProvider, ComponentInterfaceRequirement, ComponentProviderForms,
         MAX_SYSTEM_RELEASE_BYTES, RuntimeInventoryRecord, RuntimeIsolationPlacement,

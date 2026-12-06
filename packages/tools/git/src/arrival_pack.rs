@@ -1028,11 +1028,11 @@ impl ArrivalPackStore {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn quarantine_path(&self, transaction: QuarantineTransactionId) -> Text {
         join_path(&self.quarantine, &transaction_name(transaction))
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn arrival_path(&self, transaction: QuarantineTransactionId) -> Text {
         join_path(&self.arrivals, &transaction_name(transaction))
     }
