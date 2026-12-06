@@ -6,7 +6,9 @@ use mrml_tensor::{
     GgufFile,
     error::{Result, bail},
 };
+#[path = "cpu_logits/graph.rs"]
 mod graph;
+#[path = "cpu_logits/proposals.rs"]
 pub(super) mod proposals;
 use super::{FILE_BYTES, FILE_SHA, model_checks::with_reader};
 pub(super) use graph::Storage;

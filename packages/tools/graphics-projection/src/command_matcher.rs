@@ -1,6 +1,9 @@
 //! Inert exact-phrase baseline for read-only accessibility requests.
+#[cfg(not(test))]
 use core::hint::black_box;
+#[cfg(not(test))]
 use mrml_runtime::{Instant, mrml_println};
+#[cfg(not(test))]
 use mrml_tensor::error::{Result, bail};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +32,7 @@ fn match_intent(input: &str) -> Option<Intent> {
         .find_map(|(text, intent)| phrase.eq_ignore_ascii_case(text).then_some(*intent))
 }
 
+#[cfg(not(test))]
 /// Read exactly one finalized transcript from a private pipe, framed by EOF.
 pub(super) fn match_final_stdin() -> Result<()> {
     use mrml_runtime::{StdinError, read_stdin_secret_bounded};
@@ -74,6 +78,7 @@ const CASES: &[(&str, Option<Intent>)] = &[
     ),
 ];
 
+#[cfg(not(test))]
 pub(super) fn benchmark() -> Result<()> {
     let mut accepted = 0;
     for &(input, expected) in CASES {
@@ -105,4 +110,12 @@ pub(super) fn benchmark() -> Result<()> {
         samples[8]
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn exact_phrase_fixtures() {
+    for &(input, expected) in CASES {
+        assert_eq!(match_intent(input), expected, "{input:?}");
+    }
 }

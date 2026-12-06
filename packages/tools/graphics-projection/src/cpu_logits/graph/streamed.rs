@@ -7,7 +7,7 @@ type ReadAt<'a> = dyn FnMut(u64, &mut [u8]) -> Result<()> + 'a;
 const STRIDE: usize = DIM / 32 * 34;
 const TILE_ROWS: usize = PAGE_BYTES / STRIDE;
 
-pub(in crate::cpu_logits) struct Streamed<'a> {
+pub(in crate::runtime::cpu_logits) struct Streamed<'a> {
     file: &'a GgufFile,
     read: &'a mut ReadAt<'a>,
     embedding: u64,
@@ -17,7 +17,7 @@ pub(in crate::cpu_logits) struct Streamed<'a> {
 }
 
 impl<'a> Streamed<'a> {
-    pub(in crate::cpu_logits) fn new(file: &'a GgufFile, read: &'a mut ReadAt<'a>) -> Result<Self> {
+    pub(in crate::runtime::cpu_logits) fn new(file: &'a GgufFile, read: &'a mut ReadAt<'a>) -> Result<Self> {
         validate_model(file)?;
         let info = matrix_info(file, "token_embd.weight", DIM, VOCAB)?;
         let embedding = file.data_offset + info.offset;
