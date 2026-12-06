@@ -500,7 +500,13 @@ fn oracle_command() -> (Command, &'static str) {
         PathBuf::from("rustup")
     };
     let mut command = Command::new(program);
-    if prefix.is_some() {
+    if let Some(prefix) = prefix {
+        if cfg!(windows) {
+            let lib = Path::new(&prefix).join("llvm-mingw/x86_64-w64-mingw32/lib");
+            command
+                .args(["-C", "link-self-contained=yes", "-L"])
+                .arg(format!("native={}", lib.display()));
+        }
         (command, ORACLE6_COMMIT)
     } else {
         command.args(["run", TOOLCHAIN, "rustc"]);
@@ -1022,14 +1028,18 @@ fn rustc_mrml_v1_observations(source: &str, driver: &str) -> Vec<u64> {
         String::from_utf8_lossy(&oracle.stderr)
     );
     #[cfg(target_os = "windows")]
-    fs::copy(
-        pinned_rust_lld()
-            .parent()
-            .expect("pinned rust-lld has a parent")
-            .join("libunwind.dll"),
-        directory.path().join("libunwind.dll"),
-    )
-    .expect("stage pinned rustc runtime library");
+    {
+        let runtime = if let Some(prefix) = std::env::var_os("MRML_ORACLE6_ROOT") {
+            Path::new(&prefix).join("bin/libunwind.dll")
+        } else {
+            pinned_rust_lld()
+                .parent()
+                .expect("pinned rust-lld has a parent")
+                .join("libunwind.dll")
+        };
+        fs::copy(runtime, directory.path().join("libunwind.dll"))
+            .expect("stage pinned rustc runtime library");
+    }
     let output = Command::new(&executable)
         .output()
         .expect("execute pinned rustc artifact");
