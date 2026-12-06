@@ -362,6 +362,17 @@ mod tests {
             tokens.extend([2, 3]);
         }
         let report = model.train_output(&tokens, 500, 0.03);
+        assert_eq!(report.steps, 500);
         assert!(report.accuracy > 0.5, "accuracy={}", report.accuracy);
+    }
+    #[test]
+    fn generation_respects_zero_budget_and_is_reproducible() {
+        let tokenizer = mrml_tokenizer::Tokenizer::byte_level();
+        let vocab = tokenizer.vocab_size();
+        let transitions = filled(vocab * vocab, 1.0 / vocab as f32);
+        let model = Transformer::from_transitions(&transitions, vocab);
+        assert!(model.generate(&tokenizer, "MRML", 0).is_empty());
+        let completion = model.generate(&tokenizer, "MRML", 4);
+        assert_eq!(completion, model.generate(&tokenizer, "MRML", 4));
     }
 }

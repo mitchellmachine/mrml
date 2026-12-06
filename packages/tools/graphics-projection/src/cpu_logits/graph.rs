@@ -44,6 +44,7 @@ fn matrix_info<'g>(
     }
     Ok(t)
 }
+#[path = "graph/streamed.rs"]
 mod streamed;
 use super::Evaluation;
 pub(super) use streamed::Streamed;
