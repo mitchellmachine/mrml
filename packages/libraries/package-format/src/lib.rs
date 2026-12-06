@@ -21,3 +21,5 @@ pub use release::*;
 pub use runtime_inventory::*;
 pub use system_generation::*;
 pub use system_release::*;
+mod online_statement;
+pub use online_statement::{ONLINE_STATEMENT_PREFIX, StatementError, UnverifiedUpdateStatement};

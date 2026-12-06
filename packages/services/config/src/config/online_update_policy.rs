@@ -1,7 +1,7 @@
 use super::*;
 use mrml_crypto::Sha3_512;
 
-const PURPOSE: &[u8] = b"MRML-ONLINE-RELEASE-VALIDITY\0\x01\x00";
+const PURPOSE: &[u8] = mrml_package_format::ONLINE_STATEMENT_PREFIX;
 const CHANNEL: &[u8] = b"stable";
 
 /// Ordered public key identifiers proposed for a single Config policy comparison.
@@ -30,7 +30,85 @@ impl OnlineUpdateKeyRoles {
     }
 }
 
+/// Signature evidence for one stable-channel statement. It carries no activation rights.
+pub struct CheckedOnlineStatement {
+    root: ObjectId,
+    object: ObjectId,
+    setting: SettingId,
+    revision: u64,
+    roles: OnlineUpdateKeyRoles,
+    statement_digest: [u8; 64],
+    release_digest: [u8; 64],
+    interval: (u64, u64),
+}
+
+impl CheckedOnlineStatement {
+    pub fn statement_digest(&self) -> &[u8; 64] { &self.statement_digest }
+    pub fn release_digest(&self) -> &[u8; 64] { &self.release_digest }
+    pub fn validity_interval(&self) -> (u64, u64) { self.interval }
+    pub fn channel(&self) -> &'static [u8] { CHANNEL }
+    pub fn setting_revision(&self) -> u64 { self.revision }
+}
 impl<const S: usize, const A: usize> ConfigurationService<S, A> {
+    /// The Config owner supplies the setting and both key roles. Network inputs
+    /// are limited to the candidate release, statement and detached signature.
+    pub fn verify_online_statement(
+        &self, caps: &impl CapabilityAuthorizer, control: Capability, read: Capability,
+        setting: SettingId, revision: u64, roles: OnlineUpdateKeyRoles,
+        statement_key: &[u8; 32], release: &[u8], statement: &[u8], signature: &[u8; 64],
+    ) -> Result<CheckedOnlineStatement, ConfigError> {
+        self.check_online_update_policy(caps, control, read, setting, revision, PURPOSE, CHANNEL, &roles)?;
+        if Sha3_512::digest(statement_key) != roles.statement {
+            return Err(ConfigError::InvalidValue);
+        }
+        let parsed = mrml_package_format::UnverifiedUpdateStatement::parse(
+            statement, CHANNEL, release, &roles.release,
+        ).map_err(|_| ConfigError::InvalidValue)?;
+        if !parsed.verifies_signature(statement_key, signature) {
+            return Err(ConfigError::InvalidValue);
+        }
+        Ok(CheckedOnlineStatement {
+            root: self.root, object: self.entry(setting)?.schema.object, setting, revision, roles,
+            statement_digest: Sha3_512::digest(parsed.signed_bytes()),
+            release_digest: Sha3_512::digest(release), interval: parsed.interval(),
+        })
+    }
+
+    /// Revalidate at use against the owner's current Config instance. This
+    /// local read cannot serialize a separate durable Deployment transaction.
+    pub fn recheck_statement_policy(
+        &self, caps: &impl CapabilityAuthorizer, control: Capability, read: Capability,
+        evidence: &CheckedOnlineStatement,
+    ) -> Result<(), ConfigError> {
+        self.check_online_update_policy(caps, control, read, evidence.setting,
+            evidence.revision, PURPOSE, CHANNEL, &evidence.roles)?;
+        if self.root != evidence.root || self.entry(evidence.setting)?.schema.object != evidence.object {
+            return Err(ConfigError::WrongObject);
+        }
+        Ok(())
+    }
+    /// Compare the release named by an online statement with the exact signed
+    /// envelope under the current owner selection. The statement digest is an
+    /// untrusted claim. Success neither verifies the statement nor commits state.
+    pub fn check_online_statement_release(
+        &self,
+        caps: &impl CapabilityAuthorizer,
+        control: Capability,
+        read: Capability,
+        setting: SettingId,
+        revision: u64,
+        roles: &OnlineUpdateKeyRoles,
+        release_bytes: &[u8],
+        claimed_release_digest: &[u8; 64],
+    ) -> Result<(), ConfigError> {
+        self.check_online_update_policy(caps, control, read, setting, revision, PURPOSE, CHANNEL, roles)?;
+        let release = mrml_package_format::parse_system_release(release_bytes)
+            .map_err(|_| ConfigError::InvalidValue)?;
+        if release.key_id() != roles.release || Sha3_512::digest(release_bytes) != *claimed_release_digest {
+            return Err(ConfigError::InvalidValue);
+        }
+        Ok(())
+    }
     /// Owner-side comparison only. CONTROL designates the setting on this service
     /// for this call; READ must independently authorize its exact schema object.
     /// The revision is the selected setting's last committed revision.
@@ -103,3 +181,7 @@ mod tests {
         assert!(check(&service, control, read, disabled, PURPOSE, CHANNEL, &roles).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "witness_roster_fixture.rs"]
+mod witness_roster_fixture;
