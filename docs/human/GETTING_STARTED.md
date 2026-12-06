@@ -134,24 +134,15 @@ For the complete build model, read
   Hosted CI retains the upstream Oracle 4 fallback in
   [rust-toolchain.toml](../../rust-toolchain.toml). Record linked CET metadata,
   process activation, and guest boot as separate observations.
-- **Windows QEMU (WHPX):** Use the [patched fork](https://github.com/mitchellmachine/qemu-cet)
-  ([development prerelease](https://github.com/mitchellmachine/qemu-cet/releases/tag/v11.1.0-cet-dev.1)) when reproducing
-  the affected stock OVMF boot on Windows. It avoids a redundant write
-  request only when every vCPU already reports the exact locked
-  IA32_FEATURE_CONTROL value. It does not ignore faults or turn off CET.
-  Separate WHP probes tested IBT and shadow stacks; those are not tests of
-  the Gigakernel's own CET enforcement.
-- **Dasharo:** Use the [pinned Q35 smoke lane](../platform/DASHARO_Q35.md) for
-  day-to-day firmware compatibility. It checks the loader policy refusal.
 - **OVMF security controls:** Use the [archived patched firmware fork](https://github.com/mitchellmachine/ovmf-secure)
   ([development prerelease](https://github.com/mitchellmachine/ovmf-secure/releases/tag/edk2-stable202608-q35-ecam-dev.1)) only as an opt-in,
   disposable Q35 fixture for the PCIe configuration-space (ECAM) check.
-  Preserve stock OVMF as the negative control. Neither fork supplies
-  DMA authorization or replaces MRML's normal Secure Boot, release, and
+  Preserve stock OVMF as the negative control. The fixture does not supply
+  DMA authorization or replace MRML's normal Secure Boot, release, and
   IOMMU checks.
 
 For test reports, record the accelerator, firmware build and opt-in setting,
-CPU flags, and terminal boot stage. See the [Gigakernel fork evidence](../gigakernel.md#qemu-and-ovmf-for-secure-boot-testing)
+CPU flags, and terminal boot stage. See the [Gigakernel OVMF evidence](../gigakernel.md#ovmf-for-secure-boot-testing)
 for upstream and local commit IDs. These are separate upstream-derived
 toolchain and test projects under their own licenses, not dependencies to
 copy into the CC0 MRML source tree.

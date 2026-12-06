@@ -795,17 +795,7 @@ See [UEFI and Chromebook evidence](platform/UEFI_BOOT_MANAGEMENT.md#read-only-xh
 and the [roadmap](ROADMAP.md#current-priority) for implementation detail and
 current gates.
 
-## QEMU and OVMF for secure boot testing
-
-The Windows QEMU/WHPX fork addresses a fault that occurred in stock OVMF
-before MRML entry. Its signed flattened baseline is upstream QEMU
-[v11.1.0](https://github.com/qemu/qemu/commit/84f07211cc5b4fc6a371559bf8a5de4fb068e648).
-The local tested tip is `a1f0031ec12d203ae2ad6a23e6dfddb9ccb89d34`.
-The patch omits a redundant IA32_FEATURE_CONTROL write request only when
-every vCPU already reports the requested locked value. Stock OVMF passed
-through ExitBootServices with both CET features exposed, both off, and
-shadow stacks only. IBT-only WHP setup was refused. Separate native WHP
-probes verified IBT and shadow-stack enforcement, not MRML CET activation.
+## OVMF for secure boot testing
 
 The opt-in OVMF fixture starts from upstream
 [edk2-stable202608](https://github.com/tianocore/edk2/commit/2970e5699ba6267f3384ffab20f96647578aebc8);
@@ -817,9 +807,7 @@ ExitBootServices. The stock, opt-out, and invalid opt-in controls retained
 the Reserved classification. This does not change Secure Boot policy or
 establish DMA isolation.
 
-The two forks are local and separate. Both retain pinned upstream provenance
-and rehearsed importing later upstream versions without rewriting the
-working downstream branch. In signed MRML runs, the patched OVMF reached
+In signed MRML runs, the opt-in OVMF fixture reached
 release acceptance and retained source-map checks, but normal boot still
 rejected the scoped VT-d table before endpoint sampling. QEMU's advertised
 scopes matched routed and bypassed virtual roots; no segment-wide coverage
