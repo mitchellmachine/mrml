@@ -13,26 +13,38 @@ die() {
 }
 
 
-# Oracle 5 is installed and signature-checked separately; do not bootstrap
+# Oracle 6 is installed and signature-checked separately; do not bootstrap
 # rustup on a standalone host. Hosted CI's upstream fallback remains Oracle 4.
-if [ -n "${MRML_ORACLE5_ROOT:-}" ]; then
-    case "$MRML_ORACLE5_ROOT" in /*) ;; *) die "Oracle 5 prefix must be absolute" ;; esac
-    oracle_rustc="$MRML_ORACLE5_ROOT/bin/rustc"
-    [ -x "$oracle_rustc" ] && [ -x "$MRML_ORACLE5_ROOT/bin/cargo" ] ||
-        die "Oracle 5 rustc and cargo must be installed in the selected prefix"
-    oracle_identity=$("$oracle_rustc" -Vv) || die "could not identify Oracle 5"
-    printf '%s\n' "$oracle_identity" | grep -Fxq 'commit-hash: df75c16c97e310baa8accd9e056daa44cc2450c2' ||
-        die "wrong Oracle 5 source commit"
-    printf '%s\n' "$oracle_identity" | grep -Fxq 'host: x86_64-unknown-linux-gnu' ||
-        die "wrong Oracle 5 host"
-    export PATH="$MRML_ORACLE5_ROOT/bin:$PATH"
+if [ -n "${MRML_ORACLE6_ROOT:-}" ]; then
+    case "$MRML_ORACLE6_ROOT" in
+        /*) ;;
+        *) die "Oracle 6 prefix must be absolute"; return 1 2>/dev/null || exit 1 ;;
+    esac
+    oracle_rustc="$MRML_ORACLE6_ROOT/bin/rustc"
+    if ! [ -x "$oracle_rustc" ] || ! [ -x "$MRML_ORACLE6_ROOT/bin/cargo" ]; then
+        die "Oracle 6 rustc and cargo must be installed in the selected prefix"
+        return 1 2>/dev/null || exit 1
+    fi
+    if ! oracle_identity=$("$oracle_rustc" -Vv); then
+        die "could not identify Oracle 6"
+        return 1 2>/dev/null || exit 1
+    fi
+    if ! printf '%s\n' "$oracle_identity" | grep -Fxq 'commit-hash: 725c06fe9f32c87125361fadd06faa19be82ee0a'; then
+        die "wrong Oracle 6 source commit"
+        return 1 2>/dev/null || exit 1
+    fi
+    if ! printf '%s\n' "$oracle_identity" | grep -Fxq 'host: x86_64-unknown-linux-gnu'; then
+        die "wrong Oracle 6 host"
+        return 1 2>/dev/null || exit 1
+    fi
+    export PATH="$MRML_ORACLE6_ROOT/bin:$PATH"
     if [ -n "${GITHUB_PATH:-}" ]; then
-        printf '%s\n' "$MRML_ORACLE5_ROOT/bin" >>"$GITHUB_PATH"
+        printf '%s\n' "$MRML_ORACLE6_ROOT/bin" >>"$GITHUB_PATH"
     fi
     if [ -n "${GITHUB_ENV:-}" ]; then
-        printf 'MRML_ORACLE5_ROOT=%s\n' "$MRML_ORACLE5_ROOT" >>"$GITHUB_ENV"
+        printf 'MRML_ORACLE6_ROOT=%s\n' "$MRML_ORACLE6_ROOT" >>"$GITHUB_ENV"
     fi
-    printf 'MRML standalone Oracle 5 ready\n'
+    printf 'MRML standalone Oracle 6 ready\n'
     return 0 2>/dev/null || exit 0
 fi
 

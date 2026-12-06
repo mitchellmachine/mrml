@@ -330,13 +330,13 @@ cargo build --locked
 ```
 
 For standalone x86-64 Linux and Windows development, verify and install
-Oracle 5 as described in docs/compiler/oracles/ORACLE-0005.md. Set
-MRML_ORACLE5_ROOT to the absolute installation prefix before sourcing
+Oracle 6 as described in docs/compiler/oracles/ORACLE-0006.md. Set
+MRML_ORACLE6_ROOT to the absolute installation prefix before sourcing
 tools/toolchain/setup-oracle.sh (Linux) or dot-sourcing
 tools/toolchain/setup-oracle.ps1 (Windows). Each helper checks the exact
 selected compiler commit and host and exports the appropriate PATH.
 
-An unset MRML_ORACLE5_ROOT selects the Oracle 4 upstream rustup fallback
+An unset MRML_ORACLE6_ROOT selects the Oracle 4 upstream rustup fallback
 pinned by rust-toolchain.toml and docs/compiler/oracles/ORACLE-0004.md.
 The Wine helper remains a separate Oracle 4 toolchain-coverage path. It
 installs Windows rustup in the selected WINEPREFIX if needed and exports
@@ -429,7 +429,7 @@ the repository or undoing its invariants.
    and performance impact. Do not test the Windows VMM locally; use the retained
    native GitHub Actions gate where relevant.
 8. For compiler work, read [COMPILER.md](docs/COMPILER.md), preserve the prior
-   oracle records, and use the [current standalone oracle](docs/compiler/oracles/ORACLE-0005.md).
+   oracle records, and use the [current standalone oracle](docs/compiler/oracles/ORACLE-0006.md).
    Rust 2024 is the
    floor; prioritize modern/future semantics and do not infer old-edition,
    stable-Rust, every-nightly, or unstable-Rust-ABI compatibility.

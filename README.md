@@ -136,7 +136,7 @@ generation and Windows shadow-stack defaults, an opt-in application profile
 with a linked-binary verifier, and follow-up fixes for AMD64 UEFI packaging.
 Windows shadow-stack activation was tested. On Linux, linked CET markers are
 not proof of enforcement; activation depends on the loader and hardware.
-[Standalone Oracle 5](docs/compiler/oracles/ORACLE-0005.md) is the Windows
+[Standalone Oracle 6](docs/compiler/oracles/ORACLE-0006.md) is the Windows
 and Linux development oracle. Hosted CI retains the upstream fallback pinned
 in [rust-toolchain.toml](rust-toolchain.toml).
 

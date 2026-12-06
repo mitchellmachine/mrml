@@ -24,7 +24,7 @@ const TOOLCHAIN: &str = "nightly-2026-11-26-x86_64-pc-windows-gnullvm";
 #[cfg(not(target_os = "windows"))]
 const TOOLCHAIN: &str = "nightly-2026-11-26-x86_64-unknown-linux-gnu";
 const COMMIT: &str = "6c709eb428d472a3c3d93681c1ba37d44a1c27cf";
-const ORACLE5_COMMIT: &str = "df75c16c97e310baa8accd9e056daa44cc2450c2";
+const ORACLE6_COMMIT: &str = "725c06fe9f32c87125361fadd06faa19be82ee0a";
 static ORACLE: Once = Once::new();
 static ORACLE_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -487,21 +487,21 @@ const MRML_V1_SPLIT_SLICE_SOURCE: &str = "#[mrml_abi::export(version = 1)] pub f
 const MRML_V1_SPLIT_SLICE_SOURCE: &str = "#[mrml_abi::export(version = 1)] pub fn probe(a: u64, b: u64, c: u64, d: u64, e: u64, input: &[u8]) -> u64 { a + b * 2 + c * 3 + d * 4 + e * 5 + input.len() as u64 }";
 
 fn oracle_command() -> (Command, &'static str) {
-    let prefix = std::env::var_os("MRML_ORACLE5_ROOT");
+    let prefix = std::env::var_os("MRML_ORACLE6_ROOT");
     let program = if let Some(prefix) = &prefix {
         let prefix = Path::new(prefix);
-        assert!(prefix.is_absolute(), "Oracle 5 requires an absolute prefix");
+        assert!(prefix.is_absolute(), "Oracle 6 requires an absolute prefix");
         let rustc = prefix
             .join("bin")
             .join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
-        assert!(rustc.is_file(), "Oracle 5 rustc is missing");
+        assert!(rustc.is_file(), "Oracle 6 rustc is missing");
         rustc
     } else {
         PathBuf::from("rustup")
     };
     let mut command = Command::new(program);
     if prefix.is_some() {
-        (command, ORACLE5_COMMIT)
+        (command, ORACLE6_COMMIT)
     } else {
         command.args(["run", TOOLCHAIN, "rustc"]);
         (command, COMMIT)

@@ -5,26 +5,40 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
 
 # The standalone bundle already includes its matching GNU LLVM toolchain.
-if ($env:MRML_ORACLE5_ROOT) {
-    $Prefix = $env:MRML_ORACLE5_ROOT
-    if (-not [IO.Path]::IsPathFullyQualified($Prefix)) { throw "Oracle 5 prefix must be absolute" }
+if ($env:MRML_ORACLE6_ROOT) {
+    $Prefix = $env:MRML_ORACLE6_ROOT
+    if (-not [IO.Path]::IsPathFullyQualified($Prefix)) { throw "Oracle 6 prefix must be absolute" }
     $Bin = Join-Path $Prefix "bin"
     $Mingw = Join-Path $Prefix "llvm-mingw\bin"
     $Rustc = Join-Path $Bin "rustc.exe"
+    $Linker = Join-Path $Mingw "x86_64-w64-mingw32-clang.exe"
     if (-not (Test-Path -LiteralPath (Join-Path $Bin "cargo.exe") -PathType Leaf) -or
-        -not (Test-Path -LiteralPath (Join-Path $Mingw "clang.exe") -PathType Leaf)) {
-        throw "Oracle 5 requires its bundled Cargo and LLVM-MinGW"
+        -not (Test-Path -LiteralPath $Linker -PathType Leaf)) {
+        throw "Oracle 6 requires its bundled Cargo and LLVM-MinGW"
     }
-    $Version = & $Rustc -Vv
-    if ($LASTEXITCODE -ne 0 -or
-        $Version -cnotcontains "commit-hash: df75c16c97e310baa8accd9e056daa44cc2450c2" -or
+    # The compiler loads runtime DLLs from the bundled LLVM-MinGW directory.
+    $PreviousPath = $env:PATH
+    try {
+        $env:PATH = "$Bin;$Mingw;$PreviousPath"
+        $Version = & $Rustc -Vv
+        $VersionExitCode = $LASTEXITCODE
+    } finally {
+        $env:PATH = $PreviousPath
+    }
+    if ($VersionExitCode -ne 0 -or
+        $Version -cnotcontains "commit-hash: 725c06fe9f32c87125361fadd06faa19be82ee0a" -or
         $Version -cnotcontains "host: x86_64-pc-windows-gnullvm") {
-        throw "Wrong Oracle 5 compiler identity"
+        throw "Wrong Oracle 6 compiler identity"
     }
     $env:PATH = "$Bin;$Mingw;$env:PATH"
     if ($env:GITHUB_PATH) { $Bin, $Mingw >> $env:GITHUB_PATH }
-    if ($env:GITHUB_ENV) { "MRML_ORACLE5_ROOT=$Prefix" >> $env:GITHUB_ENV }
-    Write-Host "MRML standalone Oracle 5 ready"
+    # The Clang driver supplies import libraries from this bundle to LLD.
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = $Linker
+    if ($env:GITHUB_ENV) {
+        "MRML_ORACLE6_ROOT=$Prefix" >> $env:GITHUB_ENV
+        "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$Linker" >> $env:GITHUB_ENV
+    }
+    Write-Host "MRML standalone Oracle 6 ready"
     return
 }
 

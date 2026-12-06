@@ -111,7 +111,7 @@ id = "external-command.oracle-command.program"
 kind = "external-command"
 line = 504
 path = "packages/compiler/core/tests/semantic_execution.rs"
-reason = "Probe compiler identity and compile differential fixtures with explicitly selected standalone Oracle 5 or the pinned upstream rustup oracle when no prefix is set."
+reason = "Probe compiler identity and compile differential fixtures with explicitly selected standalone Oracle 6 or the pinned upstream rustup oracle when no prefix is set."
 
 [[build_input]]
 fingerprint = "fnv1a64:bb114a4fca503825"
