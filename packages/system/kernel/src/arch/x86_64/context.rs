@@ -243,7 +243,7 @@ impl UserContext {
         self.rdx = u64::from(completion.payload_length());
         self.r10 = u64::from(completion.capability_count());
         self.r8 = completion.sender_token();
-        self.r9 = 0;
+        self.r9 = completion.endpoint_object();
     }
 
     pub fn complete_error(&mut self) {

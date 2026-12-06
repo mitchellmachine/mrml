@@ -977,6 +977,7 @@ struct PendingBufferReceive {
     payload_capacity: usize,
     capabilities_address: u64,
     capability_capacity: usize,
+    include_endpoint: bool,
     wait: Option<mrml_kernel::BlockedReceive>,
 }
 
@@ -2017,6 +2018,7 @@ unsafe extern "sysv64" fn mrml_user_call_dispatch(frame: *mut UserCallFrame) {
                 payload_capacity,
                 capabilities_address,
                 capability_capacity,
+                include_endpoint,
             } => {
                 let pending = PendingBufferReceive {
                     task: current,
@@ -2025,6 +2027,7 @@ unsafe extern "sysv64" fn mrml_user_call_dispatch(frame: *mut UserCallFrame) {
                     payload_capacity: usize::from(payload_capacity),
                     capabilities_address,
                     capability_capacity: usize::from(capability_capacity),
+                    include_endpoint,
                     wait: None,
                 };
                 if !active_receive_is_valid(root, pending) {
@@ -6535,11 +6538,18 @@ unsafe fn write_buffer_current(
     received: &mrml_kernel::ReceivedMessage,
 ) -> mrml_kernel::BufferCompletion {
     let message = received.message();
-    let completion = mrml_kernel::BufferCompletion::from_received(
-        received,
-        pending.payload_capacity,
-        pending.capability_capacity,
-    )
+    let completion = if pending.include_endpoint {
+        mrml_kernel::BufferCompletion::from_received_with_endpoint(
+            received,
+            pending.payload_capacity,
+        )
+    } else {
+        mrml_kernel::BufferCompletion::from_received(
+            received,
+            pending.payload_capacity,
+            pending.capability_capacity,
+        )
+    }
     .unwrap_or_else(|_| halt());
     if !unsafe { active_receive_is_valid(root, pending) } {
         halt();

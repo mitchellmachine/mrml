@@ -31,12 +31,41 @@ pub struct ReleaseCompletion {
     pub reply_object: NonZeroU64,
 }
 
+/// Delivery metadata supplied by the receiver's kernel IPC adapter.
+pub struct ControlReceipt {
+    pub endpoint: NonZeroU64,
+    pub receipt: Receipt,
+}
+
 /// Implemented by the installed runtime adapter. Authorization must check
 /// the kernel's installed task incarnations and receive route, and the reply
 /// token's exact object and SIGNAL right. The supplied scope cannot grant them.
 pub trait BootstrapIo {
     fn authorizes(&self, routes: &InstalledRoutes) -> bool;
-    fn receive(&mut self, routes: &InstalledRoutes, frame: &mut [u8]) -> Option<Receipt>;
+    /// The delivery endpoint and sender must come from the same kernel receipt.
+    #[cfg(not(target_os = "uefi"))]
+    fn receive_control(
+        &mut self,
+        routes: &InstalledRoutes,
+        frame: &mut [u8],
+    ) -> Option<ControlReceipt>;
+
+    #[cfg(target_os = "uefi")]
+    fn receive_control(
+        &mut self,
+        _routes: &InstalledRoutes,
+        frame: &mut [u8],
+    ) -> Option<ControlReceipt> {
+        let delivered = mrml_task_ipc::receive_with_endpoint(frame)?;
+        Some(ControlReceipt {
+            endpoint: delivered.endpoint,
+            receipt: Receipt {
+                sender: delivered.sender,
+                bytes: delivered.bytes,
+            },
+        })
+    }
+
     fn reply(&mut self, routes: &InstalledRoutes, frame: &[u8]) -> bool;
 
     /// Drive idempotent publication on a launcher-directed route and return
@@ -59,7 +88,13 @@ struct ScopedRoute<I> {
 
 impl<I: BootstrapIo> GuestIo for ScopedRoute<I> {
     fn receive(&mut self, frame: &mut [u8]) -> Option<Receipt> {
-        self.io.receive(&self.scope, frame)
+        if !self.io.authorizes(&self.scope) {
+            return None;
+        }
+        let delivered = self.io.receive_control(&self.scope, frame)?;
+        // Projection checks the exact launcher or updater incarnation before
+        // decoding. First refuse deliveries from any other inbox route.
+        (delivered.endpoint == self.scope.control_object).then_some(delivered.receipt)
     }
 
     fn reply(&mut self, frame: &[u8]) -> bool {
