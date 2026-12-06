@@ -132,6 +132,7 @@ unsafe impl Sync for RecoveryMetadataBuffer {}
 static RECOVERY_METADATA: RecoveryMetadataBuffer =
     RecoveryMetadataBuffer(UnsafeCell::new([0; INSTALLED_RECOVERY_METADATA_BYTES]));
 const KERNEL_STACK_GUARD_PAGES: usize = 1;
+#[cfg(not(feature = "package-boot"))]
 const KERNEL_PATH: &[u16] = &[
     92, 69, 70, 73, 92, 77, 82, 77, 76, 92, 75, 69, 82, 78, 69, 76, 46, 83, 73, 71, 78, 69, 68, 0,
 ];

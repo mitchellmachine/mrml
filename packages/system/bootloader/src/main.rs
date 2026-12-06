@@ -387,7 +387,7 @@ const SERVICE_B_ROOT: u64 = 0x00d0_0000;
 #[cfg(any(
     feature = "service-restart-request-probe",
     feature = "deadline-receive-cancel-probe",
-    feature = "fat32-ready-probe"
+    all(feature = "fat32-ready-probe", not(feature = "uefi-fat32-restart-probe"))
 ))]
 const SERVICE_C_ROOT: u64 = 0x0140_0000;
 #[cfg(any(
@@ -5923,7 +5923,6 @@ unsafe fn retire_service_protocol_violation(violation: TaskProtocolViolation) ->
                 .unwrap_or_else(|_| halt());
             halt()
         }
-        _ => halt(),
     }
 }
 
