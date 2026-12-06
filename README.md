@@ -154,6 +154,8 @@ for exact test results.
 
 ## Security review
 
+Code contributions are closed for security and project ownership reasons.
+
 See the [security model](docs/SECURITY.md) for trust boundaries and claim limits.
 Security-sensitive changes require review and test evidence. Use specialized
 defensive tooling only within its authorized scope, and independently verify
