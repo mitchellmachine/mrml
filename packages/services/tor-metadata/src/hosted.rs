@@ -48,6 +48,38 @@ pub fn body_length(head: &[u8]) -> Result<usize, ReadError> {
     }
 }
 
+/// Borrow the body from one complete, bounded response supplied by the
+/// transport owner. This framing check grants no release or route authority.
+pub fn response_body(response: &[u8]) -> Result<&[u8], ReadError> {
+    const MAX_HEAD: usize = 8192;
+    let prefix = &response[..response.len().min(MAX_HEAD)];
+    let head_end = prefix.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+        .ok_or(if prefix.len() == MAX_HEAD { ReadError::TooLarge } else { ReadError::InvalidFrame })?;
+    let length = body_length(&prefix[..head_end])?;
+    let body = &response[head_end + 4..];
+    if body.len() != length {
+        return Err(ReadError::InvalidFrame);
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+#[test]
+fn complete_response_has_exact_validated_body() {
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n";
+    let mut frame = [0; 64];
+    frame[..head.len()].copy_from_slice(head);
+    frame[head.len()..head.len() + 3].copy_from_slice(b"abc");
+    assert_eq!(response_body(&frame[..head.len() + 3]), Ok(b"abc".as_slice()));
+    assert_eq!(response_body(&frame[..head.len() + 2]), Err(ReadError::InvalidFrame));
+    assert_eq!(response_body(&frame[..head.len() + 4]), Err(ReadError::InvalidFrame));
+    assert_eq!(response_body(&[b'a'; 8192]), Err(ReadError::TooLarge));
+    assert_eq!(
+        response_body(b"HTTP/1.1 503 Retry\r\nContent-Length: 3\r\n\r\nabc"),
+        Err(ReadError::InvalidFrame),
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn only_unambiguous_success_length_is_accepted() {

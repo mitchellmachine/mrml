@@ -2014,12 +2014,41 @@ pub(crate) mod tests {
     pub(crate) fn signed_recovery_image_fixture(
         marker: u8, kind: ArtifactKind,
     ) -> (std::vec::Vec<u8>, TrustRoot) {
+        signed_recovery_payload_fixture(marker, kind, &recovery_service_image_fixture(marker))
+    }
+
+    pub(crate) fn signed_recovery_payload_fixture(
+        marker: u8, kind: ArtifactKind, image: &[u8],
+    ) -> (std::vec::Vec<u8>, TrustRoot) {
         use mrml_crypto::{
             LAMPORT_PRIVATE_KEY_BYTES, LAMPORT_PUBLIC_KEY_BYTES, LAMPORT_SIGNATURE_BYTES,
             lamport_public_key, lamport_sign,
         };
         use mrml_kernel::{SIGNED_ARTIFACT_HEADER_BYTES, artifact_statement};
 
+        let private = std::vec![marker; LAMPORT_PRIVATE_KEY_BYTES];
+        let mut public = std::vec![0; LAMPORT_PUBLIC_KEY_BYTES];
+        let mut signature = std::vec![0; LAMPORT_SIGNATURE_BYTES];
+        lamport_public_key(&private, &mut public).unwrap();
+        let root = TrustRoot::new(kind, Sha3_512::digest(&public), 1);
+        let digest = Sha3_512::digest(image);
+        let statement =
+            artifact_statement(kind, 1, image.len() as u64, digest);
+        lamport_sign(&private, &statement, &mut signature).unwrap();
+        let mut signed = std::vec![0; SIGNED_ARTIFACT_OVERHEAD_BYTES + image.len()];
+        signed[..16].copy_from_slice(b"MRML-SIGNED-v1\0\0");
+        signed[16] = kind as u8;
+        signed[24..32].copy_from_slice(&1u64.to_le_bytes());
+        signed[32..40].copy_from_slice(&(image.len() as u64).to_le_bytes());
+        signed[40..104].copy_from_slice(&digest);
+        let signature_at = SIGNED_ARTIFACT_HEADER_BYTES + public.len();
+        signed[SIGNED_ARTIFACT_HEADER_BYTES..signature_at].copy_from_slice(&public);
+        signed[signature_at..SIGNED_ARTIFACT_OVERHEAD_BYTES].copy_from_slice(&signature);
+        signed[SIGNED_ARTIFACT_OVERHEAD_BYTES..].copy_from_slice(image);
+        (signed, root)
+    }
+
+    pub(crate) fn recovery_service_image_fixture(marker: u8) -> [u8; 1024] {
         let mut image = [0u8; 1024];
         image[..2].copy_from_slice(b"MZ");
         image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
@@ -2057,27 +2086,7 @@ pub(crate) mod tests {
             0xe9,
             0xf4,
         ]);
-
-        let private = std::vec![marker; LAMPORT_PRIVATE_KEY_BYTES];
-        let mut public = std::vec![0; LAMPORT_PUBLIC_KEY_BYTES];
-        let mut signature = std::vec![0; LAMPORT_SIGNATURE_BYTES];
-        lamport_public_key(&private, &mut public).unwrap();
-        let root = TrustRoot::new(kind, Sha3_512::digest(&public), 1);
-        let digest = Sha3_512::digest(&image);
-        let statement =
-            artifact_statement(kind, 1, image.len() as u64, digest);
-        lamport_sign(&private, &statement, &mut signature).unwrap();
-        let mut signed = std::vec![0; SIGNED_ARTIFACT_OVERHEAD_BYTES + image.len()];
-        signed[..16].copy_from_slice(b"MRML-SIGNED-v1\0\0");
-        signed[16] = kind as u8;
-        signed[24..32].copy_from_slice(&1u64.to_le_bytes());
-        signed[32..40].copy_from_slice(&(image.len() as u64).to_le_bytes());
-        signed[40..104].copy_from_slice(&digest);
-        let signature_at = SIGNED_ARTIFACT_HEADER_BYTES + public.len();
-        signed[SIGNED_ARTIFACT_HEADER_BYTES..signature_at].copy_from_slice(&public);
-        signed[signature_at..SIGNED_ARTIFACT_OVERHEAD_BYTES].copy_from_slice(&signature);
-        signed[SIGNED_ARTIFACT_OVERHEAD_BYTES..].copy_from_slice(&image);
-        (signed, root)
+        image
     }
 
     struct ImagePath(std::path::PathBuf);

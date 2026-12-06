@@ -40,28 +40,33 @@ mod tests {
 
     const MEMORY_POOL_RIGHTS: Rights = Rights::ALLOCATE.union(Rights::INSPECT);
 
-    fn configuration_release_records()
+    pub(super) fn configuration_release_records()
     -> (std::vec::Vec<u8>, usize, [u8; 64], ActivatedSystemRelease) {
-        let digest = [0x44; 64];
+        configuration_release_with_artifact("org.mrml.service.config", "org.mrml.interface.config", [0x44; 64], 5, 0x67)
+    }
+
+    pub(super) fn configuration_release_with_artifact(
+        package: &str, interface: &str, digest: [u8; 64], version: u64, release_seed: u8,
+    ) -> (std::vec::Vec<u8>, usize, [u8; 64], ActivatedSystemRelease) {
         let generation_record = SystemGenerationDigestRecord {
-            package_id: "org.mrml.service.config",
-            version: 5,
+            package_id: package,
+            version,
             artifact_digest: &digest,
         };
         let mut generation = [0; 192];
         let generation_length =
             encode_system_generation(33, &[generation_record], &mut generation).unwrap();
         let provider = ComponentInterfaceProvider::exact(
-            "org.mrml.service.config",
-            "org.mrml.interface.config",
+            package,
+            interface,
             1,
             [0x52; 32],
             ComponentProviderForms::MICROVM,
         )
         .unwrap();
         let requirement = ComponentInterfaceRequirement::exact(
-            "org.mrml.service.config",
-            "org.mrml.interface.config",
+            package,
+            interface,
             1,
             [0x52; 32],
         )
@@ -70,8 +75,8 @@ mod tests {
         let catalog_length =
             encode_interface_catalog(33, &[requirement], &[provider], &mut catalog).unwrap();
         let runtime_record = RuntimeInventoryRecord {
-            package_id: "org.mrml.service.config",
-            version: 5,
+            package_id: package,
+            version,
             artifact_digest: &digest,
             class: RuntimeIsolationClass::MicrovmEligible,
             must_run: true,
@@ -84,7 +89,7 @@ mod tests {
         };
         let mut runtime = [0; 256];
         let runtime_length = encode_runtime_inventory(33, &[runtime_record], &mut runtime).unwrap();
-        let private = [0x67; LAMPORT_PRIVATE_KEY_BYTES];
+        let private = [release_seed; LAMPORT_PRIVATE_KEY_BYTES];
         let mut public = [0; LAMPORT_PUBLIC_KEY_BYTES];
         lamport_public_key(&private, &mut public).unwrap();
         let key_id = Sha3_512::digest(&public);
@@ -180,6 +185,111 @@ mod tests {
             previous = revision;
         }
         assert!(!first.matches(&service, &caps, read, setting, previous, release));
+    }
+    #[test]
+    fn statement_release_reference_requires_current_policy_and_signed_envelope() {
+        let (bytes, len, signer, _) = configuration_release_records();
+        let release = &bytes[..len];
+        let digest = Sha3_512::digest(release);
+        let root = ObjectId(800);
+        let object = ObjectId(801);
+        let setting = SettingId::new(1).unwrap();
+        let schema = SettingSchema::bytes(setting, object, 64).unwrap();
+        let mut service = ConfigurationService::<1, 8>::new(root, &[schema]).unwrap();
+        let mut caps = CapabilitySpace::<3>::new();
+        let control = caps.insert(root, Rights::CONTROL).unwrap();
+        let write = caps.insert(object, Rights::WRITE).unwrap();
+        let read = caps.insert(object, Rights::READ).unwrap();
+        let roles = OnlineUpdateKeyRoles::new(signer, [2; 64]).unwrap();
+        let other = OnlineUpdateKeyRoles::new([3; 64], [2; 64]).unwrap();
+        let mut previous = service.revision();
+        for selected in [&roles, &other] {
+            let mut tx = ConfigTransaction::<1>::new(previous);
+            tx.push(ConfigUpdate::new(setting, write, selected.policy_value().unwrap())).unwrap();
+            let revision = service.commit(&caps, control, &tx).unwrap();
+            let check = |rev, roles, bytes: &[u8], hash| {
+                service.check_online_statement_release(&caps, control, read, setting, rev, roles, bytes, hash)
+            };
+            assert_eq!(check(revision, selected, release, &digest).is_ok(), previous == 0);
+            assert!(check(previous, &roles, release, &digest).is_err());
+            assert!(check(revision, selected, release, &[0; 64]).is_err());
+            let mut altered = release.to_vec();
+            altered[len - 1] ^= 1;
+            let altered_digest = Sha3_512::digest(&altered);
+            assert!(service.check_online_statement_release(&caps, control, read, setting, revision,
+                selected, &altered, &altered_digest).is_err());
+            previous = revision;
+        }
+    }
+    pub(super) fn configuration_online_statement(release: &[u8]) -> std::vec::Vec<u8> {
+        configuration_online_artifact(release, b"org.mrml.service.config", 5, 1, mrml_crypto::Sha512::digest(b"x"), [0x44; 64])
+    }
+
+    pub(super) fn configuration_online_artifact(
+        release: &[u8], package: &[u8], version: u64, length: u64, sha512: [u8; 64], sha3: [u8; 64],
+    ) -> std::vec::Vec<u8> {
+        let mut statement = mrml_package_format::ONLINE_STATEMENT_PREFIX.to_vec();
+        statement.extend_from_slice(b"\x06stable");
+        statement.extend(33u64.to_le_bytes());
+        statement.extend(Sha3_512::digest(release));
+        statement.extend(10u64.to_le_bytes());
+        statement.extend(20u64.to_le_bytes());
+        statement.extend(1u16.to_le_bytes());
+        statement.push(package.len() as u8);
+        statement.extend(package);
+        for n in [33u64, version, length] { statement.extend(n.to_le_bytes()); }
+        statement.push(1);
+        statement.extend(sha512);
+        statement.push(2);
+        statement.extend(sha3);
+        statement
+    }
+
+    #[test]
+    fn online_statement_binds_both_signatures_and_rechecks_after_revocation() {
+        let (encoded, n, signer, _) = configuration_release_records();
+        let release = &encoded[..n];
+        let seed = [0x42; 32];
+        let public = mrml_crypto::ed25519_public(&seed);
+        let roles = || OnlineUpdateKeyRoles::new(signer, Sha3_512::digest(&public)).unwrap();
+        let setting = SettingId::new(1).unwrap();
+        let root = ObjectId(700);
+        let object = ObjectId(701);
+        let schema = SettingSchema::bytes(setting, object, 64).unwrap();
+        let mut service = ConfigurationService::<1, 8>::new(root, &[schema]).unwrap();
+        let mut caps = CapabilitySpace::<3>::new();
+        let control = caps.insert(root, Rights::CONTROL).unwrap();
+        let write = caps.insert(object, Rights::WRITE).unwrap();
+        let read = caps.insert(object, Rights::READ).unwrap();
+        let mut tx = ConfigTransaction::<1>::new(service.revision());
+        tx.push(ConfigUpdate::new(setting, write, roles().policy_value().unwrap())).unwrap();
+        let rev = service.commit(&caps, control, &tx).unwrap();
+
+        let statement = configuration_online_statement(release);
+        let signature = mrml_crypto::ed25519_sign(&seed, &statement);
+        let verify = |revision, key, bytes: &[u8], sig| service.verify_online_statement(
+            &caps, control, read, setting, revision, roles(), key, release, bytes, sig,
+        );
+        let evidence = verify(rev, &public, &statement, &signature).unwrap();
+        assert_eq!(evidence.statement_digest(), &Sha3_512::digest(&statement));
+        assert_eq!(evidence.release_digest(), &Sha3_512::digest(release));
+        assert_eq!(evidence.validity_interval(), (10, 20));
+        assert_eq!(evidence.channel(), b"stable");
+        assert_eq!(evidence.setting_revision(), rev);
+        assert!(verify(rev - 1, &public, &statement, &signature).is_err());
+        let other_key = mrml_crypto::ed25519_public(&[0x43; 32]);
+        assert!(verify(rev, &other_key, &statement, &signature).is_err());
+        let other_signature = mrml_crypto::ed25519_sign(&[0x43; 32], &statement);
+        assert!(verify(rev, &public, &statement, &other_signature).is_err());
+        let mut switched = statement.clone();
+        switched[mrml_package_format::ONLINE_STATEMENT_PREFIX.len() + 7 + 8] ^= 1;
+        let switched_signature = mrml_crypto::ed25519_sign(&seed, &switched);
+        assert!(verify(rev, &public, &switched, &switched_signature).is_err());
+        assert!(service.recheck_statement_policy(&caps, control, read, &evidence).is_ok());
+        let mut tx = ConfigTransaction::<1>::new(rev);
+        tx.push(ConfigUpdate::new(setting, write, ConfigValue::bytes(&[]).unwrap())).unwrap();
+        service.commit(&caps, control, &tx).unwrap();
+        assert!(service.recheck_statement_policy(&caps, control, read, &evidence).is_err());
     }
     fn activated_configuration_release(
         domain: ObjectId,

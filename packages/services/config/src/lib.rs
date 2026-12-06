@@ -58,4 +58,4 @@ pub use hosted_recovery_probe::broker_fixture::linux::driver::stopped::{
 mod relay_fixture;
 #[path = "config/online_update_policy.rs"]
 mod online_update_policy;
-pub use online_update_policy::OnlineUpdateKeyRoles;
+pub use online_update_policy::{CheckedOnlineStatement, OnlineUpdateKeyRoles};
