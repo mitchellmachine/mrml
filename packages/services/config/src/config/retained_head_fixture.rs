@@ -1038,10 +1038,15 @@ fn check_owner_checkpoint(independent: Option<(&[u8], &[u8])>) {
         let id = SettingId::new(1).unwrap();
         let schema = SettingSchema::bytes(id, builder_object, 64).unwrap();
         let mut builder_config = ConfigurationService::<1, 8>::new(builder_root, &[schema]).unwrap();
-        let mut builder_caps = CapabilitySpace::<3>::new();
+        let mut builder_caps = CapabilitySpace::<4>::new();
         let owner = builder_caps.insert(builder_root, Rights::CONTROL).unwrap();
         let builder_read = builder_caps.insert(builder_object, Rights::READ).unwrap();
+        let checkpoint_read = builder_caps.insert(builder_root, Rights::READ).unwrap();
         let write = builder_caps.insert(builder_object, Rights::WRITE).unwrap();
+        let mut empty_bytes = [0; 1024];
+        let empty_checkpoint = builder_config.export_checkpoint(
+            &builder_caps, checkpoint_read, &mut empty_bytes,
+        ).unwrap();
         let mut tx = ConfigTransaction::<1>::new(builder_config.revision());
         tx.push(ConfigUpdate::new(id, write, builder_policy_value(&request_digest, &builder_key).unwrap())).unwrap();
         let revision = builder_config.commit(&builder_caps, owner, &tx).unwrap();
@@ -1086,7 +1091,78 @@ fn check_owner_checkpoint(independent: Option<(&[u8], &[u8])>) {
             ),
             Err(Refusal::BuilderResult)
         ));
-        let rebuilt_candidate = plan.compare(&shipped, Some(verify(&result).unwrap()), &artifact_root).unwrap();
+        let mut retained = [0; 1024];
+        let checkpoint = builder_config.export_checkpoint(&builder_caps, checkpoint_read, &mut retained).unwrap();
+        let recover_builder = |bytes: &[u8], checkpoint: Option<ConfigurationCheckpoint>| {
+            let checkpoint = checkpoint.ok_or(Refusal::BuilderPolicy)?;
+            if bytes.len() != checkpoint.length {
+                return Err(Refusal::BuilderPolicy);
+            }
+            ConfigurationService::<1, 8>::recover_checkpoint(&builder_caps, owner, bytes, checkpoint.digest)
+                .map_err(|_| Refusal::BuilderPolicy)
+        };
+        let retained = &retained[..checkpoint.length];
+        assert!(matches!(recover_builder(retained, None), Err(Refusal::BuilderPolicy)));
+        let recovered_builder = recover_builder(retained, Some(checkpoint)).unwrap();
+        let recovered_policy = |config, revision| FixtureBuilderPolicy {
+            config,
+            owner,
+            setting: CommittedSetting { id, read: builder_read, revision },
+            key: &builder_key,
+        };
+        let empty = recover_builder(&empty_bytes[..empty_checkpoint.length], Some(empty_checkpoint)).unwrap();
+        assert!(matches!(
+            request.verify_builder_result(
+                Some(recovered_policy(&empty, revision)), &builder_caps, &result, rebuilt,
+            ),
+            Err(Refusal::BuilderPolicy)
+        ));
+        let recovered_result = request.verify_builder_result(
+            Some(recovered_policy(&recovered_builder, revision)), &builder_caps, &result, rebuilt,
+        ).unwrap();
+        let rebuilt_candidate = plan.compare(&shipped, Some(recovered_result), &artifact_root).unwrap();
+
+        // An independently selected newer checkpoint disables this pin. The
+        // old signed result remains intact and must be rechecked after recovery.
+        let mut revoke = ConfigTransaction::<1>::new(builder_config.revision());
+        revoke.push(ConfigUpdate::new(id, write, ConfigValue::bytes(&[]).unwrap())).unwrap();
+        let revoked_revision = builder_config.commit(&builder_caps, owner, &revoke).unwrap();
+        let mut revoked_bytes = [0; 1024];
+        let revoked_checkpoint = builder_config.export_checkpoint(
+            &builder_caps, checkpoint_read, &mut revoked_bytes,
+        ).unwrap();
+        assert!(matches!(
+            recover_builder(retained, Some(revoked_checkpoint)), Err(Refusal::BuilderPolicy)
+        ));
+        let revoked = recover_builder(
+            &revoked_bytes[..revoked_checkpoint.length], Some(revoked_checkpoint),
+        ).unwrap();
+        for stale_or_revoked in [revision, revoked_revision] {
+            assert!(matches!(
+                request.verify_builder_result(
+                    Some(recovered_policy(&revoked, stale_or_revoked)), &builder_caps, &result, rebuilt,
+                ),
+                Err(Refusal::BuilderPolicy)
+            ));
+        }
+        if independent.is_some() {
+            let (_, _, _, installed) = crate::tests::configuration_release_records();
+            let observed = RecoverySnapshot { installed, channel: b"stable" };
+            let fresh = read(current_bytes, Some(current), floor).unwrap();
+            let accept_retained = |policy| -> Result<(), Refusal> {
+                let evidence = request.verify_builder_result(policy, &builder_caps, &result, rebuilt)?;
+                let candidate = plan.compare(&shipped, Some(evidence), &artifact_root)?;
+                let recovery_owner = RecoveryOwner::new(&fresh, control, settings.signers.read);
+                candidate.prepare(&recovery_owner, observed)?
+                    .compare_current(&caps, observed, next, release, &statement, &shipped)
+            };
+            assert_eq!(accept_retained(Some(recovered_policy(&recovered_builder, revision))), Ok(()));
+            assert_eq!(accept_retained(None), Err(Refusal::BuilderPolicy));
+            assert_eq!(
+                accept_retained(Some(recovered_policy(&revoked, revoked_revision))),
+                Err(Refusal::BuilderPolicy)
+            );
+        }
         if independent.is_none() {
             let (_, _, _, installed) = crate::tests::configuration_release_records();
             let observed = RecoverySnapshot { installed, channel: b"stable" };
