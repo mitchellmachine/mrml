@@ -101,6 +101,7 @@ pub struct Selected<'a, T, D: IsolatedDuplex<T>, C> {
     admission: Admission<'a>,
     lease: Option<Lease<'a, T>>,
     last_sequence: u64,
+    retire_reply_pending: bool,
     binding: Option<Binding>,
 }
 
@@ -111,6 +112,7 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> Selected<'a, T, D, C
             admission,
             lease: None,
             last_sequence: 0,
+            retire_reply_pending: false,
             binding: None,
         }
     }
@@ -150,6 +152,7 @@ trait DispatchSelection {
         request: Request<'_>,
         output: &mut [u8],
     ) -> Outcome;
+    fn retirement_reply_published(&mut self);
     fn check_deadline(&mut self) -> Result<(), Error>;
     fn revoke(&mut self);
 }
@@ -194,10 +197,15 @@ impl<T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> DispatchSelection
             ),
             Request::Retire(_) => {
                 self.lease.as_ref().ok_or(Error::MissingAdmission)?;
+                self.retire_reply_pending = true;
                 self.provider.revoke();
                 self.provider.poll_drain().map(|state| state.map(|()| 0))
             }
         }
+    }
+
+    fn retirement_reply_published(&mut self) {
+        self.retire_reply_pending = false;
     }
 
     fn check_deadline(&mut self) -> Result<(), Error> {
@@ -285,6 +293,7 @@ impl<'a> Dispatcher<'a> {
                 }
             }
         };
+        let retirement_complete = is_retire && matches!(status, Status::Ready);
         reply[..HEADER_BYTES].copy_from_slice(&header(status as u8, sequence, count as u16));
         let payload = if is_read { count } else { 0 };
         if !io.reply(&reply[..payload_start + payload]) {
@@ -292,6 +301,11 @@ impl<'a> Dispatcher<'a> {
                 selected.revoke();
             }
             return Err(DispatchError::ReplyUncertain);
+        }
+        if retirement_complete {
+            if let Some(selected) = self.selected.as_mut() {
+                selected.retirement_reply_published();
+            }
         }
         Ok(())
     }

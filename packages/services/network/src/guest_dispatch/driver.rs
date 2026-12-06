@@ -30,6 +30,7 @@ pub enum DriverError {
     WrongOwner,
     AlreadyDispatched,
     DrainPending,
+    RetirementReplyPending,
     Provider(Error),
 }
 
@@ -119,7 +120,10 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> OwnerDriver<'a, T, D
 
     /// The trusted route can notify the owner that the updater disappeared.
     pub fn abandon(&mut self, handle: &OwnerHandle<'a>) -> Result<Progress<T>, DriverError> {
-        self.selected(handle)?.revoke();
+        let selected = self.selected(handle)?;
+        selected.revoke();
+        // The trusted owner has reported that no updater remains to receive a reply.
+        selected.retire_reply_pending = false;
         self.poll(handle)
     }
 
@@ -152,8 +156,12 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> OwnerDriver<'a, T, D
     /// Release only after the exact owner observed drain. If a client is still
     /// waiting for its retirement reply, retain the slot to serve that reply.
     pub fn release(&mut self, handle: &OwnerHandle<'a>) -> Result<(), DriverError> {
-        if !self.selected(handle)?.provider.is_drained() {
+        let selected = self.selected(handle)?;
+        if !selected.provider.is_drained() {
             return Err(DriverError::DrainPending);
+        }
+        if selected.retire_reply_pending {
+            return Err(DriverError::RetirementReplyPending);
         }
         self.slot = None;
         Ok(())
