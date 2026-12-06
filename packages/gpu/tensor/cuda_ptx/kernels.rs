@@ -53,8 +53,7 @@ unsafe fn round_i32(value: f32) -> i32 {
 }
 #[inline(always)]
 unsafe fn atomic_add(address: *mut f32, value: f32) {
-    let discarded: f32;
-    asm!("atom.global.add.f32 {o}, [{a}], {v};",o=out(reg32)discarded,a=in(reg64)address as u64,v=in(reg32)value);
+    asm!("{{ .reg .f32 previous; atom.global.add.f32 previous, [{a}], {v}; }}",a=in(reg64)address as u64,v=in(reg32)value);
 }
 
 #[inline(always)]
@@ -125,16 +124,14 @@ unsafe fn ptx_rem_i32(a: i32, b: i32) -> i32 {
 }
 #[inline(always)]
 unsafe fn shared_store(index: u32, value: f32) {
-    let mut address: u32;
     let offset = index * 4;
-    asm!("mov.u32 {a}, rust_rms_scratch; add.u32 {a}, {a}, {o}; st.shared.f32 [{a}], {v};",a=out(reg32)address,o=in(reg32)offset,v=in(reg32)value);
+    asm!("{{ .reg .u32 address; mov.u32 address, rust_rms_scratch; add.u32 address, address, {o}; st.shared.f32 [address], {v}; }}",o=in(reg32)offset,v=in(reg32)value);
 }
 #[inline(always)]
 unsafe fn shared_load(index: u32) -> f32 {
     let output;
-    let mut address: u32;
     let offset = index * 4;
-    asm!("mov.u32 {a}, rust_rms_scratch; add.u32 {a}, {a}, {o}; ld.shared.f32 {v}, [{a}];",a=out(reg32)address,o=in(reg32)offset,v=out(reg32)output);
+    asm!("{{ .reg .u32 address; mov.u32 address, rust_rms_scratch; add.u32 address, address, {o}; ld.shared.f32 {v}, [address]; }}",o=in(reg32)offset,v=out(reg32)output);
     output
 }
 // Keep the barrier out of line. If this is inlined after a divergent work loop,
@@ -146,30 +143,26 @@ unsafe fn block_sync() {
 }
 #[inline(always)]
 unsafe fn vocab_store_f32(index: u32, value: f32) {
-    let mut address: u32;
     let offset = index * 4;
-    asm!("mov.u32 {a}, rust_vocab_scratch; add.u32 {a}, {a}, {o}; st.shared.f32 [{a}], {v};",a=out(reg32)address,o=in(reg32)offset,v=in(reg32)value);
+    asm!("{{ .reg .u32 address; mov.u32 address, rust_vocab_scratch; add.u32 address, address, {o}; st.shared.f32 [address], {v}; }}",o=in(reg32)offset,v=in(reg32)value);
 }
 #[inline(always)]
 unsafe fn vocab_load_f32(index: u32) -> f32 {
     let output;
-    let mut address: u32;
     let offset = index * 4;
-    asm!("mov.u32 {a}, rust_vocab_scratch; add.u32 {a}, {a}, {o}; ld.shared.f32 {v}, [{a}];",a=out(reg32)address,o=in(reg32)offset,v=out(reg32)output);
+    asm!("{{ .reg .u32 address; mov.u32 address, rust_vocab_scratch; add.u32 address, address, {o}; ld.shared.f32 {v}, [address]; }}",o=in(reg32)offset,v=out(reg32)output);
     output
 }
 #[inline(always)]
 unsafe fn vocab_store_i32(index: u32, value: i32) {
-    let mut address: u32;
     let offset = 8192 + index * 4;
-    asm!("mov.u32 {a}, rust_vocab_scratch; add.u32 {a}, {a}, {o}; st.shared.u32 [{a}], {v};",a=out(reg32)address,o=in(reg32)offset,v=in(reg32)value);
+    asm!("{{ .reg .u32 address; mov.u32 address, rust_vocab_scratch; add.u32 address, address, {o}; st.shared.u32 [address], {v}; }}",o=in(reg32)offset,v=in(reg32)value);
 }
 #[inline(always)]
 unsafe fn vocab_load_i32(index: u32) -> i32 {
     let output;
-    let mut address: u32;
     let offset = 8192 + index * 4;
-    asm!("mov.u32 {a}, rust_vocab_scratch; add.u32 {a}, {a}, {o}; ld.shared.u32 {v}, [{a}];",a=out(reg32)address,o=in(reg32)offset,v=out(reg32)output);
+    asm!("{{ .reg .u32 address; mov.u32 address, rust_vocab_scratch; add.u32 address, address, {o}; ld.shared.u32 {v}, [address]; }}",o=in(reg32)offset,v=out(reg32)output);
     output
 }
 #[inline(always)]
@@ -221,31 +214,15 @@ unsafe fn block_max(mut value: f32) -> f32 {
     shared_load(0)
 }
 #[inline(always)]
-unsafe fn dynamic_store(index: u32, value: f32) {
-    let mut address: u32;
-    let offset = index * 4;
-    asm!("mov.u32 {a}, rust_dynamic_scratch; add.u32 {a}, {a}, {o}; st.shared.f32 [{a}], {v};",a=out(reg32)address,o=in(reg32)offset,v=in(reg32)value);
-}
-#[inline(always)]
-unsafe fn dynamic_load(index: u32) -> f32 {
-    let output;
-    let mut address: u32;
-    let offset = index * 4;
-    asm!("mov.u32 {a}, rust_dynamic_scratch; add.u32 {a}, {a}, {o}; ld.shared.f32 {v}, [{a}];",a=out(reg32)address,o=in(reg32)offset,v=out(reg32)output);
-    output
-}
-#[inline(always)]
 unsafe fn attention_store(index: u32, value: f32) {
-    let mut address: u32;
     let offset = index * 4;
-    asm!("mov.u32 {a}, rust_dynamic_scratch; add.u32 {a}, {a}, {o}; st.shared.f32 [{a}], {v};",a=out(reg32)address,o=in(reg32)offset,v=in(reg32)value);
+    asm!("{{ .reg .u32 address; mov.u32 address, rust_dynamic_scratch; add.u32 address, address, {o}; st.shared.f32 [address], {v}; }}",o=in(reg32)offset,v=in(reg32)value);
 }
 #[inline(always)]
 unsafe fn attention_load(index: u32) -> f32 {
     let output;
-    let mut address: u32;
     let offset = index * 4;
-    asm!("mov.u32 {a}, rust_dynamic_scratch; add.u32 {a}, {a}, {o}; ld.shared.f32 {v}, [{a}];",a=out(reg32)address,o=in(reg32)offset,v=out(reg32)output);
+    asm!("{{ .reg .u32 address; mov.u32 address, rust_dynamic_scratch; add.u32 address, address, {o}; ld.shared.f32 {v}, [address]; }}",o=in(reg32)offset,v=out(reg32)output);
     output
 }
 
@@ -290,16 +267,6 @@ unsafe fn load_cache(
             (packed >> 4) as i32 - 8
         };
         scale * q as f32
-    }
-}
-#[inline(always)]
-unsafe fn cache_token(token: i32, capacity: i32) -> usize {
-    if capacity <= 0 {
-        token as usize
-    } else if capacity & (capacity - 1) == 0 {
-        (token & (capacity - 1)) as usize
-    } else {
-        ptx_rem_i32(token, capacity) as usize
     }
 }
 #[inline(always)]

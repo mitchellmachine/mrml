@@ -539,7 +539,7 @@ impl MrmlModel {
             .map(crate::execution_plan::ExecutionPlan::for_device)
             .unwrap_or_else(crate::execution_plan::ExecutionPlan::portable);
         #[cfg(not(feature = "cuda"))]
-        let mut execution_plan = crate::execution_plan::ExecutionPlan::portable();
+        let execution_plan = crate::execution_plan::ExecutionPlan::portable();
 
         let mmap = File::open(gguf_path_text)
             .ok()
@@ -704,9 +704,13 @@ impl MrmlModel {
                 None
             };
 
+            #[cfg(feature = "cuda")]
             let exp_ffn_dim = 704;
+            #[cfg(feature = "cuda")]
             let n_exps = 128;
+            #[cfg(feature = "cuda")]
             let gate_up_bytes = n_exps * (2 * exp_ffn_dim) * (dim / 32) * 18;
+            #[cfg(feature = "cuda")]
             let down_bytes = n_exps * dim * (exp_ffn_dim / 32) * 18;
 
             #[cfg(feature = "cuda")]
@@ -1199,6 +1203,7 @@ impl MrmlModel {
         let mut profile_ffn = Duration::ZERO;
 
         let scale = float_sqrt(dim as f32);
+        #[cfg(feature = "cuda")]
         let mut hidden = Vector::new();
 
         #[cfg(feature = "cuda")]
@@ -1260,15 +1265,14 @@ impl MrmlModel {
             false
         };
         #[cfg(not(feature = "cuda"))]
-        let resident_model = false;
-        #[cfg(not(feature = "cuda"))]
-        {
-            hidden = filled_vector(dim, 0.0f32);
+        let mut hidden = {
+            let mut hidden = filled_vector(dim, 0.0f32);
             let _ = self.read_token_embedding(token_id, &mut hidden);
             for value in hidden.iter_mut() {
                 *value *= scale;
             }
-        }
+            hidden
+        };
         #[cfg(feature = "cuda")]
         let resident_fast_path = resident_model
             && self
@@ -1613,8 +1617,6 @@ impl MrmlModel {
                 && layer.gpu_ffn_down.is_some()
                 && layer.gpu_ffn_gate_up_exps.is_some()
                 && layer.gpu_ffn_down_exps.is_some();
-            #[cfg(not(feature = "cuda"))]
-            let resident_ffn_capable = false;
             #[cfg(feature = "cuda")]
             let out_used_gpu =
                 if let (Some(dev), Some(g_out)) = (&self.cuda_dev, &layer.gpu_attn_output) {
@@ -1769,6 +1771,7 @@ impl MrmlModel {
             // Router logits & Top-8 selection
             let mut top8_experts = Vec::new();
             let mut ex_probs = [0.0f32; 8];
+            #[cfg(feature = "cuda")]
             let mut router_input = None;
             if !resident_ffn_prepared && layer.is_moe && !layer.ffn_gate_inp.is_empty() {
                 let mut router_tmp = vec![0.0f32; dim];
@@ -1799,7 +1802,10 @@ impl MrmlModel {
                 let gpu_router_available = false;
 
                 if gpu_router_available {
-                    router_input = Some(router_tmp);
+                    #[cfg(feature = "cuda")]
+                    {
+                        router_input = Some(router_tmp);
+                    }
                 } else {
                     let mut expert_logits = vec![(0.0f32, 0usize); 128];
                     for e in 0..128 {
