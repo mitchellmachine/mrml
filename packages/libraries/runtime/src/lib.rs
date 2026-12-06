@@ -26,6 +26,8 @@ pub use channel::{
     sync_channel,
 };
 pub use env::environment_variable;
+#[cfg(target_os = "linux")]
+pub use mrml_linux::effective_user_id;
 pub use file::sync_directory;
 #[cfg(target_os = "linux")]
 pub use file::{DirectoryCapability, DirectoryMetadata, FileMetadata};

@@ -206,6 +206,14 @@ unsafe extern "C" {
     fn freeaddrinfo(result: *mut AddrInfo);
 }
 
+/// Returns the kernel's effective UID. The reserved all-ones value is refused.
+#[cfg(unix)]
+pub fn effective_user_id() -> Option<u32> {
+    // SAFETY: geteuid takes no pointers and returns the caller's effective UID.
+    let uid = unsafe { geteuid() };
+    (uid != u32::MAX).then_some(uid)
+}
+
 #[cfg(unix)]
 pub fn fill_random(mut output: &mut [u8]) -> bool {
     while !output.is_empty() {
@@ -1351,9 +1359,8 @@ impl NativeFile {
     }
 
     pub fn is_owned_by_effective_user(&self) -> bool {
-        self.metadata().is_some_and(|status| {
-            // SAFETY: geteuid takes no pointers and returns the caller's effective UID.
-            status.uid == unsafe { geteuid() }
+        effective_user_id().is_some_and(|uid| {
+            self.metadata().is_some_and(|status| status.uid == uid)
         })
     }
 
