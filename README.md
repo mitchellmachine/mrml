@@ -140,22 +140,16 @@ not proof of enforcement; activation depends on the loader and hardware.
 and Linux development oracle. Hosted CI retains the upstream fallback pinned
 in [rust-toolchain.toml](rust-toolchain.toml).
 
-For firmware development, use the [Dasharo Q35 smoke lane](docs/platform/DASHARO_Q35.md).
-The [Dasharo source snapshot](https://github.com/mitchellmachine/dasharo-coreboot) contains the MSI DDR5 and Q35 upstream pins. The OVMF fixtures below retain their existing security test roles.
-
-For secure-boot bring-up in disposable VMs, we had to patch two different
-layers. The [Windows QEMU/WHPX fork](https://github.com/mitchellmachine/qemu-cet)
-([development prerelease](https://github.com/mitchellmachine/qemu-cet/releases/tag/v11.1.0-cet-dev.1)) fixes an
-early firmware boot fault without disabling CET or ignoring faults. The
+For disposable Q35 firmware testing, the
 [archived OVMF fork](https://github.com/mitchellmachine/ovmf-secure)
 ([development prerelease](https://github.com/mitchellmachine/ovmf-secure/releases/tag/edk2-stable202608-q35-ecam-dev.1)) describes the
 Q35 PCIe configuration window as uncached device memory so MRML can validate
-it. These changes do not bypass Secure Boot or grant DMA access. The stock
+it. The fixture does not bypass Secure Boot or grant DMA access. The stock
 firmware refusal remains a test control, and normal MRML boot still rejects
 the scoped VT-d topology when it cannot prove segment-wide DMA coverage.
 
 See the [test toolchain guide](docs/human/GETTING_STARTED.md#toolchain-and-test-platform-forks)
-for when to use each fork and the [Gigakernel notes](docs/gigakernel.md#qemu-and-ovmf-for-secure-boot-testing)
+and the [Gigakernel notes](docs/gigakernel.md#ovmf-for-secure-boot-testing)
 for exact test results.
 
 ## Security review
