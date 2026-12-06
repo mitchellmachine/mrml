@@ -770,29 +770,37 @@ mod bridge {
     #[test]
     fn startup_moves_the_exact_route_once_and_keeps_custody_until_drain() {
         use crate::guest_dispatch::driver::{DriverError, Progress};
-        use crate::guest_dispatch::projection::{Control, ProjectionError, Step};
+        use crate::guest_dispatch::projection::{
+            Control, LeaseReadinessError, ProjectionError, Step,
+        };
         use crate::guest_dispatch::startup::{
-            BootstrapIo, InstalledRoutes, LaunchHandoff, Startup, StartupError, serve_uninstalled,
+            BootstrapIo, InstalledRoutes, LaunchHandoff, PacketStartupError, Startup, StartupError,
+            serve_uninstalled,
         };
 
         use crate::guest_dispatch::packet::{
             Delivery as PacketDelivery, InstalledPacketIo, PacketReply, WIRE_VERSION,
         };
 
-        struct PacketAdapter {
+        struct PacketAdapter<'a> {
             endpoints: (Peer, Peer),
             routes: InstalledRoutes,
             binding: Binding,
+            checks: &'a Cell<(u8, u8)>,
             next: u64,
             pending: Option<PacketDelivery>,
         }
 
-        impl InstalledPacketIo for PacketAdapter {
+        impl InstalledPacketIo for PacketAdapter<'_> {
             fn authorizes(&self, network: Peer, peer: Peer) -> bool {
+                let (registration, endpoints) = self.checks.get();
+                self.checks.set((registration, endpoints + 1));
                 self.endpoints == (network, peer)
             }
 
             fn authorizes_startup(&self, routes: &InstalledRoutes, binding: Binding) -> bool {
+                let (registration, endpoints) = self.checks.get();
+                self.checks.set((registration + 1, endpoints));
                 self.routes == *routes && self.binding == binding
             }
 
@@ -852,6 +860,7 @@ mod bridge {
         }
 
         let updater = Peer::from_task_token(UPDATER).unwrap();
+        let stale_updater = Peer::from_task_token(UPDATER + (1 << 32)).unwrap();
         let launcher = Peer::from_task_token((11 << 32) + 5).unwrap();
         let install = Control::Install.encode(BINDING);
         let acquire = frame_for(ACQUIRE_BOUND, 1, 0, BINDING);
@@ -915,6 +924,7 @@ mod bridge {
             Delivery::new(launcher.task_token(), &release),
             Delivery::new(launcher.task_token(), &drain),
             Delivery::new(launcher.task_token(), &release),
+            Delivery::new(launcher.task_token(), &release),
         ];
         let route = Script {
             events: &mut events,
@@ -951,17 +961,25 @@ mod bridge {
         assert_eq!((inert.calls.get(), inert.fences.get()), (0, 0));
         {
             let mut service = Startup::take_handoff(guest, &mut handoff).unwrap();
-            let mut packet_offer = Some(PacketAdapter {
-                endpoints: (guest, updater),
+            assert_eq!(
+                service
+                    .take_packet_port(BINDING, &mut None::<PacketAdapter>)
+                    .err(),
+                Some(PacketStartupError::MissingRegistration)
+            );
+            let checks = Cell::new((0, 0));
+            let make_offer = |endpoints, binding| PacketAdapter {
+                endpoints,
                 routes: scope,
-                binding: BINDING,
+                binding,
+                checks: &checks,
                 next: 0,
                 pending: None,
-            });
-            assert!(
-                service
-                    .take_packet_port(BINDING, &mut packet_offer)
-                    .is_none()
+            };
+            let mut packet_offer = Some(make_offer((guest, updater), BINDING));
+            assert_eq!(
+                service.take_packet_port(BINDING, &mut packet_offer).err(),
+                Some(PacketStartupError::Lease(LeaseReadinessError::NotInstalled))
             );
             assert!(matches!(
                 Startup::take_handoff(guest, &mut handoff),
@@ -974,6 +992,11 @@ mod bridge {
             );
             assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Armed(10))));
             assert_eq!(service.serve_once(), Err(ProjectionError::InvalidSelection));
+            assert_eq!(
+                service.take_packet_port(BINDING, &mut packet_offer).err(),
+                Some(PacketStartupError::Lease(LeaseReadinessError::Unavailable))
+            );
+            assert!(packet_offer.is_some());
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             let wrong_generation = Binding {
                 operation: mrml_network_lease::StreamOperation {
@@ -982,51 +1005,54 @@ mod bridge {
                 },
                 ..BINDING
             };
-            assert!(
+            assert_eq!(
                 service
                     .take_packet_port(wrong_generation, &mut packet_offer)
-                    .is_none()
+                    .err(),
+                Some(PacketStartupError::Lease(
+                    LeaseReadinessError::BindingMismatch
+                ))
             );
             authorized.set(InstalledRoutes {
                 reply_object: NonZeroU64::new(99).unwrap(),
                 ..scope
             });
-            assert!(
-                service
-                    .take_packet_port(BINDING, &mut packet_offer)
-                    .is_none()
+            assert_eq!(
+                service.take_packet_port(BINDING, &mut packet_offer).err(),
+                Some(PacketStartupError::InvalidRoutes)
             );
             authorized.set(scope);
-            packet_offer.as_mut().unwrap().endpoints = (guest, wrong_guest);
-            assert!(
+            assert_eq!(checks.get(), (0, 0));
+            assert!(packet_offer.is_some());
+
+            for endpoints in [(wrong_guest, updater), (guest, stale_updater)] {
+                let mut stale_offer = Some(make_offer(endpoints, BINDING));
+                assert_eq!(
+                    service.take_packet_port(BINDING, &mut stale_offer).err(),
+                    Some(PacketStartupError::EndpointMismatch)
+                );
+                assert_eq!(stale_offer.unwrap().endpoints, endpoints);
+            }
+            let mut stale_registration = Some(make_offer((guest, updater), wrong_generation));
+            assert_eq!(
                 service
-                    .take_packet_port(BINDING, &mut packet_offer)
-                    .is_none()
+                    .take_packet_port(BINDING, &mut stale_registration)
+                    .err(),
+                Some(PacketStartupError::RegistrationMismatch)
             );
-            packet_offer.as_mut().unwrap().endpoints = (guest, updater);
-            packet_offer.as_mut().unwrap().binding = wrong_generation;
-            assert!(
-                service
-                    .take_packet_port(BINDING, &mut packet_offer)
-                    .is_none()
-            );
-            packet_offer.as_mut().unwrap().binding = BINDING;
+            assert_eq!(stale_registration.unwrap().binding, wrong_generation);
+            assert_eq!(checks.get(), (3, 2));
             let mut port = service
                 .take_packet_port(BINDING, &mut packet_offer)
                 .unwrap();
             assert!(packet_offer.is_none());
-            packet_offer = Some(PacketAdapter {
-                endpoints: (guest, updater),
-                routes: scope,
-                binding: BINDING,
-                next: 0,
-                pending: None,
-            });
-            assert!(
-                service
-                    .take_packet_port(BINDING, &mut packet_offer)
-                    .is_none()
+            packet_offer = Some(make_offer((guest, updater), BINDING));
+            assert_eq!(
+                service.take_packet_port(BINDING, &mut packet_offer).err(),
+                Some(PacketStartupError::AlreadyTaken)
             );
+            assert!(packet_offer.is_some());
+            assert_eq!(checks.get(), (4, 3));
             let frame = [WIRE_VERSION, 1, 0, b'x'];
             let PacketReply::Sent(first) = port.dispatch(&frame).unwrap() else {
                 panic!("first packet")
@@ -1048,6 +1074,10 @@ mod bridge {
             inert.ack.set(true);
             assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Drained)));
             assert_eq!(service.serve_once(), Ok(Step::Released));
+            assert_eq!(
+                service.serve_once(),
+                Err(ProjectionError::StaleNotification)
+            );
             assert_eq!(port.dispatch(&frame), Ok(PacketReply::Refused));
             assert_eq!(
                 port.dispatch(&retire_frame(first)),
@@ -1056,6 +1086,10 @@ mod bridge {
             assert_eq!(
                 port.dispatch(&retire_frame(second)),
                 Ok(PacketReply::Retired)
+            );
+            assert_eq!(
+                port.dispatch(&retire_frame(second)),
+                Ok(PacketReply::Refused)
             );
         }
         drop(handoff);
