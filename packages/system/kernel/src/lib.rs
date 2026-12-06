@@ -341,7 +341,7 @@ pub use syscall::{
 pub use task_runtime::{
     AccountedTaskRuntime, AccountedTaskRuntimeError, BlockedReceive, ControlEvent, DeadlineReceive,
     DetachedTaskDomain, DomainBalanceError, DomainBalanceOutcome, ExpiredReceive, FaultRetirement,
-    FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError,
+    FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError, FixedPeerReceipt, LauncherReceiptRoute,
     IpcDeliveryObservation, MAX_TASK_DELEGATIONS, NetworkPacketDispatcher, PeerDeath, PeerDeathReason, PeriodicDomainBalancer,
     QueuedMessageShape, ReceiveDeadline, ReceiveDeadlineTick, ReceiveTimeout, ReceivedMessage,
     TASK_CONTROL_PEERS, TASK_INBOX_MESSAGES, TaskProtocolViolation, TaskRuntime, TaskRuntimeError,

@@ -76,3 +76,11 @@ alias = "mrml_network_lease"
 compile_name = "mrml-network-lease"
 package = "org.mrml.library.network-lease"
 scope = "compile"
+
+[[dependency]]
+alias = "mrml_kernel"
+compile_name = "mrml-kernel"
+package = "org.mrml.system.kernel"
+scope = "compile"
+targets = ["WINDOWS", "LINUX"]
+test_only = true

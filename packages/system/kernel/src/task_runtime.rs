@@ -1,6 +1,6 @@
 #[path = "fixed_peer.rs"]
 mod fixed_peer;
-pub use fixed_peer::{FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError, NetworkPacketDispatcher};
+pub use fixed_peer::{FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError, FixedPeerReceipt, LauncherReceiptRoute, NetworkPacketDispatcher};
 
 use core::array;
 use core::mem::size_of;

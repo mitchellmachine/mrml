@@ -86,6 +86,7 @@ pub struct Projection<'a, T, D: IsolatedDuplex<T>, C> {
     launcher: Peer,
     offered: Option<Selected<'a, T, D, C>>,
     active: Option<(Binding, OwnerHandle<'a>)>,
+    released: Option<Binding>,
     driver: OwnerDriver<'a, T, D, C>,
 }
 
@@ -110,6 +111,7 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> Projection<'a, T, D,
             driver,
             offered: offered.take(),
             active: None,
+            released: None,
         })
     }
 
@@ -165,6 +167,7 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> Projection<'a, T, D,
                             .release(&handle)
                             .map_err(ProjectionError::Driver)?;
                         self.active = None;
+                        self.released = Some(binding);
                         Ok(Step::Released)
                     }
                     Control::Install => unreachable!(),
@@ -182,6 +185,10 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> Projection<'a, T, D,
             return Err(LeaseReadinessError::Unavailable);
         }
         Ok(())
+    }
+
+    pub(super) fn released_binding(&self) -> Option<Binding> {
+        self.released
     }
 
     fn matches_offer(&self, binding: Binding) -> bool {
