@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: bash tools/toolchain/install-oracle-6-ci.sh
       - run: bash tools/toolchain/setup-oracle.sh
       - id: bootstrap
         run: cargo build --locked
@@ -44,6 +45,7 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libopus-dev libsdl2-compat-dev
+      - run: bash tools/toolchain/install-oracle-6-ci.sh
       - run: bash tools/toolchain/setup-oracle.sh
       - id: bootstrap
         run: cargo build --locked
@@ -65,12 +67,10 @@ jobs:
         run: |
           $bad = @(git ls-files --eol -- '*.sh' | Where-Object { $_ -notmatch '^i/lf\s+w/lf\s+' })
           if ($bad.Count) { $bad; throw 'Shell scripts must stay LF in the Windows checkout' }
+      - shell: bash
+        run: bash tools/toolchain/install-oracle-6-ci.sh
       - shell: pwsh
-        run: |
-          . .\tools\toolchain\setup-oracle.ps1
-          "RUSTUP_TOOLCHAIN=$env:RUSTUP_TOOLCHAIN" >> $env:GITHUB_ENV
-          Join-Path (rustc --print sysroot) bin >> $env:GITHUB_PATH
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: . .\tools\toolchain\setup-oracle.ps1
       - id: bootstrap
         run: cargo build --locked
       - run: cargo test --locked
@@ -90,6 +90,7 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libopus-dev qemu-system-x86 ovmf fdisk mtools
+      - run: bash tools/toolchain/install-oracle-6-ci.sh
       - run: bash tools/toolchain/setup-oracle.sh
       - id: bootstrap
         run: cargo build --locked

@@ -42,6 +42,10 @@ if ($env:MRML_ORACLE6_ROOT) {
     return
 }
 
+if ($env:GITHUB_ACTIONS -eq "true") {
+    throw "GitHub Actions requires a verified Oracle 6 installation prefix"
+}
+
 $ToolchainFile = Join-Path $RepoRoot "rust-toolchain.toml"
 $ToolchainText = Get-Content -Raw -LiteralPath $ToolchainFile
 

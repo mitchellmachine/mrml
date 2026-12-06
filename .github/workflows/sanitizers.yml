@@ -17,6 +17,14 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libopus-dev libsdl2-compat-dev
+      - run: bash tools/toolchain/install-oracle-6-ci.sh
       - run: bash tools/toolchain/setup-oracle.sh
+      - name: Require the Oracle 6 AddressSanitizer runtime
+        run: |
+          runtime="$MRML_ORACLE6_ROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib/librustc-nightly_rt.asan.a"
+          if [[ ! -f "$runtime" ]]; then
+            echo "::error::Verified Oracle 6 archive lacks its AddressSanitizer runtime"
+            exit 1
+          fi
       - run: cargo build --locked
       - run: ./target/debug/mrml test --all --target linux --sanitizer address --output structured --keep-going

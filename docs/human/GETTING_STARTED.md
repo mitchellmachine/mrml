@@ -50,8 +50,8 @@ $env:MRML_ORACLE6_ROOT = 'C:\path\to\oracle-6'
 The helpers verify the exact compiler commit and host and put the bundle on
 PATH. The Windows bundle includes LLVM-MinGW; no MSVC or Windows SDK is
 required. Do not leave `MRML_ORACLE6_ROOT` unset for standalone setup: that
-selects the separate Oracle 4 rustup fallback retained for hosted CI. Do
-not substitute an arbitrary installed nightly for either pin.
+selects the separate Oracle 4 rustup fallback for local comparisons. Hosted
+CI requires a verified Oracle 6 prefix.
 
 ## 4. Bootstrap the build tool
 
@@ -131,8 +131,8 @@ For the complete build model, read
   [rustc fork](https://github.com/mitchellmachine/rustc-cet), not MRML's own
   experimental compiler. Set `MRML_ORACLE6_ROOT` to the verified installation;
   the build tool and differential tests reject any other compiler identity.
-  Hosted CI retains the upstream Oracle 4 fallback in
-  [rust-toolchain.toml](../../rust-toolchain.toml). Record linked CET metadata,
+  Hosted CI verifies and installs Oracle 6. For local Oracle 4 comparison, use
+  the pin in [rust-toolchain.toml](../../rust-toolchain.toml). Record linked CET metadata,
   process activation, and guest boot as separate observations.
 - **OVMF security controls:** Use the [archived patched firmware fork](https://github.com/mitchellmachine/ovmf-secure)
   ([development prerelease](https://github.com/mitchellmachine/ovmf-secure/releases/tag/edk2-stable202608-q35-ecam-dev.1)) only as an opt-in,

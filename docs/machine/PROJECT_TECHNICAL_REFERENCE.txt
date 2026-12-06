@@ -336,8 +336,9 @@ tools/toolchain/setup-oracle.sh (Linux) or dot-sourcing
 tools/toolchain/setup-oracle.ps1 (Windows). Each helper checks the exact
 selected compiler commit and host and exports the appropriate PATH.
 
-An unset MRML_ORACLE6_ROOT selects the Oracle 4 upstream rustup fallback
-pinned by rust-toolchain.toml and docs/compiler/oracles/ORACLE-0004.md.
+Hosted CI verifies and installs Oracle 6 and requires MRML_ORACLE6_ROOT.
+Locally, an unset MRML_ORACLE6_ROOT selects the Oracle 4 comparison pinned
+by rust-toolchain.toml and docs/compiler/oracles/ORACLE-0004.md.
 The Wine helper remains a separate Oracle 4 toolchain-coverage path. It
 installs Windows rustup in the selected WINEPREFIX if needed and exports
 the DLL directory through WINEPATH. The helpers do not change rustup's
