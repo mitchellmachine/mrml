@@ -11,8 +11,7 @@ pub(super) fn valid_image(bytes: &[u8], size: usize, sha256: &str) -> bool {
     if bytes.len() != size {
         return false;
     }
-    let mut image = ImageStream::new(size, sha256);
-    bytes.chunks(MAX_CHUNK).all(|chunk| image.push(chunk)) && image.finish()
+    matches_digest(Sha256::digest(bytes), sha256)
 }
 
 pub(super) const MAX_CHUNK: usize = 16 * 1024;

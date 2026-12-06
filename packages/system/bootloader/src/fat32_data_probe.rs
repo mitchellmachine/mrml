@@ -41,7 +41,7 @@ enum Phase {
 
 pub(super) struct HostedFat32Data {
     filesystem: mrml_kernel::TaskId,
-    #[cfg(feature = "fat32-restart-probe")]
+    #[cfg(all(feature = "fat32-restart-probe", not(feature = "uefi-fat32-restart-probe")))]
     entry: u64,
     caller: mrml_kernel::TaskId,
     block: mrml_kernel::TaskId,
@@ -71,7 +71,7 @@ impl HostedFat32Data {
         block: mrml_kernel::TaskId,
     ) -> Option<Self> {
         let context = runtime.context(filesystem).ok()?;
-        #[cfg(feature = "fat32-restart-probe")]
+        #[cfg(all(feature = "fat32-restart-probe", not(feature = "uefi-fat32-restart-probe")))]
         let entry = context.instruction_pointer();
         let block_read = Capability::from_token(context.rbp);
         let block_transfer = Capability::from_token(context.rsi);
@@ -122,7 +122,7 @@ impl HostedFat32Data {
         }
         Some(Self {
             filesystem,
-            #[cfg(feature = "fat32-restart-probe")]
+            #[cfg(all(feature = "fat32-restart-probe", not(feature = "uefi-fat32-restart-probe")))]
             entry,
             caller,
             block,
@@ -498,7 +498,7 @@ impl HostedFat32Data {
         self.block
     }
 
-    #[cfg(feature = "fat32-restart-probe")]
+    #[cfg(all(feature = "fat32-restart-probe", not(feature = "uefi-fat32-restart-probe")))]
     pub(super) fn restore_entry(&self) -> u64 {
         self.entry
     }
