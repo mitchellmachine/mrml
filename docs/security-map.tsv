@@ -1,0 +1,130 @@
+# MRML Rust impact map. See SECURITY_MAP_USAGE.md for format and maintenance.
+basis	637a7276c0a080ee1888443e13fa037ff7c8c4c1
+folder	+	tools/security-map
+area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
+path	packages/libraries/uefi	Boot trust and recovery
+path	packages/system/bootloader	Boot trust and recovery
+path	packages/system/kernel/src/artifact.rs	Boot trust and recovery
+path	packages/system/kernel/src/boot.rs	Boot trust and recovery
+path	packages/system/kernel/src/boot_recovery.rs	Boot trust and recovery
+path	packages/system/kernel/src/boot_recovery_syscall.rs	Boot trust and recovery
+path	packages/system/kernel/src/boot_service.rs	Boot trust and recovery
+path	packages/system/kernel/src/build_receipt.rs	Boot trust and recovery
+path	packages/system/kernel/src/installed_recovery.rs	Boot trust and recovery
+path	packages/system/kernel/src/handoff.rs	Boot trust and recovery
+area	Kernel privilege and isolation	Critical	Privileged memory, devices, capability issuance, IPC and execution isolation
+path	packages/system/kernel	Kernel privilege and isolation
+path	packages/libraries/boot-frame	Kernel privilege and isolation
+area	Hypervisor and platform execution	Critical	Host and guest isolation, virtual device admission and protected execution
+path	packages/system/vmm	Hypervisor and platform execution
+path	packages/tools/vmm	Hypervisor and platform execution
+path	packages/experiments/mrml-vbs-enclave	Hypervisor and platform execution
+path	packages/experiments/mrml-vbs-host	Hypervisor and platform execution
+area	Signing and release authority	Critical	Owner signing keys, protected repository decisions, deployment and trusted boot images
+path	packages/tools/sign	Signing and release authority
+path	packages/services/certificate	Signing and release authority
+path	packages/services/deployment	Signing and release authority
+path	packages/services/git-authority	Signing and release authority
+path	packages/system/service-image	Signing and release authority
+path	packages/tools/git/src/protected_signer_main.rs	Signing and release authority
+path	packages/tools/git/src/protected_signer_unix.rs	Signing and release authority
+path	packages/tools/git/src/trust_policy.rs	Signing and release authority
+path	packages/tools/git/src/trust_policy_file.rs	Signing and release authority
+path	packages/tools/git/src/authority_generation_record.rs	Signing and release authority
+path	packages/tools/git/src/authority_candidate.rs	Signing and release authority
+path	packages/interfaces/org.mrml.interface.certificate.signing	Signing and release authority
+path	packages/interfaces/org.mrml.interface.security.detached-signing	Signing and release authority
+path	packages/interfaces/org.mrml.interface.security.ml-dsa-signing	Signing and release authority
+area	Cryptographic and identity primitives	High	Authentication, confidential data, signature and identity verification across trust boundaries
+path	packages/libraries/crypto	Cryptographic and identity primitives
+path	packages/libraries/tls	Cryptographic and identity primitives
+path	packages/libraries/openpgp	Cryptographic and identity primitives
+path	packages/libraries/ssh	Cryptographic and identity primitives
+path	packages/libraries/acme	Cryptographic and identity primitives
+path	packages/services/acme-worker	Cryptographic and identity primitives
+path	packages/interfaces/org.mrml.interface.certificate.challenge	Cryptographic and identity primitives
+path	packages/interfaces/org.mrml.interface.certificate.identity	Cryptographic and identity primitives
+path	packages/interfaces/org.mrml.interface.certificate.lifecycle	Cryptographic and identity primitives
+area	Runtime and host adapters	High	File and process capabilities, OS calls, runtime memory and service message boundaries
+path	packages/libraries/runtime	Runtime and host adapters
+path	packages/libraries/linux	Runtime and host adapters
+path	packages/libraries/windows	Runtime and host adapters
+path	packages/libraries/task-ipc	Runtime and host adapters
+path	packages/tools/host	Runtime and host adapters
+path	packages/tools/mrml	Runtime and host adapters
+area	Compiler and build integrity	High	Generated code and build inputs shared by trusted software
+path	packages/compiler/core	Compiler and build integrity
+path	packages/compiler/driver	Compiler and build integrity
+area	Network and repository inputs	High	Externally reachable parsing, repository objects, remote requests and session or routing policy
+path	packages/libraries/http	Network and repository inputs
+path	packages/libraries/network-lease	Network and repository inputs
+path	packages/services/network	Network and repository inputs
+path	packages/services/gitd	Network and repository inputs
+path	packages/tools/git	Network and repository inputs
+path	packages/services/tor-metadata	Network and repository inputs
+path	packages/apps/server	Network and repository inputs
+area	Storage and devices	High	Raw devices, persistent user data and shared storage ownership
+path	packages/libraries/storage-ahci	Storage and devices
+path	packages/libraries/storage-fat32	Storage and devices
+path	packages/libraries/storage-ide	Storage and devices
+path	packages/libraries/storage-nvme	Storage and devices
+path	packages/libraries/storage-usb	Storage and devices
+path	packages/services/storage	Storage and devices
+path	packages/services/fat32	Storage and devices
+path	packages/services/usb-storage	Storage and devices
+path	packages/services/hardware-supervisor	Storage and devices
+path	packages/interfaces/org.mrml.interface.storage.block-provider	Storage and devices
+path	packages/interfaces/org.mrml.interface.storage.filesystem	Storage and devices
+area	Session and user input	High	Trusted interaction, clipboard or keyboard boundaries, and local configuration authority
+path	packages/services/config	Session and user input
+path	packages/services/desktop	Session and user input
+path	packages/services/input-ps2-broker	Session and user input
+path	packages/services/input-ps2-keyboard	Session and user input
+path	packages/services/input-ps2-mouse	Session and user input
+path	packages/services/input-usb-keyboard	Session and user input
+path	packages/services/input-usb-mouse	Session and user input
+path	packages/services/input-usb-tablet	Session and user input
+path	packages/apps/isolation-probe	Session and user input
+area	Package and data parsing	Medium	Structured untrusted data parsed within the caller's authority
+path	packages/libraries/package-format	Package and data parsing
+path	packages/libraries/json	Package and data parsing
+path	packages/libraries/zstd	Package and data parsing
+path	packages/libraries/zim	Package and data parsing
+path	packages/libraries/wikipedia	Package and data parsing
+path	packages/libraries/av1	Package and data parsing
+path	packages/libraries/opus	Package and data parsing
+path	packages/interfaces/org.mrml.interface.compression.zstd	Package and data parsing
+area	Local model and accelerator execution	Medium	Model inputs, local inference and native GPU computation within application authority
+path	packages/libraries/agent	Local model and accelerator execution
+path	packages/libraries/model	Local model and accelerator execution
+path	packages/libraries/model-cpu	Local model and accelerator execution
+path	packages/libraries/tokenizer	Local model and accelerator execution
+path	packages/gpu/tensor	Local model and accelerator execution
+path	packages/apps/machine	Local model and accelerator execution
+path	packages/tools/trainer	Local model and accelerator execution
+area	Display and audio services	Medium	Display, rendering, accessibility and audio data crossing service interfaces
+path	packages/services/compositor	Display and audio services
+path	packages/services/audio-routing	Display and audio services
+path	packages/services/audio-usb	Display and audio services
+path	packages/services/graphics	Display and audio services
+path	packages/apps/graphics-client	Display and audio services
+path	packages/tools/graphics-projection	Display and audio services
+path	packages/interfaces/org.mrml.interface.graphics.compute	Display and audio services
+path	packages/interfaces/org.mrml.interface.graphics.render	Display and audio services
+path	packages/interfaces/org.mrml.interface.gui.surface	Display and audio services
+area	Local command and utility logic	Low	Local application control, presentation, and generic math or encoding helpers
+path	packages/apps/cli	Local command and utility logic
+path	packages/libraries/percent-encoding	Local command and utility logic
+path	packages/libraries/terminal-style	Local command and utility logic
+path	packages/libraries/math	Local command and utility logic
+path	packages/libraries/error	Local command and utility logic
+area	Test fixtures	Very Low	Standalone development testing, probes, benchmarks and samples outside live authority
+path	packages/tests	Test fixtures
+path	deploy/compose/tests	Test fixtures
+path	docs/compiler/probes	Test fixtures
+path	docs/gitd/operations	Test fixtures
+path	packages/apps/gui-probe	Test fixtures
+path	packages/apps/terminal-probe	Test fixtures
+path	packages/tools/zipformer-lab	Test fixtures
+area	Repository inventory tooling	Very Low	Read-only source inventory and arithmetic; report accuracy is the primary concern
+path	tools/security-map	Repository inventory tooling
