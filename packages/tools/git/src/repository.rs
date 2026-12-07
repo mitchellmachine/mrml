@@ -73,6 +73,7 @@ impl FetchPackLimits {
 
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PACK_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_FSCK_EXPANSION: usize = 512 * 1024 * 1024;
 const MAX_PACKED_REFS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WORKTREE_FILE: usize = 256 * 1024 * 1024;
 const MAX_WORKTREE_ENTRIES: usize = 1_000_000;
@@ -146,6 +147,7 @@ pub struct Repository {
     linked_admin: Option<Text>,
     object_format: ObjectFormat,
     pack_cache: RefCell<Vector<PackObject>>,
+    fsck_remaining: core::cell::Cell<Option<usize>>,
     #[cfg(target_os = "linux")]
     retained_git: Option<RetainedGitDirectory>,
 }
@@ -352,6 +354,10 @@ impl Repository {
 
     fn discover_layout(start: &str, _allow_linked_status: bool) -> Result<Self, RepositoryError> {
         let resolved = canonical_path(start)?;
+        #[cfg(windows)]
+        if _allow_linked_status {
+            require_local_worktree_path(&resolved)?;
+        }
         let directory = if path_is_directory(&resolved) {
             resolved
         } else {
@@ -366,6 +372,10 @@ impl Repository {
         mut current: Text,
         _allow_linked_status: bool,
     ) -> Result<Self, RepositoryError> {
+        #[cfg(windows)]
+        if _allow_linked_status {
+            require_local_worktree_path(&current)?;
+        }
         loop {
             let marker = join_path(&current, ".git");
             if path_is_directory(&marker) {
@@ -376,6 +386,7 @@ impl Repository {
                     linked_admin: None,
                     object_format,
                     pack_cache: RefCell::new(Vector::new()),
+            fsck_remaining: core::cell::Cell::new(None),
                     #[cfg(target_os = "linux")]
                     retained_git: None,
                 });
@@ -392,6 +403,7 @@ impl Repository {
                         #[cfg(target_os = "linux")]
                         retained_git: None,
                         pack_cache: RefCell::new(Vector::new()),
+            fsck_remaining: core::cell::Cell::new(None),
                     });
                 }
                 return Err(RepositoryError::UnsupportedLayout);
@@ -444,6 +456,7 @@ impl Repository {
             linked_admin: None,
             object_format,
             pack_cache: RefCell::new(Vector::new()),
+            fsck_remaining: core::cell::Cell::new(None),
             #[cfg(target_os = "linux")]
             retained_git: None,
         })
@@ -513,6 +526,7 @@ impl Repository {
             linked_admin: None,
             object_format,
             pack_cache: RefCell::new(Vector::new()),
+            fsck_remaining: core::cell::Cell::new(None),
             retained_git: Some(RetainedGitDirectory {
                 capability: Shared::new(git),
                 device: metadata.device,
@@ -612,6 +626,8 @@ impl Repository {
     /// Reports the root of the selected ordinary checkout.
     pub fn worktree_root_at(start: &str) -> Result<Text, RepositoryError> {
         let directory = canonical_path(start)?;
+        #[cfg(windows)]
+        require_local_worktree_path(&directory)?;
         if !path_is_directory(&directory) {
             return Err(RepositoryError::NotRepository);
         }
@@ -861,9 +877,8 @@ impl Repository {
         );
         if path_is_file(&path) {
             let encoded = read_file_bounded(&path, MAX_WORKTREE_FILE)?;
-            let object = decode_loose_object(&encoded)?;
-            let (computed, _) =
-                encode_loose_object_with_format(self.object_format, object.kind, &object.contents);
+            let object = self.decode_graph_object(&encoded)?;
+            let computed = crate::pack::hash_object(self.object_format, object.kind, &object.contents);
             if computed != id {
                 return Err(RepositoryError::InvalidHead);
             }
@@ -888,7 +903,7 @@ impl Repository {
                     }
                     let bytes =
                         read_file_bounded(&join_path(&pack_root, &entry.name), MAX_PACK_BYTES)?;
-                    let objects = parse_pack_with_format(&bytes, self.object_format)?;
+                    let objects = self.parse_graph_pack(&bytes)?;
                     let found = objects.iter().find(|object| object.id == id).cloned();
                     let mut cache = self.pack_cache.borrow_mut();
                     cache.extend(objects);
@@ -903,6 +918,25 @@ impl Repository {
             }
         }
         Err(RepositoryError::ReferenceMissing)
+    }
+
+    fn decode_graph_object(&self, bytes: &[u8]) -> Result<Object, RepositoryError> {
+        let Some(remaining) = self.fsck_remaining.get() else {
+            return Ok(decode_loose_object(bytes)?);
+        };
+        let (object, expanded) = crate::object::decode_loose_object_bounded(bytes, remaining)?;
+        self.fsck_remaining.set(Some(remaining - expanded));
+        Ok(object)
+    }
+
+    fn parse_graph_pack(&self, bytes: &[u8]) -> Result<Vector<PackObject>, RepositoryError> {
+        let Some(mut remaining) = self.fsck_remaining.get() else {
+            return Ok(parse_pack_with_format(bytes, self.object_format)?);
+        };
+        let (objects, _) =
+            crate::pack::parse_pack_with_index_bounded(bytes, self.object_format, &mut remaining)?;
+        self.fsck_remaining.set(Some(remaining));
+        Ok(objects)
     }
 
     fn cached_object(&self, id: ObjectId) -> Option<Object> {
@@ -992,7 +1026,9 @@ impl Repository {
         {
             return Err(RepositoryError::FileTooLarge);
         }
-        create_dir_all(scratch_directory)?;
+        mrml_runtime::create_new_directory(scratch_directory)?;
+        let mut scratch_bytes = limits.max_expanded_bytes;
+        let result = (|| {
         let validated = crate::pack_file::validate_pack_file_with_bases(
             pack_path,
             self.object_format,
@@ -1002,7 +1038,7 @@ impl Repository {
             limits.max_individual_bytes,
             limits.max_work_units,
             &mut |id, kind, contents| {
-                crate::arrival_pack::write_scratch_object(scratch_directory, id, kind, contents)
+                crate::arrival_pack::write_scratch_object(scratch_directory, id, kind, contents, &mut scratch_bytes)
                     .map_err(|_| PackError::TooLarge)
             },
             |id, limit| {
@@ -1054,6 +1090,15 @@ impl Repository {
             installed.push(id);
         }
         Ok(installed)
+        })();
+        let cleanup = mrml_runtime::remove_dir_all(scratch_directory);
+        match result {
+            Ok(installed) => {
+                cleanup?;
+                Ok(installed)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn install_parsed_pack(
@@ -1270,15 +1315,24 @@ impl Repository {
         Ok(())
     }
 
-
     pub fn verify_named_pack(&self, checksum: ObjectId) -> Result<usize, RepositoryError> {
+        let mut remaining = MAX_FSCK_EXPANSION;
+        self.verify_named_pack_bounded(checksum, &mut remaining)
+    }
+
+    fn verify_named_pack_bounded(
+        &self,
+        checksum: ObjectId,
+        remaining: &mut usize,
+    ) -> Result<usize, RepositoryError> {
         let stem = mrml_runtime::mrml_format!("objects/pack/pack-{}", checksum.to_hex());
         let open = |suffix: &str| -> Result<Vector<u8>, RepositoryError> {
             let path = join_path(&self.git_dir, &mrml_runtime::mrml_format!("{stem}.{suffix}"));
             Ok(read_open_file_bounded(File::open_regular(&path)?, 64 * 1024 * 1024)?)
         };
         let pack = open("pack")?;
-        let (objects, entries) = crate::parse_pack_with_index(&pack, self.object_format)?;
+        let (objects, entries) =
+            crate::pack::parse_pack_with_index_bounded(&pack, self.object_format, remaining)?;
         if !pack.ends_with(checksum.as_bytes()) { return Err(RepositoryError::InvalidReference); }
         let expected = crate::build_pack_index_v2(self.object_format, &entries, checksum)
             .map_err(|_| RepositoryError::InvalidReference)?;
@@ -1386,15 +1440,29 @@ impl Repository {
         Ok((loose, packs))
     }
 
-    pub fn check_object_storage(&self, include_packs: bool) -> Result<(usize,usize), RepositoryError> {
+    pub fn check_object_storage(
+        &self,
+        include_packs: bool,
+    ) -> Result<(usize, usize), RepositoryError> {
         let names = self.storage_names(include_packs)?;
         let root = join_path(&self.git_dir, "objects");
+        let mut remaining = self.fsck_remaining.get().unwrap_or(MAX_FSCK_EXPANSION);
         for id in &names.0 {
             let hex = id.to_hex();
             let path = join_path(&join_path(&root,&hex[..2]),&hex[2..]);
-            decode_retained_object(File::open_regular(&path)?, *id, self.object_format)?;
+            let encoded = read_open_file_bounded(File::open_regular(&path)?, MAX_WORKTREE_FILE)?;
+            let (object, expanded) = crate::object::decode_loose_object_bounded(&encoded, remaining)?;
+            remaining -= expanded;
+            if crate::pack::hash_object(self.object_format, object.kind, &object.contents) != *id {
+                return Err(RepositoryError::InvalidHead);
+            }
         }
-        for id in &names.1 { self.verify_named_pack(*id)?; }
+        for id in &names.1 {
+            self.verify_named_pack_bounded(*id, &mut remaining)?;
+        }
+        if self.fsck_remaining.get().is_some() {
+            self.fsck_remaining.set(Some(remaining));
+        }
         if self.storage_names(include_packs)? != names { return Err(RepositoryError::CheckpointChanged); }
         Ok((names.0.len(),names.1.len()))
     }
@@ -1405,8 +1473,12 @@ impl Repository {
 
     /// Walk physical refs and HEAD. Packed rows shadowed by loose refs are
     /// outside the active graph, just as in Git's files ref backend.
-    pub fn check_ref_graph_at(start: &str, selected_worktree: bool) -> Result<usize, RepositoryError> {
+    pub fn check_ref_graph_at(
+        start: &str,
+        selected_worktree: bool,
+    ) -> Result<usize, RepositoryError> {
         let repo = Self::discover_layout(start, true)?;
+        repo.fsck_remaining.set(Some(MAX_FSCK_EXPANSION));
         repo.check_object_storage(true)?;
         repo.check_ref_graph(selected_worktree)
     }
@@ -4771,6 +4843,20 @@ fn linked_status_directories(marker: &str) -> Result<(Text, Text), RepositoryErr
 }
 
 #[cfg(windows)]
+fn require_local_worktree_path(path: &str) -> Result<(), RepositoryError> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'/' | b'\\')
+        || !mrml_runtime::is_local_fixed_drive(bytes[0])
+    {
+        return Err(RepositoryError::UnsupportedLayout);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn linked_status_directories(marker: &str) -> Result<(Text, Text), RepositoryError> {
     fn line(path: &str) -> Result<Text, RepositoryError> {
         let data = read_open_file_bounded(File::open_regular(path)?, 32_768)?;
@@ -4786,16 +4872,16 @@ fn linked_status_directories(marker: &str) -> Result<(Text, Text), RepositoryErr
     // Accept only ordinary local drive paths recorded by Git. Walk from the
     // drive so junctions and directory symlinks are rejected at every level.
     fn directory(path: &str) -> Result<Text, RepositoryError> {
+        require_local_worktree_path(path)?;
         let path = Text::from(path).replace("\\", "/");
-        let bytes = path.as_bytes();
-        if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":/" {
+        let parts = &path[3..];
+        if parts.split('/').any(|part| {
+            part.is_empty() || part.ends_with(['.', ' ']) || part.contains([':', '*', '?'])
+        }) {
             return Err(RepositoryError::UnsupportedLayout);
         }
         let mut current = Text::from(&path[..3]);
-        for part in path[3..].split('/') {
-            if part.is_empty() || part.ends_with(['.', ' ']) || part.contains([':', '*', '?']) {
-                return Err(RepositoryError::UnsupportedLayout);
-            }
+        for part in parts.split('/') {
             let entries = read_directory(&current)?;
             if !entries.iter().any(|e| e.name == part && e.is_directory && !e.is_symlink) {
                 return Err(RepositoryError::UnsupportedLayout);
@@ -4805,6 +4891,7 @@ fn linked_status_directories(marker: &str) -> Result<(Text, Text), RepositoryErr
         canonical_path(&current).map_err(Into::into)
     }
 
+    require_local_worktree_path(marker)?;
     let pointer = line(marker)?;
     let admin = directory(pointer.strip_prefix("gitdir: ").ok_or(RepositoryError::UnsupportedLayout)?)?;
     let registry = parent_path(&admin).ok_or(RepositoryError::UnsupportedLayout)?;
@@ -5764,6 +5851,7 @@ mod tests {
             )
             .unwrap();
         assert!(installed.contains(&commit));
+        assert!(!path_exists(&scratch));
         assert_eq!(
             destination.read_commit(commit).unwrap().message,
             "streamed\n"
@@ -5794,6 +5882,7 @@ mod tests {
 
         remove_dir_all(&source_path).unwrap();
         remove_dir_all(&destination_path).unwrap();
+        assert!(!path_exists(&rejected_scratch));
         remove_dir_all(&rejected_path).unwrap();
     }
 

@@ -563,6 +563,7 @@ unsafe extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn FlushFileBuffers(handle: *mut c_void) -> i32;
     fn GetFileType(handle: *mut c_void) -> u32;
+    fn GetDriveTypeW(root_path: *const u16) -> u32;
     fn GetFileInformationByHandle(
         handle: *mut c_void,
         information: *mut ByHandleFileInformation,
@@ -2803,4 +2804,15 @@ mod receive_tests {
         assert_eq!(&byte, b"x");
         assert_eq!(reader.read_classified(&mut byte), Ok(0));
     }
+}
+
+/// Classify a drive letter without opening a path on that drive.
+#[cfg(windows)]
+pub fn is_local_fixed_drive(letter: u8) -> bool {
+    if !letter.is_ascii_alphabetic() {
+        return false;
+    }
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: root is a live NUL-terminated drive root for this call.
+    (unsafe { GetDriveTypeW(root.as_ptr()) }) == 3
 }

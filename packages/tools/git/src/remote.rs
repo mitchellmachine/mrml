@@ -597,13 +597,16 @@ pub fn fetch_mirror_objects(repo: &Repository, remote: &HttpsRemote, branch: &st
         &mrml_runtime::mrml_format!("mrml-fetch-dual-{}.pack", mrml_runtime::process_id()),
     );
     let scratch = mrml_runtime::mrml_format!("{pack}.objects");
-    let limits = FetchPackLimits::production(MAX_WIRE as u64).map_err(|_| FetchError::TooLarge)?;
+    let mut limits =
+        FetchPackLimits::production(MAX_WIRE as u64).map_err(|_| FetchError::TooLarge)?;
+    limits.max_expanded_bytes = limits.max_expanded_bytes.min(512 * 1024 * 1024);
     remote
         .fetch_pack_to_file_authenticated(&tips, &[], &pack, limits.max_pack_bytes, provider)
         .map_err(FetchError::Https)?;
     let result = repo.import_pack_file_validated_commit_tips(&pack, &scratch, &tips, limits);
-    let _ = mrml_runtime::remove_file(&pack);
+    let cleanup = mrml_runtime::remove_file(&pack);
     result.map_err(|_| FetchError::Pack)?;
+    cleanup.map_err(|_| FetchError::Pack)?;
     Ok(tips)
 }
 pub fn push_https_authenticated(

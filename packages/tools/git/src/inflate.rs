@@ -135,20 +135,36 @@ impl Huff {
     }
 }
 
+#[cfg(test)]
 pub fn inflate_zlib(source: &[u8]) -> Result<Vector<u8>, InflateError> {
-    let (output, consumed) = inflate_zlib_prefix(source)?;
+    inflate_zlib_bounded(source, 512 * 1024 * 1024)
+}
+
+pub(crate) fn inflate_zlib_bounded(
+    source: &[u8],
+    max_output: usize,
+) -> Result<Vector<u8>, InflateError> {
+    let (output, consumed) = inflate_zlib_prefix_bounded(source, max_output)?;
     if consumed != source.len() {
         return Err(InflateError::Header);
     }
     Ok(output)
 }
 
+#[cfg(test)]
 pub(crate) fn inflate_zlib_prefix(source: &[u8]) -> Result<(Vector<u8>, usize), InflateError> {
+    inflate_zlib_prefix_bounded(source, 512 * 1024 * 1024)
+}
+
+pub(crate) fn inflate_zlib_prefix_bounded(
+    source: &[u8],
+    max_output: usize,
+) -> Result<(Vector<u8>, usize), InflateError> {
     let mut reader = SliceReader {
         source,
         position: 0,
     };
-    let output = inflate_zlib_reader(&mut reader, 512 * 1024 * 1024)?;
+    let output = inflate_zlib_reader(&mut reader, max_output)?;
     Ok((output, reader.consumed()))
 }
 

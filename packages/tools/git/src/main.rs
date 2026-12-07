@@ -2061,8 +2061,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let diffs = repo
                 .diff(staged, paths)
                 .map_err(|error| anyhow!("{}", error))?;
+            let mut remaining = mrml_git::MAX_DIFF_OUTPUT;
             for diff in diffs {
-                println!("{}", diff.unified());
+                let limit = remaining.checked_sub(1).ok_or_else(|| anyhow!("diff output limit exceeded"))?;
+                let output = diff.unified(limit).ok_or_else(|| anyhow!("diff output limit exceeded"))?;
+                remaining = limit - output.len();
+                println!("{}", output);
             }
             Ok(())
         }
@@ -2071,8 +2075,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let diffs = native_repository(repository)?
                 .diff_revision(&tail[0], &tail[1..])
                 .map_err(|error| anyhow!("{}", error))?;
+            let mut remaining = mrml_git::MAX_DIFF_OUTPUT;
             for diff in diffs {
-                println!("{}", diff.unified());
+                let limit = remaining.checked_sub(1).ok_or_else(|| anyhow!("diff output limit exceeded"))?;
+                let output = diff.unified(limit).ok_or_else(|| anyhow!("diff output limit exceeded"))?;
+                remaining = limit - output.len();
+                println!("{}", output);
             }
             Ok(())
         }

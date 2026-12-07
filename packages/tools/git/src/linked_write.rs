@@ -57,6 +57,7 @@ pub(super) fn ordinary_name(name: &str) -> bool {
 }
 
 pub(super) fn pin(path: &str, handles: &mut Vector<File>) -> Result<(), RepositoryError> {
+    require_local_worktree_path(path)?;
     let absolute = Text::from(path).replace("\\", "/");
     if absolute.len() < 3
         || !absolute.as_bytes()[0].is_ascii_alphabetic()
@@ -76,11 +77,25 @@ pub(super) fn pin(path: &str, handles: &mut Vector<File>) -> Result<(), Reposito
     Ok(())
 }
 
+fn require_linked_write_ownership() -> Result<(), RepositoryError> {
+    // Directory pins prevent replacement, but do not establish ownership.
+    // Keep linked writes unavailable until every retained directory can be
+    // checked against the effective Windows security token.
+    Err(RepositoryError::UnsupportedLayout)
+}
+
+#[cfg(test)]
+#[test]
+fn directory_pins_do_not_authorize_linked_mutation() {
+    assert_eq!(require_linked_write_ownership(), Err(RepositoryError::UnsupportedLayout));
+}
+
 pub(super) fn store_object(
     directory: &str,
     path: &str,
     encoded: &[u8],
 ) -> Result<(), RepositoryError> {
+    require_linked_write_ownership()?;
     let mut pins = Vector::new();
     pin(
         parent_path(directory).ok_or(RepositoryError::UnsupportedLayout)?,
@@ -102,6 +117,7 @@ struct Linked {
 }
 impl Linked {
     fn open(repo: Repository) -> Result<Self, RepositoryError> {
+        require_linked_write_ownership()?;
         let admin = repo
             .linked_admin
             .as_deref()
