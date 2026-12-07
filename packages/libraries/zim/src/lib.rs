@@ -467,7 +467,8 @@ fn decode_zstd<T: ZstdTransport>(transport: &mut T, compressed: &[u8]) -> Result
                 if required <= output_capacity || required > MAX_OUTPUT {
                     return Err(Error::Decompression);
                 }
-                output_capacity = required;
+                // A streaming frame can report only the first unmet bound.
+                output_capacity = required.max(output_capacity.saturating_mul(2).min(MAX_OUTPUT));
             }
             Err((DecompressError::InvalidFrame, _)) => return Err(Error::Decompression),
         }
@@ -651,6 +652,41 @@ fn validate_layout(header: &Header, length: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_output_retries_grow_beyond_the_first_unmet_bound() {
+        use mrml_interface_zstd_v3::{
+            DECOMPRESS_REQUEST_BYTES, DECOMPRESS_RESPONSE_BYTES, ProtocolError,
+            decode_decompress_request, encode_decompress_response, encode_output_too_small,
+        };
+
+        struct StreamingOutput([u64; 2], usize);
+
+        impl ZstdTransport for StreamingOutput {
+            fn call(
+                &mut self,
+                request: &[u8; DECOMPRESS_REQUEST_BYTES],
+                memory: &mut [u8],
+            ) -> core::result::Result<[u8; DECOMPRESS_RESPONSE_BYTES], ProtocolError> {
+                let request = decode_decompress_request(request, memory.len() as u64)?;
+                let capacity = request.output.length();
+                self.0[self.1] = capacity;
+                self.1 += 1;
+                if self.1 == 1 {
+                    return Ok(encode_output_too_small(capacity + 1));
+                }
+                let offset = request.output.offset() as usize;
+                memory[offset..offset + 4097].fill(b'x');
+                Ok(encode_decompress_response(Ok(4097)))
+            }
+        }
+
+        let mut transport = StreamingOutput([0; 2], 0);
+        let decoded = decode_zstd(&mut transport, b"sample").unwrap();
+        assert_eq!(decoded.len(), 4097);
+        assert!(decoded.iter().all(|&byte| byte == b'x'));
+        assert_eq!(transport.0, [4096, 8192]);
+    }
 
     fn archive_path(label: &str) -> Text {
         mrml_runtime::join_path(
