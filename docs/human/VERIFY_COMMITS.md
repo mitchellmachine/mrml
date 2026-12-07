@@ -16,6 +16,40 @@ fingerprint through an independent channel you trust before relying on it. A key
 checked into the same repository is convenient, but is not independent proof of
 who controls it.
 
+## Key transition proof
+
+MRML is preparing to move Git signing from the existing Ed25519 key to
+ECDSA P-521. The [new public key](../keys/mrml-ssh-p521.pub) has fingerprint
+`SHA256:2spVCTXylVhOadhpWJegVGw3JI3m+kA1dF2BLi0XU8g`. The
+[detached transition proof](../keys/mrml-ssh-p521.pub.sig) is an OpenSSH
+signature from the previous Ed25519 key over the exact bytes of that public
+key. It authenticates the replacement key, not the rewritten history.
+
+From the repository root in Git Bash or another POSIX shell, verify the
+transition with the independently trusted Ed25519 fingerprint above:
+
+```sh
+(
+    set -eu
+    prior=docs/keys/mrml-ssh-allowed-signers
+    next=docs/keys/mrml-ssh-p521.pub
+    test "$(wc -l <"$prior" | tr -d '[:space:]')" = 1
+    test "$(ssh-keygen -E sha256 -lf "$prior" | awk '{print $2}')" = \
+        'SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc'
+    ssh-keygen -Y verify -f "$prior" \
+        -I '361605294+mitchellmachine@users.noreply.github.com' \
+        -n mrml-git-key-transition-v1 -s "$next.sig" <"$next"
+    test "$(ssh-keygen -E sha256 -lf "$next" | awk '{print $2}')" = \
+        'SHA256:2spVCTXylVhOadhpWJegVGw3JI3m+kA1dF2BLi0XU8g'
+)
+```
+
+This proof is published before the planned P-521 re-signing to strengthen
+the repository's signing trust. The history audit below is for the existing
+Ed25519 history, including the transition commit. Re-signing changes commit
+IDs. MRML plans to re-sign the history again when MRML Git can sign and
+verify it end to end with ML-DSA-87. P-521 is not post-quantum.
+
 ## Verify the published history
 
 Use Git 2.34 or newer and OpenSSH with SSH signature verification support. Run
@@ -81,7 +115,7 @@ The SSH audit above checks authenticity of reachable GitHub commits. A valid his
 
 ## Object formats and migration
 
-Public MRML history remains SHA-1. The GitHub-compatible Ed25519 commit signature,
+Public MRML history remains SHA-1. The GitHub-compatible SSH commit signature,
 experimental detached post-quantum proof, and Git object format are separate.
 An offline SHA-256 migration must produce a distinct repository and verify the
 mapping from original objects to new objects. Original signatures cover the
@@ -91,7 +125,7 @@ a complete production migration or both signatures.
 
 ## Older history and MRML's in-tree verifier
 
-The GitHub migration rewrote and re-signed the published history, changing
+An earlier GitHub migration rewrote and re-signed the published history, changing
 commit IDs. Older checkouts may contain different commit IDs and OpenPGP
 signatures. The checked-in OpenPGP key and MRML's in-tree OpenPGP verifier are
 separate from this SSH audit; they do not verify the new GitHub history.
