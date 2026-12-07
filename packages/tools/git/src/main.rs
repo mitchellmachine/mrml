@@ -597,7 +597,7 @@ fn help() {
         "[-C PATH] signing configure-openpgp <seed> [public-key [primary-fingerprint [sha256|sha384|sha512]]]",
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
-        "[-C PATH] tag [name]",
+        "[-C PATH] tag [name] | tag --list [pattern...]",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
     ] {
@@ -625,6 +625,32 @@ fn join_words(words: &[Text]) -> Text {
         output.push_str(word);
     }
     output
+}
+
+fn tag_pattern_matches(pattern: &[u8], name: &[u8]) -> bool {
+    let (mut token, mut byte) = (0, 0);
+    let mut star = None;
+    while byte < name.len() {
+        match pattern.get(token) {
+            Some(b'*') => {
+                token += 1;
+                star = Some((token, byte));
+            }
+            Some(&value) if value == b'?' || value == name[byte] => {
+                token += 1;
+                byte += 1;
+            }
+            _ => {
+                let Some((after_star, previous_end)) = star else {
+                    return false;
+                };
+                byte = previous_end + 1;
+                token = after_star;
+                star = Some((after_star, byte));
+            }
+        }
+    }
+    pattern[token..].iter().all(|&value| value == b'*')
 }
 
 fn checked_positionals(values: &[Text]) -> Result<&[Text]> {
@@ -2879,12 +2905,20 @@ fn dispatch(cli: &Cli) -> Result<()> {
             println!("valid {} signature for tag {}", format, tail[0]);
             Ok(())
         }
-        "tag" if tail.is_empty() => {
+        "tag" if tail.is_empty() || tail.first().is_some_and(|arg| matches!(arg.as_str(), "-l" | "--list")) => {
+            let names = checked_positionals(tail.get(1..).unwrap_or_default())?;
+            if names.len() > 64 || names.iter().any(|name| {
+                name.is_empty() || name.len() > 256 || name.bytes().any(|byte| matches!(byte, b'[' | b'\\'))
+            }) {
+                return Err(anyhow!("tag --list supports up to 64 patterns of 256 bytes with * and ?"));
+            }
             for (name, _) in native_repository(repository)?
                 .tags()
                 .map_err(|error| anyhow!("{}", error))?
             {
-                println!("{}", name);
+                if names.is_empty() || names.iter().any(|pattern| tag_pattern_matches(pattern.as_bytes(), name.as_bytes())) {
+                    println!("{}", name);
+                }
             }
             Ok(())
         }
