@@ -414,7 +414,7 @@ fn device_command(args: &[String]) -> io::Result<()> {
             preview(std::slice::from_ref(&disk));
             Ok(())
         }
-        [mode, file] if mode == "burn" => burn(Path::new(file), false),
+        [mode, file] if mode == "burn" => burn(Path::new(file)),
         [mode, options @ ..] if mode == "autoburn" => {
             let (source, erase) = autoburn_options(options)?;
             autoburn(source, erase)
@@ -422,16 +422,6 @@ fn device_command(args: &[String]) -> io::Result<()> {
         #[cfg(windows)]
         [mode, path, token, digest, flag] if mode == "--elevated-autoburn" => {
             elevated_autoburn(Path::new(path), token, digest, flag)
-        }
-        [mode, file, marker]
-            if cfg!(windows) && mode == "burn" && marker == "--elevated-console" =>
-        {
-            let result = burn(Path::new(file), true);
-            if let Err(error) = &result {
-                eprintln!("mrml usb: {error}");
-            }
-            let _ = answer("Press Enter to close this window.");
-            result
         }
         _ => Err(io::Error::other(USAGE)),
     }
@@ -527,19 +517,25 @@ fn sha3(bytes: &[u8]) -> String {
 }
 
 #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
-fn burn(path: &Path, child: bool) -> io::Result<()> {
+fn require_manual_burn_privilege(privileged: bool) -> io::Result<()> {
+    if !privileged {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            host::MANUAL_BURN_PRIVILEGE,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+fn burn(path: &Path) -> io::Result<()> {
+    require_manual_burn_privilege(host::privileged())?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("burning requires an interactive terminal"));
     }
     let path = path.canonicalize()?;
     let image = usb_image::read_regular(&path, BYTES)?;
     usb_image::check_image(&image)?;
-    if !host::privileged() {
-        if child {
-            return Err(io::Error::other("the new console is not elevated"));
-        }
-        return host::elevate(&path);
-    }
     let digest = sha3(&image);
     println!("Image SHA3-512: {digest}");
     let available = host::disks(false)?;
@@ -1086,6 +1082,16 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::io::Cursor;
+
+    #[test]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    fn manual_burn_requires_existing_privilege() {
+        assert_eq!(
+            require_manual_burn_privilege(false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(require_manual_burn_privilege(true).is_ok());
+    }
 
     #[test]
     fn verified_transfer_detects_corruption() {

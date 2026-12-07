@@ -68,14 +68,6 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn IsUserAnAdmin() -> i32;
     fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
-    fn ShellExecuteW(
-        window: *mut c_void,
-        verb: *const u16,
-        file: *const u16,
-        args: *const u16,
-        cwd: *const u16,
-        show: i32,
-    ) -> isize;
 }
 
 #[repr(C)]
@@ -162,32 +154,8 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
-pub(super) fn elevate(image: &Path) -> io::Result<()> {
-    let exe = wide(std::env::current_exe()?.as_os_str());
-    let cwd = wide(std::env::current_dir()?.as_os_str());
-    let verb = wide("runas".as_ref());
-    let path = image
-        .to_str()
-        .filter(|s| !s.contains('"') && !s.ends_with('\\'))
-        .ok_or_else(|| io::Error::other("invalid image path"))?;
-    let args = wide(format!("usb burn \"{path}\" --elevated-console").as_ref());
-    // SAFETY: all inputs are live, NUL-terminated UTF-16. UAC prompts before launch.
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            exe.as_ptr(),
-            args.as_ptr(),
-            cwd.as_ptr(),
-            1,
-        )
-    };
-    if result <= 32 {
-        return Err(io::Error::other("Windows elevation failed or was canceled"));
-    }
-    println!("Continue in the Administrator USB writer window.");
-    Ok(())
-}
+pub(super) const MANUAL_BURN_PRIVILEGE: &str =
+    "manual USB burning requires an owner-trusted MRML installation in an Administrator terminal";
 
 fn system_disk_numbers() -> io::Result<Vec<u32>> {
     let mut directory = [0u16; 1024];

@@ -185,14 +185,6 @@ path = "packages/tools/mrml/src/qemu_boot.rs"
 reason = "invoke sfdisk with a fixed partition description through the bounded media action"
 
 [[build_input]]
-fingerprint = "fnv1a64:cac2fc2cfe686ffd"
-id = "external-command.usb-sudo"
-kind = "external-command"
-line = 40
-path = "packages/tools/mrml/src/usb_linux.rs"
-reason = "Request native Linux authorization through an absolute system sudo path; only the same MRML executable can perform the approved write."
-
-[[build_input]]
 fingerprint = "fnv1a64:92c691f240b00f44"
 id = "external-command.usb-diagnostic-signer"
 kind = "external-command"
