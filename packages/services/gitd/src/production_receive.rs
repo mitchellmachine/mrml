@@ -137,7 +137,7 @@ impl ProductionReceiveRepository {
         &self,
         view: &mut mrml_git::FilesystemRepositoryView,
         authority: Option<&mut (dyn ProtectedReceiveAuthority + Send)>,
-        request: SmartGitRequest,
+        mut request: SmartGitRequest,
         input: &mut dyn BoundedRead,
         output: &mut dyn BoundedWrite,
         budget: WorkBudget,
@@ -145,6 +145,10 @@ impl ProductionReceiveRepository {
         if request.operation != SmartGitOperation::ReceivePack {
             return Err(BackendError::Unsupported);
         }
+        let publication = request
+            .receive_publication
+            .take()
+            .ok_or(BackendError::Private)?;
         let mut store = LinuxDurableReceiveStore::open_with_capabilities(
             self.journals
                 .try_clone()
@@ -160,6 +164,12 @@ impl ProductionReceiveRepository {
             self.max_body_bytes,
         )
         .map_err(|_| BackendError::Storage)?;
+        let repository = request.repository.clone();
+        store.require_publication_authorization(move |publish| {
+            publication
+                .publish(&repository, publish)
+                .map_err(|_| mrml_git::DurableFailure::PublicationDenied)?
+        });
         let mut transaction = [0u8; 16];
         mrml_runtime::fill_random(&mut transaction).map_err(|_| BackendError::Storage)?;
         let mut quarantine_limits = QuarantineLimits::default();

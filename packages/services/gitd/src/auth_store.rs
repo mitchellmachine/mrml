@@ -126,8 +126,27 @@ impl RetainedAuthenticationStore {
         authentication_material(authority, &bytes, catalog)
     }
 
-    fn read_snapshot(&self) -> Result<Vec<u8>, AuthenticationStoreError> {
-        let mut file = self
+    /// Serialize ref publication against durable token administration. The
+    /// marker only confirms the generation of the already-authenticated grant.
+    pub fn with_current_generation(
+        &self,
+        generation: u64,
+        publish: &mut dyn FnMut(),
+    ) -> Result<(), AuthenticationStoreError> {
+        let _lock = lock_token_administration(&self.directory, self.gitd_uid)?;
+        let (mut file, _) = self.open_snapshot()?;
+        let mut marker = [0; 16];
+        file.read_exact(&mut marker)
+            .map_err(|_| AuthenticationStoreError::Read)?;
+        if TokenAuthority::snapshot_generation_marker(&marker) != Ok(generation) {
+            return Err(AuthenticationStoreError::Rollback);
+        }
+        publish();
+        Ok(())
+    }
+
+    fn open_snapshot(&self) -> Result<(mrml_runtime::File, usize), AuthenticationStoreError> {
+        let file = self
             .directory
             .open_regular(self.token_name.as_str())
             .map_err(|_| AuthenticationStoreError::Open)?;
@@ -144,6 +163,11 @@ impl RetainedAuthenticationStore {
             return Err(AuthenticationStoreError::Permissions);
         }
         let length = usize::try_from(file_length).map_err(|_| AuthenticationStoreError::Size)?;
+        Ok((file, length))
+    }
+
+    fn read_snapshot(&self) -> Result<Vec<u8>, AuthenticationStoreError> {
+        let (mut file, length) = self.open_snapshot()?;
         let mut bytes = vec![0u8; length];
         file.read_exact(&mut bytes)
             .map_err(|_| AuthenticationStoreError::Read)?;
@@ -279,7 +303,7 @@ pub fn issue_access_token(
     label: &str,
 ) -> Result<OneTimeAccessToken, AuthenticationStoreError> {
     let location = TokenStoreLocation::open(path, gitd_uid)?;
-    let _lock = lock_token_administration(&location, gitd_uid)?;
+    let _lock = lock_token_administration(&location.directory, gitd_uid)?;
     let (authority, generation, mut records) =
         load_token_authority(&location, pepper_path, gitd_uid)?;
     let (token, record) = authority
@@ -312,7 +336,7 @@ pub fn revoke_access_token(
     encoded_token: &str,
 ) -> Result<bool, AuthenticationStoreError> {
     let location = TokenStoreLocation::open(path, gitd_uid)?;
-    let _lock = lock_token_administration(&location, gitd_uid)?;
+    let _lock = lock_token_administration(&location.directory, gitd_uid)?;
     let (authority, generation, mut records) =
         load_token_authority(&location, pepper_path, gitd_uid)?;
     let removed = authority
@@ -411,16 +435,15 @@ fn test_process_exit_at_boundary(boundary: u8) {
 }
 
 fn lock_token_administration(
-    location: &TokenStoreLocation,
+    directory: &DirectoryCapability,
     gitd_uid: u32,
 ) -> Result<mrml_runtime::File, AuthenticationStoreError> {
     let name = ".tokens.v2.admin.lock";
-    let lock = match location.directory.open_regular(name) {
+    let lock = match directory.open_regular(name) {
         Ok(lock) => lock,
-        Err(_) => match location.directory.create_new_file(name, 0o600) {
+        Err(_) => match directory.create_new_file(name, 0o600) {
             Ok(lock) => lock,
-            Err(_) => location
-                .directory
+            Err(_) => directory
                 .open_regular(name)
                 .map_err(|_| AuthenticationStoreError::Lock)?,
         },
@@ -671,6 +694,9 @@ mod tests {
             .unwrap();
         assert_eq!(generation, 1);
         assert!(records.is_empty());
+        let gid = fs::metadata(&root).unwrap().gid();
+        let retained =
+            RetainedAuthenticationStore::open_paths(&store_path, &pepper_path, uid, gid).unwrap();
         let mut token = issue_access_token(
             &store_path,
             &pepper_path,
@@ -686,10 +712,19 @@ mod tests {
         let encoded = token
             .expose_once(|value| mrml_runtime::Text::from(value))
             .unwrap();
+        let published = core::cell::Cell::new(0);
+        retained
+            .with_current_generation(2, &mut || published.set(published.get() + 1))
+            .unwrap();
         assert_eq!(
             revoke_access_token(&store_path, &pepper_path, uid, &encoded),
             Ok(true)
         );
+        assert_eq!(
+            retained.with_current_generation(2, &mut || published.set(published.get() + 1)),
+            Err(AuthenticationStoreError::Rollback)
+        );
+        assert_eq!(published.get(), 1);
         assert_eq!(
             revoke_access_token(&store_path, &pepper_path, uid, &encoded),
             Ok(false)
@@ -725,7 +760,7 @@ mod tests {
         initialize_empty_token_store(&store_path, &pepper_path, uid).unwrap();
 
         let location = TokenStoreLocation::open(&store_path, uid).unwrap();
-        let _lock = lock_token_administration(&location, uid).unwrap();
+        let _lock = lock_token_administration(&location.directory, uid).unwrap();
         let (authority, generation, mut records) =
             load_token_authority(&location, &pepper_path, uid).unwrap();
         let (_token, record) = authority

@@ -17,6 +17,10 @@ use crate::{
     encode_pack_set_manifest, parse_active_ref_state, parse_pack_set_manifest,
 };
 
+pub(crate) type RefPublicationGuard = dyn Fn(&mut dyn FnMut() -> Result<(), DurableFailure>) -> Result<(), DurableFailure>
+    + Send
+    + Sync;
+
 pub struct ActiveRefFile {
     directory: Text,
     active: Text,
@@ -332,6 +336,15 @@ impl ActiveRefFile {
         verified: &VerifiedRefTransaction,
         manifest: &PackSetManifest,
     ) -> Result<ActiveRefState, DurableFailure> {
+        self.activate_with_pack_set_guarded(verified, manifest, None)
+    }
+
+    pub(crate) fn activate_with_pack_set_guarded(
+        &self,
+        verified: &VerifiedRefTransaction,
+        manifest: &PackSetManifest,
+        guard: Option<&RefPublicationGuard>,
+    ) -> Result<ActiveRefState, DurableFailure> {
         let lock = self.create_new(
             &self.lock,
             #[cfg(target_os = "linux")]
@@ -341,7 +354,7 @@ impl ActiveRefFile {
         drop(lock);
         self.sync_directory()?;
 
-        let result = self.activate_pack_set_while_locked(verified, manifest);
+        let result = self.activate_pack_set_while_locked(verified, manifest, guard);
         match result {
             Ok(next) => {
                 self.remove(
@@ -356,6 +369,7 @@ impl ActiveRefFile {
                 if matches!(
                     error,
                     DurableFailure::StaleLock
+                        | DurableFailure::PublicationDenied
                         | DurableFailure::DiskFull
                         | DurableFailure::ShortWrite
                 ) {
@@ -538,6 +552,7 @@ impl ActiveRefFile {
         &self,
         verified: &VerifiedRefTransaction,
         manifest: &PackSetManifest,
+        guard: Option<&RefPublicationGuard>,
     ) -> Result<ActiveRefState, DurableFailure> {
         let current = self.load().map_err(|_| DurableFailure::VerifierCrash)?;
         let next = apply_verified_ref_transaction_with_pack_set(&current, verified, manifest)
@@ -568,14 +583,31 @@ impl ActiveRefFile {
             .map_err(|_| DurableFailure::ShortWrite)?;
         temporary.sync().map_err(|_| DurableFailure::Fsync)?;
         drop(temporary);
-        self.rename(
+        let mut publish = || {
+            self.rename(
             &self.temporary,
             #[cfg(target_os = "linux")]
             "active.refs.new",
             &self.active,
             #[cfg(target_os = "linux")]
             "active.refs",
-        )?;
+        )
+        };
+        if let Some(guard) = guard {
+            if let Err(failure) = guard(&mut publish) {
+                if failure == DurableFailure::PublicationDenied {
+                    self.remove(
+                        &self.temporary,
+                        #[cfg(target_os = "linux")]
+                        "active.refs.new",
+                    )?;
+                    self.sync_directory()?;
+                }
+                return Err(failure);
+            }
+        } else {
+            publish()?;
+        }
         self.sync_directory()?;
         let reread = self.load().map_err(|_| DurableFailure::VerifierCrash)?;
         if reread != next {

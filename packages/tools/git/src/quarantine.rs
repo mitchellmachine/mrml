@@ -103,6 +103,7 @@ pub enum DurableFailure {
     Fsync,
     Rename,
     StaleLock,
+    PublicationDenied,
     VerifierCrash,
     AuditReceipt,
 }
@@ -427,12 +428,15 @@ impl QuarantineTransaction {
             return Err(QuarantineError::Terminal);
         }
         self.failure = Some(failure);
-        self.phase = if matches!(
-            self.phase,
-            QuarantinePhase::ObjectsDurablyInstalled
-                | QuarantinePhase::RefsAtomicallyActivated
-                | QuarantinePhase::AuditReceiptAppended
-        ) || failure == DurableFailure::AuditReceipt
+        let definitely_unpublished = failure == DurableFailure::PublicationDenied
+            && self.phase == QuarantinePhase::ObjectsDurablyInstalled;
+        self.phase = if !definitely_unpublished
+            && (matches!(
+                self.phase,
+                QuarantinePhase::ObjectsDurablyInstalled
+                    | QuarantinePhase::RefsAtomicallyActivated
+                    | QuarantinePhase::AuditReceiptAppended
+            ) || failure == DurableFailure::AuditReceipt)
         {
             QuarantinePhase::Uncertain
         } else {
