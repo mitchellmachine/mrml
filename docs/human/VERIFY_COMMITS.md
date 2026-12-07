@@ -1,11 +1,11 @@
 # Verify every MRML commit
 
 The published `main` branch of [mitchellmachine/mrml](https://github.com/mitchellmachine/mrml)
-uses SHA-1 Git object IDs and Ed25519 SSH commit signatures. These are separate
+uses SHA-1 Git object IDs and ECDSA P-521 SSH commit signatures. These are separate
 properties: SHA-1 identifies the Git objects; the SSH key authenticates the
 signed commit payload.
 
-The expected **commit-signing** fingerprint is:
+The previous **Ed25519 commit-signing** fingerprint is:
 
 ```text
 SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc
@@ -18,7 +18,7 @@ who controls it.
 
 ## Key transition proof
 
-MRML is preparing to move Git signing from the existing Ed25519 key to
+MRML moved Git signing from the previous Ed25519 key to
 ECDSA P-521. The [new public key](../keys/mrml-ssh-p521.pub) has fingerprint
 `SHA256:2spVCTXylVhOadhpWJegVGw3JI3m+kA1dF2BLi0XU8g`. The
 [detached transition proof](../keys/mrml-ssh-p521.pub.sig) is an OpenSSH
@@ -44,10 +44,10 @@ transition with the independently trusted Ed25519 fingerprint above:
 )
 ```
 
-This proof is published before the planned P-521 re-signing to strengthen
-the repository's signing trust. The history audit below is for the existing
-Ed25519 history, including the transition commit. Re-signing changes commit
-IDs. MRML plans to re-sign the history again when MRML Git can sign and
+The transition proof was published before the P-521 re-signing. MRML
+re-signed the published main history to strengthen repository signing
+trust; this changed commit IDs. The audit below verifies the new history.
+MRML plans to re-sign it again when MRML Git can sign and
 verify it end to end with ML-DSA-87. P-521 is not post-quantum.
 
 ## Verify the published history
@@ -68,23 +68,32 @@ check unrelated local branches, tags, or unpublished references.
 ```sh
 (
     set -eu
-    expected='SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc'
-    signers="$(mktemp)"
-    results="$(mktemp)"
-    trap 'rm -f "$signers" "$results"' EXIT
+    previous='SHA256:mFsQ01MZkR4L6R7ptdY6g+GL688TqAzcfHCXQxRCkyc'
+    expected='SHA256:2spVCTXylVhOadhpWJegVGw3JI3m+kA1dF2BLi0XU8g'
+    proof_dir="$(mktemp -d)"
+    signers="$proof_dir/signers"
+    results="$proof_dir/results"
+    trap 'rm -f "$proof_dir/prior" "$proof_dir/next.pub" "$proof_dir/next.pub.sig" "$signers" "$results"; rmdir "$proof_dir"' EXIT
 
     git fetch origin refs/heads/main
     tip="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
     test "$(git rev-parse --is-shallow-repository)" = false
     git fsck --full --strict
 
-    git show "$tip:docs/keys/mrml-ssh-allowed-signers" >"$signers"
-    test "$(wc -l <"$signers" | tr -d '[:space:]')" = 1
-    actual="$(ssh-keygen -E sha256 -lf "$signers" | awk '{print $2}')"
-    if test "$actual" != "$expected"; then
-        printf 'Unexpected signing-key fingerprint: %s\n' "$actual" >&2
-        exit 1
-    fi
+    prior="$proof_dir/prior"
+    next="$proof_dir/next.pub"
+    git show "$tip:docs/keys/mrml-ssh-allowed-signers" >"$prior"
+    git show "$tip:docs/keys/mrml-ssh-p521.pub" >"$next"
+    git show "$tip:docs/keys/mrml-ssh-p521.pub.sig" >"$next.sig"
+    test "$(wc -l <"$prior" | tr -d '[:space:]')" = 1
+    test "$(wc -l <"$next" | tr -d '[:space:]')" = 1
+    test "$(ssh-keygen -E sha256 -lf "$prior" | awk '{print $2}')" = "$previous"
+    ssh-keygen -Y verify -f "$prior" \
+        -I '361605294+mitchellmachine@users.noreply.github.com' \
+        -n mrml-git-key-transition-v1 -s "$next.sig" <"$next"
+    test "$(ssh-keygen -E sha256 -lf "$next" | awk '{print $2}')" = "$expected"
+    printf '%s ' '361605294+mitchellmachine@users.noreply.github.com' >"$signers"
+    cat "$next" >>"$signers"
 
     git -c gpg.format=ssh -c log.showSignature=false \
         -c gpg.ssh.allowedSignersFile="$signers" \
