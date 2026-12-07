@@ -5,17 +5,21 @@ use std::process::{Command, Stdio};
 
 #[cfg(test)]
 mod tests;
+mod usage;
+
+use usage::{credits, estimate_columns, report_scenario, token_range, WeeklyCalibration};
 
 const CONFIG: &str = include_str!("../../docs/security-map.tsv");
 const TIERS: [&str; 5] = ["Critical", "High", "Medium", "Low", "Very Low"];
 const UNKNOWN: &str = "Unmapped";
 const HELP: &str = "\
-mrml-security-map report REV [OUTPUT.md] [--strict]
+mrml-security-map report REV [OUTPUT.md | --calibrate-weekly] [--strict]
 mrml-security-map tokens REV [--scope PATH ...] [--usage INPUT CACHED OUTPUT] [--rates INPUT CACHED OUTPUT]
 
 PATH is an exact tracked Rust path or a repository-relative directory.
 Usage counts are measured totals. Cached input is a subset of input.
 Provide all three reference rates per million tokens in one unit.
+--calibrate-weekly reads five local values from stdin and writes only to stdout.
 Run from inside the MRML Git repository.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -383,6 +387,7 @@ fn report(
     revision: &str,
     current: &Tree,
     counts: &[(&str, Count)],
+    calibration: Option<&WeeklyCalibration>,
 ) -> Result<(String, bool)> {
     let basis = tree(config.basis)?;
     let mut totals = BTreeMap::<&str, Count>::new();
@@ -406,8 +411,11 @@ fn report(
         This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.\n\n\
         Impact tiers describe the worst credible consequence within an area's trust boundary. They are triage judgments about code roles. This report generation runs no security scan or code review.\n\n\
         See [usage, scope and refresh instructions](SECURITY_MAP_USAGE.md).\n\n\
-        ## Impact totals\n\n| Impact | Rust files | Physical LOC | Characters | Bytes |\n| --- | ---: | ---: | ---: | ---: |\n",
+        ",
         stamp.trim(), config.basis);
+    output.push_str(&report_scenario(calibration));
+    output.push_str("## Impact totals\n\n| Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+    );
     let area_tier = |label: &str| config.areas.get(label).map_or(UNKNOWN, |area| area.tier);
     for tier in TIERS.into_iter().chain([UNKNOWN]) {
         let mut count = Count::default();
@@ -418,16 +426,24 @@ fn report(
         }
         writeln!(
             output,
-            "| {tier} | {} | {} | {} | {} |",
-            count.files, count.lines, count.chars, count.bytes
+            "| {tier} | {} | {} | {} | {} | {} |",
+            count.files,
+            count.lines,
+            count.chars,
+            count.bytes,
+            estimate_columns(count.chars, calibration)
         )?;
     }
     writeln!(
         output,
-        "| **Total** | {} | {} | {} | {} |",
-        full.files, full.lines, full.chars, full.bytes
+        "| **Total** | {} | {} | {} | {} | {} |",
+        full.files,
+        full.lines,
+        full.chars,
+        full.bytes,
+        estimate_columns(full.chars, calibration)
     )?;
-    output.push_str("\n## Trust boundaries\n\n| Impact | Area | Rust files | Physical LOC | Impact rationale |\n| --- | --- | ---: | ---: | --- |\n");
+    output.push_str("\n## Trust boundaries\n\n| Impact | Area | Rust files | Physical LOC | One-read tokens | Purchased credits | Pro 500 weekly pp | Impact rationale |\n| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |\n");
     for tier in TIERS.into_iter().chain([UNKNOWN]) {
         for (&label, count) in totals.iter().filter(|(label, _)| area_tier(label) == tier) {
             let reason = config
@@ -436,8 +452,10 @@ fn report(
                 .map_or("Requires classification", |area| area.description);
             writeln!(
                 output,
-                "| {tier} | {label} | {} | {} | {reason} |",
-                count.files, count.lines
+                "| {tier} | {label} | {} | {} | {} | {reason} |",
+                count.files,
+                count.lines,
+                estimate_columns(count.chars, calibration)
             )?;
         }
     }
@@ -572,10 +590,8 @@ impl TokenOptions {
         if let Some([input, cached, generated]) = self.usage {
             let uncached = input - cached;
             writeln!(output, "Measured tokens: {input} input ({uncached} uncached, {cached} cached), {generated} output.")?;
-            if let Some([input_rate, cache_rate, output_rate]) = self.rates {
-                let charge = uncached as f64 / 1_000_000.0 * input_rate
-                    + cached as f64 / 1_000_000.0 * cache_rate
-                    + generated as f64 / 1_000_000.0 * output_rate;
+            if let Some(rates) = self.rates {
+                let charge = credits([input, cached, generated], rates);
                 if !charge.is_finite() {
                     return Err("modeled charge exceeds numeric range".into());
                 }
@@ -605,18 +621,25 @@ fn run() -> Result<()> {
     if mode == "report" {
         let mut output = None;
         let mut strict = false;
+        let mut calibrate = false;
         for arg in args {
             match arg.as_str() {
                 "--strict" if !strict => strict = true,
+                "--calibrate-weekly" if !calibrate => calibrate = true,
                 value if !value.starts_with('-') && output.is_none() => output = Some(arg),
                 _ => return Err(HELP.into()),
             }
         }
+        if calibrate && output.is_some() {
+            return Err("private calibration is available only with standard output".into());
+        }
+        let calibration = calibrate.then(WeeklyCalibration::from_stdin).transpose()?;
         let (document, covered) = report(
             &Config::parse(CONFIG)?,
             &revision,
             &current,
             &count_blobs(rust)?,
+            calibration.as_ref(),
         )?;
         if let Some(path) = output {
             std::fs::write(path, document)?;
@@ -646,8 +669,9 @@ fn run() -> Result<()> {
             "Selected Rust: {} files, {} physical LOC, {} Unicode scalar values, {} bytes.",
             count.files, count.lines, count.chars, count.bytes
         );
+        let range = token_range(count.chars);
         println!("Heuristic source text size: {}–{} tokens (ceil(characters / 5) to ceil(characters / 2)).",
-            count.chars.div_ceil(5), count.chars.div_ceil(2));
+            range.start(), range.end());
         print!("{usage}");
     }
     Ok(())

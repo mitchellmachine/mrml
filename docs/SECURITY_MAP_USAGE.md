@@ -35,29 +35,64 @@ regular Rust files in the selected revision. The tool counts physical
 lines, UTF-8 bytes, and Unicode scalar values. The character count includes
 whitespace and counts each combining mark independently.
 
-The heuristic range rounds up characters divided by five and by two.
-A tokenizer may produce a count outside this range. ChatGPT and Codex may
-also use system instructions, prior turns, tool results and reasoning.
-The calculator cannot see those inputs or predict repeated reads or cache
-reuse.
+The map models **one uncached read** of each tier and review area. The source
+token range rounds up characters divided by five and by two. An actual
+tokenizer may produce a count outside this range. A real ChatGPT or Codex
+task can also incur system instructions, prior turns, repeated reads, tool
+results, cache hits, reasoning and output. File size alone cannot predict
+those costs or determine whether the entire input fits in context.
 
-For a hypothetical measured run with 100,000 total input tokens, including
-40,000 cached, and 20,000 output tokens, the eligible personal Codex Standard
-overage estimate is **8.1 credits** using GPT-6.2 Sol reference rates verified
-on 2026-12-07. The rates per million tokens are 50 for uncached input, 2.5
-for cached input, and 250 for output.
+The example below uses a hypothetical measured run with 100,000 total
+input tokens, including 40,000 cached, and 20,000 output tokens. The
+eligible personal Codex Standard overage estimate is **8.2 purchased
+credits** using GPT-6 Sol reference rates verified on 2026-12-07. The rates
+per million tokens are 50 for uncached input, 5 for cached input, and 250
+for output.
 [Personal Codex Standard rate card](https://learn.chatgpt.com/docs/pricing?codex-pricing-plans=individual#token-rates)
 
 ~~~sh
-./mrml-security-map tokens HEAD --scope packages/libraries/runtime --usage 100000 40000 20000 --rates 50 2.5 250
+./mrml-security-map tokens HEAD --scope packages/libraries/runtime --usage 100000 40000 20000 --rates 50 5 250
 ~~~
 
 Enter measured usage when available. Omit `--rates` for counts only. Supply
-applicable credit rates for eligible Codex overage or verified rates in one
-currency for an API estimate. The calculation estimates neither included
-subscription quota percentage nor an actual charge. API billing, included
-usage and purchased credits have separate terms.
+rates for the service and unit you want to model. Personal Codex purchased
+credits, API billing, and included subscription usage have separate terms.
 [Personal plan credits and included usage](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans)
+
+### Calibrate Pro 500 locally
+
+There is no published token or credit denominator for the Pro 500 weekly
+included meter. The public report always shows **Uncalibrated**. To estimate
+weekly percentage points locally, measure a comparable GPT-6 Sol Standard
+run whose entire usage is charged to included allowance. Record actual total
+input, cached input and output counts, plus weekly **percent used** before
+and after. If your meter shows remaining usage, subtract each reading from
+100 before entering it. Both readings must be from the same reset window
+and exclude activity from other tasks and shared surfaces. Use a run that
+produces a clear meter change and stays below 100% used.
+
+~~~sh
+./mrml-security-map report HEAD --calibrate-weekly
+~~~
+
+Enter the five values on one line, separated by spaces, then press Enter.
+The command reads the values from standard input and rejects an output file
+argument. Keep the input and projected report private and out of Git and CI
+logs. The program does not print the measurements, although your terminal
+may display interactive input.
+
+The ratio uses the observed change in percentage points divided by the
+measured run's workload weighted at the GPT-6 Sol purchased-credit rates.
+The estimate applies that ratio to each row's one-read weighted workload.
+It assumes linear metering and comparable workload and can be noisy,
+especially with a rounded display or a small measured change. A projection
+above 100 points is an extrapolation, and has no implication for whether a
+single task fits a weekly allowance or the model's context window.
+
+For example, if the hypothetical 8.2-credit workload above moved a fictional
+weekly meter from 18 to 20 percent used, a comparable half-size workload
+would project to **one weekly percentage point**. This is an illustration,
+with no estimate for your account.
 
 ## Maintain the priority map
 

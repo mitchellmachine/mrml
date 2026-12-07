@@ -115,3 +115,59 @@ fn evidence_uses_real_calendar_dates() {
     assert!(!valid_date("2026-12-00"));
     assert!(!valid_date("2026-00-01"));
 }
+
+#[test]
+fn sol_standard_source_estimator_and_credit_weights() {
+    use super::usage::{credits, estimate_columns, one_read_credits, token_range};
+    assert_eq!(token_range(0), 0..=0);
+    assert_eq!(token_range(11), 3..=6);
+    assert_eq!(one_read_credits(1_000_000), 50.0);
+    assert_eq!(credits([100_000, 40_000, 20_000], [50.0, 5.0, 250.0]), 8.2);
+    assert_eq!(
+        estimate_columns(1_000_000, None),
+        "200000–500000 | 10.000–25.000 | Uncalibrated"
+    );
+}
+
+#[test]
+fn weekly_calibration_projects_percentage_points_without_echoing_inputs() {
+    use super::usage::{estimate_columns, report_scenario, WeeklyCalibration};
+    let calibration = WeeklyCalibration::parse("100000 40000 20000 18.25 20.25").unwrap();
+    assert_eq!(calibration.points(4.1), 1.0);
+    assert_eq!(
+        estimate_columns(1_000_000, Some(&calibration)),
+        "200000–500000 | 10.000–25.000 | 2.44–6.10"
+    );
+    let scenario = report_scenario(Some(&calibration));
+    assert!(scenario.contains("Locally calibrated"));
+    for private in ["100000", "40000", "20000", "18.25", "20.25"] {
+        assert!(!scenario.contains(private));
+    }
+    assert!(report_scenario(None).contains("Uncalibrated"));
+}
+
+#[test]
+fn invalid_weekly_calibration_is_rejected_without_reflecting_input() {
+    use super::usage::WeeklyCalibration;
+    for reading in [
+        "0 0 0 18 20",
+        "10 11 0 18 20",
+        "10 0 0 20 20",
+        "10 0 0 21 20",
+        "10 0 0 -1 20",
+        "10 0 0 18 100",
+        "10 0 0 18 101",
+        "10 0 0 18",
+        "10 0 0 NaN 20",
+        "10 0 0 18 inf",
+        "10 0 0 18 20 extra",
+    ] {
+        assert!(WeeklyCalibration::parse(reading).is_err(), "{reading}");
+    }
+    let result = WeeklyCalibration::parse("10 0 0 PRIVATE-METER-TEXT 20");
+    assert!(!result
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("PRIVATE-METER-TEXT"));
+}
