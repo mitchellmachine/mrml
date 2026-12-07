@@ -3,7 +3,10 @@ use mrml_runtime::{Shared, Text, Vector};
 use mrml_zstd::{HttpEncodingProfile, encode_http};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use crate::{GitdAuthentication, Header, RepositoryAction, RequestHead};
+use crate::{
+    AuthenticatedAccess, GitdAuthentication, Header, ReceivePublicationAuthorization,
+    RepositoryAction, RequestHead,
+};
 
 const MAX_IDENTITY: usize = 257;
 const MAX_PATH: usize = 4096;
@@ -289,6 +292,7 @@ pub struct SmartGitRequest {
     pub repository: RepositoryIdentity,
     pub generation: RepositoryGeneration,
     pub operation: SmartGitOperation,
+    pub receive_publication: Option<ReceivePublicationAuthorization>,
 }
 /// A Smart Git request whose route, authorization, and repository generation
 /// have been validated without consuming or producing body bytes.
@@ -911,7 +915,8 @@ fn decode_cache_record(record: &[u8]) -> Result<CachedRepresentation, BackendErr
     if record[16..48] != Sha256::digest(identity) || record[48..80] != Sha256::digest(zstd) {
         return Err(BackendError::Storage);
     }
-    let decoded = mrml_zstd::decode(zstd).map_err(|_| BackendError::Storage)?;
+    let decoded =
+        mrml_zstd::decode_bounded(zstd, identity_length).map_err(|_| BackendError::Storage)?;
     if &decoded[..] != identity {
         return Err(BackendError::Storage);
     }
@@ -1224,12 +1229,22 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
         } else {
             RepositoryAction::Read
         };
-        let now = mrml_runtime::unix_time_seconds().ok_or(BackendError::Storage)?;
-        self.authentication
-            .as_ref()
-            .ok_or(BackendError::Private)?
-            .authorize(&request.headers, &repository, action, now)
-            .map_err(|_| BackendError::Private)?;
+        let receive_publication = if operation == SmartGitOperation::ReceivePack {
+            let authentication = self.authentication.as_ref().ok_or(BackendError::Private)?;
+            let now = mrml_runtime::unix_time_seconds().ok_or(BackendError::Storage)?;
+            Some(
+                GitdAuthentication::authorize_receive(
+                    authentication,
+                    &request.headers,
+                    &repository,
+                    now,
+                )
+                .map_err(|_| BackendError::Private)?,
+            )
+        } else {
+            self.authorize_repository(&request.headers, &repository, action)?;
+            None
+        };
         let generation = self.backend.repository_generation(&repository)?;
         let operation_permit = match self.operation_limits.as_ref() {
             Some(limits) => GitdOperationLimits::try_acquire(limits, operation)?,
@@ -1240,6 +1255,7 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
                 repository,
                 generation,
                 operation,
+                receive_publication,
             },
             budget: WorkBudget {
                 max_input_bytes: SMART_GIT_INPUT_LIMIT.min(input_remaining),
@@ -1321,7 +1337,18 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
             return self.html_page(request, "MRML", "Independent systems research", "<h1>MRML</h1><p>Experimental operating-system, compiler, and application-platform research.</p>", true, "/", "home-v1");
         }
         if target == "/projects" {
-            return self.html_page(request, "Public projects", "Public MRML source repositories", "<h1>Public projects</h1><p><a href=\"/mitchellrenouf/mrml\">mitchellrenouf/mrml</a></p>", true, "/projects", "projects-v1");
+            let public = self.featured_repository_is_public();
+            let (content, key) = if public {
+                ("<p><a href=\"/mitchellrenouf/mrml\">mitchellrenouf/mrml</a></p>", "projects-public-v2")
+            } else {
+                ("", "projects-empty-v2")
+            };
+            let mut response = self.html_page(
+                request, "Public projects", "Public MRML source repositories",
+                content, true, "/projects", key,
+            )?;
+            set_header(&mut response.headers, "cache-control", "no-store")?;
+            return Ok(response);
         }
         if target == "/robots.txt" {
             return self.text(200, "text/plain; charset=utf-8", b"User-agent: *\nDisallow: /api/\nDisallow: /*.git/\nSitemap: https://mrml.ca/sitemap.xml\n", false);
@@ -1330,7 +1357,17 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
             return self.text(200, "text/plain; charset=utf-8", b"Contact: mailto:mitchellrenouf@mrml.ca\nCanonical: https://mrml.ca/.well-known/security.txt\n", false);
         }
         if target == "/sitemap.xml" {
-            return self.text(200, "application/xml; charset=utf-8", b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>https://mrml.ca/</loc></url><url><loc>https://mrml.ca/projects</loc></url><url><loc>https://mrml.ca/mitchellrenouf/mrml</loc></url></urlset>", false);
+            let featured = if self.featured_repository_is_public() {
+                "<url><loc>https://mrml.ca/mitchellrenouf/mrml</loc></url>"
+            } else {
+                ""
+            };
+            let body = mrml_runtime::mrml_format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>https://mrml.ca/</loc></url><url><loc>https://mrml.ca/projects</loc></url>{featured}</urlset>"
+            );
+            let mut response = self.text(200, "application/xml; charset=utf-8", body.as_bytes(), false)?;
+            set_header(&mut response.headers, "cache-control", "no-store")?;
+            return Ok(response);
         }
         if target.starts_with("/api/v1/") {
             let mut response = self.text(
@@ -1364,12 +1401,7 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
             {
                 return Err(BackendError::NotFound);
             }
-            let now = mrml_runtime::unix_time_seconds().ok_or(BackendError::Storage)?;
-            self.authentication
-                .as_ref()
-                .ok_or(BackendError::Private)?
-                .authorize(&request.headers, &repository, RepositoryAction::Write, now)
-                .map_err(|_| BackendError::Private)?;
+            self.authorize_repository(&request.headers, &repository, RepositoryAction::Write)?;
             let candidate_id = parse_candidate_id(pieces[3])?;
             let body = self.backend.candidate_status(&repository, candidate_id)?;
             if body.is_empty() || body.len() > 256 * 1024 {
@@ -1385,10 +1417,13 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
             set_header(&mut response.headers, "pragma", "no-cache")?;
             return Ok(response);
         }
-        let generation = self.backend.repository_generation(&repository)?;
         if pieces[1].ends_with(".git") {
-            return self.git_route(request, repository, generation, &pieces[2..]);
+            return self.git_route(request);
         }
+        let access =
+            self.authorize_repository(&request.headers, &repository, RepositoryAction::Read)?;
+        let index = access == AuthenticatedAccess::AnonymousRead;
+        let generation = self.backend.repository_generation(&repository)?;
         let summary = self.backend.repository_summary(
             &repository,
             QueryLimits {
@@ -1406,7 +1441,7 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
             .unwrap_or(summary.default_branch.as_str());
         validate_revision(revision)?;
         let object = self.backend.resolve_ref(&repository, revision)?;
-        let context = representation_cache_key(
+        let mut context = representation_cache_key(
             &repository,
             generation,
             kind,
@@ -1416,8 +1451,11 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
             self.trust,
             self.revocations,
         )?;
+        if !index {
+            context.push_str("-restricted");
+        }
         if let Some(cached) = self.cache.get(&context) {
-            return Ok(representation_response(request, cached, true));
+            return repository_representation_response(request, cached, index);
         }
         let permit = match self.flights.begin(&context)? {
             SingleFlightDecision::Generate(permit) => permit,
@@ -1510,25 +1548,46 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
                 _ if kind == "api" || pieces[0] == "api" => return Err(BackendError::NotFound),
                 _ => return Err(BackendError::NotFound),
             };
-            let page = document(&repository.as_str(), &content, target, true);
+            let page = document(&repository.as_str(), &content, target, index);
             let prepared = CachedRepresentation::prepare(page.as_bytes())?;
             self.cache.insert(&context, prepared)?;
-            Ok(representation_response(
+            repository_representation_response(
                 request,
                 self.cache.get(&context).ok_or(BackendError::Storage)?,
-                true,
-            ))
+                index,
+            )
         })();
         self.flights.complete(permit)?;
         result
     }
-    fn git_route(
-        &mut self,
-        request: &RequestHead,
-        _repository: RepositoryIdentity,
-        _generation: RepositoryGeneration,
-        _pieces: &[&str],
-    ) -> Result<GitdHttpResponse, BackendError> {
+    fn authorize_repository(
+        &self,
+        headers: &[Header],
+        repository: &RepositoryIdentity,
+        action: RepositoryAction,
+    ) -> Result<AuthenticatedAccess, BackendError> {
+        let authentication = self.authentication.as_ref().ok_or(BackendError::Private)?;
+        if self
+            .operational_health
+            .as_ref()
+            .is_some_and(|health| !health.is_ready())
+        {
+            return Err(BackendError::Storage);
+        }
+        let now = mrml_runtime::unix_time_seconds().ok_or(BackendError::Storage)?;
+        authentication
+            .authorize(headers, repository, action, now)
+            .map_err(|_| BackendError::Private)
+    }
+
+    fn featured_repository_is_public(&self) -> bool {
+        RepositoryIdentity::parse("mitchellrenouf/mrml").is_ok_and(|repository| {
+            self.authorize_repository(&[], &repository, RepositoryAction::Read)
+                == Ok(AuthenticatedAccess::AnonymousRead)
+        })
+    }
+
+    fn git_route(&mut self, request: &RequestHead) -> Result<GitdHttpResponse, BackendError> {
         let mut input = EmptySmartGitInput;
         let mut output = BufferedSmartGitOutput::new(SMART_GIT_MEMORY_LIMIT as usize);
         let (prepared, mut response) =
@@ -1771,6 +1830,16 @@ fn representation_response(
         headers,
         body,
     }
+}
+
+fn repository_representation_response(
+    request: &RequestHead,
+    representation: &CachedRepresentation,
+    index: bool,
+) -> Result<GitdHttpResponse, BackendError> {
+    let mut response = representation_response(request, representation, index);
+    set_header(&mut response.headers, "cache-control", "no-store")?;
+    Ok(response)
 }
 
 fn security_headers(noindex: bool) -> Result<Vector<Header>, BackendError> {
@@ -2839,6 +2908,62 @@ mod tests {
         );
     }
 
+    fn web_test_policy(profile: crate::RepositoryProfile) -> GitdAuthentication {
+        GitdAuthentication::new(
+            crate::TokenAuthority::new([7; 32]).unwrap(),
+            [crate::RepositoryAccessPolicy {
+                repository: RepositoryIdentity::parse("mitchellrenouf/mrml").unwrap(),
+                profile,
+                revocation_generation: 1,
+            }]
+            .into(),
+            Vector::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn repository_reads_require_current_access_even_with_cached_content() {
+        let mut server = GitdHttp3Server::new(
+            MockBackend {
+                generation: RepositoryGeneration(7),
+            },
+            4 * 1024 * 1024,
+        )
+        .unwrap();
+        let page = request("GET", "/mitchellrenouf/mrml/blob/main/README.md", false);
+        let discovery = smart_request(
+            "GET",
+            "/mitchellrenouf/mrml.git/info/refs?service=git-upload-pack",
+            None,
+        );
+        let upload = smart_request(
+            "POST",
+            "/mitchellrenouf/mrml.git/git-upload-pack",
+            Some("application/x-git-upload-pack-request"),
+        );
+        assert_eq!(server.handle(&page).status, 404);
+        server.configure_authentication(web_test_policy(crate::RepositoryProfile::PublicRead));
+        assert_eq!(server.handle(&page).status, 200);
+        for profile in [
+            crate::RepositoryProfile::Private,
+            crate::RepositoryProfile::Protected,
+        ] {
+            server.configure_authentication(web_test_policy(profile));
+            for read in [&page, &discovery, &upload] {
+                assert_eq!(server.handle(read).status, 404);
+            }
+            for route in ["/projects", "/sitemap.xml"] {
+                let listing = server.handle(&request("GET", route, false));
+                assert!(
+                    !core::str::from_utf8(&listing.body)
+                        .unwrap()
+                        .contains("mitchellrenouf/mrml")
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_required_web_route_runs_against_mock_backend() {
         let mut server = GitdHttp3Server::new(
@@ -2848,6 +2973,7 @@ mod tests {
             4 * 1024 * 1024,
         )
         .unwrap();
+        server.configure_authentication(web_test_policy(crate::RepositoryProfile::PublicRead));
         server.set_verification_generations(TrustGeneration(11), RevocationGeneration(13));
         for target in [
             "/",
@@ -2906,6 +3032,7 @@ mod tests {
             4 * 1024 * 1024,
         )
         .unwrap();
+        server.configure_authentication(web_test_policy(crate::RepositoryProfile::PublicRead));
         let plain = server.handle(&request("GET", "/mitchellrenouf/mrml", false));
         let generated = server.cache.generation_count;
         let compressed = server.handle(&request("GET", "/mitchellrenouf/mrml", true));
@@ -3157,6 +3284,7 @@ mod tests {
             4 * 1024 * 1024,
         )
         .unwrap();
+        server.configure_authentication(web_test_policy(crate::RepositoryProfile::PublicRead));
         server.set_verification_generations(TrustGeneration(1), RevocationGeneration(2));
         let first = server.handle(&request("GET", "/mitchellrenouf/mrml/signatures", false));
         let count = server.cache.generation_count;
@@ -3260,6 +3388,7 @@ mod tests {
                 repository: RepositoryIdentity::parse("mitchellrenouf/mrml").unwrap(),
                 generation: RepositoryGeneration(7),
                 operation: SmartGitOperation::UploadPack,
+                receive_publication: None,
             },
             budget: WorkBudget {
                 max_input_bytes: 0,
@@ -3280,6 +3409,7 @@ mod tests {
                 repository: RepositoryIdentity::parse("mitchellrenouf/mrml").unwrap(),
                 generation: RepositoryGeneration(7),
                 operation: SmartGitOperation::UploadPack,
+                receive_publication: None,
             },
             budget: WorkBudget {
                 max_input_bytes: 0,

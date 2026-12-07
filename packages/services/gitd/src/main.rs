@@ -436,7 +436,8 @@ fn serve(config_path: &Path, signer_identity: &str, enable_http3: bool) -> Resul
     let _termination_signals = TerminationSignals::install()?;
     let config = load_gitd_config(config_path).map_err(|_| ())?;
     validate_storage_layout(&config).map_err(|_| ())?;
-    let authentication_store = RetainedAuthenticationStore::open(&config).map_err(|_| ())?;
+    let authentication_store =
+        Arc::new(RetainedAuthenticationStore::open(&config).map_err(|_| ())?);
     let catalog = load_deployment_catalog(&config).map_err(|_| ())?;
     operational_event("startup_configuration_valid");
     let authority_capability =
@@ -535,6 +536,12 @@ fn serve(config_path: &Path, signer_identity: &str, enable_http3: bool) -> Resul
     operational_event("startup_recovery_complete");
     let operational_health = service.operational_health();
     let authentication = service.authentication();
+    let publication_source = authentication_store.clone();
+    authentication.set_publication_source(move |generation, publish| {
+        publication_source
+            .with_current_generation(generation, publish)
+            .map_err(|_| mrml_http::AuthenticationError::Denied)
+    });
     authentication_store
         .reload(&authentication, &catalog)
         .map_err(|_| ())?;
@@ -556,7 +563,7 @@ fn serve(config_path: &Path, signer_identity: &str, enable_http3: bool) -> Resul
     let tcp_admission = TcpAdmissionController::new(TcpAdmissionLimits {
         maximum_sources: http2_maximum.min(65_536),
         maximum_connections: u32::try_from(http2_maximum).map_err(|_| ())?,
-        maximum_connections_per_source: u32::try_from(http2_maximum.min(32)).map_err(|_| ())?,
+        maximum_connections_per_source: GitdHttp2WorkerPool::source_occupancy_limit(http2_workers),
         maximum_handshakes: u32::try_from(http2_workers).map_err(|_| ())?,
         rate_capacity: 64,
         rate_refill_per_second: 8,
@@ -686,6 +693,7 @@ fn serve(config_path: &Path, signer_identity: &str, enable_http3: bool) -> Resul
                     }
                 }
                 Err(_) => {
+                    authentication.mark_unavailable();
                     reload_health.degrade_dependency(GitdHealthDependency::Authentication);
                     operational_event("authentication_reload_failed");
                 }

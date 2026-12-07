@@ -669,6 +669,9 @@ fn map_durable_error(error: DurableReceiveError) -> GitdCoreError {
     match error {
         DurableReceiveError::InvalidState => GitdCoreError::Policy,
         DurableReceiveError::StaleAuthority => GitdCoreError::StaleGeneration,
+        DurableReceiveError::Aborted(crate::DurableFailure::PublicationDenied) => {
+            GitdCoreError::Authorization
+        }
         DurableReceiveError::Aborted(_) => GitdCoreError::Storage,
         DurableReceiveError::Uncertain(_) => GitdCoreError::UncertainCommit,
     }

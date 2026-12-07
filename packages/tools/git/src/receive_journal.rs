@@ -322,6 +322,7 @@ fn encode_failure(failure: DurableFailure) -> u8 {
         DurableFailure::StaleLock => 5,
         DurableFailure::VerifierCrash => 6,
         DurableFailure::AuditReceipt => 7,
+        DurableFailure::PublicationDenied => 8,
     }
 }
 fn decode_failure(value: u8) -> Result<Option<DurableFailure>, ReceiveJournalError> {
@@ -334,6 +335,7 @@ fn decode_failure(value: u8) -> Result<Option<DurableFailure>, ReceiveJournalErr
         5 => Ok(Some(DurableFailure::StaleLock)),
         6 => Ok(Some(DurableFailure::VerifierCrash)),
         7 => Ok(Some(DurableFailure::AuditReceipt)),
+        8 => Ok(Some(DurableFailure::PublicationDenied)),
         _ => Err(ReceiveJournalError::Malformed),
     }
 }

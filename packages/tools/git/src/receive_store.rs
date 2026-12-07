@@ -21,6 +21,7 @@ pub struct LinuxDurableReceiveStore {
     receipts: AuditReceiptDirectory,
     pending: Option<(QuarantineTransactionId, u32)>,
     pending_summary: Option<AuthenticatedPackIndexSummary>,
+    publication_guard: Option<mrml_runtime::Owned<crate::ref_state_file::RefPublicationGuard>>,
 }
 
 const fn receive_pack_set_limits() -> PackSetLimits {
@@ -109,6 +110,7 @@ impl LinuxDurableReceiveStore {
             receipts: AuditReceiptDirectory::open(receipts)?,
             pending: None,
             pending_summary: None,
+            publication_guard: None,
         })
     }
 
@@ -129,7 +131,18 @@ impl LinuxDurableReceiveStore {
             receipts: AuditReceiptDirectory::open_capability(receipts)?,
             pending: None,
             pending_summary: None,
+            publication_guard: None,
         })
+    }
+
+    pub fn require_publication_authorization(
+        &mut self,
+        guard: impl Fn(&mut dyn FnMut() -> Result<(), DurableFailure>) -> Result<(), DurableFailure>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.publication_guard = Some(mrml_runtime::Owned::new(guard));
     }
 
     pub fn stage_pack(
@@ -421,7 +434,7 @@ impl DurableReceiveStore for LinuxDurableReceiveStore {
         )
         .map_err(|_| DurableFailure::VerifierCrash)?;
         self.refs
-            .activate_with_pack_set(verified, &manifest)
+            .activate_with_pack_set_guarded(verified, &manifest, self.publication_guard.as_deref())
             .map(|_| ())
     }
 
@@ -652,6 +665,32 @@ mod tests {
         pause("journal-receipt");
         store.mark_complete_and_fsync(transaction.id()).unwrap();
         pause("journal-complete");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn publication_denial_preserves_the_active_generation() {
+        let root = join_path(
+            &mrml_runtime::temporary_directory(),
+            &mrml_runtime::mrml_format!("mrml-receive-publication-{}", mrml_runtime::process_id()),
+        );
+        mrml_runtime::create_dir_all(&root).unwrap();
+        let (mut transaction, verified, mut store) = crash_fixture(&root);
+        let initial = store.active_refs().load().unwrap();
+        store.require_publication_authorization(|_| Err(DurableFailure::PublicationDenied));
+        assert_eq!(
+            durably_activate_verified_receive(&mut transaction, &verified, &mut store),
+            Err(crate::DurableReceiveError::Aborted(
+                DurableFailure::PublicationDenied
+            ))
+        );
+        assert_eq!(store.active_refs().load().unwrap(), initial);
+        assert!(!path_exists(&path(&root, "refs/active.refs.new")));
+        assert!(!path_exists(&path(&root, "refs/active.refs.lock")));
+        let (journal, action) = store.recovery_actions().unwrap().pop().unwrap();
+        assert_eq!(action, RecoveryAction::DiscardBeforeActivation);
+        store.discard_recovered_unactivated(&journal).unwrap();
+        mrml_runtime::remove_dir_all(&root).unwrap();
     }
 
     #[test]

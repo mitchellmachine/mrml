@@ -42,6 +42,12 @@ pub struct GitdHttp2WorkerPool {
 }
 
 impl GitdHttp2WorkerPool {
+    /// The source permit covers queue residence and the whole worker lifetime.
+    /// Reserve capacity for other sources when at least two workers are available.
+    pub fn source_occupancy_limit(worker_count: usize) -> u32 {
+        (worker_count / 2).clamp(1, 32) as u32
+    }
+
     pub fn new(
         service: &GitdComposedService,
         tls: Arc<GitdTlsConfigStore>,
@@ -221,6 +227,17 @@ impl GitdHttp2WorkerPool {
 impl Drop for GitdHttp2WorkerPool {
     fn drop(&mut self) {
         let _ = self.retire();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn source_budget_reserves_worker_capacity() {
+    assert_eq!(GitdHttp2WorkerPool::source_occupancy_limit(1), 1);
+    for workers in 2..=64 {
+        let per_source = GitdHttp2WorkerPool::source_occupancy_limit(workers) as usize;
+        assert!(per_source > 0);
+        assert!(per_source * 2 <= workers);
     }
 }
 

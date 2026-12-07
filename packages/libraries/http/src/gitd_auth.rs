@@ -1,7 +1,7 @@
 use core::fmt;
 
 use mrml_crypto::{Sha256, hmac_sha256};
-use mrml_runtime::{SpinMutex, Text, Vector};
+use mrml_runtime::{Shared, SpinMutex, Text, Vector};
 
 use crate::{Header, RepositoryIdentity};
 
@@ -106,12 +106,70 @@ pub struct RepositoryAccessPolicy {
     pub revocation_generation: u64,
 }
 
+type PublicationSource =
+    dyn Fn(u64, &mut dyn FnMut()) -> Result<(), AuthenticationError> + Send + Sync;
+
 pub struct GitdAuthentication {
     snapshot: SpinMutex<GitdAuthenticationSnapshot>,
     failures: SpinMutex<AuthenticationFailures>,
+    publication_source: SpinMutex<Option<Shared<PublicationSource>>>,
+}
+
+/// One receive request's authority, bound to its admitted snapshot and token lifetime.
+pub struct ReceivePublicationAuthorization {
+    authentication: Shared<GitdAuthentication>,
+    repository: RepositoryIdentity,
+    snapshot_generation: u64,
+    valid_from: u64,
+    expires_at: u64,
+}
+
+impl ReceivePublicationAuthorization {
+    pub fn publish<T>(
+        &self,
+        repository: &RepositoryIdentity,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, AuthenticationError> {
+        let source = self.authentication.publication_source.lock().clone();
+        let Some(source) = source else {
+            return self.publish_with_clock(repository, mrml_runtime::unix_time_seconds, publish);
+        };
+        let mut action = Some(publish);
+        let mut outcome = Err(AuthenticationError::Denied);
+        source(self.snapshot_generation, &mut || {
+            if let Some(action) = action.take() {
+                outcome =
+                    self.publish_with_clock(repository, mrml_runtime::unix_time_seconds, action);
+            }
+        })?;
+        outcome
+    }
+
+    fn publish_with_clock<T>(
+        &self,
+        repository: &RepositoryIdentity,
+        now: impl FnOnce() -> Option<u64>,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, AuthenticationError> {
+        let snapshot = self.authentication.snapshot.lock();
+        let now = now().ok_or(AuthenticationError::Denied)?;
+        if !snapshot.available
+            || &self.repository != repository
+            || self.snapshot_generation != snapshot.generation
+            || now < self.valid_from
+            || now >= self.expires_at
+        {
+            return Err(AuthenticationError::Denied);
+        }
+        // Serialize the publication point with authentication snapshot replacement.
+        let outcome = publish();
+        drop(snapshot);
+        Ok(outcome)
+    }
 }
 
 struct GitdAuthenticationSnapshot {
+    available: bool,
     generation: u64,
     identity: [u8; 32],
     authority: TokenAuthority,
@@ -183,6 +241,7 @@ impl GitdAuthentication {
         Ok(Self {
             snapshot: SpinMutex::new(snapshot),
             failures: SpinMutex::new(AuthenticationFailures::new()?),
+            publication_source: SpinMutex::new(None),
         })
     }
 
@@ -223,6 +282,7 @@ impl GitdAuthentication {
         }
         let identity = authentication_snapshot_identity(generation, &policies, &records);
         Ok(GitdAuthenticationSnapshot {
+            available: true,
             generation,
             identity,
             authority,
@@ -233,6 +293,22 @@ impl GitdAuthentication {
 
     pub fn generation(&self) -> u64 {
         self.snapshot.lock().generation
+    }
+
+    /// Bind publication to the production authority's current snapshot.
+    /// The source must hold its update lock while invoking the operation.
+    pub fn set_publication_source(
+        &self,
+        source: impl Fn(u64, &mut dyn FnMut()) -> Result<(), AuthenticationError>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.publication_source.lock() = Some(Shared::new(source));
+    }
+
+    pub fn mark_unavailable(&self) {
+        self.snapshot.lock().available = false;
     }
 
     pub fn replace_authenticated_snapshot(
@@ -251,6 +327,7 @@ impl GitdAuthentication {
             return Err(AuthenticationError::StaleGeneration);
         }
         if replacement.generation == current.generation {
+            current.available = true;
             return Ok(false);
         }
         *current = replacement;
@@ -264,7 +341,50 @@ impl GitdAuthentication {
         action: RepositoryAction,
         now: u64,
     ) -> Result<AuthenticatedAccess, AuthenticationError> {
-        let snapshot = self.snapshot.lock();
+        self.authorize_snapshot(&self.snapshot.lock(), headers, repository, action, now)
+    }
+
+    pub(crate) fn authorize_receive(
+        authentication: &Shared<Self>,
+        headers: &[Header],
+        repository: &RepositoryIdentity,
+        now: u64,
+    ) -> Result<ReceivePublicationAuthorization, AuthenticationError> {
+        let snapshot = authentication.snapshot.lock();
+        authentication.authorize_snapshot(
+            &snapshot,
+            headers,
+            repository,
+            RepositoryAction::Write,
+            now,
+        )?;
+        let encoded = single_authorization(headers)?
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .ok_or(AuthenticationError::Denied)?;
+        let verifier = snapshot.authority.token_verifier(encoded)?;
+        let record = indexed_record(&snapshot.records, &verifier)
+            .0
+            .ok_or(AuthenticationError::Denied)?;
+        Ok(ReceivePublicationAuthorization {
+            authentication: authentication.clone(),
+            repository: repository.clone(),
+            snapshot_generation: snapshot.generation,
+            valid_from: record.valid_from,
+            expires_at: record.expires_at,
+        })
+    }
+
+    fn authorize_snapshot(
+        &self,
+        snapshot: &GitdAuthenticationSnapshot,
+        headers: &[Header],
+        repository: &RepositoryIdentity,
+        action: RepositoryAction,
+        now: u64,
+    ) -> Result<AuthenticatedAccess, AuthenticationError> {
+        if !snapshot.available {
+            return Err(AuthenticationError::Denied);
+        }
         let failure_bucket = snapshot.authority.failure_bucket(headers, repository);
         if self.failures.lock().limited(failure_bucket, now) {
             return Err(AuthenticationError::Denied);
@@ -386,9 +506,7 @@ impl TokenAuthority {
         let encoded = authorization
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or(AuthenticationError::Denied)?;
-        let mut raw = decode_token(encoded)?;
-        let actual = hmac_sha256(&self.pepper, &[b"mrml-git-token-v1", &raw]);
-        erase(&mut raw);
+        let actual = self.token_verifier(encoded)?;
         let (record, _) = indexed_record(records, &actual);
         let record = record.ok_or(AuthenticationError::Denied)?;
         if !constant_time_equal(&actual, &record.verifier) {
@@ -419,6 +537,13 @@ impl TokenAuthority {
             ],
         );
         usize::from(u16::from_be_bytes([digest[0], digest[1]])) % AUTH_FAILURE_BUCKETS
+    }
+
+    fn token_verifier(&self, encoded: &str) -> Result<[u8; 32], AuthenticationError> {
+        let mut raw = decode_token(encoded)?;
+        let verifier = hmac_sha256(&self.pepper, &[b"mrml-git-token-v1", &raw]);
+        erase(&mut raw);
+        Ok(verifier)
     }
 
     pub fn revoke_encoded_token(
@@ -523,6 +648,19 @@ impl TokenAuthority {
         let tag = hmac_sha256(&self.pepper, &[b"mrml-git-token-store-v2", &output]);
         output.extend(tag);
         Ok(output)
+    }
+
+    /// Read the generation marker of a token file. This does not authenticate
+    /// the records and can only be used to invalidate an authenticated snapshot.
+    pub fn snapshot_generation_marker(input: &[u8; 16]) -> Result<u64, AuthenticationError> {
+        if &input[..8] != TOKEN_STORE_MAGIC {
+            return Err(AuthenticationError::Denied);
+        }
+        let generation = u64::from_be_bytes(input[8..].try_into().unwrap());
+        if generation == 0 {
+            return Err(AuthenticationError::Denied);
+        }
+        Ok(generation)
     }
 
     pub fn decode_records(&self, input: &[u8]) -> Result<Vector<TokenRecord>, AuthenticationError> {
@@ -827,6 +965,59 @@ fn erase(bytes: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_publication_requires_a_current_unexpired_grant() {
+        let repository = RepositoryIdentity::parse("owner/repository").unwrap();
+        let policy = RepositoryAccessPolicy {
+            repository: repository.clone(),
+            profile: RepositoryProfile::Private,
+            revocation_generation: 1,
+        };
+        let authority = TokenAuthority::new([0x27; 32]).unwrap();
+        let (mut token, record) = authority
+            .issue(repository.clone(), AccessScopes::WRITE, 10, 30, 1, "writer")
+            .unwrap();
+        let headers = authorization(&token.reveal_once().unwrap());
+        let authentication = Shared::new(
+            GitdAuthentication::new(authority, [policy.clone()].into(), [record].into()).unwrap(),
+        );
+        let grant =
+            GitdAuthentication::authorize_receive(&authentication, &headers, &repository, 20)
+                .unwrap();
+        let published = core::cell::Cell::new(0);
+        let publish = || published.set(published.get() + 1);
+        assert_eq!(
+            grant.publish_with_clock(&repository, || Some(29), publish),
+            Ok(())
+        );
+        assert_eq!(
+            grant.publish_with_clock(&repository, || Some(30), publish),
+            Err(AuthenticationError::Denied)
+        );
+        assert_eq!(
+            grant.publish_with_clock(&repository, || None, publish),
+            Err(AuthenticationError::Denied)
+        );
+        authentication.mark_unavailable();
+        assert_eq!(
+            grant.publish_with_clock(&repository, || Some(25), publish),
+            Err(AuthenticationError::Denied)
+        );
+        authentication
+            .replace_authenticated_snapshot(
+                2,
+                TokenAuthority::new([0x27; 32]).unwrap(),
+                [policy].into(),
+                Vector::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            grant.publish_with_clock(&repository, || Some(25), publish),
+            Err(AuthenticationError::Denied)
+        );
+        assert_eq!(published.get(), 1);
+    }
 
     fn authorization(token: &str) -> Vector<Header> {
         [Header {
