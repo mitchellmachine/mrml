@@ -11,7 +11,7 @@ use mrml_kernel::{
     LAUNCH_REQUEST_BYTES, LaunchRequest, ProtectionBackend, ProtectionClaims, ProtectionPolicy,
     ProtectionReport, ProtectionSession, VBS_ATTESTATION_DATA_BYTES,
     VBS_RECEIPT_VERIFICATION_INPUT_BYTES, VBS_WORKLOAD_CHALLENGE_BYTES, VBS_WORKLOAD_RESULT_BYTES,
-    VbsAttestationData,
+    VbsAttestationData, VbsAuthorityOperation,
 };
 #[cfg(target_os = "windows")]
 use mrml_kernel::{
@@ -19,7 +19,7 @@ use mrml_kernel::{
     VBS_ATTESTATION_ENVELOPE_BYTES, VBS_ATTESTATION_REPORT_MAX_BYTES, VBS_AUTHORITY_CONTEXT_BYTES,
     VBS_SEALED_KEY_BLOB_MAX_BYTES, VBS_SEALED_KEY_CONFIRMATION_BYTES,
     VBS_SEALED_KEY_ENVELOPE_BYTES, VBS_WORKLOAD_SECRET_REQUEST_BYTES, VbsAttestationEnvelope,
-    VbsAttestationExpectation, VbsAuthorityContext, VbsAuthorityOperation, VbsSealedKeyEnvelope,
+    VbsAttestationExpectation, VbsAuthorityContext, VbsSealedKeyEnvelope,
 };
 
 #[cfg(test)]
@@ -521,6 +521,7 @@ enum AuthorityStatus {
     KeyAlreadyLoaded = 18,
     SecretReleaseDenied = 19,
     SecretConsumeFailed = 20,
+    OwnerLifecycleUnavailable = 21,
 }
 
 #[cfg(target_os = "windows")]
@@ -782,6 +783,13 @@ fn generate_sealed_secret()
     Ok((secret, envelope))
 }
 
+// VTL1 currently has no owner-backed monotonic lifecycle source. The enclave
+// can issue a diagnostic report while receipt and key operations fail closed.
+#[cfg(any(target_os = "windows", test))]
+fn available_without_owner_lifecycle(operation: VbsAuthorityOperation) -> bool {
+    operation == VbsAuthorityOperation::IssueAttestationReport
+}
+
 /// Strict-memory VTL1 authority entry. The host context and its buffers are
 /// never dereferenced directly; Vertdll performs both boundary copies.
 #[cfg(target_os = "windows")]
@@ -815,6 +823,9 @@ pub extern "system" fn mrml_launch_authority(context: *mut c_void) -> *mut c_voi
     let Ok(call) = VbsAuthorityContext::decode(&encoded_context) else {
         return AuthorityStatus::InvalidContext as usize as *mut c_void;
     };
+    if !available_without_owner_lifecycle(call.operation()) {
+        return AuthorityStatus::OwnerLifecycleUnavailable as usize as *mut c_void;
+    }
     match call.operation() {
         VbsAuthorityOperation::IssueReceipt
             if call.input_bytes() == LAUNCH_REQUEST_BYTES as u64
@@ -1409,7 +1420,7 @@ mod tests {
         input[LAUNCH_REQUEST_BYTES..].copy_from_slice(&receipt);
         let admitted = verify_authority_receipt(&input, &AUTHORITY_KEY).unwrap();
         assert!(admitted.mode().is_vbs_vtl1());
-        assert!(admitted.permits_secret_release());
+        assert!(!admitted.permits_secret_release());
         input[LAUNCH_REQUEST_BYTES + AUTHORITY_RECEIPT_BYTES - 1] ^= 1;
         assert_eq!(verify_authority_receipt(&input, &AUTHORITY_KEY), Err(()));
         assert_eq!(verify_authority_receipt(&input, &[0x72; 32]), Err(()));
@@ -1435,6 +1446,24 @@ mod tests {
             process_authority_request(&malformed, true, &AUTHORITY_KEY),
             Err(())
         );
+    }
+
+    #[test]
+    fn vbs_without_owner_lifecycle_allows_only_diagnostic_reports() {
+        use VbsAuthorityOperation::*;
+        assert!(available_without_owner_lifecycle(IssueAttestationReport));
+        for operation in [
+            IssueReceipt,
+            VerifyReceipt,
+            GenerateAttestationChallenge,
+            VerifyAttestationReport,
+            GenerateSealedKey,
+            LoadSealedKey,
+            GenerateWorkloadSecret,
+            ConsumeWorkloadSecret,
+        ] {
+            assert!(!available_without_owner_lifecycle(operation));
+        }
     }
 
     #[test]

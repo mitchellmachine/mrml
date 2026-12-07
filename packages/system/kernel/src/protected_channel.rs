@@ -715,7 +715,8 @@ impl AuthenticatedProtectionAdmission {
     /// Secret release remains fail-closed unless the authenticated decision is
     /// non-debug and explicitly claims both measurement and sealed-key support.
     pub const fn permits_secret_release(self) -> bool {
-        !self.admission.debug_allowed()
+        self.admission.has_lifetime_authority()
+            && !self.admission.debug_allowed()
             && self
                 .admission
                 .claims()
@@ -1016,7 +1017,7 @@ mod tests {
         assert_eq!(admitted.policy_measurement(), policy_measurement);
         assert!(!admitted.debug_allowed());
         assert_eq!(admitted.security_version(), 1);
-        assert!(admitted.permits_secret_release());
+        assert!(!admitted.permits_secret_release());
     }
 
     #[test]

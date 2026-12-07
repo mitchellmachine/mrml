@@ -275,6 +275,12 @@ pub enum ProtectionEvidenceSource {
 }
 
 impl ProtectionAdmission {
+    pub(super) const fn has_lifetime_authority(self) -> bool {
+        // VBS receipts authenticate evidence, but this backend cannot enforce
+        // an owner-backed lifecycle across enclave instances.
+        matches!(self.backend, ProtectionBackend::BareMetalMonitor)
+    }
+
     pub const fn evidence_source(self) -> ProtectionEvidenceSource {
         self.evidence_source
     }
