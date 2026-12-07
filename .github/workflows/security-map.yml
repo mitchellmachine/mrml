@@ -1,0 +1,33 @@
+name: MRML Security Map
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  security-map:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: bash tools/toolchain/install-oracle-6-ci.sh
+      - run: bash tools/toolchain/setup-oracle.sh
+      - name: Compile the Rust reporter
+        run: '"$MRML_ORACLE6_ROOT/bin/rustc" --edition 2021 -D warnings tools/security-map/main.rs -o /tmp/mrml-security-map'
+      - name: Render and check classification coverage
+        id: render
+        run: /tmp/mrml-security-map report "$GITHUB_SHA" docs/SECURITY_MAP.generated.md --strict
+      - name: Upload the security map
+        if: ${{ !cancelled() && (steps.render.outcome == 'success' || steps.render.outcome == 'failure') && hashFiles('docs/SECURITY_MAP.generated.md') != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mrml-security-map
+          path: |
+            docs/SECURITY_MAP.generated.md
+            docs/SECURITY_MAP_USAGE.md
+          if-no-files-found: error
