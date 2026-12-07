@@ -5,7 +5,6 @@ use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::{BYTES, Disk, WriteMode, require_only_usb, transfer};
 use crate::usb_image::SECTOR;
@@ -38,26 +37,8 @@ pub(super) fn privileged() -> bool {
     (unsafe { geteuid() }) == 0
 }
 
-pub(super) fn elevate(image: &Path) -> io::Result<()> {
-    let sudo = ["/usr/bin/sudo", "/bin/sudo"]
-        .into_iter()
-        .map(Path::new)
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| {
-            io::Error::other("sudo is unavailable; run mrml usb burn from a root terminal")
-        })?;
-    let mrml = std::env::current_exe()?.canonicalize()?;
-    let status = Command::new(sudo)
-        .arg("--")
-        .arg(mrml)
-        .args(["usb", "burn"])
-        .arg(image)
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other("elevated USB writer did not complete"));
-    }
-    Ok(())
-}
+pub(super) const MANUAL_BURN_PRIVILEGE: &str =
+    "manual USB burning requires an owner-trusted MRML installation in a root terminal";
 
 fn read(path: &Path, field: &str) -> io::Result<String> {
     Ok(fs::read_to_string(path.join(field))?.trim().to_owned())
