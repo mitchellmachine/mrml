@@ -88,7 +88,7 @@ impl ToolRegistry {
         registry.register(Shared::new(editor::ReplaceFileContentTool));
         registry.register(Shared::new(editor::ListDirTool));
         registry.register(Shared::new(editor::GrepSearchTool));
-        registry.register(Shared::new(editor::RunCommandTool));
+        registry.register(Shared::new(editor::RunCommandTool::unprivileged()));
         registry.register(Shared::new(git::GitCheckpointTool));
         registry.register(Shared::new(git::GitRollbackTool));
         registry.register(Shared::new(git::GitDiffTool));
