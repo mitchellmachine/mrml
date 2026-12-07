@@ -1,5 +1,5 @@
 use crate::deflate::{DeflateOutput, encode_zlib, stream_zlib};
-use crate::inflate::inflate_zlib_prefix;
+use crate::inflate::inflate_zlib_prefix_bounded;
 use crate::object_id_set::ObjectIdMap;
 use crate::pack_delta::select_deltas;
 use crate::{
@@ -254,6 +254,15 @@ pub fn parse_pack_with_index(
     source: &[u8],
     format: ObjectFormat,
 ) -> Result<(Vector<PackObject>, Vector<PackIndexEntry>), PackError> {
+    let mut remaining = usize::MAX;
+    parse_pack_with_index_bounded(source, format, &mut remaining)
+}
+
+pub(crate) fn parse_pack_with_index_bounded(
+    source: &[u8],
+    format: ObjectFormat,
+    expanded_remaining: &mut usize,
+) -> Result<(Vector<PackObject>, Vector<PackIndexEntry>), PackError> {
     let hash_length = format.hash_len();
     if source.len() < 12 + hash_length {
         return Err(PackError::Truncated);
@@ -323,8 +332,9 @@ pub fn parse_pack_with_index(
             }
             _ => Base::None,
         };
+        *expanded_remaining = expanded_remaining.checked_sub(size).ok_or(PackError::TooLarge)?;
         let (inflated, consumed) =
-            inflate_zlib_prefix(source.get(cursor..data_end).ok_or(PackError::Truncated)?)
+            inflate_zlib_prefix_bounded(source.get(cursor..data_end).ok_or(PackError::Truncated)?, size)
                 .map_err(|_| PackError::Compression)?;
         cursor = cursor.checked_add(consumed).ok_or(PackError::TooLarge)?;
         if inflated.len() != size {
@@ -412,7 +422,7 @@ pub fn parse_pack_with_index(
             let base = &decoded[base_index];
             (
                 base.object.kind,
-                apply_delta(&base.object.contents, &entry.inflated)?,
+                apply_delta(&base.object.contents, &entry.inflated, expanded_remaining)?,
             )
         } else {
             let kind = match entry.object_type {
@@ -424,7 +434,7 @@ pub fn parse_pack_with_index(
             };
             (kind, entry.inflated)
         };
-        let (id, _) = encode_loose_object_with_format(format, kind, &contents);
+        let id = hash_object(format, kind, &contents);
         let decoded_index = decoded.len();
         decoded.push(Decoded {
             offset: entry.offset,
@@ -599,7 +609,7 @@ fn adler32(source: &[u8]) -> u32 {
     b << 16 | a
 }
 
-fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vector<u8>, PackError> {
+fn apply_delta(base: &[u8], delta: &[u8], remaining: &mut usize) -> Result<Vector<u8>, PackError> {
     let mut cursor = 0;
     let base_size = delta_varint(delta, &mut cursor)?;
     if base_size != base.len() {
@@ -609,6 +619,9 @@ fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vector<u8>, PackError> {
     if result_size > MAX_OBJECT {
         return Err(PackError::TooLarge);
     }
+    *remaining = remaining
+        .checked_sub(result_size)
+        .ok_or(PackError::TooLarge)?;
     let mut output = Vector::new();
     while cursor < delta.len() {
         let opcode = delta[cursor];
@@ -758,7 +771,10 @@ mod tests {
     #[test]
     fn applies_copy_and_insert_delta() {
         let delta = [6, 7, 0x90, 3, 4, b'X', b'Y', b'Z', b'!'];
-        assert_eq!(&*apply_delta(b"native", &delta).unwrap(), b"natXYZ!");
+        assert_eq!(
+            &*apply_delta(b"native", &delta, &mut 32).unwrap(),
+            b"natXYZ!"
+        );
     }
     #[test]
     fn resolves_ofs_delta_in_pack() {
@@ -867,6 +883,27 @@ mod tests {
     #[test]
     fn full_buffer_reverse_ref_delta_scale_200() {
         parse_reverse_ordered_ref_delta_chain(200);
+    }
+
+    #[test]
+    fn ordinary_packs_share_an_expansion_budget() {
+        let format = ObjectFormat::Sha256;
+        let pack = encode_pack_with_format(
+            &[PackObject {
+                id: hash_object(format, ObjectKind::Blob, b"note"),
+                kind: ObjectKind::Blob,
+                contents: Vector::from(*b"note"),
+            }],
+            format,
+        )
+        .unwrap();
+        let mut remaining = 7;
+        assert!(parse_pack_with_index_bounded(&pack, format, &mut remaining).is_ok());
+        assert_eq!(remaining, 3);
+        assert!(matches!(
+            parse_pack_with_index_bounded(&pack, format, &mut remaining),
+            Err(PackError::TooLarge)
+        ));
     }
 
     #[test]

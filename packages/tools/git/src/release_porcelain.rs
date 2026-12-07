@@ -283,6 +283,8 @@ impl Repository {
         let mut status_directory_pins = Vector::new();
         let (repo, prefix) = if short_branch {
             let directory = canonical_path(start)?;
+            #[cfg(windows)]
+            require_local_worktree_path(&directory)?;
             if !path_is_directory(&directory) {
                 return Err(RepositoryError::UnsupportedLayout);
             }

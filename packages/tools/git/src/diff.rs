@@ -7,62 +7,78 @@ pub struct FileDiff {
     pub new: Option<Vector<u8>>,
 }
 
+pub const MAX_DIFF_OUTPUT: usize = 16 << 20;
+
+struct DiffOutput {
+    text: Text,
+    limit: usize,
+}
+
+impl core::fmt::Write for DiffOutput {
+    fn write_str(&mut self, value: &str) -> core::fmt::Result {
+        if value.len() > self.limit.saturating_sub(self.text.len()) {
+            return Err(core::fmt::Error);
+        }
+        self.text.try_push_str(value).map_err(|_| core::fmt::Error)
+    }
+}
+
 impl FileDiff {
     #[cfg(windows)]
-    pub(crate) fn unified_bounded(&self, budget: &mut usize) -> Option<Text> {
+    pub(crate) fn unified_bounded(&self, budget: &mut usize, output_limit: usize) -> Option<Text> {
         let old = self.old.as_deref().unwrap_or(&[]);
         let new = self.new.as_deref().unwrap_or(&[]);
         if let Some((old, new)) = text_pair(old, new) {
             charge_edit_cells(old, new, budget)?;
         }
-        Some(self.unified())
+        self.unified(output_limit)
     }
 
-    pub fn unified(&self) -> Text {
-        let mut output = mrml_runtime::mrml_format!("diff --mrml a/{0} b/{0}\n", self.path);
+    pub fn unified(&self, output_limit: usize) -> Option<Text> {
+        use core::fmt::Write as _;
+        let mut output = DiffOutput {
+            text: Text::new(),
+            limit: output_limit.min(MAX_DIFF_OUTPUT),
+        };
+        writeln!(output, "diff --mrml a/{0} b/{0}", self.path).ok()?;
         match (&self.old, &self.new) {
-            (None, Some(_)) => output.push_str("new file mode 100644\n"),
-            (Some(_), None) => output.push_str("deleted file mode 100644\n"),
+            (None, Some(_)) => output.write_str("new file mode 100644\n").ok()?,
+            (Some(_), None) => output.write_str("deleted file mode 100644\n").ok()?,
             _ => {}
         }
         let old = self.old.as_deref().unwrap_or(&[]);
         let new = self.new.as_deref().unwrap_or(&[]);
         let Some((old_text, new_text)) = text_pair(old, new) else {
-            output.push_str(&mrml_runtime::mrml_format!(
-                "Binary files a/{0} and b/{0} differ\n",
-                self.path
-            ));
-            return output;
+            writeln!(output, "Binary files a/{0} and b/{0} differ", self.path).ok()?;
+            return Some(output.text);
         };
+        if self.old.is_some() {
+            writeln!(output, "--- a/{}", self.path).ok()?;
+        } else {
+            output.write_str("--- /dev/null\n").ok()?;
+        }
+        if self.new.is_some() {
+            writeln!(output, "+++ b/{}", self.path).ok()?;
+        } else {
+            output.write_str("+++ /dev/null\n").ok()?;
+        }
         let old_lines = lines(old_text);
         let new_lines = lines(new_text);
-        output.push_str(&mrml_runtime::mrml_format!(
-            "--- {}\n+++ {}\n",
-            if self.old.is_some() {
-                mrml_runtime::mrml_format!("a/{}", self.path)
-            } else {
-                Text::from("/dev/null")
-            },
-            if self.new.is_some() {
-                mrml_runtime::mrml_format!("b/{}", self.path)
-            } else {
-                Text::from("/dev/null")
-            }
-        ));
-        output.push_str(&mrml_runtime::mrml_format!(
-            "@@ -1,{} +1,{} @@\n",
+        writeln!(
+            output,
+            "@@ -1,{} +1,{} @@",
             old_lines.len(),
             new_lines.len()
-        ));
-        let script = edit_script(&old_lines, &new_lines);
-        for (kind, line) in script {
-            output.push(kind);
-            output.push_str(line);
+        )
+        .ok()?;
+        for (kind, line) in edit_script(&old_lines, &new_lines) {
+            output.write_char(kind).ok()?;
+            output.write_str(line).ok()?;
             if !line.ends_with('\n') {
-                output.push('\n');
+                output.write_char('\n').ok()?;
             }
         }
-        output
+        Some(output.text)
     }
 }
 
@@ -188,9 +204,12 @@ impl StatRow {
 
 pub(crate) fn render_stat(rows: &[StatRow]) -> Option<Text> {
     use core::fmt::Write;
-    let mut out = Text::new();
+    let mut out = DiffOutput {
+        text: Text::new(),
+        limit: MAX_DIFF_OUTPUT,
+    };
     if rows.is_empty() {
-        return Some(out);
+        return Some(out.text);
     }
     let max_name = rows.iter().map(|row| row.path.len()).max()?;
     let max_changes = rows
@@ -221,17 +240,17 @@ pub(crate) fn render_stat(rows: &[StatRow]) -> Option<Text> {
                 }
                 write!(out, "{total:>digits$}").ok()?;
                 if total != 0 {
-                    out.push(' ');
+                    out.write_char(' ').ok()?;
                     for _ in 0..inserted {
-                        out.push('+');
+                        out.write_char('+').ok()?;
                     }
                     for _ in 0..deleted {
-                        out.push('-');
+                        out.write_char('-').ok()?;
                     }
                 }
                 inserted_total += inserted;
                 deleted_total += deleted;
-                out.push('\n');
+                out.write_char('\n').ok()?;
             }
             StatCount::Binary { old, new } => {
                 writeln!(out, "Bin {old} -> {new} bytes").ok()?;
@@ -256,13 +275,25 @@ pub(crate) fn render_stat(rows: &[StatRow]) -> Option<Text> {
         )
         .ok()?;
     }
-    out.push('\n');
-    Some(out)
+    out.write_char('\n').ok()?;
+    Some(out.text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unified_output_respects_remaining_capacity() {
+        let patch = FileDiff {
+            path: "note.txt".into(),
+            old: None,
+            new: Some(Vector::from(*b"note\n")),
+        };
+        let size = patch.unified(MAX_DIFF_OUTPUT).unwrap().len();
+        assert!(patch.unified(size - 1).is_none());
+        assert_eq!(patch.unified(size).unwrap().len(), size);
+    }
+
     #[test]
     fn emits_line_edits_and_binary_marker() {
         let patch = FileDiff {
@@ -270,7 +301,7 @@ mod tests {
             old: Some(Vector::from(*b"one\ntwo\n")),
             new: Some(Vector::from(*b"one\nthree\n")),
         }
-        .unified();
+        .unified(MAX_DIFF_OUTPUT).unwrap();
         assert!(patch.contains(" one\n"));
         assert!(patch.contains("-two\n"));
         assert!(patch.contains("+three\n"));
@@ -279,7 +310,7 @@ mod tests {
             old: Some(Vector::from([0u8])),
             new: Some(Vector::from([1u8])),
         }
-        .unified();
+        .unified(MAX_DIFF_OUTPUT).unwrap();
         assert!(binary.contains("Binary files"));
     }
 }

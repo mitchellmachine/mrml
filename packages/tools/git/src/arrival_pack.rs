@@ -1159,7 +1159,14 @@ pub(crate) fn write_scratch_object(
     id: ObjectId,
     kind: crate::ObjectKind,
     contents: &[u8],
+    remaining: &mut u64,
 ) -> Result<(), DurableFailure> {
+    let bytes = (contents.len() as u64)
+        .checked_add(1)
+        .ok_or(DurableFailure::DiskFull)?;
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or(DurableFailure::DiskFull)?;
     let mut file = File::create_new(&join_path(directory, &id.to_hex()))
         .map_err(|_| DurableFailure::StaleLock)?;
     let kind = match kind {

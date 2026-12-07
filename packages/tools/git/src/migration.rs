@@ -63,21 +63,15 @@ fn roots(repo: &Repository) -> Result<Roots> {
             return Err("finish the in-progress Git operation before migration");
         }
     }
-    let mut out = repo.packed_references().map_err(|_| BAD)?;
-    let mut loose = Vector::new();
-    repo.collect_references(&join_path(&repo.git_dir, "refs"), "refs", &mut loose)
-        .map_err(|_| BAD)?;
-    for (name, id) in loose {
-        if let Some(entry) = out.iter_mut().find(|(n, _)| n == &name) {
-            entry.1 = id;
-        } else {
-            out.push((name, id));
-        }
-    }
+    let out: Roots = repo
+        .ref_graph_roots()
+        .map_err(|_| BAD)?
+        .into_iter()
+        .filter(|(name, _)| name != "HEAD")
+        .collect();
     if out.is_empty() || out.len() > CAP {
         return Err(BAD);
     }
-    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (name, _) in &out {
         validate_reference(name).map_err(|_| BAD)?;
         if !(name.starts_with("refs/heads/") || name.starts_with("refs/tags/") || name == NOTES) {
@@ -423,15 +417,18 @@ impl Plan {
         {
             return Err(BAD);
         }
-        let refs = roots(repo)?;
-        if refs.len() != self.refs.iter().filter(|(n, _)| n != NOTES).count() {
-            return Err("converted ref inventory mismatch");
-        }
-        for (name, new) in refs {
-            let (_, old) = self.refs.iter().find(|(n, _)| *n == name).ok_or(BAD)?;
-            if self.get(*old)?.new != new {
-                return Err(BAD);
+        let mut expected = Vector::new();
+        for (name, old) in &self.refs {
+            if name != NOTES {
+                let entry = self.get(*old)?;
+                if entry.evidence {
+                    return Err("converted ref points to archive evidence");
+                }
+                expected.push((name.clone(), entry.new));
             }
+        }
+        if roots(repo)? != expected {
+            return Err("converted ref inventory mismatch");
         }
         for e in &self.entries {
             if e.evidence {
@@ -443,5 +440,39 @@ impl Plan {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converted_inventory_matches_an_ordinary_branch() {
+        let directory = join_path(
+            &mrml_runtime::temporary_directory(),
+            &f!("mrml-migration-refs-{}", mrml_runtime::process_id()),
+        );
+        let source =
+            Repository::init_with_format(&join_path(&directory, "source"), ObjectFormat::Sha1)
+                .unwrap();
+        mrml_runtime::write_file(&join_path(&source.worktree, "note"), b"ordinary\n").unwrap();
+        source.stage(&[Text::from("note")]).unwrap();
+        source
+            .commit("ordinary", "MRML", "mrml@example.invalid", 1)
+            .unwrap();
+        let plan = Plan::read(
+            &source,
+            &AllowedSigningKey::Ed25519([0; 32]),
+            &[0; mrml_crypto::ML_DSA_65_PUBLIC_KEY_BYTES],
+        )
+        .unwrap();
+        let converted = plan
+            .materialize(&join_path(&directory, "converted"), false)
+            .unwrap();
+        plan.check_target(&converted).unwrap();
+        drop(converted);
+        drop(source);
+        mrml_runtime::remove_dir_all(&directory).unwrap();
     }
 }

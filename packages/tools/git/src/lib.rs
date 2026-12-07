@@ -140,7 +140,7 @@ pub use detached_commit_proof::{
 pub use detached_commit_proof_file::{
     DetachedCommitProofFileError, DurableDetachedCommitProofDirectory,
 };
-pub use diff::FileDiff;
+pub use diff::{FileDiff, MAX_DIFF_OUTPUT};
 pub use gitd_core::{
     AnnotatedTagDetails, AnnotatedTagPage, BlobPage, BoundedRead, BoundedWrite,
     CandidateRefTransaction, CandidateRefUpdate, CommitDetails, CommitPage, FullRefName,
@@ -235,15 +235,16 @@ pub use ref_state::{
 };
 pub use ref_state_file::ActiveRefFile;
 pub use remote::{
-    FetchError, FetchResult, PushError, PushResult, RemoteInfo, check_ssh, fetch_https,
-    fetch_https_authenticated, fetch_dual_https, fetch_mirror_objects, publish_dual_https, fetch_ssh, inspect_ssh, push_https_authenticated,
-    push_https_protected_authenticated, push_ssh,
+    FetchError, FetchResult, PushError, PushResult, RemoteInfo, check_ssh, fetch_dual_https,
+    fetch_https, fetch_https_authenticated, fetch_mirror_objects, fetch_ssh, inspect_ssh,
+    publish_dual_https, push_https_authenticated, push_https_protected_authenticated, push_ssh,
+};
+pub use repository::{
+    BlameLine, DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, FetchPackLimits, GitSignatureFormat,
+    LocalCommitVerification, MergeOutcome, NativeChange, NativeChangeKind, RebaseOutcome,
+    Repository, RepositoryError, dual_commit_binding,
 };
 pub use repository::{CheckpointPlan, LocalClonePlan, PlannedCheckpointObject, mailbox, migration};
-pub use repository::{DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, dual_commit_binding,
-    BlameLine, FetchPackLimits, GitSignatureFormat, LocalCommitVerification, MergeOutcome, NativeChange, NativeChangeKind,
-    RebaseOutcome, Repository, RepositoryError,
-};
 pub use repository_view::{
     FilesystemRepositoryView, MAX_VERIFICATION_SUMMARY_EVIDENCE,
     PRODUCTION_FULL_PACK_CACHE_ENABLED, VerificationSummaryEvidence, VerificationSummaryStore,

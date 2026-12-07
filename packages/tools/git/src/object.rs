@@ -1,7 +1,7 @@
 use core::fmt;
 use mrml_runtime::{Text, Vector};
 
-use crate::inflate::inflate_zlib;
+use crate::inflate::inflate_zlib_bounded;
 use crate::{ObjectFormat, ObjectId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,7 +75,15 @@ pub fn encode_loose_object_with_format(
 }
 
 pub fn decode_loose_object(source: &[u8]) -> Result<Object, ObjectError> {
-    let plain = inflate_zlib(source).map_err(|_| ObjectError::InvalidBlock)?;
+    decode_loose_object_bounded(source, 512 * 1024 * 1024).map(|(object, _)| object)
+}
+
+pub(crate) fn decode_loose_object_bounded(
+    source: &[u8],
+    max_output: usize,
+) -> Result<(Object, usize), ObjectError> {
+    let plain = inflate_zlib_bounded(source, max_output).map_err(|_| ObjectError::InvalidBlock)?;
+    let expanded = plain.len();
     let nul = plain
         .iter()
         .position(|byte| *byte == 0)
@@ -95,7 +103,7 @@ pub fn decode_loose_object(source: &[u8]) -> Result<Object, ObjectError> {
     }
     let mut contents = Vector::new();
     contents.extend(plain[nul + 1..].iter().copied());
-    Ok(Object { kind, contents })
+    Ok((Object { kind, contents }, expanded))
 }
 
 impl fmt::Display for ObjectError {

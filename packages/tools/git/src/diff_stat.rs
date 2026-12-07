@@ -12,15 +12,18 @@ fn append_detail(
     diff: FileDiff,
     edit_budget: &mut usize,
 ) -> Result<(), RepositoryError> {
-    const MAX_DETAIL_BYTES: usize = 16 << 20;
-    let detail = diff
-        .unified_bounded(edit_budget)
+    let remaining = crate::diff::MAX_DIFF_OUTPUT
+        .checked_sub(output.len() + 1)
         .ok_or(RepositoryError::FileTooLarge)?;
-    if output.len() + detail.len() + 1 > MAX_DETAIL_BYTES {
-        return Err(RepositoryError::FileTooLarge);
-    }
-    output.push_str(&detail);
-    output.push('\n');
+    let detail = diff
+        .unified_bounded(edit_budget, remaining)
+        .ok_or(RepositoryError::FileTooLarge)?;
+    output
+        .try_push_str(&detail)
+        .map_err(|_| RepositoryError::FileTooLarge)?;
+    output
+        .try_push('\n')
+        .map_err(|_| RepositoryError::FileTooLarge)?;
     Ok(())
 }
 
