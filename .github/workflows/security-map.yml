@@ -15,8 +15,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - run: bash tools/toolchain/install-oracle-6-ci.sh
+      - run: bash tools/toolchain/setup-oracle.sh
       - name: Compile the Rust reporter
-        run: rustc +stable --edition 2021 -D warnings tools/security-map/main.rs -o /tmp/mrml-security-map
+        run: '"$MRML_ORACLE6_ROOT/bin/rustc" --edition 2021 -D warnings tools/security-map/main.rs -o /tmp/mrml-security-map'
       - name: Render and check classification coverage
         id: render
         run: /tmp/mrml-security-map report "$GITHUB_SHA" docs/SECURITY_MAP.generated.md --strict
