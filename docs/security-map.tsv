@@ -128,3 +128,6 @@ path	packages/apps/terminal-probe	Test fixtures
 path	packages/tools/zipformer-lab	Test fixtures
 area	Repository inventory tooling	Very Low	Read-only source inventory and arithmetic; report accuracy is the primary concern
 path	tools/security-map	Repository inventory tooling
+
+# Verified Daybreak full-repository scan (no path limit).
+evidence	scan	2026-12-07	637a7276c0a080ee1888443e13fa037ff7c8c4c1	.
