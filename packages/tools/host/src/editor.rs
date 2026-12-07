@@ -402,7 +402,20 @@ impl Tool for GrepSearchTool {
     }
 }
 
-pub struct RunCommandTool;
+pub struct RunCommandTool {
+    authorized: bool,
+}
+
+impl RunCommandTool {
+    pub const fn unprivileged() -> Self {
+        Self { authorized: false }
+    }
+
+    /// For trusted frontends routing a direct user command, outside model dispatch.
+    pub const fn user_authorized() -> Self {
+        Self { authorized: true }
+    }
+}
 impl Tool for RunCommandTool {
     fn name(&self) -> &'static str {
         "run_command"
@@ -430,6 +443,9 @@ impl Tool for RunCommandTool {
     }
 
     async fn execute(&self, workspace_root: &str, args: serde_json::Value) -> Result<String> {
+        if !self.authorized {
+            return Err(anyhow!("Shell execution requires a direct user command"));
+        }
         let cmd_str = args["command_line"]
             .as_str()
             .or_else(|| args["command"].as_str())
@@ -568,7 +584,11 @@ mod tests {
             let command = "Write-Output tool-ok";
             #[cfg(not(windows))]
             let command = "printf tool-ok";
-            let output = RunCommandTool
+            assert!(RunCommandTool::unprivileged()
+                .execute(&root, json!({"command_line": command}))
+                .await
+                .is_err());
+            let output = RunCommandTool::user_authorized()
                 .execute(&root, json!({"command_line": command}))
                 .await
                 .unwrap();

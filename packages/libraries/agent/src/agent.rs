@@ -10,6 +10,7 @@ use crate::config::{AgentMode, Config};
 use crate::markdown::print_rich_markdown;
 use crate::rules::WorkspaceRules;
 use crate::tools::ToolRegistry;
+use mrml_tools::Tool as _;
 
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -35,56 +36,22 @@ fn requests_live_local_time(input: &str) -> bool {
         || normalized.contains("time right now")
 }
 
-fn verified_time_answer(tool_output: &str) -> Option<mrml_runtime::Text> {
-    let stdout = tool_output
-        .split("--- STDOUT ---")
-        .nth(1)?
-        .split("--- STDERR ---")
-        .next()?;
-    let value = stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && *line != "(empty)")?;
-    Some(
-        format!("The current local time is **{value}**.")
-            .as_str()
-            .into(),
+fn explicitly_requested_command(input: &str) -> Option<&str> {
+    let command = input.strip_prefix("/run ")?.trim();
+    (!command.is_empty()).then_some(command)
+}
+
+fn model_may_call_tool(name: &str) -> bool {
+    matches!(name, "view_file" | "list_dir" | "grep_search")
+}
+
+fn system_message(config: &Config) -> ChatMessage {
+    ChatMessage::system(
+        config
+            .system_prompt
+            .clone()
+            .unwrap_or_else(|| config.get_system_prompt(config.mode)),
     )
-}
-
-fn verified_command_answer(tool_output: &str) -> Option<mrml_runtime::Text> {
-    let stdout = tool_output
-        .split("--- STDOUT ---")
-        .nth(1)?
-        .split("--- STDERR ---")
-        .next()?
-        .trim();
-    if stdout.is_empty() || stdout == "(empty)" {
-        None
-    } else {
-        Some(
-            format!("The command printed:\n\n```text\n{}\n```", stdout)
-                .as_str()
-                .into(),
-        )
-    }
-}
-
-fn explicitly_requested_command(input: &str) -> Option<mrml_runtime::Text> {
-    let normalized = Text::from(input).to_ascii_lowercase();
-    if !normalized.contains("run_command") {
-        return None;
-    }
-    let start = normalized.find("execute ")? + "execute ".len();
-    let remainder = &input[start..];
-    let remainder_lower = Text::from(remainder).to_ascii_lowercase();
-    let end = [", then", ", and then", " then tell", " and tell"]
-        .iter()
-        .filter_map(|marker| remainder_lower.find(marker))
-        .min()
-        .unwrap_or(remainder.len());
-    let command = remainder[..end].trim().trim_matches(['`', '\'', '"']);
-    (!command.is_empty()).then(|| command.into())
 }
 
 impl MrmlAgent {
@@ -93,16 +60,7 @@ impl MrmlAgent {
         let registry = ToolRegistry::new();
         let workspace_rules = WorkspaceRules::discover(&config.workspace_root);
 
-        let system_prompt = if let Some(custom) = &config.system_prompt {
-            custom.clone()
-        } else {
-            config
-                .get_system_prompt(config.mode, &workspace_rules.combined_instructions)
-                .as_str()
-                .into()
-        };
-
-        let history = [ChatMessage::system(system_prompt)].into_iter().collect();
+        let history = [system_message(&config)].into_iter().collect();
 
         crate::tools::media::set_speech_enabled(false);
 
@@ -139,12 +97,59 @@ impl MrmlAgent {
     }
 
     pub fn reset_context(&mut self) {
-        let system_prompt = self.config.get_system_prompt(
-            self.config.mode,
-            &self.workspace_rules.combined_instructions,
-        );
-        self.history = [ChatMessage::system(system_prompt)].into_iter().collect();
+        self.history = [system_message(&self.config)].into_iter().collect();
         println!("{}", "Context cleared.".green());
+    }
+
+    async fn dispatch_model_tool(&self, name: &str, args: serde_json::Value) -> Result<Text> {
+        if !model_may_call_tool(name) {
+            return Err(mrml_tools::tool_error(
+                "This tool requires an explicit user action outside model dispatch",
+            ));
+        }
+        let tool = self
+            .registry
+            .get(name)
+            .ok_or_else(|| mrml_tools::tool_error("Unknown tool"))?;
+        tool.execute(&self.config.workspace_root, args).await
+    }
+
+    async fn execute_user_tool<'a>(&self, request: &'a str) -> Result<(&'a str, Text)> {
+        let (name, arguments) = request.split_once(' ').ok_or_else(|| {
+            mrml_tools::tool_error("Use /tool followed by a tool name and a JSON object")
+        })?;
+        let arguments: serde_json::Value = serde_json::from_str(arguments)?;
+        let tool = self
+            .registry
+            .get(name)
+            .ok_or_else(|| mrml_tools::tool_error("Unknown tool"))?;
+        let result = tool.execute(&self.config.workspace_root, arguments).await?;
+        Ok((name, result))
+    }
+
+    async fn handle_local_request<'a>(
+        &self,
+        input: &'a str,
+    ) -> Result<Option<(Option<&'a str>, Text)>> {
+        if let Some(command) = explicitly_requested_command(input) {
+            let args = serde_json::json!({ "command_line": (command) });
+            let result = mrml_tools::editor::RunCommandTool::user_authorized()
+                .execute(&self.config.workspace_root, args)
+                .await?;
+            return Ok(Some((Some("run_command"), result)));
+        }
+        if let Some(request) = input.strip_prefix("/tool ") {
+            let (name, result) = self.execute_user_tool(request).await?;
+            return Ok(Some((Some(name), result)));
+        }
+        if requests_live_local_time(input) {
+            let timestamp = crate::platform::local_timestamp_string();
+            return Ok(Some((
+                None,
+                format!("The current local time is **{timestamp}**."),
+            )));
+        }
+        Ok(None)
     }
 
     pub fn get_rules(&self) -> &WorkspaceRules {
@@ -357,10 +362,10 @@ impl MrmlAgent {
             Ok(resp) => {
                 if let Some(choice) = resp.choices.first() {
                     if let Some(summary_text) = choice.message.get_text_content() {
-                        let summary_msg = ChatMessage::user(format!(
-                            "[COMPACTED CONTEXT SUMMARY]:\n{}",
-                            summary_text
-                        ));
+                        let summary_msg = ChatMessage::assistant(
+                            Some(format!("[COMPACTED CONTEXT SUMMARY]:\n{}", summary_text)),
+                            None,
+                        );
 
                         let mut new_history = Vector::new();
                         if let Some(sys) = system_msg {
@@ -429,7 +434,26 @@ impl MrmlAgent {
             .map(ChatMessage::from_json)
             .collect::<mrml_model::error::Result<Vector<_>>>()
             .map_err(mrml_error::Error::with_source)?;
-        self.history = history.into_iter().collect();
+        self.history = core::iter::once(system_message(&self.config))
+            .chain(
+                history
+                    .into_iter()
+                    .filter_map(|message| match message.role.as_str() {
+                        "user" | "assistant" | "tool" => {
+                            message.get_text_content().map(|content| {
+                                ChatMessage::assistant(
+                                    Some(format!(
+                                        "[Saved conversation, {}]:\n{content}",
+                                        message.role
+                                    )),
+                                    None,
+                                )
+                            })
+                        }
+                        _ => None,
+                    }),
+            )
+            .collect();
         println!("Loaded session: {}", name.cyan());
         Ok(file_path)
     }
@@ -464,89 +488,32 @@ impl MrmlAgent {
     where
         F: FnMut(StreamEvent) + Send + 'static,
     {
+        if let Some((name, result)) = self.handle_local_request(user_input).await? {
+            if let Some(name) = name {
+                event_sink(StreamEvent::ToolExecuted {
+                    name: name.into(),
+                    result: result.clone(),
+                });
+            }
+            self.history.push(ChatMessage::user(user_input));
+            self.history
+                .push(ChatMessage::assistant(Some(result.clone()), None));
+            event_sink(StreamEvent::Content(result.clone()));
+            event_sink(StreamEvent::Finish("stop".into()));
+            return Ok((result, Text::new()));
+        }
         if self.estimated_tokens() >= self.config.max_context_tokens {
             self.compact_context(self.config.max_context_tokens / 2)
                 .await?;
         }
 
         self.history.push(ChatMessage::user(user_input));
-        // Keep the model prompt stable. Explicit commands are routed below without
-        // inference, so changing the advertised schema set only perturbs ordinary
-        // Gemma completions and cannot improve that fast path.
-        let tool_defs = self.registry.definitions();
-
-        // Live clock queries have one unambiguous tool dependency. Route them
-        // deterministically instead of asking the language model to decide
-        // whether it has clock access; the model still turns the verified tool
-        // result into the user-facing answer.
-        let is_clock_request = requests_live_local_time(user_input);
-        let explicit_command = explicitly_requested_command(user_input);
-        if is_clock_request || explicit_command.is_some() {
-            #[cfg(windows)]
-            let clock_command = "Get-Date -Format \"yyyy-MM-dd HH:mm:ss zzz\"";
-            #[cfg(not(windows))]
-            let clock_command = "date '+%Y-%m-%d %H:%M:%S %z'";
-            let command = explicit_command.unwrap_or_else(|| clock_command.into());
-            let call_id = format!("clock-{}", self.history.len());
-            let args = serde_json::json!({ "command_line": (command.as_str()) });
-            let tool_call = crate::client::ToolCall {
-                id: call_id.as_str().into(),
-                tool_type: "function".into(),
-                function: crate::client::FunctionCall {
-                    name: "run_command".into(),
-                    arguments: serde_json::stringify(&args),
-                },
-            };
-            println!(
-                "\n{} Requesting tool {} with args: {}",
-                "🔧 [Tool Call]".bold().yellow(),
-                "run_command".cyan(),
-                serde_json::stringify(&args).dimmed()
-            );
-            self.history
-                .push(ChatMessage::assistant(None, Some([tool_call].into())));
-            let result = self
-                .registry
-                .get("run_command")
-                .unwrap()
-                .execute(&self.config.workspace_root, args)
-                .await;
-            match result {
-                Ok(output) => {
-                    println!("⚡ Executing {}", "run_command".cyan());
-                    println!("📥 Tool Output:\n{}", output.dimmed());
-                    self.history
-                        .push(ChatMessage::tool(call_id, "run_command", output.clone()));
-                    event_sink(StreamEvent::ToolExecuted {
-                        name: "run_command".into(),
-                        result: output.as_str().into(),
-                    });
-                    if is_clock_request {
-                        if let Some(answer) = verified_time_answer(&output) {
-                            event_sink(StreamEvent::Content(answer.as_str().into()));
-                            event_sink(StreamEvent::Finish("stop".into()));
-                            self.history
-                                .push(ChatMessage::assistant(Some(answer.as_str().into()), None));
-                            return Ok((answer, mrml_runtime::Text::new()));
-                        }
-                    } else {
-                        if let Some(answer) = verified_command_answer(&output) {
-                            event_sink(StreamEvent::Content(answer.as_str().into()));
-                            event_sink(StreamEvent::Finish("stop".into()));
-                            self.history
-                                .push(ChatMessage::assistant(Some(answer.as_str().into()), None));
-                            return Ok((answer, mrml_runtime::Text::new()));
-                        }
-                    }
-                }
-                Err(error) => {
-                    let output = format!("Tool execution failed: {error}");
-                    println!("{}: {}", "✖".red(), output);
-                    self.history
-                        .push(ChatMessage::tool(call_id, "run_command", output));
-                }
-            }
-        }
+        let tool_defs = self
+            .registry
+            .definitions()
+            .into_iter()
+            .filter(|definition| model_may_call_tool(&definition.function.name))
+            .collect::<Vector<_>>();
 
         let mut final_content = mrml_runtime::Text::new();
         let mut final_thought = mrml_runtime::Text::new();
@@ -622,14 +589,7 @@ impl MrmlAgent {
                     }
                 };
 
-                let tool_opt = self.registry.get(name);
-                let tool_result = match tool_opt {
-                    Some(tool) => tool.execute(&self.config.workspace_root, parsed_args).await,
-                    None => Err(mrml_tools::tool_error(format!(
-                        "Unknown tool requested: {}",
-                        name
-                    ))),
-                };
+                let tool_result = self.dispatch_model_tool(name, parsed_args).await;
 
                 match tool_result {
                     Ok(output) => {
@@ -660,82 +620,25 @@ impl MrmlAgent {
     }
 
     pub async fn run_turn(&mut self, user_input: &str) -> Result<()> {
+        if let Some((_, result)) = self.handle_local_request(user_input).await? {
+            self.history.push(ChatMessage::user(user_input));
+            self.history
+                .push(ChatMessage::assistant(Some(result.clone()), None));
+            println!("{result}");
+            return Ok(());
+        }
         if self.estimated_tokens() >= self.config.max_context_tokens {
             self.compact_context(self.config.max_context_tokens / 2)
                 .await?;
         }
 
         self.history.push(ChatMessage::user(user_input));
-        let tool_defs = self.registry.definitions();
-
-        let is_clock_request = requests_live_local_time(user_input);
-        let explicit_command = explicitly_requested_command(user_input);
-        if is_clock_request || explicit_command.is_some() {
-            #[cfg(windows)]
-            let clock_command = "Get-Date -Format \"yyyy-MM-dd HH:mm:ss zzz\"";
-            #[cfg(not(windows))]
-            let clock_command = "date '+%Y-%m-%d %H:%M:%S %z'";
-            let command = explicit_command.unwrap_or_else(|| clock_command.into());
-            let call_id = format!("clock-{}", self.history.len());
-            let args = serde_json::json!({ "command_line": (command.as_str()) });
-            let tool_call = crate::client::ToolCall {
-                id: call_id.as_str().into(),
-                tool_type: "function".into(),
-                function: crate::client::FunctionCall {
-                    name: "run_command".into(),
-                    arguments: serde_json::stringify(&args),
-                },
-            };
-            println!(
-                "\n{} Requesting tool {} with args: {}",
-                "🔧 [Tool Call]".bold().yellow(),
-                "run_command".cyan(),
-                serde_json::stringify(&args).dimmed()
-            );
-            self.history
-                .push(ChatMessage::assistant(None, Some([tool_call].into())));
-            println!("⚡ Executing {}", "run_command".cyan());
-            let result = self
-                .registry
-                .get("run_command")
-                .unwrap()
-                .execute(&self.config.workspace_root, args)
-                .await;
-            match result {
-                Ok(output) => {
-                    println!("📥 Tool Output:\n{}", output.dimmed());
-                    self.history
-                        .push(ChatMessage::tool(call_id, "run_command", output.clone()));
-                    if is_clock_request {
-                        if let Some(answer) = verified_time_answer(&output) {
-                            print!("\n{}: {}", "🤖 MRML".bold().green(), answer);
-                            println!("\n{}", "─── 🎨 Rich Formatted Output ───".dimmed());
-                            print_rich_markdown(&answer);
-                            println!("{}", "────────────────────────────────".dimmed());
-                            self.history
-                                .push(ChatMessage::assistant(Some(answer.as_str().into()), None));
-                            return Ok(());
-                        }
-                    } else {
-                        if let Some(answer) = verified_command_answer(&output) {
-                            print!("\n{}: {}", "🤖 MRML".bold().green(), answer);
-                            println!("\n{}", "─── 🎨 Rich Formatted Output ───".dimmed());
-                            print_rich_markdown(&answer);
-                            println!("{}", "────────────────────────────────".dimmed());
-                            self.history
-                                .push(ChatMessage::assistant(Some(answer.as_str().into()), None));
-                            return Ok(());
-                        }
-                    }
-                }
-                Err(error) => {
-                    let output = format!("Tool execution failed: {error}");
-                    println!("{}: {}", "✖".red(), output);
-                    self.history
-                        .push(ChatMessage::tool(call_id, "run_command", output));
-                }
-            }
-        }
+        let tool_defs = self
+            .registry
+            .definitions()
+            .into_iter()
+            .filter(|definition| model_may_call_tool(&definition.function.name))
+            .collect::<Vector<_>>();
 
         let mut last_model_output: Option<mrml_runtime::Text> = None;
         let mut model_output_repeat_count = 0;
@@ -918,17 +821,7 @@ impl MrmlAgent {
                     }
                 };
 
-                let tool_opt = self.registry.get(name);
-                let tool_result = match tool_opt {
-                    Some(tool) => {
-                        println!("⚡ Executing {}", name.cyan());
-                        tool.execute(&self.config.workspace_root, parsed_args).await
-                    }
-                    None => Err(mrml_tools::tool_error(format!(
-                        "Unknown tool requested: {}",
-                        name
-                    ))),
-                };
+                let tool_result = self.dispatch_model_tool(name, parsed_args).await;
 
                 match tool_result {
                     Ok(output) => {
@@ -978,8 +871,8 @@ fn validate_session_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        explicitly_requested_command, requests_live_local_time, validate_session_name,
-        verified_command_answer, verified_time_answer,
+        explicitly_requested_command, model_may_call_tool, requests_live_local_time,
+        validate_session_name,
     };
 
     #[test]
@@ -995,32 +888,54 @@ mod tests {
     }
 
     #[test]
-    fn formats_only_verified_command_stdout() {
-        let output =
-            "Exit Code: 0\n--- STDOUT ---\n2026-08-18 12:49:24 -02:30\n--- STDERR ---\n(empty)";
-        assert_eq!(
-            verified_time_answer(output).as_deref(),
-            Some("The current local time is **2026-08-18 12:49:24 -02:30**.")
-        );
-        assert!(verified_time_answer("Tool execution failed").is_none());
-    }
-
-    #[test]
     fn extracts_only_explicit_run_commands() {
-        assert_eq!(explicitly_requested_command(
-            "Use the run_command tool to execute Write-Output MRML_TOOL_OK, then tell me what printed"
-        ).as_deref(), Some("Write-Output MRML_TOOL_OK"));
+        assert_eq!(
+            explicitly_requested_command("/run Write-Output MRML_TOOL_OK"),
+            Some("Write-Output MRML_TOOL_OK")
+        );
+        assert!(
+            explicitly_requested_command("Review this example: /run Write-Output MRML_TOOL_OK")
+                .is_none()
+        );
         assert!(explicitly_requested_command("Explain what this command does").is_none());
     }
 
     #[test]
-    fn formats_verified_command_stdout() {
-        let output = "Exit Code: 0\n--- STDOUT ---\nMRML_TOOL_OK\n--- STDERR ---\n(empty)";
-        assert_eq!(
-            verified_command_answer(output).as_deref(),
-            Some("The command printed:\n\n```text\nMRML_TOOL_OK\n```")
-        );
+    fn local_clock_and_denied_tool_need_no_inference() {
+        let agent = super::MrmlAgent::new(super::Config::default());
+        mrml_tools::block_on(async {
+            let (tool, answer) = agent
+                .handle_local_request("What time is it?")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(tool.is_none());
+            assert!(answer.contains("The current local time"));
+            assert!(
+                agent
+                    .dispatch_model_tool("write_file", serde_json::Value::Null)
+                    .await
+                    .is_err()
+            );
+        });
     }
+
+    #[test]
+    fn model_dispatch_allows_only_workspace_reads() {
+        assert!(model_may_call_tool("view_file"));
+        assert!(model_may_call_tool("list_dir"));
+        for tool in [
+            "run_command",
+            "write_file",
+            "git_rollback",
+            "web_fetch",
+            "take_screenshot",
+            "new_tool",
+        ] {
+            assert!(!model_may_call_tool(tool));
+        }
+    }
+
 
     #[test]
     fn session_names_cannot_escape_the_session_directory() {

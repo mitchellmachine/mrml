@@ -1,10 +1,8 @@
-use core::fmt::Write as _;
 use mrml_runtime::{Text, Vector};
 
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceRules {
     pub rule_sources: Vector<Text>,
-    pub combined_instructions: Text,
 }
 
 impl WorkspaceRules {
@@ -19,7 +17,6 @@ impl WorkspaceRules {
         ];
 
         let mut sources = Vector::new();
-        let mut instructions = Text::new();
 
         for name in &candidate_names {
             let candidate_path = mrml_runtime::join_path(workspace_root, name);
@@ -28,14 +25,7 @@ impl WorkspaceRules {
                     mrml_runtime::read_file_text_bounded(&candidate_path, 1024 * 1024)
                 {
                     if !content.trim().is_empty() {
-                        sources.push(candidate_path.clone());
-                        write!(
-                            instructions,
-                            "\n--- PROJECT RULE ({}) ---\n{}\n",
-                            name,
-                            content.trim()
-                        )
-                        .expect("MRML rule text allocation failed");
+                        sources.push(candidate_path);
                     }
                 }
             }
@@ -43,7 +33,6 @@ impl WorkspaceRules {
 
         Self {
             rule_sources: sources,
-            combined_instructions: instructions,
         }
     }
 
@@ -71,11 +60,7 @@ mod tests {
 
         let rules = WorkspaceRules::discover(&temp_dir);
         assert!(rules.has_rules());
-        assert!(
-            rules
-                .combined_instructions
-                .contains("Always write unit tests")
-        );
+        assert_eq!(&rules.rule_sources[..], &[rule_file]);
 
         let _ = mrml_runtime::remove_dir_all(&temp_dir);
     }
