@@ -51,6 +51,7 @@ pub enum Error {
     InvalidLiteralsSection,
     InvalidSequencesSection,
     ContentSizeMismatch,
+    OutputTooSmall(u64),
     TrailingData,
     Allocation,
     InvalidBitstream,
@@ -82,6 +83,7 @@ impl fmt::Display for Error {
             Self::ContentSizeMismatch => {
                 output.write_str("Zstandard content size does not match decoded data")
             }
+            Self::OutputTooSmall(required) => write!(output, "Zstandard output requires at least {required} bytes"),
             Self::TrailingData => output.write_str("trailing data after Zstandard frame"),
             Self::Allocation => output.write_str("not enough memory for Zstandard output"),
             Self::InvalidBitstream => output.write_str("invalid Zstandard reverse bitstream"),
@@ -134,17 +136,15 @@ impl ZstdTransport for ComponentProvider {
             usize::try_from(request.output.length()).map_err(|_| ProtocolError::InvalidRequest)?;
         #[cfg(any(windows, unix))]
         {
-            let decoded = match decode(&memory[input_start..input_end]) {
+            let decoded = match decode_bounded(&memory[input_start..input_end], output_capacity) {
                 Ok(decoded) => decoded,
+                Err(Error::OutputTooSmall(required)) => return Ok(encode_output_too_small(required)),
                 Err(_) => {
                     return Ok(encode_decompress_response(Err(
                         DecompressError::InvalidFrame,
                     )));
                 }
             };
-            if decoded.len() > output_capacity {
-                return Ok(encode_output_too_small(decoded.len() as u64));
-            }
             let output_end = output_start
                 .checked_add(decoded.len())
                 .ok_or(ProtocolError::InvalidRequest)?;
@@ -362,6 +362,7 @@ fn encode_compressed_candidate(
             &mut verified,
             &mut huffman_table,
             &mut decoder_state,
+            DecodeBudget { written: 0, limit: block.len() },
         )
         .is_err()
             || &verified[..] != block
@@ -639,12 +640,19 @@ pub fn decode_into(
 /// Host decoder with entropy-coded Huffman/FSE support.
 #[cfg(any(windows, unix))]
 pub fn decode(input: &[u8]) -> Result<Vector<u8>> {
+    decode_bounded(input, usize::MAX)
+}
+
+/// Decode one host frame within the caller's output capacity. An unknown-length
+/// frame can report the first output bound it exceeds.
+#[cfg(any(windows, unix))]
+pub fn decode_bounded(input: &[u8], capacity: usize) -> Result<Vector<u8>> {
     let info = inspect_frame(input)?;
-    let capacity = info
-        .content_size
-        .and_then(|size| usize::try_from(size).ok())
-        .unwrap_or(0);
-    let mut output = Vector::with_capacity(capacity).map_err(|_| Error::Allocation)?;
+    if let Some(size) = info.content_size.filter(|size| *size > capacity as u64) {
+        return Err(Error::OutputTooSmall(size));
+    }
+    let limit = info.content_size.map_or(capacity, |size| size as usize);
+    let mut output = Vector::new();
     let mut huffman_table = None;
     let mut sequence_state = sequences::State::new();
     let mut cursor = info.header_bytes;
@@ -654,36 +662,42 @@ pub fn decode(input: &[u8]) -> Result<Vector<u8>> {
         let last = header & 1 != 0;
         let block_type = (header >> 1) & 3;
         let block_size = (header >> 3) as usize;
-        match block_type {
+        if block_size > MAX_BLOCK {
+            return Err(Error::BlockTooLarge);
+        }
+        let budget = DecodeBudget {
+            written: output.len(),
+            limit,
+        };
+        let result = match block_type {
             0 => {
                 let bytes = input
                     .get(cursor..cursor.checked_add(block_size).ok_or(Error::Truncated)?)
                     .ok_or(Error::Truncated)?;
-                output
-                    .try_extend_from_slice(bytes)
-                    .map_err(|_| Error::Allocation)?;
                 cursor += block_size;
+                budget.reserve(&mut output, block_size)
+                    .and_then(|_| output.try_extend_from_slice(bytes).map_err(|_| Error::Allocation))
             }
             1 => {
                 let byte = *input.get(cursor).ok_or(Error::Truncated)?;
                 cursor += 1;
-                for _ in 0..block_size {
-                    output.push(byte);
-                }
+                budget.reserve(&mut output, block_size)
+                    .and_then(|end| output.try_resize(end, byte).map_err(|_| Error::Allocation))
             }
             2 => {
                 let block = input
                     .get(cursor..cursor.checked_add(block_size).ok_or(Error::Truncated)?)
                     .ok_or(Error::Truncated)?;
-                decode_compressed_block(
-                    block,
-                    &mut output,
-                    &mut huffman_table,
-                    &mut sequence_state,
-                )?;
                 cursor += block_size;
+                decode_compressed_block(block, &mut output, &mut huffman_table, &mut sequence_state, budget)
             }
             _ => return Err(Error::ReservedBlock),
+        };
+        match result {
+            Err(Error::OutputTooSmall(_)) if info.content_size.is_some() => {
+                return Err(Error::ContentSizeMismatch);
+            }
+            result => result?,
         }
         if last {
             break;
@@ -708,6 +722,41 @@ pub fn decode(input: &[u8]) -> Result<Vector<u8>> {
 }
 
 #[cfg(any(windows, unix))]
+#[derive(Clone, Copy)]
+struct DecodeBudget {
+    written: usize,
+    limit: usize,
+}
+
+#[cfg(any(windows, unix))]
+impl DecodeBudget {
+    fn end(self, block_bytes: usize) -> Result<usize> {
+        if block_bytes > MAX_BLOCK {
+            return Err(Error::BlockTooLarge);
+        }
+        let end = self
+            .written
+            .checked_add(block_bytes)
+            .ok_or(Error::BlockTooLarge)?;
+        if end > self.limit {
+            return Err(Error::OutputTooSmall(end as u64));
+        }
+        Ok(end)
+    }
+
+    fn reserve(self, output: &mut Vector<u8>, block_bytes: usize) -> Result<usize> {
+        let end = self.end(block_bytes)?;
+        if end > output.capacity() {
+            let capacity = end.max(output.capacity().saturating_mul(2)).min(self.limit);
+            output
+                .try_reserve_exact(capacity - self.written)
+                .map_err(|_| Error::Allocation)?;
+        }
+        Ok(end)
+    }
+}
+
+#[cfg(any(windows, unix))]
 enum Literals<'a> {
     Raw(&'a [u8]),
     Rle { byte: u8, count: usize },
@@ -720,14 +769,27 @@ fn decode_compressed_block(
     output: &mut Vector<u8>,
     huffman_table: &mut Option<huffman::Table>,
     sequence_state: &mut sequences::State,
+    budget: DecodeBudget,
 ) -> Result<()> {
-    let (literals, consumed) = parse_literals(block, huffman_table)?;
+    let (literals, consumed) = parse_literals(block, huffman_table, budget)?;
     let commands = sequences::decode(
         block
             .get(consumed..)
             .ok_or(Error::InvalidSequencesSection)?,
         sequence_state,
+        budget,
     )?;
+    let literal_count = match &literals {
+        Literals::Raw(bytes) => bytes.len(),
+        Literals::Rle { count, .. } => *count,
+        Literals::Decoded(bytes) => bytes.len(),
+    };
+    let block_bytes = commands.iter().try_fold(literal_count, |total, command| {
+        total
+            .checked_add(command.length as usize)
+            .ok_or(Error::BlockTooLarge)
+    })?;
+    budget.reserve(output, block_bytes)?;
     match literals {
         Literals::Raw(bytes) => sequences::execute(&commands, bytes, output)?,
         Literals::Rle { byte, count } => {
@@ -744,12 +806,13 @@ fn decode_compressed_block(
 fn parse_literals<'a>(
     block: &'a [u8],
     previous_table: &mut Option<huffman::Table>,
+    budget: DecodeBudget,
 ) -> Result<(Literals<'a>, usize)> {
     let first = *block.first().ok_or(Error::InvalidLiteralsSection)?;
     let kind = first & 3;
     let size_format = (first >> 2) & 3;
     if kind >= 2 {
-        return parse_huffman_literals(block, kind == 3, size_format, previous_table);
+        return parse_huffman_literals(block, kind == 3, size_format, previous_table, budget);
     }
     let (header_bytes, regenerated_size): (usize, usize) = match size_format {
         0 | 2 => (1, (first >> 3) as usize),
@@ -766,6 +829,7 @@ fn parse_literals<'a>(
             )
         }
     };
+    budget.end(regenerated_size)?;
     if kind == 0 {
         let end = header_bytes
             .checked_add(regenerated_size)
@@ -794,6 +858,7 @@ fn parse_huffman_literals<'a>(
     reuse: bool,
     size_format: u8,
     previous_table: &mut Option<huffman::Table>,
+    budget: DecodeBudget,
 ) -> Result<(Literals<'a>, usize)> {
     let (regenerated, compressed, header_bytes, four_streams) = match size_format {
         0 | 1 => {
@@ -823,6 +888,7 @@ fn parse_huffman_literals<'a>(
     if regenerated > 128 * 1024 || compressed == 0 {
         return Err(Error::InvalidLiteralsSection);
     }
+    budget.end(regenerated)?;
     let payload = block
         .get(header_bytes..header_bytes + compressed)
         .ok_or(Error::InvalidLiteralsSection)?;
@@ -897,6 +963,31 @@ fn read_u32(input: &[u8], offset: usize) -> Result<u32> {
 mod tests {
     use super::*;
 
+    pub(super) const TEST_BLOCK_BUDGET: DecodeBudget = DecodeBudget {
+        written: 0,
+        limit: MAX_BLOCK,
+    };
+
+    #[test]
+    fn bounded_decoder_checks_declared_and_streaming_output() {
+        let input = b"alpha beta gamma alpha beta gamma alpha beta gamma";
+        let frame = encode_http(input, HttpEncodingProfile::BoundedRfc8878V2).unwrap();
+        assert_eq!(
+            decode_bounded(&frame, input.len() - 1),
+            Err(Error::OutputTooSmall(input.len() as u64))
+        );
+        assert_eq!(&decode_bounded(&frame, input.len()).unwrap()[..], input);
+
+        // The same block stream with a normal window descriptor and no content size.
+        let mut streaming = frame.clone();
+        streaming[4..6].copy_from_slice(&[0, 0]);
+        assert!(matches!(
+            decode_bounded(&streaming, 1),
+            Err(Error::OutputTooSmall(required)) if required > 1
+        ));
+        assert_eq!(&decode_bounded(&streaming, input.len()).unwrap()[..], input);
+    }
+
     #[test]
     fn decodes_single_segment_raw_block() {
         let frame = [
@@ -960,7 +1051,7 @@ mod tests {
         }
         let encoded = encode_huffman_literals(&literals).unwrap().unwrap();
         assert!(encoded.len() < encode_raw_literals(&literals).unwrap().len());
-        let (decoded, consumed) = parse_literals(&encoded, &mut None).unwrap();
+        let (decoded, consumed) = parse_literals(&encoded, &mut None, TEST_BLOCK_BUDGET).unwrap();
         assert_eq!(consumed, encoded.len());
         match decoded {
             Literals::Decoded(bytes) => assert_eq!(&bytes[..], &literals[..]),
@@ -977,7 +1068,7 @@ mod tests {
             }
             let encoded = encode_huffman_literals(&literals).unwrap().unwrap();
             assert_eq!((encoded[0] >> 2) & 3, expected_format);
-            let (decoded, consumed) = parse_literals(&encoded, &mut None).unwrap();
+            let (decoded, consumed) = parse_literals(&encoded, &mut None, TEST_BLOCK_BUDGET).unwrap();
             assert_eq!(consumed, encoded.len());
             match decoded {
                 Literals::Decoded(bytes) => assert_eq!(bytes, literals),
@@ -1000,11 +1091,11 @@ mod tests {
         let mut malformed = encoded.clone();
         malformed[jump..jump + 2].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(matches!(
-            parse_literals(&malformed, &mut None),
+            parse_literals(&malformed, &mut None, TEST_BLOCK_BUDGET),
             Err(Error::InvalidHuffmanStream)
         ));
         assert!(matches!(
-            parse_literals(&encoded[..3], &mut None),
+            parse_literals(&encoded[..3], &mut None, TEST_BLOCK_BUDGET),
             Err(Error::InvalidLiteralsSection)
         ));
 

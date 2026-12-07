@@ -8,7 +8,7 @@ use mrml_runtime::Vector;
 #[derive(Clone, Copy)]
 pub(crate) struct Sequence {
     literals: u32,
-    length: u32,
+    pub(super) length: u32,
     offset: u32,
 }
 
@@ -65,8 +65,14 @@ enum Kind {
     Match,
 }
 
-pub(crate) fn decode(bytes: &[u8], state: &mut State) -> Result<Vector<Sequence>> {
+pub(super) fn decode(
+    bytes: &[u8],
+    state: &mut State,
+    budget: super::DecodeBudget,
+) -> Result<Vector<Sequence>> {
     let (count, count_bytes) = sequence_count(bytes)?;
+    // Every sequence adds at least a three-byte match to the decoded block.
+    budget.end(count as usize * 3)?;
     let mut output = Vector::with_capacity(count as usize).map_err(|_| Error::Allocation)?;
     if count == 0 {
         return Ok(output);
@@ -714,7 +720,12 @@ mod encode_tests {
         let expected = [Sequence::new(3, 3, 3), Sequence::new(0, 3, 6)];
         let encoded = encode(&expected, &mut EncoderState::new()).unwrap();
         assert_eq!(encoded[1] & 0x0c, 0x04);
-        let decoded = decode(&encoded, &mut State::new()).unwrap();
+        let decoded = decode(
+            &encoded,
+            &mut State::new(),
+            super::super::tests::TEST_BLOCK_BUDGET,
+        )
+        .unwrap();
         assert_eq!(decoded.len(), expected.len());
         for (actual, expected) in decoded.iter().zip(expected) {
             assert_eq!(actual.literals, expected.literals);
@@ -730,7 +741,12 @@ mod encode_tests {
     fn uniform_code_streams_select_rle_tables() {
         let encoded = encode(&[Sequence::new(3, 7, 3)], &mut EncoderState::new()).unwrap();
         assert_eq!(encoded[1], 0x54);
-        let decoded = decode(&encoded, &mut State::new()).unwrap();
+        let decoded = decode(
+            &encoded,
+            &mut State::new(),
+            super::super::tests::TEST_BLOCK_BUDGET,
+        )
+        .unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].literals, 3);
         assert_eq!(decoded[0].length, 7);
