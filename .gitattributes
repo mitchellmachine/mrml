@@ -5,3 +5,7 @@ mrml.lock text eol=lf
 packages/interfaces/org.mrml.interface.graphics.render/1.mri text eol=lf
 
 *.sh text eol=lf
+
+# Keep the exact public key bytes covered by the transition signature.
+/docs/keys/mrml-ssh-p521.pub text eol=lf
+/docs/keys/mrml-ssh-p521.pub.sig text eol=lf
