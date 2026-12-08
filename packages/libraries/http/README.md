@@ -197,3 +197,18 @@ The API does not select an address, interpret ECH policy, discover NAT64
 prefixes, or enable the full [Happy Eyeballs v3 draft](
 https://datatracker.ietf.org/doc/html/draft-ietf-happy-happyeyeballs-v3-06).
 It does not change default DNS, Tor, or capability-scoped routes.
+
+## HTTPS ServiceMode compatibility checkpoint
+
+`service_binding::ServiceBinding::https_service_protocols` checks one parsed
+HTTPS ServiceMode record against the HTTP versions available in the caller's
+backend. It implements the [RFC 9460 ALPN transport rules](
+https://www.rfc-editor.org/rfc/rfc9460.html#section-7.1.2): match to admit a
+transport, then offer the supported ALPNs for that transport. For example,
+`h3` with `no-default-alpn` cannot admit TCP. An alternative port is
+connection metadata, not a change to the origin's TLS hostname or HTTP
+authority. An advertised ECH parameter is reported as unsupported instead
+of being silently ignored; this library does not establish ECH connections.
+
+This helper performs no I/O, consumes no address hints, ranks no endpoints,
+and decides neither authorization nor fallback. The live racing hold remains.

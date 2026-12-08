@@ -25,6 +25,53 @@ pub enum ServiceBindingMode {
     Service,
 }
 
+/// HTTP ALPN versions the caller's backend can actually offer. A false
+/// entry does not become enabled merely because DNS advertised it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HttpsAlpnSupport {
+    pub http1: bool,
+    pub http2: bool,
+    pub http3: bool,
+}
+
+/// Parameters for a single HTTPS ServiceMode record, not a route decision.
+/// Offer iterators describe an admitted transport's ClientHello ALPN list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HttpsServiceProtocols {
+    port: u16,
+    offers: HttpsAlpnSupport,
+}
+
+impl HttpsServiceProtocols {
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn tcp_alpn(&self) -> impl Iterator<Item = &'static [u8]> {
+        [
+            self.offers.http2.then_some(b"h2".as_slice()),
+            self.offers.http1.then_some(b"http/1.1".as_slice()),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub fn quic_alpn(&self) -> impl Iterator<Item = &'static [u8]> {
+        self.offers.http3.then_some(b"h3".as_slice()).into_iter()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpsServiceProtocolError {
+    AliasMode,
+    UnsupportedMandatoryKey,
+    /// The record advertises ECH but no ECH-capable handshake is wired in.
+    /// The caller must not treat this as an absent HTTPS record.
+    EchUnavailable,
+    InvalidPort,
+    NoSupportedTransport,
+}
+
 /// Wire data only. A valid record neither authorizes a route nor proves trust.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ServiceBinding<'a> {
@@ -148,6 +195,57 @@ impl<'a> ServiceBinding<'a> {
         alpns(self.parameter(ALPN).unwrap_or_default())
     }
 
+    /// Interprets ALPN and the port for one HTTPS ServiceMode record
+    /// following RFC 9460 sections 7.1 and 9.2. It does not read address
+    /// hints, authorize a destination, implement ECH, or decide fallback.
+    ///
+    /// Pass the original HTTPS origin's port. The returned port describes
+    /// the proposed connection only; it does not change the origin.
+    pub fn https_service_protocols(
+        &self,
+        origin_port: u16,
+        supported: HttpsAlpnSupport,
+    ) -> Result<HttpsServiceProtocols, HttpsServiceProtocolError> {
+        use HttpsServiceProtocolError::*;
+
+        if self.mode() == ServiceBindingMode::Alias {
+            return Err(AliasMode);
+        }
+        if self.parameter(ECH).is_some() {
+            return Err(EchUnavailable);
+        }
+        if !self.supports_mandatory_keys(&[ALPN, NO_DEFAULT_ALPN, PORT]) {
+            return Err(UnsupportedMandatoryKey);
+        }
+
+        let port = self.parameter(PORT).and_then(read_u16).unwrap_or(origin_port);
+        if origin_port == 0 || port == 0 {
+            return Err(InvalidPort);
+        }
+
+        let admits_tcp = (supported.http1 && self.parameter(NO_DEFAULT_ALPN).is_none())
+            || self.alpn().any(|id| match id {
+                b"http/1.1" => supported.http1,
+                b"h2" => supported.http2,
+                _ => false,
+            });
+        let admits_quic = supported.http3 && self.alpn().any(|id| id == b"h3");
+        if !admits_tcp && !admits_quic {
+            return Err(NoSupportedTransport);
+        }
+
+        // The intersection admits a transport. Within that transport RFC 9460
+        // calls for offering all supported ALPNs, not just the intersection.
+        Ok(HttpsServiceProtocols {
+            port,
+            offers: HttpsAlpnSupport {
+                http1: admits_tcp && supported.http1,
+                http2: admits_tcp && supported.http2,
+                http3: admits_quic,
+            },
+        })
+    }
+
     /// Only supply keys the caller can actually honor. In particular an
     /// opaque ECH parameter is not evidence that ECH is implemented.
     pub fn supports_mandatory_keys(&self, supported: &[u16]) -> bool {
@@ -215,6 +313,87 @@ fn valid_param(key: u16, value: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL_HTTP: HttpsAlpnSupport = HttpsAlpnSupport {
+        http1: true,
+        http2: true,
+        http3: true,
+    };
+
+    #[test]
+    fn service_protocols_distinguish_transport_and_handshake_offer() {
+        let wire = [
+            0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3', // h3 plus HTTPS default ALPN
+            0, 3, 0, 2, 0x20, 0xfb, // alternative port
+        ];
+        let record = ServiceBinding::parse(&wire).unwrap();
+        let protocols = record.https_service_protocols(443, ALL_HTTP).unwrap();
+        assert!(protocols.tcp_alpn().eq([b"h2".as_slice(), b"http/1.1"]));
+        assert!(protocols.quic_alpn().eq([b"h3".as_slice()]));
+        assert_eq!(protocols.port(), 8443);
+
+        let protocols = record
+            .https_service_protocols(443, HttpsAlpnSupport { http1: false, ..ALL_HTTP })
+            .unwrap();
+        assert_eq!(protocols.tcp_alpn().count(), 0);
+        assert!(protocols.quic_alpn().eq([b"h3".as_slice()]));
+    }
+
+    #[test]
+    fn service_protocols_never_invent_tcp_for_explicit_h3_only() {
+        let wire = [0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3', 0, 2, 0, 0];
+        let record = ServiceBinding::parse(&wire).unwrap();
+        let protocols = record.https_service_protocols(9443, ALL_HTTP).unwrap();
+        assert_eq!(protocols.tcp_alpn().count(), 0);
+        assert!(protocols.quic_alpn().eq([b"h3".as_slice()]));
+        assert_eq!(protocols.port(), 9443);
+        assert_eq!(
+            record.https_service_protocols(443, HttpsAlpnSupport { http3: false, ..ALL_HTTP }),
+            Err(HttpsServiceProtocolError::NoSupportedTransport)
+        );
+    }
+
+    #[test]
+    fn service_protocols_report_ech_and_unhandled_mandatory_keys_separately() {
+        let ech = [0, 1, 0, 0, 5, 0, 2, 0, 0];
+        let mandatory_hint = [
+            0, 1, 0, 0, 0, 0, 2, 0, 4, // IPv4 hint required
+            0, 4, 0, 4, 192, 0, 2, 1,
+        ];
+        for (wire, expected) in [
+            (ech.as_slice(), HttpsServiceProtocolError::EchUnavailable),
+            (
+                mandatory_hint.as_slice(),
+                HttpsServiceProtocolError::UnsupportedMandatoryKey,
+            ),
+        ] {
+            let record = ServiceBinding::parse(wire).unwrap();
+            assert_eq!(record.https_service_protocols(443, ALL_HTTP), Err(expected));
+        }
+    }
+
+    #[test]
+    fn service_protocols_reject_alias_zero_port_and_unsupported_only_alpn() {
+        for (wire, origin_port, expected) in [
+            (&[0, 0, 0][..], 443, HttpsServiceProtocolError::AliasMode),
+            (&[0, 1, 0][..], 0, HttpsServiceProtocolError::InvalidPort),
+            (
+                &[0, 1, 0, 0, 3, 0, 2, 0, 0][..],
+                443,
+                HttpsServiceProtocolError::InvalidPort,
+            ),
+            (
+                &[0, 1, 0, 0, 1, 0, 5, 4, b'h', b'3', b'-', b'x', 0, 2, 0, 0][..],
+                443,
+                HttpsServiceProtocolError::NoSupportedTransport,
+            ),
+        ] {
+            assert_eq!(
+                ServiceBinding::parse(wire).unwrap().https_service_protocols(origin_port, ALL_HTTP),
+                Err(expected)
+            );
+        }
+    }
 
     #[test]
     fn service_mode_reads_alpn_priority_and_alt_port() {
