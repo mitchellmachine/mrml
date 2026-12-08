@@ -435,10 +435,12 @@ fn decode_z(input: &[u8], output: &mut Poly) -> bool {
     unpack_bits(input, 20, &mut values);
     for index in 0..N {
         if values[index] > (2 * GAMMA1 - 1) as u32 {
+            volatile_zero(&mut values);
             return false;
         }
         output[index] = GAMMA1 - values[index] as i32;
     }
+    volatile_zero(&mut values);
     true
 }
 

@@ -1333,7 +1333,13 @@ impl NativeFile {
             )
         };
         let file = (file >= 0).then_some(Self(file))?;
-        if !file.is_regular() || !file.has_owner_only_permissions() {
+        // The owner may remove write permission through umask. The new file's
+        // write descriptor still permits this initial write, and later readers
+        // accept the same owner-only modes. Never widen the process umask.
+        if !file.is_regular()
+            || !file.has_private_read_permissions()
+            || !file.is_owned_by_effective_user()
+        {
             return None;
         }
         Some(file)
@@ -2181,7 +2187,8 @@ mod tests {
         let _ = super::delete_file(path);
         let file = super::NativeFile::create_secret(path).unwrap();
         assert!(file.is_regular());
-        assert!(file.has_owner_only_permissions());
+        assert!(file.has_private_read_permissions());
+        assert!(file.is_owned_by_effective_user());
         assert!(file.sync());
         drop(file);
         assert!(super::delete_file(path));

@@ -435,7 +435,9 @@ pub fn write_new_file(path: &str, contents: &[u8]) -> Result<(), FileError> {
 }
 
 /// Creates a new private file with platform owner-only policy, writes it
-/// durably, and erases the caller's secret buffer on every return path.
+/// durably, and clears the caller's buffer with best-effort volatile erasure
+/// on every return path. Linux honors the process umask; the owner must retain
+/// read permission. No mode adjustment makes the file more permissive.
 pub fn write_secret_file(path: &str, contents: &mut [u8]) -> Result<(), FileError> {
     let mut created = false;
     let result = (|| {
@@ -459,7 +461,7 @@ pub fn write_secret_file(path: &str, contents: &mut [u8]) -> Result<(), FileErro
             .then_some(())
             .ok_or(FileError::WriteFailed)
     })();
-    contents.fill(0);
+    crate::zeroize::erase_bytes(contents);
     if created && result.is_err() {
         let _ = remove_file(path);
     }
@@ -486,6 +488,9 @@ impl fmt::Display for FileError {
 
 #[cfg(windows)]
 fn encode_windows_path(path: &str) -> Option<Vector<u16>> {
+    if path.as_bytes().contains(&0) {
+        return None;
+    }
     let mut encoded = Vector::with_capacity(path.len() + 1).ok()?;
     encoded.extend(path.encode_utf16());
     encoded.push(0);
@@ -1231,6 +1236,21 @@ mod tests {
         assert!(replacement.iter().all(|byte| *byte == 0));
         assert_eq!(&*read_file(&path).unwrap(), &[0x5a; 64]);
         remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn secret_write_erases_the_source_on_invalid_path() {
+        let prefix = test_path("mrml-secret-invalid-path.bin");
+        let mut path = prefix.clone();
+        path.push('\0');
+        path.push_str("suffix");
+        let mut secret = [0x5a; 16];
+        assert_eq!(
+            write_secret_file(&path, &mut secret),
+            Err(FileError::InvalidPath)
+        );
+        assert_eq!(secret, [0; 16]);
+        assert!(!path_exists(&prefix));
     }
 
     #[test]
