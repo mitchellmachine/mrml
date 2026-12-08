@@ -803,6 +803,22 @@ impl Http3ClientConnection {
             state: Http3ConnectionState::new(),
         })
     }
+    /// Connect over direct QUIC to an exact IP endpoint, with the original TLS hostname.
+    pub fn connect_endpoint(
+        host: &str,
+        endpoint: core::net::SocketAddr,
+        version: QuicVersion,
+    ) -> Result<Self, HttpError> {
+        let mut connection =
+            QuicClientConnection::connect_endpoint(host, endpoint, version).map_err(quic_error)?;
+        send_critical_streams(&mut connection)?;
+        Ok(Self {
+            connection,
+            protocol: Http3Client::new(),
+            state: Http3ConnectionState::new(),
+        })
+    }
+
     pub fn request(
         &mut self,
         method: &str,

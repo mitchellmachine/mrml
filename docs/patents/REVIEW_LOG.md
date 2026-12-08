@@ -12841,3 +12841,45 @@ Reassess if a Canadian file with claims that map more directly to the
 design is identified. Record that file's current claims and event history
 before relying on it. The screen provides no conclusion of Canadian
 non-entry or legal clearance.
+
+## 2026-12-08 - Direct IPv6 HTTP and Happy Eyeballs v3 staging (Canada)
+
+- **Direct IPv6 milestone:** **NOT_TRIGGERED** for standard single-endpoint
+  IPv6 sockets and host address resolution. The runtime returns bounded
+  addresses without ranking their performance. HTTP connects to one caller-
+  selected endpoint; it does not compare endpoints or maintain server address
+  records. The original hostname, TLS and revocation checks are retained.
+- **Full v3 candidate:** **TRIGGERED**, disposition **HOLD** for live endpoint
+  racing pending targeted review. Pin design and tests to [IETF draft -06](
+  https://datatracker.ietf.org/doc/html/draft-ietf-happy-happyeyeballs-v3-06)
+  until re-reviewed; this is an Internet-Draft, not an RFC.
+- **Canadian application 3015486:** published claims 8-11 are material to
+  selecting between distinct devices serving the same resource based on
+  performance, including with A/AAAA and Happy Eyeballs. Claims 1-7 concern
+  the complementary address-record service, not the direct IPv6 milestone.
+  Technical overlap for full configurable racing: possible; for one explicit
+  endpoint without performance inputs or alternative devices: no apparent
+  overlap with those claims. A [copy of the published Canadian filing](
+  https://patents.google.com/patent/CA3015486A1/en#claims) reports
+  discontinuance effective 2021-08-31, but the
+  [CIPO record](https://brevets-patents.ic.gc.ca/opic-cipo/cpd/eng/patent/3015486/summary.html)
+  returned HTTP 429 on this review. Current legal status and any related rights
+  are not independently verified. Search confidence: preliminary; legal
+  status confidence: low.
+- **Other discovery references:** the published claims of CA3190142C concern
+  deriving and scoring probable hostnames from an observed ECH connection and a
+  hostname database; a forward lookup for the already selected origin does
+  none of that. Foreign filings on a proxy with paired addresses, deliberate
+  HTTP/2-vs-HTTP/3 probe traffic, and proxy-assisted transport negotiation were
+  triaged separately. This milestone implements none of those mechanisms.
+  Foreign filings are not evidence of a Canadian grant. Do not add those
+  mechanisms or claim clearance based on this first screening.
+- **Architecture for later work:** use the configured DNS authority, no
+  unsolicited fallback resolver. Keep original origin and application trust
+  policy distinct from DNS endpoints. Each candidate is admitted against the
+  same route and endpoint restrictions. DNS may suggest endpoints and ALPNs
+  but cannot alter authorization, certificate identity or revocation. No
+  direct DNS or socket fallback for Tor or capability-scoped update routes.
+  No application request until one attempt meets authentication policy; cancel
+  losers and use independently generated TLS shares and QUIC IDs. Do not
+  treat address-only racing, or a synchronous host address snapshot, as v3.

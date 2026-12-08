@@ -7,6 +7,8 @@ mod env;
 mod file;
 mod map;
 mod net;
+mod net_address;
+pub use net_address::{ResolvedEndpoints, resolve_ip_endpoints};
 mod output;
 mod owned;
 mod process;

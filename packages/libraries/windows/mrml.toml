@@ -26,7 +26,7 @@ source = "packages/libraries/windows/src/lib.rs"
 fingerprint = "fnv1a64:75d8d5a0ba5e6f33"
 id = "native-link.lib.kernel32"
 kind = "native-link"
-line = 477
+line = 482
 path = "packages/libraries/windows/src/lib.rs"
 reason = "Bind the declared native library kernel32 for the reviewed lib FFI boundary in org.mrml.library.windows."
 
@@ -34,6 +34,14 @@ reason = "Bind the declared native library kernel32 for the reviewed lib FFI bou
 fingerprint = "fnv1a64:b754b884c36dea8f"
 id = "native-link.lib.ws2-32"
 kind = "native-link"
-line = 662
+line = 667
 path = "packages/libraries/windows/src/lib.rs"
 reason = "Bind the declared native library ws2-32 for the reviewed lib FFI boundary in org.mrml.library.windows."
+
+[[build_input]]
+fingerprint = "fnv1a64:b754b884c36dea8f"
+id = "native-link.ipv6.ws2-32"
+kind = "native-link"
+line = 16
+path = "packages/libraries/windows/src/ipv6.rs"
+reason = "Use WSASocketW to open Windows IPv6 sockets without inheritable handles."

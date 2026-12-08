@@ -33,9 +33,9 @@ impl core::error::Error for NetError {}
 
 pub struct TcpListener {
     #[cfg(windows)]
-    native: mrml_windows::NativeTcpListener,
+    pub(super) native: mrml_windows::NativeTcpListener,
     #[cfg(unix)]
-    native: mrml_linux::NativeTcpListener,
+    pub(super) native: mrml_linux::NativeTcpListener,
 }
 
 impl TcpListener {
@@ -50,7 +50,7 @@ impl TcpListener {
     }
 
     pub fn local_port(&self) -> Result<u16, NetError> {
-        self.native.local_port().ok_or(NetError::BindFailed)
+        self.native.local_ipv6().map(|address| address.port()).or_else(|| self.native.local_port()).ok_or(NetError::BindFailed)
     }
 
     pub fn accept(&self) -> Result<TcpStream, NetError> {
@@ -63,9 +63,9 @@ impl TcpListener {
 
 pub struct TcpStream {
     #[cfg(windows)]
-    native: mrml_windows::NativeTcpStream,
+    pub(super) native: mrml_windows::NativeTcpStream,
     #[cfg(unix)]
-    native: mrml_linux::NativeTcpStream,
+    pub(super) native: mrml_linux::NativeTcpStream,
 }
 
 #[cfg(target_os = "linux")]
@@ -132,10 +132,11 @@ pub struct SocketAddress {
 }
 
 pub struct UdpSocket {
+    pub(super) ipv6: bool,
     #[cfg(windows)]
-    native: mrml_windows::NativeUdpSocket,
+    pub(super) native: mrml_windows::NativeUdpSocket,
     #[cfg(unix)]
-    native: mrml_linux::NativeUdpSocket,
+    pub(super) native: mrml_linux::NativeUdpSocket,
 }
 
 impl UdpSocket {
@@ -145,15 +146,19 @@ impl UdpSocket {
         #[cfg(unix)]
         let native = mrml_linux::NativeUdpSocket::bind(ip, port);
         native
-            .map(|native| Self { native })
+            .map(|native| Self { native, ipv6: false })
             .ok_or(NetError::BindFailed)
     }
 
     pub fn local_port(&self) -> Result<u16, NetError> {
+        if self.ipv6 {
+            return self.native.local_ipv6().map(|address| address.port()).ok_or(NetError::BindFailed);
+        }
         self.native.local_port().ok_or(NetError::BindFailed)
     }
 
     pub fn receive_from(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddress), NetError> {
+        if self.ipv6 { return Err(NetError::InvalidAddress); }
         self.native
             .receive_from(buffer)
             .map(|(amount, ip, port)| (amount, SocketAddress { ip, port }))
@@ -161,6 +166,7 @@ impl UdpSocket {
     }
 
     pub fn send_to(&self, buffer: &[u8], peer: SocketAddress) -> Result<usize, NetError> {
+        if self.ipv6 { return Err(NetError::InvalidAddress); }
         self.native
             .send_to(buffer, peer.ip, peer.port)
             .ok_or(NetError::WriteFailed)

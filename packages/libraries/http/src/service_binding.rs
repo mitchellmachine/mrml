@@ -1,0 +1,292 @@
+//! Bounded HTTPS/SVCB RDATA decoder for RFC 9460.
+//! This layer performs no DNS lookups, address selection, or network I/O.
+
+const MAX_RDATA: usize = 4096;
+const MAX_PARAMS: usize = 32;
+const MAX_TARGET_WIRE_BYTES: usize = 255;
+
+pub const MANDATORY: u16 = 0;
+pub const ALPN: u16 = 1;
+pub const NO_DEFAULT_ALPN: u16 = 2;
+pub const PORT: u16 = 3;
+pub const IPV4_HINT: u16 = 4;
+pub const ECH: u16 = 5;
+pub const IPV6_HINT: u16 = 6;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceBindingError {
+    Malformed,
+    Limit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceBindingMode {
+    Alias,
+    Service,
+}
+
+/// Wire data only. A valid record neither authorizes a route nor proves trust.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceBinding<'a> {
+    priority: u16,
+    target: &'a [u8],
+    params: &'a [u8],
+}
+
+impl<'a> ServiceBinding<'a> {
+    pub fn parse(wire: &'a [u8]) -> Result<Self, ServiceBindingError> {
+        use ServiceBindingError::{Limit, Malformed};
+
+        if wire.len() > MAX_RDATA {
+            return Err(Limit);
+        }
+        let priority = read_u16(wire).ok_or(Malformed)?;
+        let data = &wire[2..];
+        let mut offset = 0;
+        loop {
+            let len = usize::from(*data.get(offset).ok_or(Malformed)?);
+            if len > 63 {
+                return Err(Malformed);
+            }
+            offset += 1 + len;
+            if offset > MAX_TARGET_WIRE_BYTES {
+                return Err(Limit);
+            }
+            if offset > data.len() {
+                return Err(Malformed);
+            }
+            if len == 0 {
+                break;
+            }
+        }
+
+        let binding = Self {
+            priority,
+            target: &data[..offset],
+            params: &data[offset..],
+        };
+        let mut remaining = binding.params;
+        let mut previous = None;
+        let mut count = 0;
+        while !remaining.is_empty() {
+            count += 1;
+            if count > MAX_PARAMS {
+                return Err(Limit);
+            }
+            let (key, value, rest) = split_param(remaining).ok_or(Malformed)?;
+            if previous.is_some_and(|last| last >= key) || key == u16::MAX {
+                return Err(Malformed);
+            }
+            if binding.mode() == ServiceBindingMode::Service && !valid_param(key, value) {
+                return Err(Malformed);
+            }
+            remaining = rest;
+            previous = Some(key);
+        }
+
+        if let Some(mandatory) = binding.parameter(MANDATORY) {
+            if key_list(mandatory).any(|key| binding.parameter(key).is_none()) {
+                return Err(Malformed);
+            }
+        }
+        if binding.parameter(NO_DEFAULT_ALPN).is_some() && binding.parameter(ALPN).is_none() {
+            return Err(Malformed);
+        }
+        Ok(binding)
+    }
+
+    pub const fn priority(&self) -> u16 {
+        self.priority
+    }
+
+    pub const fn mode(&self) -> ServiceBindingMode {
+        if self.priority == 0 {
+            ServiceBindingMode::Alias
+        } else {
+            ServiceBindingMode::Service
+        }
+    }
+
+    /// The wire-format root maps to the owner name in ServiceMode.
+    /// In AliasMode this instead signals that the service is unavailable.
+    pub fn target_is_root(&self) -> bool {
+        self.target == [0]
+    }
+
+    pub fn target_labels(&self) -> impl Iterator<Item = &'a [u8]> {
+        let mut rest = self.target;
+        core::iter::from_fn(move || {
+            let length = usize::from(*rest.first()?);
+            if length == 0 {
+                return None;
+            }
+            let (label, tail) = rest[1..].split_at(length);
+            rest = tail;
+            Some(label)
+        })
+    }
+
+    /// AliasMode never supplies service parameters to connection policy.
+    pub fn parameter(&self, key: u16) -> Option<&'a [u8]> {
+        if self.mode() == ServiceBindingMode::Alias {
+            return None;
+        }
+        let mut rest = self.params;
+        while let Some((found, value, tail)) = split_param(rest) {
+            if found == key {
+                return Some(value);
+            }
+            if found > key {
+                return None;
+            }
+            rest = tail;
+        }
+        None
+    }
+
+    pub fn alpn(&self) -> impl Iterator<Item = &'a [u8]> {
+        alpns(self.parameter(ALPN).unwrap_or_default())
+    }
+
+    /// Only supply keys the caller can actually honor. In particular an
+    /// opaque ECH parameter is not evidence that ECH is implemented.
+    pub fn supports_mandatory_keys(&self, supported: &[u16]) -> bool {
+        self.parameter(MANDATORY)
+            .is_none_or(|wire| key_list(wire).all(|key| supported.contains(&key)))
+    }
+}
+
+fn key_list(wire: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    wire.chunks_exact(2)
+        .map(|key| u16::from_be_bytes([key[0], key[1]]))
+}
+
+fn read_u16(wire: &[u8]) -> Option<u16> {
+    Some(u16::from_be_bytes(wire.get(..2)?.try_into().ok()?))
+}
+
+fn split_param(wire: &[u8]) -> Option<(u16, &[u8], &[u8])> {
+    let key = read_u16(wire)?;
+    let len = usize::from(read_u16(wire.get(2..)?)?);
+    let (value, rest) = wire.get(4..)?.split_at_checked(len)?;
+    Some((key, value, rest))
+}
+
+fn alpns(mut wire: &[u8]) -> impl Iterator<Item = &'_ [u8]> {
+    core::iter::from_fn(move || {
+        let (&len, tail) = wire.split_first()?;
+        let (id, rest) = tail.split_at_checked(usize::from(len))?;
+        wire = rest;
+        Some(id)
+    })
+}
+
+fn valid_param(key: u16, value: &[u8]) -> bool {
+    match key {
+        MANDATORY => {
+            let mut previous = 0;
+            !value.is_empty()
+                && value.len().is_multiple_of(2)
+                && key_list(value).all(|key| {
+                    let ordered = previous < key;
+                    previous = key;
+                    ordered
+                })
+        }
+        ALPN => {
+            let mut bytes = 0;
+            !value.is_empty()
+                && alpns(value).all(|id| {
+                    bytes += 1 + id.len();
+                    !id.is_empty()
+                })
+                && bytes == value.len()
+        }
+        NO_DEFAULT_ALPN => value.is_empty(),
+        PORT => value.len() == 2,
+        IPV4_HINT => !value.is_empty() && value.len().is_multiple_of(4),
+        IPV6_HINT => !value.is_empty() && value.len().is_multiple_of(16),
+        // No interpretation here. An ECH-capable backend must validate the
+        // parameter format under its own version and privacy policy.
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_mode_reads_alpn_priority_and_alt_port() {
+        let wire = [
+            0, 2, 3, b's', b'v', b'c', 0, // priority and target
+            0, 0, 0, 4, 0, 1, 0, 3, // mandatory alpn and port
+            0, 1, 0, 6, 2, b'h', b'3', 2, b'h', b'2', 0, 2, 0, 0, // no default ALPN
+            0, 3, 0, 2, 0x20, 0xfb, // 8443
+            0, 4, 0, 4, 192, 0, 2, 10, // advisory IPv4
+        ];
+        let record = ServiceBinding::parse(&wire).unwrap();
+        assert_eq!(record.priority(), 2);
+        assert!(record.target_labels().eq([b"svc".as_slice()]));
+        assert!(record.alpn().eq([b"h3".as_slice(), b"h2".as_slice()]));
+        assert_eq!(record.parameter(PORT), Some([0x20, 0xfb].as_slice()));
+        assert!(record.supports_mandatory_keys(&[ALPN, PORT]));
+        assert!(!record.supports_mandatory_keys(&[ALPN]));
+    }
+
+    #[test]
+    fn mandatory_ech_is_opaque_and_is_not_implicitly_supported() {
+        let record =
+            ServiceBinding::parse(&[0, 1, 0, 0, 0, 0, 2, 0, 5, 0, 5, 0, 3, 0, 1, 2]).unwrap();
+        assert!(record.target_is_root());
+        assert_eq!(record.parameter(ECH), Some([0, 1, 2].as_slice()));
+        assert!(!record.supports_mandatory_keys(&[ALPN, PORT]));
+    }
+
+    #[test]
+    fn alias_mode_treats_root_as_a_signal_and_does_not_use_params() {
+        let record = ServiceBinding::parse(&[0, 0, 0, 0, 3, 0, 2, 0, 80]).unwrap();
+        assert!(record.target_is_root());
+        assert_eq!(record.mode(), ServiceBindingMode::Alias);
+        assert_eq!(record.parameter(PORT), None);
+    }
+
+    #[test]
+    fn rejects_truncated_noncanonical_or_inconsistent_records() {
+        for invalid in [
+            &[0, 1, 0xc0, 0][..],                  // compressed target
+            &[0, 1, 3, b'a', 0],                   // truncated target
+            &[0, 1, 0, 0, 1, 0, 3, 4, b'h', b'2'], // truncated ALPN token
+            &[0, 1, 0, 0, 1, 0, 1, 0],             // empty ALPN token
+            &[0, 1, 0, 0, 2, 0, 0],                // no-default without ALPN
+            &[0, 1, 0, 0, 0, 0, 2, 0, 5],          // missing mandatory param
+            &[0, 1, 0, 0, 0, 0, 2, 0, 0],          // mandatory names itself
+            &[0, 1, 0, 0, 4, 0, 0],                // no address bytes
+            &[0, 1, 0, 0, 7, 0, 0, 0, 7, 0, 0],    // duplicate key
+            &[0, 1, 0, 0, 8, 0, 0, 0, 7, 0, 0],    // descending keys
+        ] {
+            assert_eq!(
+                ServiceBinding::parse(invalid),
+                Err(ServiceBindingError::Malformed),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_limits_are_explicit() {
+        assert_eq!(
+            ServiceBinding::parse(&[0; MAX_RDATA + 1]),
+            Err(ServiceBindingError::Limit)
+        );
+        let mut wire = [0; 3 + 4 * (MAX_PARAMS + 1)];
+        wire[1] = 1;
+        for (i, field) in wire[3..].chunks_exact_mut(4).enumerate() {
+            field[..2].copy_from_slice(&(100 + i as u16).to_be_bytes());
+        }
+        assert_eq!(
+            ServiceBinding::parse(&wire),
+            Err(ServiceBindingError::Limit)
+        );
+    }
+}

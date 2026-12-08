@@ -776,7 +776,27 @@ impl TlsClientStream {
         protocols: &[&str],
         acme_tls_alpn01_digest: Option<[u8; 32]>,
     ) -> Result<Self, TlsError> {
-        let stream = TcpStream::connect(address, port).map_err(|_| TlsError::Io)?;
+        let endpoint = core::net::SocketAddr::from((address, port));
+        Self::connect_endpoint_with_policy(host, endpoint, protocols, acme_tls_alpn01_digest)
+    }
+
+    /// Connect to a caller-selected IPv4 or IPv6 endpoint, authenticating the
+    /// original hostname rather than any address or alternate service name.
+    pub fn connect_endpoint(
+        host: &str,
+        endpoint: core::net::SocketAddr,
+        protocols: &[&str],
+    ) -> Result<Self, TlsError> {
+        Self::connect_endpoint_with_policy(host, endpoint, protocols, None)
+    }
+
+    fn connect_endpoint_with_policy(
+        host: &str,
+        endpoint: core::net::SocketAddr,
+        protocols: &[&str],
+        acme_tls_alpn01_digest: Option<[u8; 32]>,
+    ) -> Result<Self, TlsError> {
+        let stream = TcpStream::connect_address(endpoint).map_err(|_| TlsError::Io)?;
         stream.set_no_delay(true).map_err(|_| TlsError::Io)?;
         stream
             .set_read_timeout_millis(30_000)

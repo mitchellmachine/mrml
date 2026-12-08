@@ -215,3 +215,6 @@ packages/tools/vmm/desktop/src/reader_uia.rs	15	0	0	3	0	0	Reference-counted UI A
 packages/tools/vmm/desktop/src/reader_windows.rs	13	0	0	3	0	0	STA-owned HWNDs, pinned subclass bindings and native read-only text control mirror validated visible public nodes; local keyboard uses the existing seat.
 packages/tools/zipformer-lab/src/recognizer.rs	9	0	0	10	0	0	Opt-in x86-64 Linux recorded-speech lab only: pins the sherpa-onnx 2.0.3 CPU libraries and C layout, owns its resolved function table, and bounds synchronous PCM calls to borrowed stream/result lifetimes.
 packages/tools/git/tests/windows/fixture_handles.rs	7	0	0	2	0	0	Windows-only test owns anonymous pipes, restricted duplicates and bounded cleanup of its exact created child.
+
+packages/libraries/linux/src/ipv6.rs	14	0	0	0	0	0	Linux typed IPv6 socket ABI and bounded host-resolver traversal. Every call retains its local buffers or owns its handle.
+packages/libraries/windows/src/ipv6.rs	14	0	0	1	0	0	Winsock typed IPv6 socket ABI and bounded host-resolver traversal. New sockets use no-handle-inherit at creation.

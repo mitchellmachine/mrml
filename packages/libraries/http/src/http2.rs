@@ -986,8 +986,19 @@ impl ResponseBodySink for LimitedBody {
 }
 impl Http2ClientConnection {
     pub fn connect(host: &str, port: u16) -> Result<Self, HttpError> {
-        let mut stream =
+        let stream =
             TlsClientStream::connect_with_alpn(host, port, &["h2"]).map_err(map_tls_read_error)?;
+        Self::establish(stream)
+    }
+
+    /// Connect to an exact IP endpoint using the original hostname and h2 ALPN.
+    pub fn connect_endpoint(host: &str, endpoint: core::net::SocketAddr) -> Result<Self, HttpError> {
+        let stream = TlsClientStream::connect_endpoint(host, endpoint, &["h2"])
+            .map_err(map_tls_read_error)?;
+        Self::establish(stream)
+    }
+
+    fn establish(mut stream: TlsClientStream) -> Result<Self, HttpError> {
         if stream.negotiated_protocol() != Some("h2") {
             return Err(HttpError::Tls);
         }
