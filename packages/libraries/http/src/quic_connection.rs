@@ -1,3 +1,4 @@
+use core::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use mrml_runtime::{Instant, Receiver, Shared, SocketAddress, TcpStream, UdpSocket, Vector};
 use mrml_tls::{QuicTlsClientHandshake, QuicTlsServerHandshake, TlsError, TlsServerConfig};
 
@@ -156,16 +157,16 @@ impl QuicDatagramTransport {
         self.socket().local_port()
     }
 
-    fn send_to(&self, bytes: &[u8], peer: SocketAddress) -> Result<usize, mrml_runtime::NetError> {
-        self.socket().send_to(bytes, peer)
+    fn send_to(&self, bytes: &[u8], peer: SocketAddr) -> Result<usize, mrml_runtime::NetError> {
+        self.socket().send_to_address(bytes, peer)
     }
 
     fn receive_from(
         &self,
         buffer: &mut [u8],
-    ) -> Result<(usize, SocketAddress), mrml_runtime::NetError> {
+    ) -> Result<(usize, SocketAddr), mrml_runtime::NetError> {
         match self {
-            Self::Direct(socket) => socket.receive_from(buffer),
+            Self::Direct(socket) => socket.receive_from_address(buffer),
             Self::Routed { inbound, .. } => {
                 let datagram = inbound
                     .recv()
@@ -174,7 +175,7 @@ impl QuicDatagramTransport {
                     return Err(mrml_runtime::NetError::ReadFailed);
                 }
                 buffer[..datagram.bytes.len()].copy_from_slice(&datagram.bytes);
-                Ok((datagram.bytes.len(), datagram.peer))
+                Ok((datagram.bytes.len(), SocketAddr::from((datagram.peer.ip, datagram.peer.port))))
             }
         }
     }
@@ -182,7 +183,7 @@ impl QuicDatagramTransport {
 
 pub struct QuicConnection {
     socket: QuicDatagramTransport,
-    peer: SocketAddress,
+    peer: SocketAddr,
     local_id: Vector<u8>,
     peer_id: Vector<u8>,
     read_keys: QuicInitialKeys,
@@ -194,7 +195,7 @@ pub struct QuicConnection {
     recovery: QuicRecovery,
     sent: Vector<PendingPacket>,
     epoch: Instant,
-    candidate_peer: Option<SocketAddress>,
+    candidate_peer: Option<SocketAddr>,
     peer_ack_delay_exponent: u8,
     peer_max_ack_delay_micros: u64,
     pending_frames: Vector<QuicFrame>,
@@ -347,7 +348,7 @@ impl QuicConnection {
         Ok(())
     }
 
-    fn send_path_frame(&mut self, peer: SocketAddress, frame: QuicFrame) -> Result<(), QuicError> {
+    fn send_path_frame(&mut self, peer: SocketAddr, frame: QuicFrame) -> Result<(), QuicError> {
         let mut payload = Vector::new();
         frame.encode(&mut payload)?;
         if authorize_key_use(
@@ -605,13 +606,29 @@ impl QuicClientConnection {
         port: u16,
         version: QuicVersion,
     ) -> Result<QuicConnection, QuicError> {
-        let peer = SocketAddress { ip: address, port };
-        let bind_ip = if address[0] == 127 {
-            [127, 0, 0, 1]
-        } else {
-            [0, 0, 0, 0]
+        Self::connect_endpoint(host, SocketAddr::from((address, port)), version)
+    }
+
+    /// Start a direct QUIC attempt using one exact endpoint and the original TLS hostname.
+    pub fn connect_endpoint(
+        host: &str,
+        peer: SocketAddr,
+        version: QuicVersion,
+    ) -> Result<QuicConnection, QuicError> {
+        if peer.port() == 0 {
+            return Err(QuicError::SocketBind);
+        }
+        let bind_address = match peer {
+            SocketAddr::V4(address) => {
+                let ip = if address.ip().is_loopback() { [127, 0, 0, 1] } else { [0; 4] };
+                SocketAddr::from((ip, 0))
+            }
+            SocketAddr::V6(address) => {
+                let ip = if address.ip().is_loopback() { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
+                SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 0))
+            }
         };
-        let socket = Shared::new(UdpSocket::bind(bind_ip, 0).map_err(|_| QuicError::SocketBind)?);
+        let socket = Shared::new(UdpSocket::bind_address(bind_address).map_err(|_| QuicError::SocketBind)?);
         socket
             .set_read_timeout_millis(30_000)
             .map_err(|_| QuicError::SocketTimeout)?;
@@ -642,7 +659,7 @@ impl QuicClientConnection {
             }
             .seal_padded_for(version, &client_initial)?;
             socket
-                .send_to(&packet, peer)
+                .send_to_address(&packet, peer)
                 .map_err(|_| QuicError::SocketWrite)?;
         }
         let mut server_initial_crypto = QuicStreamAssembler::new(64 * 1024);
@@ -652,7 +669,7 @@ impl QuicClientConnection {
         let handshake_secrets = loop {
             let mut datagram = [0; 65_527];
             let (amount, from) = socket
-                .receive_from(&mut datagram)
+                .receive_from_address(&mut datagram)
                 .map_err(|_| QuicError::SocketRead)?;
             if from != peer {
                 return Err(QuicError::UnexpectedPeer);
@@ -690,7 +707,7 @@ impl QuicClientConnection {
                         &retry.token,
                     )?;
                     socket
-                        .send_to(&packet, peer)
+                        .send_to_address(&packet, peer)
                         .map_err(|_| QuicError::SocketWrite)?;
                 }
                 retry_received = true;
@@ -728,7 +745,7 @@ impl QuicClientConnection {
         let application = 'application: loop {
             let mut datagram = [0; 65_527];
             let (amount, from) = socket
-                .receive_from(&mut datagram)
+                .receive_from_address(&mut datagram)
                 .map_err(|_| QuicError::SocketRead)?;
             if from != peer {
                 return Err(QuicError::UnexpectedPeer);
@@ -776,11 +793,11 @@ impl QuicClientConnection {
         }
         .seal_for(version, &write_handshake)?;
         socket
-            .send_to(&finished, peer)
+            .send_to_address(&finished, peer)
             .map_err(|_| QuicError::SocketWrite)?;
         let mut datagram = [0; 65_527];
         let (amount, from) = socket
-            .receive_from(&mut datagram)
+            .receive_from_address(&mut datagram)
             .map_err(|_| QuicError::SocketRead)?;
         if from != peer {
             return Err(QuicError::UnexpectedPeer);
@@ -874,7 +891,11 @@ pub struct QuicServerListener {
 }
 impl QuicServerListener {
     pub fn bind(ip: [u8; 4], port: u16) -> Result<Self, QuicError> {
-        let socket = Shared::new(UdpSocket::bind(ip, port).map_err(|_| QuicError::Io)?);
+        Self::bind_address(SocketAddr::from((ip, port)))
+    }
+
+    pub fn bind_address(address: SocketAddr) -> Result<Self, QuicError> {
+        let socket = Shared::new(UdpSocket::bind_address(address).map_err(|_| QuicError::Io)?);
         socket
             .set_read_timeout_millis(30_000)
             .map_err(|_| QuicError::Io)?;

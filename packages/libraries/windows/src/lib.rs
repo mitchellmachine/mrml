@@ -1,5 +1,10 @@
 #![no_std]
 
+#[cfg(windows)]
+mod ipv6;
+#[cfg(windows)]
+pub use ipv6::resolve_ip_endpoints;
+
 mod enclave_image;
 #[cfg(windows)]
 mod git_session;

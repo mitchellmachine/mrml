@@ -318,12 +318,14 @@ pub fn verify_stapled_ocsp(
             Err(CertificateError::OcspMalformed)
         };
     }
-    let mut issuer_subject = Reader::new(issuer.subject_name_der());
-    let issuer_subject = issuer_subject.next()?;
-    if issuer_subject.tag != 0x30 {
+    // RFC 6960 Appendix B.1 explicitly tags byName. The wrapper
+    // contains the entire DER Name, not just its sequence contents.
+    let mut name = Reader::new(responder.value);
+    let responder_name = name.next()?;
+    if responder_name.tag != 0x30 || !name.done() {
         return Err(CertificateError::OcspMalformed);
     }
-    if responder.value == issuer_subject.value {
+    if responder_name.encoded == issuer.subject_name_der() {
         if delegated.is_some() {
             return Err(CertificateError::OcspMalformed);
         }
@@ -335,10 +337,7 @@ pub fn verify_stapled_ocsp(
         )?;
     } else {
         let responder_certificate = delegated.ok_or(CertificateError::OcspMalformed)?;
-        let mut responder_subject = Reader::new(responder_certificate.subject_name_der());
-        let responder_subject = responder_subject.next()?;
-        if responder_subject.tag != 0x30
-            || responder.value != responder_subject.value
+        if responder_name.encoded != responder_certificate.subject_name_der()
             || responder_certificate.issuer_name_der() != issuer.subject_name_der()
         {
             return Err(CertificateError::OcspMalformed);

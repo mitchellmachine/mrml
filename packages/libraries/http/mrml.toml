@@ -54,7 +54,7 @@ scope = "compile"
 fingerprint = "fnv1a64:d11de88c7e456a1a"
 id = "external-command.audit-authenticated-loopback-when-configured.curl.1"
 kind = "external-command"
-line = 2806
+line = 2819
 path = "packages/libraries/http/src/http2.rs"
 reason = "Use the configured curl oracle only in the authenticated_loopback_when_configured loopback protocol test."
 
@@ -70,6 +70,6 @@ reason = "Use the configured python oracle only in the run loopback protocol tes
 fingerprint = "fnv1a64:d11de88c7e456a1a"
 id = "external-command.audit-authenticated-loopback-when-configured.curl.3"
 kind = "external-command"
-line = 1906
+line = 1922
 path = "packages/libraries/http/src/http3.rs"
 reason = "Use the configured curl oracle only in the authenticated_loopback_when_configured loopback protocol test."

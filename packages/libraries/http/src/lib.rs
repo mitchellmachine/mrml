@@ -425,6 +425,21 @@ impl Client {
         let url = Url::parse(url)?;
         self.request(&url, "GET", headers, true, &[])
     }
+    /// GET from one explicitly selected IP endpoint; no DNS or redirects.
+    /// TLS still authenticates the URL's hostname and requires its usual trust checks.
+    pub fn get_endpoint(
+        &self,
+        url: &str,
+        endpoint: core::net::SocketAddr,
+        headers: &[(&str, &str)],
+    ) -> Result<Response, HttpError> {
+        let url = Url::parse(url)?;
+        if endpoint.port() != url.port {
+            return Err(HttpError::InvalidUrl);
+        }
+        self.request_endpoint(&url, endpoint, "GET", headers, true, &[])
+    }
+
     pub fn head(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response, HttpError> {
         let url = Url::parse(url)?;
         self.request(&url, "HEAD", headers, true, &[])
@@ -510,10 +525,22 @@ impl Client {
         allow_sensitive: bool,
         body: &[u8],
     ) -> Result<Response, HttpError> {
+        self.request_endpoint(url, core::net::SocketAddr::from((address, url.port)), method, headers, allow_sensitive, body)
+    }
+
+    fn request_endpoint(
+        &self,
+        url: &Url,
+        endpoint: core::net::SocketAddr,
+        method: &str,
+        headers: &[(&str, &str)],
+        allow_sensitive: bool,
+        body: &[u8],
+    ) -> Result<Response, HttpError> {
         if !valid_value(&self.user_agent) || self.user_agent.len() > 1024 {
             return Err(HttpError::InvalidUrl);
         }
-        let mut stream = TlsClientStream::connect_resolved(&url.host, address, url.port)
+        let mut stream = TlsClientStream::connect_endpoint(&url.host, endpoint, &[])
             .map_err(|_| HttpError::Tls)?;
         let mut request = mrml_runtime::mrml_format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n",
@@ -775,3 +802,9 @@ mod tests {
         assert_eq!(response.read_to_end(2048).unwrap().len(), 1024);
     }
 }
+
+#[cfg(test)]
+mod ipv6_tests;
+
+/// Offline HTTPS/SVCB wire decoder for the later Happy Eyeballs resolver.
+pub mod service_binding;

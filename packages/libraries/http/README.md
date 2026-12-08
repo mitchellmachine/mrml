@@ -103,9 +103,36 @@ and curl 8.21.0/ngtcp2/nghttp3 clients to the MRML HTTP/2 and HTTP/3 servers.
 A public Cloudflare HTTP/3 probe validated its ECDSA chain through the trusted
 cross-signed root identity and then failed closed because the peer supplied no
 stapled OCSP response; that is revocation-policy evidence, not a successful
-public HTTP/3 request. The tests do not establish Windows-native, physical
+public HTTP/3 request. Those independent curl probes do not establish Windows-native, physical
 network, Internet-loss, public-client success, or production evidence.
 
 Patent review: **TRIGGERED**, disposition **CONDITIONAL_PROCEED** for the exact
 Canada-only bounded profile recorded in
 [`../../../docs/patents/REVIEW_LOG.md`](../../../docs/patents/REVIEW_LOG.md).
+
+## Direct IPv6 endpoints
+
+Hosted Windows and Linux clients can use an exact IPv4 or IPv6 endpoint via
+`Client::get_endpoint`, `Http2ClientConnection::connect_endpoint` or
+`Http3ClientConnection::connect_endpoint`. The original DNS origin is still
+used for TLS authentication and HTTP authority. The HTTP/1.1 method requires
+the endpoint port to match the URL. These methods do not resolve again or
+automatically follow redirects. QUIC's one-shot listener can bind an IPv6
+address; the persistent endpoint and Retry admission remain IPv4-only.
+
+The runtime exposes a bounded, ordered address snapshot from the host
+resolver through `resolve_ip_endpoints`. It does not emit HTTPS/SVCB results,
+send independent A and AAAA queries, or race connections. The existing
+hostname-based APIs and Tor routes are unchanged. For IPv6 HTTP/TLS/QUIC
+loopback tests, set `MRML_HTTP_IPV6_FIXTURE` to a directory with a disposable
+localhost `leaf.pem`, `leaf-key.pem`, `leaf.der`, `ca.pem`, `ca.der`,
+and current SHA-256 `staple.der`. Set `MRML_CA_BUNDLE` for the test process
+only; do not install the fixture CA in the operating system.
+
+The offline `service_binding` module decodes bounded HTTPS/SVCB record data
+using [RFC 9460](https://www.rfc-editor.org/rfc/rfc9460.html#section-2.2) rules
+for the supported fields. It does not send DNS requests or interpret optional
+ECH configuration. Records with mandatory parameters must be filtered against
+the caller's supported set before use. Resolving aliases, admitting endpoints,
+staggering and cancelling socket/handshake attempts, and NAT64/network
+transition handling are not wired up. This is not full Happy Eyeballs v3.

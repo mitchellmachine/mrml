@@ -1,6 +1,11 @@
 #![no_std]
 
 #[cfg(unix)]
+mod ipv6;
+#[cfg(unix)]
+pub use ipv6::resolve_ip_endpoints;
+
+#[cfg(unix)]
 use core::alloc::{GlobalAlloc, Layout};
 #[cfg(unix)]
 use core::ffi::c_void;
