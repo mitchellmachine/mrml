@@ -153,11 +153,10 @@ and must not be used to fall back from Tor or a capability-scoped route.
 Reply parsing checks the exact question and follows bounded in-message
 CNAMEs. Only records in the matched answer set are exposed, never address
 records from the Additional section. The API distinguishes NXDOMAIN, empty
-answers, and failures; it does not validate DNSSEC locally, follow HTTPS
-AliasMode targets, or authorize any returned destination. It is synchronous
-per query and does not change normal HTTP hostname resolution. Live DNS
-coordination, connection racing and cancellation, ECH policy, and
-NAT64/network transitions remain outside this checkpoint.
+answers, and failures; this single-query API does not validate DNSSEC
+locally, follow HTTPS AliasMode targets, or authorize any returned
+destination. It is synchronous per query and does not change normal HTTP
+hostname resolution.
 
 ## Explicit DNS over QUIC
 
@@ -179,3 +178,22 @@ separate Handshake ACK. The client confirms using authenticated
 `HANDSHAKE_DONE` and discards optional `NEW_TOKEN` values rather than caching
 them. The Windows release client also completed a live lookup through
 AdGuard's configured IPv4 resolver; that is not a claim about every resolver.
+
+## Parallel HTTPS discovery checkpoint
+
+`dns::DnsDiscovery::start` accepts one explicitly configured
+`dns::EncryptedResolver` (DoH or DoQ). It dispatches independent HTTPS, AAAA,
+and A questions to that resolver and yields replies as they finish, rather
+than waiting for the slowest query. HTTPS AliasMode follows at most eight
+targets, rejects loops, and distinguishes the root target from NXDOMAIN.
+An alias changes only the DNS query name, never the URL or TLS authority.
+No application data or HTTP path is sent to the resolver.
+
+The batch owns up to three joinable workers, with a process-wide maximum
+of eight active batches. Stopping a batch prevents additional queries once
+the current socket operation returns; it does not interrupt native I/O.
+These are DNS observations, not permitted endpoints or connection winners.
+The API does not select an address, interpret ECH policy, discover NAT64
+prefixes, or enable the full [Happy Eyeballs v3 draft](
+https://datatracker.ietf.org/doc/html/draft-ietf-happy-happyeyeballs-v3-06).
+It does not change default DNS, Tor, or capability-scoped routes.

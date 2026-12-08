@@ -1,0 +1,407 @@
+//! DNS discovery for the Happy Eyeballs v3 work. No destination is dialed here.
+
+use super::{
+    DnsError, DnsName, DnsQuestion, DnsRecord, DnsReply, DohResolver, DoqResolver, RecordType,
+};
+use crate::Url;
+use crate::service_binding::{ServiceBinding, ServiceBindingMode};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use mrml_runtime::{
+    JoinHandle, Receiver, Shared, TryRecvError, Vector, blocking_channel, fill_random,
+    spawn_joinable,
+};
+
+const QUESTION_COUNT: usize = 3;
+const MAX_ACTIVE_DISCOVERIES: usize = 8;
+const MAX_SERVICE_ALIASES: usize = 8;
+static ACTIVE_DISCOVERIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Exactly one caller-configured, authenticated DNS transport. There is no
+/// implicit change of resolver or fallback to cleartext or system DNS.
+pub enum EncryptedResolver {
+    Https(DohResolver),
+    Quic(DoqResolver),
+}
+
+impl EncryptedResolver {
+    pub fn query(&self, question: &DnsQuestion) -> Result<DnsReply, DnsError> {
+        match self {
+            Self::Https(resolver) => resolver.query(question),
+            Self::Quic(resolver) => resolver.query(question),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiscoveryError {
+    Question(DnsError),
+    Busy,
+    WorkerStart,
+    WorkerExited,
+}
+
+pub enum DiscoveryAnswer {
+    Reply(DnsReply),
+    /// HTTPS AliasMode returned the root target. This is not NXDOMAIN.
+    ServiceUnavailable,
+}
+
+pub struct DnsObservation {
+    pub question: DnsQuestion,
+    pub answer: Result<DiscoveryAnswer, DnsError>,
+}
+
+pub enum DnsDiscoveryPoll {
+    Pending,
+    Answer(DnsObservation),
+    Finished,
+}
+
+struct Permit;
+impl Permit {
+    fn acquire() -> Result<Self, DiscoveryError> {
+        ACTIVE_DISCOVERIES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_ACTIVE_DISCOVERIES).then_some(active + 1)
+            })
+            .map_err(|_| DiscoveryError::Busy)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        ACTIVE_DISCOVERIES.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Owns one bounded batch of independent HTTPS, AAAA, and A DNS lookups.
+/// Results become visible in completion order. This does not authorize or
+/// rank destinations, choose a connection, or change any default DNS route.
+pub struct DnsDiscovery {
+    answers: Receiver<DnsObservation>,
+    remaining: usize,
+    stop: Shared<AtomicBool>,
+    workers: [Option<JoinHandle>; QUESTION_COUNT],
+}
+
+impl DnsDiscovery {
+    /// Starts up to three joinable workers, all using the same encrypted
+    /// resolver. Only the hostname and service port determine DNS questions;
+    /// the HTTP path and request data are not passed to the resolver.
+    pub fn start(
+        origin: &Url,
+        resolver: Shared<EncryptedResolver>,
+    ) -> Result<Self, DiscoveryError> {
+        Self::start_with(origin, move |question| resolver.query(question))
+    }
+
+    fn start_with<F>(origin: &Url, query: F) -> Result<Self, DiscoveryError>
+    where
+        F: Fn(&DnsQuestion) -> Result<DnsReply, DnsError> + Send + Sync + 'static,
+    {
+        let questions = [
+            DnsQuestion::for_https_origin(origin),
+            DnsQuestion::new(&origin.host, RecordType::Aaaa),
+            DnsQuestion::new(&origin.host, RecordType::A),
+        ];
+        let [https, aaaa, a] = questions;
+        let questions = [
+            https.map_err(DiscoveryError::Question)?,
+            aaaa.map_err(DiscoveryError::Question)?,
+            a.map_err(DiscoveryError::Question)?,
+        ];
+        let permit = Shared::new(Permit::acquire()?);
+        let (sender, answers) = blocking_channel(QUESTION_COUNT);
+        let query = Shared::new(query);
+        let mut batch = Self {
+            answers,
+            remaining: QUESTION_COUNT,
+            stop: Shared::new(AtomicBool::new(false)),
+            workers: [None, None, None],
+        };
+        for (slot, question) in batch.workers.iter_mut().zip(questions) {
+            let query = query.clone();
+            let sender = sender.clone();
+            let stop = batch.stop.clone();
+            let permit = permit.clone();
+            let worker = spawn_joinable(move || {
+                let _permit = permit;
+                let mut question = question;
+                let answer = find_answer(&mut question, &stop, &*query);
+                let _ = sender.try_send(DnsObservation { question, answer });
+            })
+            .map_err(|_| DiscoveryError::WorkerStart)?;
+            *slot = Some(worker);
+        }
+        Ok(batch)
+    }
+
+    /// Wait for the next independent result, not for all lookups.
+    pub fn next_answer(&mut self) -> Result<Option<DnsObservation>, DiscoveryError> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let answer = self
+            .answers
+            .recv()
+            .map_err(|_| DiscoveryError::WorkerExited)?;
+        self.remaining -= 1;
+        Ok(Some(answer))
+    }
+
+    pub fn poll_answer(&mut self) -> Result<DnsDiscoveryPoll, DiscoveryError> {
+        if self.remaining == 0 {
+            return Ok(DnsDiscoveryPoll::Finished);
+        }
+        match self.answers.try_recv() {
+            Ok(answer) => {
+                self.remaining -= 1;
+                Ok(DnsDiscoveryPoll::Answer(answer))
+            }
+            Err(TryRecvError::Empty) => Ok(DnsDiscoveryPoll::Pending),
+            Err(TryRecvError::Disconnected) => Err(DiscoveryError::WorkerExited),
+        }
+    }
+
+    /// Prevent another query once the current socket operation returns. This
+    /// does not interrupt a blocking native socket call already in progress.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for DnsDiscovery {
+    fn drop(&mut self) {
+        self.request_stop();
+        for worker in &mut self.workers {
+            if let Some(worker) = worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+fn find_answer<F>(
+    question: &mut DnsQuestion,
+    stop: &AtomicBool,
+    query: &F,
+) -> Result<DiscoveryAnswer, DnsError>
+where
+    F: Fn(&DnsQuestion) -> Result<DnsReply, DnsError>,
+{
+    let mut seen = Vector::new();
+    let mut hops = 0;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(DnsError::DiscoveryCancelled);
+        }
+        let reply = query(question)?;
+        if question.record_type != RecordType::Https {
+            return Ok(DiscoveryAnswer::Reply(reply));
+        }
+
+        let Some(alias) = select_alias(&reply)? else {
+            return Ok(DiscoveryAnswer::Reply(reply));
+        };
+        if alias.target_is_root() {
+            return Ok(DiscoveryAnswer::ServiceUnavailable);
+        }
+        if hops == MAX_SERVICE_ALIASES {
+            return Err(DnsError::Limit);
+        }
+
+        let target = alias_name(alias)?;
+        if target == question.name
+            || &target == reply.canonical_name()
+            || seen.contains(&target)
+            || seen.contains(reply.canonical_name())
+        {
+            return Err(DnsError::AliasLoop);
+        }
+        seen.try_push(question.name.clone())
+            .map_err(|_| DnsError::Allocation)?;
+        if reply.canonical_name() != &question.name {
+            seen.try_push(reply.canonical_name().clone())
+                .map_err(|_| DnsError::Allocation)?;
+        }
+        // Use the target verbatim as the next HTTPS QNAME. Never reapply an
+        // origin port prefix or change the caller's HTTP/TLS authority.
+        question.name = target;
+        hops += 1;
+    }
+}
+
+fn select_alias(reply: &DnsReply) -> Result<Option<ServiceBinding<'_>>, DnsError> {
+    let aliases = || {
+        reply.records().filter_map(|record| match record {
+            DnsRecord::Https(binding) if binding.mode() == ServiceBindingMode::Alias => {
+                Some(binding)
+            }
+            _ => None,
+        })
+    };
+    let count = aliases().count();
+    if count < 2 {
+        return Ok(aliases().next());
+    }
+    // Uniform sampling within this RRset without persistent preferences.
+    let count = count as u32;
+    let limit = u32::MAX - u32::MAX % count;
+    for _ in 0..16 {
+        let mut bytes = [0; 4];
+        fill_random(&mut bytes).map_err(|_| DnsError::Random)?;
+        let draw = u32::from_ne_bytes(bytes);
+        if draw < limit {
+            return Ok(aliases().nth((draw % count) as usize));
+        }
+    }
+    Err(DnsError::Random)
+}
+
+fn alias_name(binding: ServiceBinding<'_>) -> Result<DnsName, DnsError> {
+    let mut target = DnsName::empty();
+    for label in binding.target_labels() {
+        if !label
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(DnsError::InvalidName);
+        }
+        target.push_label(label)?;
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::{HEADER_LEN, MAX_NAME};
+
+    fn answer(question: &DnsQuestion, records: &[&[u8]]) -> DnsReply {
+        let mut message = [0; HEADER_LEN + MAX_NAME + 4];
+        let size = question.encode(&mut message);
+        message[2..4].copy_from_slice(&[0x81, 0x80]);
+        message[6..8].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        let mut packet = Vector::new();
+        packet.try_extend_from_slice(&message[..size]).unwrap();
+        for record in records {
+            packet.try_extend_from_slice(&[0xc0, 12]).unwrap();
+            packet
+                .try_extend_from_slice(&(question.record_type() as u16).to_be_bytes())
+                .unwrap();
+            packet.try_extend_from_slice(&[0, 1, 0, 0, 0, 60]).unwrap();
+            packet
+                .try_extend_from_slice(&(record.len() as u16).to_be_bytes())
+                .unwrap();
+            packet.try_extend_from_slice(record).unwrap();
+        }
+        DnsReply::parse(question, packet).unwrap()
+    }
+
+    #[test]
+    fn an_outstanding_aaaa_query_does_not_hold_up_a_or_https() {
+        let (release, hold) = blocking_channel(1);
+        let origin = Url::parse("https://www.example:8443/private").unwrap();
+        let mut discovery =
+            DnsDiscovery::start_with(&origin, move |question| match question.record_type() {
+                RecordType::Https => {
+                    assert_eq!(
+                        question.name().wire(),
+                        b"\x05_8443\x06_https\x03www\x07example\0"
+                    );
+                    Ok(answer(question, &[b"\0\x01\0"]))
+                }
+                RecordType::Aaaa => {
+                    let _ = hold.recv();
+                    Ok(answer(question, &[]))
+                }
+                RecordType::A => {
+                    assert_eq!(question.name().wire(), b"\x03www\x07example\0");
+                    Ok(answer(question, &[&[192, 0, 2, 3]]))
+                }
+            })
+            .unwrap();
+        // The sender has to be dropped before the batch on assertion failure
+        // so the fixture cannot leave the worker blocked on its test barrier.
+        let release = release;
+        let first = discovery.next_answer().unwrap().unwrap();
+        let second = discovery.next_answer().unwrap().unwrap();
+        assert_ne!(first.question.record_type(), second.question.record_type());
+        assert_ne!(first.question.record_type(), RecordType::Aaaa);
+        assert_ne!(second.question.record_type(), RecordType::Aaaa);
+        assert!(matches!(first.answer, Ok(DiscoveryAnswer::Reply(_))));
+        assert!(matches!(second.answer, Ok(DiscoveryAnswer::Reply(_))));
+        assert!(matches!(
+            discovery.poll_answer().unwrap(),
+            DnsDiscoveryPoll::Pending
+        ));
+
+        release.send(()).unwrap();
+        let last = discovery.next_answer().unwrap().unwrap();
+        assert_eq!(last.question.record_type(), RecordType::Aaaa);
+        assert!(matches!(last.answer, Ok(DiscoveryAnswer::Reply(_))));
+        assert!(matches!(
+            discovery.poll_answer().unwrap(),
+            DnsDiscoveryPoll::Finished
+        ));
+    }
+
+    #[test]
+    fn https_alias_replaces_the_qname_without_reapplying_the_origin_port() {
+        let origin = Url::parse("https://www.example:8443/").unwrap();
+        let mut question = DnsQuestion::for_https_origin(&origin).unwrap();
+        let response = find_answer(&mut question, &AtomicBool::new(false), &|q| {
+            if q.name() == &DnsName::parse("_8443._https.www.example").unwrap() {
+                // AliasMode takes precedence over ServiceMode in a mixed RRset.
+                return Ok(answer(q, &[b"\0\x01\0", b"\0\0\x04edge\x07example\0"]));
+            }
+            assert_eq!(q.name(), &DnsName::parse("edge.example").unwrap());
+            Ok(answer(q, &[b"\0\x01\0"]))
+        })
+        .unwrap();
+        let DiscoveryAnswer::Reply(reply) = response else {
+            panic!("expected binding")
+        };
+        assert_eq!(
+            reply.canonical_name(),
+            &DnsName::parse("edge.example").unwrap()
+        );
+        assert_eq!(question.name(), reply.canonical_name());
+        assert_eq!(origin.authority(), "www.example:8443");
+    }
+
+    #[test]
+    fn stops_at_root_alias_or_loop_without_an_extra_query() {
+        let mut question = DnsQuestion::new("origin.example", RecordType::Https).unwrap();
+        let stop = AtomicBool::new(false);
+        assert!(matches!(
+            find_answer(&mut question, &stop, &|q| Ok(answer(q, &[b"\0\0\0"]))),
+            Ok(DiscoveryAnswer::ServiceUnavailable)
+        ));
+        assert!(matches!(
+            find_answer(&mut question, &stop, &|q| {
+                if q.name() == &DnsName::parse("origin.example").unwrap() {
+                    Ok(answer(q, &[b"\0\0\x04edge\x07example\0"]))
+                } else {
+                    Ok(answer(q, &[b"\0\0\x06origin\x07example\0"]))
+                }
+            }),
+            Err(DnsError::AliasLoop)
+        ));
+    }
+
+    #[test]
+    fn a_stop_request_blocks_following_the_next_alias() {
+        let mut question = DnsQuestion::new("origin.example", RecordType::Https).unwrap();
+        let stop = AtomicBool::new(false);
+        assert!(matches!(
+            find_answer(&mut question, &stop, &|q| {
+                assert_eq!(q.name(), &DnsName::parse("origin.example").unwrap());
+                stop.store(true, Ordering::Release);
+                Ok(answer(q, &[b"\0\0\x04edge\x07example\0"]))
+            }),
+            Err(DnsError::DiscoveryCancelled)
+        ));
+    }
+}
