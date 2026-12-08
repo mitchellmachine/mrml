@@ -2,8 +2,9 @@
 //!
 //! Use the randomized runtime entry points where available. Seed expansion
 //! alone does not provide entropy, and secret erasure is best-effort.
-//! Signing and sampling have data-dependent execution; these conformance
-//! checks do not establish resistance to timing or other side channels.
+//! Signing keeps the standard rejection retry count, which can vary.
+//! Fixed-access source paths do not establish resistance to compiler,
+//! timing, power, electromagnetic, or other side channels.
 const K: usize = 8;
 const L: usize = 7;
 const ETA: i32 = 2;

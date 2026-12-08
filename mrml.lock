@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 326
+compile_edges = 328
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 264
+package_edges = 266
 system_release_edges = 3
 
 [[package]]
@@ -1242,6 +1242,19 @@ isolation_supported = ["native-process"]
 compile_dependencies = ["org.mrml.library.error", "org.mrml.library.http", "org.mrml.library.json", "org.mrml.library.linux", "org.mrml.library.percent-encoding", "org.mrml.library.runtime", "org.mrml.library.terminal-style", "org.mrml.library.windows"]
 
 static_runtime = ["org.mrml.library.error", "org.mrml.library.http", "org.mrml.library.json", "org.mrml.library.linux", "org.mrml.library.percent-encoding", "org.mrml.library.runtime", "org.mrml.library.terminal-style", "org.mrml.library.windows"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.tool.keygen"
+path = "packages/tools/keygen"
+isolation_default = "native-process"
+isolation_minimum = "native-process"
+isolation_maximum = "native-process"
+isolation_supported = ["native-process"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.runtime"]
+
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.runtime"]
 boot_bound = []
 system_release_bound = []
 

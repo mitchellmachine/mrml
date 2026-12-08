@@ -644,32 +644,9 @@ pub fn fill_random(output: &mut [u8]) -> bool {
 fn fill_system_random(output: &mut [u8]) -> bool {
     type BCryptGenRandom = unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32) -> i32;
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-    const DLL_SUFFIX: &[u8] = b"\\bcrypt.dll\0";
-
-    let mut path = [0u16; 512];
-    // SAFETY: path is writable for the supplied capacity in UTF-16 units.
-    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
-    if length == 0 || length > path.len() - DLL_SUFFIX.len() {
+    let Some(library) = DynamicLibrary::open_system(c"bcrypt.dll") else {
         return false;
-    }
-    let offset = length - usize::from(path[length - 1] == u16::from(b'\\'));
-    for (unit, byte) in path[offset..].iter_mut().zip(DLL_SUFFIX.iter().copied()) {
-        *unit = u16::from(byte);
-    }
-    // SAFETY: the path is absolute, NUL terminated, and derived from the OS
-    // system directory. Dependencies use the system directory search only.
-    let handle = unsafe {
-        LoadLibraryExW(
-            path.as_ptr(),
-            core::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
     };
-    if handle.is_null() {
-        return false;
-    }
-    let library = DynamicLibrary(handle);
     let Some(symbol) = library.symbol(c"BCryptGenRandom") else {
         return false;
     };
@@ -2045,7 +2022,7 @@ impl NativeFile {
         const CREATE_NEW: u32 = 1;
         const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        let library = DynamicLibrary::open(c"advapi32.dll")?;
+        let library = DynamicLibrary::open_system(c"advapi32.dll")?;
         macro_rules! resolve {
             ($name:expr, $kind:ty) => {{ unsafe { core::mem::transmute::<*mut c_void, $kind>(library.symbol($name)?) } }};
         }
@@ -2446,6 +2423,47 @@ impl DynamicLibrary {
     pub fn open(name: &core::ffi::CStr) -> Option<Self> {
         let handle = unsafe { LoadLibraryA(name.as_ptr()) };
         (!handle.is_null()).then_some(Self(handle))
+    }
+
+    // The only callers pass fixed system DLL names. Do not accept a path.
+    fn open_system(name: &core::ffi::CStr) -> Option<Self> {
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        if name.to_bytes().is_empty()
+            || !name
+                .to_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'.')
+        {
+            return None;
+        }
+        let suffix = name.to_bytes_with_nul();
+        let mut path = [0u16; 512];
+        // SAFETY: path is writable for the supplied capacity in UTF-16 units.
+        let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+        if length == 0 || length >= path.len() || suffix.len() >= path.len() - length {
+            return None;
+        }
+        let mut offset = length;
+        if path[length - 1] != u16::from(b'\\') {
+            path[length] = u16::from(b'\\');
+            offset += 1;
+        }
+        for (unit, byte) in path[offset..].iter_mut().zip(suffix.iter().copied()) {
+            *unit = u16::from(byte);
+        }
+        // SAFETY: the path is absolute, NUL terminated, and derived from the
+        // OS system directory. Dependencies have system directory search only.
+        let handle = unsafe {
+            LoadLibraryExW(
+                path.as_ptr(),
+                core::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        Some(Self(handle))
     }
 
     pub fn symbol(&self, name: &core::ffi::CStr) -> Option<*mut c_void> {

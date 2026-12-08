@@ -233,24 +233,70 @@ fn matrix_row(rho: &[u8; 32], row: usize) -> Result<[Poly; L], MlDsaError> {
     Ok(output)
 }
 
+// Return all ones iff left < right, over the full u32 domain.
+fn lt_mask(left: u32, right: u32) -> u32 {
+    0u32.wrapping_sub(((u64::from(left).wrapping_sub(u64::from(right))) >> 63) as u32)
+}
+
+fn eq_mask(left: u32, right: u32) -> u32 {
+    // Keep the optimizer from replacing masked selection with a branch.
+    // This is a codegen barrier, not a portable constant-time guarantee.
+    core::hint::black_box(!(lt_mask(left, right) | lt_mask(right, left)))
+}
+
 fn sample_eta(seed: &[u8; 64], nonce: u16) -> Result<Poly, MlDsaError> {
-    let mut bytes = [0u8; 1024];
+    const SAMPLE_BYTES: usize = 1024;
+    const CANDIDATES: usize = SAMPLE_BYTES * 2;
+    const REJECT: u32 = 1 << 31;
+    let mut bytes = [0u8; SAMPLE_BYTES];
     let mut state = Shake256::new();
     state.update(seed);
     state.update(&nonce.to_le_bytes());
     state.finalize_secret(&mut bytes);
-    let mut output = [0i32; N];
-    let mut written = 0usize;
-    for byte in &bytes {
-        for value in [byte & 0x0f, byte >> 4] {
-            if value < ETA_REJECTION_LIMIT && written < N {
-                output[written] = ETA - i32::from(if ETA == 2 { value % 5 } else { value });
-                written += 1;
-            }
+
+    // Sort eligible nibbles to the front in stream order. The comparator
+    // network touches the same addresses regardless of the seed.
+    let mut candidates = [0u32; CANDIDATES];
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        for (half, nibble) in [byte & 0xf, byte >> 4].into_iter().enumerate() {
+            let position = index * 2 + half;
+            let value = u32::from(nibble);
+            let rejected = REJECT & !lt_mask(value, u32::from(ETA_REJECTION_LIMIT));
+            candidates[position] = rejected | ((position as u32) << 4) | value;
         }
     }
     volatile_zero(&mut bytes);
-    if written != N {
+    let mut size = 2;
+    while size <= CANDIDATES {
+        let mut stride = size / 2;
+        while stride != 0 {
+            for index in 0..CANDIDATES {
+                let partner = index ^ stride;
+                if partner > index {
+                    let left = candidates[index];
+                    let right = candidates[partner];
+                    let swap = if index & size == 0 {
+                        lt_mask(right, left)
+                    } else {
+                        lt_mask(left, right)
+                    };
+                    let exchange = (left ^ right) & swap;
+                    candidates[index] = left ^ exchange;
+                    candidates[partner] = right ^ exchange;
+                }
+            }
+            stride /= 2;
+        }
+        size *= 2;
+    }
+    let enough = candidates[N - 1] & REJECT == 0;
+    let mut output = [0i32; N];
+    for index in 0..N {
+        let value = (candidates[index] & 0xf) as i32;
+        output[index] = ETA - if ETA == 2 { value % 5 } else { value };
+    }
+    volatile_zero(&mut candidates);
+    if !enough {
         volatile_zero(&mut output);
         return Err(MlDsaError::SamplingLimit);
     }
@@ -289,15 +335,14 @@ fn decompose(value: i32) -> (i32, i32) {
     let mut high = (value + 127) >> 7;
     high = (high * 1025 + (1 << 21)) >> 22;
     high &= 15;
-    let mut low = value - high * 2 * GAMMA2;
-    if low > (Q - 1) / 2 {
-        low -= Q;
-    }
+    let low = value - high * 2 * GAMMA2;
+    let correct = (((Q - 1) / 2 - low) >> 31) & Q;
+    let low = low - correct;
     (high, low)
 }
 
 fn make_hint(low: i32, high: i32) -> bool {
-    low > GAMMA2 || low < -GAMMA2 || (low == -GAMMA2 && high != 0)
+    (low > GAMMA2) | (low < -GAMMA2) | ((low == -GAMMA2) & (high != 0))
 }
 
 fn use_hint(value: i32, hint: bool) -> i32 {
@@ -312,7 +357,11 @@ fn use_hint(value: i32, hint: bool) -> i32 {
 }
 
 fn check_norm(poly: &Poly, bound: i32) -> bool {
-    poly.iter().all(|value| value.abs() < bound)
+    let mut valid = u32::MAX;
+    for &coefficient in poly {
+        valid &= lt_mask(coefficient.unsigned_abs(), bound as u32);
+    }
+    valid != 0
 }
 
 fn encode_eta(poly: &Poly, output: &mut [u8]) {
@@ -458,6 +507,51 @@ fn challenge(seed: &[u8; CTILDE_BYTES]) -> Result<Poly, MlDsaError> {
         signs >>= 1;
     }
     volatile_zero(&mut bytes);
+    Ok(output)
+}
+
+// Signing uses this variant because the challenges of rejected attempts are
+// not public. The scan and shuffle avoid sample-dependent memory addresses.
+fn challenge_secret(seed: &[u8; CTILDE_BYTES]) -> Result<Poly, MlDsaError> {
+    let mut bytes = [0u8; 4096];
+    let mut hash = Shake256::new();
+    hash.update(seed);
+    hash.finalize_secret(&mut bytes);
+    let mut signs = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let mut cursor = 8u32;
+    let mut valid = u32::MAX;
+    let mut output = [0i32; N];
+    for index in N - TAU..N {
+        let mut found = 0;
+        let mut selected = 0;
+        let mut next = cursor;
+        for (offset, &byte) in bytes.iter().enumerate().skip(8) {
+            let offset = offset as u32;
+            let candidate = u32::from(byte);
+            let select = !found & !lt_mask(offset, cursor) & lt_mask(candidate, index as u32 + 1);
+            selected ^= (selected ^ candidate) & select;
+            next ^= (next ^ (offset + 1)) & select;
+            found |= select;
+        }
+        cursor = next;
+        valid &= found;
+        let mut value = 0;
+        for (position, &coefficient) in output.iter().enumerate() {
+            value |= coefficient & eq_mask(position as u32, selected) as i32;
+        }
+        output[index] = value;
+        let sign = 1 - 2 * (signs & 1) as i32;
+        for (position, coefficient) in output.iter_mut().enumerate() {
+            let select = eq_mask(position as u32, selected) as i32;
+            *coefficient ^= (*coefficient ^ sign) & select;
+        }
+        signs >>= 1;
+    }
+    volatile_zero(&mut bytes);
+    if valid == 0 {
+        volatile_zero(&mut output);
+        return Err(MlDsaError::SamplingLimit);
+    }
     Ok(output)
 }
 
@@ -850,7 +944,7 @@ pub fn sign(
         encode_w1(&w, &mut encoded_w1);
         let mut ctilde = [0u8; CTILDE_BYTES];
         shake256(&[&mu, &encoded_w1], &mut ctilde);
-        let mut c = match challenge(&ctilde) {
+        let mut c = match challenge_secret(&ctilde) {
             Ok(challenge) => challenge,
             Err(error) => {
                 for poly in &mut y {
@@ -892,24 +986,8 @@ pub fn sign(
             for index in 0..N {
                 z[column][index] = reduce32(z[column][index] + product[index]);
             }
-            if !check_norm(&z[column], GAMMA1 - BETA) {
-                rejected = true;
-            }
+            rejected |= !check_norm(&z[column], GAMMA1 - BETA);
             volatile_zero(&mut product);
-        }
-        if rejected {
-            wipe_attempt_state(
-                &mut y,
-                &mut y_ntt,
-                &mut w,
-                &mut encoded_w1,
-                &mut ctilde,
-                &mut c,
-                &mut z,
-                &mut low,
-                &mut ct0,
-            );
-            continue;
         }
         for row in 0..K {
             let mut cs2 = [0i32; N];
@@ -925,24 +1003,8 @@ pub fn sign(
                 ct0[row][index] = reduce32(ct0[row][index]);
                 low[row][index] = reduce32(decompose(w[row][index]).1 - cs2[index]);
             }
-            if !check_norm(&low[row], GAMMA2 - BETA) || !check_norm(&ct0[row], GAMMA2) {
-                rejected = true;
-            }
+            rejected |= !(check_norm(&low[row], GAMMA2 - BETA) & check_norm(&ct0[row], GAMMA2));
             volatile_zero(&mut cs2);
-        }
-        if rejected {
-            wipe_attempt_state(
-                &mut y,
-                &mut y_ntt,
-                &mut w,
-                &mut encoded_w1,
-                &mut ctilde,
-                &mut c,
-                &mut z,
-                &mut low,
-                &mut ct0,
-            );
-            continue;
         }
         signature[..CTILDE_BYTES].copy_from_slice(&ctilde);
         let mut offset = CTILDE_BYTES;
@@ -952,25 +1014,27 @@ pub fn sign(
         }
         let hint_start = offset;
         signature[hint_start..].fill(0);
-        let mut count = 0usize;
+        let mut count = 0u32;
         for row in 0..K {
             for index in 0..N {
                 let adjusted = reduce32(low[row][index] + ct0[row][index]);
                 let high = decompose(w[row][index]).0;
-                if make_hint(adjusted, high) {
-                    if count == OMEGA {
-                        rejected = true;
-                        break;
-                    }
-                    signature[hint_start + count] = index as u8;
-                    count += 1;
+                let hint = u32::from(make_hint(adjusted, high));
+                let mask = 0u32.wrapping_sub(hint);
+                // Write across the public hint range; even a rejected attempt
+                // never indexes it with a count derived from secret samples.
+                for (slot, entry) in signature[hint_start..hint_start + OMEGA]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let select = (mask & eq_mask(count, slot as u32)) as u8;
+                    *entry ^= (*entry ^ index as u8) & select;
                 }
+                count += hint;
             }
             signature[hint_start + OMEGA + row] = count as u8;
-            if rejected {
-                break;
-            }
         }
+        rejected |= count > OMEGA as u32;
         if rejected {
             volatile_zero(signature);
             wipe_attempt_state(
@@ -1124,5 +1188,34 @@ pub fn verify(
         Ok(())
     } else {
         Err(MlDsaError::InvalidSignature)
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn mask_comparisons_cover_unsigned_boundaries() {
+        for left in [0, 1, i32::MAX as u32, 1 << 31, u32::MAX] {
+            for right in [0, 1, i32::MAX as u32, 1 << 31, u32::MAX] {
+                assert_eq!(
+                    lt_mask(left, right),
+                    0u32.wrapping_sub(u32::from(left < right))
+                );
+                assert_eq!(
+                    eq_mask(left, right),
+                    0u32.wrapping_sub(u32::from(left == right))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_access_challenge_matches_public_decoder() {
+        for seed in 0u8..32 {
+            let input = [seed; CTILDE_BYTES];
+            assert_eq!(challenge_secret(&input), challenge(&input));
+        }
     }
 }

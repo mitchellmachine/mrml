@@ -1,0 +1,53 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.tool.keygen"
+kind = "tool"
+name = "mrml-keygen"
+profile = "host-tool"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "bin"
+name = "mrml-keygen"
+
+[rust]
+crate_name = "mrml_keygen_action"
+crate_type = "none"
+source = "-"
+
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"
+
+[[binary]]
+crate_name = "mrml_keygen"
+output = "mrml-keygen"
+self_extern = false
+source = "packages/tools/keygen/src/main.rs"
+
+[[build_input]]
+fingerprint = "fnv1a64:75d8d5a0ba5e6f33"
+id = "native-link.keygen-terminal.kernel32"
+kind = "native-link"
+line = 180
+path = "packages/tools/keygen/src/prompt.rs"
+reason = "Use the process native console to enter a key-encryption secret without echo."
