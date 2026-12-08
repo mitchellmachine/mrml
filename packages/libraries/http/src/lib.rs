@@ -129,13 +129,15 @@ pub struct Url {
 }
 impl Url {
     pub fn parse(input: &str) -> Result<Self, HttpError> {
-        let rest = input
-            .strip_prefix("https://")
-            .ok_or(if input.contains("://") {
+        let prefix = input.get(..8);
+        if !prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://")) {
+            return Err(if input.contains("://") {
                 HttpError::UnsupportedScheme
             } else {
                 HttpError::InvalidUrl
-            })?;
+            });
+        }
+        let rest = &input[8..];
         let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..split];
         if authority.is_empty() || authority.contains(['@', '[', ']']) {
@@ -154,6 +156,8 @@ impl Url {
         if host.is_empty()
             || !host.is_ascii()
             || host.len() > 253
+            // TLS verifies DNS identities, not IP-address certificate SANs.
+            || host.parse::<core::net::Ipv4Addr>().is_ok()
             || host.split('.').any(|label| {
                 label.is_empty()
                     || label.len() > 63
@@ -196,18 +200,65 @@ impl Url {
         }
     }
     pub fn resolve(&self, location: &str) -> Result<Self, HttpError> {
-        if location.starts_with("https://") {
-            return Self::parse(location);
+        let reference = location
+            .split_once('#')
+            .map_or(location, |(target, _)| target);
+        if reference.len() > MAX_TARGET + 8 + 253 + 6 {
+            return Err(HttpError::InvalidUrl);
         }
-        if location.contains("://") {
+        if reference
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        {
+            let mut url = Self::parse(reference)?;
+            url.target = normalize_redirect_target(&url.target)?;
+            return Ok(url);
+        }
+        if reference.starts_with("//") {
+            let mut absolute = Text::try_from_str("https:").map_err(|_| HttpError::Allocation)?;
+            absolute
+                .try_push_str(reference)
+                .map_err(|_| HttpError::Allocation)?;
+            let mut url = Self::parse(&absolute)?;
+            url.target = normalize_redirect_target(&url.target)?;
+            return Ok(url);
+        }
+
+        let path = reference
+            .split_once('?')
+            .map_or(reference, |(path, _)| path);
+        if path
+            .split('/')
+            .next()
+            .is_some_and(|segment| segment.contains(':'))
+        {
             return Err(HttpError::UnsupportedScheme);
         }
-        let target = if location.starts_with('/') {
-            location.into()
+        let base_path = self.target.split('?').next().unwrap_or("/");
+        let target = if reference.is_empty() {
+            self.target.clone()
+        } else if path.is_empty() {
+            let mut target = Text::try_from_str(base_path).map_err(|_| HttpError::Allocation)?;
+            target
+                .try_push_str(reference)
+                .map_err(|_| HttpError::Allocation)?;
+            target
         } else {
-            let base = self.target.split('?').next().unwrap_or("/");
-            let directory = base.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            mrml_runtime::mrml_format!("{}/{}", directory, location)
+            let directory = if path.starts_with('/') {
+                ""
+            } else {
+                base_path
+                    .rsplit_once('/')
+                    .map_or("/", |(parent, _)| &base_path[..parent.len() + 1])
+            };
+            if directory.len() + reference.len() > MAX_TARGET {
+                return Err(HttpError::InvalidUrl);
+            }
+            let mut merged = Text::try_from_str(directory).map_err(|_| HttpError::Allocation)?;
+            merged
+                .try_push_str(reference)
+                .map_err(|_| HttpError::Allocation)?;
+            normalize_redirect_target(&merged)?
         };
         if !valid_target(&target) {
             return Err(HttpError::InvalidUrl);
@@ -218,6 +269,46 @@ impl Url {
             target,
         })
     }
+}
+
+// Normalize complete path segments only. Escaped octets and the query remain
+// opaque, and repeated slashes retain their empty path segments.
+fn normalize_redirect_target(target: &str) -> Result<Text, HttpError> {
+    if !valid_target(target) {
+        return Err(HttpError::InvalidUrl);
+    }
+    let (path, query) = target
+        .split_once('?')
+        .map_or((target, None), |(p, q)| (p, Some(q)));
+    let mut result = Vector::new();
+    let mut segments = path[1..].split('/').peekable();
+    while let Some(segment) = segments.next() {
+        match segment {
+            "." | ".." => {
+                if segment == ".."
+                    && let Some(slash) = result.iter().rposition(|b| *b == b'/')
+                {
+                    result.truncate(slash);
+                }
+                if segments.peek().is_none() {
+                    result.try_push(b'/').map_err(|_| HttpError::Allocation)?;
+                }
+            }
+            _ => {
+                result.try_push(b'/').map_err(|_| HttpError::Allocation)?;
+                result
+                    .try_extend_from_slice(segment.as_bytes())
+                    .map_err(|_| HttpError::Allocation)?;
+            }
+        }
+    }
+    if let Some(query) = query {
+        result.try_push(b'?').map_err(|_| HttpError::Allocation)?;
+        result
+            .try_extend_from_slice(query.as_bytes())
+            .map_err(|_| HttpError::Allocation)?;
+    }
+    Text::try_from_utf8(result).map_err(|_| HttpError::InvalidUrl)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -242,6 +333,25 @@ pub struct ResponseHead {
     pub status: u16,
     pub headers: Vector<Header>,
 }
+const MAX_INFORMATIONAL_RESPONSES: usize = 8;
+
+// No connection upgrades in this client profile. Only the final head is
+// exposed to callers; interim fields cannot change body framing.
+fn final_response_status(
+    status: u16,
+    end_stream: bool,
+    interim: &mut usize,
+) -> Result<bool, HttpError> {
+    match status {
+        200..=599 => Ok(true),
+        100..=199 if status != 101 && !end_stream && *interim < MAX_INFORMATIONAL_RESPONSES => {
+            *interim += 1;
+            Ok(false)
+        }
+        _ => Err(HttpError::InvalidResponse),
+    }
+}
+
 enum Framing {
     Length(u64),
     Chunked { remaining: usize, finished: bool },
@@ -581,54 +691,35 @@ impl Client {
             stream.write_all(body).map_err(|_| HttpError::Tls)?;
         }
         let mut received = Vector::new();
-        let header_end = loop {
-            if let Some(p) = received.windows(4).position(|w| w == b"\r\n\r\n") {
-                break p + 4;
+        let mut interim = 0;
+        let (status, parsed, header_end) = loop {
+            let header_end = loop {
+                if let Some(p) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if p + 4 > MAX_HEADER {
+                        return Err(HttpError::HeaderTooLarge);
+                    }
+                    break p + 4;
+                }
+                if received.len() >= MAX_HEADER {
+                    return Err(HttpError::HeaderTooLarge);
+                }
+                let mut buffer = [0u8; 4096];
+                let n = stream.read(&mut buffer).map_err(|_| HttpError::Tls)?;
+                if n == 0 {
+                    return Err(HttpError::InvalidResponse);
+                }
+                received
+                    .try_extend_from_slice(&buffer[..n])
+                    .map_err(|_| HttpError::Allocation)?
+            };
+            let (status, parsed) = parse_http1_head(&received[..header_end - 4])?;
+            if final_response_status(status, false, &mut interim)? {
+                break (status, parsed, header_end);
             }
-            if received.len() >= MAX_HEADER {
-                return Err(HttpError::HeaderTooLarge);
-            }
-            let mut buffer = [0u8; 4096];
-            let n = stream.read(&mut buffer).map_err(|_| HttpError::Tls)?;
-            if n == 0 {
-                return Err(HttpError::InvalidResponse);
-            }
-            received
-                .try_extend_from_slice(&buffer[..n])
-                .map_err(|_| HttpError::Allocation)?
+            let remaining = received.len() - header_end;
+            received.copy_within(header_end.., 0);
+            received.truncate(remaining);
         };
-        let head = core::str::from_utf8(&received[..header_end])
-            .map_err(|_| HttpError::InvalidResponse)?;
-        let mut lines = head[..head.len() - 4].split("\r\n");
-        let status_line = lines.next().ok_or(HttpError::InvalidResponse)?;
-        let mut parts = status_line.splitn(3, ' ');
-        if parts.next() != Some("HTTP/1.1") {
-            return Err(HttpError::InvalidResponse);
-        }
-        let status = parts
-            .next()
-            .ok_or(HttpError::InvalidResponse)?
-            .parse()
-            .map_err(|_| HttpError::InvalidResponse)?;
-        if !(100..=599).contains(&status) {
-            return Err(HttpError::InvalidResponse);
-        }
-        let mut parsed = Vector::new();
-        for line in lines {
-            if line.starts_with([' ', '\t']) {
-                return Err(HttpError::InvalidResponse);
-            }
-            let (name, value) = line.split_once(':').ok_or(HttpError::InvalidResponse)?;
-            if !valid_header(name) || !valid_value(value) {
-                return Err(HttpError::InvalidResponse);
-            }
-            parsed
-                .try_push(Header {
-                    name: Text::from(name).to_ascii_lowercase(),
-                    value: value.trim().into(),
-                })
-                .map_err(|_| HttpError::Allocation)?
-        }
         let mut transfer = None;
         for header in parsed.iter().filter(|h| h.name == "transfer-encoding") {
             if transfer.is_some() {
@@ -683,6 +774,41 @@ impl Default for Client {
         Self::new()
     }
 }
+fn parse_http1_head(head: &[u8]) -> Result<(u16, Vector<Header>), HttpError> {
+    let head = core::str::from_utf8(head).map_err(|_| HttpError::InvalidResponse)?;
+    let mut lines = head.split("\r\n");
+    let mut parts = lines
+        .next()
+        .ok_or(HttpError::InvalidResponse)?
+        .splitn(3, ' ');
+    if parts.next() != Some("HTTP/1.1") {
+        return Err(HttpError::InvalidResponse);
+    }
+    let status = parts
+        .next()
+        .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or(HttpError::InvalidResponse)?
+        .parse()
+        .map_err(|_| HttpError::InvalidResponse)?;
+    let mut parsed = Vector::new();
+    for line in lines {
+        if line.starts_with([' ', '\t']) {
+            return Err(HttpError::InvalidResponse);
+        }
+        let (name, value) = line.split_once(':').ok_or(HttpError::InvalidResponse)?;
+        if !valid_header(name) || !valid_value(value) {
+            return Err(HttpError::InvalidResponse);
+        }
+        parsed
+            .try_push(Header {
+                name: Text::from(name).to_ascii_lowercase(),
+                value: value.trim().into(),
+            })
+            .map_err(|_| HttpError::Allocation)?;
+    }
+    Ok((status, parsed))
+}
+
 fn valid_header(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -692,9 +818,11 @@ fn valid_header(value: &str) -> bool {
 fn valid_value(value: &str) -> bool {
     value.bytes().all(|b| b == b'\t' || b >= 0x20 && b != 0x7f) && !value.contains(['\r', '\n'])
 }
+const MAX_TARGET: usize = 16 * 1024;
+
 fn valid_target(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 16 * 1024
+        && value.len() <= MAX_TARGET
         && value.starts_with('/')
         && value.bytes().all(|b| b >= 0x21 && b <= 0x7e && b != b'\\')
 }
@@ -766,6 +894,64 @@ mod tests {
         assert!(Url::parse("https://bad_host.example/").is_err());
         assert!(Url::parse("https://-bad.example/").is_err());
     }
+    #[test]
+    fn informational_heads_are_bounded_and_never_exposed_as_final() {
+        let mut interim = 0;
+        for _ in 0..MAX_INFORMATIONAL_RESPONSES {
+            assert_eq!(final_response_status(103, false, &mut interim), Ok(false));
+        }
+        assert_eq!(final_response_status(200, true, &mut interim), Ok(true));
+        assert_eq!(
+            final_response_status(103, false, &mut interim),
+            Err(HttpError::InvalidResponse)
+        );
+        assert_eq!(
+            final_response_status(100, true, &mut 0),
+            Err(HttpError::InvalidResponse)
+        );
+        assert_eq!(
+            final_response_status(101, false, &mut 0),
+            Err(HttpError::InvalidResponse)
+        );
+        assert_eq!(
+            parse_http1_head(b"HTTP/1.1 103 Early Hints").unwrap().0,
+            103
+        );
+    }
+
+    #[test]
+    fn https_redirects_resolve_paths_queries_and_authorities() {
+        let base = Url::parse("https://example.com:8443/a/b?q=old").unwrap();
+        for (reference, expected) in [
+            ("", "/a/b?q=old"),
+            ("#section", "/a/b?q=old"),
+            ("?q=next", "/a/b?q=next"),
+            ("../item#detail", "/item"),
+            ("./next/.", "/a/next/"),
+            ("/one//two/../", "/one//"),
+            ("/next?q=.././", "/next?q=.././"),
+            ("/%2e%2e/next", "/%2e%2e/next"),
+        ] {
+            let resolved = base.resolve(reference).unwrap();
+            assert_eq!(resolved.host, base.host);
+            assert_eq!(resolved.port, base.port);
+            assert_eq!(resolved.target, expected);
+        }
+        let next = base.resolve("//OTHER.example:9443/a/../new").unwrap();
+        assert_eq!(next.host, "other.example");
+        assert_eq!(next.port, 9443);
+        assert_eq!(next.target, "/new");
+        assert_eq!(
+            base.resolve("HTTPS://other.example/a/../b").unwrap().target,
+            "/b"
+        );
+        assert_eq!(
+            base.resolve("http://other.example/"),
+            Err(HttpError::UnsupportedScheme)
+        );
+        assert!(Url::parse("https://192.0.2.10/").is_err());
+    }
+
     #[test]
     fn checked_follow_rejects_a_resolved_endpoint_before_connecting() {
         let mut observed = None;

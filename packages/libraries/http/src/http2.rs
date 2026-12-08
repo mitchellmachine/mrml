@@ -3,7 +3,7 @@ use mrml_tls::{TlsClientStream, TlsError, TlsServerStream};
 
 use crate::{
     Header, HttpError, RequestBodySource, RequestHead, ResponseBodySink, ResponseHead,
-    read_request_body_chunk, valid_header, valid_value,
+    final_response_status, read_request_body_chunk, valid_header, valid_value,
 };
 
 pub const HTTP2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -949,6 +949,9 @@ pub struct Http2ClientConnection {
     peer_maximum_frame: usize,
     pending_response_frames: Vector<Http2Frame>,
     pending_receive_credit: u32,
+    receive_connection_window: i64,
+    receive_stream_window: i64,
+    failed: bool,
 }
 struct LimitedBody {
     bytes: Vector<u8>,
@@ -1036,10 +1039,34 @@ impl Http2ClientConnection {
             peer_maximum_frame: maximum_frame.unwrap_or(16_384),
             pending_response_frames: Vector::new(),
             pending_receive_credit: 0,
+            receive_connection_window: 65_535,
+            receive_stream_window: 65_535,
+            failed: false,
         })
     }
-    fn read_frame(&mut self) -> Result<Http2Frame, HttpError> {
+    fn read_frame(&mut self, stream_id: u32) -> Result<Http2Frame, HttpError> {
         let mut frame = read_client_frame(&mut self.stream)?;
+        if frame.kind == Http2FrameKind::PushPromise {
+            // This client advertises ENABLE_PUSH=0 and does not admit pushed streams.
+            let goaway = Http2Frame {
+                kind: Http2FrameKind::GoAway,
+                flags: 0,
+                stream_id: 0,
+                payload: [0, 0, 0, 0, 0, 0, 0, 1].into(), // PROTOCOL_ERROR
+            };
+            if let Ok(wire) = goaway.encode() {
+                let _ = self.stream.write_all(&wire);
+            }
+            return Err(HttpError::InvalidResponse);
+        }
+        if frame.kind == Http2FrameKind::Data {
+            if frame.stream_id != stream_id {
+                return Err(HttpError::InvalidResponse);
+            }
+            // The flow-controlled size includes padding and its length field.
+            debit_receive_window(&mut self.receive_connection_window, frame.payload.len())?;
+            debit_receive_window(&mut self.receive_stream_window, frame.payload.len())?;
+        }
         if frame.kind == Http2FrameKind::Settings && frame.flags & 1 != 0 {
             if !frame.payload.is_empty() {
                 return Err(HttpError::InvalidResponse);
@@ -1147,7 +1174,27 @@ impl Http2ClientConnection {
         source: &mut dyn RequestBodySource,
         output: &mut dyn ResponseBodySink,
     ) -> Result<ResponseHead, HttpError> {
+        if self.failed {
+            return Err(HttpError::Io);
+        }
+        let result = self.exchange(method, authority, target, headers, source, output);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn exchange(
+        &mut self,
+        method: &str,
+        authority: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        source: &mut dyn RequestBodySource,
+        output: &mut dyn ResponseBodySink,
+    ) -> Result<ResponseHead, HttpError> {
         self.send_stream_window = self.peer_initial_stream_window;
+        self.receive_stream_window = 65_535;
         let mut remaining = source.remaining();
         let (stream_id, request) =
             self.protocol
@@ -1192,7 +1239,7 @@ impl Http2ClientConnection {
     }
 
     fn receive_send_control(&mut self, stream_id: u32) -> Result<bool, HttpError> {
-        let frame = self.read_frame()?;
+        let frame = self.read_frame(stream_id)?;
         match frame.kind {
             Http2FrameKind::Settings => self.accept_peer_settings(&frame).map(|()| false),
             Http2FrameKind::WindowUpdate => self
@@ -1300,9 +1347,10 @@ impl Http2ClientConnection {
         output: &mut dyn ResponseBodySink,
     ) -> Result<ResponseHead, HttpError> {
         let mut head = None;
+        let mut interim = 0;
         loop {
             let frame = if self.pending_response_frames.is_empty() {
-                self.read_frame()?
+                self.read_frame(stream_id)?
             } else {
                 self.pending_response_frames.remove(0)
             };
@@ -1320,8 +1368,13 @@ impl Http2ClientConnection {
                     if head.is_some() {
                         return Err(HttpError::InvalidResponse);
                     }
-                    head = Some(self.protocol.response(&frame)?);
-                    if frame.flags & 1 != 0 {
+                    let next = self.protocol.response(&frame)?;
+                    let end = frame.flags & 1 != 0;
+                    if !final_response_status(next.status, end, &mut interim)? {
+                        continue;
+                    }
+                    head = Some(next);
+                    if end {
                         break;
                     }
                 }
@@ -1337,7 +1390,9 @@ impl Http2ClientConnection {
                         break;
                     }
                 }
-                Http2FrameKind::RstStream if frame.stream_id == stream_id => return Err(HttpError::Io),
+                Http2FrameKind::RstStream if frame.stream_id == stream_id => {
+                    return Err(HttpError::Io);
+                }
                 Http2FrameKind::GoAway => return Err(HttpError::Io),
                 _ => {}
             }
@@ -1376,6 +1431,8 @@ impl Http2ClientConnection {
                 )
                 .map_err(map_tls_read_error)?;
         }
+        self.receive_connection_window += i64::from(credit);
+        self.receive_stream_window += i64::from(credit);
         Ok(())
     }
 }

@@ -2,7 +2,9 @@
 
 **Status: IMPLEMENTED for the bounded Canadian baseline; not production-ready.**
 The library provides HTTPS/1.1, authenticated HTTP/2 client/server connections,
-and single-path QUIC v1/v2 plus HTTP/3 client/server connections.
+and single-path QUIC v1/v2 plus HTTP/3 client/server connections. URLs require a
+DNS hostname until TLS supports IP-address certificate identities. Explicit IP
+endpoints remain available when TLS can authenticate the original DNS name.
 
 `Http2Client` and `Http2Server` encode and decode the HTTP/2 connection preface,
 SETTINGS, HEADERS, DATA, PING, GOAWAY, and WINDOW_UPDATE frame envelopes. Their
@@ -56,8 +58,10 @@ handshake and established protocol state move into that endpoint reactor.
 Application traffic closes before conservative per-key packet/byte limits; full
 QUIC key update is not implemented.
 
-All TLS clients request and require a current stapled OCSP response by default,
-so the policy applies equally to HTTP/1.1, HTTP/2, and HTTP/3. Responses may be
+Verified TLS clients check the certificate chain and service identity for
+HTTP/1.1, HTTP/2, and HTTP/3. They request OCSP stapling and validate any staple
+provided. A missing staple does not fail the connection or establish revocation
+status. OCSP responses may be
 issuer-signed or signed by one bounded embedded delegated responder that chains
 to the issuer, is time-valid, matches responderID byName, has the OCSP-signing
 EKU, and has no unsupported critical extension. responderID byKey remains
@@ -69,7 +73,7 @@ fallback.
 `CrlSet` provides a bounded supplementary hard-deny import for a CRX-verified
 Chromium CRLSet. It checks format/version, freshness, monotonic sequence,
 blocked SPKIs, issuer hashes, serials, and allocation ceilings. `Unknown` is
-never treated as approval and stapled OCSP remains mandatory. The opt-in
+never treated as approval. The opt-in
 `ChromiumCrlSetUpdater` POSTs an Omaha request to Chromium's official component
 endpoint and derives the current HTTPS CRX URL and advertised SHA-256 hash. It
 does not install an artifact: the updater service must verify the CRX3

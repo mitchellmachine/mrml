@@ -263,36 +263,71 @@ const CODES: [(u32, u8); 257] = [
     (0x3fffffff, 30),
 ];
 
+const NO_EDGE: u16 = u16::MAX;
+const BRANCHES: usize = CODES.len() - 1;
+const LEAF_START: u16 = BRANCHES as u16;
+
+const fn decode_tree() -> [[u16; 2]; BRANCHES] {
+    let mut nodes = [[NO_EDGE; 2]; BRANCHES];
+    let mut next_node = 1;
+    let mut symbol = 0;
+    while symbol < CODES.len() {
+        let (code, mut length) = CODES[symbol];
+        let mut node = 0;
+        while length != 0 {
+            length -= 1;
+            let bit = ((code >> length) & 1) as usize;
+            if length == 0 {
+                assert!(nodes[node][bit] == NO_EDGE);
+                nodes[node][bit] = LEAF_START + symbol as u16;
+            } else {
+                if nodes[node][bit] == NO_EDGE {
+                    nodes[node][bit] = next_node;
+                    next_node += 1;
+                }
+                assert!(nodes[node][bit] < LEAF_START);
+                node = nodes[node][bit] as usize;
+            }
+        }
+        symbol += 1;
+    }
+    assert!(next_node == LEAF_START);
+    nodes
+}
+
+static DECODE_TREE: [[u16; 2]; BRANCHES] = decode_tree();
+
 pub(crate) fn decode(input: &[u8], limit: usize) -> Result<Vector<u8>, HttpError> {
     let mut output = Vector::new();
-    let mut code = 0u32;
+    let mut node = 0;
+    let mut ones_only = true;
     let mut length = 0u8;
     for byte in input {
         for shift in (0..8).rev() {
-            code = (code << 1) | u32::from((byte >> shift) & 1);
-            length = length.checked_add(1).ok_or(HttpError::InvalidResponse)?;
-            let mut matched = None;
-            for (symbol, &(candidate, candidate_length)) in CODES.iter().enumerate() {
-                if candidate_length == length && candidate == code {
-                    matched = Some(symbol);
-                    break;
-                }
+            let bit = ((byte >> shift) & 1) as usize;
+            length += 1;
+            ones_only &= bit == 1;
+            let entry = DECODE_TREE[node][bit];
+            if entry == NO_EDGE {
+                return Err(HttpError::InvalidResponse);
             }
-            if let Some(symbol) = matched {
+            if entry >= LEAF_START {
+                let symbol = entry - LEAF_START;
                 if symbol == 256 || output.len() >= limit {
                     return Err(HttpError::InvalidResponse);
                 }
                 output
                     .try_push(symbol as u8)
                     .map_err(|_| HttpError::Allocation)?;
-                code = 0;
+                node = 0;
+                ones_only = true;
                 length = 0;
-            } else if length > 30 {
-                return Err(HttpError::InvalidResponse);
+            } else {
+                node = entry as usize;
             }
         }
     }
-    if length > 7 || (length != 0 && code != (1u32 << length) - 1) {
+    if length > 7 || !ones_only {
         return Err(HttpError::InvalidResponse);
     }
     Ok(output)
@@ -301,6 +336,18 @@ pub(crate) fn decode(input: &[u8], limit: usize) -> Result<Vector<u8>, HttpError
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decodes_each_byte_code_with_protocol_padding() {
+        for (symbol, &(code, length)) in CODES[..256].iter().enumerate() {
+            let padding = (8 - length % 8) % 8;
+            let padded = (code << padding) | ((1 << padding) - 1);
+            let bytes = padded.to_be_bytes();
+            let start = 4 - usize::from((length + padding) / 8);
+            assert_eq!(&decode(&bytes[start..], 1).unwrap()[..], &[symbol as u8]);
+            assert!(decode(&bytes[start..], 0).is_err());
+        }
+    }
+
     #[test]
     fn decodes_rfc_request_examples_and_rejects_eos() {
         assert_eq!(

@@ -60,12 +60,21 @@ pub enum DnsDiscoveryPoll {
 struct Permit;
 impl Permit {
     fn acquire() -> Result<Self, DiscoveryError> {
-        ACTIVE_DISCOVERIES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < MAX_ACTIVE_DISCOVERIES).then_some(active + 1)
-            })
-            .map_err(|_| DiscoveryError::Busy)?;
-        Ok(Self)
+        let mut active = ACTIVE_DISCOVERIES.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_ACTIVE_DISCOVERIES {
+                return Err(DiscoveryError::Busy);
+            }
+            match ACTIVE_DISCOVERIES.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self),
+                Err(current) => active = current,
+            }
+        }
     }
 }
 

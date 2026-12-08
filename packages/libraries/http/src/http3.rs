@@ -1,7 +1,7 @@
 use crate::{
     Header, HttpError, QuicClientConnection, QuicConnection, QuicFrame, QuicServerListener,
     QuicStreamAssembler, QuicVersion, RequestBodySource, RequestHead, ResponseBodySink,
-    ResponseHead, read_request_body_chunk, valid_header, valid_value,
+    ResponseHead, final_response_status, read_request_body_chunk, valid_header, valid_value,
 };
 use mrml_runtime::{JoinHandle, Receiver, Sender, Vector};
 use mrml_tls::TlsServerConfig;
@@ -722,22 +722,81 @@ fn send_critical_streams(connection: &mut QuicConnection) -> Result<(), HttpErro
     }
     connection.send_frames(&frames).map_err(quic_error)
 }
-fn receive_control_data(
+struct PeerUniStream {
+    id: u64,
+    bytes: QuicStreamAssembler,
+    stream_type: Option<u64>,
+    fin: bool,
+}
+
+// QUIC stream offsets, rather than packet boundaries, delimit control
+// frames. Only validated/consumed bytes become available as new credit.
+fn receive_peer_uni(
+    streams: &mut Vector<PeerUniStream>,
     state: &mut Http3ConnectionState,
     id: u64,
+    offset: u64,
+    fin: bool,
     data: &[u8],
-) -> Result<(), HttpError> {
-    let mut at = 0;
-    let stream_type = read_varint(data, &mut at)?;
-    state.open_peer_unidirectional_stream(id, stream_type)?;
-    if stream_type == 0 {
-        while at < data.len() {
-            let (frame, used) = Http3Frame::decode(&data[at..])?;
-            state.receive_control_frame(&frame)?;
-            at += used;
+) -> Result<usize, HttpError> {
+    let index = if let Some(index) = streams.iter().position(|stream| stream.id == id) {
+        index
+    } else {
+        if streams.len() >= MAX_PEER_UNI_STREAMS {
+            return Err(HttpError::BodyTooLarge);
         }
+        streams
+            .try_push(PeerUniStream {
+                id,
+                bytes: QuicStreamAssembler::new(MAX_FRAME),
+                stream_type: None,
+                fin: false,
+            })
+            .map_err(|_| HttpError::Allocation)?;
+        streams.len() - 1
+    };
+    let stream = &mut streams[index];
+    stream.bytes.insert(offset, data, fin).map_err(quic_error)?;
+    stream.fin |= fin;
+    let contiguous = stream.bytes.contiguous();
+    let mut consumed = 0;
+    let stream_type = match stream.stream_type {
+        Some(kind) => kind,
+        None => {
+            let Some((kind, width)) = complete_varint(contiguous, 0)? else {
+                return if stream.bytes.is_finished() {
+                    Err(HttpError::InvalidResponse)
+                } else {
+                    Ok(0)
+                };
+            };
+            state.open_peer_unidirectional_stream(id, kind)?;
+            stream.stream_type = Some(kind);
+            consumed = width;
+            kind
+        }
+    };
+    match stream_type {
+        0 => {
+            if stream.fin {
+                return Err(HttpError::InvalidResponse);
+            }
+            while let Some((frame, used)) = complete_http3_frame(&contiguous[consumed..])? {
+                state.receive_control_frame(&frame)?;
+                consumed += used;
+            }
+        }
+        2 | 3 => {
+            // QPACK capacity is zero. This implementation does not send
+            // dynamic instructions and expects type-only critical streams.
+            if stream.fin || contiguous.len() != consumed {
+                return Err(HttpError::InvalidResponse);
+            }
+        }
+        _ => consumed = contiguous.len(),
     }
-    Ok(())
+    stream.bytes.consume(consumed).map_err(quic_error)?;
+    Ok(consumed)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -751,6 +810,7 @@ pub struct Http3ClientConnection {
     connection: QuicConnection,
     protocol: Http3Client,
     state: Http3ConnectionState,
+    unidirectional: Vector<PeerUniStream>,
 }
 struct LimitedBody {
     bytes: Vector<u8>,
@@ -786,6 +846,7 @@ impl Http3ClientConnection {
             connection,
             protocol: Http3Client::new(),
             state: Http3ConnectionState::new(),
+            unidirectional: Vector::new(),
         })
     }
     pub fn connect_resolved(
@@ -801,6 +862,7 @@ impl Http3ClientConnection {
             connection,
             protocol: Http3Client::new(),
             state: Http3ConnectionState::new(),
+            unidirectional: Vector::new(),
         })
     }
     /// Connect over direct QUIC to an exact IP endpoint, with the original TLS hostname.
@@ -816,6 +878,7 @@ impl Http3ClientConnection {
             connection,
             protocol: Http3Client::new(),
             state: Http3ConnectionState::new(),
+            unidirectional: Vector::new(),
         })
     }
 
@@ -931,6 +994,7 @@ impl Http3ClientConnection {
     ) -> Result<ResponseHead, HttpError> {
         let mut stream = QuicStreamAssembler::new(MAX_FRAME + 64 * 1024);
         let mut head = None;
+        let mut interim = 0;
         loop {
             for frame in self.connection.receive_frames().map_err(quic_error)? {
                 if let QuicFrame::Stream {
@@ -941,10 +1005,19 @@ impl Http3ClientConnection {
                 } = frame
                 {
                     if received & 3 == 3 {
-                        if offset != 0 || fin {
-                            return Err(HttpError::InvalidResponse);
+                        let credit = receive_peer_uni(
+                            &mut self.unidirectional,
+                            &mut self.state,
+                            received,
+                            offset,
+                            fin,
+                            &data,
+                        )?;
+                        if credit != 0 {
+                            self.connection
+                                .release_receive_credit(received, credit)
+                                .map_err(quic_error)?;
                         }
-                        receive_control_data(&mut self.state, received, &data)?;
                     } else if received == id {
                         stream.insert(offset, &data, fin).map_err(quic_error)?;
                     }
@@ -957,7 +1030,11 @@ impl Http3ClientConnection {
                 }
                 match frame.kind {
                     Http3FrameKind::Headers if head.is_none() => {
-                        head = Some(self.protocol.response(&frame)?)
+                        let next = self.protocol.response(&frame)?;
+                        let end = stream.is_finished() && stream.contiguous().len() == used;
+                        if final_response_status(next.status, end, &mut interim)? {
+                            head = Some(next);
+                        }
                     }
                     Http3FrameKind::Data if head.is_some() => {
                         output.write(&frame.payload)?;
@@ -984,10 +1061,9 @@ pub struct Http3ServerConnection {
     connection: QuicConnection,
     protocol: Http3Server,
     state: Http3ConnectionState,
-    unidirectional: Vector<IncomingHttp3Stream>,
+    unidirectional: Vector<PeerUniStream>,
     requests: Vector<IncomingHttp3Stream>,
     completed_requests: Vector<u64>,
-    ready_request: Option<(u64, RequestHead)>,
     response_stream: Option<u64>,
     response_offset: u64,
 }
@@ -1166,8 +1242,6 @@ fn prepare_response(job: Http3ResponseJob) -> Result<PreparedHttp3Response, Http
 struct IncomingHttp3Stream {
     id: u64,
     bytes: QuicStreamAssembler,
-    parsed: usize,
-    stream_type: Option<u64>,
     request_state: Http3RequestStreamState,
     head: Option<RequestHead>,
     head_delivered: bool,
@@ -1176,6 +1250,7 @@ struct IncomingHttp3Stream {
 }
 
 const MAX_ACTIVE_HTTP3_STREAMS: usize = 256;
+const MAX_PEER_UNI_STREAMS: usize = 32;
 const MAX_COMPLETED_HTTP3_STREAMS: usize = 1024;
 const MAX_PENDING_HTTP3_BODY: usize = 64 * 1024;
 
@@ -1214,6 +1289,59 @@ fn complete_http3_frame(input: &[u8]) -> Result<Option<(Http3Frame, usize)>, Htt
     Ok(Some((frame, used)))
 }
 
+fn receive_request_bytes(
+    protocol: &Http3Server,
+    stream: &mut IncomingHttp3Stream,
+    offset: u64,
+    fin: bool,
+    data: &[u8],
+) -> Result<usize, HttpError> {
+    stream.bytes.insert(offset, data, fin).map_err(quic_error)?;
+    let all_present = stream.bytes.is_finished();
+    let bytes = stream.bytes.contiguous();
+    let mut parsed = 0;
+    let mut buffered = 0;
+    while let Some((frame, used)) = complete_http3_frame(&bytes[parsed..])? {
+        let initial_head = stream.request_state.phase() == Http3StreamPhase::ExpectHeaders;
+        parsed += used;
+        stream
+            .request_state
+            .receive(&frame, all_present && parsed == bytes.len())?;
+        if frame.kind == Http3FrameKind::Headers && initial_head {
+            stream.head = Some(protocol.request(&frame)?);
+        } else if frame.kind == Http3FrameKind::Data {
+            if frame.payload.len()
+                > MAX_PENDING_HTTP3_BODY.saturating_sub(stream.pending_body.len())
+            {
+                return Err(HttpError::BodyTooLarge);
+            }
+            stream
+                .pending_body
+                .try_extend_from_slice(&frame.payload)
+                .map_err(|_| HttpError::Allocation)?;
+            buffered += frame.payload.len();
+        } else if frame.kind == Http3FrameKind::Headers {
+            // Ignore trailers, but validate their QPACK representation and
+            // reject pseudo-fields so they cannot masquerade as another head.
+            let fields = qdecode(&frame.payload)?;
+            if fields.iter().any(|field| field.name.starts_with(':')) {
+                return Err(HttpError::InvalidResponse);
+            }
+        }
+    }
+    if all_present {
+        if parsed != bytes.len() {
+            return Err(HttpError::InvalidResponse);
+        }
+        stream.request_state.finish()?;
+        stream.body_finished = true;
+    }
+    stream.bytes.consume(parsed).map_err(quic_error)?;
+    // Return credit for metadata and framing immediately, but hold DATA
+    // payload credit until read_request_data copies the bytes to the caller.
+    Ok(parsed - buffered)
+}
+
 fn copy_http3_pending_body(
     stream: &mut IncomingHttp3Stream,
     output: &mut [u8],
@@ -1240,194 +1368,62 @@ impl Http3ServerConnection {
             unidirectional: Vector::new(),
             requests: Vector::new(),
             completed_requests: Vector::new(),
-            ready_request: None,
             response_stream: None,
             response_offset: 0,
         })
     }
     pub fn next_request(&mut self) -> Result<(u64, RequestHead), HttpError> {
-        if self.state.settings_received()
-            && let Some(request) = self.ready_request.take()
-        {
-            if let Some(stream) = self
-                .requests
-                .iter_mut()
-                .find(|stream| stream.id == request.0)
+        loop {
+            if self.state.settings_received()
+                && let Some(stream) = self
+                    .requests
+                    .iter_mut()
+                    .find(|stream| stream.head.is_some() && !stream.head_delivered)
             {
                 stream.head_delivered = true;
+                let head = stream.head.take().ok_or(HttpError::InvalidResponse)?;
+                return Ok((stream.id, head));
             }
-            return Ok(request);
-        }
-        loop {
             for frame in self.connection.receive_frames().map_err(quic_error)? {
-                if let QuicFrame::Stream {
+                let QuicFrame::Stream {
                     id,
                     offset,
                     fin,
                     data,
                 } = frame
-                {
-                    if id & 3 == 2 {
-                        let index = if let Some(index) = self
-                            .unidirectional
-                            .iter()
-                            .position(|stream| stream.id == id)
-                        {
-                            index
-                        } else {
-                            if self.unidirectional.len() + self.requests.len()
-                                >= MAX_ACTIVE_HTTP3_STREAMS
-                            {
-                                return Err(HttpError::BodyTooLarge);
-                            }
-                            self.unidirectional
-                                .try_push(IncomingHttp3Stream {
-                                    id,
-                                    bytes: QuicStreamAssembler::new(1024 * 1024),
-                                    parsed: 0,
-                                    stream_type: None,
-                                    request_state: Http3RequestStreamState::new(),
-                                    head: None,
-                                    head_delivered: false,
-                                    pending_body: Vector::new(),
-                                    body_finished: false,
-                                })
-                                .map_err(|_| HttpError::Allocation)?;
-                            self.unidirectional.len() - 1
-                        };
-                        let stream = &mut self.unidirectional[index];
-                        stream
-                            .bytes
-                            .insert(offset, &data, fin)
-                            .map_err(quic_error)?;
-                        if stream.stream_type.is_none() {
-                            let Some((stream_type, used)) =
-                                complete_varint(stream.bytes.contiguous(), 0)?
-                            else {
-                                continue;
-                            };
-                            self.state
-                                .open_peer_unidirectional_stream(id, stream_type)?;
-                            stream.stream_type = Some(stream_type);
-                            stream.parsed = used;
-                        }
-                        if stream.stream_type == Some(0) {
-                            loop {
-                                let Some((control, used)) = complete_http3_frame(
-                                    &stream.bytes.contiguous()[stream.parsed..],
-                                )?
-                                else {
-                                    break;
-                                };
-                                self.state.receive_control_frame(&control)?;
-                                stream.parsed += used;
-                            }
-                        } else if matches!(stream.stream_type, Some(2) | Some(3))
-                            && stream.parsed < stream.bytes.contiguous().len()
-                        {
-                            return Err(HttpError::InvalidResponse);
-                        }
-                        if self.state.settings_received()
-                            && let Some(request) = self.ready_request.take()
-                        {
-                            if let Some(stream) = self
-                                .requests
-                                .iter_mut()
-                                .find(|stream| stream.id == request.0)
-                            {
-                                stream.head_delivered = true;
-                            }
-                            return Ok(request);
-                        }
-                    } else if id & 3 == 0 {
-                        if self.completed_requests.contains(&id) {
-                            return Err(HttpError::InvalidResponse);
-                        }
-                        let index = if let Some(index) =
-                            self.requests.iter().position(|stream| stream.id == id)
-                        {
-                            index
-                        } else {
-                            if self.unidirectional.len() + self.requests.len()
-                                >= MAX_ACTIVE_HTTP3_STREAMS
-                            {
-                                return Err(HttpError::BodyTooLarge);
-                            }
-                            self.requests
-                                .try_push(IncomingHttp3Stream {
-                                    id,
-                                    bytes: QuicStreamAssembler::new(MAX_FRAME + 16),
-                                    parsed: 0,
-                                    stream_type: None,
-                                    request_state: Http3RequestStreamState::new(),
-                                    head: None,
-                                    head_delivered: false,
-                                    pending_body: Vector::new(),
-                                    body_finished: false,
-                                })
-                                .map_err(|_| HttpError::Allocation)?;
-                            self.requests.len() - 1
-                        };
-                        let stream = &mut self.requests[index];
-                        stream
-                            .bytes
-                            .insert(offset, &data, fin)
-                            .map_err(quic_error)?;
-                        while stream.parsed < stream.bytes.contiguous().len() {
-                            let Some((request_frame, used)) =
-                                complete_http3_frame(&stream.bytes.contiguous()[stream.parsed..])?
-                            else {
-                                break;
-                            };
-                            stream.parsed += used;
-                            let finished = stream.bytes.is_finished()
-                                && stream.parsed == stream.bytes.contiguous().len();
-                            stream.request_state.receive(&request_frame, finished)?;
-                            if request_frame.kind == Http3FrameKind::Headers
-                                && stream.head.is_none()
-                            {
-                                stream.head = Some(self.protocol.request(&request_frame)?);
-                            } else if request_frame.kind == Http3FrameKind::Data {
-                                if request_frame.payload.len()
-                                    > MAX_PENDING_HTTP3_BODY
-                                        .saturating_sub(stream.pending_body.len())
-                                {
-                                    return Err(HttpError::BodyTooLarge);
-                                }
-                                stream
-                                    .pending_body
-                                    .try_extend_from_slice(&request_frame.payload)
-                                    .map_err(|_| HttpError::Allocation)?;
-                            }
-                        }
-                        let finished = stream.bytes.is_finished()
-                            && stream.parsed == stream.bytes.contiguous().len();
-                        if stream.parsed != 0 {
-                            stream.bytes.consume(stream.parsed).map_err(quic_error)?;
-                            stream.parsed = 0;
-                        }
-                        if stream.bytes.is_finished() && !finished {
-                            return Err(HttpError::InvalidResponse);
-                        }
-                        if finished {
-                            if stream.request_state.phase() != Http3StreamPhase::Finished {
-                                stream.request_state.finish()?;
-                            }
-                            stream.body_finished = true;
-                        }
-                        if !stream.head_delivered
-                            && let Some(head) = stream.head.clone()
-                        {
-                            let request = (id, head);
-                            if self.state.settings_received() {
-                                stream.head_delivered = true;
-                                return Ok(request);
-                            }
-                            if self.ready_request.replace(request).is_some() {
-                                return Err(HttpError::BodyTooLarge);
-                            }
-                        }
+                else {
+                    continue;
+                };
+                if id & 3 == 2 {
+                    self.receive_control_stream_data(id, offset, fin, &data)?;
+                } else if id & 3 == 0 {
+                    if self.completed_requests.contains(&id) {
+                        return Err(HttpError::InvalidResponse);
                     }
+                    let index = if let Some(index) =
+                        self.requests.iter().position(|stream| stream.id == id)
+                    {
+                        index
+                    } else {
+                        if self.unidirectional.len() + self.requests.len()
+                            >= MAX_ACTIVE_HTTP3_STREAMS
+                        {
+                            return Err(HttpError::BodyTooLarge);
+                        }
+                        self.requests
+                            .try_push(IncomingHttp3Stream {
+                                id,
+                                bytes: QuicStreamAssembler::new(MAX_FRAME + 16),
+                                request_state: Http3RequestStreamState::new(),
+                                head: None,
+                                head_delivered: false,
+                                pending_body: Vector::new(),
+                                body_finished: false,
+                            })
+                            .map_err(|_| HttpError::Allocation)?;
+                        self.requests.len() - 1
+                    };
+                    self.receive_request_bytes(index, offset, fin, &data)?;
                 }
             }
         }
@@ -1448,7 +1444,11 @@ impl Http3ServerConnection {
                 .position(|stream| stream.id == id && stream.head_delivered)
                 .ok_or(HttpError::InvalidResponse)?;
             if !self.requests[index].pending_body.is_empty() {
-                return copy_http3_pending_body(&mut self.requests[index], output);
+                let count = copy_http3_pending_body(&mut self.requests[index], output)?;
+                self.connection
+                    .release_receive_credit(id, count)
+                    .map_err(quic_error)?;
+                return Ok(count);
             }
             if self.requests[index].body_finished {
                 self.complete_request(index)?;
@@ -1465,7 +1465,7 @@ impl Http3ServerConnection {
                     continue;
                 };
                 if frame_id == id {
-                    self.receive_active_request_data(index, offset, fin, &data)?;
+                    self.receive_request_bytes(index, offset, fin, &data)?;
                 } else if frame_id & 3 == 2 {
                     self.receive_control_stream_data(frame_id, offset, fin, &data)?;
                 } else if frame_id & 3 == 0 {
@@ -1483,7 +1483,7 @@ impl Http3ServerConnection {
             .ok_or(HttpError::InvalidResponse)
     }
 
-    fn receive_active_request_data(
+    fn receive_request_bytes(
         &mut self,
         index: usize,
         offset: u64,
@@ -1491,46 +1491,11 @@ impl Http3ServerConnection {
         data: &[u8],
     ) -> Result<(), HttpError> {
         let stream = &mut self.requests[index];
-        stream.bytes.insert(offset, data, fin).map_err(quic_error)?;
-        while stream.parsed < stream.bytes.contiguous().len() {
-            let Some((frame, used)) =
-                complete_http3_frame(&stream.bytes.contiguous()[stream.parsed..])?
-            else {
-                break;
-            };
-            stream.parsed += used;
-            let finished =
-                stream.bytes.is_finished() && stream.parsed == stream.bytes.contiguous().len();
-            stream.request_state.receive(&frame, finished)?;
-            if frame.kind != Http3FrameKind::Data
-                || frame.payload.len()
-                    > MAX_PENDING_HTTP3_BODY.saturating_sub(stream.pending_body.len())
-            {
-                return Err(if frame.kind == Http3FrameKind::Data {
-                    HttpError::BodyTooLarge
-                } else {
-                    HttpError::InvalidResponse
-                });
-            }
-            stream
-                .pending_body
-                .try_extend_from_slice(&frame.payload)
-                .map_err(|_| HttpError::Allocation)?;
-        }
-        let finished =
-            stream.bytes.is_finished() && stream.parsed == stream.bytes.contiguous().len();
-        if stream.parsed != 0 {
-            stream.bytes.consume(stream.parsed).map_err(quic_error)?;
-            stream.parsed = 0;
-        }
-        if stream.bytes.is_finished() && !finished {
-            return Err(HttpError::InvalidResponse);
-        }
-        if finished {
-            if stream.request_state.phase() != Http3StreamPhase::Finished {
-                stream.request_state.finish()?;
-            }
-            stream.body_finished = true;
+        let credit = receive_request_bytes(&self.protocol, stream, offset, fin, data)?;
+        if credit != 0 {
+            self.connection
+                .release_receive_credit(stream.id, credit)
+                .map_err(quic_error)?;
         }
         Ok(())
     }
@@ -1542,33 +1507,20 @@ impl Http3ServerConnection {
         fin: bool,
         data: &[u8],
     ) -> Result<(), HttpError> {
-        let index = self
-            .unidirectional
-            .iter()
-            .position(|stream| stream.id == id)
-            .ok_or(HttpError::InvalidResponse)?;
-        let stream = &mut self.unidirectional[index];
-        stream.bytes.insert(offset, data, fin).map_err(quic_error)?;
-        if stream.stream_type == Some(0) {
-            while stream.parsed < stream.bytes.contiguous().len() {
-                let Some((control, used)) =
-                    complete_http3_frame(&stream.bytes.contiguous()[stream.parsed..])?
-                else {
-                    break;
-                };
-                self.state.receive_control_frame(&control)?;
-                stream.parsed += used;
-            }
-            if stream.parsed != 0 {
-                stream.bytes.consume(stream.parsed).map_err(quic_error)?;
-                stream.parsed = 0;
-            }
-            Ok(())
-        } else if data.is_empty() {
-            Ok(())
-        } else {
-            Err(HttpError::InvalidResponse)
+        let credit = receive_peer_uni(
+            &mut self.unidirectional,
+            &mut self.state,
+            id,
+            offset,
+            fin,
+            data,
+        )?;
+        if credit != 0 {
+            self.connection
+                .release_receive_credit(id, credit)
+                .map_err(quic_error)?;
         }
+        Ok(())
     }
 
     fn complete_request(&mut self, index: usize) -> Result<(), HttpError> {
@@ -1696,12 +1648,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn control_settings_are_reassembled_and_credited_once() {
+        let wire = Http3Server::new().control_stream().unwrap();
+        let mut streams = Vector::new();
+        let mut state = Http3ConnectionState::new();
+        assert_eq!(
+            receive_peer_uni(&mut streams, &mut state, 3, 2, false, &wire[2..]),
+            Ok(0)
+        );
+        assert!(!state.settings_received());
+        assert_eq!(
+            receive_peer_uni(&mut streams, &mut state, 3, 0, false, &wire[..1]),
+            Ok(1)
+        );
+        assert!(!state.settings_received());
+        assert_eq!(
+            receive_peer_uni(&mut streams, &mut state, 3, 1, false, &wire[1..2]),
+            Ok(wire.len() - 1)
+        );
+        assert!(state.settings_received());
+        assert_eq!(
+            receive_peer_uni(&mut streams, &mut state, 3, 0, false, &wire),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn request_releases_frame_overhead_but_holds_unread_payload() {
+        let head = Http3Client::new()
+            .request("POST", "https", "example.test", "/upload", &[])
+            .unwrap();
+        let payload = b"sample upload";
+        let data = Http3Frame {
+            kind: Http3FrameKind::Data,
+            payload: (*payload).into(),
+        }
+        .encode()
+        .unwrap();
+        let mut stream = IncomingHttp3Stream {
+            id: 0,
+            bytes: QuicStreamAssembler::new(1024),
+            request_state: Http3RequestStreamState::new(),
+            head: None,
+            head_delivered: false,
+            pending_body: Vector::new(),
+            body_finished: false,
+        };
+        let protocol = Http3Server::new();
+        assert_eq!(
+            receive_request_bytes(&protocol, &mut stream, 0, false, &head),
+            Ok(head.len())
+        );
+        assert_eq!(stream.head.as_ref().unwrap().target, "/upload");
+        assert_eq!(
+            receive_request_bytes(&protocol, &mut stream, head.len() as u64, true, &data),
+            Ok(data.len() - payload.len())
+        );
+        assert!(stream.body_finished);
+        assert_eq!(&stream.pending_body[..], payload);
+        let mut out = [0; 13];
+        assert_eq!(
+            copy_http3_pending_body(&mut stream, &mut out),
+            Ok(payload.len())
+        );
+        assert_eq!(&out, payload);
+    }
+
+    #[test]
     fn pending_request_body_is_consumed_in_caller_sized_slices() {
         let mut stream = IncomingHttp3Stream {
             id: 0,
             bytes: QuicStreamAssembler::new(MAX_FRAME + 16),
-            parsed: 0,
-            stream_type: None,
             request_state: Http3RequestStreamState::new(),
             head: None,
             head_delivered: true,
@@ -1858,6 +1875,7 @@ mod tests {
             connection: quic,
             protocol: Http3Client::new(),
             state: Http3ConnectionState::new(),
+            unidirectional: Vector::new(),
         };
         let response = connection
             .request("GET", &host, "/", &[("user-agent", "mrml-http/1")])
@@ -1956,6 +1974,7 @@ mod tests {
                     connection,
                     protocol: Http3Client::new(),
                     state: Http3ConnectionState::new(),
+                    unidirectional: Vector::new(),
                 })
             } else {
                 Http3ClientConnection::connect_resolved(
