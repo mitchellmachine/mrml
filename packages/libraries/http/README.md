@@ -173,6 +173,9 @@ The hosted stub client sends one query on a fresh connection and requires
 one complete response and stream FIN. There is no connection pooling, 0-RTT,
 resolver discovery, peer migration, or transport fallback. This does not
 change default DNS, Tor, or capability-scoped routes. It is not a DoQ server
-and does not implement zone transfers. The native loopback tests exercise
-both address families and QUIC versions; external resolver interoperability
-has not been established.
+and does not implement zone transfers. Native loopback tests exercise both
+address families and QUIC versions, including confirmation without a
+separate Handshake ACK. The client confirms using authenticated
+`HANDSHAKE_DONE` and discards optional `NEW_TOKEN` values rather than caching
+them. The Windows release client also completed a live lookup through
+AdGuard's configured IPv4 resolver; that is not a claim about every resolver.

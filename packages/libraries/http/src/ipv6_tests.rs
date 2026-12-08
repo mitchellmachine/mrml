@@ -235,7 +235,9 @@ fn quic_dns_fixture_query(address: SocketAddr, version: QuicVersion, kind: crate
     use crate::dns::{DnsQuestion, DnsRecord, DoqResolver, RecordType};
 
     let Some(config) = fixture() else { return };
-    let listener = QuicServerListener::bind_address(address).unwrap();
+    let listener = QuicServerListener::bind_address(address)
+        .unwrap()
+        .test_confirmation_only();
     let endpoint = SocketAddr::new(address.ip(), listener.local_port().unwrap());
     let Ok(worker) = spawn_joinable(move || {
         let mut connection = listener

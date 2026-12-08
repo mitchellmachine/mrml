@@ -525,6 +525,9 @@ impl QuicConnectionState {
     pub fn phase(&self) -> QuicConnectionPhase {
         self.phase
     }
+    pub(crate) const fn role(&self) -> QuicRole {
+        self.role
+    }
     pub fn on_datagram_received(&mut self, bytes: usize) -> Result<(), QuicError> {
         self.bytes_received = self
             .bytes_received
@@ -1064,6 +1067,7 @@ pub enum QuicFrame {
         reset_token: [u8; 16],
     },
     RetireConnectionId(u64),
+    NewToken(Vector<u8>),
     PathChallenge([u8; 8]),
     PathResponse([u8; 8]),
     ConnectionClose {
@@ -1197,6 +1201,14 @@ impl QuicFrame {
             Self::RetireConnectionId(sequence) => {
                 put_varint(out, 0x19)?;
                 put_varint(out, *sequence)
+            }
+            Self::NewToken(token) => {
+                if token.is_empty() || token.len() > MAX_DATAGRAM {
+                    return Err(QuicError::InvalidFrame);
+                }
+                put_varint(out, 0x07)?;
+                put_varint(out, token.len() as u64)?;
+                out.try_extend_from_slice(token).map_err(|_| QuicError::Allocation)
             }
             Self::PathChallenge(value) => {
                 put_varint(out, 0x1a)?;
@@ -1375,6 +1387,13 @@ impl QuicFrame {
                 id: take_varint(input, at)?,
                 code: take_varint(input, at)?,
             }),
+            0x07 => {
+                let n = usize::try_from(take_varint(input, at)?).map_err(|_| QuicError::Limit)?;
+                if n == 0 || n > MAX_DATAGRAM {
+                    return Err(QuicError::InvalidFrame);
+                }
+                Ok(Self::NewToken(bytes(input, at, n)?))
+            }
             0x1e => Ok(Self::HandshakeDone),
             _ => Err(QuicError::InvalidFrame),
         }
