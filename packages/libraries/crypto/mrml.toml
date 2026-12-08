@@ -184,6 +184,6 @@ reason = "Compile the checked-in openssl-3.6.4-mldsa65-signature.hex reference b
 fingerprint = "fnv1a64:4a2338d93cdcca61"
 id = "included-file.mldsa87-nist-acvp-hedged-signature-reference"
 kind = "included-file"
-line = 75
+line = 76
 path = "packages/libraries/crypto/src/ml_dsa87.rs"
 reason = "Compile the public NIST ACVP sample key only into the ML-DSA-87 hedged signing conformance test."
