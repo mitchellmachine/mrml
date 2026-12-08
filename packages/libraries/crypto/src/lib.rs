@@ -10,6 +10,7 @@ mod hkdf;
 mod hmac;
 mod lamport;
 mod ml_dsa;
+mod ml_dsa87;
 #[cfg(feature = "runtime")]
 mod ml_kem;
 mod p256;
@@ -45,6 +46,12 @@ pub use ml_dsa::{
 };
 #[cfg(feature = "runtime")]
 pub use ml_dsa::{ml_dsa_65_keygen_random, ml_dsa_65_sign_randomized};
+pub use ml_dsa87::{
+    ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SECRET_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES,
+    ml_dsa_87_keygen, ml_dsa_87_sign, ml_dsa_87_verify,
+};
+#[cfg(feature = "runtime")]
+pub use ml_dsa87::{ml_dsa_87_keygen_random, ml_dsa_87_sign_randomized};
 #[cfg(feature = "runtime")]
 pub use ml_kem::{
     MlKem768Ciphertext, MlKem768DecapsulationKey, MlKem768EncapsulationKey, MlKemError,

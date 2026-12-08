@@ -110,6 +110,10 @@ impl<const RATE: usize> Sponge<RATE> {
     }
 
     fn finalize(mut self, domain: u8, output: &mut [u8]) {
+        self.finalize_in_place(domain, output);
+    }
+
+    fn finalize_in_place(&mut self, domain: u8, output: &mut [u8]) {
         let lane = self.position / 8;
         let shift = (self.position % 8) * 8;
         self.state[lane] ^= (domain as u64) << shift;
@@ -194,6 +198,14 @@ fixed_hash!(Sha3_256, 136, 32);
 fixed_hash!(Sha3_512, 72, 64);
 extendable_hash!(Shake128, 168);
 extendable_hash!(Shake256, 136);
+
+impl Shake256 {
+    /// Squeeze and erase the sponge state used for secret material.
+    pub(crate) fn finalize_secret(mut self, output: &mut [u8]) {
+        self.0.finalize_in_place(0x1f, output);
+        crate::zeroize::volatile_zero(&mut self.0.state);
+    }
+}
 
 #[cfg(test)]
 mod tests {
