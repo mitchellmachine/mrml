@@ -12923,3 +12923,16 @@ non-entry or legal clearance.
   timed out on this check. A public filing mirror labels it discontinued;
   no current official disposition was verified. This is a project review
   hold, not a finding that the application is in force.
+
+### HTTPS ServiceMode protocol checkpoint
+
+- **NOT_TRIGGERED** for a no-I/O, single-record compatibility check. It
+  determines whether a parsed HTTPS record and the caller's configured
+  backend share TCP or QUIC capabilities, and reads the proposed port. It
+  does not select, resolve, or contact an endpoint; collect performance
+  data; race devices; or change DNS, TLS trust, or routing. No apparent
+  overlap with the previously identified limitations in application 3015486.
+- The official Canadian Patents Database still did not provide a readable
+  record on retry. The live endpoint racing disposition remains **HOLD**.
+  The protocol helper does not implement ECH or use its metadata to permit a
+  clear-name fallback.
