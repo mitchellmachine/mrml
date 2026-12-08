@@ -200,10 +200,10 @@ extendable_hash!(Shake128, 168);
 extendable_hash!(Shake256, 136);
 
 impl Shake256 {
-    /// Squeeze and erase the sponge state used for secret material.
-    pub(crate) fn finalize_secret(mut self, output: &mut [u8]) {
+    /// Squeeze and pass the owned state to the caller's erasure routine.
+    pub(crate) fn finalize_secret(mut self, output: &mut [u8], erase: impl FnOnce(&mut [u64])) {
         self.0.finalize_in_place(0x1f, output);
-        crate::zeroize::volatile_zero(&mut self.0.state);
+        erase(&mut self.0.state);
     }
 }
 
