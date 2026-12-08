@@ -1,5 +1,5 @@
 # MRML Rust impact map. See SECURITY_MAP_USAGE.md for format and maintenance.
-basis	637a7276c0a080ee1888443e13fa037ff7c8c4c1
+basis	2db41a5e8c44deac97654d8b810fc4168431b824
 folder	+	tools/security-map
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
