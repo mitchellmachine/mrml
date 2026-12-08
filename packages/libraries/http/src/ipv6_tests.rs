@@ -122,3 +122,111 @@ fn authenticated_http_three_over_ipv6_when_configured() {
         assert!(worker.join());
     }
 }
+
+#[test]
+fn authenticated_doh_over_ipv6_when_configured() {
+    use crate::dns::{DnsQuestion, DnsRecord, DohResolver, RecordType};
+    use core::net::Ipv4Addr;
+
+    let Some(config) = fixture() else { return };
+    let listener = TcpListener::bind_address(loopback(0)).unwrap();
+    let port = listener.local_port().unwrap();
+    let Ok(worker) = spawn_joinable(move || {
+        for (kind, record) in [
+            (1u8, &b"\xc0\0\x02\x01"[..]),
+            (28, &Ipv6Addr::LOCALHOST.octets()[..]),
+            (65, &b"\0\x01\0\0\x01\0\x03\x02h3"[..]),
+        ] {
+            let mut tls = TlsServerStream::accept(listener.accept().unwrap(), &config).unwrap();
+            let mut request = [0; 1024];
+            let mut used = 0;
+            let header_end = loop {
+                let count = tls.read(&mut request[used..]).unwrap();
+                assert!(count > 0, "missing DNS HTTP request head");
+                used += count;
+                if let Some(pos) = request[..used].windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = core::str::from_utf8(&request[..header_end]).unwrap();
+            assert!(head.starts_with("POST /dns-query HTTP/1.1\r\nHost: localhost:"));
+            assert!(head.contains("\r\nContent-Type: application/dns-message\r\n"));
+            assert!(head.contains("\r\nAccept: application/dns-message\r\n"));
+            let expected = b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x06origin\x07example\0\0";
+            let body_end = header_end + expected.len() + 3;
+            while used < body_end {
+                let count = tls.read(&mut request[used..body_end]).unwrap();
+                assert!(count > 0, "missing DNS HTTP request body");
+                used += count;
+            }
+            assert_eq!(&request[header_end..body_end - 3], expected);
+            assert_eq!(&request[body_end - 3..body_end], &[kind, 0, 1]);
+
+            let mut reply = Vector::new();
+            reply
+                .try_extend_from_slice(&request[header_end..body_end])
+                .unwrap();
+            reply[2..4].copy_from_slice(&[0x81, 0x80]);
+            reply[7] = 1;
+            reply
+                .try_extend_from_slice(&[
+                    0xc0,
+                    0x0c,
+                    0,
+                    kind,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    60,
+                    0,
+                    record.len() as u8,
+                ])
+                .unwrap();
+            reply.try_extend_from_slice(record).unwrap();
+            let head = mrml_runtime::mrml_format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            tls.write_all(head.as_bytes()).unwrap();
+            tls.write_all(&reply).unwrap();
+        }
+        let mut tls = TlsServerStream::accept(listener.accept().unwrap(), &config).unwrap();
+        // Drain the request before returning a redirect. No second listener
+        // is started: the client must return the HTTP error without following it.
+        let mut request = [0; 1024];
+        assert!(tls.read(&mut request).unwrap() > 0);
+        assert!(tls.read(&mut request).unwrap() > 0);
+        tls.write_all(
+            b"HTTP/1.1 302 Found\r\nLocation: https://localhost:1/dns-query\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    }) else {
+        panic!("IPv6 DoH test listener failed")
+    };
+
+    let resolver_url = mrml_runtime::mrml_format!("https://localhost:{port}/dns-query");
+    let resolver = DohResolver::new(&resolver_url, loopback(port)).unwrap();
+    let query = |kind| resolver.query(&DnsQuestion::new("origin.example", kind).unwrap());
+    let v4 = query(RecordType::A).unwrap();
+    assert_eq!(
+        v4.records().next(),
+        Some(DnsRecord::A(Ipv4Addr::new(192, 0, 2, 1)))
+    );
+    let v6 = query(RecordType::Aaaa).unwrap();
+    assert_eq!(
+        v6.records().next(),
+        Some(DnsRecord::Aaaa(Ipv6Addr::LOCALHOST))
+    );
+    let service = query(RecordType::Https).unwrap();
+    let Some(DnsRecord::Https(binding)) = service.records().next() else {
+        panic!("expected HTTPS binding")
+    };
+    assert_eq!(binding.alpn().next(), Some(&b"h3"[..]));
+    assert!(matches!(
+        query(RecordType::A),
+        Err(crate::dns::DnsError::HttpResponse)
+    ));
+    assert!(worker.join());
+}

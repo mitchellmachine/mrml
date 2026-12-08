@@ -136,3 +136,25 @@ ECH configuration. Records with mandatory parameters must be filtered against
 the caller's supported set before use. Resolving aliases, admitting endpoints,
 staggering and cancelling socket/handshake attempts, and NAT64/network
 transition handling are not wired up. This is not full Happy Eyeballs v3.
+
+## Explicit DNS over HTTPS
+
+The hosted HTTP library can query A, AAAA, or HTTPS records separately
+through an explicitly configured [RFC 8484](https://www.rfc-editor.org/rfc/rfc8484.html)
+resolver. Construct a `dns::DohResolver` with its HTTPS URL and a trusted
+bootstrap IPv4 or IPv6 socket address at the same port. Call
+`query(&DnsQuestion::new(host, record_type)?)` for one exchange, or construct
+the HTTPS question with `DnsQuestion::for_https_origin` for RFC 9460 port
+prefixes. TLS authenticates the resolver URL's hostname, not the bootstrap
+address. There is no system DNS lookup, plaintext retry, redirect, or DNS
+cache. The configured resolver can see the questions; this API is direct
+and must not be used to fall back from Tor or a capability-scoped route.
+
+Reply parsing checks the exact question and follows bounded in-message
+CNAMEs. Only records in the matched answer set are exposed, never address
+records from the Additional section. The API distinguishes NXDOMAIN, empty
+answers, and failures; it does not validate DNSSEC locally, follow HTTPS
+AliasMode targets, or authorize any returned destination. It is synchronous
+per query and does not change normal HTTP hostname resolution. Live DNS
+coordination, connection racing and cancellation, ECH policy, and
+NAT64/network transitions remain outside this checkpoint.
