@@ -58,7 +58,7 @@ fn authenticated_https_one_over_ipv6_when_configured() {
         let n = connection.read(&mut request).unwrap();
         assert!(request[..n].starts_with(b"GET /ipv6 HTTP/1.1\r\nHost: localhost:"));
         connection
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .unwrap();
     }) else {
         panic!("IPv6 HTTP/1.1 test listener failed")
@@ -68,6 +68,7 @@ fn authenticated_https_one_over_ipv6_when_configured() {
         .get_endpoint(&url, loopback(port), &[])
         .unwrap();
     assert_eq!(response.status, 200);
+    assert!(response.header("link").is_none());
     let mut body = [0; 2];
     assert_eq!(response.read(&mut body), Ok(2));
     assert_eq!(&body, b"ok");

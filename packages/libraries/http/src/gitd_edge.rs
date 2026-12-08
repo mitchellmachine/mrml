@@ -1592,6 +1592,11 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
         let mut output = BufferedSmartGitOutput::new(SMART_GIT_MEMORY_LIMIT as usize);
         let (prepared, mut response) =
             self.prepare_smart_git(request, input.remaining(), output.remaining())?;
+        // Preserve the access check above, but never dispatch a POST with
+        // fabricated empty input. Only the streaming transport handles it.
+        if request.method == "POST" {
+            return Ok(self.error(400, "Smart Git POST requires a streaming request body"));
+        }
         self.execute_prepared_smart_git(prepared, &mut input, &mut output)?;
         response.body = output.bytes;
         set_header(
@@ -2739,6 +2744,9 @@ mod tests {
                     name: "authorization".into(),
                     value: mrml_runtime::mrml_format!("Bearer {token}"),
                 });
+            }
+            if method == "POST" {
+                assert_eq!(server.handle(&request).status, 400);
             }
             let mut input = EmptySmartGitInput;
             let mut output = BufferedSmartGitOutput::new(1024);
