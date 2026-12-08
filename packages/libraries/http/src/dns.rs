@@ -5,6 +5,13 @@
 mod doq;
 pub use doq::{DOQ_DEFAULT_PORT, DoqResolver};
 
+#[path = "dns_discovery.rs"]
+mod discovery;
+pub use discovery::{
+    DiscoveryAnswer, DiscoveryError, DnsDiscovery, DnsDiscoveryPoll, DnsObservation,
+    EncryptedResolver,
+};
+
 use crate::service_binding::ServiceBinding;
 use crate::{Client, HttpError, Url};
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -26,6 +33,9 @@ const DNS_MEDIA_TYPE: &str = "application/dns-message";
 pub enum DnsError {
     InvalidName,
     InvalidEndpoint,
+    DiscoveryCancelled,
+    AliasLoop,
+    Random,
     MalformedReply,
     QuestionMismatch,
     Truncated,
@@ -111,6 +121,14 @@ pub struct DnsQuestion {
 }
 
 impl DnsQuestion {
+    pub fn name(&self) -> &DnsName {
+        &self.name
+    }
+
+    pub const fn record_type(&self) -> RecordType {
+        self.record_type
+    }
+
     pub fn new(name: &str, record_type: RecordType) -> Result<Self, DnsError> {
         Ok(Self {
             name: DnsName::parse(name)?,

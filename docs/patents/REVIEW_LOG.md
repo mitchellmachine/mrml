@@ -12910,3 +12910,16 @@ non-entry or legal clearance.
 - **NOT_TRIGGERED** for the interoperability correction: follow RFC 9001
   confirmation at the same endpoint and discard optional RFC 9000 tokens
   without storing them or changing trust or routing.
+
+### Parallel encrypted DNS checkpoint
+
+- **NOT_TRIGGERED** for concurrent DNS queries to one explicitly configured
+  resolver. The library yields completed A, AAAA, and HTTPS answers and walks
+  bounded HTTPS aliases. It does not measure or choose any resource-server
+  endpoint, transmit a request there, or authorize a route.
+- **TRIGGERED / HOLD** remains for live destination racing. The
+  [CIPO record for application 3015486](
+  https://brevets-patents.ic.gc.ca/opic-cipo/cpd/eng/patent/3015486/summary.html)
+  timed out on this check. A public filing mirror labels it discontinued;
+  no current official disposition was verified. This is a project review
+  hold, not a finding that the application is in force.
