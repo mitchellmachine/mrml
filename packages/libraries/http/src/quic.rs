@@ -1071,6 +1071,19 @@ pub enum QuicFrame {
         frame_type: u64,
         reason: Vector<u8>,
     },
+    ApplicationClose {
+        code: u64,
+        reason: Vector<u8>,
+    },
+    ResetStream {
+        id: u64,
+        code: u64,
+        final_size: u64,
+    },
+    StopSending {
+        id: u64,
+        code: u64,
+    },
     HandshakeDone,
 }
 
@@ -1207,6 +1220,23 @@ impl QuicFrame {
                 out.try_extend_from_slice(reason)
                     .map_err(|_| QuicError::Allocation)
             }
+            Self::ApplicationClose { code, reason } => {
+                put_varint(out, 0x1d)?;
+                put_varint(out, *code)?;
+                put_varint(out, reason.len() as u64)?;
+                out.try_extend_from_slice(reason).map_err(|_| QuicError::Allocation)
+            }
+            Self::ResetStream { id, code, final_size } => {
+                put_varint(out, 0x04)?;
+                put_varint(out, *id)?;
+                put_varint(out, *code)?;
+                put_varint(out, *final_size)
+            }
+            Self::StopSending { id, code } => {
+                put_varint(out, 0x05)?;
+                put_varint(out, *id)?;
+                put_varint(out, *code)
+            }
             Self::HandshakeDone => put_varint(out, 0x1e),
         }
     }
@@ -1331,6 +1361,20 @@ impl QuicFrame {
                     reason: bytes(input, at, n)?,
                 })
             }
+            0x1d => {
+                let code = take_varint(input, at)?;
+                let n = usize::try_from(take_varint(input, at)?).map_err(|_| QuicError::Limit)?;
+                Ok(Self::ApplicationClose { code, reason: bytes(input, at, n)? })
+            }
+            0x04 => Ok(Self::ResetStream {
+                id: take_varint(input, at)?,
+                code: take_varint(input, at)?,
+                final_size: take_varint(input, at)?,
+            }),
+            0x05 => Ok(Self::StopSending {
+                id: take_varint(input, at)?,
+                code: take_varint(input, at)?,
+            }),
             0x1e => Ok(Self::HandshakeDone),
             _ => Err(QuicError::InvalidFrame),
         }

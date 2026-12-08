@@ -30,6 +30,22 @@ use mrml_crypto::{
 use mrml_crypto::{Sha256, aes128_gcm_open, aes128_gcm_seal, hkdf_expand_label, hkdf_extract};
 use mrml_runtime::Vector;
 
+/// Supported application protocols for the QUIC TLS handshake.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuicAlpn {
+    Http3,
+    Dns,
+}
+
+impl QuicAlpn {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Http3 => "h3",
+            Self::Dns => "doq",
+        }
+    }
+}
+
 pub const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
 pub const X25519_MLKEM768: u16 = 0x11ec;
 const MAX_PLAINTEXT: usize = 1 << 14;

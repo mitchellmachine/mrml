@@ -230,3 +230,127 @@ fn authenticated_doh_over_ipv6_when_configured() {
     ));
     assert!(worker.join());
 }
+
+fn quic_dns_fixture_query(address: SocketAddr, version: QuicVersion, kind: crate::dns::RecordType) {
+    use crate::dns::{DnsQuestion, DnsRecord, DoqResolver, RecordType};
+
+    let Some(config) = fixture() else { return };
+    let listener = QuicServerListener::bind_address(address).unwrap();
+    let endpoint = SocketAddr::new(address.ip(), listener.local_port().unwrap());
+    let Ok(worker) = spawn_joinable(move || {
+        let mut connection = listener
+            .accept_with_protocol(&config, mrml_tls::QuicAlpn::Dns)
+            .unwrap();
+        assert_eq!(connection.version(), version);
+        let mut query = QuicStreamAssembler::new(512);
+        while !query.is_finished() {
+            for frame in connection.receive_frames().unwrap() {
+                if let QuicFrame::Stream {
+                    id,
+                    offset,
+                    fin,
+                    data,
+                } = frame
+                {
+                    assert_eq!(id, 0);
+                    query.insert(offset, &data, fin).unwrap();
+                }
+            }
+        }
+        let query = query.contiguous();
+        assert_eq!(
+            u16::from_be_bytes([query[0], query[1]]) as usize,
+            query.len() - 2
+        );
+        assert_eq!(
+            &query[2..query.len() - 3],
+            b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x06origin\x07example\0\0"
+        );
+        assert_eq!(&query[query.len() - 3..], &[kind as u8, 0, 1]);
+
+        let v6 = Ipv6Addr::LOCALHOST.octets();
+        let answer = match kind {
+            RecordType::A => &b"\xc0\0\x02\x01"[..],
+            RecordType::Aaaa => &v6,
+            RecordType::Https => b"\0\x01\0\0\x01\0\x03\x02h3",
+        };
+        let mut reply = Vector::new();
+        reply.try_extend_from_slice(query).unwrap();
+        reply[4..6].copy_from_slice(&[0x81, 0x80]);
+        reply[9] = 1;
+        reply
+            .try_extend_from_slice(&[
+                0xc0,
+                0x0c,
+                0,
+                kind as u8,
+                0,
+                1,
+                0,
+                0,
+                0,
+                60,
+                0,
+                answer.len() as u8,
+            ])
+            .unwrap();
+        reply.try_extend_from_slice(answer).unwrap();
+        let size = (reply.len() - 2) as u16;
+        reply[..2].copy_from_slice(&size.to_be_bytes());
+
+        // Split the length prefix and finish separately from the payload.
+        for (offset, data, fin) in [
+            (0, &reply[..1], false),
+            (1, &reply[1..], false),
+            (reply.len(), &[][..], true),
+        ] {
+            let mut bytes = Vector::new();
+            bytes.try_extend_from_slice(data).unwrap();
+            connection
+                .send_frames(&[QuicFrame::Stream {
+                    id: 0,
+                    offset: offset as u64,
+                    fin,
+                    data: bytes,
+                }])
+                .unwrap();
+        }
+        loop {
+            let frames = connection.receive_frames().unwrap();
+            if frames
+                .iter()
+                .any(|frame| matches!(frame, QuicFrame::ApplicationClose { code: 0, .. }))
+            {
+                break;
+            }
+        }
+    }) else {
+        panic!("DNS-over-QUIC test listener failed")
+    };
+
+    let reply = DoqResolver::new("localhost", endpoint)
+        .unwrap()
+        .with_version(version)
+        .query(&DnsQuestion::new("origin.example", kind).unwrap())
+        .unwrap();
+    let mut records = reply.records();
+    match records.next().unwrap() {
+        DnsRecord::A(ip) => assert_eq!(ip.octets(), [192, 0, 2, 1]),
+        DnsRecord::Aaaa(ip) => assert_eq!(ip, Ipv6Addr::LOCALHOST),
+        DnsRecord::Https(value) => assert_eq!(value.alpn().next(), Some(&b"h3"[..])),
+    }
+    assert!(records.next().is_none());
+    assert!(worker.join());
+}
+
+#[test]
+fn authenticated_doq_over_ipv4_and_ipv6_when_configured() {
+    use crate::dns::RecordType;
+    quic_dns_fixture_query(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        QuicVersion::V1,
+        RecordType::A,
+    );
+    quic_dns_fixture_query(loopback(0), QuicVersion::V1, RecordType::Aaaa);
+    quic_dns_fixture_query(loopback(0), QuicVersion::V2, RecordType::Https);
+}

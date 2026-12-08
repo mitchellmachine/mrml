@@ -12893,3 +12893,17 @@ non-entry or legal clearance.
   address-record service or choose, measure, or race any returned endpoint.
 - The full live endpoint-racing scope above remains **TRIGGERED / HOLD**.
   A configured resolver and DNS decoder do not change that disposition.
+
+### Configured DNS over dedicated QUIC checkpoint
+
+- **NOT_TRIGGERED** for the fixed-endpoint stub: reuse the existing QUIC
+  handshake and transport with an exact DoQ ALPN, one authenticated resolver,
+  and bounded RFC 9250 stream framing. This does not select between devices
+  or routes, intercept another client's traffic, or collect query tracers.
+- [Published Canadian application CA3237837A1](
+  https://patents.google.com/patent/CA3237837A1/en#claims) concerns correlating
+  intercepted encrypted DNS sessions and resolver notifications to enforce a
+  client-specific policy. This client has no interceptor, correlation service,
+  or resulting access decision; no apparent overlap with that mechanism.
+  This is a technical scope comparison, not patent-status verification or
+  legal clearance. The independent live racing hold above remains unchanged.

@@ -476,6 +476,7 @@ pub struct QuicApplicationSecrets {
 }
 pub struct QuicTlsClientHandshake {
     host: Text,
+    protocol: crate::QuicAlpn,
     transcript: Transcript,
     schedule: Option<KeySchedule>,
     hybrid: Option<HybridClientSecret>,
@@ -491,12 +492,22 @@ pub struct QuicTlsClientHandshake {
 }
 impl QuicTlsClientHandshake {
     pub fn new(host: &str, transport_parameters: &[u8]) -> Result<(Self, Vector<u8>), TlsError> {
-        let (hello, hybrid, fallback) = client_hello(host, &["h3"], Some(transport_parameters))?;
+        Self::new_with_protocol(host, transport_parameters, crate::QuicAlpn::Http3)
+    }
+
+    pub fn new_with_protocol(
+        host: &str,
+        transport_parameters: &[u8],
+        protocol: crate::QuicAlpn,
+    ) -> Result<(Self, Vector<u8>), TlsError> {
+        let (hello, hybrid, fallback) =
+            client_hello(host, &[protocol.name()], Some(transport_parameters))?;
         let mut transcript = Transcript::new();
         transcript.update(&hello);
         Ok((
             Self {
                 host: Text::try_from_str(host).map_err(|_| TlsError::AllocationFailed)?,
+                protocol,
                 transcript,
                 schedule: None,
                 hybrid,
@@ -565,7 +576,7 @@ impl QuicTlsClientHandshake {
                 if self.got_extensions {
                     return Err(TlsError::Handshake);
                 }
-                self.peer_transport_parameters = Some(quic_extensions(message)?);
+                self.peer_transport_parameters = Some(quic_extensions(message, self.protocol)?);
                 self.got_extensions = true;
                 self.transcript.update(message);
                 Ok(None)
@@ -663,7 +674,7 @@ impl QuicTlsClientHandshake {
         }
     }
 }
-fn quic_extensions(message: &[u8]) -> Result<Vector<u8>, TlsError> {
+fn quic_extensions(message: &[u8], protocol: crate::QuicAlpn) -> Result<Vector<u8>, TlsError> {
     let mut cursor = Cursor::new(message);
     if cursor.u8()? != 8 || cursor.u24()? != message.len() - 4 {
         return Err(TlsError::Handshake);
@@ -682,7 +693,13 @@ fn quic_extensions(message: &[u8]) -> Result<Vector<u8>, TlsError> {
         match kind {
             16 => {
                 let mut a = Cursor::new(value);
-                if a.u16()? != 3 || a.u8()? != 2 || a.take(2)? != b"h3" || !a.done() {
+                let expected = protocol.name().as_bytes();
+                if alpn
+                    || usize::from(a.u16()?) != expected.len() + 1
+                    || usize::from(a.u8()?) != expected.len()
+                    || a.take(expected.len())? != expected
+                    || !a.done()
+                {
                     return Err(TlsError::Handshake);
                 }
                 alpn = true
@@ -1218,7 +1235,13 @@ mod tests {
         let message = [
             8, 0, 0, 17, 0, 15, 0, 16, 0, 5, 0, 3, 2, b'h', b'3', 0, 57, 0, 2, 0xaa, 0xbb,
         ];
-        assert_eq!(&quic_extensions(&message).unwrap()[..], &[0xaa, 0xbb]);
+        assert_eq!(&quic_extensions(&message, crate::QuicAlpn::Http3).unwrap()[..], &[0xaa, 0xbb]);
+        assert_eq!(quic_extensions(&message, crate::QuicAlpn::Dns), Err(TlsError::Handshake));
+        let dns = [
+            8, 0, 0, 18, 0, 16, 0, 16, 0, 6, 0, 4, 3, b'd', b'o', b'q', 0, 57, 0, 2, 0xaa, 0xbb,
+        ];
+        assert_eq!(&quic_extensions(&dns, crate::QuicAlpn::Dns).unwrap()[..], &[0xaa, 0xbb]);
+        assert_eq!(quic_extensions(&dns, crate::QuicAlpn::Http3), Err(TlsError::Handshake));
         let (_, hello) = QuicTlsClientHandshake::new("example.com", &[1, 2, 3]).unwrap();
         assert_eq!(hello[38], 0, "QUIC must disable TLS compatibility mode");
         assert!(

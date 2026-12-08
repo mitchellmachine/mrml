@@ -1,6 +1,6 @@
 use core::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use mrml_runtime::{Instant, Receiver, Shared, SocketAddress, TcpStream, UdpSocket, Vector};
-use mrml_tls::{QuicTlsClientHandshake, QuicTlsServerHandshake, TlsError, TlsServerConfig};
+use mrml_tls::{QuicAlpn, QuicTlsClientHandshake, QuicTlsServerHandshake, TlsError, TlsServerConfig};
 
 use crate::quic::{
     PacketReceiveState, QuicReceiveFlowController, ReceivedPacket,
@@ -14,6 +14,31 @@ use crate::{
 
 const CRYPTO_CHUNK: usize = 900;
 const CONNECTION_ID_LENGTH: usize = 8;
+const DNS_READ_BUDGET_MS: u64 = 30_000;
+
+fn apply_read_budget(socket: &UdpSocket, started: Option<Instant>) -> Result<(), QuicError> {
+    if let Some(start) = started {
+        let elapsed = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let remaining = DNS_READ_BUDGET_MS.saturating_sub(elapsed);
+        if remaining == 0 {
+            return Err(QuicError::SocketTimeout);
+        }
+        socket
+            .set_read_timeout_millis(remaining)
+            .map_err(|_| QuicError::SocketTimeout)?;
+    }
+    Ok(())
+}
+
+fn ack_eliciting(frame: &QuicFrame) -> bool {
+    !matches!(
+        frame,
+        QuicFrame::Padding
+            | QuicFrame::Ack { .. }
+            | QuicFrame::ConnectionClose { .. }
+            | QuicFrame::ApplicationClose { .. }
+    )
+}
 const MAX_APPLICATION_PACKETS_PER_KEY: u64 = 1 << 20;
 const MAX_APPLICATION_BYTES_PER_KEY: u64 = 1 << 30;
 
@@ -195,6 +220,8 @@ pub struct QuicConnection {
     recovery: QuicRecovery,
     sent: Vector<PendingPacket>,
     epoch: Instant,
+    read_started: Option<Instant>,
+    protocol: QuicAlpn,
     candidate_peer: Option<SocketAddr>,
     peer_ack_delay_exponent: u8,
     peer_max_ack_delay_micros: u64,
@@ -240,7 +267,7 @@ impl QuicConnection {
             {
                 self.state.authorize_stream_send(*id, *offset, data.len())?;
             }
-            ack_eliciting |= !matches!(frame, QuicFrame::Padding | QuicFrame::Ack { .. });
+            ack_eliciting |= self::ack_eliciting(frame);
             frame.encode(&mut payload)?;
         }
         self.send_payload(payload, ack_eliciting, 0)
@@ -267,6 +294,14 @@ impl QuicConnection {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    pub(crate) fn close_application(&mut self, code: u64) {
+        let _ = self.send_frames(&[QuicFrame::ApplicationClose {
+            code,
+            reason: Vector::new(),
+        }]);
+        self.state.close();
     }
 
     fn now_micros(&self) -> u64 {
@@ -398,8 +433,12 @@ impl QuicConnection {
     fn receive_fresh_frames(&mut self) -> Result<Vector<QuicFrame>, QuicError> {
         let mut datagram = [0; 65_527];
         let (packet, peer, amount) = loop {
+            apply_read_budget(self.socket.socket(), self.read_started)?;
             match self.socket.receive_from(&mut datagram) {
                 Ok((amount, peer)) => {
+                    if self.protocol == QuicAlpn::Dns && peer != self.peer {
+                        continue;
+                    }
                     let packet = match ShortPacket::open(
                         &datagram[..amount],
                         self.local_id.len(),
@@ -456,9 +495,18 @@ impl QuicConnection {
         let mut acknowledge = false;
         while at < packet.payload.len() {
             let frame = QuicFrame::decode(&packet.payload, &mut at)?;
-            if !matches!(frame, QuicFrame::Padding | QuicFrame::Ack { .. }) {
-                acknowledge = true;
+            if self.protocol != QuicAlpn::Dns
+                && matches!(
+                    frame,
+                    QuicFrame::ApplicationClose { .. }
+                        | QuicFrame::StopSending { .. }
+                        | QuicFrame::ResetStream { .. }
+                )
+            {
+                // Preserve the existing HTTP/3 profile's unsupported-frame behavior.
+                return Err(QuicError::InvalidFrame);
             }
+            acknowledge |= ack_eliciting(&frame);
             frames.try_push(frame).map_err(|_| QuicError::Allocation)?;
         }
         if peer != self.peer {
@@ -615,6 +663,17 @@ impl QuicClientConnection {
         peer: SocketAddr,
         version: QuicVersion,
     ) -> Result<QuicConnection, QuicError> {
+        Self::connect_endpoint_with_protocol(host, peer, version, QuicAlpn::Http3)
+    }
+
+    pub(crate) fn connect_endpoint_with_protocol(
+        host: &str,
+        peer: SocketAddr,
+        version: QuicVersion,
+        protocol: QuicAlpn,
+    ) -> Result<QuicConnection, QuicError> {
+        let pin_peer = protocol == QuicAlpn::Dns;
+        let read_started = pin_peer.then(Instant::now);
         if peer.port() == 0 {
             return Err(QuicError::SocketBind);
         }
@@ -639,13 +698,21 @@ impl QuicClientConnection {
         let mut destination_id = original_destination_id.clone();
         let source_id = random_connection_id()?;
         let mut local_parameters = QuicTransportParameters::default();
+        if pin_peer {
+            local_parameters.disable_active_migration = true;
+            local_parameters.initial_max_streams_bidi = 0;
+            local_parameters.initial_max_streams_uni = 0;
+            local_parameters.initial_max_stream_data_bidi_local = u16::MAX as u64 + 2;
+            local_parameters.initial_max_data = local_parameters.initial_max_stream_data_bidi_local;
+        }
         local_parameters.initial_source_connection_id = source_id.clone();
         local_parameters.chosen_version = Some(version.wire());
         local_parameters.available_versions =
             [QuicVersion::V2.wire(), QuicVersion::V1.wire()].into();
         let encoded_parameters = local_parameters.encode()?;
         let (mut tls, client_hello) =
-            QuicTlsClientHandshake::new(host, &encoded_parameters).map_err(|_| QuicError::Tls)?;
+            QuicTlsClientHandshake::new_with_protocol(host, &encoded_parameters, protocol)
+                .map_err(quic_tls_error)?;
         let mut client_initial =
             QuicInitialKeys::derive_for(version, &destination_id, QuicRole::Client)?;
         let mut server_initial =
@@ -668,6 +735,7 @@ impl QuicClientConnection {
         let mut retry_received = false;
         let handshake_secrets = loop {
             let mut datagram = [0; 65_527];
+            apply_read_budget(&socket, read_started)?;
             let (amount, from) = socket
                 .receive_from_address(&mut datagram)
                 .map_err(|_| QuicError::SocketRead)?;
@@ -744,6 +812,7 @@ impl QuicClientConnection {
         let mut server_handshake_packets = PacketReceiveState::new();
         let application = 'application: loop {
             let mut datagram = [0; 65_527];
+            apply_read_budget(&socket, read_started)?;
             let (amount, from) = socket
                 .receive_from_address(&mut datagram)
                 .map_err(|_| QuicError::SocketRead)?;
@@ -796,6 +865,7 @@ impl QuicClientConnection {
             .send_to_address(&finished, peer)
             .map_err(|_| QuicError::SocketWrite)?;
         let mut datagram = [0; 65_527];
+        apply_read_budget(&socket, read_started)?;
         let (amount, from) = socket
             .receive_from_address(&mut datagram)
             .map_err(|_| QuicError::SocketRead)?;
@@ -843,6 +913,8 @@ impl QuicClientConnection {
             recovery,
             sent: Vector::new(),
             epoch: Instant::now(),
+            read_started,
+            protocol,
             candidate_peer: None,
             peer_ack_delay_exponent: peer_parameters.ack_delay_exponent as u8,
             peer_max_ack_delay_micros: peer_parameters.max_ack_delay_ms * 1000,
@@ -856,6 +928,9 @@ impl QuicClientConnection {
         let mut early_frames = Vector::new();
         loop {
             let mut frames = connection.receive_frames()?;
+            if frames.len() > QuicConnection::MAX_PENDING_FRAMES - early_frames.len() {
+                return Err(QuicError::Limit);
+            }
             if let Some(index) = frames
                 .iter()
                 .position(|frame| *frame == QuicFrame::HandshakeDone)
@@ -933,6 +1008,14 @@ impl QuicServerListener {
         self.socket.local_port().map_err(|_| QuicError::Io)
     }
     pub fn accept(self, config: &TlsServerConfig) -> Result<QuicConnection, QuicError> {
+        self.accept_with_protocol(config, QuicAlpn::Http3)
+    }
+
+    pub(crate) fn accept_with_protocol(
+        self,
+        config: &TlsServerConfig,
+        protocol: QuicAlpn,
+    ) -> Result<QuicConnection, QuicError> {
         let mut datagram = [0; 65_527];
         let mut initial_crypto = QuicStreamAssembler::new(64 * 1024);
         let mut initial_keys = None;
@@ -1006,8 +1089,13 @@ impl QuicServerListener {
             [QuicVersion::V2.wire(), QuicVersion::V1.wire()].into();
         let encoded_parameters = local_parameters.encode()?;
         let (mut tls, flight) =
-            QuicTlsServerHandshake::accept(&client_hello, &encoded_parameters, config)
-                .map_err(|_| QuicError::Tls)?;
+            QuicTlsServerHandshake::accept_with_protocol(
+                &client_hello,
+                &encoded_parameters,
+                config,
+                protocol,
+            )
+            .map_err(quic_tls_error)?;
         let server_initial =
             QuicInitialKeys::derive_for(version, &received_destination_id, QuicRole::Server)?;
         for (number, chunk) in flight.server_hello.chunks(CRYPTO_CHUNK).enumerate() {
@@ -1149,6 +1237,8 @@ impl QuicServerListener {
             recovery,
             sent: Vector::new(),
             epoch: Instant::now(),
+            read_started: None,
+            protocol,
             candidate_peer: None,
             peer_ack_delay_exponent: peer_parameters.ack_delay_exponent as u8,
             peer_max_ack_delay_micros: peer_parameters.max_ack_delay_ms * 1000,

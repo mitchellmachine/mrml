@@ -1,0 +1,220 @@
+//! RFC 9250 stub-to-recursive DNS over a dedicated, pinned QUIC connection.
+use super::{DnsError, DnsQuestion, DnsReply, HEADER_LEN, MAX_MESSAGE, MAX_NAME};
+use crate::{
+    QuicClientConnection, QuicConnection, QuicError, QuicFrame, QuicStreamAssembler, QuicVersion,
+};
+use core::net::{IpAddr, SocketAddr};
+use mrml_runtime::{Text, Vector};
+use mrml_tls::QuicAlpn;
+
+pub const DOQ_DEFAULT_PORT: u16 = 853;
+const NO_ERROR: u64 = 0;
+const INTERNAL_ERROR: u64 = 1;
+const PROTOCOL_ERROR: u64 = 2;
+const UNSPECIFIED_ERROR: u64 = 5;
+const LENGTH_LEN: usize = 2;
+
+/// An explicit resolver identity and exact IPv4 or IPv6 endpoint.
+/// No bootstrap lookup, migration, 0-RTT, or fallback is attempted.
+pub struct DoqResolver {
+    host: Text,
+    endpoint: SocketAddr,
+    version: QuicVersion,
+}
+
+impl DoqResolver {
+    /// Use UDP 853 by default or configure an alternate port other than 53.
+    pub fn new(host: &str, endpoint: SocketAddr) -> Result<Self, DnsError> {
+        let ip = endpoint.ip();
+        if matches!(endpoint.port(), 0 | 53)
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
+            || matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
+        {
+            return Err(DnsError::InvalidEndpoint);
+        }
+        if host.is_empty()
+            || host.len() > 253
+            || host.parse::<IpAddr>().is_ok()
+            || host.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(DnsError::InvalidName);
+        }
+        Ok(Self {
+            host: Text::try_from_str(host)
+                .map_err(|_| DnsError::Allocation)?
+                .to_ascii_lowercase(),
+            endpoint,
+            version: QuicVersion::V1,
+        })
+    }
+
+    /// Select a QUIC version explicitly instead of retrying another version.
+    pub fn with_version(mut self, version: QuicVersion) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Send one query after TLS authenticates the resolver and negotiates
+    /// "doq". This profile uses a fresh connection per query. Never use this
+    /// direct API as fallback from a Tor or capability-scoped route.
+    pub fn query(&self, question: &DnsQuestion) -> Result<DnsReply, DnsError> {
+        let mut connection = QuicClientConnection::connect_endpoint_with_protocol(
+            &self.host,
+            self.endpoint,
+            self.version,
+            QuicAlpn::Dns,
+        )
+        .map_err(DnsError::Quic)?;
+        let result = exchange(&mut connection, question);
+        let code = match &result {
+            Ok(_) | Err(DnsError::DnsFailure(_)) => NO_ERROR,
+            Err(DnsError::Allocation | DnsError::Quic(QuicError::Allocation)) => INTERNAL_ERROR,
+            Err(DnsError::QuicClosed(_) | DnsError::QuicReset(_)) => return result,
+            Err(DnsError::MalformedReply | DnsError::QuestionMismatch | DnsError::Truncated)
+            | Err(DnsError::Quic(
+                QuicError::InvalidFrame | QuicError::ProtocolViolation | QuicError::FlowControl,
+            )) => PROTOCOL_ERROR,
+            _ => UNSPECIFIED_ERROR,
+        };
+        connection.close_application(code);
+        result
+    }
+}
+
+fn exchange(connection: &mut QuicConnection, question: &DnsQuestion) -> Result<DnsReply, DnsError> {
+    let mut question_wire = [0; HEADER_LEN + MAX_NAME + 4];
+    let len = question.encode(&mut question_wire);
+    let mut framed_query = Vector::new();
+    framed_query
+        .try_extend_from_slice(&(len as u16).to_be_bytes())
+        .and_then(|()| framed_query.try_extend_from_slice(&question_wire[..len]))
+        .map_err(|_| DnsError::Allocation)?;
+
+    let id = connection.open_bidi_stream().map_err(DnsError::Quic)?;
+    connection
+        .send_frames_flow_controlled(&[QuicFrame::Stream {
+            id,
+            offset: 0,
+            fin: true,
+            data: framed_query,
+        }])
+        .map_err(DnsError::Quic)?;
+
+    let mut response = QuicStreamAssembler::new(MAX_MESSAGE + LENGTH_LEN);
+    loop {
+        for frame in connection.receive_frames().map_err(DnsError::Quic)? {
+            match frame {
+                QuicFrame::Stream {
+                    id: incoming,
+                    offset,
+                    fin,
+                    data,
+                } if incoming == id => {
+                    response
+                        .insert(offset, &data, fin)
+                        .map_err(DnsError::Quic)?;
+                }
+                QuicFrame::ResetStream {
+                    id: incoming, code, ..
+                } if incoming == id => {
+                    return Err(DnsError::QuicReset(code));
+                }
+                QuicFrame::ApplicationClose { code, .. }
+                | QuicFrame::ConnectionClose { code, .. } => {
+                    return Err(DnsError::QuicClosed(code));
+                }
+                QuicFrame::StopSending { .. }
+                | QuicFrame::Stream { .. }
+                | QuicFrame::ResetStream { .. } => {
+                    return Err(DnsError::Quic(QuicError::ProtocolViolation));
+                }
+                _ => {}
+            }
+        }
+        if let Some(body) = one_message(response.contiguous(), response.is_finished())? {
+            let mut packet = Vector::new();
+            packet
+                .try_extend_from_slice(body)
+                .map_err(|_| DnsError::Allocation)?;
+            return DnsReply::parse_with_transport(question, packet, true);
+        }
+    }
+}
+
+fn one_message(bytes: &[u8], fin: bool) -> Result<Option<&[u8]>, DnsError> {
+    if bytes.len() < LENGTH_LEN {
+        return if fin {
+            Err(DnsError::MalformedReply)
+        } else {
+            Ok(None)
+        };
+    }
+    let size = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+    let expected = LENGTH_LEN + size;
+    if size < HEADER_LEN || bytes.len() > expected || (fin && bytes.len() != expected) {
+        return Err(DnsError::MalformedReply);
+    }
+    Ok(fin.then_some(&bytes[LENGTH_LEN..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::net::Ipv6Addr;
+
+    #[test]
+    fn waits_for_fin_and_rejects_bad_framing() {
+        let mut valid = [0; 14];
+        valid[1] = 12;
+        assert_eq!(one_message(&valid, true), Ok(Some(&valid[2..])));
+        assert_eq!(one_message(&valid, false), Ok(None));
+        assert_eq!(one_message(&valid[..1], false), Ok(None));
+        assert_eq!(
+            one_message(&valid[..1], true),
+            Err(DnsError::MalformedReply)
+        );
+        assert_eq!(
+            one_message(&valid[..13], true),
+            Err(DnsError::MalformedReply)
+        );
+        assert_eq!(one_message(&[0, 0], true), Err(DnsError::MalformedReply));
+        let mut trailing = [0; 28];
+        trailing[..14].copy_from_slice(&valid);
+        trailing[14..].copy_from_slice(&valid);
+        assert_eq!(one_message(&trailing, false), Err(DnsError::MalformedReply));
+    }
+
+    #[test]
+    fn requires_explicit_doq_endpoints() {
+        for port in [0, 53] {
+            assert!(matches!(
+                DoqResolver::new(
+                    "resolver.example",
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, port))
+                ),
+                Err(DnsError::InvalidEndpoint)
+            ));
+        }
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, DOQ_DEFAULT_PORT));
+        assert!(DoqResolver::new("resolver.example", v6).is_ok());
+        let broadcast = SocketAddr::from(([255; 4], DOQ_DEFAULT_PORT));
+        assert!(matches!(
+            DoqResolver::new("resolver.example", broadcast),
+            Err(DnsError::InvalidEndpoint)
+        ));
+        assert!(matches!(
+            DoqResolver::new("bad_name", v6),
+            Err(DnsError::InvalidName)
+        ));
+    }
+}

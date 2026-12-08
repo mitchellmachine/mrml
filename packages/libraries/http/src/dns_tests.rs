@@ -211,3 +211,18 @@ fn validates_content_type_and_resolver_configuration() {
         Err(HttpError::InvalidUrl)
     ));
 }
+
+#[test]
+fn rejects_tcp_keepalive_over_quic() {
+    let q = question(RecordType::A);
+    let mut packet = response(&q, 0x8180, [0, 0, 1]);
+    // An OPT record with a well-formed EDNS TCP Keepalive option.
+    packet
+        .try_extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 6, 0, 11, 0, 2, 0, 7])
+        .unwrap();
+    assert!(DnsReply::parse(&q, packet.clone()).is_ok());
+    assert!(matches!(
+        DnsReply::parse_with_transport(&q, packet, true),
+        Err(DnsError::MalformedReply)
+    ));
+}
