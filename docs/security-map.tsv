@@ -2,6 +2,7 @@
 basis	2db41a5e8c44deac97654d8b810fc4168431b824
 folder	+	tools/security-map
 folder	+	packages/tools/keygen/src
+folder	+	packages/libraries/crypto/src/hqc256_round4
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
 path	packages/system/bootloader	Boot trust and recovery

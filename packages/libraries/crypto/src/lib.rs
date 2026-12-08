@@ -8,6 +8,8 @@ mod ed25519;
 #[cfg(feature = "runtime")]
 mod hkdf;
 mod hmac;
+#[cfg(feature = "runtime")]
+pub mod hqc256_round4;
 mod lamport;
 mod ml_dsa;
 mod ml_dsa87;
