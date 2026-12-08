@@ -522,6 +522,8 @@ unsafe extern "system" {
     fn QueryPerformanceFrequency(value: *mut i64) -> i32;
     fn Sleep(milliseconds: u32);
     fn LoadLibraryA(name: *const i8) -> *mut c_void;
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetSystemDirectoryW(buffer: *mut u16, capacity: u32) -> u32;
     fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
     fn FreeLibrary(module: *mut c_void) -> i32;
     fn GetStdHandle(kind: u32) -> *mut c_void;
@@ -627,39 +629,67 @@ struct AddrInfo {
 }
 
 #[cfg(windows)]
-pub fn fill_random(mut output: &mut [u8]) -> bool {
+pub fn fill_random(output: &mut [u8]) -> bool {
+    if output.is_empty() {
+        return true;
+    }
+    if fill_system_random(output) {
+        return true;
+    }
+    output.fill(0);
+    false
+}
+
+#[cfg(windows)]
+fn fill_system_random(output: &mut [u8]) -> bool {
     type BCryptGenRandom = unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32) -> i32;
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-    let library = unsafe { LoadLibraryA(c"bcrypt.dll".as_ptr()) };
-    if library.is_null() {
-        output.fill(0);
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    const DLL_SUFFIX: &[u8] = b"\\bcrypt.dll\0";
+
+    let mut path = [0u16; 512];
+    // SAFETY: path is writable for the supplied capacity in UTF-16 units.
+    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if length == 0 || length > path.len() - DLL_SUFFIX.len() {
         return false;
     }
-    let symbol = unsafe { GetProcAddress(library, c"BCryptGenRandom".as_ptr()) };
-    let Some(symbol) = NonNull::new(symbol) else {
-        let _ = unsafe { FreeLibrary(library) };
-        output.fill(0);
+    let offset = length - usize::from(path[length - 1] == u16::from(b'\\'));
+    for (unit, byte) in path[offset..].iter_mut().zip(DLL_SUFFIX.iter().copied()) {
+        *unit = u16::from(byte);
+    }
+    // SAFETY: the path is absolute, NUL terminated, and derived from the OS
+    // system directory. Dependencies use the system directory search only.
+    let handle = unsafe {
+        LoadLibraryExW(
+            path.as_ptr(),
+            core::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if handle.is_null() {
+        return false;
+    }
+    let library = DynamicLibrary(handle);
+    let Some(symbol) = library.symbol(c"BCryptGenRandom") else {
         return false;
     };
-    let generate: BCryptGenRandom = unsafe { core::mem::transmute(symbol.as_ptr()) };
-    while !output.is_empty() {
-        let length = output.len().min(u32::MAX as usize);
+    // SAFETY: this is the documented ABI of the system bcrypt export.
+    let generate: BCryptGenRandom = unsafe { core::mem::transmute(symbol) };
+    for chunk in output.chunks_mut(u32::MAX as usize) {
+        // SAFETY: chunk is writable for its exact length and no CNG handle
+        // is required when requesting the system-preferred RNG.
         let status = unsafe {
             generate(
                 core::ptr::null_mut(),
-                output.as_mut_ptr(),
-                length as u32,
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
                 BCRYPT_USE_SYSTEM_PREFERRED_RNG,
             )
         };
         if status < 0 {
-            let _ = unsafe { FreeLibrary(library) };
-            output.fill(0);
             return false;
         }
-        output = &mut output[length..];
     }
-    let _ = unsafe { FreeLibrary(library) };
     true
 }
 
