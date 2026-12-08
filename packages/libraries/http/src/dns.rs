@@ -1,6 +1,10 @@
 //! Configured, direct DNS over HTTPS for independent A, AAAA and HTTPS queries.
 //! It does not discover resolvers, choose endpoints, retry, or make routing decisions.
 
+#[path = "doq.rs"]
+mod doq;
+pub use doq::{DOQ_DEFAULT_PORT, DoqResolver};
+
 use crate::service_binding::ServiceBinding;
 use crate::{Client, HttpError, Url};
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -21,6 +25,7 @@ const DNS_MEDIA_TYPE: &str = "application/dns-message";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DnsError {
     InvalidName,
+    InvalidEndpoint,
     MalformedReply,
     QuestionMismatch,
     Truncated,
@@ -29,6 +34,9 @@ pub enum DnsError {
     Limit,
     Allocation,
     Transport(HttpError),
+    Quic(crate::QuicError),
+    QuicClosed(u64),
+    QuicReset(u64),
 }
 
 /// A, AAAA, or HTTPS; each is a separate DNS question.
@@ -124,7 +132,8 @@ impl DnsQuestion {
     }
 
     fn encode(&self, output: &mut [u8; HEADER_LEN + MAX_NAME + 4]) -> usize {
-        // RFC 8484 recommends ID zero: this HTTP exchange binds the response.
+        // The HTTP exchange or dedicated QUIC stream binds the reply: ID zero
+        // is recommended for DoH and required for DoQ.
         output[..HEADER_LEN].copy_from_slice(&[0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
         let end = HEADER_LEN + self.name.len;
         output[HEADER_LEN..end].copy_from_slice(self.name.wire());
@@ -169,6 +178,14 @@ impl DnsReply {
     }
 
     fn parse(question: &DnsQuestion, packet: Vector<u8>) -> Result<Self, DnsError> {
+        Self::parse_with_transport(question, packet, false)
+    }
+
+    fn parse_with_transport(
+        question: &DnsQuestion,
+        packet: Vector<u8>,
+        over_quic: bool,
+    ) -> Result<Self, DnsError> {
         use DnsError::{Limit, MalformedReply, QuestionMismatch};
         let bytes = &packet[..];
         if bytes.len() > MAX_MESSAGE {
@@ -215,6 +232,15 @@ impl DnsReply {
                 seen_opt = true;
                 if rr.ttl >> 16 != 0 {
                     return Err(MalformedReply);
+                }
+                let mut options = &bytes[rr.data.clone()];
+                while !options.is_empty() {
+                    let option = u16_at(options, 0)?;
+                    let length = usize::from(u16_at(options, 2)?);
+                    if over_quic && option == 11 {
+                        return Err(MalformedReply);
+                    }
+                    options = options.get(4 + length..).ok_or(MalformedReply)?;
                 }
             }
             offset = rr.data.end;

@@ -58,7 +58,7 @@ path	packages/tools/mrml	Runtime and host adapters
 area	Compiler and build integrity	High	Generated code and build inputs shared by trusted software
 path	packages/compiler/core	Compiler and build integrity
 path	packages/compiler/driver	Compiler and build integrity
-area	Network and repository inputs	High	Externally reachable parsing, repository objects, remote requests and session or routing policy
+area	Network and repository inputs	High	Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy
 path	packages/libraries/http	Network and repository inputs
 path	packages/libraries/network-lease	Network and repository inputs
 path	packages/services/network	Network and repository inputs

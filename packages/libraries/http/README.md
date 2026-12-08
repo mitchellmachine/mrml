@@ -158,3 +158,21 @@ AliasMode targets, or authorize any returned destination. It is synchronous
 per query and does not change normal HTTP hostname resolution. Live DNS
 coordination, connection racing and cancellation, ECH policy, and
 NAT64/network transitions remain outside this checkpoint.
+
+## Explicit DNS over QUIC
+
+For a dedicated [RFC 9250](https://www.rfc-editor.org/rfc/rfc9250.html) client,
+construct `dns::DoqResolver` with the certificate hostname and a trusted
+bootstrap socket address (normally UDP `dns::DOQ_DEFAULT_PORT`, 853).
+Call `query` with the same `DnsQuestion` used for DoH. QUIC v1 is the default;
+call `with_version` to select v2 explicitly. This uses the existing QUIC
+TLS trust checks and requires the `doq` application protocol rather than
+`h3`. A, AAAA and HTTPS queries share the bounded DNS parser.
+
+The hosted stub client sends one query on a fresh connection and requires
+one complete response and stream FIN. There is no connection pooling, 0-RTT,
+resolver discovery, peer migration, or transport fallback. This does not
+change default DNS, Tor, or capability-scoped routes. It is not a DoQ server
+and does not implement zone transfers. The native loopback tests exercise
+both address families and QUIC versions; external resolver interoperability
+has not been established.

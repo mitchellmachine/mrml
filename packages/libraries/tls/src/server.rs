@@ -597,6 +597,15 @@ impl QuicTlsServerHandshake {
         transport_parameters: &[u8],
         config: &TlsServerConfig,
     ) -> Result<(Self, QuicTlsServerFlight), TlsError> {
+        Self::accept_with_protocol(client_hello, transport_parameters, config, crate::QuicAlpn::Http3)
+    }
+
+    pub fn accept_with_protocol(
+        client_hello: &[u8],
+        transport_parameters: &[u8],
+        config: &TlsServerConfig,
+        protocol: crate::QuicAlpn,
+    ) -> Result<(Self, QuicTlsServerFlight), TlsError> {
         if transport_parameters.len() > 4096 || config.ocsp_response.is_none() {
             return Err(TlsError::Handshake);
         }
@@ -610,7 +619,7 @@ impl QuicTlsServerHandshake {
             server_name,
         ) = client_offer(client_hello)?;
         require_configured_server_name(config, server_name.as_deref())?;
-        if !session.is_empty() || !protocols.iter().any(|protocol| protocol == "h3") {
+        if !session.is_empty() || !protocols.iter().any(|offered| offered == protocol.name()) {
             return Err(TlsError::Handshake);
         }
         let peer_transport_parameters = peer_transport_parameters.ok_or(TlsError::Handshake)?;
@@ -680,7 +689,11 @@ impl QuicTlsServerHandshake {
 
         let mut encrypted_extensions = Vector::new();
         let mut alpn = Vector::new();
-        alpn.try_extend_from_slice(&[0, 3, 2, b'h', b'3'])
+        let protocol = protocol.name().as_bytes();
+        u16_push(&mut alpn, protocol.len() + 1)?;
+        alpn.try_push(protocol.len() as u8)
+            .map_err(|_| TlsError::AllocationFailed)?;
+        alpn.try_extend_from_slice(protocol)
             .map_err(|_| TlsError::AllocationFailed)?;
         u16_push(&mut encrypted_extensions, 16)?;
         u16_push(&mut encrypted_extensions, alpn.len())?;
