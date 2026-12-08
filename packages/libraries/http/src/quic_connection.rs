@@ -507,6 +507,14 @@ impl QuicConnection {
                 return Err(QuicError::InvalidFrame);
             }
             acknowledge |= ack_eliciting(&frame);
+            if matches!(frame, QuicFrame::NewToken(_)) {
+                if self.state.role() != QuicRole::Client {
+                    return Err(QuicError::ProtocolViolation);
+                }
+                // A token is optional for a later connection. This client
+                // neither caches tokens nor uses resumption or 0-RTT.
+                continue;
+            }
             frames.try_push(frame).map_err(|_| QuicError::Allocation)?;
         }
         if peer != self.peer {
@@ -864,39 +872,8 @@ impl QuicClientConnection {
         socket
             .send_to_address(&finished, peer)
             .map_err(|_| QuicError::SocketWrite)?;
-        let mut datagram = [0; 65_527];
-        apply_read_budget(&socket, read_started)?;
-        let (amount, from) = socket
-            .receive_from_address(&mut datagram)
-            .map_err(|_| QuicError::SocketRead)?;
-        if from != peer {
-            return Err(QuicError::UnexpectedPeer);
-        }
-        let (handshake_ack, _) = HandshakePacket::open_for(
-            version,
-            &datagram[..amount],
-            &read_handshake,
-            server_handshake_packets.expected(),
-        )?;
-        if server_handshake_packets.record(handshake_ack.packet_number)? != ReceivedPacket::New {
-            return Err(QuicError::HandshakeConfirmation);
-        }
-        let mut at = 0;
-        let mut finished_acknowledged = false;
-        while at < handshake_ack.payload.len() {
-            match QuicFrame::decode(&handshake_ack.payload, &mut at)? {
-                QuicFrame::Padding | QuicFrame::Ping => {}
-                QuicFrame::Ack {
-                    largest,
-                    first_range,
-                    ..
-                } if largest == 0 && first_range == 0 => finished_acknowledged = true,
-                _ => return Err(QuicError::ProtocolViolation),
-            }
-        }
-        if !finished_acknowledged {
-            return Err(QuicError::HandshakeConfirmation);
-        }
+        // Confirm with an authenticated 1-RTT HANDSHAKE_DONE, not a
+        // particular datagram ordering or a separate Handshake ACK.
         let state = QuicConnectionState::new(QuicRole::Client, &peer_parameters);
         let recovery = QuicRecovery::new(peer_parameters.max_udp_payload_size)?;
         let mut connection = QuicConnection {
@@ -963,6 +940,8 @@ pub struct QuicServerListener {
     parameters: QuicTransportParameters,
     server_connection_id: Option<Vector<u8>>,
     original_destination_id: Option<Vector<u8>>,
+    #[cfg(test)]
+    test_confirmation_only: bool,
 }
 impl QuicServerListener {
     pub fn bind(ip: [u8; 4], port: u16) -> Result<Self, QuicError> {
@@ -982,7 +961,16 @@ impl QuicServerListener {
             parameters: QuicTransportParameters::default(),
             server_connection_id: None,
             original_destination_id: None,
+            #[cfg(test)]
+            test_confirmation_only: false,
         })
+    }
+
+    /// Exercise peers that confirm without a separately delivered Handshake ACK.
+    #[cfg(test)]
+    pub(crate) fn test_confirmation_only(mut self) -> Self {
+        self.test_confirmation_only = true;
+        self
     }
 
     pub(crate) fn from_routed_datagrams(
@@ -1000,6 +988,8 @@ impl QuicServerListener {
                 parameters: QuicTransportParameters::default(),
                 server_connection_id: Some(server_connection_id.clone()),
                 original_destination_id: Some(original_destination_id),
+                #[cfg(test)]
+                test_confirmation_only: false,
             },
             server_connection_id,
         ))
@@ -1186,26 +1176,32 @@ impl QuicServerListener {
         };
         tls.receive_client_finished(message)
             .map_err(|_| QuicError::Tls)?;
-        let mut handshake_ack_payload = Vector::new();
-        QuicFrame::Ack {
-            largest: finished.packet_number,
-            delay: 0,
-            first_range: 0,
-            ranges: Vector::new(),
+        #[cfg(test)]
+        let send_separate_ack = !self.test_confirmation_only;
+        #[cfg(not(test))]
+        let send_separate_ack = true;
+        if send_separate_ack {
+            let mut handshake_ack_payload = Vector::new();
+            QuicFrame::Ack {
+                largest: finished.packet_number,
+                delay: 0,
+                first_range: 0,
+                ranges: Vector::new(),
+            }
+            .encode(&mut handshake_ack_payload)?;
+            let handshake_ack = HandshakePacket {
+                destination_id: client_id.clone(),
+                source_id: server_id.clone(),
+                packet_number: server_handshake_packets as u64,
+                payload: handshake_ack_payload,
+            }
+            .seal_for(version, &write_handshake)
+            .map_err(|_| QuicError::HandshakeConfirmation)?;
+            state.authorize_datagram_send(handshake_ack.len())?;
+            self.socket
+                .send_to(&handshake_ack, peer)
+                .map_err(|_| QuicError::Io)?;
         }
-        .encode(&mut handshake_ack_payload)?;
-        let handshake_ack = HandshakePacket {
-            destination_id: client_id.clone(),
-            source_id: server_id.clone(),
-            packet_number: server_handshake_packets as u64,
-            payload: handshake_ack_payload,
-        }
-        .seal_for(version, &write_handshake)
-        .map_err(|_| QuicError::HandshakeConfirmation)?;
-        state.authorize_datagram_send(handshake_ack.len())?;
-        self.socket
-            .send_to(&handshake_ack, peer)
-            .map_err(|_| QuicError::Io)?;
         let peer_parameters = QuicTransportParameters::decode(&flight.peer_transport_parameters)?;
         validate_version_information(&peer_parameters, version, true)?;
         if peer_parameters.original_destination_connection_id.is_some()
@@ -1249,6 +1245,16 @@ impl QuicServerListener {
             received_protected_packets: 0,
             received_protected_bytes: 0,
         };
+        #[cfg(test)]
+        if self.test_confirmation_only {
+            connection
+                .send_frames(&[
+                    QuicFrame::NewToken([0x98; 24].into()),
+                    QuicFrame::HandshakeDone,
+                ])
+                .map_err(|_| QuicError::HandshakeConfirmation)?;
+            return Ok(connection);
+        }
         connection
             .send_frames(&[QuicFrame::HandshakeDone])
             .map_err(|_| QuicError::HandshakeConfirmation)?;

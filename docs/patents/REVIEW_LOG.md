@@ -12907,3 +12907,6 @@ non-entry or legal clearance.
   or resulting access decision; no apparent overlap with that mechanism.
   This is a technical scope comparison, not patent-status verification or
   legal clearance. The independent live racing hold above remains unchanged.
+- **NOT_TRIGGERED** for the interoperability correction: follow RFC 9001
+  confirmation at the same endpoint and discard optional RFC 9000 tokens
+  without storing them or changing trust or routing.
