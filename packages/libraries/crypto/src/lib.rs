@@ -54,6 +54,9 @@ pub use ml_dsa87::{
 pub use ml_dsa87::{ml_dsa_87_keygen_random, ml_dsa_87_sign_randomized};
 #[cfg(feature = "runtime")]
 pub use ml_kem::{
+    ML_KEM_1024_CIPHERTEXT_BYTES, ML_KEM_1024_DECAPSULATION_KEY_BYTES,
+    ML_KEM_1024_ENCAPSULATION_KEY_BYTES, MlKem1024Ciphertext, MlKem1024DecapsulationKey,
+    MlKem1024EncapsulationKey, ml_kem_1024_decapsulate, ml_kem_1024_encapsulate, ml_kem_1024_keygen,
     MlKem768Ciphertext, MlKem768DecapsulationKey, MlKem768EncapsulationKey, MlKemError,
     ml_kem_768_decapsulate, ml_kem_768_encapsulate, ml_kem_768_keygen,
 };
