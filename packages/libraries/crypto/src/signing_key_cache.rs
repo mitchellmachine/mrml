@@ -86,8 +86,8 @@ impl<const N: usize> UnlockedSigningKeyCache<N> {
     }
 
     pub fn lock(&mut self) {
-        self.secret.fill(0);
-        self.scope.fill(0);
+        crate::zeroize::volatile_zero(&mut self.secret);
+        crate::zeroize::volatile_zero(&mut self.scope);
         self.created_at = 0;
         self.last_used_at = 0;
         self.idle_timeout = 0;
@@ -134,6 +134,8 @@ mod tests {
             Err(SigningKeyCacheError::Expired)
         );
         assert!(!cache.is_unlocked());
+        assert_eq!(cache.secret, [0; 32]);
+        assert_eq!(cache.scope, [0; 32]);
     }
 
     #[test]

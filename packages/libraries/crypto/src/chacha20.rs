@@ -1,3 +1,5 @@
+use crate::zeroize::volatile_zero;
+
 fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     state[a] = state[a].wrapping_add(state[b]);
     state[d] ^= state[a];
@@ -59,15 +61,18 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
         output[index * 4..index * 4 + 4]
             .copy_from_slice(&state[index].wrapping_add(initial[index]).to_le_bytes());
     }
+    volatile_zero(&mut initial);
+    volatile_zero(&mut state);
     output
 }
 
 pub fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], mut counter: u32, data: &mut [u8]) -> bool {
     for chunk in data.chunks_mut(64) {
-        let block = chacha20_block(key, counter, nonce);
-        for (byte, mask) in chunk.iter_mut().zip(block) {
+        let mut block = chacha20_block(key, counter, nonce);
+        for (byte, &mask) in chunk.iter_mut().zip(&block) {
             *byte ^= mask;
         }
+        volatile_zero(&mut block);
         let Some(next) = counter.checked_add(1) else {
             return false;
         };

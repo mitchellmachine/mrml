@@ -1,4 +1,4 @@
-use crate::hmac_sha256;
+use crate::{hmac_sha256, zeroize::volatile_zero};
 
 pub fn hkdf_extract(salt: &[u8], input_key_material: &[u8]) -> [u8; 32] {
     hmac_sha256(salt, &[input_key_material])
@@ -16,6 +16,7 @@ pub fn hkdf_expand(secret: &[u8], info: &[u8], output: &mut [u8]) -> bool {
         chunk.copy_from_slice(&previous[..chunk.len()]);
         previous_length = 32;
     }
+    volatile_zero(&mut previous);
     true
 }
 

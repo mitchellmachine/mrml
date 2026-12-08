@@ -1,4 +1,4 @@
-use crate::{chacha20_block, chacha20_xor, poly1305};
+use crate::{chacha20_block, chacha20_xor, poly1305, zeroize::volatile_zero};
 
 fn authentication_input(aad: &[u8], ciphertext: &[u8]) -> Option<mrml_runtime::Vector<u8>> {
     let aad_padding = (16 - aad.len() % 16) % 16;
@@ -27,16 +27,23 @@ fn authentication_input(aad: &[u8], ciphertext: &[u8]) -> Option<mrml_runtime::V
     Some(input)
 }
 
+fn authentication_tag(key: &[u8; 32], nonce: &[u8; 12], input: &[u8]) -> [u8; 16] {
+    let mut block = chacha20_block(key, 0, nonce);
+    let poly_key = (&block[..32]).try_into().expect("Poly1305 key");
+    let tag = poly1305(poly_key, input);
+    volatile_zero(&mut block);
+    tag
+}
+
 pub fn chacha20_poly1305_seal(
     key: &[u8; 32],
     nonce: &[u8; 12],
     aad: &[u8],
     message: &mut [u8],
 ) -> Option<[u8; 16]> {
-    let block = chacha20_block(key, 0, nonce);
-    let poly_key: &[u8; 32] = (&block[..32]).try_into().expect("Poly1305 key");
     chacha20_xor(key, nonce, 1, message).then_some(())?;
-    Some(poly1305(poly_key, &authentication_input(aad, message)?))
+    let input = authentication_input(aad, message)?;
+    Some(authentication_tag(key, nonce, &input))
 }
 
 pub fn chacha20_poly1305_open(
@@ -46,12 +53,10 @@ pub fn chacha20_poly1305_open(
     message: &mut [u8],
     tag: &[u8; 16],
 ) -> bool {
-    let block = chacha20_block(key, 0, nonce);
-    let poly_key: &[u8; 32] = (&block[..32]).try_into().expect("Poly1305 key");
     let Some(input) = authentication_input(aad, message) else {
         return false;
     };
-    let expected = poly1305(poly_key, &input);
+    let expected = authentication_tag(key, nonce, &input);
     let mut difference = 0u8;
     for (&left, &right) in expected.iter().zip(tag) {
         difference |= left ^ right;
@@ -99,6 +104,7 @@ mod tests {
         assert_eq!(&message[..],b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
         let mut altered = ciphertext;
         altered[0] ^= 1;
+        let original = altered.clone();
         assert!(!chacha20_poly1305_open(
             &key,
             &nonce,
@@ -106,5 +112,6 @@ mod tests {
             &mut altered,
             &tag
         ));
+        assert_eq!(&altered[..], &original[..]);
     }
 }

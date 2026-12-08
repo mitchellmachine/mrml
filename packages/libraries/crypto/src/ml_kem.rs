@@ -289,7 +289,7 @@ fn pke_encrypt<const K: usize, const DU: usize, const DV: usize>(
         y[i] = ntt(sample_cbd(randomness, i as u8));
         e1[i] = sample_cbd(randomness, (i + K) as u8);
     }
-    let e2 = sample_cbd(randomness, (2 * K) as u8);
+    let mut e2 = sample_cbd(randomness, (2 * K) as u8);
     let mut u = [ZERO; K];
     for i in 0..K {
         for j in 0..K {
@@ -316,14 +316,17 @@ fn pke_encrypt<const K: usize, const DU: usize, const DV: usize>(
         );
     }
     encode::<DV>(&compress::<DV>(&v), &mut ciphertext[K * encoded_u..]);
-    for poly in &mut y {
+    for poly in y.iter_mut().chain(e1.iter_mut()).chain(u.iter_mut()) {
         volatile_zero(&mut poly.0);
     }
+    volatile_zero(&mut e2.0);
+    volatile_zero(&mut v.0);
 }
 fn pke_decrypt<const K: usize, const DU: usize, const DV: usize>(
     dk: &[u8],
     ciphertext: &[u8],
-) -> [u8; 32] {
+    message: &mut [u8; 32],
+) {
     let encoded_u = DU * 32;
     let mut secret = [ZERO; K];
     let mut u = [ZERO; K];
@@ -336,13 +339,19 @@ fn pke_decrypt<const K: usize, const DU: usize, const DV: usize>(
     let v = decompress::<DV>(&decode::<DV>(&ciphertext[K * encoded_u..]));
     let mut product = ZERO;
     for i in 0..K {
-        add_assign(&mut product, &multiply_ntt(&secret[i], &ntt(u[i])));
+        let mut term = multiply_ntt(&secret[i], &ntt(u[i]));
+        add_assign(&mut product, &term);
+        volatile_zero(&mut term.0);
+        volatile_zero(&mut secret[i].0);
     }
-    let difference = sub(&v, &inverse_ntt(product));
-    let bits = compress::<1>(&difference);
-    let mut message = [0u8; 32];
-    encode::<1>(&bits, &mut message);
-    message
+    let mut inverse = inverse_ntt(product);
+    volatile_zero(&mut product.0);
+    let mut difference = sub(&v, &inverse);
+    volatile_zero(&mut inverse.0);
+    let mut bits = compress::<1>(&difference);
+    volatile_zero(&mut difference.0);
+    encode::<1>(&bits, message);
+    volatile_zero(&mut bits.0);
 }
 
 fn keygen_core<const K: usize>(d: &[u8; 32], z: &[u8; 32], ek: &mut [u8], dk: &mut [u8]) {
@@ -390,7 +399,8 @@ fn decapsulate_core<const K: usize, const DU: usize, const DV: usize, const C: u
     if invalid != 0 || !validate_ek::<K>(ek) {
         return Err(MlKemError::InvalidDecapsulationKey);
     }
-    let mut message = pke_decrypt::<K, DU, DV>(dk_pke, ciphertext);
+    let mut message = [0u8; 32];
+    pke_decrypt::<K, DU, DV>(dk_pke, ciphertext, &mut message);
     let mut input = [0u8; 64];
     input[..32].copy_from_slice(&message);
     input[32..].copy_from_slice(&expected_hash);

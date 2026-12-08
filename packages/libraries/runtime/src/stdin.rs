@@ -90,26 +90,17 @@ fn read_secret_with(
             break Err(StdinError::TooLarge);
         }
         let extended = bytes.try_extend_from_slice(&chunk[..read]);
-        erase_read_buffer(&mut chunk);
+        crate::zeroize::erase_bytes(&mut chunk);
         if extended.is_err() {
             break Err(StdinError::ReadFailed);
         }
     };
-    erase_read_buffer(&mut chunk);
+    crate::zeroize::erase_bytes(&mut chunk);
     if let Err(error) = result {
-        erase_read_buffer(&mut bytes);
+        crate::zeroize::erase_bytes(&mut bytes);
         return Err(error);
     }
     Ok(bytes)
-}
-
-// Kept local: mrml-crypto already depends on this runtime on hosted platforms.
-fn erase_read_buffer(buffer: &mut [u8]) {
-    for byte in buffer {
-        // SAFETY: Byte is initialized, aligned and exclusively borrowed.
-        unsafe { core::ptr::write_volatile(byte, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(test)]

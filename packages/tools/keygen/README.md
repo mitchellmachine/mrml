@@ -20,7 +20,9 @@ recovery. Use an owner-controlled directory on a local filesystem. To
 cancel hidden entry, press Ctrl+C. Never type a real secret during testing.
 
 Generation uses exclusive owner-only creation and won't replace an
-existing file. A generated file is a binary MRML v1 envelope. No plaintext
+existing file. On Linux, the process umask may make the file owner-read-only,
+but it must leave owner read permission. Generation never widens the resulting
+mode. A generated file is a binary MRML v1 envelope. No plaintext
 signing seed is written to disk. Verification checks the authenticated
 envelope and re-derives the public key from the seed. The public command
 uses the same verification and emits only the public key in hexadecimal.
