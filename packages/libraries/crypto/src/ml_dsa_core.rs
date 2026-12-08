@@ -93,7 +93,7 @@ fn shake256(parts: &[&[u8]], output: &mut [u8]) {
     for part in parts {
         state.update(part);
     }
-    state.finalize_secret(output);
+    state.finalize_secret(output, volatile_zero);
 }
 
 fn bit_reverse(mut value: usize) -> usize {
@@ -252,7 +252,7 @@ fn sample_eta(seed: &[u8; 64], nonce: u16) -> Result<Poly, MlDsaError> {
     let mut state = Shake256::new();
     state.update(seed);
     state.update(&nonce.to_le_bytes());
-    state.finalize_secret(&mut bytes);
+    state.finalize_secret(&mut bytes, volatile_zero);
 
     // Sort eligible nibbles to the front in stream order. The comparator
     // network touches the same addresses regardless of the seed.
@@ -476,7 +476,7 @@ fn sample_gamma1(seed: &[u8; 64], nonce: u16) -> Poly {
     let mut state = Shake256::new();
     state.update(seed);
     state.update(&nonce.to_le_bytes());
-    state.finalize_secret(&mut bytes);
+    state.finalize_secret(&mut bytes, volatile_zero);
     let mut output = [0i32; N];
     let _ = decode_z(&bytes, &mut output);
     volatile_zero(&mut bytes);
@@ -516,7 +516,7 @@ fn challenge_secret(seed: &[u8; CTILDE_BYTES]) -> Result<Poly, MlDsaError> {
     let mut bytes = [0u8; 4096];
     let mut hash = Shake256::new();
     hash.update(seed);
-    hash.finalize_secret(&mut bytes);
+    hash.finalize_secret(&mut bytes, volatile_zero);
     let mut signs = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let mut cursor = 8u32;
     let mut valid = u32::MAX;
