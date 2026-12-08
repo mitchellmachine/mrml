@@ -12883,3 +12883,13 @@ non-entry or legal clearance.
   No application request until one attempt meets authentication policy; cancel
   losers and use independently generated TLS shares and QUIC IDs. Do not
   treat address-only racing, or a synchronous host address snapshot, as v3.
+
+### Configured DNS over HTTPS checkpoint
+
+- **NOT_TRIGGERED** for this single-resolver addition. Each call sends one
+  standard DNS question over authenticated HTTPS to the caller's fixed
+  bootstrap endpoint. The parser returns records for the question or
+  its bounded in-message CNAME chain. It does not create a resolver
+  address-record service or choose, measure, or race any returned endpoint.
+- The full live endpoint-racing scope above remains **TRIGGERED / HOLD**.
+  A configured resolver and DNS decoder do not change that disposition.

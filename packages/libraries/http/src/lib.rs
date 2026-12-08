@@ -543,12 +543,15 @@ impl Client {
         let mut stream = TlsClientStream::connect_endpoint(&url.host, endpoint, &[])
             .map_err(|_| HttpError::Tls)?;
         let mut request = mrml_runtime::mrml_format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nConnection: close\r\n",
             method,
             url.target,
             url.authority(),
             self.user_agent
         );
+        if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) {
+            request.push_str("Accept: */*\r\n");
+        }
         for (name, value) in headers {
             if !allow_sensitive
                 && (name.eq_ignore_ascii_case("authorization")
@@ -808,3 +811,6 @@ mod ipv6_tests;
 
 /// Offline HTTPS/SVCB wire decoder for the later Happy Eyeballs resolver.
 pub mod service_binding;
+
+/// Explicit TLS-authenticated DNS resolver for the Happy Eyeballs work.
+pub mod dns;
