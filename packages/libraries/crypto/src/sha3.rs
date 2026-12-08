@@ -121,7 +121,10 @@ impl<const RATE: usize> Sponge<RATE> {
         self.state[final_position / 8] ^= 0x80u64 << ((final_position % 8) * 8);
         permute(&mut self.state);
 
-        let mut position = 0usize;
+        self.squeeze(0, output);
+    }
+
+    fn squeeze(&mut self, mut position: usize, output: &mut [u8]) {
         for byte in output {
             if position == RATE {
                 permute(&mut self.state);
@@ -198,6 +201,19 @@ fixed_hash!(Sha3_256, 136, 32);
 fixed_hash!(Sha3_512, 72, 64);
 extendable_hash!(Shake128, 168);
 extendable_hash!(Shake256, 136);
+
+impl Shake128 {
+    /// Visit whole 168-byte output blocks until the callback returns false.
+    pub fn for_each_block(input: &[u8], mut visit: impl FnMut(&[u8; 168]) -> bool) {
+        let mut sponge = Sponge::<168>::new();
+        sponge.update(input);
+        let mut block = [0u8; 168];
+        sponge.finalize_in_place(0x1f, &mut block);
+        while visit(&block) {
+            sponge.squeeze(168, &mut block);
+        }
+    }
+}
 
 impl Shake256 {
     /// Squeeze and pass the owned state to the caller's erasure routine.
