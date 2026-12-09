@@ -164,6 +164,26 @@ INT8 head also retained its own output across the router change in a
 single matched trial. These are short-context, single-stream results,
 not a comparison with other runtimes.
 
+### Exact expert decode and normalization follow-up
+
+The 20B CUDA graph now constructs the same MXFP4 magnitudes using a
+byte permutation and retains the input samples across the FP32
+normalization reduction. This does not quantize activations, change
+the reduction order, or alter the KV cache.
+
+On the same RTX 5070 Ti workload, five interleaved fresh processes per
+build measured **146.3 to 151.9 decode tokens/s** with the same output
+text in all runs. Median time to first token, excluding load, changed
+from 0.319 to 0.305 s. A separate 103-token input and 64-token generation
+matched output and measured 145.2 to 151.1 decode tokens/s. The opt-in
+INT8 head also retained its own output across the change in one paired
+trial. These numbers describe single-stream, short-context inference.
+
+A separate CUDA node trace of 64 complete decode intervals found mean
+expert kernel time fell from 3.44 to 3.33 ms/token and normalization
+from 0.59 to 0.44 ms/token. The throughput above was measured without
+the profiler.
+
 ## GPT-OSS 120B hybrid preview
 
 The [pinned 120B MXFP4 GGUF](https://huggingface.co/ggml-org/gpt-oss-120b-GGUF/blob/7200b74bea78b0a2964ef9f3897eefa401e890ff/gpt-oss-120b-MXFP4.gguf)

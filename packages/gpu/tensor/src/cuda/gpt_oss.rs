@@ -592,6 +592,85 @@ mod tests {
 
     #[test]
     #[ignore = "requires a live CUDA device"]
+    fn resident_norm_and_expert_dot_match_references() {
+        const ACT: usize = 2 * G20_DIM + 2 * G20_Q + 2 * G20_KV;
+        const DOWN: usize = ACT + 4 * G20_DIM;
+        const NORM_BYTES: usize = 4 * G20_DIM;
+        const EXPERT_ROW: usize = 17 * (G20_DIM / 32);
+        const BIAS: usize = NORM_BYTES + 4 * EXPERT_ROW;
+        let values: [f32; G20_DIM] = core::array::from_fn(|i| (i as i32 % 5 - 2) as f32 * 0.25);
+        let gain: [f32; G20_DIM] = core::array::from_fn(|i| (i % 7 + 1) as f32 * 0.25);
+        let mut weights = Vector::new();
+        weights.resize(BIAS + 4 * 4, 0u8);
+        for (&val, bytes) in gain.iter().zip(weights[..NORM_BYTES].chunks_exact_mut(4)) {
+            bytes.copy_from_slice(&val.to_le_bytes());
+        }
+        for (i, block) in weights[NORM_BYTES..BIAS].chunks_exact_mut(17).enumerate() {
+            block[0] = 126 + (i % 4) as u8;
+            for (j, byte) in block[1..].iter_mut().enumerate() {
+                *byte = (j as u8) | ((15 - j as u8) << 4);
+            }
+        }
+        let mut gpu = Projections::allocate(weights.len(), G20_DIM, 4).unwrap();
+        gpu.weights.copy_from_host(&weights).unwrap();
+        let mut plans = [0; G20_FIELDS];
+        plans[17] = NORM_BYTES as u64;
+        plans[18] = BIAS as u64;
+        let mut runner = Graph20 {
+            prefill: None,
+            decode: None,
+            data: CudaBuffer::alloc_on(0, DOWN + 4).unwrap(),
+            control: CudaBuffer::from_host_on(0, &[0; 7]).unwrap(),
+            plans: CudaBuffer::from_host_on(0, &plans).unwrap(),
+            rotary: CudaBuffer::from_host_on(0, &[0.0]).unwrap(),
+        };
+        runner.data.copy_from_host_at(0, &values).unwrap();
+        runner.data.copy_from_host_at(ACT, &values).unwrap();
+        for symbol in [G20_SYMBOLS[0], G20_SYMBOLS[7]] {
+            rust_ptx_function(symbol).unwrap();
+        }
+        let graph = gpu
+            .device
+            .capture(|| {
+                runner.stage(&gpu, G20_SYMBOLS[0], 1, 0, 0)?;
+                runner.stage(&gpu, G20_SYMBOLS[7], 1, 0, 0)
+            })
+            .unwrap();
+        gpu.device.launch_graph(&graph).unwrap();
+        gpu.device.sync().unwrap();
+        let mut control = [0; 2];
+        runner.control.copy_prefix_to_host(&mut control).unwrap();
+        assert_eq!(control[1], 0);
+        let mut data = Vector::new();
+        data.resize(DOWN + 4, 0.0);
+        runner.data.copy_to_host(&mut data).unwrap();
+        let square: f32 = values.iter().map(|v| v * v).sum();
+        let inv = mrml_math::sqrt(square / G20_DIM as f32 + 1e-5).recip();
+        for (i, (&v, w)) in values.iter().zip(gain).enumerate() {
+            assert!(
+                (data[G20_DIM + i] - v * inv * w).abs() < 1e-5,
+                "norm index {i}"
+            );
+        }
+        for (row, &got) in weights[NORM_BYTES..BIAS]
+            .chunks_exact(EXPERT_ROW)
+            .zip(&data[DOWN..])
+        {
+            let want = crate::mxfp4::dot_row(row, &values).unwrap();
+            assert!(
+                (got - want).abs() < 1e-5,
+                "expert output {got} versus {want}"
+            );
+        }
+        gpu.weights.copy_from_host_at(NORM_BYTES, &[255]).unwrap();
+        gpu.device.launch_graph(&graph).unwrap();
+        gpu.device.sync().unwrap();
+        runner.control.copy_prefix_to_host(&mut control).unwrap();
+        assert_eq!(control[1], 1);
+    }
+
+    #[test]
+    #[ignore = "requires a live CUDA device"]
     fn resident_router_covers_all_blocks_and_preserves_ranks() {
         const ROUTE: usize =
             G20_WORDS - 2 * G20_LAYERS * G20_CONTEXT * G20_KV - 1024 - G20_VOCAB - G20_EXPERTS - 4;
