@@ -1,5 +1,14 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS 20B expert projection scheduling
+
+- **Result:** **NOT_TRIGGERED**; schedules existing operations on one GPU.
+- **Scope:** assign the existing gate and up FP32 dots to separate
+  blocks within a launch, then apply the same activation in stream
+  order. Reuse scratch that the down projection does not yet own.
+  No tensor layout, numeric format, expert placement, routing policy,
+  cross-device communication, or matrix instruction changes.
+
 ## 2026-12-09 - Hosted GPT-OSS 20B exact decode and normalization
 
 - **Result:** **NOT_TRIGGERED**; local arithmetic and memory tuning.

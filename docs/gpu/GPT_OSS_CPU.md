@@ -184,6 +184,28 @@ expert kernel time fell from 3.44 to 3.33 ms/token and normalization
 from 0.59 to 0.44 ms/token. The throughput above was measured without
 the profiler.
 
+### Separate expert projection scheduling
+
+The resident 20B CUDA graph now assigns gate and up projections to
+separate blocks in one launch, then applies the original activation in
+a small following launch. It reuses down-projection scratch for the
+temporary up results. The model bytes, FP32 dot and reduction order,
+routing, and KV state are unchanged.
+
+On the RTX 5070 Ti, five interleaved fresh runs per build with a
+55-token framed prompt and 128 generated tokens measured a median
+**151.7 to 166.0 decode tokens/s** (+9.4%) with identical generated text.
+Median time to first token excluding model load was 0.304 to 0.274 s.
+A separate 103-token prompt and 64-token generation matched its text
+and measured 151.8 to 165.8 decode tokens/s. The opt-in INT8 head
+retained its own output in one paired trial.
+
+A separate CUDA trace of the final 64 decode intervals measured
+2.43 to 1.86 ms/token in the gate/up projections and activation,
+while down projection was essentially unchanged (0.90 to 0.91 ms).
+The speed figures above are uninstrumented. These are short-context,
+single-stream results and are not a general quality or portability claim.
+
 ## GPT-OSS 120B hybrid preview
 
 The [pinned 120B MXFP4 GGUF](https://huggingface.co/ggml-org/gpt-oss-120b-GGUF/blob/7200b74bea78b0a2964ef9f3897eefa401e890ff/gpt-oss-120b-MXFP4.gguf)

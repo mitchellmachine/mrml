@@ -2213,38 +2213,34 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_gateup(
     _rope: *const f32,
     layer: u32,
 ) {
-    let row = (global_index() / 32) as usize;
-    if row >= 4 * G20_DIM {
+    // Keep separate CTAs for the two matrices rather than issuing both
+    // streams of weight loads in every warp. Gate and up use the same
+    // original dot-product and bias order.
+    let job = (global_index() / 32) as usize;
+    if job >= 8 * G20_DIM {
         return;
     }
+    let is_up = job >= 4 * G20_DIM;
+    let row = job % (4 * G20_DIM);
     let lane = (_thread_idx_x() & 31) as usize;
     let slot = row / G20_DIM;
     let r = row % G20_DIM;
     let expert = *ctrl.add(3 + slot) as usize;
-    let gate = g20_offset(w, plan, layer, 13).add((expert * G20_DIM + r) * G20_MX_ROW);
-    let up = g20_offset(w, plan, layer, 15).add((expert * G20_DIM + r) * G20_MX_ROW);
-    let mut gsum = 0.0;
-    let mut usum = 0.0;
+    let offset = expert * G20_DIM + r;
+    let field = if is_up { 15 } else { 13 };
+    let weight = g20_offset(w, plan, layer, field).add(offset * G20_MX_ROW);
+    let x = buf.add(G20_NORM);
+    let mut sum = 0.0;
     for i in 0..G20_DIM / 32 {
-        let x = *buf.add(G20_NORM + i * 32 + lane);
-        gsum += g20_mx_weight(gate.add(i * 17), lane) * x;
-        usum += g20_mx_weight(up.add(i * 17), lane) * x;
+        sum += g20_mx_weight(weight.add(i * 17), lane) * *x.add(i * 32 + lane);
     }
-    let gsum = warp_sum(gsum);
-    let usum = warp_sum(usum);
+    let sum = warp_sum(sum);
     if lane == 0 {
-        let offset = expert * G20_DIM + r;
-        let g = g20_value(
-            gsum + *(g20_offset(w, plan, layer, 14) as *const f32).add(offset),
-            ctrl,
-        )
-        .min(7.0);
-        let u = g20_value(
-            usum + *(g20_offset(w, plan, layer, 16) as *const f32).add(offset),
-            ctrl,
-        )
-        .clamp(-7.0, 7.0);
-        *buf.add(G20_ACT + row) = g20_value((g / (1.0 + fast_exp(-1.702 * g))) * (1.0 + u), ctrl);
+        let bias = *(g20_offset(w, plan, layer, field + 1) as *const f32).add(offset);
+        // Down has not begun. Its scratch can hold the up projection until
+        // this layer's activation stage has consumed both results.
+        let target = if is_up { G20_DOWN } else { G20_ACT };
+        *buf.add(target + row) = g20_value(sum + bias, ctrl);
     }
 }
 
@@ -2286,9 +2282,24 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_mix(
     ctrl: *mut u32,
     _plan: *const u64,
     _rope: *const f32,
-    _layer: u32,
+    phase: u32,
 ) {
     let i = global_index() as usize;
+    // The private graph first uses this pointwise entry to consume the
+    // two projections, then uses its original residual mode after down.
+    if phase >= G20_LAYERS as u32 {
+        if phase >= 2 * G20_LAYERS as u32 {
+            if i == 0 {
+                let _ = g20_value(f32::NAN, ctrl);
+            }
+        } else if i < 4 * G20_DIM {
+            let g = (*buf.add(G20_ACT + i)).min(7.0);
+            let u = (*buf.add(G20_DOWN + i)).clamp(-7.0, 7.0);
+            *buf.add(G20_ACT + i) =
+                g20_value((g / (1.0 + fast_exp(-1.702 * g))) * (1.0 + u), ctrl);
+        }
+        return;
+    }
     if i < G20_DIM {
         let mut x = *buf.add(i);
         for s in 0..4 {

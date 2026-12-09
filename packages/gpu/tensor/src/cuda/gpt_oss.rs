@@ -179,7 +179,13 @@ impl Graph20 {
                 stage(4, G20_DIM.div_ceil(8), 0, layer)?;
                 stage(0, 1, 0, layer + G20_LAYERS as u32)?;
                 self.route(owner, layer)?;
-                stage(6, (4 * G20_DIM).div_ceil(4), 0, layer)?;
+                stage(6, (8 * G20_DIM).div_ceil(4), 0, layer)?;
+                stage(
+                    8,
+                    (4 * G20_DIM).div_ceil(G20_THREADS),
+                    0,
+                    layer + G20_LAYERS as u32,
+                )?;
                 stage(7, (4 * G20_DIM).div_ceil(4), 0, layer)?;
                 stage(8, G20_DIM.div_ceil(128), 0, layer)?;
             }
@@ -667,6 +673,111 @@ mod tests {
         gpu.device.sync().unwrap();
         runner.control.copy_prefix_to_host(&mut control).unwrap();
         assert_eq!(control[1], 1);
+    }
+
+    #[test]
+    #[ignore = "requires a live CUDA device"]
+    fn resident_split_gateup_preserves_rows_and_nonfinite_flag() {
+        const NORM: usize = G20_DIM;
+        const ACT: usize = 2 * G20_DIM + 2 * G20_Q + 2 * G20_KV;
+        const UP: usize = ACT + 4 * G20_DIM;
+        const ROW: usize = G20_DIM / 32 * 17;
+        const WEIGHT_BYTES: usize = 2 * G20_DIM * ROW;
+        const BIAS_BYTES: usize = 2 * G20_DIM * 4;
+        const UP_MATRIX: usize = WEIGHT_BYTES + BIAS_BYTES;
+        const CASES: [usize; 3] = [0, 1, G20_DIM - 1];
+        const EXPERTS: [usize; 4] = [0, 1, 1, 0];
+        let values: [f32; G20_DIM] = core::array::from_fn(|i| (i as i32 % 5 - 2) as f32 * 0.25);
+        let mut weights = Vector::new();
+        weights.resize(2 * (WEIGHT_BYTES + BIAS_BYTES), 0u8);
+        let bias = |matrix: usize, expert: usize, row: usize| {
+            (matrix as f32 - 0.5) + (expert as f32) * 0.25 - (row % 3) as f32 * 0.125
+        };
+        for (matrix, base) in [0, UP_MATRIX].into_iter().enumerate() {
+            for expert in 0..2 {
+                for row in CASES {
+                    let id = expert * G20_DIM + row;
+                    let input = &mut weights[base + id * ROW..][..ROW];
+                    for block in [0, G20_DIM / 32 - 1] {
+                        let at = block * 17;
+                        input[at] = 124 + matrix as u8 + expert as u8;
+                        for (i, packed) in input[at + 1..at + 17].iter_mut().enumerate() {
+                            let lo = ((i + row + expert) % 16) as u8;
+                            *packed = lo | ((15 - lo) << 4);
+                        }
+                    }
+                    let at = base + WEIGHT_BYTES + id * 4;
+                    weights[at..at + 4].copy_from_slice(&bias(matrix, expert, row).to_le_bytes());
+                }
+            }
+        }
+        let mut gpu = Projections::allocate(weights.len(), G20_DIM, G20_DIM).unwrap();
+        gpu.weights.copy_from_host(&weights).unwrap();
+        let mut plans = [0; G20_FIELDS];
+        plans[14] = WEIGHT_BYTES as u64;
+        plans[15] = UP_MATRIX as u64;
+        plans[16] = (UP_MATRIX + WEIGHT_BYTES) as u64;
+        let mut ctrl = [0u32; 7];
+        for (dst, expert) in ctrl[3..].iter_mut().zip(EXPERTS) {
+            *dst = expert as u32;
+        }
+        let mut runner = Graph20 {
+            prefill: None,
+            decode: None,
+            data: CudaBuffer::alloc_on(0, UP + 4 * G20_DIM).unwrap(),
+            control: CudaBuffer::from_host_on(0, &ctrl).unwrap(),
+            plans: CudaBuffer::from_host_on(0, &plans).unwrap(),
+            rotary: CudaBuffer::from_host_on(0, &[0.0]).unwrap(),
+        };
+        runner.data.copy_from_host_at(NORM, &values).unwrap();
+        for symbol in [G20_SYMBOLS[6], G20_SYMBOLS[8]] {
+            rust_ptx_function(symbol).unwrap();
+        }
+        let graph = gpu
+            .device
+            .capture(|| {
+                runner.stage(&gpu, G20_SYMBOLS[6], (8 * G20_DIM).div_ceil(4), 0, 0)?;
+                runner.stage(
+                    &gpu,
+                    G20_SYMBOLS[8],
+                    (4 * G20_DIM).div_ceil(G20_THREADS),
+                    0,
+                    G20_LAYERS as u32,
+                )
+            })
+            .unwrap();
+        gpu.device.launch_graph(&graph).unwrap();
+        gpu.device.sync().unwrap();
+        runner.control.copy_to_host(&mut ctrl).unwrap();
+        assert_eq!(ctrl[1], 0);
+        let mut out = Vector::new();
+        out.resize(UP + 4 * G20_DIM, 0.0);
+        runner.data.copy_to_host(&mut out).unwrap();
+        for (slot, expert) in EXPERTS.into_iter().enumerate() {
+            for row in CASES {
+                let at = (expert * G20_DIM + row) * ROW;
+                let gate = (crate::mxfp4::dot_row(&weights[at..at + ROW], &values).unwrap()
+                    + bias(0, expert, row))
+                .min(7.0);
+                let up_at = UP_MATRIX + at;
+                let up = (crate::mxfp4::dot_row(&weights[up_at..up_at + ROW], &values).unwrap()
+                    + bias(1, expert, row))
+                .clamp(-7.0, 7.0);
+                let want = (gate / (1.0 + mrml_math::exp(-1.702 * gate))) * (1.0 + up);
+                let got = out[ACT + slot * G20_DIM + row];
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "slot {slot} row {row}: {got} vs {want}"
+                );
+            }
+        }
+        gpu.weights.copy_from_host_at(UP_MATRIX, &[255]).unwrap();
+        gpu.device.launch_graph(&graph).unwrap();
+        gpu.device.sync().unwrap();
+        runner.control.copy_to_host(&mut ctrl).unwrap();
+        assert_eq!(ctrl[1], 1);
+        runner.data.copy_to_host(&mut out).unwrap();
+        assert_eq!(out[UP].to_bits(), 0.0f32.to_bits());
     }
 
     #[test]
