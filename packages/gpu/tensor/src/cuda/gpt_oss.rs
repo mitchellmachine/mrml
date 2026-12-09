@@ -4,7 +4,7 @@ use crate::{
     DType,
     error::{Result, anyhow, bail},
 };
-use core::ffi::c_void;
+use core::{ffi::c_void, ops::Range};
 use mrml_runtime::{File, Vector};
 
 const CUDA_MX: &str = "rust_cuda_gpt_oss_mxfp4_matvec";
@@ -12,32 +12,60 @@ const CUDA_Q8: &str = "rust_graphics_q8_matvec";
 const HEADROOM: usize = 512 * 1024 * 1024;
 const CHUNK: usize = 32 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Projection {
+    pub weight: usize,
+    pub input: usize,
+    pub columns: usize,
+    pub rows: usize,
+}
+
 pub(crate) struct Projections {
     device: CudaDevice,
+    lost: bool,
     weights: CudaBuffer<u8>,
+    skipped: Range<usize>,
     input: CudaBuffer<f32>,
     output: CudaBuffer<f32>,
 }
 
 impl Projections {
-    pub(crate) fn load(file: &mut File, start: u64, cols: usize, rows: usize) -> Result<Self> {
-        let length = file
-            .len()?
-            .checked_sub(start)
-            .ok_or_else(|| anyhow!("invalid GPU weight file extent"))?;
-        let length = usize::try_from(length)?;
-        let mut runner = Self::allocate(length, cols, rows)?;
-        let mut staging = Vector::with_capacity(CHUNK.min(length))
-            .map_err(|_| anyhow!("CUDA model upload staging allocation failed"))?;
-        file.seek(start)?;
-        let mut offset = 0;
-        while offset < length {
-            let width = CHUNK.min(length - offset);
-            staging.resize(width, 0);
-            file.read_exact(&mut staging)?;
-            runner.weights.copy_from_host_at(offset, &staging)?;
-            offset += width;
+    pub(crate) fn load(
+        file: &mut File,
+        start: u64,
+        skip: Range<usize>,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Self> {
+        let length = usize::try_from(
+            file.len()?
+                .checked_sub(start)
+                .ok_or_else(|| anyhow!("invalid GPU weight file extent"))?,
+        )?;
+        if skip.start >= skip.end || skip.end > length || length > (14usize << 30) {
+            bail!("invalid host-only embedding extent");
         }
+        let mut runner = Self::allocate(length - skip.len(), cols, rows)?;
+        let mut staging = Vector::with_capacity(CHUNK.min(runner.weights.len()))
+            .map_err(|_| anyhow!("CUDA model upload staging allocation failed"))?;
+        let mut offset = 0;
+        for span in [0..skip.start, skip.end..length] {
+            file.seek(
+                start
+                    .checked_add(span.start as u64)
+                    .ok_or_else(|| anyhow!("CUDA weight address overflow"))?,
+            )?;
+            let mut remaining = span.len();
+            while remaining != 0 {
+                let width = CHUNK.min(remaining);
+                staging.resize(width, 0);
+                file.read_exact(&mut staging)?;
+                runner.weights.copy_from_host_at(offset, &staging)?;
+                offset += width;
+                remaining -= width;
+            }
+        }
+        runner.skipped = skip;
         Ok(runner)
     }
 
@@ -59,7 +87,9 @@ impl Projections {
         }
         Ok(Self {
             device,
+            lost: false,
             weights: CudaBuffer::alloc_on(0, length)?,
+            skipped: 0..0,
             input: CudaBuffer::alloc_on(0, cols)?,
             output: CudaBuffer::alloc_on(0, rows)?,
         })
@@ -72,54 +102,124 @@ impl Projections {
         input: &[f32],
         out: &mut [f32],
     ) -> Result<()> {
+        let job = Projection {
+            weight: at,
+            input: 0,
+            columns: input.len(),
+            rows: out.len(),
+        };
+        self.project_batch(kind, &[job], input, out)
+    }
+
+    fn resident_offset(&self, logical: usize) -> usize {
+        if logical >= self.skipped.end {
+            logical - self.skipped.len()
+        } else {
+            logical
+        }
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        if let Err(error) = self.device.sync() {
+            self.lost = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn project_batch(
+        &mut self,
+        kind: DType,
+        jobs: &[Projection],
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
         let (symbol, bytes_per_block, rows_per_group) = match kind {
             DType::Q8_0 => (CUDA_Q8, 34usize, 8u32),
             DType::Mxfp4 => (CUDA_MX, 17usize, 4u32),
             _ => bail!("unsupported CUDA projection type"),
         };
-        if input.is_empty()
-            || !input.len().is_multiple_of(32)
-            || out.is_empty()
-            || input.len() > self.input.len()
-            || out.len() > self.output.len()
-        {
-            bail!("invalid CUDA projection shape");
+        if self.lost {
+            bail!("CUDA stream previously failed to drain; restart the session");
         }
-        let end = (input.len() / 32)
-            .checked_mul(bytes_per_block)
-            .and_then(|n| n.checked_mul(out.len()))
-            .and_then(|n| at.checked_add(n))
-            .filter(|&end| end <= self.weights.len());
-        if end.is_none() {
-            bail!("CUDA projection exceeds resident weight extent");
+        if jobs.is_empty() || input.len() > self.input.len() || out.len() > self.output.len() {
+            bail!("invalid CUDA projection batch");
         }
-        let mut rows = i32::try_from(out.len())?;
-        let mut cols = i32::try_from(input.len())?;
+        let mut rows_total = 0usize;
+        for job in jobs {
+            if !job.columns.is_multiple_of(32)
+                || job.columns == 0
+                || job.rows == 0
+                || job.columns > i32::MAX as usize
+                || job.rows > i32::MAX as usize
+                || job
+                    .input
+                    .checked_add(job.columns)
+                    .is_none_or(|end| end > input.len())
+            {
+                bail!("invalid CUDA projection shape");
+            }
+            let end = (job.columns / 32)
+                .checked_mul(bytes_per_block)
+                .and_then(|n| n.checked_mul(job.rows))
+                .and_then(|n| job.weight.checked_add(n))
+                .ok_or_else(|| anyhow!("CUDA projection weight range overflow"))?;
+            if (!self.skipped.is_empty()
+                && job.weight < self.skipped.end
+                && end > self.skipped.start)
+                || self.resident_offset(end) > self.weights.len()
+            {
+                bail!("CUDA projection exceeds resident weight extent");
+            }
+            rows_total = rows_total
+                .checked_add(job.rows)
+                .ok_or_else(|| anyhow!("CUDA row overflow"))?;
+        }
+        if rows_total != out.len() {
+            bail!("CUDA projection batch output length mismatch");
+        }
         self.input.copy_from_host_at(0, input)?;
-        // SAFETY: the requested nonempty weight range, input prefix and output
-        // prefix are within exclusively held live allocations on device 0.
-        let mut weights = unsafe { self.weights.as_ptr().add(at) };
-        let mut x = self.input.as_ptr();
-        let mut y = self.output.as_mut_ptr();
-        let mut args = [
-            (&raw mut weights).cast::<c_void>(),
-            (&raw mut x).cast(),
-            (&raw mut y).cast(),
-            (&raw mut rows).cast(),
-            (&raw mut cols).cast(),
-        ];
-        // SAFETY: only the two fixed signatures above are reachable, and their
-        // tail row and block geometry is derived from validated slice lengths.
-        unsafe {
-            launch_rust_kernel(
-                symbol,
-                ((rows as u32).div_ceil(rows_per_group), 1, 1),
-                (128, 1, 1),
-                self.device.stream,
-                &mut args,
-            )?;
+        let mut row_start = 0;
+        for job in jobs {
+            // SAFETY: the complete batch was validated before enqueue. The
+            // nonempty input/weight slices fit their live allocations; outputs
+            // are disjoint contiguous slices and the kernel masks tail rows.
+            let (mut weights, mut x, mut y) = unsafe {
+                (
+                    self.weights.as_ptr().add(self.resident_offset(job.weight)),
+                    self.input.as_ptr().add(job.input),
+                    self.output.as_mut_ptr().add(row_start),
+                )
+            };
+            let mut rows = job.rows as i32;
+            let mut cols = job.columns as i32;
+            let mut args = [
+                (&raw mut weights).cast::<c_void>(),
+                (&raw mut x).cast(),
+                (&raw mut y).cast(),
+                (&raw mut rows).cast(),
+                (&raw mut cols).cast(),
+            ];
+            // SAFETY: only the two established signatures are reachable, all
+            // accesses are within the checked ranges and share one stream.
+            let launched = unsafe {
+                launch_rust_kernel(
+                    symbol,
+                    ((rows as u32).div_ceil(rows_per_group), 1, 1),
+                    (128, 1, 1),
+                    self.device.stream,
+                    &mut args,
+                )
+            };
+            if let Err(error) = launched {
+                // Prior kernels may have launched. Drain before returning or
+                // the caller could overwrite their input on a later turn.
+                self.drain()?;
+                return Err(error);
+            }
+            row_start += job.rows;
         }
-        self.device.sync()?;
+        self.drain()?;
         self.output.copy_prefix_to_host(out)?;
         if out.iter().any(|v| !v.is_finite()) {
             bail!("non-finite CUDA projection");
@@ -186,5 +286,59 @@ mod tests {
             let expected: f32 = decoded.iter().zip(x).map(|(w, v)| *w * v).sum();
             assert!((expected - found).abs() <= 1e-5);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a live CUDA device"]
+    fn validates_packed_projection_batches_on_a_live_device() {
+        let mut gpu = Projections::allocate(2 * 17, 64, 2).unwrap();
+        let mut weights = [0x22; 34];
+        weights[0] = 127; // Each decoded weight is 1.
+        weights[17] = 128; // Each decoded weight is 2.
+        gpu.weights.copy_from_host(&weights).unwrap();
+        let mut x = [1.0; 64];
+        x[32..].fill(3.0);
+        let first = Projection {
+            weight: 0,
+            input: 0,
+            columns: 32,
+            rows: 1,
+        };
+        let second = Projection {
+            weight: 17,
+            input: 32,
+            columns: 32,
+            rows: 1,
+        };
+        let mut out = [0.0; 2];
+        gpu.project_batch(DType::Mxfp4, &[first, second], &x, &mut out)
+            .unwrap();
+        assert_eq!(out, [32.0, 192.0]);
+        assert!(
+            gpu.project_batch(DType::Mxfp4, &[first], &x, &mut out)
+                .is_err()
+        );
+        let bad = Projection {
+            input: 33,
+            ..second
+        };
+        assert!(
+            gpu.project_batch(DType::Mxfp4, &[first, bad], &x, &mut out)
+                .is_err()
+        );
+        assert_eq!(out, [32.0, 192.0]);
+        gpu.skipped = 17..34;
+        let after_hole = Projection {
+            weight: 34,
+            ..second
+        };
+        gpu.project_batch(DType::Mxfp4, &[first, after_hole], &x, &mut out)
+            .unwrap();
+        assert_eq!(out, [32.0, 192.0]);
+        let overlaps = Projection { weight: 1, ..first };
+        assert!(
+            gpu.project_batch(DType::Mxfp4, &[overlaps, after_hole], &x, &mut out)
+                .is_err()
+        );
     }
 }
