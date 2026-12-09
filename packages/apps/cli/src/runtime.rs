@@ -411,10 +411,11 @@ fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
     use mrml_error::{anyhow, bail};
     use mrml_runtime::mrml_eprintln as eprintln;
 
-    const USAGE: &str = "mrml-cli gpt-oss MODEL.gguf [--chat | PROMPT] [MAX_NEW_TOKENS] [--backend cpu|cuda|hybrid]";
+    const USAGE: &str = "mrml-cli gpt-oss MODEL.gguf [--chat | PROMPT] [MAX_NEW_TOKENS] [--backend cpu|cuda|cuda-int8-head|hybrid]";
     if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
         println!("Usage: {}", USAGE);
         println!("Omit PROMPT for a local conversation. Use /help for chat commands.");
+        println!("cuda-int8-head is an experimental 20B mode and may change output.");
         return Ok(());
     }
     let (positional, backend) = match args {
@@ -422,8 +423,9 @@ fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
             let backend = match value.as_str() {
                 "cpu" => GptOssBackend::Cpu,
                 "cuda" => GptOssBackend::Cuda,
+                "cuda-int8-head" => GptOssBackend::CudaInt8Head,
                 "hybrid" => GptOssBackend::Hybrid,
-                _ => bail!("GPT-OSS backend must be cpu, cuda, or hybrid"),
+                _ => bail!("GPT-OSS backend must be cpu, cuda, cuda-int8-head, or hybrid"),
             };
             (prefix, backend)
         }

@@ -73,6 +73,8 @@ struct Kv {
 pub enum Backend {
     Cpu,
     Cuda,
+    /// Hosted 20B CUDA with approximate INT8 activations at the vocabulary head.
+    CudaInt8Head,
     Hybrid,
 }
 
@@ -81,6 +83,7 @@ impl Backend {
         match self {
             Self::Cpu => "mrml-cpu",
             Self::Cuda => "mrml-cuda",
+            Self::CudaInt8Head => "mrml-cuda-int8-head",
             Self::Hybrid => "mrml-hybrid",
         }
     }
@@ -218,7 +221,7 @@ impl GptOssEngine {
     fn prepare_backend(&mut self, backend: Backend) -> Result<()> {
         match backend {
             Backend::Cpu => Ok(()),
-            Backend::Cuda => {
+            Backend::Cuda | Backend::CudaInt8Head => {
                 #[cfg(feature = "cuda")]
                 {
                     if self.size != ModelSize::Small {
@@ -250,7 +253,7 @@ impl GptOssEngine {
                     self.projections
                         .as_mut()
                         .expect("CUDA selected")
-                        .load_graph20(&extents, &rotations)?;
+                        .load_graph20(&extents, &rotations, backend == Backend::CudaInt8Head)?;
                     Ok(())
                 }
                 #[cfg(not(feature = "cuda"))]

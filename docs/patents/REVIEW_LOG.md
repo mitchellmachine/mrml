@@ -1,5 +1,31 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS 20B INT8 vocabulary projection
+
+- **Result:** **TRIGGERED**; narrow design-around screen, not a Canadian
+  freedom-to-operate determination. No Canadian family status is asserted
+  from a foreign filing or a search miss.
+- **Scope:** opt-in only. Derive one symmetric scale over the complete
+  2,880-element final activation, pack signed bytes, and use NVIDIA's
+  [documented scalar byte-dot instruction](https://docs.nvidia.com/cuda/parallel-thread-execution/#integer-arithmetic-instructions-dp4a)
+  to evaluate already-stored Q8_0 vocabulary weights. The input scale is
+  applied once per logit; do not add weight calibration, change encoded
+  weight scales, or quantize the attention, KV cache, or experts.
+- **Design-around:** [WO2025250327A1](https://patents.google.com/patent/WO2025250327A1/en#claims)
+  claims scaling a subset via a per-tile scale; this design explicitly
+  measures the entire activation and never generates subvector scales.
+  [US12412082B2](https://patents.google.com/patent/US12412082B2/en#claims)
+  describes partitioning a tensor into vectors and deriving hierarchical
+  factors; the activation is not partitioned for scaling and its lone
+  factor is not hierarchical.
+  [US20260023817A1](https://patents.google.com/patent/US20260023817A1/en#claims)
+  specifies decoding paired 4-bit floating operands and shifting partial
+  products; this path uses signed bytes and has no 4-bit operands.
+  [WO2026039678A1](https://patents.google.com/patent/WO2026039678A1/en#claims)
+  decodes extended block-scale encodings; no new encoding is introduced.
+  Block-specific activation scales and INT8 MXFP4 expert dots are outside
+  this screen and must be reviewed separately before implementation.
+
 ## 2026-12-09 - Hosted GPT-OSS 20B resident CUDA graph
 
 - **Result:** **TRIGGERED**, narrow technical screen for device placement
