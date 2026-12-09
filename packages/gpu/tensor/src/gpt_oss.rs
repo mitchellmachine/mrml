@@ -1,5 +1,5 @@
-//! Hosted CPU evaluator for the pinned GPT-OSS 20B GGUF geometry.
-//! Reads ordinary weights and selected expert extents; no device or tool access.
+//! Hosted evaluator for the pinned GPT-OSS 20B GGUF geometry.
+//! CPU by default, with explicit CUDA projection offload and no tool access.
 use crate::{
     DType, GgufFile, GgufValue,
     error::{Result, anyhow, bail},
@@ -38,7 +38,26 @@ struct Kv {
     values: Vector<f32>,
 }
 
-pub struct GptOssCpu {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Backend {
+    Cpu,
+    Cuda,
+}
+
+impl Backend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "mrml-cpu",
+            Self::Cuda => "mrml-cuda",
+        }
+    }
+}
+
+pub type GptOssCpu = GptOssEngine;
+
+pub struct GptOssEngine {
+    #[cfg(feature = "cuda")]
+    projections: Option<crate::cuda::gpt_oss::Projections>,
     gguf: GgufFile,
     file: File,
     bytes: Vector<u8>,
@@ -47,7 +66,7 @@ pub struct GptOssCpu {
     broken: bool,
 }
 
-impl GptOssCpu {
+impl GptOssEngine {
     pub fn open(path: &str) -> Result<Self> {
         let mut file = File::open(path)?;
         let len = file.len()?;
@@ -103,6 +122,8 @@ impl GptOssCpu {
             })
             .collect();
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            projections: None,
             gguf,
             file,
             bytes: Vector::new(),
@@ -110,6 +131,51 @@ impl GptOssCpu {
             position: 0,
             broken: false,
         })
+    }
+
+    fn prepare_backend(&mut self, backend: Backend) -> Result<()> {
+        match backend {
+            Backend::Cpu => Ok(()),
+            Backend::Cuda => {
+                #[cfg(feature = "cuda")]
+                {
+                    self.projections = Some(crate::cuda::gpt_oss::Projections::load(
+                        &mut self.file,
+                        self.gguf.data_offset,
+                        QW.max(DIM),
+                        VOCAB,
+                    )?);
+                    Ok(())
+                }
+                #[cfg(not(feature = "cuda"))]
+                bail!("this MRML build does not have CUDA support");
+            }
+        }
+    }
+
+    fn extent(
+        &self,
+        name: &str,
+        kind: DType,
+        shape: &[usize],
+        at: usize,
+        count: usize,
+    ) -> Result<u64> {
+        let t = self
+            .gguf
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("missing tensor {name}"))?;
+        if t.dtype != kind || t.shape.n_dims != shape.len() || &t.shape.dims[..shape.len()] != shape
+        {
+            bail!("unsupported type or shape for GPT-OSS tensor {name}");
+        }
+        at.checked_add(count)
+            .filter(|&n| n <= t.size_bytes)
+            .ok_or_else(|| anyhow!("tensor slice outside extent: {name}"))?;
+        t.offset
+            .checked_add(at as u64)
+            .ok_or_else(|| anyhow!("tensor address overflow: {name}"))
     }
 
     fn read<'a>(
@@ -120,26 +186,12 @@ impl GptOssCpu {
         at: usize,
         count: usize,
     ) -> Result<&'a [u8]> {
-        let t = self
-            .gguf
-            .tensors
-            .get(name)
-            .ok_or_else(|| anyhow!("missing tensor {name}"))?;
-        if t.dtype != kind || t.shape.n_dims != shape.len() || &t.shape.dims[..shape.len()] != shape
-        {
-            bail!("unsupported type or shape for GPT-OSS tensor {name}");
-        }
-        let end = at
-            .checked_add(count)
-            .filter(|n| *n <= t.size_bytes)
-            .ok_or_else(|| anyhow!("tensor slice outside extent: {name}"))?;
+        let offset = self.extent(name, kind, shape, at, count)?;
         let start = self
             .gguf
             .data_offset
-            .checked_add(t.offset)
-            .and_then(|base| base.checked_add(at as u64))
+            .checked_add(offset)
             .ok_or_else(|| anyhow!("tensor address overflow: {name}"))?;
-        let _ = end;
         self.bytes.resize(count, 0);
         self.file.seek(start)?;
         self.file.read_exact(&mut self.bytes)?;
@@ -190,7 +242,23 @@ impl GptOssCpu {
         };
         let stride = xs.len() / kind.block_size() * kind.type_size();
         let len = stride * width;
-        let data = self.read(name, kind, shape, expert.unwrap_or(0) * len, len)?;
+        let relative = expert.unwrap_or(0) * len;
+        #[cfg(feature = "cuda")]
+        if self.projections.is_some() && matches!(kind, DType::Mxfp4 | DType::Q8_0) {
+            let offset = usize::try_from(self.extent(name, kind, shape, relative, len)?)?;
+            let mut result = filled(width, 0.0)?;
+            self.projections.as_mut().expect("CUDA selected").project(
+                kind,
+                offset,
+                xs,
+                &mut result,
+            )?;
+            for (value, b) in result.iter_mut().zip(bias) {
+                *value = finite(*value + b)?;
+            }
+            return Ok(result);
+        }
+        let data = self.read(name, kind, shape, relative, len)?;
         let results = parallel::map(width, 256, |row| {
             let w = &data[row * stride..(row + 1) * stride];
             let dot = match kind {
@@ -461,6 +529,16 @@ pub struct TextRun {
 
 /// A one-shot CPU run. This entry point has no tool hooks or remote fallback.
 pub fn run_text(path: &str, prompt: &str, max_new: usize) -> Result<TextRun> {
+    run_text_with_backend(path, prompt, max_new, Backend::Cpu)
+}
+
+/// Runs the explicit backend; CUDA errors are returned, never rerouted to CPU.
+pub fn run_text_with_backend(
+    path: &str,
+    prompt: &str,
+    max_new: usize,
+    backend: Backend,
+) -> Result<TextRun> {
     use crate::gpt_oss_harmony::{Harmony, visible_text};
     if !(1..=128).contains(&max_new) {
         bail!("GPT-OSS output budget must be 1–128 tokens");
@@ -473,8 +551,9 @@ pub fn run_text(path: &str, prompt: &str, max_new: usize) -> Result<TextRun> {
     let harmony = Harmony::open(&metadata)?;
     let ids = harmony.prompt(prompt)?;
     if ids.len() + max_new > MAX_POSITIONS {
-        bail!("GPT-OSS prompt and output exceed the 256-token CPU context budget");
+        bail!("GPT-OSS prompt and output exceed the 256-token context budget");
     }
+    engine.prepare_backend(backend)?;
     let load_seconds = load.elapsed().as_secs_f64();
     let start = Instant::now();
     let mut next = engine.next_from(&ids)?;

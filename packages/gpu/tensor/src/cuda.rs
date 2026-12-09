@@ -66,6 +66,7 @@ const EMBEDDED_KERNEL_NAMES: [&str; 28] = [
 ];
 
 pub mod graphics_matvec;
+pub(crate) mod gpt_oss;
 
 /// Exact PTX bytes compiled into this runtime. Callers may hash these bytes for
 /// signed-bundle admission but cannot replace the module through this API.

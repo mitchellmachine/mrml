@@ -39,4 +39,7 @@ pub fn clear_cuda_allocation_pool() {
 }
 
 #[cfg(feature = "runtime")]
-pub use mrml_model::mrml_tensor::gpt_oss::run_text as run_gpt_oss_text;
+pub use mrml_model::mrml_tensor::gpt_oss::{
+    Backend as GptOssBackend, run_text as run_gpt_oss_text,
+    run_text_with_backend as run_gpt_oss_text_with_backend,
+};
