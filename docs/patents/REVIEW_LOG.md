@@ -1,5 +1,37 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS 20B CPU inference preview
+
+- **Result:** **TRIGGERED**, scoped technical screen; no opinion on freedom to operate.
+- **Scope:** load already-quantized MXFP4 weights, decode one published E8M0
+  scale plus 32 E2M1 weights per block, and evaluate fixed, pretrained GPT-OSS
+  20B weights one token at a time. A fixed-size KV cache and the model's own
+  learned top-four router are used; there is no training or model conversion.
+- **Reference:** [OCP MX v1.0, §§ 5.3.3 and 5.4.1](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf/)
+  describes the interchange layout. The limited published claims below were
+  examined for a missing technical element, not for Canadian status or a
+  license grant.
+- **Scope exclusions/design-around:** [WO2019217107A1, claims 1 and 8](https://patents.google.com/patent/WO2019217107A1/en)
+  select shared exponents and create multi-tiered block numbers. This reader
+  never selects exponents or forms a new block representation. It uses
+  ordinary binary32 arithmetic. [US20250292350A1, claim 1](https://patents.google.com/patent/US20250292350A1/en)
+  requires merged sparsity/scale metadata and a sparse matrix accelerator.
+  This build has neither.
+- [US20250356164A1, claim 1](https://patents.google.com/patent/US20250356164A1/en)
+  uses separate hot buffers based on expert frequency; this reads a bounded
+  ordinary file extent, without tracking frequency or staging hot experts.
+  [US20260203643A1, claim 1](https://patents.google.com/patent/US20260203643A1/en)
+  and [WO2026029855A1](https://patents.google.com/patent/WO2026029855A1/en)
+  cover mechanisms involving model transformation/fine-tuning and training
+  with a routing prior, respectively. The preview does not change the supplied
+  router or train the model.
+- Attention and rotary positioning are separate, ordinary CPU operations; no
+  fused matrix epilogue, specialized accelerator, retained prompt tokens as
+  sinks, or history-based router. The per-head sink is one supplied scalar
+  with no value vector. Re-screen before specialized accelerator/fusion,
+  quantization, trained routing, or expert caching. No Canadian status is
+  inferred from a foreign publication, and this record is not patent clearance.
+
 ## 2026-09-04 — Scope-bound local Git credential agent
 
 - **Scope:** a purpose-limited Unix credential daemon using peer credentials,
