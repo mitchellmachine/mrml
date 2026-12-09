@@ -1,5 +1,23 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS grouped CPU expert projections
+
+- **Result:** **TRIGGERED**, narrow technical screen for the input schedule.
+- **Scope:** reuse one fixed-format weight read for the existing selections
+  in a bounded prompt chunk. Preserve each token's own top-four result and
+  contribution order. Compute ordinary binary32 products and keep the static
+  CPU/GPU assignment. Decode has two barriers over fixed scratch reads for
+  the already-selected experts. No expert cache, activation mixing, expert
+  migration, activation quantization, or external inference code.
+- **Scope exclusions:** [EP4609318A1 claim 1](https://patents.google.com/patent/EP4609318A1/en)
+  combines input tokens to form soft-routing slots. Here a slot identifies an
+  unchanged token and former route index; it never combines activations.
+  [US20250356164A1 claim 1](https://patents.google.com/patent/US20250356164A1/en)
+  calls for frequency-based hot expert buffers, unlike synchronous extent
+  reads into temporary scratch. The static hybrid preview exclusions still
+  apply. This is not a clearance determination.
+
+
 ## 2026-12-09 - Hosted GPT-OSS 120B static hybrid placement
 
 - **Result:** **TRIGGERED**, narrow claim-element screen for the preview.

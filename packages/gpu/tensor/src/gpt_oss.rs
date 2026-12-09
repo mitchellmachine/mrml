@@ -20,6 +20,26 @@ const KVW: usize = KV_HEADS * HEAD;
 const VOCAB: usize = 201088;
 const EXPERTS: usize = 32;
 const TOP: usize = 4;
+const PREFILL_CHUNK: usize = 32;
+const MAX_EXPERTS: usize = 128;
+
+struct TokenExperts {
+    input: Vector<f32>,
+    ids: [usize; TOP],
+    weights: [f32; TOP],
+}
+
+/// Transpose already-chosen inputs, not router scores. The second index keeps
+/// the original position in each token's floating-point residual sum.
+fn expert_slots(ids: impl Iterator<Item = [usize; TOP]>) -> [Vector<(usize, usize)>; MAX_EXPERTS] {
+    let mut jobs = core::array::from_fn(|_| Vector::new());
+    for (token, selected) in ids.enumerate() {
+        for (slot, expert) in selected.into_iter().enumerate() {
+            jobs[expert].push((token, slot));
+        }
+    }
+    jobs
+}
 
 fn filled<T: Clone>(len: usize, value: T) -> Result<Vector<T>> {
     let mut out = Vector::with_capacity(len).map_err(|_| anyhow!("allocation failed"))?;
@@ -109,6 +129,7 @@ pub struct GptOssEngine {
     gguf: GgufFile,
     file: File,
     bytes: Vector<u8>,
+    cpu_expert_arena: Vector<u8>,
     cache: Vector<Kv>,
     position: usize,
     broken: bool,
@@ -187,6 +208,7 @@ impl GptOssEngine {
             gguf,
             file,
             bytes: Vector::new(),
+            cpu_expert_arena: Vector::new(),
             cache,
             position: 0,
             broken: false,
@@ -631,11 +653,7 @@ impl GptOssEngine {
         self.layer_batch(layer, DType::Mxfp4, DIM, &down, &activated)
     }
 
-    fn push_token(&mut self, id: u32, want_logits: bool) -> Result<Option<Vector<f32>>> {
-        if self.broken || self.position >= MAX_POSITIONS || id as usize >= VOCAB {
-            bail!("GPT-OSS token or context budget refused");
-        }
-        self.broken = true; // A failed token may have partially consumed the KV state.
+    fn embedding(&mut self, id: u32) -> Result<Vector<f32>> {
         let weight = self.read(
             "token_embd.weight",
             DType::Q8_0,
@@ -645,72 +663,327 @@ impl GptOssEngine {
         )?;
         let mut hidden = filled(DIM, 0.0)?;
         quant::dequantize_q8_0(weight, &mut hidden);
-        let rotation = rotary_pairs(self.position);
-        for l in 0..self.size.layers() {
-            let input = self.norm(&format!("blk.{l}.attn_norm.weight"), &hidden)?;
-            let (mut q, mut k, v) = self.query_key_value(l, &input)?;
-            rotate(&mut q, &rotation);
-            rotate(&mut k, &rotation);
-            let sinks = self.bias(&format!("blk.{l}.attn_sinks.weight"), QUERY_HEADS, None)?;
-            let cache = &mut self.cache[l];
-            cache
-                .keys
-                .try_extend_from_slice(&k)
-                .map_err(|_| anyhow!("GPT-OSS KV allocation failed"))?;
-            cache
-                .values
-                .try_extend_from_slice(&v)
-                .map_err(|_| anyhow!("GPT-OSS KV allocation failed"))?;
-            let first = if l % 2 == 0 {
-                (self.position + 1).saturating_sub(128)
-            } else {
-                0
-            };
-            let state = attention(&q, cache, &sinks, first, self.position)?;
-            let projection = self.layer_matrix(l, "attn_output", &state, DIM, None)?;
-            for (x, delta) in hidden.iter_mut().zip(projection) {
-                *x = finite(*x + delta)?;
-            }
+        Ok(hidden)
+    }
 
-            let input = self.norm(&format!("blk.{l}.post_attention_norm.weight"), &hidden)?;
-            let router = self.layer_matrix(l, "ffn_gate_inp", &input, self.size.experts(), None)?;
-            let selected = route(&router);
-            let best = router[selected[0]];
-            let total: f32 = selected
-                .iter()
-                .map(|&i| mrml_math::exp(router[i] - best))
-                .sum();
+    fn attention_step(
+        &mut self,
+        layer: usize,
+        position: usize,
+        rotation: &[(f32, f32); HEAD / 2],
+        hidden: &mut [f32],
+    ) -> Result<()> {
+        let input = self.norm(&format!("blk.{layer}.attn_norm.weight"), hidden)?;
+        let (mut q, mut k, v) = self.query_key_value(layer, &input)?;
+        rotate(&mut q, rotation);
+        rotate(&mut k, rotation);
+        let sinks = self.bias(&format!("blk.{layer}.attn_sinks.weight"), QUERY_HEADS, None)?;
+        let cache = &mut self.cache[layer];
+        cache
+            .keys
+            .try_extend_from_slice(&k)
+            .map_err(|_| anyhow!("GPT-OSS KV allocation failed"))?;
+        cache
+            .values
+            .try_extend_from_slice(&v)
+            .map_err(|_| anyhow!("GPT-OSS KV allocation failed"))?;
+        let first = if layer % 2 == 0 {
+            (position + 1).saturating_sub(128)
+        } else {
+            0
+        };
+        let state = attention(&q, cache, &sinks, first, position)?;
+        let projection = self.layer_matrix(layer, "attn_output", &state, DIM, None)?;
+        for (x, delta) in hidden.iter_mut().zip(projection) {
+            *x = finite(*x + delta)?;
+        }
+        Ok(())
+    }
+
+    fn token_experts(&mut self, layer: usize, hidden: &[f32]) -> Result<TokenExperts> {
+        let input = self.norm(&format!("blk.{layer}.post_attention_norm.weight"), hidden)?;
+        let router = self.layer_matrix(layer, "ffn_gate_inp", &input, self.size.experts(), None)?;
+        let ids = route(&router);
+        let best = router[ids[0]];
+        let scales = ids.map(|i| mrml_math::exp(router[i] - best));
+        let total: f32 = scales.iter().copied().sum();
+        let weights = scales.map(|x| x / total);
+        Ok(TokenExperts {
+            input,
+            ids,
+            weights,
+        })
+    }
+
+    fn add_expert(hidden: &mut [f32], result: &[f32], share: f32) -> Result<()> {
+        for (x, &y) in hidden.iter_mut().zip(result) {
+            *x = finite(*x + y * share)?;
+        }
+        Ok(())
+    }
+
+    fn push_token(&mut self, id: u32, want_logits: bool) -> Result<Option<Vector<f32>>> {
+        if self.broken || self.position >= MAX_POSITIONS || id as usize >= VOCAB {
+            bail!("GPT-OSS token or context budget refused");
+        }
+        self.broken = true; // A failed token may have partially consumed the KV state.
+        let mut hidden = self.embedding(id)?;
+        let rotation = rotary_pairs(self.position);
+        for layer in 0..self.size.layers() {
+            self.attention_step(layer, self.position, &rotation, &mut hidden)?;
+            let TokenExperts {
+                input,
+                ids,
+                weights,
+            } = self.token_experts(layer, &hidden)?;
             #[cfg(feature = "cuda")]
-            if l < self.gpu_expert_layers {
-                let down = self.cuda_experts(l, &input, selected)?;
-                for (expert, values) in selected.into_iter().zip(down.chunks_exact(DIM)) {
-                    let share = mrml_math::exp(router[expert] - best) / total;
-                    for (x, y) in hidden.iter_mut().zip(values) {
-                        *x = finite(*x + y * share)?;
-                    }
+            if layer < self.gpu_expert_layers {
+                let down = self.cuda_experts(layer, &input, ids)?;
+                for (share, row) in weights.into_iter().zip(down.chunks_exact(DIM)) {
+                    Self::add_expert(&mut hidden, row, share)?;
                 }
                 continue;
             }
-            for expert in selected {
-                let mut gate = self.layer_matrix(l, "ffn_gate_exps", &input, DIM, Some(expert))?;
-                let up = self.layer_matrix(l, "ffn_up_exps", &input, DIM, Some(expert))?;
+            if self.size == ModelSize::Large {
+                let down = self.cpu_expert_waves(layer, &input, ids)?;
+                for (share, row) in weights.into_iter().zip(down.chunks_exact(DIM)) {
+                    Self::add_expert(&mut hidden, row, share)?;
+                }
+                continue;
+            }
+            for (expert, share) in ids.into_iter().zip(weights) {
+                let mut gate =
+                    self.layer_matrix(layer, "ffn_gate_exps", &input, DIM, Some(expert))?;
+                let up = self.layer_matrix(layer, "ffn_up_exps", &input, DIM, Some(expert))?;
                 for (a, b) in gate.iter_mut().zip(up) {
                     *a = activation(*a, b);
                 }
-                let down = self.layer_matrix(l, "ffn_down_exps", &gate, DIM, Some(expert))?;
-                let share = mrml_math::exp(router[expert] - best) / total;
-                for (x, y) in hidden.iter_mut().zip(down) {
-                    *x = finite(*x + y * share)?;
-                }
+                let down = self.layer_matrix(layer, "ffn_down_exps", &gate, DIM, Some(expert))?;
+                Self::add_expert(&mut hidden, &down, share)?;
             }
         }
         let result = if want_logits {
-            let z = self.norm("output_norm.weight", &hidden)?;
-            Some(self.matrix("output.weight", &z, VOCAB, None, &[])?)
+            Some(self.output_logits(&hidden)?)
         } else {
             None
         };
         self.position += 1;
+        self.broken = false;
+        Ok(result)
+    }
+
+    fn output_logits(&mut self, hidden: &[f32]) -> Result<Vector<f32>> {
+        let z = self.norm("output_norm.weight", hidden)?;
+        self.matrix("output.weight", &z, VOCAB, None, &[])
+    }
+
+    fn cpu_project_wave(
+        &mut self,
+        layer: usize,
+        jobs: &[(&str, usize, &[f32])],
+    ) -> Result<Vector<f32>> {
+        const STRIDE: usize = DIM / 32 * 17;
+        const MATRIX: usize = STRIDE * DIM;
+        if !(1..=2 * TOP).contains(&jobs.len()) || jobs.iter().any(|job| job.2.len() != DIM) {
+            bail!("invalid GPT-OSS projection wave");
+        }
+        let mut arena = core::mem::take(&mut self.cpu_expert_arena);
+        let needed = jobs.len() * MATRIX;
+        arena
+            .try_reserve_exact(needed.saturating_sub(arena.len()))
+            .map_err(|_| anyhow!("GPT-OSS projection wave allocation failed"))?;
+        if arena.len() < needed {
+            arena.resize(needed, 0);
+        }
+        let mut biases = Vector::new();
+        for ((stem, expert, _), bytes) in jobs.iter().zip(arena[..needed].chunks_exact_mut(MATRIX)) {
+            let prefix = format!("blk.{layer}.{stem}");
+            let bias = self.bias(&format!("{prefix}.bias"), DIM, Some(*expert))?;
+            biases
+                .try_extend_from_slice(&bias)
+                .map_err(|_| anyhow!("GPT-OSS projection wave bias allocation failed"))?;
+            let name = format!("{prefix}.weight");
+            let relative = self.extent(
+                &name,
+                DType::Mxfp4,
+                &[DIM, DIM, self.size.experts()],
+                *expert * MATRIX,
+                MATRIX,
+            )?;
+            let absolute = self
+                .gguf
+                .data_offset
+                .checked_add(relative)
+                .ok_or_else(|| anyhow!("tensor address overflow: {name}"))?;
+            self.file.seek(absolute)?;
+            self.file.read_exact(bytes)?;
+        }
+        // Two barriers per CPU MoE layer: one for all gate/up work and
+        // one for the down projections. The arena is reused, not a cache:
+        // every byte used by the next wave is replaced by a checked read.
+        let result = parallel::map(jobs.len() * DIM, 256, |i| {
+            let job = i / DIM;
+            let bytes = &arena[i * STRIDE..(i + 1) * STRIDE];
+            mxfp4::dot_row_fast(bytes, jobs[job].2).unwrap_or(f32::NAN) + biases[i]
+        });
+        self.cpu_expert_arena = arena;
+        if result.iter().any(|v| !v.is_finite()) {
+            bail!("non-finite GPT-OSS expert projection wave");
+        }
+        Ok(result)
+    }
+
+    fn cpu_expert_waves(
+        &mut self,
+        layer: usize,
+        input: &[f32],
+        ids: [usize; TOP],
+    ) -> Result<Vector<f32>> {
+        let first: [(&str, usize, &[f32]); 2 * TOP] = core::array::from_fn(|i| {
+            (
+                if i % 2 == 0 {
+                    "ffn_gate_exps"
+                } else {
+                    "ffn_up_exps"
+                },
+                ids[i / 2],
+                input,
+            )
+        });
+        let projected = self.cpu_project_wave(layer, &first)?;
+        let activated: Vector<f32> = projected
+            .chunks_exact(2 * DIM)
+            .flat_map(|pair| {
+                let (gate, up) = pair.split_at(DIM);
+                gate.iter().zip(up).map(|(&a, &b)| activation(a, b))
+            })
+            .collect();
+        let second: [(&str, usize, &[f32]); TOP] =
+            core::array::from_fn(|i| ("ffn_down_exps", ids[i], &activated[i * DIM..(i + 1) * DIM]));
+        self.cpu_project_wave(layer, &second)
+    }
+
+    fn cpu_expert_rows(
+        &mut self,
+        layer: usize,
+        stem: &str,
+        expert: usize,
+        inputs: &[&[f32]],
+    ) -> Result<Vector<f32>> {
+        let prefix = format!("blk.{layer}.{stem}");
+        let bias = self.bias(&format!("{prefix}.bias"), DIM, Some(expert))?;
+        let stride = DIM / 32 * 17;
+        let length = stride * DIM;
+        let bytes = self.read(
+            &format!("{prefix}.weight"),
+            DType::Mxfp4,
+            &[DIM, DIM, self.size.experts()],
+            expert * length,
+            length,
+        )?;
+        let n = inputs.len();
+        if n == 0 || n > PREFILL_CHUNK || inputs.iter().any(|x| x.len() != DIM) {
+            bail!("invalid GPT-OSS expert input group");
+        }
+        // Consecutive jobs use the same packed row with different inputs.
+        // The checked file extent and FP32 operation are unchanged.
+        let values = parallel::map(n * DIM, 256, |i| {
+            let row = i / n;
+            let data = &bytes[row * stride..(row + 1) * stride];
+            mxfp4::dot_row_fast(data, inputs[i % n]).unwrap_or(f32::NAN) + bias[row]
+        });
+        if values.iter().any(|v| !v.is_finite()) {
+            bail!("non-finite GPT-OSS grouped expert projection");
+        }
+        Ok(values)
+    }
+
+    fn prefill_cpu_experts(
+        &mut self,
+        layer: usize,
+        plans: &[TokenExperts],
+        hidden: &mut [Vector<f32>],
+    ) -> Result<()> {
+        let jobs = expert_slots(plans.iter().map(|plan| plan.ids));
+        let mut outputs = filled(plans.len(), [None, None, None, None])?;
+        for (expert, selected) in jobs.iter().enumerate() {
+            if selected.is_empty() {
+                continue;
+            }
+            let inputs: Vector<&[f32]> = selected
+                .iter()
+                .map(|&(token, _)| &plans[token].input[..])
+                .collect();
+            let gate = self.cpu_expert_rows(layer, "ffn_gate_exps", expert, &inputs)?;
+            let up = self.cpu_expert_rows(layer, "ffn_up_exps", expert, &inputs)?;
+            let n = selected.len();
+            let activated: Vector<Vector<f32>> = (0..n)
+                .map(|col| {
+                    (0..DIM)
+                        .map(|row| {
+                            let i = row * n + col;
+                            activation(gate[i], up[i])
+                        })
+                        .collect()
+                })
+                .collect();
+            let inputs: Vector<&[f32]> = activated.iter().map(|x| &x[..]).collect();
+            let down = self.cpu_expert_rows(layer, "ffn_down_exps", expert, &inputs)?;
+            for (col, &(token, slot)) in selected.iter().enumerate() {
+                outputs[token][slot] = Some((0..DIM).map(|row| down[row * n + col]).collect());
+            }
+        }
+        for ((state, plan), rows) in hidden.iter_mut().zip(plans).zip(outputs) {
+            for (row, share) in rows.into_iter().zip(plan.weights) {
+                let row: Vector<f32> =
+                    row.ok_or_else(|| anyhow!("missing GPT-OSS expert output"))?;
+                Self::add_expert(state, &row, share)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_prompt_chunk(&mut self, ids: &[u32], want_logits: bool) -> Result<Option<Vector<f32>>> {
+        if self.broken
+            || !(2..=PREFILL_CHUNK).contains(&ids.len())
+            || ids.len() > MAX_POSITIONS - self.position
+            || ids.iter().any(|&id| id as usize >= VOCAB)
+        {
+            bail!("GPT-OSS prompt chunk or context budget refused");
+        }
+        self.broken = true;
+        let start = self.position;
+        let mut hidden = ids
+            .iter()
+            .map(|&id| self.embedding(id))
+            .collect::<Result<Vector<_>>>()?;
+        let rotations: Vector<_> = (start..start + ids.len()).map(rotary_pairs).collect();
+        for layer in 0..self.size.layers() {
+            let mut plans = Vector::new();
+            for (index, (state, rotation)) in hidden.iter_mut().zip(&rotations).enumerate() {
+                // Each layer appends positions in order. No token can see a
+                // later token or a partially evaluated prefix from another layer.
+                self.attention_step(layer, start + index, rotation, state)?;
+                plans.push(self.token_experts(layer, state)?);
+            }
+            #[cfg(feature = "cuda")]
+            if layer < self.gpu_expert_layers {
+                for (state, plan) in hidden.iter_mut().zip(plans) {
+                    let down = self.cuda_experts(layer, &plan.input, plan.ids)?;
+                    for (share, row) in plan.weights.into_iter().zip(down.chunks_exact(DIM)) {
+                        Self::add_expert(state, row, share)?;
+                    }
+                }
+                continue;
+            }
+            self.prefill_cpu_experts(layer, &plans, &mut hidden)?;
+        }
+        let result = if want_logits {
+            Some(self.output_logits(&hidden[ids.len() - 1])?)
+        } else {
+            None
+        };
+        self.position += ids.len();
         self.broken = false;
         Ok(result)
     }
@@ -736,8 +1009,19 @@ impl GptOssEngine {
         if input.is_empty() || input.len() > MAX_POSITIONS - self.position {
             bail!("empty or oversized GPT-OSS input");
         }
-        for (index, &id) in input.iter().enumerate() {
-            if let Some(logits) = self.push_token(id, index + 1 == input.len())? {
+        let step = if self.size == ModelSize::Large {
+            PREFILL_CHUNK
+        } else {
+            1
+        };
+        for (index, chunk) in input.chunks(step).enumerate() {
+            let last = index + 1 == input.len().div_ceil(step);
+            let result = if chunk.len() == 1 {
+                self.push_token(chunk[0], last)?
+            } else {
+                self.push_prompt_chunk(chunk, last)?
+            };
+            if let Some(logits) = result {
                 let picked = logits
                     .iter()
                     .copied()
@@ -872,6 +1156,16 @@ mod tests {
         scores[127] = 3.0;
         scores[64] = 3.0;
         assert_eq!(route(&scores), [64, 127, 0, 1]);
+    }
+
+    #[test]
+    fn grouping_preserves_original_router_slots_and_excludes_unselected_experts() {
+        let grouped = expert_slots([[7, 11, 127, 2], [11, 3, 2, 127]].into_iter());
+        assert_eq!(&grouped[11][..], &[(0, 1), (1, 0)]);
+        assert_eq!(&grouped[2][..], &[(0, 3), (1, 2)]);
+        assert_eq!(&grouped[127][..], &[(0, 2), (1, 3)]);
+        assert!(grouped[0].is_empty());
+        assert_eq!(grouped.iter().map(|v| v.len()).sum::<usize>(), 8);
     }
 
     #[test]

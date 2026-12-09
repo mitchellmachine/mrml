@@ -112,6 +112,41 @@ requested counting format. This measures throughput, not answer quality
 or parity with another inference engine. The interactive build answered
 the separate arithmetic smoke test correctly.
 
+### Grouped prompt processing
+
+For 120B, MRML processes up to 32 prompt tokens per chunk, completing
+one layer at a time. Attention still appends positions in causal order.
+Each CPU-owned expert gets one read of its existing packed matrices per
+chunk, shared only by the tokens that already selected it. Outputs go
+back to those tokens in their original route order. The weights, router,
+per-token math, and static CPU/GPU placement are unchanged.
+
+This is a first-party implementation of grouped expert projections,
+an optimization family also used by [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md).
+No external code is linked or vendored.
+
+
+In single-token decoding, the four selected CPU experts run in two
+projection waves: gate/up together, then down together. The checked
+reads overwrite the same scratch buffer (under 34 MiB). This avoids
+starting and joining a separate set of worker jobs for each matrix.
+
+On the same RTX 5070 Ti/Core i9-13900KF machine and 120B GGUF, six of 36
+expert layers stayed on the GPU. Each 24-token run used the same
+56-token framed prompt; the OS file cache was not flushed.
+
+| Measure | Per-token baseline | Grouped prompt only | Grouped prompt and decode waves |
+| --- | ---: | ---: | ---: |
+| Prefill to first token, excluding load | 30.20 s | 11.70 s | 11.94 s |
+| Decode, tokens after the first | 1.81 tokens/s | 1.87 tokens/s | 2.57 tokens/s |
+| End-to-end, including load | 45.84 s | 26.92 s | 23.83 s |
+
+Separate repeats with a one-token cap measured 29.82 s before grouping
+and 11.86 s after. Text matched across the benchmarks; the counting
+answer still did not follow the requested format. No comparison with
+llama.cpp performance is implied.
+
+
 ### Limits
 
 Only the validated 20B and 120B model layouts are supported. For 120B use
