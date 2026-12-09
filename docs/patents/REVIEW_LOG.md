@@ -1,5 +1,18 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS chat transfer batching
+
+- **Result:** **NOT_TRIGGERED**.
+- **Scope:** run the same existing CUDA projections in batches of
+  independent calls on one stream, consolidate transfers, keep small
+  CPU-read weights ready, and omit the host-only embedding extent from
+  the GPU allocation. Preserve only the unchanged system prefix on reset
+  or when the oldest turns are dropped.
+- **Reason:** ordinary buffering, disjoint output ranges, and cached
+  evaluation of identical tokens at identical positions. This does not
+  add an inference kernel, fused arithmetic, workload-based expert caching,
+  new weight encoding, or new hardware instructions.
+
 ## 2026-12-09 - Hosted GPT-OSS interactive chat
 
 - **Result:** **NOT_TRIGGERED**.

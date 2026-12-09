@@ -35,6 +35,15 @@ fn finite(x: f32) -> Result<f32> {
     }
 }
 
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+struct LayerProjection {
+    name: &'static str,
+    expert: Option<usize>,
+    rows: usize,
+    input: usize,
+}
+
 struct Kv {
     keys: Vector<f32>,
     values: Vector<f32>,
@@ -60,6 +69,8 @@ pub type GptOssCpu = GptOssEngine;
 pub struct GptOssEngine {
     #[cfg(feature = "cuda")]
     projections: Option<crate::cuda::gpt_oss::Projections>,
+    #[cfg(feature = "cuda")]
+    cpu_f32: mrml_runtime::OrderedMap<Text, Vector<u8>>,
     gguf: GgufFile,
     file: File,
     bytes: Vector<u8>,
@@ -126,6 +137,8 @@ impl GptOssEngine {
         Ok(Self {
             #[cfg(feature = "cuda")]
             projections: None,
+            #[cfg(feature = "cuda")]
+            cpu_f32: mrml_runtime::OrderedMap::new(),
             gguf,
             file,
             bytes: Vector::new(),
@@ -141,12 +154,25 @@ impl GptOssEngine {
             Backend::Cuda => {
                 #[cfg(feature = "cuda")]
                 {
+                    let size = VOCAB * (DIM / 32 * 34);
+                    let skip = usize::try_from(self.extent(
+                        "token_embd.weight",
+                        DType::Q8_0,
+                        &[DIM, VOCAB],
+                        0,
+                        size,
+                    )?)?;
+                    let end = skip
+                        .checked_add(size)
+                        .ok_or_else(|| anyhow!("embedding extent overflow"))?;
                     self.projections = Some(crate::cuda::gpt_oss::Projections::load(
                         &mut self.file,
                         self.gguf.data_offset,
-                        QW.max(DIM),
+                        skip..end,
+                        QW.max(TOP * DIM),
                         VOCAB,
                     )?);
+                    self.cache_host_weights()?;
                     Ok(())
                 }
                 #[cfg(not(feature = "cuda"))]
@@ -189,6 +215,14 @@ impl GptOssEngine {
         count: usize,
     ) -> Result<&'a [u8]> {
         let offset = self.extent(name, kind, shape, at, count)?;
+        #[cfg(feature = "cuda")]
+        if kind == DType::F32 {
+            if let Some(data) = self.cpu_f32.get(name) {
+                return data
+                    .get(at..at + count)
+                    .ok_or_else(|| anyhow!("host weight cache extent mismatch"));
+            }
+        }
         let start = self
             .gguf
             .data_offset
@@ -303,6 +337,161 @@ impl GptOssEngine {
         self.matrix(&format!("{prefix}.weight"), xs, out, expert, &bias)
     }
 
+    #[cfg(feature = "cuda")]
+    fn cache_host_weights(&mut self) -> Result<()> {
+        let mut remaining = 32 * 1024 * 1024;
+        for (name, tensor) in self.gguf.tensors.iter() {
+            if tensor.dtype != DType::F32 || tensor.size_bytes > remaining {
+                continue;
+            }
+            let offset = self
+                .gguf
+                .data_offset
+                .checked_add(tensor.offset)
+                .ok_or_else(|| anyhow!("host weight address overflow"))?;
+            let mut data = filled(tensor.size_bytes, 0)?;
+            self.file.seek(offset)?;
+            self.file.read_exact(&mut data)?;
+            remaining -= tensor.size_bytes;
+            self.cpu_f32
+                .try_insert(name.clone(), data)
+                .map_err(|_| anyhow!("host weight cache allocation failed"))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn layer_batch(
+        &mut self,
+        layer: usize,
+        kind: DType,
+        columns: usize,
+        tasks: &[LayerProjection],
+        input: &[f32],
+    ) -> Result<Vector<f32>> {
+        use crate::cuda::gpt_oss::Projection;
+        let mut jobs = Vector::new();
+        let mut biases = Vector::new();
+        for task in tasks {
+            let stem = format!("blk.{layer}.{}", task.name);
+            let plain_shape = [columns, task.rows];
+            let expert_shape = [columns, task.rows, EXPERTS];
+            let shape = if task.expert.is_some() {
+                &expert_shape[..]
+            } else {
+                &plain_shape[..]
+            };
+            let extent = columns / kind.block_size() * kind.type_size() * task.rows;
+            let offset = self.extent(
+                &format!("{stem}.weight"),
+                kind,
+                shape,
+                task.expert.unwrap_or(0) * extent,
+                extent,
+            )?;
+            jobs.push(Projection {
+                weight: usize::try_from(offset)?,
+                input: task.input,
+                columns,
+                rows: task.rows,
+            });
+            biases.extend(self.bias(&format!("{stem}.bias"), task.rows, task.expert)?);
+        }
+        let mut result = filled(biases.len(), 0.0)?;
+        self.projections
+            .as_mut()
+            .ok_or_else(|| anyhow!("CUDA is not ready"))?
+            .project_batch(kind, &jobs, input, &mut result)?;
+        for (value, b) in result.iter_mut().zip(biases) {
+            *value = finite(*value + b)?;
+        }
+        Ok(result)
+    }
+
+    fn query_key_value(
+        &mut self,
+        layer: usize,
+        input: &[f32],
+    ) -> Result<(Vector<f32>, Vector<f32>, Vector<f32>)> {
+        #[cfg(feature = "cuda")]
+        if self.projections.is_some() {
+            let tasks = [
+                LayerProjection {
+                    name: "attn_q",
+                    expert: None,
+                    rows: QW,
+                    input: 0,
+                },
+                LayerProjection {
+                    name: "attn_k",
+                    expert: None,
+                    rows: KVW,
+                    input: 0,
+                },
+                LayerProjection {
+                    name: "attn_v",
+                    expert: None,
+                    rows: KVW,
+                    input: 0,
+                },
+            ];
+            let combined = self.layer_batch(layer, DType::Q8_0, DIM, &tasks, input)?;
+            let (q, tail) = combined.split_at(QW);
+            let (k, v) = tail.split_at(KVW);
+            return Ok((
+                q.iter().copied().collect(),
+                k.iter().copied().collect(),
+                v.iter().copied().collect(),
+            ));
+        }
+        Ok((
+            self.layer_matrix(layer, "attn_q", input, QW, None)?,
+            self.layer_matrix(layer, "attn_k", input, KVW, None)?,
+            self.layer_matrix(layer, "attn_v", input, KVW, None)?,
+        ))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_experts(
+        &mut self,
+        layer: usize,
+        input: &[f32],
+        selected: [usize; TOP],
+    ) -> Result<Vector<f32>> {
+        let gates_and_up: Vector<LayerProjection> = selected
+            .into_iter()
+            .flat_map(|id| {
+                ["ffn_gate_exps", "ffn_up_exps"]
+                    .into_iter()
+                    .map(move |name| LayerProjection {
+                        name,
+                        expert: Some(id),
+                        rows: DIM,
+                        input: 0,
+                    })
+            })
+            .collect();
+        let values = self.layer_batch(layer, DType::Mxfp4, DIM, &gates_and_up, input)?;
+        let activated: Vector<f32> = values
+            .chunks_exact(2 * DIM)
+            .flat_map(|expert| {
+                let (gate, up) = expert.split_at(DIM);
+                gate.iter().zip(up).map(|(&a, &b)| activation(a, b))
+            })
+            .collect();
+        let down = selected.map(|id| LayerProjection {
+            name: "ffn_down_exps",
+            expert: Some(id),
+            rows: DIM,
+            input: 0,
+        });
+        let down: [LayerProjection; TOP] = core::array::from_fn(|i| LayerProjection {
+            input: i * DIM,
+            ..down[i]
+        });
+        self.layer_batch(layer, DType::Mxfp4, DIM, &down, &activated)
+    }
+
     fn push_token(&mut self, id: u32, want_logits: bool) -> Result<Option<Vector<f32>>> {
         if self.broken || self.position >= MAX_POSITIONS || id as usize >= VOCAB {
             bail!("GPT-OSS token or context budget refused");
@@ -320,9 +509,7 @@ impl GptOssEngine {
         let rotation = rotary_pairs(self.position);
         for l in 0..LAYERS {
             let input = self.norm(&format!("blk.{l}.attn_norm.weight"), &hidden)?;
-            let mut q = self.layer_matrix(l, "attn_q", &input, QW, None)?;
-            let mut k = self.layer_matrix(l, "attn_k", &input, KVW, None)?;
-            let v = self.layer_matrix(l, "attn_v", &input, KVW, None)?;
+            let (mut q, mut k, v) = self.query_key_value(l, &input)?;
             rotate(&mut q, &rotation);
             rotate(&mut k, &rotation);
             let sinks = self.bias(&format!("blk.{l}.attn_sinks.weight"), QUERY_HEADS, None)?;
@@ -354,6 +541,17 @@ impl GptOssEngine {
                 .iter()
                 .map(|&i| mrml_math::exp(router[i] - best))
                 .sum();
+            #[cfg(feature = "cuda")]
+            if self.projections.is_some() {
+                let down = self.cuda_experts(l, &input, selected)?;
+                for (expert, values) in selected.into_iter().zip(down.chunks_exact(DIM)) {
+                    let share = mrml_math::exp(router[expert] - best) / total;
+                    for (x, y) in hidden.iter_mut().zip(values) {
+                        *x = finite(*x + y * share)?;
+                    }
+                }
+                continue;
+            }
             for expert in selected {
                 let mut gate = self.layer_matrix(l, "ffn_gate_exps", &input, DIM, Some(expert))?;
                 let up = self.layer_matrix(l, "ffn_up_exps", &input, DIM, Some(expert))?;
@@ -378,12 +576,20 @@ impl GptOssEngine {
         Ok(result)
     }
 
-    fn reset_context(&mut self) {
+    fn retain_system_prefix(&mut self, prefix_tokens: usize) {
+        // A failed append may have touched the current slot in only some
+        // layers. position counts only fully appended positions, so the
+        // retained system prefix is complete or the entire cache is reset.
+        let retained = if self.position >= prefix_tokens {
+            prefix_tokens
+        } else {
+            0
+        };
         for kv in &mut self.cache {
-            kv.keys.clear();
-            kv.values.clear();
+            kv.keys.truncate(retained * KVW);
+            kv.values.truncate(retained * KVW);
         }
-        self.position = 0;
+        self.position = retained;
         self.broken = false;
     }
 
@@ -593,7 +799,7 @@ impl ChatSession {
 
     pub fn reset(&mut self) {
         self.turns.clear();
-        self.engine.reset_context();
+        self.engine.retain_system_prefix(self.system.len());
     }
 
     pub fn reply(&mut self, user: &str) -> Result<TextRun> {
@@ -613,8 +819,8 @@ impl ChatSession {
         let prefix_len = prompt.len();
         prompt.extend(next_turn.iter().copied());
         if remove != 0 {
-            // Absolute positions changed. Never keep KV entries from an old history.
-            self.engine.reset_context();
+            // Only the static system prefix still occupies the same positions.
+            self.engine.retain_system_prefix(self.system.len());
         }
         let cached = self.engine.position;
         debug_assert!(cached <= prefix_len);
@@ -631,7 +837,7 @@ impl ChatSession {
             Err(err) => {
                 // No failed turn is committed. The next reply can rebuild the
                 // previous transcript from the retained tokens, without a reload.
-                self.engine.reset_context();
+                self.engine.retain_system_prefix(self.system.len());
                 return Err(err);
             }
         };
