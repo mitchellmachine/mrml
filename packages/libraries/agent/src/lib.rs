@@ -37,3 +37,6 @@ pub use modes::{AgentMode, BackendChoice};
 pub fn clear_cuda_allocation_pool() {
     mrml_model::clear_cuda_allocation_pool();
 }
+
+#[cfg(feature = "runtime")]
+pub use mrml_model::mrml_tensor::gpt_oss::run_text as run_gpt_oss_text;

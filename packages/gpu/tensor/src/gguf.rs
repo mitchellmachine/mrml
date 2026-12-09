@@ -238,9 +238,13 @@ impl GgufFile {
                 14 => DType::Q6_K,
                 16 => DType::IQ4_XS,
                 30 => DType::BF16,
+                39 => DType::Mxfp4,
                 _ => return Err(anyhow!("Unsupported GGUF dtype ID: {}", type_id)),
             };
 
+            if dtype == DType::Mxfp4 && dims[0] % dtype.block_size() != 0 {
+                return Err(anyhow!("MXFP4 row ends inside a block"));
+            }
             let offset = read_u64_le(&mut file)?;
             let shape = Shape { dims, n_dims };
             if numel % dtype.block_size() != 0 {
@@ -624,6 +628,22 @@ mod tests {
         bytes.extend_from_slice(&[0; 18]);
         let file = parse(&bytes, "valid").unwrap();
         assert_eq!(file.tensors.get("w").unwrap().size_bytes, 18);
+    }
+
+    #[test]
+    fn mxfp4_extent_preserves_rows_and_rejects_partial_rows() {
+        let make = |dimensions: &[u64]| {
+            let mut bytes = header(1, 0);
+            tensor(&mut bytes, b"expert", dimensions, 39, 0);
+            pad_data(&mut bytes);
+            bytes.extend_from_slice(&[0; 34]);
+            bytes
+        };
+        let ok = parse(&make(&[32, 2]), "mxfp4-expert").unwrap();
+        let expert = ok.tensors.get("expert").unwrap();
+        assert_eq!(expert.dtype, DType::Mxfp4);
+        assert_eq!(expert.size_bytes, 34);
+        assert!(parse(&make(&[16, 4]), "mxfp4-short-row").is_err());
     }
 
     #[test]

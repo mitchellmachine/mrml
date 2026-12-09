@@ -394,6 +394,11 @@ impl MrmlModel {
         let gguf_path = Text::from(path);
         let gguf_path_text = path;
         let gguf = GgufFile::open(gguf_path_text)?;
+        if gguf.get_meta("general.architecture").and_then(|v| v.as_str()) == Some("gpt-oss")
+            || gguf.tensors.iter().any(|(_, t)| t.dtype == crate::DType::Mxfp4)
+        {
+            error::bail!("GPT-OSS and MXFP4 weights require the dedicated model engine");
+        }
         let chat_template = gguf
             .get_meta("tokenizer.chat_template")
             .and_then(|value| value.as_str())

@@ -24,6 +24,7 @@ pub enum DType {
     IQ4_NL = 21,
     IQ4_XS = 22,
     BF16 = 30,
+    Mxfp4 = 39,
 }
 
 impl DType {
@@ -39,7 +40,7 @@ impl DType {
             | DType::Q5_1
             | DType::Q8_0
             | DType::Q8_1
-            | DType::IQ4_NL => 32,
+            | DType::IQ4_NL | DType::Mxfp4 => 32,
             DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::IQ4_XS => 256,
         }
     }
@@ -66,6 +67,7 @@ impl DType {
             DType::Q6_K => 210, // 256 weights in 210 bytes
             DType::IQ4_NL => 18,
             DType::IQ4_XS => 136,
+            DType::Mxfp4 => 17,
         }
     }
 
@@ -93,6 +95,7 @@ impl DType {
             20 => Some(DType::F64),
             21 => Some(DType::IQ4_NL),
             30 => Some(DType::BF16),
+            39 => Some(DType::Mxfp4),
             _ => None,
         }
     }

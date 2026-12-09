@@ -5,6 +5,10 @@ use mrml_runtime::{
 use mrml_terminal_style::Colorize;
 
 pub(super) fn application_main() -> mrml_error::Result<()> {
+    let args = mrml_runtime::command_arguments();
+    if args.get(1).is_some_and(|arg| arg.as_str() == "gpt-oss") {
+        return run_gpt_oss(&args[2..]);
+    }
     mrml_tools::block_on(async_main())
 }
 
@@ -399,5 +403,33 @@ async fn async_main() -> mrml_error::Result<()> {
         println!();
     }
 
+    Ok(())
+}
+
+fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
+    use mrml_error::{anyhow, bail};
+    use mrml_runtime::mrml_eprintln as eprintln;
+
+    if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
+        println!("Usage: mrml-cli gpt-oss MODEL.gguf PROMPT [MAX_NEW_TOKENS]");
+        println!("Local GPT-OSS 20B MXFP4 CPU preview. Single prompt, ASCII input, no tools.");
+        return Ok(());
+    }
+    let [path, prompt, rest @ ..] = args else {
+        bail!("usage: mrml-cli gpt-oss MODEL.gguf PROMPT [MAX_NEW_TOKENS]");
+    };
+    let max = match rest {
+        [] => 32,
+        [n] => n.parse::<usize>().map_err(|_| anyhow!("invalid output token budget"))?,
+        _ => bail!("usage: mrml-cli gpt-oss MODEL.gguf PROMPT [MAX_NEW_TOKENS]"),
+    };
+    let run = mrml_agent::run_gpt_oss_text(path.as_str(), prompt.as_str(), max)
+        .map_err(mrml_error::Error::with_source)?;
+    println!("{}", run.answer);
+    eprintln!(
+        "backend=mrml-cpu prompt_tokens={} generated_tokens={} load_seconds={:.3} first_token_seconds={:.3} decode_seconds={:.3} stop={}",
+        run.prompt_tokens, run.generated_tokens, run.load_seconds, run.first_token_seconds,
+        run.decode_seconds, run.stop
+    );
     Ok(())
 }

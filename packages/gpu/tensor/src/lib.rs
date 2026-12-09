@@ -11,6 +11,10 @@ pub mod execution_plan;
 #[cfg(feature = "runtime")]
 pub mod gguf;
 #[cfg(feature = "runtime")]
+pub mod gpt_oss;
+#[cfg(feature = "runtime")]
+mod gpt_oss_harmony;
+#[cfg(feature = "runtime")]
 pub mod graph;
 #[cfg(feature = "runtime")]
 pub mod kv_cache;
@@ -22,6 +26,7 @@ pub mod model;
 pub mod ops;
 #[cfg(feature = "runtime")]
 pub mod parallel;
+pub mod mxfp4;
 pub mod quant;
 #[cfg(feature = "runtime")]
 pub mod smollm_tokenizer;
