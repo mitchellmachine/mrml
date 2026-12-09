@@ -20,11 +20,19 @@ pub(crate) struct Projection {
     pub rows: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ResidentSpan {
+    start: usize,
+    end: usize,
+    packed: usize,
+}
+
 pub(crate) struct Projections {
     device: CudaDevice,
     lost: bool,
     weights: CudaBuffer<u8>,
     skipped: Range<usize>,
+    selected: Option<Vector<ResidentSpan>>,
     input: CudaBuffer<f32>,
     output: CudaBuffer<f32>,
 }
@@ -69,6 +77,71 @@ impl Projections {
         Ok(runner)
     }
 
+    pub(crate) fn hybrid_budget() -> Result<usize> {
+        // Select a live device/context before reporting available memory.
+        let _device = CudaDevice::new(0)?;
+        let (free, _) = CudaDevice::get_memory_info(0)?;
+        Ok(free.saturating_sub(1024 * 1024 * 1024).min(12usize << 30))
+    }
+
+    pub(crate) fn load_selected(
+        file: &mut File,
+        start: u64,
+        mut ranges: Vector<Range<usize>>,
+        budget: usize,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Self> {
+        let length = usize::try_from(
+            file.len()?
+                .checked_sub(start)
+                .ok_or_else(|| anyhow!("invalid GPU weight file extent"))?,
+        )?;
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut total = 0usize;
+        let mut previous_end = 0;
+        let mut resident = Vector::new();
+        for span in ranges {
+            if span.is_empty() || span.start < previous_end || span.end > length {
+                bail!("invalid hybrid placement extent");
+            }
+            resident.push(ResidentSpan {
+                start: span.start,
+                end: span.end,
+                packed: total,
+            });
+            total = total
+                .checked_add(span.len())
+                .ok_or_else(|| anyhow!("hybrid placement size overflow"))?;
+            previous_end = span.end;
+        }
+        if total == 0 || total > budget {
+            bail!("hybrid GPU weights exceed available budget");
+        }
+        let mut runner = Self::allocate(total, cols, rows)?;
+        let mut staging = Vector::with_capacity(CHUNK.min(total))
+            .map_err(|_| anyhow!("hybrid copy allocation failed"))?;
+        for span in &resident {
+            let offset = start
+                .checked_add(span.start as u64)
+                .ok_or_else(|| anyhow!("hybrid weight address overflow"))?;
+            file.seek(offset)?;
+            let mut copied = 0;
+            let size = span.end - span.start;
+            while copied < size {
+                let n = CHUNK.min(size - copied);
+                staging.resize(n, 0);
+                file.read_exact(&mut staging)?;
+                runner
+                    .weights
+                    .copy_from_host_at(span.packed + copied, &staging)?;
+                copied += n;
+            }
+        }
+        runner.selected = Some(resident);
+        Ok(runner)
+    }
+
     fn allocate(length: usize, cols: usize, rows: usize) -> Result<Self> {
         let device = CudaDevice::new(0)?;
         rust_ptx_function(CUDA_MX)?;
@@ -90,6 +163,7 @@ impl Projections {
             lost: false,
             weights: CudaBuffer::alloc_on(0, length)?,
             skipped: 0..0,
+            selected: None,
             input: CudaBuffer::alloc_on(0, cols)?,
             output: CudaBuffer::alloc_on(0, rows)?,
         })
@@ -109,6 +183,21 @@ impl Projections {
             rows: out.len(),
         };
         self.project_batch(kind, &[job], input, out)
+    }
+
+    fn resolved_range(&self, at: usize, end: usize) -> Option<usize> {
+        if let Some(spans) = &self.selected {
+            let index = spans
+                .partition_point(|span| span.start <= at)
+                .checked_sub(1)?;
+            let span = &spans[index];
+            (end <= span.end).then(|| span.packed + at - span.start)
+        } else {
+            if !self.skipped.is_empty() && at < self.skipped.end && end > self.skipped.start {
+                return None;
+            }
+            (self.resident_offset(end) <= self.weights.len()).then(|| self.resident_offset(at))
+        }
     }
 
     fn resident_offset(&self, logical: usize) -> usize {
@@ -146,7 +235,11 @@ impl Projections {
             bail!("invalid CUDA projection batch");
         }
         let mut rows_total = 0usize;
-        for job in jobs {
+        let mut resolved = [0usize; 8];
+        if jobs.len() > resolved.len() {
+            bail!("too many CUDA projections in one batch");
+        }
+        for (job, offset) in jobs.iter().zip(&mut resolved) {
             if !job.columns.is_multiple_of(32)
                 || job.columns == 0
                 || job.rows == 0
@@ -164,13 +257,9 @@ impl Projections {
                 .and_then(|n| n.checked_mul(job.rows))
                 .and_then(|n| job.weight.checked_add(n))
                 .ok_or_else(|| anyhow!("CUDA projection weight range overflow"))?;
-            if (!self.skipped.is_empty()
-                && job.weight < self.skipped.end
-                && end > self.skipped.start)
-                || self.resident_offset(end) > self.weights.len()
-            {
-                bail!("CUDA projection exceeds resident weight extent");
-            }
+            *offset = self
+                .resolved_range(job.weight, end)
+                .ok_or_else(|| anyhow!("CUDA projection exceeds resident weight extent"))?;
             rows_total = rows_total
                 .checked_add(job.rows)
                 .ok_or_else(|| anyhow!("CUDA row overflow"))?;
@@ -180,13 +269,13 @@ impl Projections {
         }
         self.input.copy_from_host_at(0, input)?;
         let mut row_start = 0;
-        for job in jobs {
+        for (job, offset) in jobs.iter().zip(resolved) {
             // SAFETY: the complete batch was validated before enqueue. The
             // nonempty input/weight slices fit their live allocations; outputs
             // are disjoint contiguous slices and the kernel masks tail rows.
             let (mut weights, mut x, mut y) = unsafe {
                 (
-                    self.weights.as_ptr().add(self.resident_offset(job.weight)),
+                    self.weights.as_ptr().add(offset),
                     self.input.as_ptr().add(job.input),
                     self.output.as_mut_ptr().add(row_start),
                 )
@@ -340,5 +429,57 @@ mod tests {
             gpu.project_batch(DType::Mxfp4, &[overlaps, after_hole], &x, &mut out)
                 .is_err()
         );
+    }
+
+    #[test]
+    #[ignore = "requires a live CUDA device"]
+    fn hybrid_ranges_are_resident_only_and_do_not_bridge_holes() {
+        let mut gpu = Projections::allocate(34, 64, 2).unwrap();
+        let mut weights = [0x22; 34];
+        weights[0] = 127;
+        weights[17] = 128;
+        gpu.weights.copy_from_host(&weights).unwrap();
+        gpu.selected = Some(
+            [
+                ResidentSpan {
+                    start: 100,
+                    end: 117,
+                    packed: 0,
+                },
+                ResidentSpan {
+                    start: 1000,
+                    end: 1017,
+                    packed: 17,
+                },
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let first = Projection {
+            weight: 100,
+            input: 0,
+            columns: 32,
+            rows: 1,
+        };
+        let last = Projection {
+            weight: 1000,
+            input: 0,
+            columns: 32,
+            rows: 1,
+        };
+        let x = [1.0; 32];
+        let mut out = [0.0; 2];
+        gpu.project_batch(DType::Mxfp4, &[first, last], &x, &mut out)
+            .unwrap();
+        assert_eq!(out, [32.0, 64.0]);
+        let invalid = Projection {
+            weight: 101,
+            ..first
+        };
+        assert!(
+            gpu.project_batch(DType::Mxfp4, &[invalid, last], &x, &mut out)
+                .is_err()
+        );
+        assert_eq!(out, [32.0, 64.0]);
     }
 }

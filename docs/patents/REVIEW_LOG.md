@@ -1,5 +1,26 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS 120B static hybrid placement
+
+- **Result:** **TRIGGERED**, narrow claim-element screen for the preview.
+- **Scope:** retain the existing 120B weights and route selection unchanged.
+  At local startup a single CUDA device receives fixed dense projections
+  and complete expert layers in model order until a checked memory limit.
+  No second accelerator, token-aware placement, balancing, migration, or
+  per-expert hot buffer. The CPU computes other expert rows directly as FP32.
+- **Scope exclusions:** [WO2024173054A1 claim 1](https://patents.google.com/patent/WO2024173054A1/en)
+  requires a routing assignment and a new distribution determined from that
+  assignment; layout here is fixed before processing any tokens.
+  [US20260178987A1 claim 1](https://patents.google.com/patent/US20260178987A1/en)
+  describes multiple accelerators with different dense/sparse hardware
+  characteristics sending inputs across the accelerator sets, unlike the
+  one CUDA stream driven by a regular host CPU here.
+  [US20250356164A1 claim 1](https://patents.google.com/patent/US20250356164A1/en)
+  requires frequency-dependent full and partial hot expert buffers; none
+  are implemented. The existing CUDA screen's exclusions remain in effect:
+  AVX2 unpacks to ordinary FP32 accumulation, not an integer-dot substitute
+  or quantized activations. No claim of Canadian clearance.
+
 ## 2026-12-09 - Hosted GPT-OSS chat transfer batching
 
 - **Result:** **NOT_TRIGGERED**.

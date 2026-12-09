@@ -1,4 +1,4 @@
-//! Hosted evaluator for the pinned GPT-OSS 20B GGUF geometry.
+//! Hosted evaluator for the supported GPT-OSS 20B and 120B GGUF geometries.
 //! CPU by default, with explicit CUDA projection offload and no tool access.
 use crate::{
     DType, GgufFile, GgufValue,
@@ -53,6 +53,7 @@ struct Kv {
 pub enum Backend {
     Cpu,
     Cuda,
+    Hybrid,
 }
 
 impl Backend {
@@ -60,6 +61,37 @@ impl Backend {
         match self {
             Self::Cpu => "mrml-cpu",
             Self::Cuda => "mrml-cuda",
+            Self::Hybrid => "mrml-hybrid",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModelSize {
+    Small,
+    Large,
+}
+
+impl ModelSize {
+    fn layers(self) -> usize {
+        match self {
+            Self::Small => LAYERS,
+            Self::Large => 36,
+        }
+    }
+    fn experts(self) -> usize {
+        match self {
+            Self::Small => EXPERTS,
+            Self::Large => 128,
+        }
+    }
+    fn from_geometry(layers: u32, experts: u32, bytes: u64) -> Result<Self> {
+        match (layers, experts) {
+            (24, 32) if bytes <= (14u64 << 30) => Ok(Self::Small),
+            (36, 128) if bytes <= (64u64 << 30) => Ok(Self::Large),
+            _ => Err(anyhow!(
+                "unsupported GPT-OSS layer/expert counts or file size"
+            )),
         }
     }
 }
@@ -71,6 +103,9 @@ pub struct GptOssEngine {
     projections: Option<crate::cuda::gpt_oss::Projections>,
     #[cfg(feature = "cuda")]
     cpu_f32: mrml_runtime::OrderedMap<Text, Vector<u8>>,
+    #[cfg(feature = "cuda")]
+    gpu_expert_layers: usize,
+    size: ModelSize,
     gguf: GgufFile,
     file: File,
     bytes: Vector<u8>,
@@ -83,9 +118,9 @@ impl GptOssEngine {
     pub fn open(path: &str) -> Result<Self> {
         let mut file = File::open(path)?;
         let len = file.len()?;
-        // Unlike the general reader, this scope is limited to the 20B variant.
-        if len > 14 * 1024 * 1024 * 1024 {
-            bail!("GPT-OSS model exceeds the hosted 20B file budget");
+        // Bound the file before admitting either known metadata layout.
+        if len > 64 * 1024 * 1024 * 1024 {
+            bail!("GPT-OSS model exceeds the hosted file budget");
         }
         let gguf = GgufFile::from_extents(len, &mut |offset, bytes| {
             file.seek(offset)?;
@@ -100,11 +135,18 @@ impl GptOssEngine {
                 bail!("unsupported GPT-OSS metadata at {key}");
             }
         }
+        let size = ModelSize::from_geometry(
+            gguf.get_meta("gpt-oss.block_count")
+                .and_then(GgufValue::as_u32)
+                .unwrap_or(0),
+            gguf.get_meta("gpt-oss.expert_count")
+                .and_then(GgufValue::as_u32)
+                .unwrap_or(0),
+            len,
+        )?;
         for (key, value) in [
-            ("gpt-oss.block_count", LAYERS),
             ("gpt-oss.embedding_length", DIM),
             ("gpt-oss.expert_feed_forward_length", DIM),
-            ("gpt-oss.expert_count", EXPERTS),
             ("gpt-oss.expert_used_count", TOP),
             ("gpt-oss.attention.head_count", QUERY_HEADS),
             ("gpt-oss.attention.head_count_kv", KV_HEADS),
@@ -128,7 +170,7 @@ impl GptOssEngine {
                 bail!("unsupported GPT-OSS parameters at {key}");
             }
         }
-        let cache = (0..LAYERS)
+        let cache = (0..size.layers())
             .map(|_| Kv {
                 keys: Vector::new(),
                 values: Vector::new(),
@@ -139,6 +181,9 @@ impl GptOssEngine {
             projections: None,
             #[cfg(feature = "cuda")]
             cpu_f32: mrml_runtime::OrderedMap::new(),
+            #[cfg(feature = "cuda")]
+            gpu_expert_layers: 0,
+            size,
             gguf,
             file,
             bytes: Vector::new(),
@@ -154,6 +199,9 @@ impl GptOssEngine {
             Backend::Cuda => {
                 #[cfg(feature = "cuda")]
                 {
+                    if self.size != ModelSize::Small {
+                        bail!("use --backend hybrid for 120B");
+                    }
                     let size = VOCAB * (DIM / 32 * 34);
                     let skip = usize::try_from(self.extent(
                         "token_embd.weight",
@@ -172,13 +220,102 @@ impl GptOssEngine {
                         QW.max(TOP * DIM),
                         VOCAB,
                     )?);
+                    self.gpu_expert_layers = self.size.layers();
                     self.cache_host_weights()?;
                     Ok(())
                 }
                 #[cfg(not(feature = "cuda"))]
                 bail!("this MRML build does not have CUDA support");
             }
+            Backend::Hybrid => {
+                #[cfg(feature = "cuda")]
+                {
+                    if self.size != ModelSize::Large {
+                        bail!("use --backend cuda for 20B");
+                    }
+                    self.prepare_hybrid()
+                }
+                #[cfg(not(feature = "cuda"))]
+                bail!("this MRML build does not have CUDA support");
+            }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn prepare_hybrid(&mut self) -> Result<()> {
+        use crate::cuda::gpt_oss::Projections;
+        let budget = Projections::hybrid_budget()?;
+        let mut spans = Vector::new();
+        let mut chosen_bytes = 0usize;
+        let mut push = |start: u64, size: usize| -> Result<()> {
+            let start = usize::try_from(start)?;
+            let end = start
+                .checked_add(size)
+                .ok_or_else(|| anyhow!("hybrid span overflow"))?;
+            chosen_bytes = chosen_bytes
+                .checked_add(size)
+                .ok_or_else(|| anyhow!("hybrid budget overflow"))?;
+            spans.push(start..end);
+            Ok(())
+        };
+        let q8_size = |cols: usize, rows: usize| cols / 32 * 34 * rows;
+        let out_len = q8_size(DIM, VOCAB);
+        push(
+            self.extent("output.weight", DType::Q8_0, &[DIM, VOCAB], 0, out_len)?,
+            out_len,
+        )?;
+        for l in 0..self.size.layers() {
+            for (stem, cols, rows) in [
+                ("attn_q", DIM, QW),
+                ("attn_k", DIM, KVW),
+                ("attn_v", DIM, KVW),
+                ("attn_output", QW, DIM),
+            ] {
+                let len = q8_size(cols, rows);
+                push(
+                    self.extent(
+                        &format!("blk.{l}.{stem}.weight"),
+                        DType::Q8_0,
+                        &[cols, rows],
+                        0,
+                        len,
+                    )?,
+                    len,
+                )?;
+            }
+        }
+        if chosen_bytes > budget {
+            bail!("not enough GPU memory for the hybrid dense projections");
+        }
+        let experts = self.size.experts();
+        let matrix_bytes = (DIM / 32 * 17) * DIM * experts;
+        let expert_layers = ((budget - chosen_bytes) / (3 * matrix_bytes)).min(self.size.layers());
+        for l in 0..expert_layers {
+            for stem in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+                let offset = usize::try_from(self.extent(
+                    &format!("blk.{l}.{stem}.weight"),
+                    DType::Mxfp4,
+                    &[DIM, DIM, experts],
+                    0,
+                    matrix_bytes,
+                )?)?;
+                let end = offset
+                    .checked_add(matrix_bytes)
+                    .ok_or_else(|| anyhow!("hybrid expert span overflow"))?;
+                spans.push(offset..end);
+            }
+        }
+        self.projections = Some(Projections::load_selected(
+            &mut self.file,
+            self.gguf.data_offset,
+            spans,
+            budget,
+            QW.max(TOP * DIM),
+            VOCAB,
+        )?);
+        self.gpu_expert_layers = expert_layers;
+        self.cache_host_weights()?;
+        Ok(())
     }
 
     fn extent(
@@ -235,7 +372,7 @@ impl GptOssEngine {
     }
 
     fn bias(&mut self, name: &str, width: usize, expert: Option<usize>) -> Result<Vector<f32>> {
-        let expert_shape = [width, EXPERTS];
+        let expert_shape = [width, self.size.experts()];
         let plain_shape = [width];
         let shape = if expert.is_some() {
             &expert_shape[..]
@@ -264,12 +401,12 @@ impl GptOssEngine {
     ) -> Result<Vector<f32>> {
         let kind = if expert.is_some() {
             DType::Mxfp4
-        } else if width == EXPERTS {
+        } else if width == self.size.experts() {
             DType::F32
         } else {
             DType::Q8_0
         };
-        let expert_shape = [xs.len(), width, EXPERTS];
+        let expert_shape = [xs.len(), width, self.size.experts()];
         let plain_shape = [xs.len(), width];
         let shape = if expert.is_some() {
             &expert_shape[..]
@@ -280,7 +417,7 @@ impl GptOssEngine {
         let len = stride * width;
         let relative = expert.unwrap_or(0) * len;
         #[cfg(feature = "cuda")]
-        if self.projections.is_some() && matches!(kind, DType::Mxfp4 | DType::Q8_0) {
+        if self.projections.is_some() && kind == DType::Q8_0 {
             let offset = usize::try_from(self.extent(name, kind, shape, relative, len)?)?;
             let mut result = filled(width, 0.0)?;
             self.projections.as_mut().expect("CUDA selected").project(
@@ -294,10 +431,12 @@ impl GptOssEngine {
             }
             return Ok(result);
         }
+        let fast_fp4 = self.size == ModelSize::Large;
         let data = self.read(name, kind, shape, relative, len)?;
         let results = parallel::map(width, 256, |row| {
             let w = &data[row * stride..(row + 1) * stride];
             let dot = match kind {
+                DType::Mxfp4 if fast_fp4 => mxfp4::dot_row_fast(w, xs).unwrap_or(f32::NAN),
                 DType::Mxfp4 => mxfp4::dot_row(w, xs).unwrap_or(f32::NAN),
                 DType::F32 => w
                     .chunks_exact(4)
@@ -375,7 +514,7 @@ impl GptOssEngine {
         for task in tasks {
             let stem = format!("blk.{layer}.{}", task.name);
             let plain_shape = [columns, task.rows];
-            let expert_shape = [columns, task.rows, EXPERTS];
+            let expert_shape = [columns, task.rows, self.size.experts()];
             let shape = if task.expert.is_some() {
                 &expert_shape[..]
             } else {
@@ -507,7 +646,7 @@ impl GptOssEngine {
         let mut hidden = filled(DIM, 0.0)?;
         quant::dequantize_q8_0(weight, &mut hidden);
         let rotation = rotary_pairs(self.position);
-        for l in 0..LAYERS {
+        for l in 0..self.size.layers() {
             let input = self.norm(&format!("blk.{l}.attn_norm.weight"), &hidden)?;
             let (mut q, mut k, v) = self.query_key_value(l, &input)?;
             rotate(&mut q, &rotation);
@@ -534,7 +673,7 @@ impl GptOssEngine {
             }
 
             let input = self.norm(&format!("blk.{l}.post_attention_norm.weight"), &hidden)?;
-            let router = self.layer_matrix(l, "ffn_gate_inp", &input, EXPERTS, None)?;
+            let router = self.layer_matrix(l, "ffn_gate_inp", &input, self.size.experts(), None)?;
             let selected = route(&router);
             let best = router[selected[0]];
             let total: f32 = selected
@@ -542,7 +681,7 @@ impl GptOssEngine {
                 .map(|&i| mrml_math::exp(router[i] - best))
                 .sum();
             #[cfg(feature = "cuda")]
-            if self.projections.is_some() {
+            if l < self.gpu_expert_layers {
                 let down = self.cuda_experts(l, &input, selected)?;
                 for (expert, values) in selected.into_iter().zip(down.chunks_exact(DIM)) {
                     let share = mrml_math::exp(router[expert] - best) / total;
@@ -629,9 +768,17 @@ fn q8_dot(bytes: &[u8], xs: &[f32]) -> f32 {
 }
 
 fn route(scores: &[f32]) -> [usize; TOP] {
-    let mut order: [usize; EXPERTS] = core::array::from_fn(|i| i);
-    order.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-    [order[0], order[1], order[2], order[3]]
+    let mut best = [usize::MAX; TOP];
+    for (candidate, &score) in scores.iter().enumerate() {
+        if let Some(at) = best
+            .iter()
+            .position(|&id| id == usize::MAX || score.total_cmp(&scores[id]).is_gt())
+        {
+            best.copy_within(at..TOP - 1, at + 1);
+            best[at] = candidate;
+        }
+    }
+    best
 }
 
 fn activation(gate: f32, up: f32) -> f32 {
@@ -710,6 +857,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_only_the_two_known_layouts_at_their_limits() {
+        assert_eq!(
+            ModelSize::from_geometry(24, 32, 14u64 << 30).unwrap(),
+            ModelSize::Small
+        );
+        assert_eq!(
+            ModelSize::from_geometry(36, 128, 60u64 << 30).unwrap(),
+            ModelSize::Large
+        );
+        assert!(ModelSize::from_geometry(36, 32, 60u64 << 30).is_err());
+        assert!(ModelSize::from_geometry(36, 128, 65u64 << 30).is_err());
+        let mut scores = [0.0; 128];
+        scores[127] = 3.0;
+        scores[64] = 3.0;
+        assert_eq!(route(&scores), [64, 127, 0, 1]);
+    }
+
+    #[test]
     fn router_prefers_stronger_then_lower_id() {
         let mut s = [0.0; EXPERTS];
         s[9] = 2.0;
@@ -783,6 +948,21 @@ impl ChatSession {
             limit,
             load_seconds: started.elapsed().as_secs_f64(),
         })
+    }
+
+    pub fn model_label(&self) -> &'static str {
+        match self.engine.size {
+            ModelSize::Small => "20B",
+            ModelSize::Large => "120B",
+        }
+    }
+
+    pub fn expert_placement(&self) -> (usize, usize) {
+        #[cfg(feature = "cuda")]
+        let resident = self.engine.gpu_expert_layers;
+        #[cfg(not(feature = "cuda"))]
+        let resident = 0;
+        (resident, self.engine.size.layers())
     }
 
     pub fn load_seconds(&self) -> f64 {

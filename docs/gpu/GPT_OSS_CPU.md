@@ -1,6 +1,6 @@
-# GPT-OSS 20B on MRML
+# GPT-OSS on MRML
 
-This hosted preview runs GPT-OSS 20B with MRML's Rust tensor library. It
+The hosted preview runs GPT-OSS 20B and 120B with MRML's Rust tensor library. It
 does not download weights, call an API, execute tools, or fall back to
 another runner. Use a trusted local copy of the
 [tested MXFP4 GGUF](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF/blob/41e8a94d15d62070b36cf4553a0250717ecf46b8/gpt-oss-20b-MXFP4.gguf).
@@ -71,3 +71,50 @@ A separate 96-token, single-prompt run changed decode throughput from
 **21.1 to 38.1 tokens/s**, using the 95 generated tokens after the first
 token. Both builds stopped at the budget and returned the same answer
 text. End-to-end wall time for that sample changed from 10.22 to 6.78 s.
+
+## GPT-OSS 120B hybrid preview
+
+The [pinned 120B MXFP4 GGUF](https://huggingface.co/ggml-org/gpt-oss-120b-GGUF/blob/7200b74bea78b0a2964ef9f3897eefa401e890ff/gpt-oss-120b-MXFP4.gguf)
+is about 63.4 GB on disk. Verify its SHA-256 before use:
+`582bd40f6886200101f4c4ed9f25f3fe80cc14c86e9e2b37746cd8904a0c622d`.
+
+```text
+mrml-cli gpt-oss /path/to/gpt-oss-120b-MXFP4.gguf --chat --backend hybrid
+```
+
+The hybrid backend checks actual free VRAM at startup. It keeps the dense
+attention projections and output head, then as many complete expert layers
+as fit, on one GPU within a 12 GiB cap and at least 1 GiB driver-reported
+headroom. CPU-owned experts are read by checked file offsets and evaluated on
+the CPU. Cache and attention accumulation remain host-side. There is no
+per-token PCIe transfer of nonresident expert weights, adaptive placement,
+or change to the GGUF encoding. When host memory is tight, the OS may need
+to re-read weights from storage. On x86-64 hosts with AVX2 and enabled YMM
+state, the CPU expert rows use packed FP32 arithmetic; other hosts use the
+scalar decoder. CPU mode remains available without a GPU.
+
+### Windows 120B benchmark
+
+RTX 5070 Ti (16 GiB), Core i9-13900KF, pinned 120B weights, and six
+of 36 expert layers on the GPU. The two release builds used the same
+hybrid placement and prompt, a 56-token framed input and a 24-token
+output limit. Each build ran once in a fresh process; the OS file cache
+was not flushed.
+
+| Measure | Scalar CPU expert rows | AVX2 CPU expert rows |
+| --- | ---: | ---: |
+| Prefill to first token, excluding load | 75.33 s | 30.49 s |
+| Decode, tokens after the first | 0.77 tokens/s | 1.88 tokens/s |
+| End-to-end, including load | 108.17 s | 47.89 s |
+
+Both builds produced identical text, but the answer did not follow the
+requested counting format. This measures throughput, not answer quality
+or parity with another inference engine. The interactive build answered
+the separate arithmetic smoke test correctly.
+
+### Limits
+
+Only the validated 20B and 120B model layouts are supported. For 120B use
+`--backend hybrid` or `--backend cpu`, not `--backend cuda`. Hybrid
+failure is explicit. This does not use a remote runner or integrate any
+other inference implementation.

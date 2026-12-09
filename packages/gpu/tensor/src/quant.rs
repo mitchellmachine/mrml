@@ -86,7 +86,7 @@ fn round(value: f32) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn avx2_enabled() -> bool {
+pub(crate) fn avx2_enabled() -> bool {
     if cfg!(target_feature = "avx2") {
         return true;
     }
