@@ -38,6 +38,8 @@ const G20_LAYERS: usize = 24;
 const G20_VOCAB: usize = 201088;
 const G20_EXPERTS: usize = 32;
 const G20_THREADS: usize = 128;
+// Matches the output tile partition in rust_gpt20_norm.
+const G20_NORM_BLOCKS: usize = 16;
 const G20_ROUTER_SCORE_BLOCKS: usize = G20_EXPERTS / (G20_THREADS / 32);
 const _: () = assert!(G20_EXPERTS.is_multiple_of(G20_THREADS / 32));
 pub(crate) const G20_FIELDS: usize = 19;
@@ -172,12 +174,12 @@ impl Graph20 {
             let stage =
                 |id, grid, shared, layer| self.stage(owner, G20_SYMBOLS[id], grid, shared, layer);
             for layer in 0..G20_LAYERS as u32 {
-                stage(0, 1, 0, layer)?;
+                stage(0, G20_NORM_BLOCKS, 0, layer)?;
                 stage(1, (G20_Q + 2 * G20_KV).div_ceil(8), 0, layer)?;
                 stage(2, ((G20_Q + G20_KV) / 2).div_ceil(128), 0, layer)?;
                 stage(3, 64, (G20_CONTEXT * 4) as u32, layer)?;
                 stage(4, G20_DIM.div_ceil(8), 0, layer)?;
-                stage(0, 1, 0, layer + G20_LAYERS as u32)?;
+                stage(0, G20_NORM_BLOCKS, 0, layer + G20_LAYERS as u32)?;
                 self.route(owner, layer)?;
                 stage(6, (8 * G20_DIM).div_ceil(4), 0, layer)?;
                 stage(
@@ -190,7 +192,7 @@ impl Graph20 {
                 stage(8, G20_DIM.div_ceil(128), 0, layer)?;
             }
             if output {
-                stage(0, 1, 0, 2 * G20_LAYERS as u32)?;
+                stage(0, G20_NORM_BLOCKS, 0, 2 * G20_LAYERS as u32)?;
                 if int8_head {
                     self.stage(owner, G20_PACK, 1, 0, 0)?;
                     self.stage(owner, G20_INT8, G20_VOCAB / G20_INT8_ROWS, 0, 0)?;
@@ -638,7 +640,7 @@ mod tests {
         let graph = gpu
             .device
             .capture(|| {
-                runner.stage(&gpu, G20_SYMBOLS[0], 1, 0, 0)?;
+                runner.stage(&gpu, G20_SYMBOLS[0], G20_NORM_BLOCKS, 0, 0)?;
                 runner.stage(&gpu, G20_SYMBOLS[7], 1, 0, 0)
             })
             .unwrap();
