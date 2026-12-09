@@ -46,6 +46,26 @@ reported without a CPU retry.
 
 See the [patent engineering record](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-interactive-chat).
 
+### Experimental INT8 vocabulary head
+
+Use `--backend cuda-int8-head` on the 20B model to try packed CUDA
+integer dot products in the final vocabulary projection. The mode
+uses a single scale for the entire final activation and leaves the
+model weights, expert and attention projections, and FP32 KV cache
+unchanged. Rounding can change which token wins the greedy selection.
+Use `--backend cuda` for the original FP32 activation path; its
+numerical behavior is unchanged.
+
+On the RTX 5070 Ti, five interleaved fresh-process trials with the same
+pinned model, 55-token water-cycle prompt, and 128-token output cap had
+median decode rates of **114.4 tokens/s** with FP32 activations and
+**114.0 tokens/s** with the INT8 head. Both modes reached the cap and
+produced repeatable but different text. The INT8 head showed no
+end-to-end decode speedup in this test; it is not a quality-equivalent
+replacement for FP32.
+
+See the [INT8 patent engineering record](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-20b-int8-vocabulary-projection).
+
 ## Earlier Windows CUDA batching benchmark
 
 RTX 5070 Ti, release build, the same checksum-pinned MXFP4 model, and a

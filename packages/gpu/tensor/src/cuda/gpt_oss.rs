@@ -100,6 +100,10 @@ const G20_SYMBOLS: [&str; 11] = [
     "rust_gpt20_vocab",
     "rust_gpt20_pick",
 ];
+const G20_PACK: &str = "rust_gpt20_vocab_pack";
+const G20_INT8: &str = "rust_gpt20_vocab_int8";
+const G20_INT8_ROWS: usize = 8;
+const _: () = assert!(G20_VOCAB.is_multiple_of(G20_INT8_ROWS));
 
 struct Graph20 {
     // Graph handles must be destroyed before the allocations they reference.
@@ -115,7 +119,7 @@ impl Graph20 {
     fn stage(
         &self,
         owner: &Projections,
-        stage: usize,
+        symbol: &str,
         grid: usize,
         shared: u32,
         layer: u32,
@@ -140,7 +144,7 @@ impl Graph20 {
         // stream owns its mutable allocations until draining or destruction.
         unsafe {
             launch_rust_kernel_shared(
-                G20_SYMBOLS[stage],
+                symbol,
                 (grid as u32, 1, 1),
                 (128, 1, 1),
                 shared,
@@ -150,25 +154,32 @@ impl Graph20 {
         }
     }
 
-    fn capture(&self, owner: &Projections, output: bool) -> Result<CudaGraphExec> {
+    fn capture(&self, owner: &Projections, output: bool, int8_head: bool) -> Result<CudaGraphExec> {
         owner.device.capture(|| {
+            let stage =
+                |id, grid, shared, layer| self.stage(owner, G20_SYMBOLS[id], grid, shared, layer);
             for layer in 0..G20_LAYERS as u32 {
-                self.stage(owner, 0, 1, 0, layer)?;
-                self.stage(owner, 1, (G20_Q + 2 * G20_KV).div_ceil(8), 0, layer)?;
-                self.stage(owner, 2, ((G20_Q + G20_KV) / 2).div_ceil(128), 0, layer)?;
-                self.stage(owner, 3, 64, (G20_CONTEXT * 4) as u32, layer)?;
-                self.stage(owner, 4, G20_DIM.div_ceil(8), 0, layer)?;
-                self.stage(owner, 0, 1, 0, layer + G20_LAYERS as u32)?;
-                self.stage(owner, 5, 1, 0, layer)?;
-                self.stage(owner, 6, (4 * G20_DIM).div_ceil(4), 0, layer)?;
-                self.stage(owner, 7, (4 * G20_DIM).div_ceil(4), 0, layer)?;
-                self.stage(owner, 8, G20_DIM.div_ceil(128), 0, layer)?;
+                stage(0, 1, 0, layer)?;
+                stage(1, (G20_Q + 2 * G20_KV).div_ceil(8), 0, layer)?;
+                stage(2, ((G20_Q + G20_KV) / 2).div_ceil(128), 0, layer)?;
+                stage(3, 64, (G20_CONTEXT * 4) as u32, layer)?;
+                stage(4, G20_DIM.div_ceil(8), 0, layer)?;
+                stage(0, 1, 0, layer + G20_LAYERS as u32)?;
+                stage(5, 1, 0, layer)?;
+                stage(6, (4 * G20_DIM).div_ceil(4), 0, layer)?;
+                stage(7, (4 * G20_DIM).div_ceil(4), 0, layer)?;
+                stage(8, G20_DIM.div_ceil(128), 0, layer)?;
             }
             if output {
-                self.stage(owner, 0, 1, 0, 2 * G20_LAYERS as u32)?;
-                self.stage(owner, 9, G20_VOCAB.div_ceil(8), 0, 0)?;
-                self.stage(owner, 10, 512, 0, 0)?;
-                self.stage(owner, 10, 1, 0, 1)?;
+                stage(0, 1, 0, 2 * G20_LAYERS as u32)?;
+                if int8_head {
+                    self.stage(owner, G20_PACK, 1, 0, 0)?;
+                    self.stage(owner, G20_INT8, G20_VOCAB / G20_INT8_ROWS, 0, 0)?;
+                } else {
+                    stage(9, G20_VOCAB.div_ceil(8), 0, 0)?;
+                }
+                stage(10, 512, 0, 0)?;
+                stage(10, 1, 0, 1)?;
             }
             Ok(())
         })
@@ -323,6 +334,7 @@ impl Projections {
         &mut self,
         extents: &[Range<usize>],
         rotations: &[f32],
+        int8_head: bool,
     ) -> Result<()> {
         if self.graph20.is_some()
             || self.selected.is_some()
@@ -346,6 +358,10 @@ impl Projections {
         for symbol in G20_SYMBOLS {
             rust_ptx_function(symbol)?;
         }
+        if int8_head {
+            rust_ptx_function(G20_PACK)?;
+            rust_ptx_function(G20_INT8)?;
+        }
         let mut runner = Graph20 {
             prefill: None,
             decode: None,
@@ -354,8 +370,8 @@ impl Projections {
             plans: CudaBuffer::from_host_on(0, &plans)?,
             rotary: CudaBuffer::from_host_on(0, rotations)?,
         };
-        runner.prefill = Some(runner.capture(self, false)?);
-        runner.decode = Some(runner.capture(self, true)?);
+        runner.prefill = Some(runner.capture(self, false, false)?);
+        runner.decode = Some(runner.capture(self, true, int8_head)?);
         self.graph20 = Some(runner);
         Ok(())
     }
@@ -559,6 +575,90 @@ impl Projections {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a live CUDA device"]
+    fn int8_head_matches_scalar_signed_dots_and_rejects_nonfinite_input() {
+        const LOGITS: usize = G20_WORDS - 2 * G20_LAYERS * G20_CONTEXT * G20_KV - 1024 - G20_VOCAB;
+        const PICK: usize = LOGITS + G20_VOCAB;
+        const WORDS: usize = G20_DIM / 4;
+        const ROW: usize = g20_q8(G20_DIM, 1);
+        let mut weights = Vector::new();
+        weights.resize(G20_INT8_ROWS * ROW, 0u8);
+        for (i, block) in weights.chunks_exact_mut(34).enumerate() {
+            block[..2].copy_from_slice(&[0x3400u16, 0x3800, 0x3c00, 0x4000][i % 4].to_le_bytes());
+            for (j, w) in block[2..].iter_mut().enumerate() {
+                *w = (31 * i + 19 * j) as u8;
+            }
+        }
+        let mut gpu = Projections::allocate(weights.len(), G20_DIM, G20_INT8_ROWS).unwrap();
+        gpu.weights.copy_from_host(&weights).unwrap();
+        let mut runner = Graph20 {
+            prefill: None,
+            decode: None,
+            data: CudaBuffer::alloc_on(0, PICK + WORDS + 1).unwrap(),
+            control: CudaBuffer::from_host_on(0, &[0; 7]).unwrap(),
+            plans: CudaBuffer::from_host_on(0, &[0; G20_FIELDS * G20_LAYERS + 2]).unwrap(),
+            rotary: CudaBuffer::from_host_on(0, &[0.0]).unwrap(),
+        };
+        let mut x: [f32; G20_DIM] =
+            core::array::from_fn(|i| ((53 * i % 255) as f32 - 127.0) / 128.0);
+        x[..4].copy_from_slice(&[1.0, 0.5, -0.5, -1.0]);
+        let quant = x.map(|v| (127.0 * v).round_ties_even() as i8);
+        let mut readback = Vector::new();
+        readback.resize(PICK + WORDS + 1, 0.0);
+        for pass in 0..3 {
+            if pass == 1 {
+                x.fill(0.0);
+            } else if pass == 2 {
+                x[17] = f32::NAN;
+            }
+            runner.data.copy_from_host_at(G20_DIM, &x).unwrap();
+            runner.control.copy_from_host_at(1, &[0]).unwrap();
+            runner.stage(&gpu, G20_PACK, 1, 0, 0).unwrap();
+            runner.stage(&gpu, G20_INT8, 1, 0, 0).unwrap();
+            gpu.device.sync().unwrap();
+            runner.data.copy_to_host(&mut readback).unwrap();
+            let mut control = [0; 2];
+            runner.control.copy_prefix_to_host(&mut control).unwrap();
+            assert_eq!(control[1], u32::from(pass == 2));
+            assert_eq!(readback[PICK + WORDS], if pass == 0 { 1.0 } else { 0.0 });
+            if pass != 0 {
+                assert!(
+                    readback[LOGITS..LOGITS + G20_INT8_ROWS]
+                        .iter()
+                        .all(|&v| v == 0.0)
+                );
+                continue;
+            }
+            for (q, word) in quant.chunks_exact(4).zip(&readback[PICK..PICK + WORDS]) {
+                assert_eq!(
+                    word.to_bits().to_le_bytes(),
+                    [q[0] as u8, q[1] as u8, q[2] as u8, q[3] as u8]
+                );
+            }
+            for (i, row) in weights.chunks_exact(ROW).enumerate() {
+                let sum: f32 = row
+                    .chunks_exact(34)
+                    .zip(quant.chunks_exact(32))
+                    .map(|(block, q)| {
+                        let factor =
+                            crate::quant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                        let dot: i32 = block[2..]
+                            .iter()
+                            .zip(q)
+                            .map(|(&w, &x)| i32::from(w as i8) * i32::from(x))
+                            .sum();
+                        factor * dot as f32
+                    })
+                    .sum();
+                assert!(
+                    (readback[LOGITS + i] - sum / 127.0).abs() < 0.001,
+                    "row {i}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn resident_graph_requires_complete_extents_and_coordinate_table() {

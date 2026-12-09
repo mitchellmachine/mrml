@@ -2275,6 +2275,87 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_vocab(
     }
 }
 
+// The pick passes use this scratch only after the vocabulary projection ends.
+// Its 1024 words can hold the 720 packed words plus the activation scale.
+const G20_PACKED: usize = G20_DIM / 4;
+const _: () = assert!(G20_DIM.is_multiple_of(64) && G20_PACKED < 1024);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_vocab_pack(
+    _w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    _plan: *const u64,
+    _rope: *const f32,
+    _layer: u32,
+) {
+    let thread = _thread_idx_x() as usize;
+    let step = _block_dim_x() as usize;
+    let norm = buf.add(G20_NORM);
+    let mut peak = 0.0;
+    for i in (thread..G20_DIM).step_by(step) {
+        peak = ptx_max(peak, g20_value(*norm.add(i), ctrl).abs());
+    }
+    // One symmetric scale for the entire activation vector, not one per
+    // weight block. This approximation is isolated to the output head.
+    let peak = block_max(peak);
+    let packed = buf.add(G20_PICK).cast::<u32>();
+    if thread == 0 {
+        *packed.add(G20_PACKED) = peak.to_bits();
+    }
+    for word in (thread..G20_PACKED).step_by(step) {
+        let mut bytes = 0u32;
+        if peak > 0.0 {
+            for byte in 0..4 {
+                let x = g20_value(*norm.add(4 * word + byte), ctrl);
+                let q = round_i32((x / peak) * 127.0).clamp(-127, 127);
+                bytes |= u32::from(q as u8) << (8 * byte);
+            }
+        }
+        *packed.add(word) = bytes;
+    }
+}
+
+#[inline(always)]
+unsafe fn signed_byte_dot(a: u32, b: u32) -> i32 {
+    let dot;
+    asm!("dp4a.s32.s32 {d}, {a}, {b}, 0;", d = out(reg32) dot,
+        a = in(reg32) a, b = in(reg32) b);
+    dot
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_vocab_int8(
+    w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    plan: *const u64,
+    _rope: *const f32,
+    _layer: u32,
+) {
+    // Sixteen lanes cover a pair of Q8_0 blocks consecutively, four
+    // weights per lane. The host's fixed geometry fills complete warps.
+    let row = (global_index() / 16) as usize;
+    let lane = (_thread_idx_x() & 15) as usize;
+    let weights = g20_offset(w, plan, G20_LAYERS as u32, 1)
+        .add(row * (G20_DIM / 32 * 34) + (lane / 8) * 34);
+    let packed = buf.add(G20_PICK).cast::<u32>();
+    let mut sum = 0.0;
+    for pair in 0..G20_DIM / 64 {
+        let block = weights.add(pair * 68);
+        let w = block.add(2 + (lane & 7) * 4).cast::<u16>();
+        let w = u32::from(u16::from_le(*w)) | (u32::from(u16::from_le(*w.add(1))) << 16);
+        let scale = f16_to_f32(u16::from_le(*block.cast::<u16>()));
+        sum += scale * signed_byte_dot(w, *packed.add(pair * 16 + lane)) as f32;
+    }
+    let sum = half_warp_sum(sum);
+    if lane == 0 {
+        let peak = f32::from_bits(*packed.add(G20_PACKED));
+        let logit = (sum * (1.0 / 127.0)) * peak;
+        *buf.add(G20_LOGITS + row) = g20_value(logit, ctrl);
+    }
+}
+
 #[inline(always)]
 unsafe fn g20_pick_warp(mut best: f32, mut id: u32) -> (f32, u32) {
     for delta in [16, 8, 4, 2, 1] {
