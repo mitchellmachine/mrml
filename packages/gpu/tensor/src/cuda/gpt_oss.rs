@@ -43,11 +43,8 @@ const G20_NORM_BLOCKS: usize = 16;
 const G20_ROUTER_SCORE_BLOCKS: usize = G20_EXPERTS / (G20_THREADS / 32);
 const _: () = assert!(G20_EXPERTS.is_multiple_of(G20_THREADS / 32));
 pub(crate) const G20_FIELDS: usize = 19;
-const G20_WORDS: usize = G20_DIM * (2 + 2 * 4)
-    + 2 * G20_Q
-    + 2 * G20_KV
-    + G20_EXPERTS
-    + 4
+const G20_SCRATCH: usize = G20_DIM * (2 + 2 * 4) + 2 * G20_Q + 2 * G20_KV + G20_EXPERTS + 4;
+const G20_WORDS: usize = G20_SCRATCH
     + G20_VOCAB
     + 1024
     + 2 * G20_LAYERS * G20_CONTEXT * G20_KV;
@@ -114,10 +111,19 @@ const G20_INT8: &str = "rust_gpt20_vocab_int8";
 const G20_INT8_ROWS: usize = 8;
 const _: () = assert!(G20_VOCAB.is_multiple_of(G20_INT8_ROWS));
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Graph20Mode {
+    Fp32,
+    PairedPrefill,
+    Int8Head,
+}
+
 struct Graph20 {
     // Graph handles must be destroyed before the allocations they reference.
     prefill: Option<CudaGraphExec>,
     decode: Option<CudaGraphExec>,
+    paired: Option<CudaGraphExec>,
+    paired_data: Option<CudaBuffer<f32>>,
     data: CudaBuffer<f32>,
     control: CudaBuffer<u32>,
     plans: CudaBuffer<u64>,
@@ -355,7 +361,7 @@ impl Projections {
         &mut self,
         extents: &[Range<usize>],
         rotations: &[f32],
-        int8_head: bool,
+        mode: Graph20Mode,
     ) -> Result<()> {
         if self.graph20.is_some()
             || self.selected.is_some()
@@ -363,7 +369,10 @@ impl Projections {
         {
             bail!("unexpected resident GPT-OSS graph geometry");
         }
-        let bytes = G20_WORDS * 4 + rotations.len() * 4 + extents.len() * 8;
+        let paired_enabled = mode == Graph20Mode::PairedPrefill;
+        let int8_head = mode == Graph20Mode::Int8Head;
+        let extra = if paired_enabled { BP_WORDS } else { 0 };
+        let bytes = (G20_WORDS + extra) * 4 + rotations.len() * 4 + extents.len() * 8;
         let (available, _) = CudaDevice::get_memory_info(0)?;
         if available < bytes + HEADROOM {
             bail!("not enough CUDA headroom for resident GPT-OSS working memory");
@@ -387,6 +396,8 @@ impl Projections {
         let mut runner = Graph20 {
             prefill: None,
             decode: None,
+            paired: None,
+            paired_data: None,
             data: CudaBuffer::alloc_on(0, G20_WORDS)?,
             control: CudaBuffer::alloc_on(0, 7)?,
             plans: CudaBuffer::from_host_on(0, &plans)?,
@@ -394,6 +405,15 @@ impl Projections {
         };
         runner.prefill = Some(runner.capture(self, false, false)?);
         runner.decode = Some(runner.capture(self, true, int8_head)?);
+        if paired_enabled {
+            for symbol in [BP_OPEN, BP_SAVE, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT] {
+                rust_ptx_function(symbol)?;
+            }
+            let mut zeros = Vector::new();
+            zeros.resize(BP_WORDS, 0.0f32);
+            runner.paired_data = Some(CudaBuffer::from_host_on(0, &zeros)?);
+            runner.paired = Some(runner.capture_paired(self)?);
+        }
         self.graph20 = Some(runner);
         Ok(())
     }
@@ -627,6 +647,8 @@ mod tests {
         let mut runner = Graph20 {
             prefill: None,
             decode: None,
+            paired: None,
+            paired_data: None,
             data: CudaBuffer::alloc_on(0, DOWN + 4).unwrap(),
             control: CudaBuffer::from_host_on(0, &[0; 7]).unwrap(),
             plans: CudaBuffer::from_host_on(0, &plans).unwrap(),
@@ -726,6 +748,8 @@ mod tests {
         let mut runner = Graph20 {
             prefill: None,
             decode: None,
+            paired: None,
+            paired_data: None,
             data: CudaBuffer::alloc_on(0, UP + 4 * G20_DIM).unwrap(),
             control: CudaBuffer::from_host_on(0, &ctrl).unwrap(),
             plans: CudaBuffer::from_host_on(0, &plans).unwrap(),
@@ -819,6 +843,8 @@ mod tests {
         let mut runner = Graph20 {
             prefill: None,
             decode: None,
+            paired: None,
+            paired_data: None,
             data: CudaBuffer::alloc_on(0, ROUTE + G20_EXPERTS + 4).unwrap(),
             control: CudaBuffer::alloc_on(0, 7).unwrap(),
             plans: CudaBuffer::from_host_on(0, &plans).unwrap(),
@@ -879,6 +905,8 @@ mod tests {
         let mut runner = Graph20 {
             prefill: None,
             decode: None,
+            paired: None,
+            paired_data: None,
             data: CudaBuffer::alloc_on(0, PICK + WORDS + 1).unwrap(),
             control: CudaBuffer::from_host_on(0, &[0; 7]).unwrap(),
             plans: CudaBuffer::from_host_on(0, &[0; G20_FIELDS * G20_LAYERS + 2]).unwrap(),
@@ -1125,5 +1153,120 @@ mod tests {
                 .is_err()
         );
         assert_eq!(out, [32.0, 64.0]);
+    }
+}
+
+
+
+pub(crate) const G20_PAIRED_WIDTH: usize = 16;
+// Keep this private arena layout in sync with LAYER_* in the PTX crate.
+// Each token uses the existing FP32 hidden/FFN offsets, followed by control.
+const BP_LOGITS: usize = G20_SCRATCH;
+const BP_STRIDE: usize = BP_LOGITS + 7;
+const BP_HIDDEN: usize = G20_PAIRED_WIDTH * BP_STRIDE;
+const BP_MAX_GROUPS: usize = (G20_PAIRED_WIDTH * 4 + G20_EXPERTS) / 2;
+const BP_REQUEST: usize = BP_HIDDEN + G20_PAIRED_WIDTH * G20_DIM + 2 + 3 * BP_MAX_GROUPS;
+const BP_WORDS: usize = BP_REQUEST + 2;
+const BP_MIX: &str = "rust_gpt20_mix";
+const BP_OPEN: &str = "rust_gpt20_layer_open";
+const BP_SAVE: &str = "rust_gpt20_layer_save";
+const BP_PLAN: &str = "rust_gpt20_layer_plan";
+const BP_GATE: &str = "rust_gpt20_layer_gate2";
+const BP_DOWN: &str = "rust_gpt20_layer_down2";
+const BP_ADVANCE: &str = "rust_gpt20_batch_advance";
+const BP_REPORT: &str = "rust_gpt20_batch_report";
+
+impl Graph20 {
+    fn capture_paired(&self, owner: &Projections) -> Result<CudaGraphExec> {
+        let arena = self.paired_data.as_ref().ok_or_else(|| anyhow!("missing paired prefill arena"))?;
+        if arena.len() != BP_WORDS { bail!("bad paired prefill scratch layout"); }
+        let ptr = arena.as_ptr().cast_mut();
+        let call = |sym: &str, grid: usize, threads: usize, arg: u32, token: Option<usize>| -> Result<()> {
+            let mut w = owner.weights.as_ptr();
+            let mut plans = self.plans.as_ptr();
+            let mut batch = ptr;
+            let mut data = match token {
+                None => self.data.as_ptr().cast_mut(),
+                Some(t) => {
+                    if t >= G20_PAIRED_WIDTH || sym != BP_MIX {
+                        bail!("invalid per-token paired prefill stage");
+                    }
+                    ptr.wrapping_add(t * BP_STRIDE)
+                }
+            };
+            let mut control = match token {
+                None => self.control.as_ptr().cast_mut(),
+                Some(_) => data.wrapping_add(BP_LOGITS).cast::<u32>(),
+            };
+            let mut arg = arg;
+            let mut args = [
+                (&raw mut w).cast::<c_void>(), (&raw mut data).cast(),
+                (&raw mut control).cast(), (&raw mut plans).cast(),
+                (&raw mut batch).cast(), (&raw mut arg).cast(),
+            ];
+            // SAFETY: all paired kernels use the same six-argument ABI.
+            // The bounded arena holds disjoint token records and the task list.
+            // Only the pointwise mix takes a record as its data/control pair;
+            // it never reads the rotary argument. The stream owns every buffer.
+            unsafe { launch_rust_kernel_shared(sym, (grid as u32, 1, 1),
+                (threads as u32, 1, 1), 0, owner.device.stream, &mut args) }
+        };
+        const MIX_GRID: usize = G20_DIM.div_ceil(128);
+        const ACT_GRID: usize = (4 * G20_DIM).div_ceil(128);
+        owner.device.capture(|| {
+            for layer in 0..G20_LAYERS as u32 {
+                for token in 0..G20_PAIRED_WIDTH {
+                    call(BP_OPEN, MIX_GRID, 128, token as u32, None)?;
+                    self.stage(owner, G20_SYMBOLS[0], G20_NORM_BLOCKS, 0, layer)?;
+                    self.stage(owner, G20_SYMBOLS[1], (G20_Q + 2 * G20_KV).div_ceil(8), 0, layer)?;
+                    self.stage(owner, G20_SYMBOLS[2], ((G20_Q + G20_KV)/2).div_ceil(128), 0, layer)?;
+                    self.stage(owner, G20_SYMBOLS[3], 64, (G20_CONTEXT * 4) as u32, layer)?;
+                    self.stage(owner, G20_SYMBOLS[4], G20_DIM.div_ceil(8), 0, layer)?;
+                    self.stage(owner, G20_SYMBOLS[0], G20_NORM_BLOCKS, 0, layer + G20_LAYERS as u32)?;
+                    self.route(owner, layer)?;
+                    call(BP_SAVE, (2 * G20_DIM + 4).div_ceil(128), 128, token as u32, None)?;
+                }
+                call(BP_PLAN, 1, 32, G20_PAIRED_WIDTH as u32, None)?;
+                call(BP_GATE, 2 * BP_MAX_GROUPS * (G20_DIM / 4), 128, layer, None)?;
+                for t in 0..G20_PAIRED_WIDTH { call(BP_MIX, ACT_GRID, 128, layer + G20_LAYERS as u32, Some(t))?; }
+                call(BP_DOWN, BP_MAX_GROUPS * (G20_DIM / 4), 128, layer, None)?;
+                for t in 0..G20_PAIRED_WIDTH { call(BP_MIX, MIX_GRID, 128, layer, Some(t))?; }
+                call(BP_ADVANCE, (G20_PAIRED_WIDTH * G20_DIM).div_ceil(128), 128, layer, None)?;
+            }
+            call(BP_REPORT, 1, 32, 0, None)?;
+            Ok(())
+        })
+    }
+}
+
+impl Projections {
+    pub(crate) fn has_paired_prefill(&self) -> bool {
+        self.graph20.as_ref().is_some_and(|p| p.paired.is_some())
+    }
+
+    pub(crate) fn run_paired_prefill(&mut self, position: usize, embeddings: &[f32]) -> Result<()> {
+        if self.lost || position > G20_CONTEXT - G20_PAIRED_WIDTH
+            || embeddings.len() != G20_PAIRED_WIDTH * G20_DIM
+            || embeddings.iter().any(|v| !v.is_finite()) {
+            bail!("invalid paired GPT-OSS prefill input");
+        }
+        let runner = self.graph20.as_mut().ok_or_else(|| anyhow!("missing GPT-OSS graph"))?;
+        let buffer = runner.paired_data.as_mut().ok_or_else(|| anyhow!("missing paired scratch"))?;
+        buffer.copy_from_host_at(BP_HIDDEN, embeddings)?;
+        // Each replay resets the accumulated failure flag before writing KV.
+        buffer.copy_from_host_at(BP_REQUEST, &[f32::from_bits(position as u32), 0.0])?;
+        let exec = runner.paired.as_ref().ok_or_else(|| anyhow!("missing paired graph"))?;
+        let launched = self.device.launch_graph(exec);
+        if let Err(e) = self.device.sync() {
+            self.lost = true;
+            return Err(e);
+        }
+        launched?;
+        let mut reply = [0u32; 2];
+        runner.control.copy_prefix_to_host(&mut reply)?;
+        if reply[0] as usize != position + G20_PAIRED_WIDTH || reply[1] != 0 {
+            bail!("paired GPT-OSS graph returned an invalid position or numerical status");
+        }
+        Ok(())
     }
 }

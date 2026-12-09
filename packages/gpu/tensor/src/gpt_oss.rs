@@ -73,6 +73,8 @@ struct Kv {
 pub enum Backend {
     Cpu,
     Cuda,
+    /// Hosted 20B CUDA with FP32 paired expert projections during prefill.
+    CudaPaired,
     /// Hosted 20B CUDA with approximate INT8 activations at the vocabulary head.
     CudaInt8Head,
     Hybrid,
@@ -83,6 +85,7 @@ impl Backend {
         match self {
             Self::Cpu => "mrml-cpu",
             Self::Cuda => "mrml-cuda",
+            Self::CudaPaired => "mrml-cuda-paired",
             Self::CudaInt8Head => "mrml-cuda-int8-head",
             Self::Hybrid => "mrml-hybrid",
         }
@@ -221,9 +224,10 @@ impl GptOssEngine {
     fn prepare_backend(&mut self, backend: Backend) -> Result<()> {
         match backend {
             Backend::Cpu => Ok(()),
-            Backend::Cuda | Backend::CudaInt8Head => {
+            Backend::Cuda | Backend::CudaPaired | Backend::CudaInt8Head => {
                 #[cfg(feature = "cuda")]
                 {
+                    use crate::cuda::gpt_oss::Graph20Mode;
                     if self.size != ModelSize::Small {
                         bail!("use --backend hybrid for 120B");
                     }
@@ -250,10 +254,15 @@ impl GptOssEngine {
                     let rotations: Vector<f32> = (0..MAX_POSITIONS)
                         .flat_map(|pos| rotary_pairs(pos).into_iter().flat_map(|(c, s)| [c, s]))
                         .collect();
+                    let mode = match backend {
+                        Backend::CudaPaired => Graph20Mode::PairedPrefill,
+                        Backend::CudaInt8Head => Graph20Mode::Int8Head,
+                        _ => Graph20Mode::Fp32,
+                    };
                     self.projections
                         .as_mut()
                         .expect("CUDA selected")
-                        .load_graph20(&extents, &rotations, backend == Backend::CudaInt8Head)?;
+                        .load_graph20(&extents, &rotations, mode)?;
                     Ok(())
                 }
                 #[cfg(not(feature = "cuda"))]
@@ -1068,7 +1077,33 @@ impl GptOssEngine {
         }
         #[cfg(feature = "cuda")]
         if self.projections.as_ref().is_some_and(|p| p.has_graph20()) {
-            for (i, &id) in input.iter().enumerate() {
+            use crate::cuda::gpt_oss::G20_PAIRED_WIDTH as WIDTH;
+            // Leave at least the final token for the existing vocabulary graph.
+            let mut paired_prefix = 0;
+            if input.len() > WIDTH
+                && self.projections.as_ref().is_some_and(|p| p.has_paired_prefill())
+            {
+                let mut embeddings = Vector::with_capacity(WIDTH * DIM)
+                    .map_err(|_| anyhow!("GPT-OSS paired embedding allocation failed"))?;
+                for chunk in input[..input.len() - 1].chunks_exact(WIDTH) {
+                    if self.broken || chunk.iter().any(|&id| id as usize >= VOCAB) {
+                        bail!("GPT-OSS paired graph token refused");
+                    }
+                    embeddings.clear();
+                    for &id in chunk {
+                        embeddings.extend(self.embedding(id)?);
+                    }
+                    self.broken = true;
+                    self.projections
+                        .as_mut()
+                        .expect("CUDA graph installed")
+                        .run_paired_prefill(self.position, &embeddings)?;
+                    self.position += WIDTH;
+                    self.broken = false;
+                    paired_prefix += WIDTH;
+                }
+            }
+            for (i, &id) in input.iter().enumerate().skip(paired_prefix) {
                 if self.broken || id as usize >= VOCAB {
                     bail!("GPT-OSS graph token refused");
                 }
@@ -1504,5 +1539,52 @@ mod chat_tests {
         assert_eq!(expired_turns(5, &turns, 6, 4, 24).unwrap(), 2);
         assert_eq!(expired_turns(5, &turns, 6, 4, 15).unwrap(), 3);
         assert!(expired_turns(5, &turns, 6, 4, 14).is_err());
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a local GPT-OSS 20B MXFP4 model and a compatible CUDA GPU"]
+    fn cuda_paired_prefill_matches_ordinary_cuda() {
+        let path = mrml_runtime::environment_variable("MRML_GPT_OSS_TEST_MODEL")
+            .expect("set MRML_GPT_OSS_TEST_MODEL to a local GPT-OSS 20B MXFP4 GGUF");
+
+        fn evaluate(path: &str, backend: Backend) -> Vector<u32> {
+            let mut engine = GptOssEngine::open(path).unwrap();
+            engine.prepare_backend(backend).unwrap();
+            assert_eq!(
+                engine.projections.as_ref().unwrap().has_paired_prefill(),
+                backend == Backend::CudaPaired
+            );
+            let inputs: Vector<u32> = (0..1024).map(|n| (n * 211 + 137) % 8192).collect();
+            let mut results = Vector::new();
+            // Leave one final token for ordinary vocabulary selection even
+            // when the input length is an exact multiple of the batch width.
+            for length in [15, 16, 17, 31, 32, 33] {
+                engine.retain_system_prefix(0);
+                let mut next = engine.next_from(&inputs[..length]).unwrap();
+                results.push(next);
+                for _ in 0..4 {
+                    next = engine.next_from(&[next]).unwrap();
+                    results.push(next);
+                }
+                assert_eq!(engine.position, length + 4);
+            }
+            engine.retain_system_prefix(0);
+            let mut previous = 0;
+            for endpoint in [121, 138, 1007, 1024] {
+                results.push(engine.next_from(&inputs[previous..endpoint]).unwrap());
+                assert_eq!(engine.position, endpoint);
+                previous = endpoint;
+            }
+            assert!(engine.next_from(&[1]).is_err());
+            assert_eq!(engine.position, 1024);
+            engine.retain_system_prefix(0);
+            assert_eq!(engine.next_from(&inputs[..15]).unwrap(), results[0]);
+            results
+        }
+
+        let expected = evaluate(path.as_str(), Backend::Cuda);
+        let actual = evaluate(path.as_str(), Backend::CudaPaired);
+        assert_eq!(actual, expected);
     }
 }

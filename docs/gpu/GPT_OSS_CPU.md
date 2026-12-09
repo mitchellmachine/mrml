@@ -46,6 +46,30 @@ reported without a CPU retry.
 
 See the [patent engineering record](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-interactive-chat).
 
+### Experimental FP32 paired prefill
+
+Use **--backend cuda-paired** with the hosted 20B model to reduce the
+wait while evaluating a long prompt or rebuilding shifted chat history.
+It processes complete 16-position groups before the last prompt token.
+Within each layer, attention runs in the original causal order. A pair
+of inputs routed to the same expert can share its decoded weight read,
+but each input keeps its own binary32 dot product and residual order.
+The final vocabulary projection and one-token decode use ordinary FP32
+CUDA. There is no CPU fallback, INT8 head, 120B, or Gigakernel support
+in this mode. The existing CPU default and explicit CUDA mode are
+unchanged. The extra GPU arena is about 2.5 MiB, excluding CUDA graph
+overhead.
+
+On the RTX 5070 Ti with the checksum-pinned weights above, a prior
+prototype cut median rollover first-token time from 4.29 s to 3.11 s
+across six interleaved pairs on two synthetic conversations. Rebuilding
+evaluated 832 or 855 positions after dropping the oldest turn. All 60
+paired replies matched the ordinary CUDA token IDs. This measures
+long-context prefill rather than decode tokens/s, and does not establish
+the same gain for other GPUs or prompts.
+
+See the [engineering screen](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-20b-paired-prefill).
+
 ### Experimental INT8 vocabulary head
 
 Use `--backend cuda-int8-head` on the 20B model to try packed CUDA
