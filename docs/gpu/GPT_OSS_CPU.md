@@ -206,6 +206,29 @@ while down projection was essentially unchanged (0.90 to 0.91 ms).
 The speed figures above are uninstrumented. These are short-context,
 single-stream results and are not a general quality or portability claim.
 
+### Parallel exact normalization
+
+The resident graph partitions the 2,880-element normalization output
+across 16 CUDA blocks. Each uses the same existing 128-lane FP32
+reduction and writes only its assigned tiles, including the partial
+tail. There is no second launch or new scratch allocation. The graph
+still waits for the normalization launch before consuming the vector.
+
+On the RTX 5070 Ti, five interleaved fresh runs per build with the
+same pinned GGUF, 55-token framed prompt, and 128-token generation
+cap measured **165.2 to 175.4 decode tokens/s** (+6.2%) with byte-identical
+answers. Median first token excluding model load was 0.275 to 0.256 s;
+median reply-ready time including load was 3.574 to 3.489 s. Two
+separate 74-token prompts with 64- and 48-token output caps also
+matched their original answers byte for byte.
+
+Separate Nsight Systems captures of the last 64 decode intervals
+measured normalization at 0.442 to 0.091 ms/token, with the same 49
+normalization launches per token. Total interval time fell from
+6.102 to 5.749 ms/token. The gate/up and down projections were
+essentially unchanged. The throughput figures above are uninstrumented,
+single-stream hosted CUDA results, not Graphics API or native-device timings.
+
 ## GPT-OSS 120B hybrid preview
 
 The [pinned 120B MXFP4 GGUF](https://huggingface.co/ggml-org/gpt-oss-120b-GGUF/blob/7200b74bea78b0a2964ef9f3897eefa401e890ff/gpt-oss-120b-MXFP4.gguf)

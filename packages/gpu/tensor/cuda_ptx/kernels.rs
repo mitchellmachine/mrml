@@ -1955,6 +1955,11 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_norm(
     const TILE: usize = 128;
     const FULL: usize = G20_DIM / TILE;
     const _: () = assert!(FULL == 22);
+    // Every block reads the same immutable source and computes the
+    // identical 128-lane sum. Each output tile belongs to exactly one
+    // block, including the tail. The next stream node sees the whole
+    // vector after this launch completes.
+    let tile_owner = _block_idx_x() as usize;
     let tid = _thread_idx_x() as usize;
     let mut sum = 0.0;
     macro_rules! normalize_tiles {
@@ -1973,10 +1978,12 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_norm(
             let square = g20_value(block_sum(sum), ctrl);
             let inv = ptx_rsqrt(square / G20_DIM as f32 + 1.0e-5);
             $(
-                *buf.add(G20_NORM + tid + $tile * TILE) =
-                    g20_value(($v * inv) * *norm.add(tid + $tile * TILE), ctrl);
+                if $tile % 16 == tile_owner {
+                    *buf.add(G20_NORM + tid + $tile * TILE) =
+                        g20_value(($v * inv) * *norm.add(tid + $tile * TILE), ctrl);
+                }
             )+
-            if tid < G20_DIM % TILE {
+            if FULL % 16 == tile_owner && tid < G20_DIM % TILE {
                 *buf.add(G20_NORM + tid + FULL * TILE) =
                     g20_value((tail * inv) * *norm.add(tid + FULL * TILE), ctrl);
             }

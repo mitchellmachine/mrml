@@ -1,5 +1,15 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS 20B normalization tiles
+
+- **Result:** **NOT_TRIGGERED** for conventional output tiling of the
+  existing single-device FP32 operation. This is a technical screen,
+  not legal clearance.
+- **Scope:** repeat the unchanged reduction within independent blocks
+  and partition disjoint output tiles. No cross-device reduction, new
+  cache policy, matrix instruction, quantization, wire format, or
+  change to the model, backend selection, or authority.
+
 ## 2026-12-09 - Hosted GPT-OSS 20B expert projection scheduling
 
 - **Result:** **NOT_TRIGGERED**; schedules existing operations on one GPU.
