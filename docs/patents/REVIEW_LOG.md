@@ -1,5 +1,25 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS CUDA projections
+
+- **Result:** **TRIGGERED**, narrow extension of the hosted CPU screen below.
+- **Scope:** bind the same validated tensor-data file ranges to a single
+  resident buffer. One warp per MXFP4 row decodes the published E8M0/E2M1
+  values into binary32 and performs ordinary binary32 multiplication,
+  addition and shuffle reduction. The existing Q8_0 kernel is reused.
+- **Scope exclusions:** [US20250285207A1](https://patents.google.com/patent/US20250285207A1/en)
+  describes specialized tensor-core circuitry for mixed MX formats; the
+  preview issues no tensor-core instructions and does not configure such
+  circuitry. [US20260023817A1](https://patents.google.com/patent/US20260023817A1/en)
+  converts floating-point dot products to signed-integer work; this path
+  multiplies and accumulates decoded floating-point values instead.
+  [WO2026039678A1](https://patents.google.com/patent/WO2026039678A1/en)
+  changes how scales or numbers are encoded at smaller granularity; the
+  preview never generates new scales or changes the 32-weight block format.
+  The CPU record's exclusions for merged sparsity metadata, multi-tier
+  scaling, hot expert caches and training remain in effect. Scope is only
+  this hosted FP32 projection; no Canadian status or clearance is inferred.
+
 ## 2026-12-09 - Hosted GPT-OSS 20B CPU inference preview
 
 - **Result:** **TRIGGERED**, scoped technical screen; no opinion on freedom to operate.

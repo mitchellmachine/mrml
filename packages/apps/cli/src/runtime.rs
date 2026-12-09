@@ -407,29 +407,44 @@ async fn async_main() -> mrml_error::Result<()> {
 }
 
 fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
+    use mrml_agent::GptOssBackend;
     use mrml_error::{anyhow, bail};
     use mrml_runtime::mrml_eprintln as eprintln;
 
+    const USAGE: &str = "mrml-cli gpt-oss MODEL.gguf PROMPT [MAX_NEW_TOKENS] [--backend cpu|cuda]";
     if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
-        println!("Usage: mrml-cli gpt-oss MODEL.gguf PROMPT [MAX_NEW_TOKENS]");
-        println!("Local GPT-OSS 20B MXFP4 CPU preview. Single prompt, ASCII input, no tools.");
+        println!("Usage: {}", USAGE);
+        println!("Local GPT-OSS 20B MXFP4 preview. CPU by default. Single prompt, ASCII input, no tools.");
         return Ok(());
     }
     let [path, prompt, rest @ ..] = args else {
-        bail!("usage: mrml-cli gpt-oss MODEL.gguf PROMPT [MAX_NEW_TOKENS]");
+        bail!("usage: {}", USAGE);
     };
-    let max = match rest {
+    let (positionals, backend) = match rest {
+        [prefix @ .., flag, value] if flag.as_str() == "--backend" => {
+            let backend = match value.as_str() {
+                "cpu" => GptOssBackend::Cpu,
+                "cuda" => GptOssBackend::Cuda,
+                _ => bail!("GPT-OSS backend must be cpu or cuda"),
+            };
+            (prefix, backend)
+        }
+        _ => (rest, GptOssBackend::Cpu),
+    };
+    let max = match positionals {
         [] => 32,
         [n] => n.parse::<usize>().map_err(|_| anyhow!("invalid output token budget"))?,
-        _ => bail!("usage: mrml-cli gpt-oss MODEL.gguf PROMPT [MAX_NEW_TOKENS]"),
+        _ => bail!("usage: {}", USAGE),
     };
-    let run = mrml_agent::run_gpt_oss_text(path.as_str(), prompt.as_str(), max)
+    let start = mrml_runtime::Instant::now();
+    let run = mrml_agent::run_gpt_oss_text_with_backend(path.as_str(), prompt.as_str(), max, backend)
         .map_err(mrml_error::Error::with_source)?;
+    let reply_ready_seconds = start.elapsed().as_secs_f64();
     println!("{}", run.answer);
     eprintln!(
-        "backend=mrml-cpu prompt_tokens={} generated_tokens={} load_seconds={:.3} first_token_seconds={:.3} decode_seconds={:.3} stop={}",
-        run.prompt_tokens, run.generated_tokens, run.load_seconds, run.first_token_seconds,
-        run.decode_seconds, run.stop
+        "backend={} prompt_tokens={} generated_tokens={} load_seconds={:.3} first_token_seconds={:.3} decode_seconds={:.3} reply_ready_seconds={:.3} stop={}",
+        backend.label(), run.prompt_tokens, run.generated_tokens, run.load_seconds,
+        run.first_token_seconds, run.decode_seconds, reply_ready_seconds, run.stop,
     );
     Ok(())
 }

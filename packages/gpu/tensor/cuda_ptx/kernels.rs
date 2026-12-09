@@ -538,6 +538,52 @@ pub unsafe extern "ptx-kernel" fn rust_graphics_q8_matvec(
     q8_matvec::<false>(weights, input, output, rows, cols)
 }
 
+
+/// Ordinary FP32 dot product over one row of already-packed MXFP4 blocks.
+/// Hosted launch only: one whole warp per row, no guest kernel ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_cuda_gpt_oss_mxfp4_matvec(
+    weights: *const u8,
+    input: *const f32,
+    output: *mut f32,
+    rows: i32,
+    cols: i32,
+) {
+    let thread = _thread_idx_x() as usize;
+    let lane = thread & 31;
+    let row = _block_idx_x() as usize * (_block_dim_x() as usize / 32) + thread / 32;
+    // The predicate is uniform across the warp, including partial final blocks.
+    if row >= rows as usize {
+        return;
+    }
+    let blocks = cols as usize / 32;
+    let row_weights = weights.add(row * blocks * 17);
+    let mut sum = 0.0;
+    for block in 0..blocks {
+        let encoded = row_weights.add(block * 17);
+        let exponent = *encoded;
+        let packed = *encoded.add(1 + (lane & 15));
+        let code = if lane < 16 { packed & 15 } else { packed >> 4 };
+        let absolute = match code & 7 {
+            0 => 0.0, 1 => 0.5, 2 => 1.0, 3 => 1.5,
+            4 => 2.0, 5 => 3.0, 6 => 4.0, _ => 6.0,
+        };
+        let signed = if code & 8 == 0 { absolute } else { -absolute };
+        let scale = f32::from_bits(if exponent == 0 { 1 << 22 } else { u32::from(exponent) << 23 });
+        // The reserved exponent must fail even if a later activation is zero.
+        if exponent == 255 {
+            sum = f32::NAN;
+        } else {
+            sum += (signed * scale) * *input.add(block * 32 + lane);
+        }
+    }
+    let total = warp_sum(sum);
+    if lane == 0 {
+        *output.add(row) = total;
+    }
+}
+
+
 #[inline(always)]
 unsafe fn q8_matvec<const SOFT_CAP: bool>(
     weights: *const u8,
