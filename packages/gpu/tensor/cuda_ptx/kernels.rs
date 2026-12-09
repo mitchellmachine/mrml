@@ -1859,3 +1859,492 @@ pub unsafe extern "ptx-kernel" fn rust_cuda_moe_down_q4_gemma4_26b(
         *out.add(row) = combined;
     }
 }
+
+// Hosted 20B single-token graph. No guest launch ID exposes this fixed ABI.
+// The host resolves and bounds every weight extent before graph creation.
+const G20_DIM: usize = 2880;
+const G20_Q: usize = 4096;
+const G20_KV: usize = 512;
+const G20_CTX: usize = 1024;
+const G20_LAYERS: usize = 24;
+const G20_VOCAB: usize = 201088;
+const G20_NORM: usize = G20_DIM;
+const G20_QKV: usize = G20_NORM + G20_DIM;
+const G20_ATTN: usize = G20_QKV + G20_Q + 2 * G20_KV;
+const G20_ACT: usize = G20_ATTN + G20_Q;
+const G20_DOWN: usize = G20_ACT + 4 * G20_DIM;
+const G20_ROUTE: usize = G20_DOWN + 4 * G20_DIM;
+const G20_LOGITS: usize = G20_ROUTE + 36;
+const G20_PICK: usize = G20_LOGITS + G20_VOCAB;
+const G20_CACHE: usize = G20_PICK + 2 * 512;
+const G20_PLANS: usize = 19;
+const G20_MX_ROW: usize = G20_DIM / 32 * 17;
+
+#[inline(always)]
+unsafe fn g20_value(x: f32, ctrl: *mut u32) -> f32 {
+    if !x.is_finite() {
+        asm!("{{ .reg .u32 old; atom.global.or.b32 old, [{p}], 1; }}", p=in(reg64)ctrl.add(1) as u64);
+        0.0
+    } else {
+        x
+    }
+}
+
+#[inline(always)]
+unsafe fn g20_offset(w: *const u8, plan: *const u64, layer: u32, field: usize) -> *const u8 {
+    w.add(*plan.add(layer as usize * G20_PLANS + field) as usize)
+}
+
+#[inline(always)]
+unsafe fn g20_qdot(w: *const u8, x: *const f32, cols: usize, lane: usize) -> f32 {
+    let mut sum = 0.0;
+    for b in 0..cols / 32 {
+        let block = w.add(b * 34);
+        let s = f16_to_f32(*block as u16 | ((*block.add(1) as u16) << 8));
+        let a = *block.add(2 + lane) as i8 as f32;
+        let c = *block.add(18 + lane) as i8 as f32;
+        sum += s * (a * *x.add(b * 32 + lane) + c * *x.add(b * 32 + lane + 16));
+    }
+    half_warp_sum(sum)
+}
+
+#[inline(always)]
+unsafe fn g20_mx_weight(block: *const u8, lane: usize) -> f32 {
+    let e = *block;
+    let packed = *block.add(1 + (lane & 15));
+    let code = if lane < 16 { packed & 15 } else { packed >> 4 };
+    let mag = match code & 7 {
+        0 => 0.0,
+        1 => 0.5,
+        2 => 1.0,
+        3 => 1.5,
+        4 => 2.0,
+        5 => 3.0,
+        6 => 4.0,
+        _ => 6.0,
+    };
+    let val = if code & 8 == 0 { mag } else { -mag };
+    let scale = f32::from_bits(if e == 0 { 1 << 22 } else { u32::from(e) << 23 });
+    val * scale
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_norm(
+    w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    plan: *const u64,
+    _rope: *const f32,
+    layer: u32,
+) {
+    let norm = if layer < G20_LAYERS as u32 {
+        g20_offset(w, plan, layer, 0)
+    } else if layer < 2 * G20_LAYERS as u32 {
+        g20_offset(w, plan, layer - G20_LAYERS as u32, 10)
+    } else {
+        g20_offset(w, plan, G20_LAYERS as u32, 0)
+    } as *const f32;
+    let tid = _thread_idx_x() as usize;
+    let step = _block_dim_x() as usize;
+    let mut sum = 0.0;
+    let mut i = tid;
+    while i < G20_DIM {
+        let v = *buf.add(i);
+        sum += v * v;
+        i += step;
+    }
+    let square = g20_value(block_sum(sum), ctrl);
+    let inv = ptx_rsqrt(square / G20_DIM as f32 + 1.0e-5);
+    i = tid;
+    while i < G20_DIM {
+        *buf.add(G20_NORM + i) = g20_value((*buf.add(i) * inv) * *norm.add(i), ctrl);
+        i += step;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_qkv(
+    w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    plan: *const u64,
+    _rope: *const f32,
+    layer: u32,
+) {
+    let row = (global_index() / 16) as usize;
+    let lane = (_thread_idx_x() & 15) as usize;
+    if row >= G20_Q + 2 * G20_KV {
+        return;
+    }
+    let (base, index) = if row < G20_Q {
+        (1, row)
+    } else if row < G20_Q + G20_KV {
+        (3, row - G20_Q)
+    } else {
+        (5, row - G20_Q - G20_KV)
+    };
+    let weight = g20_offset(w, plan, layer, base).add(index * (G20_DIM / 32 * 34));
+    let ans = g20_qdot(weight, buf.add(G20_NORM), G20_DIM, lane);
+    if lane == 0 {
+        let bias = g20_offset(w, plan, layer, base + 1) as *const f32;
+        *buf.add(G20_QKV + row) = g20_value(ans + *bias.add(index), ctrl);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_kv(
+    _w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    _plan: *const u64,
+    rope: *const f32,
+    layer: u32,
+) {
+    let pair = global_index() as usize;
+    if pair >= (G20_Q + G20_KV) / 2 {
+        return;
+    }
+    let position = *ctrl as usize;
+    let within = pair & 31;
+    let i = (pair / 32) * 64 + within;
+    let c = *rope.add(position * 64 + 2 * within);
+    let s = *rope.add(position * 64 + 2 * within + 1);
+    let a = *buf.add(G20_QKV + i);
+    let b = *buf.add(G20_QKV + i + 32);
+    let x = g20_value(a * c - b * s, ctrl);
+    let y = g20_value(b * c + a * s, ctrl);
+    if i < G20_Q {
+        *buf.add(G20_QKV + i) = x;
+        *buf.add(G20_QKV + i + 32) = y;
+    } else {
+        let k = i - G20_Q;
+        let base = G20_CACHE + (layer as usize * 2 * G20_CTX + position) * G20_KV;
+        let value = G20_QKV + G20_Q + G20_KV + k;
+        *buf.add(base + k) = x;
+        *buf.add(base + k + 32) = y;
+        *buf.add(base + G20_CTX * G20_KV + k) = *buf.add(value);
+        *buf.add(base + G20_CTX * G20_KV + k + 32) = *buf.add(value + 32);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_attention(
+    w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    plan: *const u64,
+    _rope: *const f32,
+    layer: u32,
+) {
+    let h = _block_idx_x() as usize;
+    let t = _thread_idx_x() as usize;
+    let position = *ctrl as usize;
+    let start = if layer & 1 == 0 {
+        (position + 1).saturating_sub(128)
+    } else {
+        0
+    };
+    let count = position - start + 1;
+    let sink = g20_value(*(g20_offset(w, plan, layer, 7) as *const f32).add(h), ctrl);
+    let key = buf.add(G20_CACHE + ((layer as usize * 2 * G20_CTX + start) * G20_KV) + (h / 8) * 64);
+    let q = buf.add(G20_QKV + h * 64);
+    let mut max = sink;
+    let mut p = t;
+    while p < count {
+        let mut score = 0.0;
+        let k = key.add(p * G20_KV);
+        for d in 0..64 {
+            score += *q.add(d) * *k.add(d);
+        }
+        let score = g20_value(score * 0.125, ctrl);
+        max = ptx_max(max, score);
+        attention_store(p as u32, score);
+        p += 128;
+    }
+    let max = block_max(max);
+    block_sync();
+    let mut sum = if t == 0 { fast_exp(sink - max) } else { 0.0 };
+    p = t;
+    while p < count {
+        let probability = fast_exp(attention_load(p as u32) - max);
+        attention_store(p as u32, probability);
+        sum += probability;
+        p += 128;
+    }
+    let inv = 1.0 / block_sum(sum);
+    if t < 64 {
+        let v = key.add(G20_CTX * G20_KV + t);
+        let mut result = 0.0;
+        for j in 0..count {
+            result += attention_load(j as u32) * *v.add(j * G20_KV);
+        }
+        *buf.add(G20_ATTN + h * 64 + t) = g20_value(result * inv, ctrl);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_output(
+    w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    plan: *const u64,
+    _rope: *const f32,
+    layer: u32,
+) {
+    let row = (global_index() / 16) as usize;
+    let lane = (_thread_idx_x() & 15) as usize;
+    if row >= G20_DIM {
+        return;
+    }
+    let weight = g20_offset(w, plan, layer, 8).add(row * (G20_Q / 32 * 34));
+    let ans = g20_qdot(weight, buf.add(G20_ATTN), G20_Q, lane);
+    if lane == 0 {
+        let bias = *(g20_offset(w, plan, layer, 9) as *const f32).add(row);
+        *buf.add(row) = g20_value(*buf.add(row) + (ans + bias), ctrl);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_router(
+    w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    plan: *const u64,
+    _rope: *const f32,
+    layer: u32,
+) {
+    let t = _thread_idx_x() as usize;
+    let lane = t & 31;
+    let score = buf.add(G20_ROUTE);
+    for id in (t / 32..32).step_by(4) {
+        let weight = (g20_offset(w, plan, layer, 11) as *const f32).add(id * G20_DIM);
+        let x = buf.add(G20_NORM);
+        let mut sum = 0.0;
+        for i in (lane..G20_DIM).step_by(32) {
+            sum += *weight.add(i) * *x.add(i);
+        }
+        let sum = warp_sum(sum);
+        if lane == 0 {
+            let bias = *(g20_offset(w, plan, layer, 12) as *const f32).add(id);
+            *score.add(id) = g20_value(sum + bias, ctrl);
+        }
+    }
+    block_sync();
+    if t == 0 {
+        let mut used = 0u32;
+        let mut total = 0.0;
+        let mut max = 0.0;
+        for slot in 0..4 {
+            let mut best = f32::NEG_INFINITY;
+            let mut found = 0;
+            for id in 0..32 {
+                let x = *score.add(id);
+                if used & (1 << id) == 0 && x > best {
+                    found = id;
+                    best = x;
+                }
+            }
+            if slot == 0 {
+                max = best;
+            }
+            used |= 1 << found;
+            *ctrl.add(3 + slot) = found as u32;
+            let s = fast_exp(best - max);
+            *score.add(32 + slot) = s;
+            total += s;
+        }
+        for i in 0..4 {
+            *score.add(32 + i) /= total;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_gateup(
+    w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    plan: *const u64,
+    _rope: *const f32,
+    layer: u32,
+) {
+    let row = (global_index() / 32) as usize;
+    if row >= 4 * G20_DIM {
+        return;
+    }
+    let lane = (_thread_idx_x() & 31) as usize;
+    let slot = row / G20_DIM;
+    let r = row % G20_DIM;
+    let expert = *ctrl.add(3 + slot) as usize;
+    let gate = g20_offset(w, plan, layer, 13).add((expert * G20_DIM + r) * G20_MX_ROW);
+    let up = g20_offset(w, plan, layer, 15).add((expert * G20_DIM + r) * G20_MX_ROW);
+    let mut gsum = 0.0;
+    let mut usum = 0.0;
+    for i in 0..G20_DIM / 32 {
+        let x = *buf.add(G20_NORM + i * 32 + lane);
+        gsum += g20_mx_weight(gate.add(i * 17), lane) * x;
+        usum += g20_mx_weight(up.add(i * 17), lane) * x;
+    }
+    let gsum = warp_sum(gsum);
+    let usum = warp_sum(usum);
+    if lane == 0 {
+        let offset = expert * G20_DIM + r;
+        let g = g20_value(
+            gsum + *(g20_offset(w, plan, layer, 14) as *const f32).add(offset),
+            ctrl,
+        )
+        .min(7.0);
+        let u = g20_value(
+            usum + *(g20_offset(w, plan, layer, 16) as *const f32).add(offset),
+            ctrl,
+        )
+        .clamp(-7.0, 7.0);
+        *buf.add(G20_ACT + row) = g20_value((g / (1.0 + fast_exp(-1.702 * g))) * (1.0 + u), ctrl);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_down(
+    w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    plan: *const u64,
+    _rope: *const f32,
+    layer: u32,
+) {
+    let row = (global_index() / 32) as usize;
+    if row >= 4 * G20_DIM {
+        return;
+    }
+    let lane = (_thread_idx_x() & 31) as usize;
+    let slot = row / G20_DIM;
+    let r = row % G20_DIM;
+    let expert = *ctrl.add(3 + slot) as usize;
+    let offset = expert * G20_DIM + r;
+    let weight = g20_offset(w, plan, layer, 17).add(offset * G20_MX_ROW);
+    let x = buf.add(G20_ACT + slot * G20_DIM);
+    let mut sum = 0.0;
+    for i in 0..G20_DIM / 32 {
+        sum += g20_mx_weight(weight.add(i * 17), lane) * *x.add(i * 32 + lane);
+    }
+    let sum = warp_sum(sum);
+    if lane == 0 {
+        let bias = *(g20_offset(w, plan, layer, 18) as *const f32).add(offset);
+        *buf.add(G20_DOWN + row) = g20_value(sum + bias, ctrl);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_mix(
+    _w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    _plan: *const u64,
+    _rope: *const f32,
+    _layer: u32,
+) {
+    let i = global_index() as usize;
+    if i < G20_DIM {
+        let mut x = *buf.add(i);
+        for s in 0..4 {
+            x += *buf.add(G20_DOWN + s * G20_DIM + i) * *buf.add(G20_ROUTE + 32 + s);
+        }
+        *buf.add(i) = g20_value(x, ctrl);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_vocab(
+    w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    plan: *const u64,
+    _rope: *const f32,
+    _layer: u32,
+) {
+    let row = (global_index() / 16) as usize;
+    let lane = (_thread_idx_x() & 15) as usize;
+    if row >= G20_VOCAB {
+        return;
+    }
+    let weight = g20_offset(w, plan, 24, 1).add(row * (G20_DIM / 32 * 34));
+    let ans = g20_qdot(weight, buf.add(G20_NORM), G20_DIM, lane);
+    if lane == 0 {
+        *buf.add(G20_LOGITS + row) = g20_value(ans, ctrl);
+    }
+}
+
+#[inline(always)]
+unsafe fn g20_pick_warp(mut best: f32, mut id: u32) -> (f32, u32) {
+    for delta in [16, 8, 4, 2, 1] {
+        let score = shfl_down(best, delta, 31);
+        let token = shfl_down(f32::from_bits(id), delta, 31).to_bits();
+        if score > best || (score == best && token < id) {
+            best = score;
+            id = token;
+        }
+    }
+    (best, id)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_pick(
+    _w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    _plan: *const u64,
+    _rope: *const f32,
+    stage: u32,
+) {
+    let t = _thread_idx_x() as usize;
+    let group = _block_idx_x() as usize;
+    let lane = t & 31;
+    let warp = t / 32;
+    let mut best = f32::NEG_INFINITY;
+    let mut id = u32::MAX;
+    if stage == 0 {
+        for i in (group * 128 + t..G20_VOCAB).step_by(512 * 128) {
+            let score = *buf.add(G20_LOGITS + i);
+            if score > best || (score == best && i < id as usize) {
+                best = score;
+                id = i as u32;
+            }
+        }
+    } else {
+        for i in (t..512).step_by(128) {
+            let score = *buf.add(G20_PICK + 2 * i);
+            let token = (*buf.add(G20_PICK + 2 * i + 1)).to_bits();
+            if score > best || (score == best && token < id) {
+                best = score;
+                id = token;
+            }
+        }
+    }
+    let (best, id) = g20_pick_warp(best, id);
+    if lane == 0 {
+        shared_store(2 * warp as u32, best);
+        shared_store(2 * warp as u32 + 1, f32::from_bits(id));
+    }
+    block_sync();
+    if warp == 0 {
+        let x = if lane < 4 {
+            shared_load(2 * lane as u32)
+        } else {
+            f32::NEG_INFINITY
+        };
+        let i = if lane < 4 {
+            shared_load(2 * lane as u32 + 1).to_bits()
+        } else {
+            u32::MAX
+        };
+        let (x, i) = g20_pick_warp(x, i);
+        if lane == 0 {
+            if stage == 0 {
+                *buf.add(G20_PICK + group * 2) = x;
+                *buf.add(G20_PICK + group * 2 + 1) = f32::from_bits(i);
+            } else {
+                *ctrl.add(2) = i;
+            }
+        }
+    }
+}

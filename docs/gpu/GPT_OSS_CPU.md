@@ -35,14 +35,18 @@ mrml-cli gpt-oss /path/to/gpt-oss-20b-MXFP4.gguf "What is 2 + 2? Reply with one 
 
 The single-prompt path retains the 256-token limit and prints benchmark
 timings to stderr. Both modes allow 1–128 output tokens and use greedy
-decoding in the final channel. CPU is the default. Explicit CUDA runs
-MXFP4 expert and Q8_0 linear projections on the GPU, while attention,
-routing, and tokenization stay on the CPU. The upload omits the host-only token embedding (about 587 MiB). Allow about 12 GiB of free
-VRAM for the tested weights. A CUDA failure is reported without a CPU retry.
+decoding in the final channel. CPU is the default. Explicit CUDA for 20B
+keeps projections, attention, routing, and the FP32 key/value cache on
+the GPU. It replays a captured graph for each token and reads back a
+status and selected token ID rather than intermediate vectors.
+Tokenization and the embedding lookup stay on the host. The upload
+omits the token embedding (about 587 MiB). Allow about 12 GiB of free
+VRAM for the tested weights and graph workspace. A CUDA failure is
+reported without a CPU retry.
 
 See the [patent engineering record](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-interactive-chat).
 
-## Windows CUDA benchmark
+## Earlier Windows CUDA batching benchmark
 
 RTX 5070 Ti, release build, the same checksum-pinned MXFP4 model, and a
 24-token reply cap. Median of three fresh processes per build with
@@ -71,6 +75,29 @@ A separate 96-token, single-prompt run changed decode throughput from
 **21.1 to 38.1 tokens/s**, using the 95 generated tokens after the first
 token. Both builds stopped at the budget and returned the same answer
 text. End-to-end wall time for that sample changed from 10.22 to 6.78 s.
+
+## Windows 20B resident CUDA graph benchmark
+
+On an RTX 5070 Ti, using the same pinned 20B MXFP4 file, the previous
+host-stepped CUDA backend and the resident CUDA graph were each run
+three times in fresh processes with interleaved order. The OS file
+cache was not flushed. The prompt was `Explain the water cycle in detail,
+including each major stage and its role.` (55 framed tokens), with a
+128-token generation cap. All runs reached the cap and printed
+identical text.
+
+| Median | Host-stepped CUDA | Resident CUDA graph |
+| --- | ---: | ---: |
+| Time to first token, excluding load | 1.161 s | 0.431 s |
+| Decode rate, 127 tokens after the first | 39.0 tokens/s | 114.1 tokens/s |
+| End-to-end, including load | 7.294 s | 4.360 s |
+
+The three graph runs measured 114.0–114.2 decode tokens/s. This is a
+single-stream, short-context result, not a claim for all prompt
+lengths, GPUs, or a comparison against llama.cpp. The interactive
+CUDA path also passed a two-turn arithmetic check and repeated
+the first answer after `/reset` without reloading the model.
+
 
 ## GPT-OSS 120B hybrid preview
 

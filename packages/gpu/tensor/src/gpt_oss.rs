@@ -243,7 +243,14 @@ impl GptOssEngine {
                         VOCAB,
                     )?);
                     self.gpu_expert_layers = self.size.layers();
-                    self.cache_host_weights()?;
+                    let extents = self.graph20_extents()?;
+                    let rotations: Vector<f32> = (0..MAX_POSITIONS)
+                        .flat_map(|pos| rotary_pairs(pos).into_iter().flat_map(|(c, s)| [c, s]))
+                        .collect();
+                    self.projections
+                        .as_mut()
+                        .expect("CUDA selected")
+                        .load_graph20(&extents, &rotations)?;
                     Ok(())
                 }
                 #[cfg(not(feature = "cuda"))]
@@ -261,6 +268,52 @@ impl GptOssEngine {
                 bail!("this MRML build does not have CUDA support");
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn graph20_extents(&self) -> Result<Vector<core::ops::Range<usize>>> {
+        use DType::{F32, Mxfp4, Q8_0};
+        let mut out = Vector::new();
+        let mut push = |name: &str, kind: DType, shape: &[usize]| -> Result<()> {
+            let bytes = shape.iter().product::<usize>() / kind.block_size() * kind.type_size();
+            let start = usize::try_from(self.extent(name, kind, shape, 0, bytes)?)?;
+            out.push(
+                start
+                    ..start
+                        .checked_add(bytes)
+                        .ok_or_else(|| anyhow!("CUDA extent overflow"))?,
+            );
+            Ok(())
+        };
+        for layer in 0..LAYERS {
+            let fields: [(&str, DType, &[usize]); crate::cuda::gpt_oss::G20_FIELDS] = [
+                ("attn_norm.weight", F32, &[DIM]),
+                ("attn_q.weight", Q8_0, &[DIM, QW]),
+                ("attn_q.bias", F32, &[QW]),
+                ("attn_k.weight", Q8_0, &[DIM, KVW]),
+                ("attn_k.bias", F32, &[KVW]),
+                ("attn_v.weight", Q8_0, &[DIM, KVW]),
+                ("attn_v.bias", F32, &[KVW]),
+                ("attn_sinks.weight", F32, &[QUERY_HEADS]),
+                ("attn_output.weight", Q8_0, &[QW, DIM]),
+                ("attn_output.bias", F32, &[DIM]),
+                ("post_attention_norm.weight", F32, &[DIM]),
+                ("ffn_gate_inp.weight", F32, &[DIM, EXPERTS]),
+                ("ffn_gate_inp.bias", F32, &[EXPERTS]),
+                ("ffn_gate_exps.weight", Mxfp4, &[DIM, DIM, EXPERTS]),
+                ("ffn_gate_exps.bias", F32, &[DIM, EXPERTS]),
+                ("ffn_up_exps.weight", Mxfp4, &[DIM, DIM, EXPERTS]),
+                ("ffn_up_exps.bias", F32, &[DIM, EXPERTS]),
+                ("ffn_down_exps.weight", Mxfp4, &[DIM, DIM, EXPERTS]),
+                ("ffn_down_exps.bias", F32, &[DIM, EXPERTS]),
+            ];
+            for (stem, kind, shape) in fields {
+                push(&format!("blk.{layer}.{stem}"), kind, shape)?;
+            }
+        }
+        push("output_norm.weight", F32, &[DIM])?;
+        push("output.weight", Q8_0, &[DIM, VOCAB])?;
+        Ok(out)
     }
 
     #[cfg(feature = "cuda")]
@@ -796,7 +849,8 @@ impl GptOssEngine {
             arena.resize(needed, 0);
         }
         let mut biases = Vector::new();
-        for ((stem, expert, _), bytes) in jobs.iter().zip(arena[..needed].chunks_exact_mut(MATRIX)) {
+        for ((stem, expert, _), bytes) in jobs.iter().zip(arena[..needed].chunks_exact_mut(MATRIX))
+        {
             let prefix = format!("blk.{layer}.{stem}");
             let bias = self.bias(&format!("{prefix}.bias"), DIM, Some(*expert))?;
             biases
@@ -1008,6 +1062,27 @@ impl GptOssEngine {
     pub fn next_from(&mut self, input: &[u32]) -> Result<u32> {
         if input.is_empty() || input.len() > MAX_POSITIONS - self.position {
             bail!("empty or oversized GPT-OSS input");
+        }
+        #[cfg(feature = "cuda")]
+        if self.projections.as_ref().is_some_and(|p| p.has_graph20()) {
+            for (i, &id) in input.iter().enumerate() {
+                if self.broken || id as usize >= VOCAB {
+                    bail!("GPT-OSS graph token refused");
+                }
+                self.broken = true;
+                let embedding = self.embedding(id)?;
+                let next = self
+                    .projections
+                    .as_mut()
+                    .expect("CUDA graph installed")
+                    .run_graph20(self.position, &embedding, i + 1 == input.len())?;
+                self.position += 1;
+                self.broken = false;
+                if let Some(token) = next {
+                    return Ok(token);
+                }
+            }
+            bail!("GPT-OSS graph produced no token");
         }
         let step = if self.size == ModelSize::Large {
             PREFILL_CHUNK

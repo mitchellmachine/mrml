@@ -1,5 +1,22 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS 20B resident CUDA graph
+
+- **Result:** **TRIGGERED**, narrow technical screen for device placement
+  and ordinary kernel grouping; no freedom-to-operate determination.
+- **Scope:** use NVIDIA's documented [stream capture and replay](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html)
+  with MRML-owned FP32 kernels, checked Q8_0/MXFP4 weight extents, and a
+  fixed-size per-session FP32 KV cache. The host uploads one embedding and
+  a position; the same learned top-four router, causal mask, sink and
+  output head run on one GPU. Gate and up dot products share one input
+  read, without activation quantization or a new weight format.
+- **Scope exclusions:** [US20260141259A1 claim 1](https://patents.google.com/patent/US20260141259A1/en)
+  concerns overlapping shared-expert work with all-to-all communications;
+  this graph has neither shared-expert traffic nor interdevice exchanges.
+  The prior exclusions for specialized MX circuitry, integer replacement
+  of floating-point dot products, and changing scale encoding still apply.
+
+
 ## 2026-12-09 - Hosted GPT-OSS grouped CPU expert projections
 
 - **Result:** **TRIGGERED**, narrow technical screen for the input schedule.
