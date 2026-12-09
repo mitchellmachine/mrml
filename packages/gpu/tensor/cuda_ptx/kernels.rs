@@ -1900,7 +1900,9 @@ unsafe fn g20_qdot(w: *const u8, x: *const f32, cols: usize, lane: usize) -> f32
     let mut sum = 0.0;
     for b in 0..cols / 32 {
         let block = w.add(b * 34);
-        let s = f16_to_f32(*block as u16 | ((*block.add(1) as u16) << 8));
+        // The graph validates each matrix base at four-byte alignment.
+        // Q8 rows and blocks have even byte strides.
+        let s = f16_to_f32(u16::from_le(*block.cast::<u16>()));
         let a = *block.add(2 + lane) as i8 as f32;
         let c = *block.add(18 + lane) as i8 as f32;
         sum += s * (a * *x.add(b * 32 + lane) + c * *x.add(b * 32 + lane + 16));
@@ -1913,17 +1915,16 @@ unsafe fn g20_mx_weight(block: *const u8, lane: usize) -> f32 {
     let e = *block;
     let packed = *block.add(1 + (lane & 15));
     let code = if lane < 16 { packed & 15 } else { packed >> 4 };
-    let mag = match code & 7 {
-        0 => 0.0,
-        1 => 0.5,
-        2 => 1.0,
-        3 => 1.5,
-        4 => 2.0,
-        5 => 3.0,
-        6 => 4.0,
-        _ => 6.0,
+    // Expand E2M1 directly without a multi-way magnitude lookup.
+    let code = u32::from(code);
+    let exponent = (code >> 1) & 3;
+    let fraction = if exponent == 0 { 0 } else { (code & 1) << 22 };
+    let magnitude = if code & 7 == 0 {
+        0
+    } else {
+        ((126 + exponent) << 23) | fraction
     };
-    let val = if code & 8 == 0 { mag } else { -mag };
+    let val = f32::from_bits(((code & 8) << 28) | magnitude);
     let scale = f32::from_bits(if e == 0 { 1 << 22 } else { u32::from(e) << 23 });
     val * scale
 }

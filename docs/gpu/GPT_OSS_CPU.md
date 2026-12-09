@@ -99,6 +99,28 @@ CUDA path also passed a two-turn arithmetic check and repeated
 the first answer after `/reset` without reloading the model.
 
 
+### Exact weight-decoding follow-up
+
+On the same RTX 5070 Ti, the earlier CUDA graph and the revised graph
+were compared in five fresh processes per build in interleaved order,
+the same pinned GGUF, and the same 55-token prompt and 128-token output
+cap. The revised graph expands MXFP4 magnitudes directly into FP32 and
+uses aligned loads for Q8 scale words. The model, activation precision,
+attention, and accumulation order are unchanged.
+
+| Median | Earlier graph | Revised graph |
+| --- | ---: | ---: |
+| Time to first token, excluding load | 0.460 s | 0.427 s |
+| Decode rate, 127 tokens after the first | 105.7 tokens/s | 114.5 tokens/s |
+| End-to-end, including load | 4.301 s | 4.166 s |
+
+The earlier graph measured 114.1 tokens/s in the separate prior session;
+the speedup above is relative to the baseline remeasured in this session.
+All runs printed the same text. One additional 130-token prompt with a
+64-token output cap returned identical text and measured 101.6 versus
+111.1 decode tokens/s. This is not a long-context, cross-model, or
+llama.cpp comparison.
+
 ## GPT-OSS 120B hybrid preview
 
 The [pinned 120B MXFP4 GGUF](https://huggingface.co/ggml-org/gpt-oss-120b-GGUF/blob/7200b74bea78b0a2964ef9f3897eefa401e890ff/gpt-oss-120b-MXFP4.gguf)
