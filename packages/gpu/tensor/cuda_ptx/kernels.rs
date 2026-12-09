@@ -2492,3 +2492,203 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_pick(
         }
     }
 }
+
+
+// 16-position layer tile: one original attention scratch/KV
+// arena, disjoint per-position expert scratch and a bounded same-expert plan.
+const LAYER_B: usize = 16;
+const LAYER_STRIDE: usize = G20_LOGITS + 7;
+const LAYER_HIDDEN: usize = LAYER_B * LAYER_STRIDE;
+const LAYER_CTL: usize = LAYER_HIDDEN + LAYER_B * G20_DIM;
+const LAYER_LIST: usize = LAYER_CTL + 2;
+const LAYER_GROUPS: usize = (4 * LAYER_B + G20_EXPERTS) / 2;
+const LAYER_REQUEST: usize = LAYER_LIST + 3 * LAYER_GROUPS;
+const LAYER_FAILURE: usize = LAYER_REQUEST + 1;
+const _: () = assert!(G20_DIM.is_multiple_of(4));
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_open(
+    _w: *const u8, buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
+    batch: *mut f32, token: u32,
+) {
+    let i = global_index() as usize;
+    let token = token as usize;
+    let start = *batch.add(LAYER_REQUEST).cast::<u32>() as usize;
+    if token >= LAYER_B || start > G20_CTX - LAYER_B { return; }
+    if i < G20_DIM {
+        *buf.add(i) = *batch.add(LAYER_HIDDEN + token * G20_DIM + i);
+    }
+    if i < 7 {
+        *ctrl.add(i) = if i == 0 { (start + token) as u32 } else if i == 2 { u32::MAX } else { 0 };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_save(
+    _w: *const u8, buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
+    batch: *mut f32, arg: u32,
+) {
+    let token = arg as usize;
+    let i = global_index() as usize;
+    if token >= LAYER_B { return; }
+    let dst = batch.add(token * LAYER_STRIDE);
+    // Export only initialized values needed by grouped FFN kernels.
+    if i < 2 * G20_DIM {
+        *dst.add(i) = *buf.add(i);
+    } else if i < 2 * G20_DIM + 4 {
+        let slot = G20_ROUTE + G20_EXPERTS + i - 2 * G20_DIM;
+        *dst.add(slot) = *buf.add(slot);
+    }
+    if i < 7 { *dst.add(G20_LOGITS + i).cast::<u32>() = *ctrl.add(i); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_plan(
+    _w: *const u8, _buf: *mut f32, _ctrl: *mut u32, _plan: *const u64,
+    batch: *mut u32, count: u32,
+) {
+    if global_index() != 0 { return; }
+    let ctl = batch.add(LAYER_CTL);
+    *ctl = 0;
+    *ctl.add(1) = 0;
+    if count == 0 || count as usize > LAYER_B {
+        *ctl.add(1) = 1;
+        return;
+    }
+    let mut jobs = 0;
+    let mut covered = 0;
+    for expert in 0..G20_EXPERTS as u32 {
+        let mut first = u32::MAX;
+        for slot in 0..count * 4 {
+            let id = *batch.add((slot as usize / 4) * LAYER_STRIDE + G20_LOGITS + 3 + slot as usize % 4);
+            if id == expert {
+                covered += 1;
+                if first == u32::MAX { first = slot; }
+                else {
+                    if jobs >= LAYER_GROUPS { *ctl.add(1) = 1; return; }
+                    let group = batch.add(LAYER_LIST + 3 * jobs);
+                    *group = expert;
+                    *group.add(1) = first;
+                    *group.add(2) = slot;
+                    jobs += 1;
+                    first = u32::MAX;
+                }
+            }
+        }
+        if first != u32::MAX {
+            if jobs >= LAYER_GROUPS { *ctl.add(1) = 1; return; }
+            let group = batch.add(LAYER_LIST + 3 * jobs);
+            *group = expert;
+            *group.add(1) = first;
+            *group.add(2) = u32::MAX;
+            jobs += 1;
+        }
+    }
+    if covered == count * 4 { *ctl = jobs as u32; }
+    else { *ctl.add(1) = 1; }
+}
+
+
+#[inline(always)]
+unsafe fn g20_layer_dot2(
+    weights: *const u8, x: [*const f32; 2], lane: usize,
+) -> [f32; 2] {
+    let mut a = 0.0f32;
+    let mut b = 0.0f32;
+    for i in 0..G20_DIM / 32 {
+        let weight = g20_mx_weight(weights.add(i * 17), lane);
+        a += weight * *x[0].add(i * 32 + lane);
+        b += weight * *x[1].add(i * 32 + lane);
+    }
+    [warp_sum(a), warp_sum(b)]
+}
+
+#[inline(always)]
+unsafe fn g20_layer_projection2<const DOWN: bool>(
+    w: *const u8, plan: *const u64, batch: *mut f32, layer: u32,
+) {
+    let job = global_index() as usize / 32;
+    let count = *batch.add(LAYER_CTL).cast::<u32>() as usize;
+    if count > LAYER_GROUPS { return; }
+    let side = job / (LAYER_GROUPS * G20_DIM);
+    let group = (job / G20_DIM) % LAYER_GROUPS;
+    if group >= count { return; } // 2880 rows align the record to whole warps and CTAs.
+    let list = batch.add(LAYER_LIST + group * 3).cast::<u32>();
+    let expert = *list as usize;
+    let a = *list.add(1);
+    let b = *list.add(2);
+    // The planner emits each original token/rank exactly once. Both dot
+    // products keep the ordinary per-lane accumulation and warp sum.
+    let slots = [a, if b == u32::MAX { a } else { b }];
+    let mut x = [core::ptr::null(); 2];
+    let mut outs = [core::ptr::null_mut(); 2];
+    let mut ctrls = [core::ptr::null_mut(); 2];
+    let row = job % G20_DIM;
+    let target = if DOWN || side != 0 { G20_DOWN } else { G20_ACT };
+    for j in 0..2 {
+        let slot = slots[j] as usize;
+        let s = slot % 4;
+        let p = batch.add((slot / 4) * LAYER_STRIDE);
+        x[j] = p.add(if DOWN { G20_ACT + s * G20_DIM } else { G20_NORM });
+        outs[j] = p.add(target + s * G20_DIM + row);
+        ctrls[j] = p.add(G20_LOGITS).cast::<u32>();
+    }
+    let field = if DOWN { 17 } else if side != 0 { 15 } else { 13 };
+    let offset = expert * G20_DIM + row;
+    let weights = g20_offset(w, plan, layer, field).add(offset * G20_MX_ROW);
+    let lane = (_thread_idx_x() & 31) as usize;
+    let dots = g20_layer_dot2(weights, x, lane);
+    if lane == 0 {
+        let bias = *(g20_offset(w, plan, layer, field + 1) as *const f32).add(offset);
+        *outs[0] = g20_value(dots[0] + bias, ctrls[0]);
+        if b != u32::MAX { *outs[1] = g20_value(dots[1] + bias, ctrls[1]); }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_gate2(
+    w: *const u8, _buf: *mut f32, _ctrl: *mut u32, plan: *const u64,
+    batch: *mut f32, layer: u32,
+) {
+    g20_layer_projection2::<false>(w, plan, batch, layer);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_down2(
+    w: *const u8, _buf: *mut f32, _ctrl: *mut u32, plan: *const u64,
+    batch: *mut f32, layer: u32,
+) {
+    g20_layer_projection2::<true>(w, plan, batch, layer);
+}
+
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_batch_advance(
+    _w: *const u8, _buf: *mut f32, _ctrl: *mut u32, _plan: *const u64,
+    batch: *mut f32, _layer: u32,
+) {
+    let i = global_index() as usize;
+    if i >= LAYER_B * G20_DIM { return; }
+    let token = i / G20_DIM;
+    let slot = i % G20_DIM;
+    let from = batch.add(token * LAYER_STRIDE);
+    *batch.add(LAYER_HIDDEN + i) = *from.add(slot);
+    if slot == 0 {
+        let failed = *from.add(G20_LOGITS + 1).cast::<u32>() != 0
+            || *batch.add(LAYER_CTL + 1).cast::<u32>() != 0;
+        if failed {
+            let flag = batch.add(LAYER_FAILURE) as u64;
+            asm!("{{ .reg .u32 old; atom.global.or.b32 old, [{p}], 1; }}", p=in(reg64) flag);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_batch_report(
+    _w: *const u8, _buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
+    batch: *mut f32, _layer: u32,
+) {
+    if global_index() != 0 { return; }
+    *ctrl = *batch.add(LAYER_REQUEST).cast::<u32>() + LAYER_B as u32;
+    *ctrl.add(1) = *batch.add(LAYER_FAILURE).cast::<u32>();
+}

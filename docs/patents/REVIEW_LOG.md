@@ -1,5 +1,30 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS 20B paired prefill
+
+- **Result:** **TRIGGERED**, scoped technical design-around comparison.
+  This extends the screened grouped CPU projection and resident CUDA
+  graph only within the bounded single-device profile below.
+- **Scope:** pair at most two already-selected requests per expert in a
+  16-position tile of one prompt. Read the unchanged resident MXFP4
+  weights using the ordinary FP32 warp dot products, retain each
+  original request and rank, and apply the same per-token residual
+  order and ascending causal attention. No new routing, adaptation,
+  replica placement, network, hot expert cache, activation quantization,
+  tensor-core format, or cross-session requests are introduced.
+- **Scope exclusions:** [US20250086424A1 claim 1](https://patents.google.com/patent/US20250086424A1/en#claims)
+  requires network-side MoE infrastructure and tracking. [US20250356216A1](https://patents.google.com/patent/US20250356216A1/en#claims)
+  balances requests across expert placements on multiple units.
+  [WO2026109962A1](https://patents.google.com/patent/WO2026109962A1/en#claims)
+  concerns shared experts across multiple model requests. The new graph
+  uses one resident model, unchanged learned selections, and one
+  exclusive stream; it contains none of those mechanisms. The prior
+  grouped-projection exclusions for soft routing and dynamic hot
+  expert residency still apply.
+- No Canadian right or status is inferred from these foreign
+  publications or from a search miss. This engineering comparison is
+  not legal advice, patent clearance, or an expansion of jurisdiction.
+
 ## 2026-12-09 - Hosted GPT-OSS 20B normalization tiles
 
 - **Result:** **NOT_TRIGGERED** for conventional output tiling of the
