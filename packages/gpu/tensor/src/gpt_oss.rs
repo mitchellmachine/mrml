@@ -7,7 +7,9 @@ use crate::{
 };
 use mrml_runtime::{File, Instant, Text, Vector, mrml_format as format};
 
-pub const MAX_POSITIONS: usize = 256;
+use crate::gpt_oss_harmony::{END, Harmony, visible_text};
+
+pub const MAX_POSITIONS: usize = 1024;
 const DIM: usize = 2880;
 const LAYERS: usize = 24;
 const HEAD: usize = 64;
@@ -376,6 +378,15 @@ impl GptOssEngine {
         Ok(result)
     }
 
+    fn reset_context(&mut self) {
+        for kv in &mut self.cache {
+            kv.keys.clear();
+            kv.values.clear();
+        }
+        self.position = 0;
+        self.broken = false;
+    }
+
     pub fn next_from(&mut self, input: &[u32]) -> Result<u32> {
         if input.is_empty() || input.len() > MAX_POSITIONS - self.position {
             bail!("empty or oversized GPT-OSS input");
@@ -519,66 +530,221 @@ mod tests {
 }
 pub struct TextRun {
     pub answer: Text,
+    /// All tokens represented in the prompt, including cached history.
     pub prompt_tokens: usize,
+    /// Prompt tokens actually evaluated for this reply.
+    pub evaluated_prompt_tokens: usize,
     pub generated_tokens: usize,
+    pub dropped_turns: usize,
     pub load_seconds: f64,
     pub first_token_seconds: f64,
     pub decode_seconds: f64,
     pub stop: &'static str,
 }
 
-/// A one-shot CPU run. This entry point has no tool hooks or remote fallback.
+/// A hosted local conversation on an explicitly selected backend. Tools,
+/// persistent transcripts and remote fallback are intentionally absent.
+pub struct ChatSession {
+    engine: GptOssEngine,
+    harmony: Harmony,
+    system: Vector<u32>,
+    turns: Vector<Vector<u32>>,
+    max_new: usize,
+    limit: usize,
+    load_seconds: f64,
+}
+
+impl ChatSession {
+    pub fn open(path: &str, max_new: usize, backend: Backend) -> Result<Self> {
+        Self::open_with_limit(path, max_new, backend, MAX_POSITIONS)
+    }
+
+    fn open_with_limit(path: &str, max_new: usize, backend: Backend, limit: usize) -> Result<Self> {
+        if !(1..=128).contains(&max_new) {
+            bail!("GPT-OSS output budget must be 1-128 tokens");
+        }
+        let started = Instant::now();
+        let mut engine = GptOssCpu::open(path)?;
+        let harmony = Harmony::open(core::mem::take(&mut engine.gguf.metadata))?;
+        let system = harmony.system();
+        engine.prepare_backend(backend)?;
+        Ok(Self {
+            engine,
+            harmony,
+            system,
+            turns: Vector::new(),
+            max_new,
+            limit,
+            load_seconds: started.elapsed().as_secs_f64(),
+        })
+    }
+
+    pub fn load_seconds(&self) -> f64 {
+        self.load_seconds
+    }
+
+    /// Context already accepted (including framing), and the context limit.
+    pub fn context(&self) -> (usize, usize) {
+        (
+            self.system.len() + self.turns.iter().map(|turn| turn.len()).sum::<usize>(),
+            self.limit,
+        )
+    }
+
+    pub fn reset(&mut self) {
+        self.turns.clear();
+        self.engine.reset_context();
+    }
+
+    pub fn reply(&mut self, user: &str) -> Result<TextRun> {
+        let mut next_turn = self.harmony.turn(user)?;
+        // Reserve for both reply content and its closing delimiter.
+        let remove = expired_turns(
+            self.system.len(),
+            &self.turns,
+            next_turn.len(),
+            self.max_new + 1,
+            self.limit,
+        )?;
+        let mut prompt = self.system.clone();
+        for turn in &self.turns[remove..] {
+            prompt.extend(turn.iter().copied());
+        }
+        let prefix_len = prompt.len();
+        prompt.extend(next_turn.iter().copied());
+        if remove != 0 {
+            // Absolute positions changed. Never keep KV entries from an old history.
+            self.engine.reset_context();
+        }
+        let cached = self.engine.position;
+        debug_assert!(cached <= prefix_len);
+        let evaluated = &prompt[cached..];
+        let response = generate_reply(
+            &mut self.engine,
+            &self.harmony,
+            evaluated,
+            &mut next_turn,
+            self.max_new,
+        );
+        let (bytes, generated_tokens, first_token_seconds, decode_seconds, stop) = match response {
+            Ok(reply) => reply,
+            Err(err) => {
+                // No failed turn is committed. The next reply can rebuild the
+                // previous transcript from the retained tokens, without a reload.
+                self.engine.reset_context();
+                return Err(err);
+            }
+        };
+        next_turn.push(END);
+        for _ in 0..remove {
+            self.turns.remove(0);
+        }
+        self.turns.push(next_turn);
+        Ok(TextRun {
+            answer: visible_text(&bytes),
+            prompt_tokens: prompt.len(),
+            evaluated_prompt_tokens: evaluated.len(),
+            generated_tokens,
+            dropped_turns: remove,
+            load_seconds: self.load_seconds,
+            first_token_seconds,
+            decode_seconds,
+            stop,
+        })
+    }
+}
+
+type Generated = (Vector<u8>, usize, f64, f64, &'static str);
+fn generate_reply(
+    engine: &mut GptOssEngine,
+    harmony: &Harmony,
+    evaluated: &[u32],
+    turn: &mut Vector<u32>,
+    budget: usize,
+) -> Result<Generated> {
+    let started = Instant::now();
+    let mut next = engine.next_from(evaluated)?;
+    let first = started.elapsed().as_secs_f64();
+    let decode = Instant::now();
+    let mut generated = 0;
+    let mut bytes = Vector::new();
+    let mut stop = "limit";
+    for i in 0..budget {
+        if !harmony.piece(next, &mut bytes)? {
+            stop = "end";
+            break;
+        }
+        turn.push(next);
+        generated += 1;
+        if i + 1 < budget {
+            next = engine.next_from(&[next])?;
+        }
+    }
+    // The closing token (and on a budget stop, the last response token)
+    // remains in the transcript. The next turn evaluates this pending suffix.
+    Ok((
+        bytes,
+        generated,
+        first,
+        decode.elapsed().as_secs_f64(),
+        stop,
+    ))
+}
+
+fn expired_turns(
+    system: usize,
+    turns: &[Vector<u32>],
+    next: usize,
+    reserve: usize,
+    limit: usize,
+) -> Result<usize> {
+    let required = system + next + reserve;
+    if required > limit {
+        bail!(
+            "GPT-OSS message and reply budget exceed the context limit; shorten the message or lower the output budget"
+        );
+    }
+    let mut occupied = required + turns.iter().map(|turn| turn.len()).sum::<usize>();
+    let mut remove = 0;
+    for turn in turns {
+        if occupied <= limit {
+            break;
+        }
+        occupied -= turn.len();
+        remove += 1;
+    }
+    Ok(remove)
+}
+
+/// A one-shot CPU run with the original context ceiling.
 pub fn run_text(path: &str, prompt: &str, max_new: usize) -> Result<TextRun> {
     run_text_with_backend(path, prompt, max_new, Backend::Cpu)
 }
 
-/// Runs the explicit backend; CUDA errors are returned, never rerouted to CPU.
 pub fn run_text_with_backend(
     path: &str,
     prompt: &str,
     max_new: usize,
     backend: Backend,
 ) -> Result<TextRun> {
-    use crate::gpt_oss_harmony::{Harmony, visible_text};
-    if !(1..=128).contains(&max_new) {
-        bail!("GPT-OSS output budget must be 1–128 tokens");
+    ChatSession::open_with_limit(path, max_new, backend, 256)?.reply(prompt)
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+
+    fn tokens(count: usize) -> Vector<u32> {
+        (0..count as u32).collect()
     }
-    let load = Instant::now();
-    let mut engine = GptOssCpu::open(path)?;
-    // The evaluator only needs tensor extents after open. Keep tokenizer
-    // metadata separate so decoding can borrow it while the evaluator mutates.
-    let metadata = core::mem::take(&mut engine.gguf.metadata);
-    let harmony = Harmony::open(&metadata)?;
-    let ids = harmony.prompt(prompt)?;
-    if ids.len() + max_new > MAX_POSITIONS {
-        bail!("GPT-OSS prompt and output exceed the 256-token context budget");
+
+    #[test]
+    fn chat_rotates_only_complete_turns_and_reserves_the_close() {
+        let turns = [tokens(12), tokens(20), tokens(8)];
+        assert_eq!(expired_turns(5, &turns, 6, 4, 55).unwrap(), 0);
+        assert_eq!(expired_turns(5, &turns, 6, 4, 54).unwrap(), 1);
+        assert_eq!(expired_turns(5, &turns, 6, 4, 24).unwrap(), 2);
+        assert_eq!(expired_turns(5, &turns, 6, 4, 15).unwrap(), 3);
+        assert!(expired_turns(5, &turns, 6, 4, 14).is_err());
     }
-    engine.prepare_backend(backend)?;
-    let load_seconds = load.elapsed().as_secs_f64();
-    let start = Instant::now();
-    let mut next = engine.next_from(&ids)?;
-    let first_token_seconds = start.elapsed().as_secs_f64();
-    let decode = Instant::now();
-    let mut generated_tokens = 0;
-    let mut out = Vector::new();
-    let mut stop = "limit";
-    for i in 0..max_new {
-        if !harmony.piece(next, &mut out)? {
-            stop = "end";
-            break;
-        }
-        generated_tokens += 1;
-        if i + 1 < max_new {
-            next = engine.next_from(&[next])?;
-        }
-    }
-    Ok(TextRun {
-        answer: visible_text(&out),
-        prompt_tokens: ids.len(),
-        generated_tokens,
-        load_seconds,
-        first_token_seconds,
-        decode_seconds: decode.elapsed().as_secs_f64(),
-        stop,
-    })
 }

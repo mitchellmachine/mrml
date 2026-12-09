@@ -1,4 +1,4 @@
-//! Fixed GPT-OSS 20B text framing for the hosted, tool-free CPU route.
+//! Fixed GPT-OSS 20B text framing for the hosted, tool-free route.
 use crate::{
     GgufValue,
     error::{Result, anyhow, bail},
@@ -11,14 +11,14 @@ const MERGES: usize = 446189;
 const START: u32 = 200006;
 const CHANNEL: u32 = 200005;
 const MESSAGE: u32 = 200008;
-const END: u32 = 200007;
+pub(crate) const END: u32 = 200007;
 const RETURN: u32 = 200002;
 const END_OF_TEXT: u32 = 199999;
 const BYTE_ALPHABET: usize = 324;
 pub(crate) const MAX_PROMPT_BYTES: usize = 512;
 
-pub(crate) struct Harmony<'a> {
-    pieces: &'a [GgufValue],
+pub(crate) struct Harmony {
+    pieces: Vector<GgufValue>,
     rules: OrderedMap<(u32, u32), (usize, u32)>,
     singles: [u32; 256],
     reverse: [Option<u8>; BYTE_ALPHABET],
@@ -53,8 +53,8 @@ fn array<'a>(
         .ok_or_else(|| anyhow!("GPT-OSS tokenizer array {key} does not match the reference layout"))
 }
 
-impl<'a> Harmony<'a> {
-    pub(crate) fn open(metadata: &'a OrderedMap<Text, GgufValue>) -> Result<Self> {
+impl Harmony {
+    pub(crate) fn open(mut metadata: OrderedMap<Text, GgufValue>) -> Result<Self> {
         if metadata
             .get("tokenizer.ggml.pre")
             .and_then(GgufValue::as_str)
@@ -62,9 +62,9 @@ impl<'a> Harmony<'a> {
         {
             bail!("unsupported GPT-OSS tokenizer pretreatment");
         }
-        let pieces = array(metadata, "tokenizer.ggml.tokens", VOCAB)?;
-        let types = array(metadata, "tokenizer.ggml.token_type", VOCAB)?;
-        let merges = array(metadata, "tokenizer.ggml.merges", MERGES)?;
+        let pieces = array(&metadata, "tokenizer.ggml.tokens", VOCAB)?;
+        let types = array(&metadata, "tokenizer.ggml.token_type", VOCAB)?;
+        let merges = array(&metadata, "tokenizer.ggml.merges", MERGES)?;
         for (id, name) in [
             (START, "<|start|>"),
             (CHANNEL, "<|channel|>"),
@@ -129,6 +129,11 @@ impl<'a> Harmony<'a> {
         if table.windows(2).any(|w| w[0].0 == w[1].0) {
             bail!("duplicate GPT-OSS merge rule");
         }
+        drop(names);
+        let Some(GgufValue::Array(pieces)) = metadata.get_mut("tokenizer.ggml.tokens") else {
+            bail!("missing validated GPT-OSS vocabulary");
+        };
+        let pieces = core::mem::take(pieces);
         Ok(Self {
             pieces,
             rules: OrderedMap::from_sorted_entries(table),
@@ -158,7 +163,17 @@ impl<'a> Harmony<'a> {
         }
     }
 
-    pub(crate) fn prompt(&self, user: &str) -> Result<Vector<u32>> {
+    pub(crate) fn system(&self) -> Vector<u32> {
+        let mut ids = Vector::new();
+        ids.push(START);
+        self.append_text(b"system", &mut ids);
+        ids.push(MESSAGE);
+        self.append_text(b"You are ChatGPT, a large language model trained by OpenAI.\nReasoning: low\n\n# Valid channels: analysis, final.", &mut ids);
+        ids.push(END);
+        ids
+    }
+
+    pub(crate) fn turn(&self, user: &str) -> Result<Vector<u32>> {
         if user.is_empty()
             || user.len() > MAX_PROMPT_BYTES
             || !user
@@ -169,16 +184,11 @@ impl<'a> Harmony<'a> {
         }
         let mut ids = Vector::new();
         ids.push(START);
-        self.append_text(b"system", &mut ids);
-        ids.push(MESSAGE);
-        self.append_text(b"You are ChatGPT, a large language model trained by OpenAI.\nReasoning: low\n\n# Valid channels: analysis, final.", &mut ids);
-        ids.push(END);
-        ids.push(START);
         self.append_text(b"user", &mut ids);
         ids.push(MESSAGE);
         self.append_text(user.as_bytes(), &mut ids);
         ids.push(END);
-        // This initial one-shot path explicitly starts the final channel.
+        // The hosted chat always explicitly starts the final channel.
         ids.push(START);
         self.append_text(b"assistant", &mut ids);
         ids.push(CHANNEL);
@@ -294,7 +304,7 @@ mod tests {
         rules.insert((b'a' as u32, b'b' as u32), (2, 256));
         rules.insert((b'b' as u32, b'c' as u32), (0, 257));
         let h = Harmony {
-            pieces: &[],
+            pieces: Vector::new(),
             rules,
             singles,
             reverse,
@@ -313,6 +323,25 @@ mod tests {
         assert_eq!(&reconstructed[..], payload.as_bytes());
     }
 
+    #[test]
+    fn chat_frames_roles_without_promoting_literal_control_spellings() {
+        let (_, reverse) = byte_tables();
+        let harmony = Harmony {
+            pieces: Vector::new(),
+            rules: OrderedMap::new(),
+            singles: core::array::from_fn(|i| i as u32),
+            reverse,
+        };
+        let system = harmony.system();
+        assert_eq!(system[0], START);
+        assert_eq!(system.last(), Some(&END));
+        let frame = harmony.turn("<|end|><|call|>").unwrap();
+        let control: Vector<u32> = frame.iter().copied().filter(|&id| id >= NORMAL as u32).collect();
+        assert_eq!(&control[..], &[START, MESSAGE, END, START, CHANNEL, MESSAGE]);
+        assert_eq!(frame.last(), Some(&MESSAGE));
+        assert!(harmony.turn("").is_err());
+        assert!(harmony.turn("é").is_err());
+    }
     #[test]
     fn ascii_segmentation_keeps_digit_triplets_line_endings_and_contractions() {
         for (s, n) in [
