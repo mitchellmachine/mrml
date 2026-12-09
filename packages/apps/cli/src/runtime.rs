@@ -411,7 +411,7 @@ fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
     use mrml_error::{anyhow, bail};
     use mrml_runtime::mrml_eprintln as eprintln;
 
-    const USAGE: &str = "mrml-cli gpt-oss MODEL.gguf [--chat | PROMPT] [MAX_NEW_TOKENS] [--backend cpu|cuda]";
+    const USAGE: &str = "mrml-cli gpt-oss MODEL.gguf [--chat | PROMPT] [MAX_NEW_TOKENS] [--backend cpu|cuda|hybrid]";
     if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
         println!("Usage: {}", USAGE);
         println!("Omit PROMPT for a local conversation. Use /help for chat commands.");
@@ -422,7 +422,8 @@ fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
             let backend = match value.as_str() {
                 "cpu" => GptOssBackend::Cpu,
                 "cuda" => GptOssBackend::Cuda,
-                _ => bail!("GPT-OSS backend must be cpu or cuda"),
+                "hybrid" => GptOssBackend::Hybrid,
+                _ => bail!("GPT-OSS backend must be cpu, cuda, or hybrid"),
             };
             (prefix, backend)
         }
@@ -456,9 +457,11 @@ fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
 
 fn gpt_oss_chat(path: &str, backend: mrml_agent::GptOssBackend, max: usize) -> mrml_error::Result<()> {
     use mrml_runtime::mrml_eprintln as eprintln;
-    eprintln!("Loading local GPT-OSS 20B ({})...", backend.label());
+    eprintln!("Loading local GPT-OSS ({})...", backend.label());
     let mut session = mrml_agent::GptOssChat::open(path, max, backend)
         .map_err(mrml_error::Error::with_source)?;
+    let (gpu, total) = session.expert_placement();
+    eprintln!("GPT-OSS {}: {gpu}/{total} expert layers on GPU.", session.model_label());
     eprintln!(
         "Ready in {:.2}s. /help shows commands; /reset starts a fresh conversation.",
         session.load_seconds()
