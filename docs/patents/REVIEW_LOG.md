@@ -1,5 +1,17 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS interactive chat
+
+- **Result:** **NOT_TRIGGERED**.
+- **Scope:** keep the existing hosted model loaded, frame a text-only
+  conversation with its existing Harmony role markers, and reuse the
+  already-evaluated context within one terminal session.
+- **Reason:** this is conventional terminal I/O and reuse of previously
+  computed representations for an unchanged token prefix. Whole oldest turns
+  are removed on a fixed token budget; if positions change, the model rebuilds
+  from the retained text tokens. No specialized eviction, attention formula,
+  inference kernel, memory sharing, cryptography, or tool protocol is added.
+
 ## 2026-12-09 - Hosted GPT-OSS CUDA projections
 
 - **Result:** **TRIGGERED**, narrow extension of the hosted CPU screen below.

@@ -411,16 +411,13 @@ fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
     use mrml_error::{anyhow, bail};
     use mrml_runtime::mrml_eprintln as eprintln;
 
-    const USAGE: &str = "mrml-cli gpt-oss MODEL.gguf PROMPT [MAX_NEW_TOKENS] [--backend cpu|cuda]";
+    const USAGE: &str = "mrml-cli gpt-oss MODEL.gguf [--chat | PROMPT] [MAX_NEW_TOKENS] [--backend cpu|cuda]";
     if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help") {
         println!("Usage: {}", USAGE);
-        println!("Local GPT-OSS 20B MXFP4 preview. CPU by default. Single prompt, ASCII input, no tools.");
+        println!("Omit PROMPT for a local conversation. Use /help for chat commands.");
         return Ok(());
     }
-    let [path, prompt, rest @ ..] = args else {
-        bail!("usage: {}", USAGE);
-    };
-    let (positionals, backend) = match rest {
+    let (positional, backend) = match args {
         [prefix @ .., flag, value] if flag.as_str() == "--backend" => {
             let backend = match value.as_str() {
                 "cpu" => GptOssBackend::Cpu,
@@ -429,12 +426,20 @@ fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
             };
             (prefix, backend)
         }
-        _ => (rest, GptOssBackend::Cpu),
+        _ => (args, GptOssBackend::Cpu),
     };
-    let max = match positionals {
-        [] => 32,
-        [n] => n.parse::<usize>().map_err(|_| anyhow!("invalid output token budget"))?,
+    let (path, prompt, budget) = match positional {
+        [path] => (path, None, None),
+        [path, mode] if mode == "--chat" => (path, None, None),
+        [path, mode, n] if mode == "--chat" => (path, None, Some(n)),
+        [path, prompt] => (path, Some(prompt), None),
+        [path, prompt, n] => (path, Some(prompt), Some(n)),
         _ => bail!("usage: {}", USAGE),
+    };
+    let max = budget.map(|n| n.parse::<usize>().map_err(|_| anyhow!("invalid output token budget")))
+        .transpose()?.unwrap_or(if prompt.is_some() { 32 } else { 96 });
+    let Some(prompt) = prompt else {
+        return gpt_oss_chat(path.as_str(), backend, max);
     };
     let start = mrml_runtime::Instant::now();
     let run = mrml_agent::run_gpt_oss_text_with_backend(path.as_str(), prompt.as_str(), max, backend)
@@ -446,5 +451,48 @@ fn run_gpt_oss(args: &[Text]) -> mrml_error::Result<()> {
         backend.label(), run.prompt_tokens, run.generated_tokens, run.load_seconds,
         run.first_token_seconds, run.decode_seconds, reply_ready_seconds, run.stop,
     );
+    Ok(())
+}
+
+fn gpt_oss_chat(path: &str, backend: mrml_agent::GptOssBackend, max: usize) -> mrml_error::Result<()> {
+    use mrml_runtime::mrml_eprintln as eprintln;
+    eprintln!("Loading local GPT-OSS 20B ({})...", backend.label());
+    let mut session = mrml_agent::GptOssChat::open(path, max, backend)
+        .map_err(mrml_error::Error::with_source)?;
+    eprintln!(
+        "Ready in {:.2}s. /help shows commands; /reset starts a fresh conversation.",
+        session.load_seconds()
+    );
+    loop {
+        print!("You> ");
+        let Some(line) = mrml_runtime::read_stdin_line()
+            .map_err(|_| mrml_error::anyhow!("failed reading a UTF-8 line from stdin"))?
+        else { break };
+        match line.trim() {
+            "" => continue,
+            "/exit" | "/quit" => break,
+            "/reset" => {
+                session.reset();
+                println!("Conversation cleared; model stays loaded.");
+            }
+            "/context" => {
+                let (used, limit) = session.context();
+                println!("Context: {used}/{limit} tokens retained.");
+            }
+            "/help" => println!("/reset clear history, /context show retained tokens, /quit exit."),
+            prompt => match session.reply(prompt) {
+                Ok(reply) => {
+                    if reply.dropped_turns != 0 {
+                        eprintln!("Context full: dropped {} oldest turn(s).", reply.dropped_turns);
+                    }
+                    println!("GPT-OSS> {}", reply.answer);
+                    if reply.stop == "limit" {
+                        eprintln!("Reply reached the {max}-token output budget.");
+                    }
+                }
+                Err(error) => eprintln!("{error}"),
+            },
+        }
+    }
     Ok(())
 }
