@@ -36,11 +36,16 @@ const G20_KV: usize = 512;
 const G20_CONTEXT: usize = 1024;
 const G20_LAYERS: usize = 24;
 const G20_VOCAB: usize = 201088;
+const G20_EXPERTS: usize = 32;
+const G20_THREADS: usize = 128;
+const G20_ROUTER_SCORE_BLOCKS: usize = G20_EXPERTS / (G20_THREADS / 32);
+const _: () = assert!(G20_EXPERTS.is_multiple_of(G20_THREADS / 32));
 pub(crate) const G20_FIELDS: usize = 19;
 const G20_WORDS: usize = G20_DIM * (2 + 2 * 4)
     + 2 * G20_Q
     + 2 * G20_KV
-    + 36
+    + G20_EXPERTS
+    + 4
     + G20_VOCAB
     + 1024
     + 2 * G20_LAYERS * G20_CONTEXT * G20_KV;
@@ -62,8 +67,8 @@ const G20_EXPECTED: [usize; G20_FIELDS] = [
     g20_q8(G20_Q, G20_DIM),
     G20_DIM * 4,
     G20_DIM * 4,
-    32 * G20_DIM * 4,
-    32 * 4,
+    G20_EXPERTS * G20_DIM * 4,
+    G20_EXPERTS * 4,
     G20_EXPERT_BYTES,
     32 * G20_DIM * 4,
     G20_EXPERT_BYTES,
@@ -93,13 +98,15 @@ const G20_SYMBOLS: [&str; 11] = [
     "rust_gpt20_kv",
     "rust_gpt20_attention",
     "rust_gpt20_output",
-    "rust_gpt20_router",
+    G20_ROUTER_SCORES,
     "rust_gpt20_gateup",
     "rust_gpt20_down",
     "rust_gpt20_mix",
     "rust_gpt20_vocab",
     "rust_gpt20_pick",
 ];
+const G20_ROUTER_SCORES: &str = "rust_gpt20_router_scores";
+const G20_ROUTER_SELECT: &str = "rust_gpt20_router_select";
 const G20_PACK: &str = "rust_gpt20_vocab_pack";
 const G20_INT8: &str = "rust_gpt20_vocab_int8";
 const G20_INT8_ROWS: usize = 8;
@@ -116,6 +123,12 @@ struct Graph20 {
 }
 
 impl Graph20 {
+    fn route(&self, owner: &Projections, layer: u32) -> Result<()> {
+        self.stage(owner, G20_ROUTER_SCORES, G20_ROUTER_SCORE_BLOCKS, 0, layer)?;
+        // Stream order is the barrier for all 32 score writes.
+        self.stage(owner, G20_ROUTER_SELECT, 1, 0, layer)
+    }
+
     fn stage(
         &self,
         owner: &Projections,
@@ -146,7 +159,7 @@ impl Graph20 {
             launch_rust_kernel_shared(
                 symbol,
                 (grid as u32, 1, 1),
-                (128, 1, 1),
+                (G20_THREADS as u32, 1, 1),
                 shared,
                 owner.device.stream,
                 &mut args,
@@ -165,7 +178,7 @@ impl Graph20 {
                 stage(3, 64, (G20_CONTEXT * 4) as u32, layer)?;
                 stage(4, G20_DIM.div_ceil(8), 0, layer)?;
                 stage(0, 1, 0, layer + G20_LAYERS as u32)?;
-                stage(5, 1, 0, layer)?;
+                self.route(owner, layer)?;
                 stage(6, (4 * G20_DIM).div_ceil(4), 0, layer)?;
                 stage(7, (4 * G20_DIM).div_ceil(4), 0, layer)?;
                 stage(8, G20_DIM.div_ceil(128), 0, layer)?;
@@ -358,6 +371,7 @@ impl Projections {
         for symbol in G20_SYMBOLS {
             rust_ptx_function(symbol)?;
         }
+        rust_ptx_function(G20_ROUTER_SELECT)?;
         if int8_head {
             rust_ptx_function(G20_PACK)?;
             rust_ptx_function(G20_INT8)?;
@@ -575,6 +589,83 @@ impl Projections {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a live CUDA device"]
+    fn resident_router_covers_all_blocks_and_preserves_ranks() {
+        const ROUTE: usize =
+            G20_WORDS - 2 * G20_LAYERS * G20_CONTEXT * G20_KV - 1024 - G20_VOCAB - G20_EXPERTS - 4;
+        const WEIGHT_BYTES: usize = G20_EXPERTS * G20_DIM * 4;
+        let mut weights = Vector::new();
+        weights.resize(WEIGHT_BYTES + G20_EXPERTS * 4, 0u8);
+        let mut activation = [0.0f32; G20_DIM];
+        let axes = [0, 31, 64, G20_DIM - 1];
+        for (col, val) in axes.into_iter().zip([1.0, 2.0, -1.0, 0.5]) {
+            activation[col] = val;
+        }
+        let scores: [f32; G20_EXPERTS] = core::array::from_fn(|id| match id {
+            27 => 9.0,
+            2 | 31 => 8.0,
+            7 | 17 => 6.0,
+            _ => -(id as f32) - 1.0,
+        });
+        for (id, &score) in scores.iter().enumerate() {
+            let mut dot = 0.0;
+            for col in axes {
+                let w = (((7 * id + col) % 19) as i32 - 9) as f32;
+                let at = 4 * (id * G20_DIM + col);
+                weights[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                dot += w * activation[col];
+            }
+            let at = WEIGHT_BYTES + 4 * id;
+            weights[at..at + 4].copy_from_slice(&(score - dot).to_le_bytes());
+        }
+        let mut gpu = Projections::allocate(weights.len(), G20_DIM, G20_EXPERTS).unwrap();
+        gpu.weights.copy_from_host(&weights).unwrap();
+        let mut plans = [0; G20_FIELDS];
+        plans[12] = WEIGHT_BYTES as u64;
+        let mut runner = Graph20 {
+            prefill: None,
+            decode: None,
+            data: CudaBuffer::alloc_on(0, ROUTE + G20_EXPERTS + 4).unwrap(),
+            control: CudaBuffer::alloc_on(0, 7).unwrap(),
+            plans: CudaBuffer::from_host_on(0, &plans).unwrap(),
+            rotary: CudaBuffer::from_host_on(0, &[0.0]).unwrap(),
+        };
+        runner.data.copy_from_host_at(G20_DIM, &activation).unwrap();
+        runner
+            .control
+            .copy_from_host(&[0, 0, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX])
+            .unwrap();
+        rust_ptx_function(G20_ROUTER_SCORES).unwrap();
+        rust_ptx_function(G20_ROUTER_SELECT).unwrap();
+        let graph = gpu.device.capture(|| runner.route(&gpu, 0)).unwrap();
+        gpu.device.launch_graph(&graph).unwrap();
+        gpu.device.sync().unwrap();
+        let mut control = [0; 7];
+        runner.control.copy_to_host(&mut control).unwrap();
+        assert_eq!(control[1], 0);
+        assert_eq!(&control[3..], &[27, 2, 31, 7]);
+        let mut readback = Vector::new();
+        readback.resize(ROUTE + G20_EXPERTS + 4, 0.0);
+        runner.data.copy_to_host(&mut readback).unwrap();
+        assert_eq!(&readback[ROUTE..ROUTE + G20_EXPERTS], &scores);
+        let exp = [1.0f32, 0.367_879_45, 0.367_879_45, 0.049_787_067];
+        let total: f32 = exp.iter().sum();
+        for (&value, want) in readback[ROUTE + G20_EXPERTS..].iter().zip(exp) {
+            assert!((value - want / total).abs() < 1e-5);
+        }
+
+        // Replay with a non-finite bias in the last score block. A previous
+        // successful graph may not mask its failure flag.
+        gpu.weights
+            .copy_from_host_at(WEIGHT_BYTES + 31 * 4, &f32::NAN.to_le_bytes())
+            .unwrap();
+        gpu.device.launch_graph(&graph).unwrap();
+        gpu.device.sync().unwrap();
+        runner.control.copy_to_host(&mut control).unwrap();
+        assert_eq!(control[1], 1);
+    }
 
     #[test]
     #[ignore = "requires a live CUDA device"]

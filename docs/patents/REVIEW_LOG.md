@@ -1,5 +1,15 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS 20B parallel router scoring
+
+- **Result:** **NOT_TRIGGERED**; scheduling-only follow-up to the
+  resident CUDA graph.
+- **Scope:** move the existing 32 independent FP32 scores from one
+  CUDA block to eight on the same GPU. After all score writes, perform
+  the same top-four selection and normalization, with the same
+  low-ID tie break. No change to routing policy, tensor format, or
+  expert placement; no interdevice transport.
+
 ## 2026-12-09 - Hosted GPT-OSS 20B INT8 vocabulary projection
 
 - **Result:** **TRIGGERED**; narrow design-around screen, not a Canadian
