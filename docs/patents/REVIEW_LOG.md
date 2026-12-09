@@ -1,5 +1,13 @@
 # Patent review log
 
+## 2026-12-09 - Hosted GPT-OSS 20B exact decode and normalization
+
+- **Result:** **NOT_TRIGGERED**; local arithmetic and memory tuning.
+- **Scope:** use byte selection to construct the existing FP32
+  E2M1 magnitudes from the same packed weights, and reuse each lane's
+  normalization samples across the existing reduction. No format or
+  scale changes, activation quantization, or new matrix instruction.
+
 ## 2026-12-09 - Hosted GPT-OSS 20B parallel router scoring
 
 - **Result:** **NOT_TRIGGERED**; scheduling-only follow-up to the

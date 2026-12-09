@@ -1916,14 +1916,17 @@ unsafe fn g20_mx_weight(block: *const u8, lane: usize) -> f32 {
     let e = *block;
     let packed = *block.add(1 + (lane & 15));
     let code = if lane < 16 { packed & 15 } else { packed >> 4 };
-    // Expand E2M1 directly without a multi-way magnitude lookup.
     let code = u32::from(code);
-    let exponent = (code >> 1) & 3;
-    let fraction = if exponent == 0 { 0 } else { (code & 1) << 22 };
-    let magnitude = if code & 7 == 0 {
+    let index = code & 7;
+    // E2M1 magnitude offsets from 0.5 in units of 1 << 22 binary32
+    // encoding steps. Upper selector nibbles are zero and select byte zero.
+    let steps: u32;
+    asm!("prmt.b32 {o}, {a}, {b}, {i};", o = out(reg32) steps,
+        a = in(reg32) 0x0302_0000u32, b = in(reg32) 0x0706_0504u32, i = in(reg32) index);
+    let magnitude = if index == 0 {
         0
     } else {
-        ((126 + exponent) << 23) | fraction
+        0x3f00_0000 + (steps << 22)
     };
     let val = f32::from_bits(((code & 8) << 28) | magnitude);
     let scale = f32::from_bits(if e == 0 { 1 << 22 } else { u32::from(e) << 23 });
@@ -1946,22 +1949,45 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_norm(
     } else {
         g20_offset(w, plan, G20_LAYERS as u32, 0)
     } as *const f32;
+    // This private entry always uses the graph's fixed 128-thread tile.
+    // Keep each lane's samples in scalar locals across the reduction so
+    // the output pass need not reload the original activation.
+    const TILE: usize = 128;
+    const FULL: usize = G20_DIM / TILE;
+    const _: () = assert!(FULL == 22);
     let tid = _thread_idx_x() as usize;
-    let step = _block_dim_x() as usize;
     let mut sum = 0.0;
-    let mut i = tid;
-    while i < G20_DIM {
-        let v = *buf.add(i);
-        sum += v * v;
-        i += step;
+    macro_rules! normalize_tiles {
+        ($($tile:literal => $v:ident),+ $(,)?) => {{
+            $(
+                let $v = *buf.add(tid + $tile * TILE);
+                sum += $v * $v;
+            )+
+            let tail = if tid < G20_DIM % TILE {
+                let v = *buf.add(tid + FULL * TILE);
+                sum += v * v;
+                v
+            } else {
+                0.0
+            };
+            let square = g20_value(block_sum(sum), ctrl);
+            let inv = ptx_rsqrt(square / G20_DIM as f32 + 1.0e-5);
+            $(
+                *buf.add(G20_NORM + tid + $tile * TILE) =
+                    g20_value(($v * inv) * *norm.add(tid + $tile * TILE), ctrl);
+            )+
+            if tid < G20_DIM % TILE {
+                *buf.add(G20_NORM + tid + FULL * TILE) =
+                    g20_value((tail * inv) * *norm.add(tid + FULL * TILE), ctrl);
+            }
+        }};
     }
-    let square = g20_value(block_sum(sum), ctrl);
-    let inv = ptx_rsqrt(square / G20_DIM as f32 + 1.0e-5);
-    i = tid;
-    while i < G20_DIM {
-        *buf.add(G20_NORM + i) = g20_value((*buf.add(i) * inv) * *norm.add(i), ctrl);
-        i += step;
-    }
+    normalize_tiles!(
+        0 => v0, 1 => v1, 2 => v2, 3 => v3, 4 => v4, 5 => v5,
+        6 => v6, 7 => v7, 8 => v8, 9 => v9, 10 => v10, 11 => v11,
+        12 => v12, 13 => v13, 14 => v14, 15 => v15, 16 => v16, 17 => v17,
+        18 => v18, 19 => v19, 20 => v20, 21 => v21,
+    );
 }
 
 #[unsafe(no_mangle)]
