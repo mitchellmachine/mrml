@@ -1868,13 +1868,14 @@ const G20_KV: usize = 512;
 const G20_CTX: usize = 1024;
 const G20_LAYERS: usize = 24;
 const G20_VOCAB: usize = 201088;
+const G20_EXPERTS: usize = 32;
 const G20_NORM: usize = G20_DIM;
 const G20_QKV: usize = G20_NORM + G20_DIM;
 const G20_ATTN: usize = G20_QKV + G20_Q + 2 * G20_KV;
 const G20_ACT: usize = G20_ATTN + G20_Q;
 const G20_DOWN: usize = G20_ACT + 4 * G20_DIM;
 const G20_ROUTE: usize = G20_DOWN + 4 * G20_DIM;
-const G20_LOGITS: usize = G20_ROUTE + 36;
+const G20_LOGITS: usize = G20_ROUTE + G20_EXPERTS + 4;
 const G20_PICK: usize = G20_LOGITS + G20_VOCAB;
 const G20_CACHE: usize = G20_PICK + 2 * 512;
 const G20_PLANS: usize = 19;
@@ -2106,7 +2107,7 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_output(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn rust_gpt20_router(
+pub unsafe extern "ptx-kernel" fn rust_gpt20_router_scores(
     w: *const u8,
     buf: *mut f32,
     ctrl: *mut u32,
@@ -2114,49 +2115,66 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_router(
     _rope: *const f32,
     layer: u32,
 ) {
-    let t = _thread_idx_x() as usize;
+    // One full warp per expert. All admitted host launches cover the
+    // 32 scores exactly; the guard is uniform within a warp.
+    let t = global_index() as usize;
     let lane = t & 31;
-    let score = buf.add(G20_ROUTE);
-    for id in (t / 32..32).step_by(4) {
-        let weight = (g20_offset(w, plan, layer, 11) as *const f32).add(id * G20_DIM);
-        let x = buf.add(G20_NORM);
-        let mut sum = 0.0;
-        for i in (lane..G20_DIM).step_by(32) {
-            sum += *weight.add(i) * *x.add(i);
-        }
-        let sum = warp_sum(sum);
-        if lane == 0 {
-            let bias = *(g20_offset(w, plan, layer, 12) as *const f32).add(id);
-            *score.add(id) = g20_value(sum + bias, ctrl);
-        }
+    let id = t / 32;
+    if id >= G20_EXPERTS {
+        return;
     }
-    block_sync();
-    if t == 0 {
-        let mut used = 0u32;
-        let mut total = 0.0;
-        let mut max = 0.0;
-        for slot in 0..4 {
-            let mut best = f32::NEG_INFINITY;
-            let mut found = 0;
-            for id in 0..32 {
-                let x = *score.add(id);
-                if used & (1 << id) == 0 && x > best {
-                    found = id;
-                    best = x;
-                }
+    let weight = (g20_offset(w, plan, layer, 11) as *const f32).add(id * G20_DIM);
+    let x = buf.add(G20_NORM);
+    let mut sum = 0.0;
+    for i in (lane..G20_DIM).step_by(32) {
+        sum += *weight.add(i) * *x.add(i);
+    }
+    let sum = warp_sum(sum);
+    if lane == 0 {
+        let bias = *(g20_offset(w, plan, layer, 12) as *const f32).add(id);
+        *buf.add(G20_ROUTE + id) = g20_value(sum + bias, ctrl);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_router_select(
+    _w: *const u8,
+    buf: *mut f32,
+    ctrl: *mut u32,
+    _plan: *const u64,
+    _rope: *const f32,
+    _layer: u32,
+) {
+    // The same-stream graph orders this after all score producers. Keep
+    // the original lowest-ID tie break and normalization order.
+    if global_index() != 0 {
+        return;
+    }
+    let score = buf.add(G20_ROUTE);
+    let mut used = 0u32;
+    let mut total = 0.0;
+    let mut max = 0.0;
+    for slot in 0..4 {
+        let mut best = f32::NEG_INFINITY;
+        let mut found = 0;
+        for id in 0..G20_EXPERTS {
+            let x = *score.add(id);
+            if used & (1 << id) == 0 && x > best {
+                found = id;
+                best = x;
             }
-            if slot == 0 {
-                max = best;
-            }
-            used |= 1 << found;
-            *ctrl.add(3 + slot) = found as u32;
-            let s = fast_exp(best - max);
-            *score.add(32 + slot) = s;
-            total += s;
         }
-        for i in 0..4 {
-            *score.add(32 + i) /= total;
+        if slot == 0 {
+            max = best;
         }
+        used |= 1 << found;
+        *ctrl.add(3 + slot) = found as u32;
+        let s = fast_exp(best - max);
+        *score.add(G20_EXPERTS + slot) = s;
+        total += s;
+    }
+    for i in 0..4 {
+        *score.add(G20_EXPERTS + i) /= total;
     }
 }
 

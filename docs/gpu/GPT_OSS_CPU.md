@@ -141,6 +141,29 @@ All runs printed the same text. One additional 130-token prompt with a
 111.1 decode tokens/s. This is not a long-context, cross-model, or
 llama.cpp comparison.
 
+### Parallel expert routing follow-up
+
+GPT-OSS 20B now scores its 32 experts in parallel across eight CUDA
+blocks rather than serializing the work in one block. A second
+same-stream launch selects the four experts and normalizes their
+scores. This preserves the FP32 dot product order and low-ID tie rule.
+
+In five interleaved fresh-process trials per build on the RTX 5070 Ti,
+the pinned model, 55-token water-cycle prompt, and 128-token generation
+cap were unchanged. All runs produced the same text.
+
+| Median | Single-block scoring | Parallel scoring |
+| --- | ---: | ---: |
+| Time to first token, excluding load | 0.387 s | 0.319 s |
+| Decode rate, 127 tokens after the first | 123.8 tokens/s | 146.1 tokens/s |
+| End-to-end, including load | 3.888 s | 3.659 s |
+
+A separate 103-token prompt and 64-token output cap produced identical
+text while decode rose from 123.5 to 145.5 tokens/s. The experimental
+INT8 head also retained its own output across the router change in a
+single matched trial. These are short-context, single-stream results,
+not a comparison with other runtimes.
+
 ## GPT-OSS 120B hybrid preview
 
 The [pinned 120B MXFP4 GGUF](https://huggingface.co/ggml-org/gpt-oss-120b-GGUF/blob/7200b74bea78b0a2964ef9f3897eefa401e890ff/gpt-oss-120b-MXFP4.gguf)
