@@ -1,5 +1,8 @@
 //! Hosted, opt-in GPT-OSS projections on one exclusive CUDA stream.
-use super::{CudaBuffer, CudaDevice, launch_rust_kernel, rust_ptx_function};
+use super::{
+    CudaBuffer, CudaDevice, CudaGraphExec, launch_rust_kernel, launch_rust_kernel_shared,
+    rust_ptx_function,
+};
 use crate::{
     DType,
     error::{Result, anyhow, bail},
@@ -27,7 +30,153 @@ struct ResidentSpan {
     packed: usize,
 }
 
+const G20_DIM: usize = 2880;
+const G20_Q: usize = 4096;
+const G20_KV: usize = 512;
+const G20_CONTEXT: usize = 1024;
+const G20_LAYERS: usize = 24;
+const G20_VOCAB: usize = 201088;
+pub(crate) const G20_FIELDS: usize = 19;
+const G20_WORDS: usize = G20_DIM * (2 + 2 * 4)
+    + 2 * G20_Q
+    + 2 * G20_KV
+    + 36
+    + G20_VOCAB
+    + 1024
+    + 2 * G20_LAYERS * G20_CONTEXT * G20_KV;
+
+const fn g20_q8(columns: usize, rows: usize) -> usize {
+    columns / 32 * 34 * rows
+}
+
+const G20_EXPERT_BYTES: usize = G20_DIM / 32 * 17 * G20_DIM * 32;
+const G20_EXPECTED: [usize; G20_FIELDS] = [
+    G20_DIM * 4,
+    g20_q8(G20_DIM, G20_Q),
+    G20_Q * 4,
+    g20_q8(G20_DIM, G20_KV),
+    G20_KV * 4,
+    g20_q8(G20_DIM, G20_KV),
+    G20_KV * 4,
+    64 * 4,
+    g20_q8(G20_Q, G20_DIM),
+    G20_DIM * 4,
+    G20_DIM * 4,
+    32 * G20_DIM * 4,
+    32 * 4,
+    G20_EXPERT_BYTES,
+    32 * G20_DIM * 4,
+    G20_EXPERT_BYTES,
+    32 * G20_DIM * 4,
+    G20_EXPERT_BYTES,
+    32 * G20_DIM * 4,
+];
+
+fn graph20_layout_matches(extents: &[Range<usize>], rotations: &[f32]) -> bool {
+    extents.len() == G20_FIELDS * G20_LAYERS + 2
+        && rotations.len() == 64 * G20_CONTEXT
+        && extents
+            .iter()
+            .zip(
+                G20_EXPECTED
+                    .into_iter()
+                    .cycle()
+                    .take(G20_FIELDS * G20_LAYERS)
+                    .chain([G20_DIM * 4, g20_q8(G20_DIM, G20_VOCAB)]),
+            )
+            .all(|(range, size)| range.end.checked_sub(range.start) == Some(size))
+}
+
+const G20_SYMBOLS: [&str; 11] = [
+    "rust_gpt20_norm",
+    "rust_gpt20_qkv",
+    "rust_gpt20_kv",
+    "rust_gpt20_attention",
+    "rust_gpt20_output",
+    "rust_gpt20_router",
+    "rust_gpt20_gateup",
+    "rust_gpt20_down",
+    "rust_gpt20_mix",
+    "rust_gpt20_vocab",
+    "rust_gpt20_pick",
+];
+
+struct Graph20 {
+    // Graph handles must be destroyed before the allocations they reference.
+    prefill: Option<CudaGraphExec>,
+    decode: Option<CudaGraphExec>,
+    data: CudaBuffer<f32>,
+    control: CudaBuffer<u32>,
+    plans: CudaBuffer<u64>,
+    rotary: CudaBuffer<f32>,
+}
+
+impl Graph20 {
+    fn stage(
+        &self,
+        owner: &Projections,
+        stage: usize,
+        grid: usize,
+        shared: u32,
+        layer: u32,
+    ) -> Result<()> {
+        let mut weights = owner.weights.as_ptr();
+        let mut data = self.data.as_ptr().cast_mut();
+        let mut control = self.control.as_ptr().cast_mut();
+        let mut plans = self.plans.as_ptr();
+        let mut rotary = self.rotary.as_ptr();
+        let mut layer = layer;
+        let mut args = [
+            (&raw mut weights).cast::<c_void>(),
+            (&raw mut data).cast(),
+            (&raw mut control).cast(),
+            (&raw mut plans).cast(),
+            (&raw mut rotary).cast(),
+            (&raw mut layer).cast(),
+        ];
+        // SAFETY: the private stage table declares the same argument ABI for
+        // every symbol. Geometry, model extents, position, alignment and all
+        // scratch/cache ranges are validated on the host. This exclusive
+        // stream owns its mutable allocations until draining or destruction.
+        unsafe {
+            launch_rust_kernel_shared(
+                G20_SYMBOLS[stage],
+                (grid as u32, 1, 1),
+                (128, 1, 1),
+                shared,
+                owner.device.stream,
+                &mut args,
+            )
+        }
+    }
+
+    fn capture(&self, owner: &Projections, output: bool) -> Result<CudaGraphExec> {
+        owner.device.capture(|| {
+            for layer in 0..G20_LAYERS as u32 {
+                self.stage(owner, 0, 1, 0, layer)?;
+                self.stage(owner, 1, (G20_Q + 2 * G20_KV).div_ceil(8), 0, layer)?;
+                self.stage(owner, 2, ((G20_Q + G20_KV) / 2).div_ceil(128), 0, layer)?;
+                self.stage(owner, 3, 64, (G20_CONTEXT * 4) as u32, layer)?;
+                self.stage(owner, 4, G20_DIM.div_ceil(8), 0, layer)?;
+                self.stage(owner, 0, 1, 0, layer + G20_LAYERS as u32)?;
+                self.stage(owner, 5, 1, 0, layer)?;
+                self.stage(owner, 6, (4 * G20_DIM).div_ceil(4), 0, layer)?;
+                self.stage(owner, 7, (4 * G20_DIM).div_ceil(4), 0, layer)?;
+                self.stage(owner, 8, G20_DIM.div_ceil(128), 0, layer)?;
+            }
+            if output {
+                self.stage(owner, 0, 1, 0, 2 * G20_LAYERS as u32)?;
+                self.stage(owner, 9, G20_VOCAB.div_ceil(8), 0, 0)?;
+                self.stage(owner, 10, 512, 0, 0)?;
+                self.stage(owner, 10, 1, 0, 1)?;
+            }
+            Ok(())
+        })
+    }
+}
+
 pub(crate) struct Projections {
+    graph20: Option<Graph20>,
     device: CudaDevice,
     lost: bool,
     weights: CudaBuffer<u8>,
@@ -159,6 +308,7 @@ impl Projections {
             );
         }
         Ok(Self {
+            graph20: None,
             device,
             lost: false,
             weights: CudaBuffer::alloc_on(0, length)?,
@@ -167,6 +317,95 @@ impl Projections {
             input: CudaBuffer::alloc_on(0, cols)?,
             output: CudaBuffer::alloc_on(0, rows)?,
         })
+    }
+
+    pub(crate) fn load_graph20(
+        &mut self,
+        extents: &[Range<usize>],
+        rotations: &[f32],
+    ) -> Result<()> {
+        if self.graph20.is_some()
+            || self.selected.is_some()
+            || !graph20_layout_matches(extents, rotations)
+        {
+            bail!("unexpected resident GPT-OSS graph geometry");
+        }
+        let bytes = G20_WORDS * 4 + rotations.len() * 4 + extents.len() * 8;
+        let (available, _) = CudaDevice::get_memory_info(0)?;
+        if available < bytes + HEADROOM {
+            bail!("not enough CUDA headroom for resident GPT-OSS working memory");
+        }
+        let mut plans = Vector::new();
+        for range in extents {
+            let start = self
+                .resolved_range(range.start, range.end)
+                .filter(|p| !range.is_empty() && p.is_multiple_of(4))
+                .ok_or_else(|| anyhow!("invalid resident GPT-OSS graph weight extent"))?;
+            plans.push(start as u64);
+        }
+        for symbol in G20_SYMBOLS {
+            rust_ptx_function(symbol)?;
+        }
+        let mut runner = Graph20 {
+            prefill: None,
+            decode: None,
+            data: CudaBuffer::alloc_on(0, G20_WORDS)?,
+            control: CudaBuffer::alloc_on(0, 7)?,
+            plans: CudaBuffer::from_host_on(0, &plans)?,
+            rotary: CudaBuffer::from_host_on(0, rotations)?,
+        };
+        runner.prefill = Some(runner.capture(self, false)?);
+        runner.decode = Some(runner.capture(self, true)?);
+        self.graph20 = Some(runner);
+        Ok(())
+    }
+
+    pub(crate) fn has_graph20(&self) -> bool {
+        self.graph20.is_some()
+    }
+
+    pub(crate) fn run_graph20(
+        &mut self,
+        position: usize,
+        embedding: &[f32],
+        logits: bool,
+    ) -> Result<Option<u32>> {
+        if self.lost
+            || position >= G20_CONTEXT
+            || embedding.len() != G20_DIM
+            || embedding.iter().any(|v| !v.is_finite())
+        {
+            bail!("invalid resident GPT-OSS graph input or stream state");
+        }
+        let runner = self
+            .graph20
+            .as_mut()
+            .ok_or_else(|| anyhow!("CUDA graph not installed"))?;
+        runner.data.copy_from_host_at(0, embedding)?;
+        runner
+            .control
+            .copy_from_host_at(0, &[position as u32, 0, u32::MAX])?;
+        let graph = if logits {
+            &runner.decode
+        } else {
+            &runner.prefill
+        };
+        let launched = self.device.launch_graph(
+            graph
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing CUDA graph"))?,
+        );
+        if let Err(err) = self.device.sync() {
+            self.lost = true;
+            return Err(err);
+        }
+        launched?;
+        let mut result = [0u32; 3];
+        runner.control.copy_prefix_to_host(&mut result)?;
+        if result[1] != 0 || (logits && result[2] as usize >= G20_VOCAB) {
+            bail!("invalid numerical value in resident GPT-OSS forward pass");
+        }
+        Ok(logits.then_some(result[2]))
     }
 
     pub(crate) fn project(
@@ -320,6 +559,28 @@ impl Projections {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_graph_requires_complete_extents_and_coordinate_table() {
+        let mut extents: Vector<Range<usize>> = G20_EXPECTED
+            .into_iter()
+            .cycle()
+            .take(G20_FIELDS * G20_LAYERS)
+            .chain([G20_DIM * 4, g20_q8(G20_DIM, G20_VOCAB)])
+            .map(|size| 0..size)
+            .collect();
+        let mut rotations = Vector::new();
+        rotations.resize(64 * G20_CONTEXT, 0.0);
+        assert!(graph20_layout_matches(&extents, &rotations));
+        assert!(!graph20_layout_matches(
+            &extents,
+            &rotations[..rotations.len() - 1]
+        ));
+        extents[17].end -= 1;
+        assert!(!graph20_layout_matches(&extents, &rotations));
+        extents[17] = 9..2;
+        assert!(!graph20_layout_matches(&extents, &rotations));
+    }
 
     #[test]
     #[ignore = "requires a live CUDA device"]
