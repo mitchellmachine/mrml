@@ -1,5 +1,6 @@
 //! Bounded packet-line framing shared by Smart Git protocol handlers.
 
+use mrml_git_core::{PktLineHex, decode_pkt_line_header, encode_pkt_line_header};
 use mrml_runtime::{Text, Vector};
 
 use crate::{
@@ -8,9 +9,7 @@ use crate::{
     RepositoryIdentity, RevocationGeneration, TrustGeneration, WorkBudget,
 };
 
-/// Git's four-byte hexadecimal length includes the header itself. Although the
-/// wire format can spell `ffff`, protocol payloads are limited to 65,516 bytes.
-pub const MAX_PKT_LINE_BYTES: usize = 65_520;
+pub use mrml_git_core::MAX_PKT_LINE_BYTES;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PktLine {
@@ -182,7 +181,7 @@ fn append_raw_pkt(output: &mut Vector<u8>, payload: &[u8]) -> Result<(), GitdCor
         return Err(GitdCoreError::Resource);
     }
     output
-        .try_extend_from_slice(&hex_header(length))
+        .try_extend_from_slice(&encode_pkt_line_header(length as u16))
         .map_err(|_| GitdCoreError::Resource)?;
     output
         .try_extend_from_slice(payload)
@@ -861,7 +860,7 @@ pub fn write_pkt_line(
     if length > MAX_PKT_LINE_BYTES {
         return Err(GitdCoreError::Resource);
     }
-    let header = hex_header(length);
+    let header = encode_pkt_line_header(length as u16);
     if length as u64 > output.remaining()
         || length as u64 > budget.output_remaining
         || length as u64 > budget.work_remaining
@@ -910,36 +909,9 @@ fn write_exact(
 }
 
 fn parse_hex_header(header: [u8; 4]) -> Result<usize, GitdCoreError> {
-    let mut value = 0usize;
-    for byte in header {
-        value = value
-            .checked_mul(16)
-            .and_then(|current| hex_value(byte).map(|digit| current + digit))
-            .ok_or(GitdCoreError::MalformedInput)?;
-    }
-    Ok(value)
-}
-
-fn hex_value(byte: u8) -> Option<usize> {
-    match byte {
-        b'0'..=b'9' => Some((byte - b'0') as usize),
-        b'a'..=b'f' => Some((byte - b'a' + 10) as usize),
-        _ => None,
-    }
-}
-
-fn hex_header(mut value: usize) -> [u8; 4] {
-    let mut output = [b'0'; 4];
-    for byte in output.iter_mut().rev() {
-        let digit = (value & 15) as u8;
-        *byte = if digit < 10 {
-            b'0' + digit
-        } else {
-            b'a' + digit - 10
-        };
-        value >>= 4;
-    }
-    output
+    decode_pkt_line_header(header, PktLineHex::Lowercase)
+        .map(usize::from)
+        .ok_or(GitdCoreError::MalformedInput)
 }
 
 #[cfg(test)]

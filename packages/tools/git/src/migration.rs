@@ -169,7 +169,7 @@ impl Plan {
         let raw = obj.contents;
         if self.bytes > LIMIT
             || want.is_some_and(|k| k != kind)
-            || crate::pack::hash_object(ObjectFormat::Sha1, kind, &raw) != old
+            || mrml_git_core::hash_object(ObjectFormat::Sha1, kind, &raw) != old
         {
             return Err(BAD);
         }
@@ -308,7 +308,7 @@ impl Plan {
                 copy(&mut converted, msg)?;
             }
         }
-        let new = crate::pack::hash_object(ObjectFormat::Sha256, kind, &converted);
+        let new = mrml_git_core::hash_object(ObjectFormat::Sha256, kind, &converted);
         if !evidence
             && self
                 .entries
@@ -355,7 +355,7 @@ impl Plan {
             out.push_str(&f!("ref {name} {old} {target}\n"));
         }
         for e in &self.entries {
-            let strong = crate::pack::hash_object(ObjectFormat::Sha256, e.kind, &e.raw);
+            let strong = mrml_git_core::hash_object(ObjectFormat::Sha256, e.kind, &e.raw);
             let target = if e.evidence {
                 Text::from("archive-only")
             } else {

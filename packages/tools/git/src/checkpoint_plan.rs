@@ -170,7 +170,7 @@ impl Repository {
         };
         let mut plan_bytes = MAX_PLAN_BYTES;
         let mut record = |kind, contents: Vector<u8>| {
-            let id = crate::pack::hash_object(self.object_format, kind, &contents);
+            let id = mrml_git_core::hash_object(self.object_format, kind, &contents);
             if let Some(existing) = plan.objects.iter().find(|object| object.id == id) {
                 if existing.kind != kind || existing.contents != contents {
                     return Err(RepositoryError::InvalidHead);
@@ -270,13 +270,13 @@ mod tests {
     }
 
     fn expected_root(format: ObjectFormat, bytes: &[u8]) -> ObjectId {
-        let blob = crate::pack::hash_object(format, ObjectKind::Blob, bytes);
+        let blob = mrml_git_core::hash_object(format, ObjectKind::Blob, bytes);
         let mut subtree = Vector::from(*b"100644 tracked\0");
         subtree.extend(blob.as_bytes().iter().copied());
-        let subtree = crate::pack::hash_object(format, ObjectKind::Tree, &subtree);
+        let subtree = mrml_git_core::hash_object(format, ObjectKind::Tree, &subtree);
         let mut root = Vector::from(*b"40000 sub\0");
         root.extend(subtree.as_bytes().iter().copied());
-        crate::pack::hash_object(format, ObjectKind::Tree, &root)
+        mrml_git_core::hash_object(format, ObjectKind::Tree, &root)
     }
 
     #[test]
@@ -301,7 +301,7 @@ mod tests {
             for object in &plan.objects {
                 assert_eq!(
                     object.id,
-                    crate::pack::hash_object(format, object.kind, &object.contents)
+                    mrml_git_core::hash_object(format, object.kind, &object.contents)
                 );
                 assert!(!objects_before.0.contains(&object.id));
             }

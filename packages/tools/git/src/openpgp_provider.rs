@@ -1,4 +1,4 @@
-use crate::object::valid_timezone;
+use mrml_git_core::valid_timezone;
 use core::fmt;
 
 use mrml_interface_detached_signing_v1::{

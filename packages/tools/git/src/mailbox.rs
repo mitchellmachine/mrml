@@ -81,7 +81,7 @@ fn stamp(author: &str) -> Result<(&str, u64)> {
     let (rest, zone) = author.rsplit_once(' ').ok_or(BAD)?;
     let (who, time) = rest.rsplit_once(' ').ok_or(BAD)?;
     // The epoch timestamp is already UTC. The original offset stays in the signed bytes.
-    if !crate::object::valid_timezone(zone)
+    if !mrml_git_core::valid_timezone(zone)
         || !who.ends_with('>')
         || !who.contains(" <")
         || who.len() > 180
@@ -394,7 +394,7 @@ pub fn verify(
         let raw = decode(&mut next, 32768)?;
         next = next.strip_prefix("Proof\n").ok_or(BAD)?;
         let proof = decode(&mut next, 8192)?;
-        let id = crate::pack::hash_object(tip.format(), ObjectKind::Commit, &raw);
+        let id = mrml_git_core::hash_object(tip.format(), ObjectKind::Commit, &raw);
         dual_commit::verify_original(tip.format(), &raw, &proof, ssh, pq)
             .map_err(|_| "original signatures invalid or incomplete")?;
         let c = Commit::parse_with_format(&raw, tip.format()).map_err(|_| BAD)?;
@@ -659,7 +659,7 @@ mod timezone_tests {
             let payload = f!("{headers}\nsubject\n");
             let armor = mrml_ssh::sign_ed25519_git(&[5; 32], payload.as_bytes()).unwrap();
             let raw = f!("{headers}{header} {}\n\nsubject\n", armor.trim_end().replace('\n', "\n "));
-            let id = crate::pack::hash_object(format, ObjectKind::Commit, raw.as_bytes());
+            let id = mrml_git_core::hash_object(format, ObjectKind::Commit, raw.as_bytes());
             let c = Commit::parse_with_format(raw.as_bytes(), format).unwrap();
             let mut proof: Vector<u8> = dual_commit::DUAL_NOTE_HEADER.iter().copied().collect();
             proof.extend(sign(dual_commit::DUAL_COMMIT_DOMAIN, &dual_commit::dual_commit_binding(raw.as_bytes())));

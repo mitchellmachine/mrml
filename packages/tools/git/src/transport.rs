@@ -1,8 +1,8 @@
 use crate::{ObjectFormat, ObjectId};
 use core::fmt;
+use mrml_git_core::{MAX_PKT_LINE_BYTES, PktLineHex, decode_pkt_line_header, encode_pkt_line_header};
 use mrml_runtime::{Text, Vector};
 
-const MAX_PACKET: usize = 65_520;
 const MAX_REFS: usize = 1_000_000;
 const MAX_CAPABILITIES: usize = 4096;
 const MAX_CAPABILITY_BYTES: usize = 256 * 1024;
@@ -41,10 +41,10 @@ pub fn encode_packet(payload: &[u8], output: &mut Vector<u8>) -> Result<(), Tran
         .len()
         .checked_add(4)
         .ok_or(TransportError::TooLarge)?;
-    if !(4..=MAX_PACKET).contains(&length) {
+    if !(4..=MAX_PKT_LINE_BYTES).contains(&length) {
         return Err(TransportError::PacketLength);
     }
-    let hex = hex4(length as u16);
+    let hex = encode_pkt_line_header(length as u16);
     output.extend(hex);
     output.extend(payload.iter().copied());
     Ok(())
@@ -71,7 +71,7 @@ pub fn decode_packets(source: &[u8]) -> Result<Vector<Option<Vector<u8>>>, Trans
             return Err(TransportError::PacketLength);
         }
         let payload = length - 4;
-        if payload > MAX_PACKET - 4 {
+        if payload > MAX_PKT_LINE_BYTES - 4 {
             return Err(TransportError::PacketLength);
         }
         let end = cursor
@@ -605,29 +605,10 @@ fn parse_object_format(name: &str) -> Option<ObjectFormat> {
     }
 }
 fn parse_hex4(bytes: &[u8]) -> Result<usize, TransportError> {
-    if bytes.len() != 4 {
-        return Err(TransportError::Truncated);
-    }
-    let mut value = 0usize;
-    for byte in bytes {
-        value = value * 16
-            + match byte {
-                b'0'..=b'9' => (*byte - b'0') as usize,
-                b'a'..=b'f' => (*byte - b'a' + 10) as usize,
-                b'A'..=b'F' => (*byte - b'A' + 10) as usize,
-                _ => return Err(TransportError::InvalidHex),
-            };
-    }
-    Ok(value)
-}
-fn hex4(value: u16) -> [u8; 4] {
-    const H: &[u8; 16] = b"0123456789abcdef";
-    [
-        H[((value >> 12) & 15) as usize],
-        H[((value >> 8) & 15) as usize],
-        H[((value >> 4) & 15) as usize],
-        H[(value & 15) as usize],
-    ]
+    let header = bytes.try_into().map_err(|_| TransportError::Truncated)?;
+    decode_pkt_line_header(header, PktLineHex::EitherCase)
+        .map(usize::from)
+        .ok_or(TransportError::InvalidHex)
 }
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

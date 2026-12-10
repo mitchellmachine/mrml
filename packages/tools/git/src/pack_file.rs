@@ -2,9 +2,9 @@
 
 use mrml_runtime::{File, Vector};
 
-use crate::inflate::{InflateByteReader, inflate_zlib_reader};
-use crate::object_id_set::ObjectIdMap;
-use crate::sha1::GitObjectHasher;
+use mrml_git_core::{InflateByteReader, inflate_zlib_reader};
+use mrml_git_core::ObjectIdMap;
+use mrml_git_core::GitObjectHasher;
 use crate::{ObjectFormat, ObjectId, ObjectKind, PackError, PackIndexEntry};
 
 const MAX_DELTA_DEPTH: u8 = 50;
@@ -76,23 +76,23 @@ impl FileCursor {
 }
 
 impl InflateByteReader for FileCursor {
-    fn read_byte(&mut self) -> Result<u8, crate::inflate::InflateError> {
+    fn read_byte(&mut self) -> Result<u8, mrml_git_core::InflateError> {
         if self.position >= self.data_end || self.work_remaining == 0 {
-            return Err(crate::inflate::InflateError::Truncated);
+            return Err(mrml_git_core::InflateError::Truncated);
         }
         if self.buffer_at == self.buffer_len {
             let remaining = self
                 .data_end
                 .checked_sub(self.position)
-                .ok_or(crate::inflate::InflateError::Truncated)?;
+                .ok_or(mrml_git_core::InflateError::Truncated)?;
             let wanted = usize::try_from(remaining.min(PACK_FILE_READ_BUFFER_BYTES as u64))
-                .map_err(|_| crate::inflate::InflateError::Truncated)?;
+                .map_err(|_| mrml_git_core::InflateError::Truncated)?;
             let read = self
                 .file
                 .read(&mut self.buffer[..wanted])
-                .map_err(|_| crate::inflate::InflateError::Truncated)?;
+                .map_err(|_| mrml_git_core::InflateError::Truncated)?;
             if read == 0 || read > wanted {
-                return Err(crate::inflate::InflateError::Truncated);
+                return Err(mrml_git_core::InflateError::Truncated);
             }
             self.buffer_at = 0;
             self.buffer_len = read;

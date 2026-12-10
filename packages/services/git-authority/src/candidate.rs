@@ -1,10 +1,11 @@
 use mrml_crypto::{ML_DSA_65_SIGNATURE_BYTES, Sha256};
 use mrml_git::{
     AuthorityCandidateContext, AuthorityCandidateRecord, AuthorityCandidateStatus,
-    DetachedCommitProofRecord, DurableDetachedCommitProofDirectory, ObjectFormat, ObjectId,
+    DetachedCommitProofRecord, DurableDetachedCommitProofDirectory,
     ProtectedHistoryContext, QuarantineTransactionId, RepositoryGeneration, RepositoryIdentity,
     RevocationGeneration, SignaturePurpose, TrustGeneration, candidate_proof_set_digest,
 };
+use mrml_git_core::{ObjectFormat, ObjectId};
 use mrml_openpgp::MAX_OPENPGP_SIGNATURE_BYTES;
 use mrml_runtime::{DirectoryCapability, File};
 #[cfg(test)]

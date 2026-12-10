@@ -26,7 +26,7 @@ pub enum InflateError {
     TooLarge,
     Checksum,
 }
-pub(crate) trait InflateByteReader {
+pub trait InflateByteReader {
     fn read_byte(&mut self) -> Result<u8, InflateError>;
     fn consumed(&self) -> usize;
 }
@@ -168,7 +168,7 @@ pub(crate) fn inflate_zlib_prefix_bounded(
     Ok((output, reader.consumed()))
 }
 
-pub(crate) fn inflate_zlib_reader<R: InflateByteReader>(
+pub fn inflate_zlib_reader<R: InflateByteReader>(
     reader: &mut R,
     max_output: usize,
 ) -> Result<Vector<u8>, InflateError> {

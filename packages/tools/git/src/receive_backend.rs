@@ -839,7 +839,7 @@ mod tests {
         pack.extend(1u32.to_be_bytes());
         encode_pack_header(7, delta.len(), &mut pack);
         pack.extend(base.as_bytes().iter().copied());
-        pack.extend(crate::deflate::encode_zlib(&delta));
+        pack.extend(mrml_git_core::encode_zlib(&delta));
         let checksum = ObjectFormat::Sha256.hash_bytes(&pack);
         pack.extend(checksum.as_bytes().iter().copied());
         pack

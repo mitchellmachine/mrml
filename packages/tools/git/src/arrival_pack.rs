@@ -8,7 +8,7 @@ use mrml_runtime::{
 
 use crate::pack_file::validate_pack_file_with_bases_from_opener;
 use crate::pack_set::AuthenticatedPackIndexSummary;
-use crate::sha1::GitObjectHasher;
+use mrml_git_core::GitObjectHasher;
 use crate::{
     BoundedRead, DEFAULT_MAX_EXPANDED_OBJECT_BYTES, DEFAULT_MAX_INCOMING_PACK_BYTES,
     DEFAULT_MAX_INDIVIDUAL_OBJECT_BYTES, DurableFailure, GitdCoreError, ObjectFormat, ObjectId,

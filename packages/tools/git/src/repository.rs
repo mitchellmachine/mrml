@@ -878,7 +878,7 @@ impl Repository {
         if path_is_file(&path) {
             let encoded = read_file_bounded(&path, MAX_WORKTREE_FILE)?;
             let object = self.decode_graph_object(&encoded)?;
-            let computed = crate::pack::hash_object(self.object_format, object.kind, &object.contents);
+            let computed = mrml_git_core::hash_object(self.object_format, object.kind, &object.contents);
             if computed != id {
                 return Err(RepositoryError::InvalidHead);
             }
@@ -924,7 +924,7 @@ impl Repository {
         let Some(remaining) = self.fsck_remaining.get() else {
             return Ok(decode_loose_object(bytes)?);
         };
-        let (object, expanded) = crate::object::decode_loose_object_bounded(bytes, remaining)?;
+        let (object, expanded) = mrml_git_core::decode_loose_object_bounded(bytes, remaining)?;
         self.fsck_remaining.set(Some(remaining - expanded));
         Ok(object)
     }
@@ -934,7 +934,7 @@ impl Repository {
             return Ok(parse_pack_with_format(bytes, self.object_format)?);
         };
         let (objects, _) =
-            crate::pack::parse_pack_with_index_bounded(bytes, self.object_format, &mut remaining)?;
+            mrml_git_core::parse_pack_with_index_bounded(bytes, self.object_format, &mut remaining)?;
         self.fsck_remaining.set(Some(remaining));
         Ok(objects)
     }
@@ -1332,7 +1332,7 @@ impl Repository {
         };
         let pack = open("pack")?;
         let (objects, entries) =
-            crate::pack::parse_pack_with_index_bounded(&pack, self.object_format, remaining)?;
+            mrml_git_core::parse_pack_with_index_bounded(&pack, self.object_format, remaining)?;
         if !pack.ends_with(checksum.as_bytes()) { return Err(RepositoryError::InvalidReference); }
         let expected = crate::build_pack_index_v2(self.object_format, &entries, checksum)
             .map_err(|_| RepositoryError::InvalidReference)?;
@@ -1451,9 +1451,9 @@ impl Repository {
             let hex = id.to_hex();
             let path = join_path(&join_path(&root,&hex[..2]),&hex[2..]);
             let encoded = read_open_file_bounded(File::open_regular(&path)?, MAX_WORKTREE_FILE)?;
-            let (object, expanded) = crate::object::decode_loose_object_bounded(&encoded, remaining)?;
+            let (object, expanded) = mrml_git_core::decode_loose_object_bounded(&encoded, remaining)?;
             remaining -= expanded;
-            if crate::pack::hash_object(self.object_format, object.kind, &object.contents) != *id {
+            if mrml_git_core::hash_object(self.object_format, object.kind, &object.contents) != *id {
                 return Err(RepositoryError::InvalidHead);
             }
         }
@@ -3787,7 +3787,7 @@ impl Repository {
         max_commits: usize,
     ) -> Result<Vector<ObjectId>, RepositoryError> {
         let mut pending = Vector::from([start]);
-        let mut seen = crate::object_id_set::ObjectIdSet::new(max_commits)
+        let mut seen = mrml_git_core::ObjectIdSet::new(max_commits)
             .map_err(|_| RepositoryError::TooManyFiles)?;
         let mut commits = Vector::new();
         while let Some(id) = pending.pop() {
@@ -4293,7 +4293,7 @@ impl Repository {
         let head_bytes = read_head()?;
         let head = self.head()?.ok_or(RepositoryError::ReferenceMissing)?;
         let base_tree = self.read_commit(head)?.tree;
-        let digest = |data: &[u8]| crate::pack::hash_object(ObjectFormat::Sha256, ObjectKind::Blob, data);
+        let digest = |data: &[u8]| mrml_git_core::hash_object(ObjectFormat::Sha256, ObjectKind::Blob, data);
         let image = read_index()?;
         let index_id = digest(&image);
         let index = Index::parse_with_format(&image, self.object_format)?;
