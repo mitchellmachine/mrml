@@ -1,0 +1,61 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.library.zstd-core"
+kind = "library"
+name = "mrml-zstd-core"
+profile = "library"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_zstd_core"
+
+[rust]
+crate_name = "mrml_zstd_core"
+crate_type = "lib"
+source = "packages/libraries/zstd-core/src/lib.rs"
+
+[[target_triple]]
+target = "MRML_NATIVE"
+triple = "x86_64-unknown-uefi"
+
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"
+targets = ["WINDOWS", "LINUX"]
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]
+
+[[build_input]]
+fingerprint = "fnv1a64:40d5ee34e18a6ce6"
+id = "external-command.audit-external-zstd-1-5-7-decodes-rfc-profile-when-configured.oracle.1"
+kind = "external-command"
+line = 946
+path = "packages/libraries/zstd-core/src/lib.rs"
+reason = "Use the configured Zstandard 1.5.7 oracle only in the external compressed-block interoperability test."
+
+[[build_input]]
+fingerprint = "fnv1a64:40d5ef34e18a6e99"
+id = "external-command.audit-external-zstd-1-5-7-decodes-rfc-profile-when-configured.oracle.2"
+kind = "external-command"
+line = 982
+path = "packages/libraries/zstd-core/src/lib.rs"
+reason = "Use the configured Zstandard 1.5.7 oracle only in the external compressed-block interoperability test."

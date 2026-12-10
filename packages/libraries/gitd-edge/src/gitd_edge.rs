@@ -1,7 +1,7 @@
 use mrml_crypto::Sha256;
 use mrml_http::{Header, RequestHead};
 use mrml_runtime::{Shared, Text, Vector};
-use mrml_zstd::{HttpEncodingProfile, encode_http};
+use mrml_zstd_core::{HttpEncodingProfile, encode_http};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::{
@@ -916,7 +916,7 @@ fn decode_cache_record(record: &[u8]) -> Result<CachedRepresentation, BackendErr
         return Err(BackendError::Storage);
     }
     let decoded =
-        mrml_zstd::decode_bounded(zstd, identity_length).map_err(|_| BackendError::Storage)?;
+        mrml_zstd_core::decode_bounded(zstd, identity_length).map_err(|_| BackendError::Storage)?;
     if &decoded[..] != identity {
         return Err(BackendError::Storage);
     }
@@ -3053,7 +3053,7 @@ mod tests {
         );
         assert_ne!(plain.body, compressed.body);
         assert_eq!(
-            &mrml_zstd::decode(&compressed.body).unwrap()[..],
+            &mrml_zstd_core::decode(&compressed.body).unwrap()[..],
             &plain.body[..]
         );
 
