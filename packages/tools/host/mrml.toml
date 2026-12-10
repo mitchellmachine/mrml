@@ -94,10 +94,6 @@ targets = ["WINDOWS"]
 features = ["runtime"]
 targets = ["WINDOWS", "LINUX"]
 
-[[compile_env]]
-name = "CARGO_MANIFEST_DIR"
-value = "packages/tools/host"
-
 [[build_input]]
 fingerprint = "fnv1a64:67d9111ce55f2f07"
 id = "external-command.execute.spectacle"
@@ -257,14 +253,6 @@ kind = "external-command"
 line = 149
 path = "packages/tools/host/src/git.rs"
 reason = "Invoke the declared git process boundary from execute for org.mrml.tool.host; arguments remain bounded by that reviewed call site."
-
-[[build_input]]
-fingerprint = "fnv1a64:b01914da592baf3d"
-id = "compile-env.git-diff-runs-through-native-process-capture.cargo-manifest-dir"
-kind = "compile-env"
-line = 173
-path = "packages/tools/host/src/git.rs"
-reason = "Read the declared compile-time setting cargo-manifest-dir for git_diff_runs_through_native_process_capture in org.mrml.tool.host; absence and defaults are handled explicitly at that site."
 
 [[build_input]]
 fingerprint = "fnv1a64:908eae715fe216e4"

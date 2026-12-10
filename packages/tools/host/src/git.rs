@@ -231,8 +231,24 @@ mod tests {
 
     #[test]
     fn git_diff_runs_through_native_process_capture() {
-        let output = crate::block_on(GitDiffTool.execute(env!("CARGO_MANIFEST_DIR"), json!({})))
-            .expect("git diff tool should run inside the repository");
-        assert!(!output.is_empty());
+        use mrml_runtime::{
+            create_new_directory, join_path, process_id, remove_dir_all, temporary_directory,
+            write_file,
+        };
+
+        let root = join_path(&temporary_directory(), &format!("mrml-host-diff-{}", process_id()));
+        create_new_directory(&root).unwrap();
+        let admin = join_path(&root, ".git");
+        create_new_directory(&admin).unwrap();
+        create_new_directory(&join_path(&admin, "objects")).unwrap();
+        create_new_directory(&join_path(&admin, "refs")).unwrap();
+        write_file(&join_path(&admin, "HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let output = crate::block_on(GitDiffTool.execute(&root, json!({})));
+        remove_dir_all(&root).unwrap();
+        assert_eq!(
+            output.expect("git diff should run in the disposable repository"),
+            "No uncommitted changes in working tree."
+        );
     }
 }
