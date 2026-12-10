@@ -70,6 +70,23 @@ median of the six differences. Calculate percentages within each pair.
 Keep `LOAD` and `decode` separate from the user-facing `full_reply`
 measurement; check the output hashes and match the counts and stops too.
 
+### Causal attention tiling
+
+To measure the later attention optimization on its own, use the same
+fixtures and CUDA paired backend in both arms, compiling the control at
+revision 90c4cde8 and the candidate at the revision under review. Do not
+compare it to ordinary CUDA and call the difference an attention-only gain.
+
+One launch now rotates and writes distinct KV positions for the tile;
+the next computes separate query rows against their own causal bounds.
+Changing when a future key is written does not let an earlier query read
+it. This removes 1,488 graph nodes per full 16-token tile and 720 per
+8-token tile across 24 layers. The existing per-query math is unchanged.
+The focused device test uses distinct values in later rows and checks
+both full and 128-token sliding attention, at both tile widths, and
+the isolation of each row's numerical error flag. These are measurements
+and tests of the hosted CUDA backend, not of the native MRML graphics API.
+
 ### Rust runner
 
 

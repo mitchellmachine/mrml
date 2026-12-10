@@ -408,7 +408,7 @@ impl Projections {
         runner.prefill = Some(runner.capture(self, false, false)?);
         runner.decode = Some(runner.capture(self, true, int8_head)?);
         if paired_enabled {
-            for symbol in [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID, BP_MIX_GRID, BP_SAVE_ATTENTION, BP_OUTPUT_PAIR, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR, BP_QKV_RESTORE] {
+            for symbol in [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID, BP_MIX_GRID, BP_KV_GRID, BP_ATTENTION_GRID, BP_OUTPUT_PAIR, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR] {
                 rust_ptx_function(symbol)?;
             }
             let mut zeros = Vector::new();
@@ -620,6 +620,91 @@ impl Projections {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a live CUDA device"]
+    fn paired_attention_cannot_read_future_cache_rows() {
+        const QKV: usize = 2 * G20_DIM;
+        const ATTN: usize = QKV + G20_Q + 2 * G20_KV;
+        const CACHE: usize = G20_SCRATCH + G20_VOCAB + 1024;
+        const LAYER: usize = 2 * G20_CONTEXT * G20_KV;
+        let prior_value = |pos: usize| (pos % 113) as f32 - 57.0;
+        let tile_value = |token: usize| 1000.0 + 2.0 * token as f32;
+        let mut gpu = Projections::allocate(64 * 4, 1, 1).unwrap();
+        gpu.weights.copy_from_host(&[0u8; 64 * 4]).unwrap();
+        let mut data = Vector::new();
+        data.resize(CACHE + 2 * LAYER, 0.0);
+        let mut arena = Vector::new();
+        arena.resize(BP_WORDS, 0.0);
+        let mut rope = Vector::new();
+        rope.resize(G20_CONTEXT * 64, 0.0);
+        for pair in rope.chunks_exact_mut(2) { pair[0] = 1.0; }
+        let mut runner = Graph20 {
+            prefill: None,
+            decode: None,
+            paired: None,
+            paired_tail: None,
+            paired_data: Some(CudaBuffer::alloc_on(0, BP_WORDS).unwrap()),
+            data: CudaBuffer::alloc_on(0, data.len()).unwrap(),
+            control: CudaBuffer::from_host_on(0, &[0; 7]).unwrap(),
+            plans: CudaBuffer::from_host_on(0, &[0; 2 * G20_FIELDS]).unwrap(),
+            rotary: CudaBuffer::from_host_on(0, &rope).unwrap(),
+        };
+        for sym in [BP_KV_GRID, BP_ATTENTION_GRID] { rust_ptx_function(sym).unwrap(); }
+        for (start, width) in [(0, 16), (120, 16), (128, 8), (1008, 16), (1016, 8)] {
+            for layer in 0..2 {
+                let cache = CACHE + layer * LAYER;
+                let values = cache + G20_CONTEXT * G20_KV;
+                for (position, row) in data[values..cache+LAYER].chunks_exact_mut(G20_KV).enumerate() {
+                    row.fill(prior_value(position));
+                }
+                // All keys and ordinary queries are zero, so the sink and every
+                // visible key contribute exactly one to the softmax denominator.
+                // Later rows already contain different values when attention runs.
+                arena.fill(0.0);
+                arena[BP_REQUEST] = f32::from_bits(start as u32);
+                for token in 0..width {
+                    let i = token * BP_STRIDE + QKV + G20_Q + G20_KV;
+                    arena[i..i + G20_KV].fill(tile_value(token));
+                }
+                // Failure in the last record must not mark its neighbors.
+                arena[(width - 1) * BP_STRIDE + QKV] = f32::NAN;
+                runner.data.copy_from_host(&data).unwrap();
+                runner.paired_data.as_mut().unwrap().copy_from_host(&arena).unwrap();
+                let arg = (width as u32) << 8 | layer as u32;
+                let graph = gpu.device.capture(|| {
+                    runner.paired_stage(&gpu, width, BP_KV_GRID,
+                        ((G20_Q + G20_KV) / 2).div_ceil(128), 128, arg)?;
+                    runner.paired_stage(&gpu, width, BP_ATTENTION_GRID, 64, 128, arg)
+                }).unwrap();
+                gpu.device.launch_graph(&graph).unwrap();
+                gpu.device.sync().unwrap();
+                runner.paired_data.as_ref().unwrap().copy_to_host(&mut arena).unwrap();
+                runner.data.copy_to_host(&mut data).unwrap();
+                for token in 0..width {
+                    let pos = start + token;
+                    let begin = if layer == 0 { (pos + 1).saturating_sub(128) } else { 0 };
+                    let expected: f32 = (begin..=pos).map(|p| {
+                        if p < start { prior_value(p) } else { tile_value(p - start) }
+                    }).sum::<f32>() / (pos + 2 - begin) as f32;
+                    let record = &arena[token * BP_STRIDE..][..BP_STRIDE];
+                    assert_eq!(record[BP_LOGITS + 1].to_bits(), u32::from(token == width - 1));
+                    for (i, &actual) in record[ATTN..ATTN + G20_Q].iter().enumerate() {
+                        assert!((actual - expected).abs() <= 0.0002,
+                            "layer {layer} position {pos} output {i}: {actual} vs {expected}");
+                    }
+                }
+                for (position, row) in data[values..cache+LAYER].chunks_exact_mut(G20_KV).enumerate() {
+                    let expected = if (start..start+width).contains(&position) {
+                        tile_value(position - start)
+                    } else {
+                        prior_value(position)
+                    };
+                    assert!(row.iter().all(|&v| v == expected), "wrong cache row {position}");
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires a live CUDA device"]
@@ -1180,7 +1265,8 @@ const BP_NORM_GRID: &str = "rust_gpt20_layer_norm_grid";
 const BP_SCORES_GRID: &str = "rust_gpt20_layer_scores_grid";
 const BP_SELECT_GRID: &str = "rust_gpt20_layer_select_grid";
 const BP_MIX_GRID: &str = "rust_gpt20_layer_mix_grid";
-const BP_SAVE_ATTENTION: &str = "rust_gpt20_layer_save_attention";
+const BP_KV_GRID: &str = "rust_gpt20_layer_kv_grid";
+const BP_ATTENTION_GRID: &str = "rust_gpt20_layer_attention_grid";
 const BP_OUTPUT_PAIR: &str = "rust_gpt20_layer_output_pair";
 const BP_PLAN: &str = "rust_gpt20_layer_plan";
 const BP_GATE: &str = "rust_gpt20_layer_gate2";
@@ -1189,56 +1275,60 @@ const BP_ADVANCE: &str = "rust_gpt20_batch_advance";
 const BP_REPORT: &str = "rust_gpt20_batch_report";
 const BP_QKV_SEED: &str = "rust_gpt20_layer_qkv_seed";
 const BP_QKV_PAIR: &str = "rust_gpt20_layer_qkv_pair";
-const BP_QKV_RESTORE: &str = "rust_gpt20_layer_qkv_restore";
 
 impl Graph20 {
+    fn paired_stage(
+        &self, owner: &Projections, width: usize, sym: &str, grid: usize, threads: usize, arg: u32,
+    ) -> Result<()> {
+        let arena = self.paired_data.as_ref().ok_or_else(|| anyhow!("missing paired prefill arena"))?;
+        let mut w = owner.weights.as_ptr();
+        let mut plans = self.plans.as_ptr();
+        let mut batch = arena.as_ptr().cast_mut();
+        let mut data = self.data.as_ptr().cast_mut();
+        let mut state = if sym == BP_KV_GRID {
+            self.rotary.as_ptr().cast::<c_void>()
+        } else {
+            self.control.as_ptr().cast::<c_void>()
+        };
+        let mut arg = arg;
+        let mut args = [
+            (&raw mut w).cast::<c_void>(), (&raw mut data).cast(),
+            (&raw mut state).cast(), (&raw mut plans).cast(),
+            (&raw mut batch).cast(), (&raw mut arg).cast(),
+        ];
+        let y = if [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID, BP_MIX_GRID,
+            BP_KV_GRID, BP_ATTENTION_GRID].contains(&sym) { width as u32 } else { 1 };
+        let shared = if sym == BP_ATTENTION_GRID { (G20_CONTEXT * 4) as u32 } else { 0 };
+        // SAFETY: these paired symbols share a six-argument, pointer-sized
+        // ABI; slot three is the correctly typed rotary table for KV and
+        // ordinary control otherwise. Y is bounded by the admitted width.
+        // The stream owns the records and cache; KV writes have disjoint
+        // positions and finish before attention reads any of them.
+        unsafe { launch_rust_kernel_shared(sym, (grid as u32, y, 1),
+            (threads as u32, 1, 1), shared, owner.device.stream, &mut args) }
+    }
+
     fn capture_paired(&self, owner: &Projections, width: usize) -> Result<CudaGraphExec> {
         if !matches!(width, G20_PAIRED_TAIL | G20_PAIRED_WIDTH) { bail!("invalid paired prefill width"); }
         let arena = self.paired_data.as_ref().ok_or_else(|| anyhow!("missing paired prefill arena"))?;
         if arena.len() != BP_WORDS { bail!("bad paired prefill scratch layout"); }
-        let ptr = arena.as_ptr().cast_mut();
-        let call = |sym: &str, grid: usize, threads: usize, arg: u32| -> Result<()> {
-            let mut w = owner.weights.as_ptr();
-            let mut plans = self.plans.as_ptr();
-            let mut batch = ptr;
-            let mut data = self.data.as_ptr().cast_mut();
-            let mut control = self.control.as_ptr().cast_mut();
-            let mut arg = arg;
-            let mut args = [
-                (&raw mut w).cast::<c_void>(), (&raw mut data).cast(),
-                (&raw mut control).cast(), (&raw mut plans).cast(),
-                (&raw mut batch).cast(), (&raw mut arg).cast(),
-            ];
-            let y = if [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID, BP_MIX_GRID].contains(&sym) { width as u32 } else { 1 };
-            // SAFETY: all paired kernels use the same six-argument ABI.
-            // The stream owns the initialized 16-record arena and its task list.
-            // Normalization, routing and mix use bounded Y as a record index.
-            // Grid height cannot exceed the admitted width. The ordinary
-            // shared scratch is used only by the same-stream causal steps.
-            unsafe { launch_rust_kernel_shared(sym, (grid as u32, y, 1),
-                (threads as u32, 1, 1), 0, owner.device.stream, &mut args) }
-        };
+        let call = |sym, grid, threads, arg| self.paired_stage(owner, width, sym, grid, threads, arg);
         const MIX_GRID: usize = G20_DIM.div_ceil(128);
         const ACT_GRID: usize = (4 * G20_DIM).div_ceil(128);
         owner.device.capture(|| {
             for layer in 0..G20_LAYERS as u32 {
-                // Prepare independent projections first, but publish and
-                // consume each token's KV only in its original causal order.
+                // Prepare independent projections, then append the tile's
+                // disjoint KV positions before evaluating bounded queries.
                 call(BP_QKV_SEED, (width * G20_DIM).div_ceil(128), 128, width as u32)?;
                 call(BP_NORM_GRID, G20_NORM_BLOCKS, 128, layer)?;
                 for token in (0..width).step_by(2) {
                     call(BP_QKV_PAIR, (G20_Q + 2 * G20_KV).div_ceil(8), 128,
                         ((token as u32) << 8) | layer)?;
                 }
-                for token in 0..width {
-                    call(BP_QKV_RESTORE, (G20_Q + 2 * G20_KV).div_ceil(128), 128,
-                        ((width as u32) << 8) | token as u32)?;
-                    self.stage(owner, G20_SYMBOLS[2], ((G20_Q + G20_KV)/2).div_ceil(128), 0, layer)?;
-                    self.stage(owner, G20_SYMBOLS[3], 64, (G20_CONTEXT * 4) as u32, layer)?;
-                    call(BP_SAVE_ATTENTION, G20_Q.div_ceil(128), 128, token as u32)?;
-                }
-                // Attention already consumed the chronological KV stream.
-                // Output, the residual and routing now touch only their own records.
+                let tile = ((width as u32) << 8) | layer;
+                call(BP_KV_GRID, ((G20_Q + G20_KV) / 2).div_ceil(128), 128, tile)?;
+                call(BP_ATTENTION_GRID, 64, 128, tile)?;
+                // Output, the residual and routing touch only their own records.
                 for token in (0..width).step_by(2) {
                     call(BP_OUTPUT_PAIR, G20_DIM.div_ceil(8), 128,
                         ((token as u32) << 8) | layer)?;
