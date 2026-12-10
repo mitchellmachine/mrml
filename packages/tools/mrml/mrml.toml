@@ -156,8 +156,8 @@ reason = "Invoke the declared tool process boundary from tool_version for org.mr
 fingerprint = "fnv1a64:6d5be316d005069d"
 id = "external-command.linux-address-sanitizer-links-the-unwind-runtime.rustc"
 kind = "external-command"
-line = 5393
-path = "packages/tools/mrml/src/main.rs"
+line = 937
+path = "packages/tools/mrml/src/tests.rs"
 reason = "Construct the inert rustc command fixture used to verify exact Linux AddressSanitizer linker arguments; the test does not spawn the command."
 
 [[build_input]]
