@@ -406,7 +406,7 @@ impl Projections {
         runner.prefill = Some(runner.capture(self, false, false)?);
         runner.decode = Some(runner.capture(self, true, int8_head)?);
         if paired_enabled {
-            for symbol in [BP_SAVE, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR, BP_QKV_RESTORE] {
+            for symbol in [BP_SAVE_ATTENTION, BP_OUTPUT_PAIR, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR, BP_QKV_RESTORE] {
                 rust_ptx_function(symbol)?;
             }
             let mut zeros = Vector::new();
@@ -1169,7 +1169,8 @@ const BP_MAX_GROUPS: usize = (G20_PAIRED_WIDTH * 4 + G20_EXPERTS) / 2;
 const BP_REQUEST: usize = BP_HIDDEN + G20_PAIRED_WIDTH * G20_DIM + 2 + 3 * BP_MAX_GROUPS;
 const BP_WORDS: usize = BP_REQUEST + 2;
 const BP_MIX: &str = "rust_gpt20_mix";
-const BP_SAVE: &str = "rust_gpt20_layer_save";
+const BP_SAVE_ATTENTION: &str = "rust_gpt20_layer_save_attention";
+const BP_OUTPUT_PAIR: &str = "rust_gpt20_layer_output_pair";
 const BP_PLAN: &str = "rust_gpt20_layer_plan";
 const BP_GATE: &str = "rust_gpt20_layer_gate2";
 const BP_DOWN: &str = "rust_gpt20_layer_down2";
@@ -1191,7 +1192,7 @@ impl Graph20 {
             let mut data = match token {
                 None => self.data.as_ptr().cast_mut(),
                 Some(t) => {
-                    if t >= G20_PAIRED_WIDTH || (sym != BP_MIX && sym != G20_SYMBOLS[0]) {
+                    if t >= G20_PAIRED_WIDTH || ![BP_MIX, G20_SYMBOLS[0], G20_ROUTER_SCORES, G20_ROUTER_SELECT].contains(&sym) {
                         bail!("invalid per-token paired prefill stage");
                     }
                     ptr.wrapping_add(t * BP_STRIDE)
@@ -1209,8 +1210,8 @@ impl Graph20 {
             ];
             // SAFETY: all paired kernels use the same six-argument ABI.
             // The bounded arena holds disjoint token records and the task list.
-            // Only normalization and pointwise mix take a record as the data/control pair;
-            // it never reads the rotary argument. The stream owns every buffer.
+            // Normalization, routing and mix take a record as the data/control pair;
+            // none reads the fifth argument. The stream owns every buffer.
             unsafe { launch_rust_kernel_shared(sym, (grid as u32, 1, 1),
                 (threads as u32, 1, 1), 0, owner.device.stream, &mut args) }
         };
@@ -1229,14 +1230,22 @@ impl Graph20 {
                         ((token as u32) << 8) | layer, None)?;
                 }
                 for token in 0..G20_PAIRED_WIDTH {
-                    call(BP_QKV_RESTORE, (G20_DIM + G20_Q + 2 * G20_KV).div_ceil(128), 128,
+                    call(BP_QKV_RESTORE, (G20_Q + 2 * G20_KV).div_ceil(128), 128,
                         token as u32, None)?;
                     self.stage(owner, G20_SYMBOLS[2], ((G20_Q + G20_KV)/2).div_ceil(128), 0, layer)?;
                     self.stage(owner, G20_SYMBOLS[3], 64, (G20_CONTEXT * 4) as u32, layer)?;
-                    self.stage(owner, G20_SYMBOLS[4], G20_DIM.div_ceil(8), 0, layer)?;
-                    self.stage(owner, G20_SYMBOLS[0], G20_NORM_BLOCKS, 0, layer + G20_LAYERS as u32)?;
-                    self.route(owner, layer)?;
-                    call(BP_SAVE, (2 * G20_DIM + 4).div_ceil(128), 128, token as u32, None)?;
+                    call(BP_SAVE_ATTENTION, G20_Q.div_ceil(128), 128, token as u32, None)?;
+                }
+                // Attention already consumed the chronological KV stream.
+                // Output, the residual and routing now touch only their own records.
+                for token in (0..G20_PAIRED_WIDTH).step_by(2) {
+                    call(BP_OUTPUT_PAIR, G20_DIM.div_ceil(8), 128,
+                        ((token as u32) << 8) | layer, None)?;
+                }
+                for token in 0..G20_PAIRED_WIDTH {
+                    call(G20_SYMBOLS[0], G20_NORM_BLOCKS, 128, layer + G20_LAYERS as u32, Some(token))?;
+                    call(G20_ROUTER_SCORES, G20_EXPERTS.div_ceil(4), 128, layer, Some(token))?;
+                    call(G20_ROUTER_SELECT, 1, 128, layer, Some(token))?;
                 }
                 call(BP_PLAN, 1, 32, G20_PAIRED_WIDTH as u32, None)?;
                 call(BP_GATE, 2 * BP_MAX_GROUPS * (G20_DIM / 4), 128, layer, None)?;

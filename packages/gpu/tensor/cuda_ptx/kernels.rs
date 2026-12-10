@@ -2507,7 +2507,7 @@ const LAYER_FAILURE: usize = LAYER_REQUEST + 1;
 const _: () = assert!(G20_DIM.is_multiple_of(4));
 
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_save(
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_save_attention(
     _w: *const u8, buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
     batch: *mut f32, arg: u32,
 ) {
@@ -2515,12 +2515,10 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_save(
     let i = global_index() as usize;
     if token >= LAYER_B { return; }
     let dst = batch.add(token * LAYER_STRIDE);
-    // Export only initialized values needed by grouped FFN kernels.
-    if i < 2 * G20_DIM {
-        *dst.add(i) = *buf.add(i);
-    } else if i < 2 * G20_DIM + 4 {
-        let slot = G20_ROUTE + G20_EXPERTS + i - 2 * G20_DIM;
-        *dst.add(slot) = *buf.add(slot);
+    // Hidden is already in this record. Copy only this position's
+    // completed attention vector before the next position reuses scratch.
+    if i < G20_Q {
+        *dst.add(G20_ATTN + i) = *buf.add(G20_ATTN + i);
     }
     if i < 7 { *dst.add(G20_LOGITS + i).cast::<u32>() = *ctrl.add(i); }
 }
@@ -2678,10 +2676,10 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_batch_report(
 
 // Share each Q8 block decode without changing either input's FP32 sum.
 #[inline(always)]
-unsafe fn g20_qdot_pair(w: *const u8, x0: *const f32, x1: *const f32, lane: usize) -> (f32, f32) {
+unsafe fn g20_qdot_pair<const COLS: usize>(w: *const u8, x0: *const f32, x1: *const f32, lane: usize) -> (f32, f32) {
     let mut sum0 = 0.0;
     let mut sum1 = 0.0;
-    for b in 0..G20_DIM / 32 {
+    for b in 0..COLS / 32 {
         let block = w.add(b * 34);
         let s = f16_to_f32(u16::from_le(*block.cast::<u16>()));
         let a = *block.add(2 + lane) as i8 as f32;
@@ -2717,7 +2715,7 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_pair(
     let b0 = batch.add(input * LAYER_STRIDE);
     let b1 = b0.add(LAYER_STRIDE);
     let weight = g20_offset(w, plan, layer, field).add(index * (G20_DIM / 32 * 34));
-    let (a, b) = g20_qdot_pair(weight, b0.add(G20_NORM), b1.add(G20_NORM), lane);
+    let (a, b) = g20_qdot_pair::<G20_DIM>(weight, b0.add(G20_NORM), b1.add(G20_NORM), lane);
     if lane == 0 {
         let bias = *(g20_offset(w, plan, layer, field + 1) as *const f32).add(index);
         *b0.add(G20_QKV + row) = g20_value(a + bias, b0.add(G20_LOGITS).cast());
@@ -2751,10 +2749,8 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_restore(
     let start = *batch.add(LAYER_REQUEST).cast::<u32>() as usize;
     if token >= LAYER_B || start > G20_CTX - LAYER_B { return; }
     let rec = batch.add(token * LAYER_STRIDE);
-    if i < G20_DIM {
-        *buf.add(i) = *rec.add(i);
-    } else if i < G20_DIM + G20_Q + 2 * G20_KV {
-        let slot = G20_QKV + i - G20_DIM;
+    if i < G20_Q + 2 * G20_KV {
+        let slot = G20_QKV + i;
         *buf.add(slot) = *rec.add(slot);
     }
     if i < 7 {
@@ -2764,5 +2760,31 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_restore(
             2 => u32::MAX,
             _ => 0,
         };
+    }
+}
+
+
+// Reuse a Q8 row for two independent attention output projections.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_output_pair(
+    w: *const u8, _buf: *mut f32, _ctrl: *mut u32, plan: *const u64,
+    batch: *mut f32, arg: u32,
+) {
+    let row = (global_index() / 16) as usize;
+    let lane = (_thread_idx_x() & 15) as usize;
+    let layer = arg & 255;
+    let input = (arg >> 8) as usize;
+    if row >= G20_DIM || input >= LAYER_B - 1 || !input.is_multiple_of(2)
+        || layer >= G20_LAYERS as u32 {
+        return;
+    }
+    let b0 = batch.add(input * LAYER_STRIDE);
+    let b1 = b0.add(LAYER_STRIDE);
+    let weight = g20_offset(w, plan, layer, 8).add(row * (G20_Q / 32 * 34));
+    let (a, b) = g20_qdot_pair::<G20_Q>(weight, b0.add(G20_ATTN), b1.add(G20_ATTN), lane);
+    if lane == 0 {
+        let bias = *(g20_offset(w, plan, layer, 9) as *const f32).add(row);
+        *b0.add(row) = g20_value(*b0.add(row) + (a + bias), b0.add(G20_LOGITS).cast());
+        *b1.add(row) = g20_value(*b1.add(row) + (b + bias), b1.add(G20_LOGITS).cast());
     }
 }
