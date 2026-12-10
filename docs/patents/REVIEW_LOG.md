@@ -13212,3 +13212,12 @@ non-entry or legal clearance.
   record on retry. The live endpoint racing disposition remains **HOLD**.
   The protocol helper does not implement ECH or use its metadata to permit a
   clear-name fallback.
+
+### Hosted GPT-OSS paired attention launch tiling
+
+- **NOT_TRIGGERED** for a local CUDA graph rearrangement. The existing
+  FP32 causal attention, rotary position calculation, KV layout, and
+  per-query sliding/full visibility rules are retained. The change groups
+  disjoint existing writes and reads into two ordered launches per layer;
+  it does not introduce new attention math, compression, quantization,
+  model behavior, runtime hardware controls, or a new graphics API.

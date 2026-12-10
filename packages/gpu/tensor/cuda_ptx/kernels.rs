@@ -2040,11 +2040,18 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_kv(
     rope: *const f32,
     layer: u32,
 ) {
+    g20_kv_apply(buf, buf.add(G20_CACHE), ctrl, rope, layer, *ctrl as usize);
+}
+
+#[inline(always)]
+unsafe fn g20_kv_apply(
+    buf: *mut f32, cache: *mut f32, ctrl: *mut u32, rope: *const f32,
+    layer: u32, position: usize,
+) {
     let pair = global_index() as usize;
     if pair >= (G20_Q + G20_KV) / 2 {
         return;
     }
-    let position = *ctrl as usize;
     let within = pair & 31;
     let i = (pair / 32) * 64 + within;
     let c = *rope.add(position * 64 + 2 * within);
@@ -2058,12 +2065,12 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_kv(
         *buf.add(G20_QKV + i + 32) = y;
     } else {
         let k = i - G20_Q;
-        let base = G20_CACHE + (layer as usize * 2 * G20_CTX + position) * G20_KV;
+        let base = (layer as usize * 2 * G20_CTX + position) * G20_KV;
         let value = G20_QKV + G20_Q + G20_KV + k;
-        *buf.add(base + k) = x;
-        *buf.add(base + k + 32) = y;
-        *buf.add(base + G20_CTX * G20_KV + k) = *buf.add(value);
-        *buf.add(base + G20_CTX * G20_KV + k + 32) = *buf.add(value + 32);
+        *cache.add(base + k) = x;
+        *cache.add(base + k + 32) = y;
+        *cache.add(base + G20_CTX * G20_KV + k) = *buf.add(value);
+        *cache.add(base + G20_CTX * G20_KV + k + 32) = *buf.add(value + 32);
     }
 }
 
@@ -2076,9 +2083,16 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_attention(
     _rope: *const f32,
     layer: u32,
 ) {
+    g20_attention_apply(w, buf, buf.add(G20_CACHE), ctrl, plan, layer, *ctrl as usize);
+}
+
+#[inline(always)]
+unsafe fn g20_attention_apply(
+    w: *const u8, buf: *mut f32, cache: *const f32, ctrl: *mut u32,
+    plan: *const u64, layer: u32, position: usize,
+) {
     let h = _block_idx_x() as usize;
     let t = _thread_idx_x() as usize;
-    let position = *ctrl as usize;
     let start = if layer & 1 == 0 {
         (position + 1).saturating_sub(128)
     } else {
@@ -2086,7 +2100,7 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_attention(
     };
     let count = position - start + 1;
     let sink = g20_value(*(g20_offset(w, plan, layer, 7) as *const f32).add(h), ctrl);
-    let key = buf.add(G20_CACHE + ((layer as usize * 2 * G20_CTX + start) * G20_KV) + (h / 8) * 64);
+    let key = cache.add(((layer as usize * 2 * G20_CTX + start) * G20_KV) + (h / 8) * 64);
     let q = buf.add(G20_QKV + h * 64);
     let mut max = sink;
     let mut p = t;
@@ -2514,8 +2528,8 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_pick(
 }
 
 
-// 16-position layer tile: one original attention scratch/KV
-// arena, disjoint per-position expert scratch and a bounded same-expert plan.
+// 16-position layer tile: one shared KV cache, disjoint Q/attention/expert
+// records and a bounded same-expert plan.
 const LAYER_B: usize = 16;
 const LAYER_TAIL: usize = 8;
 const LAYER_STRIDE: usize = G20_LOGITS + 7;
@@ -2527,22 +2541,48 @@ const LAYER_REQUEST: usize = LAYER_LIST + 3 * LAYER_GROUPS;
 const LAYER_FAILURE: usize = LAYER_REQUEST + 1;
 const _: () = assert!(G20_DIM.is_multiple_of(4));
 
+#[inline(always)]
+unsafe fn g20_layer_attention_record(batch: *mut f32, arg: u32) -> Option<(*mut f32, usize, u32)> {
+    let token = _block_idx_y() as usize;
+    let width = (arg >> 8) as usize;
+    let layer = arg & 255;
+    let start = *batch.add(LAYER_REQUEST).cast::<u32>() as usize;
+    if !matches!(width, LAYER_TAIL | LAYER_B) || token >= width
+        || layer >= G20_LAYERS as u32 || start > G20_CTX - width {
+        return None;
+    }
+    Some((batch.add(token * LAYER_STRIDE), start + token, layer))
+}
+
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_save_attention(
-    _w: *const u8, buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_kv_grid(
+    _w: *const u8, buf: *mut f32, rope: *const f32, _plan: *const u64,
     batch: *mut f32, arg: u32,
 ) {
-    let token = arg as usize;
-    let i = global_index() as usize;
-    if token >= LAYER_B { return; }
-    let dst = batch.add(token * LAYER_STRIDE);
-    // Hidden is already in this record. Copy only this position's
-    // completed attention vector before the next position reuses scratch.
-    if i < G20_Q {
-        *dst.add(G20_ATTN + i) = *buf.add(G20_ATTN + i);
+    // Each Y row appends a distinct cache position and rotates only its own Q.
+    if let Some((record, position, layer)) = g20_layer_attention_record(batch, arg) {
+        g20_kv_apply(
+            record, buf.add(G20_CACHE), record.add(G20_LOGITS).cast(), rope, layer, position,
+        );
     }
-    if i < 7 { *dst.add(G20_LOGITS + i).cast::<u32>() = *ctrl.add(i); }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_attention_grid(
+    w: *const u8, buf: *mut f32, _ctrl: *mut u32, plan: *const u64,
+    batch: *mut f32, arg: u32,
+) {
+    // The preceding same-stream KV launch has committed every row. This
+    // query can still see only its prefix through its own position, even
+    // when later keys in the tile are already present. Shared softmax
+    // storage is per block, not per tile.
+    if let Some((record, position, layer)) = g20_layer_attention_record(batch, arg) {
+        g20_attention_apply(
+            w, record, buf.add(G20_CACHE), record.add(G20_LOGITS).cast(), plan, layer, position,
+        );
+    }
+}
+
 
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_plan(
@@ -2792,35 +2832,6 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_seed(
         *rec.add(G20_LOGITS + 1).cast::<u32>() = 0;
     }
 }
-
-#[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_restore(
-    _w: *const u8, buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
-    batch: *mut f32, arg: u32,
-) {
-    let i = global_index() as usize;
-    let token = (arg & 255) as usize;
-    let width = (arg >> 8) as usize;
-    let start = *batch.add(LAYER_REQUEST).cast::<u32>() as usize;
-    if !matches!(width, LAYER_TAIL | LAYER_B) || token >= width
-        || start > G20_CTX - width {
-        return;
-    }
-    let rec = batch.add(token * LAYER_STRIDE);
-    if i < G20_Q + 2 * G20_KV {
-        let slot = G20_QKV + i;
-        *buf.add(slot) = *rec.add(slot);
-    }
-    if i < 7 {
-        *ctrl.add(i) = match i {
-            0 => (start + token) as u32,
-            1 => *rec.add(G20_LOGITS + 1).cast::<u32>(),
-            2 => u32::MAX,
-            _ => 0,
-        };
-    }
-}
-
 
 // Reuse a Q8 row for two independent attention output projections.
 #[unsafe(no_mangle)]
