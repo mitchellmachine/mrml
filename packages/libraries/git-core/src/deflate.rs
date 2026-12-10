@@ -1,11 +1,11 @@
 use mrml_runtime::Vector;
 
 mod incremental;
-pub(crate) use incremental::{DeflateOutput, stream_zlib};
+pub use incremental::{DeflateOutput, stream_zlib};
 
 // Two tables, input/output buffers including growth, and a sideband copy.
 // Conservative on both supported host pointer widths; excludes caller input.
-pub(crate) const STREAM_SCRATCH_BYTES: u64 = 768 * 1024;
+pub const STREAM_SCRATCH_BYTES: u64 = 768 * 1024;
 
 const WINDOW: usize = 32 * 1024;
 const HASH_SIZE: usize = 1 << 15;
@@ -54,7 +54,7 @@ impl Bits {
 }
 
 /// Collects the bounded incremental encoder's single zlib stream.
-pub(crate) fn encode_zlib(source: &[u8]) -> Vector<u8> {
+pub fn encode_zlib(source: &[u8]) -> Vector<u8> {
     let mut output = Vector::new();
     match stream_zlib(&[source], &mut output) {
         Ok(()) => output,

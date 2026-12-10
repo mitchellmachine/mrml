@@ -2197,7 +2197,7 @@ pub fn bind_verified_legacy_commit_proof(
 }
 
 fn hash_git_object(format: ObjectFormat, kind: ObjectKind, contents: &[u8]) -> ObjectId {
-    crate::object::encode_loose_object_with_format(format, kind, contents).0
+    mrml_git_core::encode_loose_object_with_format(format, kind, contents).0
 }
 
 fn hash_commit(format: ObjectFormat, contents: &[u8]) -> ObjectId {

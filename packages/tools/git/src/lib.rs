@@ -21,7 +21,6 @@ mod compaction_file;
 mod compression_oracle_tests;
 #[cfg(target_os = "linux")]
 mod credential_agent_unix;
-mod deflate;
 mod detached_commit_proof;
 mod detached_commit_proof_file;
 mod diff;
@@ -31,15 +30,9 @@ mod https_pack;
 mod https_remote;
 mod hybrid_signing;
 mod index;
-mod inflate;
 mod local_repack;
-mod object;
-mod object_id_set;
 mod openpgp_provider;
-mod pack;
-mod pack_delta;
 mod pack_file;
-mod pack_index;
 mod pack_set;
 mod pending_protected_push;
 mod protected_push;
@@ -56,7 +49,6 @@ mod ref_state_file;
 mod remote;
 mod repository;
 mod repository_view;
-mod sha1;
 mod signed_audit_receipt;
 mod smart_protocol;
 mod transport;
@@ -170,19 +162,19 @@ pub use mrml_openpgp::{
     VerifiedSignature as VerifiedOpenPgpSignature, parse_public_key_ascii, sign_detached_ascii,
     verify_detached_ascii, verify_detached_ascii_with_public_key,
 };
-pub use object::{
+pub use mrml_git_core::{
     Commit, Object, ObjectError, ObjectKind, TreeEntry, decode_loose_object, encode_loose_object,
     encode_loose_object_with_format, parse_tree, parse_tree_with_format,
 };
 pub use openpgp_provider::{
     OpenPgpServiceError, describe_public_key_via_interface, sign_git_payload_via_interface,
 };
-pub use pack::{
+pub use mrml_git_core::{
     PackError, PackObject, PackStreamEncoder, PackStreamOutput, encode_pack,
     encode_pack_with_format, parse_pack, parse_pack_with_format, parse_pack_with_index,
     write_pack_without_deltas,
 };
-pub use pack_index::{
+pub use mrml_git_core::{
     DEFAULT_MAX_PACK_INDEX_OBJECTS, PackIndex, PackIndexEntry, PackIndexError, build_pack_index_v2,
     parse_pack_index_v2,
 };
@@ -249,7 +241,7 @@ pub use repository_view::{
     FilesystemRepositoryView, MAX_VERIFICATION_SUMMARY_EVIDENCE,
     PRODUCTION_FULL_PACK_CACHE_ENABLED, VerificationSummaryEvidence, VerificationSummaryStore,
 };
-pub use sha1::{ObjectFormat, ObjectId, Sha1};
+pub use mrml_git_core::{ObjectFormat, ObjectId, Sha1};
 pub use signed_audit_receipt::{
     AuditReceiptAuthority, AuthenticatedAuditReceipt, AuthenticatedAuditReceiptDirectory,
     AuthenticatedReceiveStore, MAX_AUTHENTICATED_AUDIT_RECEIPT_BYTES,

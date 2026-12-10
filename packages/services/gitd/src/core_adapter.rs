@@ -4,7 +4,8 @@ use mrml_gitd_edge::{
     RevocationGeneration, SmartGitOperation, SmartGitRequest, SmartGitResponse, TreePage,
     TrustGeneration, VerificationState, VerificationSummary, WorkBudget,
 };
-use mrml_git::{GitdCoreBackend, GitdCoreError, ObjectFormat};
+use mrml_git::{GitdCoreBackend, GitdCoreError};
+use mrml_git_core::ObjectFormat;
 use mrml_runtime::{Text, Vector};
 
 /// Explicit, fail-closed conversion boundary between the public edge model and
@@ -39,15 +40,15 @@ fn core_path(value: &RepositoryPath) -> Result<mrml_git::RepositoryPath, Backend
     mrml_git::RepositoryPath::parse(value.as_str()).map_err(map_error)
 }
 
-fn core_object(value: &ObjectId) -> Result<mrml_git::ObjectId, BackendError> {
-    mrml_git::ObjectId::from_bytes(ObjectFormat::Sha256, &value.0)
+fn core_object(value: &ObjectId) -> Result<mrml_git_core::ObjectId, BackendError> {
+    mrml_git_core::ObjectId::from_bytes(ObjectFormat::Sha256, &value.0)
         .ok_or(BackendError::MalformedIdentifier)
 }
 
-fn edge_object(value: mrml_git::ObjectId) -> Result<ObjectId, BackendError> {
+fn edge_object(value: mrml_git_core::ObjectId) -> Result<ObjectId, BackendError> {
     match value {
-        mrml_git::ObjectId::Sha256(bytes) => Ok(ObjectId(bytes)),
-        mrml_git::ObjectId::Sha1(_) => Err(BackendError::Unsupported),
+        mrml_git_core::ObjectId::Sha256(bytes) => Ok(ObjectId(bytes)),
+        mrml_git_core::ObjectId::Sha1(_) => Err(BackendError::Unsupported),
     }
 }
 
@@ -454,13 +455,13 @@ mod tests {
             &self,
             _: &mrml_git::RepositoryIdentity,
             _: &str,
-        ) -> Result<mrml_git::ObjectId, GitdCoreError> {
+        ) -> Result<mrml_git_core::ObjectId, GitdCoreError> {
             Ok(self.format.hash_bytes(b"commit 0\0"))
         }
         fn read_commit_page(
             &self,
             _: &mrml_git::RepositoryIdentity,
-            _: mrml_git::ObjectId,
+            _: mrml_git_core::ObjectId,
             _: mrml_git::QueryLimits,
         ) -> Result<mrml_git::CommitPage, GitdCoreError> {
             Err(GitdCoreError::Unsupported)
@@ -468,7 +469,7 @@ mod tests {
         fn read_tree_page(
             &self,
             _: &mrml_git::RepositoryIdentity,
-            _: mrml_git::ObjectId,
+            _: mrml_git_core::ObjectId,
             _: &mrml_git::RepositoryPath,
             _: mrml_git::QueryLimits,
         ) -> Result<mrml_git::TreePage, GitdCoreError> {
@@ -477,7 +478,7 @@ mod tests {
         fn read_blob_page(
             &self,
             _: &mrml_git::RepositoryIdentity,
-            _: mrml_git::ObjectId,
+            _: mrml_git_core::ObjectId,
             _: &mrml_git::RepositoryPath,
             _: mrml_git::QueryLimits,
         ) -> Result<mrml_git::BlobPage, GitdCoreError> {
@@ -486,7 +487,7 @@ mod tests {
         fn verification_summary(
             &self,
             _: &mrml_git::RepositoryIdentity,
-            _: mrml_git::ObjectId,
+            _: mrml_git_core::ObjectId,
             _: mrml_git::TrustGeneration,
             _: mrml_git::RevocationGeneration,
         ) -> Result<mrml_git::VerificationSummary, GitdCoreError> {

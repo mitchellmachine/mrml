@@ -5,14 +5,14 @@ use mrml_runtime::Vector;
 use crate::ObjectId;
 
 #[derive(Debug)]
-pub(crate) struct ObjectIdSet {
+pub struct ObjectIdSet {
     slots: Vector<Option<ObjectId>>,
     len: usize,
     maximum: usize,
 }
 
 impl ObjectIdSet {
-    pub(crate) fn new(maximum: usize) -> Result<Self, ()> {
+    pub fn new(maximum: usize) -> Result<Self, ()> {
         if maximum == 0 {
             return Err(());
         }
@@ -32,12 +32,12 @@ impl ObjectIdSet {
         self.len
     }
 
-    pub(crate) fn contains(&self, id: &ObjectId) -> bool {
+    pub fn contains(&self, id: &ObjectId) -> bool {
         self.find(id).is_some()
     }
 
     /// Returns true only when a new exact ID was inserted.
-    pub(crate) fn try_insert(&mut self, id: ObjectId) -> Result<bool, ()> {
+    pub fn try_insert(&mut self, id: ObjectId) -> Result<bool, ()> {
         if self.contains(&id) {
             return Ok(false);
         }
@@ -51,7 +51,7 @@ impl ObjectIdSet {
         Ok(true)
     }
 
-    pub(crate) fn remove(&mut self, id: &ObjectId) -> bool {
+    pub fn remove(&mut self, id: &ObjectId) -> bool {
         let Some(mut index) = self.find(id) else {
             return false;
         };
@@ -124,14 +124,14 @@ fn object_hash(id: &ObjectId) -> usize {
 }
 
 #[derive(Debug)]
-pub(crate) struct ObjectIdMap<V: Copy> {
+pub struct ObjectIdMap<V: Copy> {
     slots: Vector<Option<(ObjectId, V)>>,
     len: usize,
     maximum: usize,
 }
 
 impl<V: Copy> ObjectIdMap<V> {
-    pub(crate) fn new(maximum: usize) -> Result<Self, ()> {
+    pub fn new(maximum: usize) -> Result<Self, ()> {
         if maximum == 0 {
             return Err(());
         }
@@ -146,7 +146,7 @@ impl<V: Copy> ObjectIdMap<V> {
         })
     }
 
-    pub(crate) fn get(&self, id: &ObjectId) -> Option<V> {
+    pub fn get(&self, id: &ObjectId) -> Option<V> {
         let mask = self.slots.len() - 1;
         let mut index = object_hash(id) & mask;
         for _ in 0..self.slots.len() {
@@ -160,7 +160,7 @@ impl<V: Copy> ObjectIdMap<V> {
     }
 
     /// Inserts a new exact key and rejects duplicates.
-    pub(crate) fn try_insert(&mut self, id: ObjectId, value: V) -> Result<(), ()> {
+    pub fn try_insert(&mut self, id: ObjectId, value: V) -> Result<(), ()> {
         if self.get(&id).is_some() || self.len >= self.maximum {
             return Err(());
         }

@@ -41,6 +41,12 @@ source = "packages/services/git-authority/src/main.rs"
 targets = ["LINUX"]
 
 [[dependency]]
+alias = "mrml_git_core"
+compile_name = "mrml-git-core"
+package = "org.mrml.library.git-core"
+scope = "compile"
+
+[[dependency]]
 alias = "mrml_crypto"
 compile_name = "mrml-crypto"
 package = "org.mrml.library.crypto"

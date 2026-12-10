@@ -47,6 +47,12 @@ crate_type = "lib"
 source = "packages/tools/git/src/lib.rs"
 
 [[dependency]]
+alias = "mrml_git_core"
+compile_name = "mrml-git-core"
+package = "org.mrml.library.git-core"
+scope = "compile"
+
+[[dependency]]
 alias = "mrml_error"
 compile_name = "mrml-error"
 package = "org.mrml.library.error"

@@ -6,7 +6,7 @@
 
 use mrml_runtime::Vector;
 
-use crate::object_id_set::ObjectIdSet;
+use mrml_git_core::ObjectIdSet;
 use crate::{
     ObjectFormat, ObjectId, RepositoryGeneration, RepositoryIdentity, RevocationGeneration,
     SignaturePurpose, TrustGeneration, TrustPolicyState,

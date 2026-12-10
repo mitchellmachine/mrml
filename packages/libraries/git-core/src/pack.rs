@@ -174,7 +174,7 @@ impl<'a> AuthenticatedPackWriter<'a> {
     }
 }
 
-pub(crate) fn hash_object(format: ObjectFormat, kind: ObjectKind, contents: &[u8]) -> ObjectId {
+pub fn hash_object(format: ObjectFormat, kind: ObjectKind, contents: &[u8]) -> ObjectId {
     let header = mrml_runtime::mrml_format!("{} {}\0", kind.name(), contents.len());
     match format {
         ObjectFormat::Sha1 => {
@@ -258,7 +258,7 @@ pub fn parse_pack_with_index(
     parse_pack_with_index_bounded(source, format, &mut remaining)
 }
 
-pub(crate) fn parse_pack_with_index_bounded(
+pub fn parse_pack_with_index_bounded(
     source: &[u8],
     format: ObjectFormat,
     expanded_remaining: &mut usize,

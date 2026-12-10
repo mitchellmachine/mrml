@@ -109,7 +109,7 @@ fn compression_charge_denial_precedes_zlib_header_even_for_tiny_input() {
         writes: usize,
         charges: usize,
     }
-    impl crate::deflate::DeflateOutput for Denied {
+    impl mrml_git_core::DeflateOutput for Denied {
         type Error = ();
         fn charge(&mut self, _: u64) -> Result<(), ()> {
             self.charges += 1;
@@ -125,7 +125,7 @@ fn compression_charge_denial_precedes_zlib_header_even_for_tiny_input() {
             writes: 0,
             charges: 0,
         };
-        assert_eq!(crate::deflate::stream_zlib(&[input], &mut sink), Err(()));
+        assert_eq!(mrml_git_core::stream_zlib(&[input], &mut sink), Err(()));
         assert_eq!(sink.charges, 1);
         assert_eq!(sink.writes, 0);
     }
@@ -231,7 +231,7 @@ fn run_case(root: &std::path::Path, index: usize, raws: &[Vec<u8>]) {
         let mut split = Vector::new();
         let first = raw.len().min(32767);
         let second = raw.len().min(32769);
-        crate::deflate::stream_zlib(
+        mrml_git_core::stream_zlib(
             &[&raw[..first], &[], &raw[first..second], &raw[second..]],
             &mut split,
         )
@@ -408,7 +408,7 @@ fn bounded_file_decoder_accepts_depth50_and_rejects_depth51() {
         pack.extend(((depth + 1) as u32).to_be_bytes());
         let mut previous = Vector::from([b'a']);
         pack.push(0x31); // One-byte base blob.
-        pack.extend(crate::deflate::encode_zlib(&previous));
+        pack.extend(mrml_git_core::encode_zlib(&previous));
         for index in 1..=depth {
             let next_byte = index as u8;
             let delta = [
@@ -426,7 +426,7 @@ fn bounded_file_decoder_accepts_depth50_and_rejects_depth51() {
                     .iter()
                     .copied(),
             );
-            pack.extend(crate::deflate::encode_zlib(&delta));
+            pack.extend(mrml_git_core::encode_zlib(&delta));
             previous.push(next_byte);
         }
         let hash = ObjectFormat::Sha256.hash_bytes(&pack);

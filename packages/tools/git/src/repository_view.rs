@@ -4,7 +4,7 @@
 use mrml_runtime::DirectoryCapability;
 use mrml_runtime::Vector;
 
-use crate::object_id_set::ObjectIdSet;
+use mrml_git_core::ObjectIdSet;
 #[cfg(test)]
 use crate::{
     ImmutablePackCacheDirectory, PackCacheFileError, PackCacheKey, encode_pack_with_format,
@@ -789,7 +789,7 @@ impl FilesystemRepositoryView {
         max_object_memory: u64,
     ) -> Result<(), GitdCoreError> {
         let max_object_memory = max_object_memory
-            .checked_sub(crate::deflate::STREAM_SCRATCH_BYTES)
+            .checked_sub(mrml_git_core::STREAM_SCRATCH_BYTES)
             .ok_or(GitdCoreError::Resource)?;
         let ids = self.negotiated_object_ids(state, wants, haves)?;
         self.ensure_exact_generation(state)?;

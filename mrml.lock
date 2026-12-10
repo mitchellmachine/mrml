@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 332
+compile_edges = 337
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 270
+package_edges = 275
 system_release_edges = 3
 
 [[package]]
@@ -397,6 +397,19 @@ isolation_supported = ["in-process"]
 compile_dependencies = ["org.mrml.library.json", "org.mrml.library.runtime"]
 
 static_runtime = ["org.mrml.library.json", "org.mrml.library.runtime"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.library.git-core"
+path = "packages/libraries/git-core"
+isolation_default = "in-process"
+isolation_minimum = "in-process"
+isolation_maximum = "in-process"
+isolation_supported = ["in-process"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.runtime"]
+
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.runtime"]
 boot_bound = []
 system_release_bound = []
 
@@ -862,9 +875,9 @@ isolation_default = "microvm"
 isolation_minimum = "microvm"
 isolation_maximum = "microvm"
 isolation_supported = ["microvm"]
-compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.tool.git"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.git-core", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.tool.git"]
 
-static_runtime = ["org.mrml.library.crypto", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.tool.git"]
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.git-core", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.tool.git"]
 boot_bound = []
 system_release_bound = []
 
@@ -875,9 +888,9 @@ isolation_default = "microvm"
 isolation_minimum = "microvm"
 isolation_maximum = "microvm"
 isolation_supported = ["microvm"]
-compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.gitd-edge", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.tls", "org.mrml.service.certificate", "org.mrml.service.git-authority", "org.mrml.tool.git"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.git-core", "org.mrml.library.gitd-edge", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.tls", "org.mrml.service.certificate", "org.mrml.service.git-authority", "org.mrml.tool.git"]
 
-static_runtime = ["org.mrml.library.crypto", "org.mrml.library.gitd-edge", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.tls", "org.mrml.service.certificate", "org.mrml.service.git-authority", "org.mrml.tool.git"]
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.git-core", "org.mrml.library.gitd-edge", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.tls", "org.mrml.service.certificate", "org.mrml.service.git-authority", "org.mrml.tool.git"]
 boot_bound = []
 system_release_bound = []
 
@@ -1226,9 +1239,9 @@ isolation_default = "native-process"
 isolation_minimum = "native-process"
 isolation_maximum = "native-process"
 isolation_supported = ["native-process"]
-compile_dependencies = ["org.mrml.interface.security.detached-signing", "org.mrml.library.crypto", "org.mrml.library.error", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.ssh", "org.mrml.library.terminal-style"]
+compile_dependencies = ["org.mrml.interface.security.detached-signing", "org.mrml.library.crypto", "org.mrml.library.error", "org.mrml.library.git-core", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.ssh", "org.mrml.library.terminal-style"]
 
-static_runtime = ["org.mrml.library.crypto", "org.mrml.library.error", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.ssh", "org.mrml.library.terminal-style"]
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.error", "org.mrml.library.git-core", "org.mrml.library.http", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.library.ssh", "org.mrml.library.terminal-style"]
 boot_bound = []
 system_release_bound = []
 

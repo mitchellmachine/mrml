@@ -4,7 +4,7 @@ use super::*;
 /// compressed. Input processing reserves eight units per byte before copying
 /// or checksumming: traversal/insertion and at most four match-search steps
 /// per byte. Dictionary setup and block overhead are reserved separately.
-pub(crate) trait DeflateOutput {
+pub trait DeflateOutput {
     type Error;
     fn charge(&mut self, units: u64) -> Result<(), Self::Error>;
     fn write(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
@@ -24,7 +24,7 @@ impl DeflateOutput for Vector<u8> {
 /// One zlib stream across all input slices, with a 32 KiB block/dictionary,
 /// bounded output scratch and synchronous backpressure. Dictionary reset at
 /// block boundaries deliberately limits search and recovery complexity.
-pub(crate) fn stream_zlib<O: DeflateOutput>(
+pub fn stream_zlib<O: DeflateOutput>(
     parts: &[&[u8]],
     output: &mut O,
 ) -> Result<(), O::Error> {

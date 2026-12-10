@@ -78,7 +78,7 @@ pub fn decode_loose_object(source: &[u8]) -> Result<Object, ObjectError> {
     decode_loose_object_bounded(source, 512 * 1024 * 1024).map(|(object, _)| object)
 }
 
-pub(crate) fn decode_loose_object_bounded(
+pub fn decode_loose_object_bounded(
     source: &[u8],
     max_output: usize,
 ) -> Result<(Object, usize), ObjectError> {
@@ -337,7 +337,7 @@ mod tests {
     }
 }
 
-pub(crate) fn valid_timezone(value: &str) -> bool {
+pub fn valid_timezone(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 5
         || !matches!(bytes[0], b'+' | b'-')
