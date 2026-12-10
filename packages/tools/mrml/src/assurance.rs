@@ -1,3 +1,4 @@
+use crate::manifest::MAX_DOCUMENT_BYTES;
 use crate::repository_text::{self, ReadError};
 use std::collections::BTreeMap;
 use std::fs;
@@ -329,7 +330,7 @@ fn manifest_inventory(workspace: &Workspace) -> Result<ManifestInventory, String
     let mut inventory = ManifestInventory::default();
     for component in &workspace.components {
         let path = workspace.root.join(&component.path).join("mrml.toml");
-        let text = fs::read_to_string(&path).map_err(|error| {
+        let text = read_assurance_text(&path, MAX_DOCUMENT_BYTES as u64).map_err(|error| {
             format!(
                 "AssuranceManifestRead {{ path: {}, detail: {error} }}",
                 path.display()
@@ -352,8 +353,16 @@ fn manifest_inventory(workspace: &Workspace) -> Result<ManifestInventory, String
     Ok(inventory)
 }
 
+fn read_assurance_text(path: &Path, maximum: u64) -> Result<String, String> {
+    repository_text::read_regular_utf8(path, 0, maximum).map_err(|error| match error {
+        ReadError::Metadata(error) | ReadError::Read(error) => error.to_string(),
+        ReadError::NotRegular => "not a regular file".to_owned(),
+        ReadError::Size(bytes) => format!("file size {bytes} exceeds {maximum} bytes"),
+    })
+}
+
 fn graph_inventory(root: &Path) -> Result<GraphInventory, String> {
-    let text = fs::read_to_string(root.join("mrml.lock"))
+    let text = read_assurance_text(&root.join("mrml.lock"), MAX_ASSURANCE_FILE_BYTES)
         .map_err(|error| format!("AssuranceLockRead {{ detail: {error} }}"))?;
     let mut graph = GraphInventory::default();
     let mut in_graphs = false;
@@ -386,13 +395,18 @@ fn graph_inventory(root: &Path) -> Result<GraphInventory, String> {
 }
 
 fn workflow_inventory(root: &Path) -> Result<WorkflowInventory, String> {
-    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml")).map_err(|error| {
-        format!("AssuranceWorkflowRead {{ workflow: ci.yml, detail: {error} }}")
+    let ci = read_assurance_text(
+        &root.join(".github/workflows/ci.yml"),
+        MAX_ASSURANCE_FILE_BYTES,
+    )
+    .map_err(|error| format!("AssuranceWorkflowRead {{ workflow: ci.yml, detail: {error} }}"))?;
+    let sanitizers = read_assurance_text(
+        &root.join(".github/workflows/sanitizers.yml"),
+        MAX_ASSURANCE_FILE_BYTES,
+    )
+    .map_err(|error| {
+        format!("AssuranceWorkflowRead {{ workflow: sanitizers.yml, detail: {error} }}")
     })?;
-    let sanitizers =
-        fs::read_to_string(root.join(".github/workflows/sanitizers.yml")).map_err(|error| {
-            format!("AssuranceWorkflowRead {{ workflow: sanitizers.yml, detail: {error} }}")
-        })?;
     let ci_commands = workflow_commands(&ci);
     let sanitizer_commands = workflow_commands(&sanitizers);
     Ok(WorkflowInventory {
@@ -678,7 +692,7 @@ fn validate_workflows(workflows: WorkflowInventory) -> Result<(), String> {
 
 fn unsafe_policy(root: &Path) -> Result<BTreeMap<String, UnsafeBudget>, String> {
     let path = root.join(UNSAFE_POLICY_PATH);
-    let text = fs::read_to_string(&path).map_err(|error| {
+    let text = read_assurance_text(&path, MAX_ASSURANCE_FILE_BYTES).map_err(|error| {
         format!("AssuranceUnsafePolicyRead {{ path: {UNSAFE_POLICY_PATH}, detail: {error} }}")
     })?;
     let mut policy = BTreeMap::new();
@@ -1245,7 +1259,7 @@ fn render_unsafe_inventory(
 
 fn check_generated(root: &Path, relative: &str, expected: &str) -> Result<(), String> {
     let path = root.join(relative);
-    let actual = fs::read_to_string(&path).map_err(|error| {
+    let actual = read_assurance_text(&path, MAX_ASSURANCE_FILE_BYTES).map_err(|error| {
         format!("AssuranceGeneratedMissing {{ path: {relative}, detail: {error} }}")
     })?;
     if normalize_newlines(&actual) != normalize_newlines(expected) {
@@ -1286,7 +1300,7 @@ fn check_markdown_links(root: &Path) -> Result<(), String> {
     markdown.sort();
     let mut failures = Vec::new();
     for file in markdown {
-        let text = fs::read_to_string(&file).map_err(|error| {
+        let text = read_assurance_text(&file, MAX_ASSURANCE_FILE_BYTES).map_err(|error| {
             format!(
                 "AssuranceMarkdownRead {{ path: {}, detail: {error} }}",
                 file.display()
@@ -1492,6 +1506,33 @@ fn escape_markdown(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assurance_reads_enforce_the_selected_limit() {
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fixture = std::env::temp_dir().join(format!(
+            "mrml-assurance-read-{}-{nonce}.txt",
+            std::process::id()
+        ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&fixture)
+            .unwrap();
+        file.write_all(b"report\n").unwrap();
+        drop(file);
+        let accepted = read_assurance_text(&fixture, 7);
+        let rejected = read_assurance_text(&fixture, 6);
+        fs::remove_file(&fixture).unwrap();
+        assert_eq!(accepted.unwrap(), "report\n");
+        assert_eq!(rejected.unwrap_err(), "file size 7 exceeds 6 bytes");
+    }
 
     #[test]
     fn inventory_size_is_independent_of_checkout_line_endings() {
