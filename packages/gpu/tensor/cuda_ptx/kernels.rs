@@ -1942,6 +1942,11 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_norm(
     _rope: *const f32,
     layer: u32,
 ) {
+    g20_norm_apply(w, buf, ctrl, plan, layer);
+}
+
+#[inline(always)]
+unsafe fn g20_norm_apply(w: *const u8, buf: *mut f32, ctrl: *mut u32, plan: *const u64, layer: u32) {
     let norm = if layer < G20_LAYERS as u32 {
         g20_offset(w, plan, layer, 0)
     } else if layer < 2 * G20_LAYERS as u32 {
@@ -2148,6 +2153,11 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_router_scores(
     _rope: *const f32,
     layer: u32,
 ) {
+    g20_router_scores_apply(w, buf, ctrl, plan, layer);
+}
+
+#[inline(always)]
+unsafe fn g20_router_scores_apply(w: *const u8, buf: *mut f32, ctrl: *mut u32, plan: *const u64, layer: u32) {
     // One full warp per expert. All admitted host launches cover the
     // 32 scores exactly; the guard is uniform within a warp.
     let t = global_index() as usize;
@@ -2178,6 +2188,11 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_router_select(
     _rope: *const f32,
     _layer: u32,
 ) {
+    g20_router_select_apply(buf, ctrl);
+}
+
+#[inline(always)]
+unsafe fn g20_router_select_apply(buf: *mut f32, ctrl: *mut u32) {
     // The same-stream graph orders this after all score producers. Keep
     // the original lowest-ID tie break and normalization order.
     if global_index() != 0 {
@@ -2825,4 +2840,38 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_output_pair(
         *b0.add(row) = g20_value(*b0.add(row) + (a + bias), b0.add(G20_LOGITS).cast());
         *b1.add(row) = g20_value(*b1.add(row) + (b + bias), b1.add(G20_LOGITS).cast());
     }
+}
+
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_norm_grid(
+    w: *const u8, _buf: *mut f32, _ctrl: *mut u32, plan: *const u64,
+    batch: *mut f32, layer: u32,
+) {
+    let token = _block_idx_y() as usize;
+    if token >= LAYER_B || layer >= 2 * G20_LAYERS as u32 { return; }
+    let record = batch.add(token * LAYER_STRIDE);
+    g20_norm_apply(w, record, record.add(G20_LOGITS).cast(), plan, layer);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_scores_grid(
+    w: *const u8, _buf: *mut f32, _ctrl: *mut u32, plan: *const u64,
+    batch: *mut f32, layer: u32,
+) {
+    let token = _block_idx_y() as usize;
+    if token >= LAYER_B || layer >= G20_LAYERS as u32 { return; }
+    let record = batch.add(token * LAYER_STRIDE);
+    g20_router_scores_apply(w, record, record.add(G20_LOGITS).cast(), plan, layer);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_select_grid(
+    _w: *const u8, _buf: *mut f32, _ctrl: *mut u32, _plan: *const u64,
+    batch: *mut f32, _layer: u32,
+) {
+    let token = _block_idx_y() as usize;
+    if token >= LAYER_B { return; }
+    let record = batch.add(token * LAYER_STRIDE);
+    g20_router_select_apply(record, record.add(G20_LOGITS).cast());
 }
