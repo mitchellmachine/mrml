@@ -406,7 +406,7 @@ impl Projections {
         runner.prefill = Some(runner.capture(self, false, false)?);
         runner.decode = Some(runner.capture(self, true, int8_head)?);
         if paired_enabled {
-            for symbol in [BP_OPEN, BP_SAVE, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT] {
+            for symbol in [BP_SAVE, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR, BP_QKV_RESTORE] {
                 rust_ptx_function(symbol)?;
             }
             let mut zeros = Vector::new();
@@ -1159,6 +1159,7 @@ mod tests {
 
 
 pub(crate) const G20_PAIRED_WIDTH: usize = 16;
+const _: () = assert!(G20_PAIRED_WIDTH.is_multiple_of(2) && G20_LAYERS <= 256);
 // Keep this private arena layout in sync with LAYER_* in the PTX crate.
 // Each token uses the existing FP32 hidden/FFN offsets, followed by control.
 const BP_LOGITS: usize = G20_SCRATCH;
@@ -1168,13 +1169,15 @@ const BP_MAX_GROUPS: usize = (G20_PAIRED_WIDTH * 4 + G20_EXPERTS) / 2;
 const BP_REQUEST: usize = BP_HIDDEN + G20_PAIRED_WIDTH * G20_DIM + 2 + 3 * BP_MAX_GROUPS;
 const BP_WORDS: usize = BP_REQUEST + 2;
 const BP_MIX: &str = "rust_gpt20_mix";
-const BP_OPEN: &str = "rust_gpt20_layer_open";
 const BP_SAVE: &str = "rust_gpt20_layer_save";
 const BP_PLAN: &str = "rust_gpt20_layer_plan";
 const BP_GATE: &str = "rust_gpt20_layer_gate2";
 const BP_DOWN: &str = "rust_gpt20_layer_down2";
 const BP_ADVANCE: &str = "rust_gpt20_batch_advance";
 const BP_REPORT: &str = "rust_gpt20_batch_report";
+const BP_QKV_SEED: &str = "rust_gpt20_layer_qkv_seed";
+const BP_QKV_PAIR: &str = "rust_gpt20_layer_qkv_pair";
+const BP_QKV_RESTORE: &str = "rust_gpt20_layer_qkv_restore";
 
 impl Graph20 {
     fn capture_paired(&self, owner: &Projections) -> Result<CudaGraphExec> {
@@ -1188,7 +1191,7 @@ impl Graph20 {
             let mut data = match token {
                 None => self.data.as_ptr().cast_mut(),
                 Some(t) => {
-                    if t >= G20_PAIRED_WIDTH || sym != BP_MIX {
+                    if t >= G20_PAIRED_WIDTH || (sym != BP_MIX && sym != G20_SYMBOLS[0]) {
                         bail!("invalid per-token paired prefill stage");
                     }
                     ptr.wrapping_add(t * BP_STRIDE)
@@ -1206,7 +1209,7 @@ impl Graph20 {
             ];
             // SAFETY: all paired kernels use the same six-argument ABI.
             // The bounded arena holds disjoint token records and the task list.
-            // Only the pointwise mix takes a record as its data/control pair;
+            // Only normalization and pointwise mix take a record as the data/control pair;
             // it never reads the rotary argument. The stream owns every buffer.
             unsafe { launch_rust_kernel_shared(sym, (grid as u32, 1, 1),
                 (threads as u32, 1, 1), 0, owner.device.stream, &mut args) }
@@ -1215,10 +1218,19 @@ impl Graph20 {
         const ACT_GRID: usize = (4 * G20_DIM).div_ceil(128);
         owner.device.capture(|| {
             for layer in 0..G20_LAYERS as u32 {
+                // Prepare independent projections first, but publish and
+                // consume each token's KV only in its original causal order.
+                call(BP_QKV_SEED, (G20_PAIRED_WIDTH * G20_DIM).div_ceil(128), 128, 0, None)?;
                 for token in 0..G20_PAIRED_WIDTH {
-                    call(BP_OPEN, MIX_GRID, 128, token as u32, None)?;
-                    self.stage(owner, G20_SYMBOLS[0], G20_NORM_BLOCKS, 0, layer)?;
-                    self.stage(owner, G20_SYMBOLS[1], (G20_Q + 2 * G20_KV).div_ceil(8), 0, layer)?;
+                    call(G20_SYMBOLS[0], G20_NORM_BLOCKS, 128, layer, Some(token))?;
+                }
+                for token in (0..G20_PAIRED_WIDTH).step_by(2) {
+                    call(BP_QKV_PAIR, (G20_Q + 2 * G20_KV).div_ceil(8), 128,
+                        ((token as u32) << 8) | layer, None)?;
+                }
+                for token in 0..G20_PAIRED_WIDTH {
+                    call(BP_QKV_RESTORE, (G20_DIM + G20_Q + 2 * G20_KV).div_ceil(128), 128,
+                        token as u32, None)?;
                     self.stage(owner, G20_SYMBOLS[2], ((G20_Q + G20_KV)/2).div_ceil(128), 0, layer)?;
                     self.stage(owner, G20_SYMBOLS[3], 64, (G20_CONTEXT * 4) as u32, layer)?;
                     self.stage(owner, G20_SYMBOLS[4], G20_DIM.div_ceil(8), 0, layer)?;

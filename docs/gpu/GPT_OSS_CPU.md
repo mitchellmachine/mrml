@@ -54,6 +54,9 @@ It processes complete 16-position groups before the last prompt token.
 Within each layer, attention runs in the original causal order. A pair
 of inputs routed to the same expert can share its decoded weight read,
 but each input keeps its own binary32 dot product and residual order.
+Q/K/V projections also share a decoded Q8 row across two prompt positions,
+with independent FP32 sums. The same CUDA stream consumes the results in
+order, so earlier tokens never see later keys or values.
 The final vocabulary projection and one-token decode use ordinary FP32
 CUDA. There is no CPU fallback, INT8 head, 120B, or Gigakernel support
 in this mode. The existing CPU default and explicit CUDA mode are
@@ -67,6 +70,11 @@ evaluated 832 or 855 positions after dropping the oldest turn. All 60
 paired replies matched the ordinary CUDA token IDs. This measures
 long-context prefill rather than decode tokens/s, and does not establish
 the same gain for other GPUs or prompts.
+
+On that GPU and those two conversations, the Q/K/V change reduced rollover
+first-token time by a median 129 ms (3.9%) in six matched pairs against the
+previous paired backend. All 60 paired replies matched the generated token
+IDs and stop IDs. The change targets prompt processing, not decode throughput.
 
 See the [engineering screen](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-20b-paired-prefill).
 
