@@ -949,6 +949,30 @@ mod tests {
     }
 
     #[test]
+    fn generated_packs_preserve_incrementally_edited_documents() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let mut inputs = Vector::new();
+            for title in [b"Draft".as_slice(), b"Reviewed", b"Published"] {
+                let mut contents = Vector::new();
+                contents.extend(title.iter().copied());
+                contents.push(b'\n');
+                for _ in 0..18 {
+                    contents.extend(b"Record the current revision and describe the verified build results.\n".iter().copied());
+                }
+                inputs.push(PackObject {
+                    id: ObjectId::blob_with_format(format, &contents),
+                    kind: ObjectKind::Blob,
+                    contents,
+                });
+            }
+            let encoded = encode_pack_with_format(&inputs, format).unwrap();
+            let (decoded, index) = parse_pack_with_index(&encoded, format).unwrap();
+            assert_eq!(decoded, inputs);
+            assert!(index.iter().any(|entry| ((encoded[entry.offset as usize] >> 4) & 7) == 6));
+        }
+    }
+
+    #[test]
     fn sha256_pack_round_trips_with_sha256_trailer() {
         let input = PackObject {
             id: ObjectId::blob_with_format(ObjectFormat::Sha256, b"native"),
