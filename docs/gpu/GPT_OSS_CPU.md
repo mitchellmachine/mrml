@@ -50,7 +50,8 @@ See the [patent engineering record](../patents/REVIEW_LOG.md#2026-12-09---hosted
 
 Use **--backend cuda-paired** with the hosted 20B model to reduce the
 wait while evaluating a long prompt or rebuilding shifted chat history.
-It processes complete 16-position groups before the last prompt token.
+It processes complete 16-position groups, then one 8-position group if
+enough tokens remain. The final prompt token always uses ordinary CUDA.
 Within each layer, attention runs in the original causal order. A pair
 of inputs routed to the same expert can share its decoded weight read,
 but each input keeps its own binary32 dot product and residual order.
@@ -62,7 +63,7 @@ row across two positions, retaining each original residual and routing step.
 The final vocabulary projection and one-token decode use ordinary FP32
 CUDA. There is no CPU fallback, INT8 head, 120B, or Gigakernel support
 in this mode. The existing CPU default and explicit CUDA mode are
-unchanged. The extra GPU arena is about 2.5 MiB, excluding CUDA graph
+unchanged. Both group sizes share the same extra GPU arena, about 2.5 MiB apart from CUDA graph
 overhead.
 
 On the RTX 5070 Ti with the checksum-pinned weights above, a prior
@@ -85,6 +86,15 @@ token counts and stop reasons. Decode timing was effectively unchanged.
 In isolation, a 16-position projection using four real model layers
 took 30% less GPU time, with all 184,320 output floats bit-for-bit equal.
 That isolated result is not an end-to-end throughput measurement.
+
+
+On the same two conversations, the eight-position remainder reduced
+first-token latency by a median 9.8 ms (3.2%) on the 27 measured
+non-rollover turns that used it; 26 of those 27 turns were faster.
+Those turns evaluated 29 to 96 tokens. Across all 60 matched turns,
+including turns that did not use the remainder, the median saving was
+0.7 ms. All replies matched byte for byte. Long history rebuilds and
+token generation showed no material change in these runs.
 
 
 See the [engineering screen](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-20b-paired-prefill).
