@@ -87,6 +87,12 @@ provider_profile = "cuda"
 scope = "compile"
 targets = ["LINUX"]
 
+[[dependency]]
+alias = "mrml_vmm_task_package"
+compile_name = "mrml-vmm-task-package"
+package = "org.mrml.library.vmm-task-package"
+scope = "compile"
+
 [[binary]]
 crate_name = "mrml_kvm_run"
 output = "mrml-kvm-run"

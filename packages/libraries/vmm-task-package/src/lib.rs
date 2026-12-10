@@ -1,3 +1,6 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
 //! Package input for the hosted application launcher. The operator supplies
 //! both trust roots. The selected profile still decides which application
 //! may launch, where it runs and which resources it receives.
@@ -12,13 +15,13 @@ use mrml_runtime::{Text, Vector, read_file_bounded};
 
 /// The existing device-free application handoff reserves these pages below
 /// 0x00b00000. Only pages actually used by the signed launch are charged.
-pub(super) const ARENA_START: u64 = 0x00a0_1000;
-pub(super) const ARENA_PAGES: u64 = 0xff;
-pub(super) const IMAGE_START: u64 = 0x00a2_0000;
-pub(super) const STACK_PAGES: u64 = 8;
-pub(super) const TABLE_PAGES: u64 = 32;
+pub const ARENA_START: u64 = 0x00a0_1000;
+pub const ARENA_PAGES: u64 = 0xff;
+pub const IMAGE_START: u64 = 0x00a2_0000;
+pub const STACK_PAGES: u64 = 8;
+pub const TABLE_PAGES: u64 = 32;
 
-pub(super) struct PhysicalLayout {
+pub struct PhysicalLayout {
     pub stack: u64,
     pub tables: u64,
 }
@@ -83,13 +86,13 @@ fn minimum(text: &str) -> Result<u64> {
         .ok_or_else(|| anyhow!("task package and image version floors must be nonzero integers"))
 }
 
-pub(super) struct PackageInput<'a> {
+pub struct PackageInput<'a> {
     public: &'a str,
     minimum: u64,
     purpose: &'a str,
 }
 
-pub(super) fn application_input(args: &[Text]) -> Result<(&[Text], Option<PackageInput<'_>>)> {
+pub fn application_input(args: &[Text]) -> Result<(&[Text], Option<PackageInput<'_>>)> {
     if args.get(9).map(Text::as_str) != Some("--application-package") {
         return Ok((args, None));
     }
@@ -151,7 +154,7 @@ impl PackageInput<'_> {
     }
 }
 
-pub(super) fn application_bundle(
+pub fn application_bundle(
     path: &str,
     expected_id: &str,
     input: Option<PackageInput<'_>>,
@@ -179,7 +182,7 @@ fn image<'a>(
         .map_err(|error| anyhow!("task signature or executable policy rejected: {:?}", error))
 }
 
-pub(super) fn application_image<'a>(
+pub fn application_image<'a>(
     bundle: &'a [u8],
     public: &str,
     version: &str,
@@ -189,7 +192,7 @@ pub(super) fn application_image<'a>(
 
 /// Shares both verification stages with application launch; makes no
 /// admission, task, mapping, endpoint or runnable state.
-pub(super) fn verify_request(args: &[Text]) -> Result<bool> {
+pub fn verify_request(args: &[Text]) -> Result<bool> {
     if args.get(1).map(Text::as_str) != Some("--verify-task-package") {
         return Ok(false);
     }

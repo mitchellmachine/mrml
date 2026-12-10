@@ -3,8 +3,8 @@
 #![cfg_attr(test, allow(dead_code))]
 
 #[cfg(target_os = "windows")]
-#[path = "../../task_package.rs"]
-mod task_package;
+// Use the same package verifier on both hosted hypervisors.
+use mrml_vmm_task_package as task_package;
 
 // A recovered component startup holds several bounded admission and
 // capability tables at once. Reserve an 8 MiB stack for the hosted runner,
