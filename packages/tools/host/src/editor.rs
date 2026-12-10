@@ -356,8 +356,19 @@ impl Tool for GrepSearchTool {
         let sub_path = args["path"].as_str().unwrap_or(".");
         let search_path = workspace_path(workspace_root, sub_path, false)?;
         let pattern = crate::simple_regex::Regex::new(query_str)?;
+        const EXCLUDED_NAMES: &[&str] = &[".git", "target"];
+        let canonical_root = mrml_runtime::canonical_path(workspace_root)?;
+        let search_relative = search_path
+            .strip_prefix(canonical_root.as_str())
+            .unwrap_or(&search_path);
+        if search_relative
+            .split(['/', '\\'])
+            .any(|part| EXCLUDED_NAMES.contains(&part))
+        {
+            return Ok(format!("No matches found for query '{}'", query_str));
+        }
         let mut matches = Vec::new();
-        for path in crate::fs_walk::paths(&search_path) {
+        for path in crate::fs_walk::paths_excluding(&search_path, EXCLUDED_NAMES) {
             if !mrml_runtime::path_is_file(&path) {
                 continue;
             }
@@ -367,7 +378,7 @@ impl Tool for GrepSearchTool {
                 .unwrap_or(&path);
             if rel
                 .split(['/', '\\'])
-                .any(|part| part == ".git" || part == "target")
+                .any(|part| EXCLUDED_NAMES.contains(&part))
             {
                 continue;
             }
@@ -573,6 +584,41 @@ mod tests {
                 .unwrap();
             assert!(matches.contains("gamma"));
             let _ = mrml_runtime::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn grep_ignores_build_outputs_and_git_metadata() {
+        crate::block_on(async {
+            let root = test_workspace();
+            let src = mrml_runtime::join_path(&root, "src");
+            let git = mrml_runtime::join_path(&root, ".git");
+            let target = mrml_runtime::join_path(&src, "target");
+            for dir in [&src, &git, &target] {
+                mrml_runtime::create_dir_all(dir).unwrap();
+            }
+            for (dir, name) in [
+                (&src, "visible.txt"),
+                (&git, "metadata.txt"),
+                (&target, "build-output.txt"),
+            ] {
+                let file = mrml_runtime::join_path(dir, name);
+                mrml_runtime::write_file(&file, b"verified marker\n").unwrap();
+            }
+
+            let result = GrepSearchTool
+                .execute(&root, json!({"query":"verified marker"}))
+                .await
+                .unwrap();
+            let explicit = GrepSearchTool
+                .execute(&root, json!({"query":"verified marker", "path":"src/target"}))
+                .await
+                .unwrap();
+            let _ = mrml_runtime::remove_dir_all(&root);
+            assert!(result.contains("visible.txt"));
+            assert!(!result.contains("metadata.txt"));
+            assert!(!result.contains("build-output.txt"));
+            assert!(explicit.starts_with("No matches"));
         });
     }
 
