@@ -368,6 +368,7 @@ impl Tool for GrepSearchTool {
             return Ok(format!("No matches found for query '{}'", query_str));
         }
         let mut matches = Vec::new();
+        let mut remaining = crate::simple_regex::WORKSPACE_SEARCH_STATES;
         for path in crate::fs_walk::paths_excluding(&search_path, EXCLUDED_NAMES) {
             if !mrml_runtime::path_is_file(&path) {
                 continue;
@@ -384,7 +385,7 @@ impl Tool for GrepSearchTool {
             }
             if let Ok(content) = bounded_text_file(&path) {
                 for (line_no, line) in content.lines().enumerate() {
-                    if pattern.is_match(line) {
+                    if pattern.is_match(line, &mut remaining)? {
                         matches.push(format!("{}:{}: {}", rel, line_no + 1, line.trim()));
                         if matches.len() == 50 {
                             matches.push("... (results truncated to 50 matches)".into());

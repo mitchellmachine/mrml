@@ -1,11 +1,18 @@
+//! The workspace search pattern subset, with bounded compilation and matching.
 use mrml_error::{Result, anyhow};
 use mrml_runtime::Vector;
+
+const MAX_PATTERN_BYTES: usize = 512;
+pub(super) const WORKSPACE_SEARCH_STATES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 enum Atom {
     Literal(char),
     Any,
-    Class { chars: Vector<char>, negated: bool },
+    Class {
+        ranges: Vector<(char, char)>,
+        negated: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +37,9 @@ pub struct Regex {
 
 impl Regex {
     pub fn new(pattern: &str) -> Result<Self> {
+        if pattern.len() > MAX_PATTERN_BYTES {
+            return Err(anyhow!("Search pattern exceeds the 512-byte limit"));
+        }
         let mut chars = pattern.chars().peekable();
         let anchored_start = matches!(chars.peek(), Some('^'));
         if anchored_start {
@@ -76,18 +86,26 @@ impl Regex {
                             if value > end {
                                 return Err(anyhow!("reversed character range"));
                             }
-                            class.extend(value..=end);
+                            class.push((value, end));
                         } else {
-                            class.push(value);
+                            class.push((value, value));
                         }
                     }
                     if !closed {
                         return Err(anyhow!("unclosed character class"));
                     }
-                    Atom::Class {
-                        chars: class,
-                        negated,
+                    class.sort_unstable_by_key(|&(start, _)| start);
+                    let mut ranges: Vector<(char, char)> = Vector::new();
+                    for (start, end) in class {
+                        if let Some((_, previous_end)) = ranges.last_mut()
+                            && start <= *previous_end
+                        {
+                            *previous_end = (*previous_end).max(end);
+                        } else {
+                            ranges.push((start, end));
+                        }
                     }
+                    Atom::Class { ranges, negated }
                 }
                 '*' | '+' | '?' => return Err(anyhow!("regex quantifier has no preceding atom")),
                 other => Atom::Literal(other),
@@ -116,40 +134,64 @@ impl Regex {
         })
     }
 
-    pub fn is_match(&self, text: &str) -> bool {
-        let chars: Vector<char> = text.chars().collect();
-        if self.anchored_start {
-            self.matches_from(&chars, 0, 0)
-        } else {
-            (0..=chars.len()).any(|start| self.matches_from(&chars, 0, start))
+    /// Walk the reachable states once per character boundary. The caller
+    /// shares the work budget across all lines in one workspace search.
+    pub fn is_match(&self, text: &str, remaining: &mut usize) -> Result<bool> {
+        let end = self.pieces.len();
+        let states = end + 1;
+        let mut left = [false; MAX_PATTERN_BYTES + 1];
+        let mut right = [false; MAX_PATTERN_BYTES + 1];
+        let mut active = &mut left[..states];
+        let mut next = &mut right[..states];
+
+        charge(remaining, states)?;
+        active[0] = true;
+        self.close_empty(active);
+        if active[end] && !self.anchored_end {
+            return Ok(true);
         }
+
+        for character in text.chars() {
+            charge(remaining, states)?;
+            next.fill(false);
+            next[0] = !self.anchored_start;
+            for (index, piece) in self.pieces.iter().enumerate() {
+                if active[index] && atom_matches(&piece.atom, character) {
+                    next[index + 1] = true;
+                    if matches!(piece.repeat, Repeat::ZeroOrMore | Repeat::OneOrMore) {
+                        next[index] = true;
+                    }
+                }
+            }
+            self.close_empty(next);
+            if next[end] && !self.anchored_end {
+                return Ok(true);
+            }
+            core::mem::swap(&mut active, &mut next);
+        }
+        Ok(active[end])
     }
 
-    fn matches_from(&self, text: &[char], piece: usize, position: usize) -> bool {
-        if piece == self.pieces.len() {
-            return !self.anchored_end || position == text.len();
+    fn close_empty(&self, states: &mut [bool]) {
+        for (index, piece) in self.pieces.iter().enumerate() {
+            if states[index] && matches!(piece.repeat, Repeat::ZeroOrOne | Repeat::ZeroOrMore) {
+                states[index + 1] = true;
+            }
         }
-        let current = &self.pieces[piece];
-        let accepts = |index: usize| index < text.len() && atom_matches(&current.atom, text[index]);
-        match current.repeat {
-            Repeat::One => accepts(position) && self.matches_from(text, piece + 1, position + 1),
-            Repeat::ZeroOrOne => {
-                self.matches_from(text, piece + 1, position)
-                    || (accepts(position) && self.matches_from(text, piece + 1, position + 1))
-            }
-            Repeat::ZeroOrMore | Repeat::OneOrMore => {
-                let minimum = usize::from(matches!(current.repeat, Repeat::OneOrMore));
-                let mut end = position;
-                while accepts(end) {
-                    end += 1;
-                }
-                if end - position < minimum {
-                    return false;
-                }
-                (position + minimum..=end)
-                    .rev()
-                    .any(|next| self.matches_from(text, piece + 1, next))
-            }
+    }
+}
+
+fn charge(remaining: &mut usize, states: usize) -> Result<()> {
+    match remaining.checked_sub(states) {
+        Some(left) => {
+            *remaining = left;
+            Ok(())
+        }
+        None => {
+            *remaining = 0;
+            Err(anyhow!(
+                "Workspace search limit reached; narrow the path or pattern"
+            ))
         }
     }
 }
@@ -158,7 +200,10 @@ fn atom_matches(atom: &Atom, value: char) -> bool {
     match atom {
         Atom::Literal(expected) => *expected == value,
         Atom::Any => true,
-        Atom::Class { chars, negated } => chars.contains(&value) != *negated,
+        Atom::Class { ranges, negated } => {
+            let index = ranges.partition_point(|&(_, end)| end < value);
+            ranges.get(index).is_some_and(|&(start, _)| start <= value) != *negated
+        }
     }
 }
 
@@ -166,11 +211,43 @@ fn atom_matches(atom: &Atom, value: char) -> bool {
 mod tests {
     use super::*;
 
+    fn found(pattern: &str, text: &str) -> bool {
+        let mut budget = WORKSPACE_SEARCH_STATES;
+        Regex::new(pattern)
+            .unwrap()
+            .is_match(text, &mut budget)
+            .unwrap()
+    }
+
     #[test]
     fn supports_search_anchors_classes_and_quantifiers() {
-        assert!(Regex::new("g.mm.").unwrap().is_match("gamma"));
-        assert!(Regex::new("^ab+c$").unwrap().is_match("abbbc"));
-        assert!(Regex::new("[a-z]+[0-9]?").unwrap().is_match("item7"));
-        assert!(!Regex::new("^ab+c$").unwrap().is_match("zabbbc"));
+        assert!(found("g.mm.", "gamma"));
+        assert!(found("^ab+c$", "abbbc"));
+        assert!(found("[a-z]+[0-9]?", "item7"));
+        assert!(!found("^ab+c$", "zabbbc"));
+        assert!(found("^a?b*c$", "c"));
+        assert!(found("^a?b*c$", "abbc"));
+        assert!(!found("^a?b*c$", "cc"));
+        assert!(found("note$", "a note"));
+        assert!(!found("note$", "note later"));
+        assert!(found("^$", ""));
+        assert!(!found("^$", "x"));
+    }
+
+    #[test]
+    fn compact_ranges_preserve_unicode_and_overlap() {
+        assert!(found("^[é-êa-ed-g]+$", "badgeé"));
+        assert!(!found("^[é-êa-ed-g]+$", "bagz"));
+        assert!(found("^[^a-z]$", "λ"));
+        assert!(!found("^[^a-z]$", "x"));
+    }
+
+    #[test]
+    fn budget_is_shared_between_ordinary_matches() {
+        let matcher = Regex::new("cat").unwrap();
+        let mut budget = 17;
+        assert!(matcher.is_match("cat", &mut budget).unwrap());
+        assert!(matcher.is_match("cat", &mut budget).is_err());
+        assert_eq!(budget, 0);
     }
 }
