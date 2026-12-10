@@ -154,7 +154,7 @@ fn interface_generation(value: u64) -> Result<u32, ManifestCatalogError> {
 }
 
 fn fingerprint(value: &str) -> Result<[u8; 32], ManifestCatalogError> {
-    if value.len() != 64 {
+    if value.len() != 64 || !value.as_bytes().iter().all(u8::is_ascii_hexdigit) {
         return Err(ManifestCatalogError::InvalidFingerprint);
     }
     let mut output = [0; 32];
@@ -220,6 +220,28 @@ mod tests {
             view.providers().next().unwrap().provider_package(),
             "org.mrml.zstd"
         );
+    }
+
+    #[test]
+    fn fingerprint_requires_exact_ascii_hex() {
+        let expected = [
+            0x6a, 0x62, 0xbd, 0xd5, 0x94, 0xaf, 0x28, 0x4f, 0x51, 0xed, 0xc1, 0x73, 0x4a, 0xa1,
+            0x58, 0x51, 0xe5, 0xde, 0x37, 0xef, 0x7e, 0x21, 0x10, 0x3b, 0x66, 0x54, 0x54, 0xc7,
+            0x43, 0xe2, 0x12, 0x6c,
+        ];
+        assert_eq!(fingerprint(FINGERPRINT), Ok(expected));
+        assert_eq!(fingerprint(&FINGERPRINT.to_ascii_uppercase()), Ok(expected));
+        for invalid in [
+            FINGERPRINT[..62].to_owned(),
+            FINGERPRINT.replacen("6a", "+1", 1),
+            FINGERPRINT.replacen("6a", "gg", 1),
+            "\u{00e9}".repeat(32),
+        ] {
+            assert_eq!(
+                fingerprint(&invalid),
+                Err(ManifestCatalogError::InvalidFingerprint)
+            );
+        }
     }
 
     #[test]
