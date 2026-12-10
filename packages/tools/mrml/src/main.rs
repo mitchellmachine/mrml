@@ -25,6 +25,7 @@ pub mod isolation;
 pub mod loader;
 pub mod manifest;
 pub mod manifest_catalog;
+mod manifest_input;
 pub mod migration;
 pub mod package;
 pub mod resolver;
@@ -62,6 +63,7 @@ use cli_output::{OutputMode, clean, emit, list, output_mode, print_help};
 use generation::mrml_package_identifier;
 use isolation::IsolationPolicy;
 use manifest::Document as ManifestDocument;
+use manifest_input::read_bounded_manifest;
 #[cfg(not(mrml_stage_zero))]
 use mrml_certificate::{
     BackupExportReceipt, BackupTransferReceipt, BackupTransferReceiptState, ExpiryHealth,
@@ -90,7 +92,6 @@ mod boot_release_core;
 use schema::InterfaceSchema;
 
 const MAX_WORKSPACE_BYTES: u64 = 1024 * 1024;
-const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_COMPONENTS: usize = 256;
 const MAX_DISCOVERY_DIRECTORIES: usize = 4096;
 const PINNED_NIGHTLY: &str = "nightly-2026-11-26";
@@ -2028,19 +2029,6 @@ fn find_root() -> Result<PathBuf, String> {
             return Err("WorkspaceNotFound { file: mrml.toml }".into());
         }
     }
-}
-
-fn read_bounded_manifest(path: &Path, label: &str) -> Result<String, String> {
-    let bytes = fs::metadata(path)
-        .map_err(|error| format!("ManifestMetadataError {{ file: {label}, detail: {error} }}"))?
-        .len();
-    if bytes == 0 || bytes > MAX_MANIFEST_BYTES {
-        return Err(format!(
-            "ManifestSizeLimit {{ file: {label}, bytes: {bytes}, limit: {MAX_MANIFEST_BYTES} }}"
-        ));
-    }
-    fs::read_to_string(path)
-        .map_err(|error| format!("ManifestReadError {{ file: {label}, detail: {error} }}"))
 }
 
 fn audit_workspace_admission(root: &Path, admitted: &BTreeSet<String>) -> Result<(), String> {
