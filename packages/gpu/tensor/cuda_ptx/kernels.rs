@@ -2507,23 +2507,6 @@ const LAYER_FAILURE: usize = LAYER_REQUEST + 1;
 const _: () = assert!(G20_DIM.is_multiple_of(4));
 
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_open(
-    _w: *const u8, buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
-    batch: *mut f32, token: u32,
-) {
-    let i = global_index() as usize;
-    let token = token as usize;
-    let start = *batch.add(LAYER_REQUEST).cast::<u32>() as usize;
-    if token >= LAYER_B || start > G20_CTX - LAYER_B { return; }
-    if i < G20_DIM {
-        *buf.add(i) = *batch.add(LAYER_HIDDEN + token * G20_DIM + i);
-    }
-    if i < 7 {
-        *ctrl.add(i) = if i == 0 { (start + token) as u32 } else if i == 2 { u32::MAX } else { 0 };
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_save(
     _w: *const u8, buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
     batch: *mut f32, arg: u32,
@@ -2691,4 +2674,95 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_batch_report(
     if global_index() != 0 { return; }
     *ctrl = *batch.add(LAYER_REQUEST).cast::<u32>() + LAYER_B as u32;
     *ctrl.add(1) = *batch.add(LAYER_FAILURE).cast::<u32>();
+}
+
+// Share each Q8 block decode without changing either input's FP32 sum.
+#[inline(always)]
+unsafe fn g20_qdot_pair(w: *const u8, x0: *const f32, x1: *const f32, lane: usize) -> (f32, f32) {
+    let mut sum0 = 0.0;
+    let mut sum1 = 0.0;
+    for b in 0..G20_DIM / 32 {
+        let block = w.add(b * 34);
+        let s = f16_to_f32(u16::from_le(*block.cast::<u16>()));
+        let a = *block.add(2 + lane) as i8 as f32;
+        let c = *block.add(18 + lane) as i8 as f32;
+        let j = b * 32 + lane;
+        sum0 += s * (a * *x0.add(j) + c * *x0.add(j + 16));
+        sum1 += s * (a * *x1.add(j) + c * *x1.add(j + 16));
+    }
+    (half_warp_sum(sum0), half_warp_sum(sum1))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_pair(
+    w: *const u8, _buf: *mut f32, _ctrl: *mut u32, plan: *const u64,
+    batch: *mut f32, arg: u32,
+) {
+    let row = (global_index() / 16) as usize;
+    let lane = (_thread_idx_x() & 15) as usize;
+    if row >= G20_Q + 2 * G20_KV { return; }
+    let (field, index) = if row < G20_Q {
+        (1, row)
+    } else if row < G20_Q + G20_KV {
+        (3, row - G20_Q)
+    } else {
+        (5, row - G20_Q - G20_KV)
+    };
+    // The host encodes the model layer in the low byte and the even record above it.
+    let layer = arg & 255;
+    let input = (arg >> 8) as usize;
+    if input >= LAYER_B - 1 || !input.is_multiple_of(2) || layer >= G20_LAYERS as u32 {
+        return;
+    }
+    let b0 = batch.add(input * LAYER_STRIDE);
+    let b1 = b0.add(LAYER_STRIDE);
+    let weight = g20_offset(w, plan, layer, field).add(index * (G20_DIM / 32 * 34));
+    let (a, b) = g20_qdot_pair(weight, b0.add(G20_NORM), b1.add(G20_NORM), lane);
+    if lane == 0 {
+        let bias = *(g20_offset(w, plan, layer, field + 1) as *const f32).add(index);
+        *b0.add(G20_QKV + row) = g20_value(a + bias, b0.add(G20_LOGITS).cast());
+        *b1.add(G20_QKV + row) = g20_value(b + bias, b1.add(G20_LOGITS).cast());
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_seed(
+    _w: *const u8, _buf: *mut f32, _ctrl: *mut u32, _plan: *const u64,
+    batch: *mut f32, _arg: u32,
+) {
+    let i = global_index() as usize;
+    if i >= LAYER_B * G20_DIM { return; }
+    let token = i / G20_DIM;
+    let column = i % G20_DIM;
+    let rec = batch.add(token * LAYER_STRIDE);
+    *rec.add(column) = *batch.add(LAYER_HIDDEN + i);
+    if column == 0 {
+        *rec.add(G20_LOGITS + 1).cast::<u32>() = 0;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_restore(
+    _w: *const u8, buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
+    batch: *mut f32, token: u32,
+) {
+    let i = global_index() as usize;
+    let token = token as usize;
+    let start = *batch.add(LAYER_REQUEST).cast::<u32>() as usize;
+    if token >= LAYER_B || start > G20_CTX - LAYER_B { return; }
+    let rec = batch.add(token * LAYER_STRIDE);
+    if i < G20_DIM {
+        *buf.add(i) = *rec.add(i);
+    } else if i < G20_DIM + G20_Q + 2 * G20_KV {
+        let slot = G20_QKV + i - G20_DIM;
+        *buf.add(slot) = *rec.add(slot);
+    }
+    if i < 7 {
+        *ctrl.add(i) = match i {
+            0 => (start + token) as u32,
+            1 => *rec.add(G20_LOGITS + 1).cast::<u32>(),
+            2 => u32::MAX,
+            _ => 0,
+        };
+    }
 }

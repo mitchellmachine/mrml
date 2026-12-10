@@ -25,6 +25,15 @@
   publications or from a search miss. This engineering comparison is
   not legal advice, patent clearance, or an expansion of jurisdiction.
 
+### 2026-12-10 follow-up: Q/K/V row reads
+
+- **Result:** **NOT_TRIGGERED** for this refinement of the same bounded
+  paired prefill. One resident model, one session, and one CUDA stream
+  still operate on the original FP32 input order. Two already-normalized
+  positions share a Q8 row read and keep independent sums. The existing
+  causal KV order and expert routing are unchanged. No cross-session
+  batching, change of quantization, or new accelerator interface.
+
 ## 2026-12-09 - Hosted GPT-OSS 20B normalization tiles
 
 - **Result:** **NOT_TRIGGERED** for conventional output tiling of the
