@@ -211,9 +211,29 @@ pub fn verify_declarations(
 }
 
 pub fn scan_package(root: &Path, member: &str) -> Result<Vec<ObservedInputSite>, String> {
+    let mut observed = Vec::new();
+    visit_rust_sources(root, member, |path| {
+        observed.extend(scan_file(root, path)?);
+        Ok(())
+    })?;
+    observed.sort_by(|left, right| {
+        (&left.path, left.line, left.kind, &left.fingerprint).cmp(&(
+            &right.path,
+            right.line,
+            right.kind,
+            &right.fingerprint,
+        ))
+    });
+    Ok(observed)
+}
+
+pub fn visit_rust_sources(
+    root: &Path,
+    member: &str,
+    mut visit: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let mut pending = vec![root.join(member)];
     let mut visited = 0_usize;
-    let mut observed = Vec::new();
     while let Some(path) = pending.pop() {
         visited = visited.checked_add(1).ok_or("AuditPathCountOverflow")?;
         if visited > 20_000 {
@@ -248,22 +268,23 @@ pub fn scan_package(root: &Path, member: &str) -> Result<Vec<ObservedInputSite>,
             if file_type.is_dir() {
                 pending.push(entry_path);
             } else if entry_path.extension().and_then(|value| value.to_str()) == Some("rs") {
-                observed.extend(scan_file(root, &entry_path)?);
+                visit(&entry_path)?;
             }
         }
     }
-    observed.sort_by(|left, right| {
-        (&left.path, left.line, left.kind, &left.fingerprint).cmp(&(
-            &right.path,
-            right.line,
-            right.kind,
-            &right.fingerprint,
-        ))
-    });
-    Ok(observed)
+    Ok(())
 }
 
-fn scan_file(root: &Path, path: &Path) -> Result<Vec<ObservedInputSite>, String> {
+pub fn source_name(root: &Path, path: &Path) -> Result<String, String> {
+    Ok(path
+        .strip_prefix(root)
+        .map_err(|_| "AuditPathOutsideWorkspace")?
+        .display()
+        .to_string()
+        .replace('\\', "/"))
+}
+
+pub fn read_source(path: &Path) -> Result<String, String> {
     let metadata =
         fs::metadata(path).map_err(|error| format!("AuditFileMetadata {{ detail: {error} }}"))?;
     if metadata.len() > MAX_AUDITED_SOURCE_BYTES {
@@ -274,14 +295,12 @@ fn scan_file(root: &Path, path: &Path) -> Result<Vec<ObservedInputSite>, String>
             MAX_AUDITED_SOURCE_BYTES
         ));
     }
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("AuditSourceRead {{ detail: {error} }}"))?;
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| "AuditPathOutsideWorkspace")?
-        .display()
-        .to_string()
-        .replace('\\', "/");
+    fs::read_to_string(path).map_err(|error| format!("AuditSourceRead {{ detail: {error} }}"))
+}
+
+fn scan_file(root: &Path, path: &Path) -> Result<Vec<ObservedInputSite>, String> {
+    let text = read_source(path)?;
+    let relative = source_name(root, path)?;
     Ok(scan_rust_source(&text)?
         .into_iter()
         .map(|mut site| {
@@ -289,6 +308,29 @@ fn scan_file(root: &Path, path: &Path) -> Result<Vec<ObservedInputSite>, String>
             site
         })
         .collect())
+}
+
+/// Collect ordinary literal `#[path = "..."]` sites without interpreting cfgs,
+/// macro expansion, inline modules, or Rust's module-search rules.
+pub fn literal_module_paths(text: &str) -> Result<Vec<(usize, String)>, String> {
+    let tokens = lex(text)?;
+    let attributes = attribute_flags(&tokens);
+    let mut sites = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if attributes[index] || !token_sequence(&tokens, index, &["#", "[", "path", "="]) {
+            continue;
+        }
+        let Some(value) = tokens.get(index + 4).filter(|value| {
+            value.kind == TokenKind::Literal
+                && tokens.get(index + 5).is_some_and(|end| end.text == "]")
+        }) else {
+            continue;
+        };
+        if let Some(path) = value.text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+            sites.push((token.line, path.to_owned()));
+        }
+    }
+    Ok(sites)
 }
 
 fn scan_rust_source(text: &str) -> Result<Vec<ObservedInputSite>, String> {

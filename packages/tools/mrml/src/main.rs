@@ -16,6 +16,7 @@ pub mod component_launch;
 pub mod component_resolution;
 pub mod generation;
 mod input_audit;
+mod module_inputs;
 #[path = "../../../libraries/package-format/src/interface_catalog.rs"]
 pub mod interface_catalog;
 pub mod isolation;
@@ -375,6 +376,7 @@ fn print_help() {
         "       mrml package qemu-boot IMAGE OVMF_CODE OVMF_VARS QEMU TRACE [--accelerator tcg|whpx|kvm] [--require-cet ibt|shadow-stack|both] [--timeout-seconds N] [--expect-hex HEX | --expect-rejection-hex HEX]"
     );
     println!("       mrml interface generate-rust SCHEMA OUTPUT");
+    println!("       mrml audit module-paths [--output structured]");
     println!("  --all                 select every target-compatible component");
     println!("  --keep-going          attempt all selected components; fail if any fail");
     println!("  --target <family>     native|windows|linux|uefi-x86_64|cuda-nvidia");
@@ -6019,6 +6021,14 @@ impl InputCounts {
 
 fn audit(workspace: &Workspace, args: &[String]) -> Result<(), String> {
     let mode = output_mode(args);
+    if args.first().is_some_and(|arg| arg == "module-paths") {
+        if args.len() != 1
+            && !matches!(&args[1..], [flag, value] if flag == "--output" && value == "structured")
+        {
+            return Err("usage: mrml audit module-paths [--output structured]".into());
+        }
+        return module_inputs::inventory(workspace, mode);
+    }
     let graph = verify_native_graph(workspace)?;
     let dependency_count = graph.dependency_count;
     let mut feature_count = 0_usize;
