@@ -10,6 +10,8 @@ mod nvidia_firmware;
 pub mod binding;
 #[path = "../../../services/certificate/src/caa.rs"]
 mod certificate_caa;
+mod cli_args;
+mod cli_output;
 #[path = "../../../libraries/package-format/src/component_launch.rs"]
 pub mod component_launch;
 #[path = "../../../libraries/package-format/src/component_resolution.rs"]
@@ -55,6 +57,8 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use certificate_caa::{CaaChallengeMethod, CaaPolicy, MAX_CAA_RECORD_BYTES, MAX_CAA_RECORDS};
+use cli_args::{host_family, requested_compile_env, requested_option, requested_target, selector};
+use cli_output::{OutputMode, clean, emit, list, output_mode, print_help};
 use generation::mrml_package_identifier;
 use isolation::IsolationPolicy;
 use manifest::Document as ManifestDocument;
@@ -259,12 +263,6 @@ struct ManifestDeclarations {
     build_inputs: BTreeMap<String, Vec<input_audit::DeclaredInputSite>>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OutputMode {
-    Human,
-    Structured,
-}
-
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -311,81 +309,6 @@ fn run() -> Result<(), String> {
         )),
         command => Err(format!("UnknownCommand {{ command: {command} }}")),
     }
-}
-
-fn print_help() {
-    println!("mrml - canonical MRML repository build frontend (native migration stage)");
-    println!(
-        "usage: mrml <list|doctor|audit|assurance|build|test|compiler|manifest|interface|package|release|cert> [component] [options]"
-    );
-    #[cfg(windows)]
-    println!("       {}", nvidia_firmware::USAGE);
-    println!("       {}", arch_guest::USAGE);
-    println!("       mrml manifest <check|fmt|lock> [--check]");
-    println!("       mrml assurance <check|generate|inspect>");
-    println!(
-        "       mrml usb image OUTPUT.img | mrml usb list [--erase|-e] | mrml usb burn IMAGE.img | mrml usb autoburn [--image IMAGE.img] [--erase|-e]"
-    );
-    println!("       mrml usb test OVMF_CODE OVMF_VARS QEMU");
-    println!("       mrml cert caa <recommend|verify> ...");
-    println!(
-        "       mrml cert status (--snapshot FILE | --endpoint 127.0.0.1:PORT --session-capability FILE --identity HEX) [--output human|structured]"
-    );
-    println!(
-        "       mrml cert backup <create --output-file FILE|verify --input FILE> --policy-generation N --transfer-generation N --endpoint 127.0.0.1:PORT --session-capability FILE [--output human|structured]"
-    );
-    println!(
-        "       mrml cert restore [--verify-only] --input FILE --policy-generation N --transfer-generation N --endpoint 127.0.0.1:PORT --session-capability FILE [--confirm-digest HEX] [--output human|structured]"
-    );
-    println!(
-        "       mrml compiler mrml-rustc-experimental link-elf INPUT... --entry NAME -o OUTPUT [--release]"
-    );
-    println!(
-        "       mrml compiler mrml-rustc-experimental <compile-elf|compile-pe> INPUT --function NAME -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--extern-const CRATE=PATH]... [--target-os linux|windows] [--release]"
-    );
-    println!(
-        "       mrml compiler mrml-rustc-experimental <compile-elf-object|compile-coff-object> INPUT --function NAME -o OUTPUT [--extern-enum CRATE=PATH]... [--extern-record CRATE=PATH]... [--extern-const CRATE=PATH]... [--target-os linux|windows] [--release]"
-    );
-    println!(
-        "       mrml compiler mrml-rustc-experimental <link-pe INPUT... --entry NAME|compile-pe INPUT --function NAME> -o OUTPUT [--release]"
-    );
-    println!("       mrml manifest migrate LEGACY_WORKSPACE NEW_ROOT");
-    println!(
-        "       mrml package create ID CLASS VERSION ARCH PURPOSE INPUT [OUTPUT] [--compress] [--private-key KEY]"
-    );
-    println!("       mrml package verify FILE [--require-signature] [--output structured]");
-    println!(
-        "       mrml release create VERSION BOOTLOADER.mrp KERNEL.mrp CONFIGURATION.mrp PRIVATE_KEY [OUTPUT.mrs]"
-    );
-    println!("       mrml release verify RELEASE.mrs PUBLIC_KEY");
-    println!(
-        "       mrml release system-create GENERATION.mrmlbin INTERFACES.mrmlbin PRIVATE_KEY OUTPUT.mrs"
-    );
-    println!(
-        "       mrml release system-create GENERATION.mrmlbin INTERFACES.mrmlbin RUNTIME.mrmlbin PRIVATE_KEY OUTPUT.mrs"
-    );
-    println!("       mrml release runtime-inventory-create GENERATION.mrmlbin OUTPUT.mrmlbin");
-    println!("       mrml release system-verify RELEASE.mrs PUBLIC_KEY");
-    println!(
-        "       mrml package adversarial-boot-fixture CASE BOOTLOADER_PACKAGE CONFIGURATION_PACKAGE KERNEL_SIGNED PACKAGE_PRIVATE RELEASE_PRIVATE KERNEL_OUTPUT RELEASE_OUTPUT"
-    );
-    println!(
-        "       mrml package boot-media-create LOADER BOOTLOADER_PACKAGE KERNEL_PACKAGE CONFIGURATION_PACKAGE SYSTEM_RELEASE SERVICE_SIGNED OUTPUT SFDISK MFORMAT MMD MCOPY"
-    );
-    println!(
-        "       mrml package qemu-boot IMAGE OVMF_CODE OVMF_VARS QEMU TRACE [--accelerator tcg|whpx|kvm] [--require-cet ibt|shadow-stack|both] [--timeout-seconds N] [--expect-hex HEX | --expect-rejection-hex HEX]"
-    );
-    println!("       mrml interface generate-rust SCHEMA OUTPUT");
-    println!("       mrml audit module-paths [--output structured]");
-    println!("  --all                 select every target-compatible component");
-    println!("  --keep-going          attempt all selected components; fail if any fail");
-    println!("  --target <family>     native|windows|linux|uefi-x86_64|cuda-nvidia");
-    println!("  --gpu-arch <name>     required metadata for CUDA target");
-    println!("  --release             use release profile");
-    println!("  --feature-profile P   select a declared Rust feature profile");
-    println!("  --compile-env N=V     set an allowlisted manifest compile input");
-    println!("  --sanitizer address   instrument Linux native tests with AddressSanitizer");
-    println!("  --output structured   emit stable key=value records");
 }
 
 fn cert_command(args: &[String]) -> Result<(), String> {
@@ -4316,109 +4239,6 @@ fn split_declaration(value: &str) -> Vec<String> {
     values
 }
 
-fn output_mode(args: &[String]) -> OutputMode {
-    args.windows(2)
-        .find(|pair| pair[0] == "--output")
-        .map(|pair| pair[1].as_str())
-        .filter(|value| *value == "structured")
-        .map(|_| OutputMode::Structured)
-        .unwrap_or(OutputMode::Human)
-}
-
-fn list(workspace: &Workspace, args: &[String]) -> Result<(), String> {
-    let mode = output_mode(args);
-    for component in &workspace.components {
-        if mode == OutputMode::Structured {
-            println!(
-                "manifest-component|id={}|path={}|class={}|targets={}|dependencies={}|features={}|outputs={}|inputs={}|builder=native-rustc",
-                component.id,
-                component.path,
-                component.class,
-                component.targets.join(","),
-                component.dependencies.join(","),
-                component.features.join(","),
-                component.outputs.join(","),
-                component.input_policy.structured()
-            );
-        } else {
-            println!(
-                "{:<48} {:<18} {}",
-                component.id, component.class, component.path
-            );
-        }
-    }
-    Ok(())
-}
-
-fn host_family() -> Result<&'static str, String> {
-    match env::consts::OS {
-        "windows" => Ok("WINDOWS"),
-        "linux" => Ok("LINUX"),
-        other => Err(format!(
-            "UnsupportedHost {{ host: {other}, supported: [windows,linux] }}"
-        )),
-    }
-}
-
-fn requested_target(args: &[String]) -> Result<String, String> {
-    let value = args
-        .windows(2)
-        .find(|pair| pair[0] == "--target")
-        .map(|pair| pair[1].as_str());
-    Ok(match value {
-        None | Some("host") => host_family()?.into(),
-        Some("native") => "MRML_NATIVE".into(),
-        Some("windows") => "WINDOWS".into(),
-        Some("linux") => "LINUX".into(),
-        Some("uefi-x86_64") => "UEFI".into(),
-        Some("cuda-nvidia") => "CUDA".into(),
-        Some(other) => return Err(format!("UnsupportedTarget {{ target: {other} }}")),
-    })
-}
-
-fn selector(args: &[String]) -> Option<&str> {
-    args.get(1)
-        .filter(|arg| !arg.starts_with('-'))
-        .map(String::as_str)
-}
-
-fn requested_option<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>, String> {
-    let mut values = args
-        .windows(2)
-        .filter(|pair| pair[0] == name)
-        .map(|pair| pair[1].as_str());
-    let value = values.next();
-    if value.is_some_and(|value| value.starts_with('-')) || values.next().is_some() {
-        return Err(format!("InvalidOption {{ option: {name} }}"));
-    }
-    if value.is_none() && args.iter().any(|arg| arg == name) {
-        return Err(format!("MissingOptionValue {{ option: {name} }}"));
-    }
-    Ok(value)
-}
-
-fn requested_compile_env(args: &[String]) -> Result<BTreeMap<String, String>, String> {
-    let mut values = BTreeMap::new();
-    for pair in args.windows(2).filter(|pair| pair[0] == "--compile-env") {
-        let (name, value) = pair[1]
-            .split_once('=')
-            .ok_or_else(|| "InvalidOption { option: --compile-env }".to_owned())?;
-        if name.is_empty()
-            || value.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-            || values.insert(name.to_owned(), value.to_owned()).is_some()
-        {
-            return Err("InvalidOption { option: --compile-env }".to_owned());
-        }
-    }
-    if args.last().is_some_and(|arg| arg == "--compile-env") {
-        return Err("MissingOptionValue { option: --compile-env }".to_owned());
-    }
-    Ok(values)
-}
-
 fn build_or_test(workspace: &Workspace, args: &[String]) -> Result<(), String> {
     let operation = args[0].as_str();
     let mode = output_mode(args);
@@ -5805,24 +5625,6 @@ fn valid_gpu_architecture(value: &str) -> bool {
     })
 }
 
-fn emit(
-    mode: OutputMode,
-    operation: &str,
-    component: &Component,
-    target: &str,
-    builder: &str,
-    status: &str,
-) {
-    if mode == OutputMode::Structured {
-        println!(
-            "result|operation={operation}|component={}|target={target}|compiler=upstream-rustc|builder={builder}|status={status}",
-            component.id
-        );
-    } else {
-        println!("mrml {operation}: {} [{target}] {status}", component.id);
-    }
-}
-
 fn doctor(workspace: &Workspace, args: &[String]) -> Result<(), String> {
     let mode = output_mode(args);
     let host = host_family()?;
@@ -6233,10 +6035,6 @@ fn tool_version(tool: &Path, name: &str) -> Result<String, String> {
         return Err(format!("ToolchainFailed {{ tool: {name} }}"));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn clean(value: &str) -> String {
-    value.trim().replace(['|', '='], "_")
 }
 
 #[cfg(test)]
