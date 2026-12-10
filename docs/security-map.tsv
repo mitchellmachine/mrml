@@ -8,6 +8,8 @@ folder	+	packages/libraries/git-core/src/deflate
 folder	-	packages/tools/git/src/deflate
 folder	+	packages/libraries/gitd-edge/src
 folder	+	packages/libraries/vmm-task-package/src
+folder	+	packages/compiler/core/src/linker
+folder	+	packages/gpu/tensor/src/gpt_oss
 folder	-	packages/tools/vmm
 folder	+	packages/libraries/zstd-core/src
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
