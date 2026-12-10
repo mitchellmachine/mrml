@@ -408,7 +408,7 @@ impl Projections {
         runner.prefill = Some(runner.capture(self, false, false)?);
         runner.decode = Some(runner.capture(self, true, int8_head)?);
         if paired_enabled {
-            for symbol in [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID, BP_SAVE_ATTENTION, BP_OUTPUT_PAIR, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR, BP_QKV_RESTORE] {
+            for symbol in [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID, BP_MIX_GRID, BP_SAVE_ATTENTION, BP_OUTPUT_PAIR, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR, BP_QKV_RESTORE] {
                 rust_ptx_function(symbol)?;
             }
             let mut zeros = Vector::new();
@@ -1179,7 +1179,7 @@ const BP_WORDS: usize = BP_REQUEST + 2;
 const BP_NORM_GRID: &str = "rust_gpt20_layer_norm_grid";
 const BP_SCORES_GRID: &str = "rust_gpt20_layer_scores_grid";
 const BP_SELECT_GRID: &str = "rust_gpt20_layer_select_grid";
-const BP_MIX: &str = "rust_gpt20_mix";
+const BP_MIX_GRID: &str = "rust_gpt20_layer_mix_grid";
 const BP_SAVE_ATTENTION: &str = "rust_gpt20_layer_save_attention";
 const BP_OUTPUT_PAIR: &str = "rust_gpt20_layer_output_pair";
 const BP_PLAN: &str = "rust_gpt20_layer_plan";
@@ -1197,35 +1197,24 @@ impl Graph20 {
         let arena = self.paired_data.as_ref().ok_or_else(|| anyhow!("missing paired prefill arena"))?;
         if arena.len() != BP_WORDS { bail!("bad paired prefill scratch layout"); }
         let ptr = arena.as_ptr().cast_mut();
-        let call = |sym: &str, grid: usize, threads: usize, arg: u32, token: Option<usize>| -> Result<()> {
+        let call = |sym: &str, grid: usize, threads: usize, arg: u32| -> Result<()> {
             let mut w = owner.weights.as_ptr();
             let mut plans = self.plans.as_ptr();
             let mut batch = ptr;
-            let mut data = match token {
-                None => self.data.as_ptr().cast_mut(),
-                Some(t) => {
-                    if t >= width || sym != BP_MIX {
-                        bail!("invalid per-token paired prefill stage");
-                    }
-                    ptr.wrapping_add(t * BP_STRIDE)
-                }
-            };
-            let mut control = match token {
-                None => self.control.as_ptr().cast_mut(),
-                Some(_) => data.wrapping_add(BP_LOGITS).cast::<u32>(),
-            };
+            let mut data = self.data.as_ptr().cast_mut();
+            let mut control = self.control.as_ptr().cast_mut();
             let mut arg = arg;
             let mut args = [
                 (&raw mut w).cast::<c_void>(), (&raw mut data).cast(),
                 (&raw mut control).cast(), (&raw mut plans).cast(),
                 (&raw mut batch).cast(), (&raw mut arg).cast(),
             ];
-            let y = if [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID].contains(&sym) { width as u32 } else { 1 };
+            let y = if [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID, BP_MIX_GRID].contains(&sym) { width as u32 } else { 1 };
             // SAFETY: all paired kernels use the same six-argument ABI.
             // The stream owns the initialized 16-record arena and its task list.
-            // Only the normalization and router grids use Y as a record index;
-            // their height cannot exceed the admitted width. Only pointwise
-            // mix receives a direct record pointer and never reads the fifth argument.
+            // Normalization, routing and mix use bounded Y as a record index.
+            // Grid height cannot exceed the admitted width. The ordinary
+            // shared scratch is used only by the same-stream causal steps.
             unsafe { launch_rust_kernel_shared(sym, (grid as u32, y, 1),
                 (threads as u32, 1, 1), 0, owner.device.stream, &mut args) }
         };
@@ -1235,36 +1224,36 @@ impl Graph20 {
             for layer in 0..G20_LAYERS as u32 {
                 // Prepare independent projections first, but publish and
                 // consume each token's KV only in its original causal order.
-                call(BP_QKV_SEED, (width * G20_DIM).div_ceil(128), 128, width as u32, None)?;
-                call(BP_NORM_GRID, G20_NORM_BLOCKS, 128, layer, None)?;
+                call(BP_QKV_SEED, (width * G20_DIM).div_ceil(128), 128, width as u32)?;
+                call(BP_NORM_GRID, G20_NORM_BLOCKS, 128, layer)?;
                 for token in (0..width).step_by(2) {
                     call(BP_QKV_PAIR, (G20_Q + 2 * G20_KV).div_ceil(8), 128,
-                        ((token as u32) << 8) | layer, None)?;
+                        ((token as u32) << 8) | layer)?;
                 }
                 for token in 0..width {
                     call(BP_QKV_RESTORE, (G20_Q + 2 * G20_KV).div_ceil(128), 128,
-                        ((width as u32) << 8) | token as u32, None)?;
+                        ((width as u32) << 8) | token as u32)?;
                     self.stage(owner, G20_SYMBOLS[2], ((G20_Q + G20_KV)/2).div_ceil(128), 0, layer)?;
                     self.stage(owner, G20_SYMBOLS[3], 64, (G20_CONTEXT * 4) as u32, layer)?;
-                    call(BP_SAVE_ATTENTION, G20_Q.div_ceil(128), 128, token as u32, None)?;
+                    call(BP_SAVE_ATTENTION, G20_Q.div_ceil(128), 128, token as u32)?;
                 }
                 // Attention already consumed the chronological KV stream.
                 // Output, the residual and routing now touch only their own records.
                 for token in (0..width).step_by(2) {
                     call(BP_OUTPUT_PAIR, G20_DIM.div_ceil(8), 128,
-                        ((token as u32) << 8) | layer, None)?;
+                        ((token as u32) << 8) | layer)?;
                 }
-                call(BP_NORM_GRID, G20_NORM_BLOCKS, 128, layer + G20_LAYERS as u32, None)?;
-                call(BP_SCORES_GRID, G20_ROUTER_SCORE_BLOCKS, 128, layer, None)?;
-                call(BP_SELECT_GRID, 1, 128, layer, None)?;
-                call(BP_PLAN, 1, 32, width as u32, None)?;
-                call(BP_GATE, 2 * BP_MAX_GROUPS * (G20_DIM / 4), 128, layer, None)?;
-                for t in 0..width { call(BP_MIX, ACT_GRID, 128, layer + G20_LAYERS as u32, Some(t))?; }
-                call(BP_DOWN, BP_MAX_GROUPS * (G20_DIM / 4), 128, layer, None)?;
-                for t in 0..width { call(BP_MIX, MIX_GRID, 128, layer, Some(t))?; }
-                call(BP_ADVANCE, (width * G20_DIM).div_ceil(128), 128, width as u32, None)?;
+                call(BP_NORM_GRID, G20_NORM_BLOCKS, 128, layer + G20_LAYERS as u32)?;
+                call(BP_SCORES_GRID, G20_ROUTER_SCORE_BLOCKS, 128, layer)?;
+                call(BP_SELECT_GRID, 1, 128, layer)?;
+                call(BP_PLAN, 1, 32, width as u32)?;
+                call(BP_GATE, 2 * BP_MAX_GROUPS * (G20_DIM / 4), 128, layer)?;
+                call(BP_MIX_GRID, ACT_GRID, 128, layer + G20_LAYERS as u32)?;
+                call(BP_DOWN, BP_MAX_GROUPS * (G20_DIM / 4), 128, layer)?;
+                call(BP_MIX_GRID, MIX_GRID, 128, layer)?;
+                call(BP_ADVANCE, (width * G20_DIM).div_ceil(128), 128, width as u32)?;
             }
-            call(BP_REPORT, 1, 32, width as u32, None)?;
+            call(BP_REPORT, 1, 32, width as u32)?;
             Ok(())
         })
     }

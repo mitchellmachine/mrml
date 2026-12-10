@@ -71,6 +71,15 @@
   batching. This is a technical screen, not patent clearance.
 
 
+### 2026-12-10 follow-up: pointwise grid batching
+
+- **Result:** **NOT_TRIGGERED** for applying the same bounded record grid
+  to independent activation and residual work. Existing arithmetic,
+  producer order, record lifetimes, and numerical-status checks are
+  retained. No new accelerator interface, quantization, or cross-session
+  batching. This is a technical screen, not patent clearance.
+
+
 ## 2026-12-09 - Hosted GPT-OSS 20B normalization tiles
 
 - **Result:** **NOT_TRIGGERED** for conventional output tiling of the
