@@ -53,6 +53,15 @@
   This is a technical screen, not patent clearance.
 
 
+### 2026-12-10 follow-up: expert list and singleton projections
+
+- **Result:** **NOT_TRIGGERED** for parallel construction of the same
+  bounded request list and removal of an unused second accumulation on
+  singleton requests. No new routing, math order, capacity, device
+  interface or multi-session batching. This is a technical screen, not
+  patent clearance.
+
+
 ## 2026-12-09 - Hosted GPT-OSS 20B normalization tiles
 
 - **Result:** **NOT_TRIGGERED** for conventional output tiling of the
