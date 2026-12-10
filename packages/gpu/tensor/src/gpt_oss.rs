@@ -5,7 +5,7 @@ use crate::{
     error::{Result, anyhow, bail},
     mxfp4, parallel, quant,
 };
-use mrml_runtime::{File, Text, Vector, mrml_format as format};
+use mrml_runtime::{File, Vector, mrml_format as format};
 
 mod session;
 pub use session::{ChatSession, TextRun, run_text, run_text_with_backend};
@@ -129,7 +129,7 @@ pub struct GptOssEngine {
     #[cfg(feature = "cuda")]
     projections: Option<crate::cuda::gpt_oss::Projections>,
     #[cfg(feature = "cuda")]
-    cpu_f32: mrml_runtime::OrderedMap<Text, Vector<u8>>,
+    cpu_f32: mrml_runtime::OrderedMap<mrml_runtime::Text, Vector<u8>>,
     #[cfg(feature = "cuda")]
     gpu_expert_layers: usize,
     size: ModelSize,
