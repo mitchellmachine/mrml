@@ -4,7 +4,7 @@ On 2026-12-01 the same signed, packaged MRML application checked 65,664 bytes of
 
 ## Placement
 
-Both launchers use the same layout calculation. The signed envelope still starts at guest physical `0x00a01000` and must end by the fixed image base `0x00a20000`. The mapped PE now determines the first available stack page. Small PEs retain the original stack and table addresses. The stack occupies eight pages and the table arena occupies 32. All ranges must fit within the existing 255-page reservation ending at `0x00b00000` (exclusive). The existing guest RAM commitment accounts for each mapped image page. ASLR changes virtual placement independently. [Layout and tests](../../packages/tools/vmm/task_package.rs) · [WHP application owner](../../packages/tools/vmm/whp-run/src/main.rs) · [KVM application owner](../../packages/tools/vmm/kvm-run/src/main.rs)
+Both launchers use the same layout calculation. The signed envelope still starts at guest physical `0x00a01000` and must end by the fixed image base `0x00a20000`. The mapped PE now determines the first available stack page. Small PEs retain the original stack and table addresses. The stack occupies eight pages and the table arena occupies 32. All ranges must fit within the existing 255-page reservation ending at `0x00b00000` (exclusive). The existing guest RAM commitment accounts for each mapped image page. ASLR changes virtual placement independently. [Layout and tests](../../packages/libraries/vmm-task-package/src/lib.rs) · [WHP application owner](../../packages/tools/vmm/whp-run/src/main.rs) · [KVM application owner](../../packages/tools/vmm/kvm-run/src/main.rs)
 
 | Signed scratch application | Start in guest physical memory | Reservation |
 | --- | --- | ---: |

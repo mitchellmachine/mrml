@@ -7,6 +7,8 @@ folder	+	packages/libraries/git-core/src
 folder	+	packages/libraries/git-core/src/deflate
 folder	-	packages/tools/git/src/deflate
 folder	+	packages/libraries/gitd-edge/src
+folder	+	packages/libraries/vmm-task-package/src
+folder	-	packages/tools/vmm
 folder	+	packages/libraries/zstd-core/src
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
@@ -24,6 +26,7 @@ path	packages/system/kernel	Kernel privilege and isolation
 path	packages/libraries/boot-frame	Kernel privilege and isolation
 area	Hypervisor and platform execution	Critical	Host and guest isolation, virtual device admission and protected execution
 path	packages/system/vmm	Hypervisor and platform execution
+path	packages/libraries/vmm-task-package	Hypervisor and platform execution
 path	packages/tools/vmm	Hypervisor and platform execution
 path	packages/experiments/mrml-vbs-enclave	Hypervisor and platform execution
 path	packages/experiments/mrml-vbs-host	Hypervisor and platform execution

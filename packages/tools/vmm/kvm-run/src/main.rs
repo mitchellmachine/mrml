@@ -2,8 +2,8 @@
 #![cfg_attr(not(test), no_main)]
 
 #[cfg(target_os = "linux")]
-#[path = "../../task_package.rs"]
-mod task_package;
+// Use the same package verifier on both hosted hypervisors.
+use mrml_vmm_task_package as task_package;
 
 #[cfg(target_os = "linux")]
 pub mod mixed_custody;
