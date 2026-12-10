@@ -111,6 +111,16 @@ timing pass at the paired graph boundary measured less than 5 ms of
 uploads and readbacks per long rebuild; this is not GPU counter data.
 
 
+Normalization, router scoring, and router selection now schedule the
+independent prompt positions together. Each position still reads and
+writes its own record, with the original reduction and ranking order.
+This removes 1,440 graph nodes from each full sixteen-position batch
+and 672 from each eight-position batch. On the same two RTX 5070 Ti
+conversations, first-token time after a long rebuild fell a median
+128 ms (4.8%) across six matched pairs, and all 60 replies matched
+byte for byte. Token generation speed was effectively unchanged.
+
+
 See the [engineering screen](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-20b-paired-prefill).
 
 ### Experimental INT8 vocabulary head

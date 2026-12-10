@@ -408,7 +408,7 @@ impl Projections {
         runner.prefill = Some(runner.capture(self, false, false)?);
         runner.decode = Some(runner.capture(self, true, int8_head)?);
         if paired_enabled {
-            for symbol in [BP_SAVE_ATTENTION, BP_OUTPUT_PAIR, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR, BP_QKV_RESTORE] {
+            for symbol in [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID, BP_SAVE_ATTENTION, BP_OUTPUT_PAIR, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR, BP_QKV_RESTORE] {
                 rust_ptx_function(symbol)?;
             }
             let mut zeros = Vector::new();
@@ -1176,6 +1176,9 @@ const BP_HIDDEN: usize = G20_PAIRED_WIDTH * BP_STRIDE;
 const BP_MAX_GROUPS: usize = (G20_PAIRED_WIDTH * 4 + G20_EXPERTS) / 2;
 const BP_REQUEST: usize = BP_HIDDEN + G20_PAIRED_WIDTH * G20_DIM + 2 + 3 * BP_MAX_GROUPS;
 const BP_WORDS: usize = BP_REQUEST + 2;
+const BP_NORM_GRID: &str = "rust_gpt20_layer_norm_grid";
+const BP_SCORES_GRID: &str = "rust_gpt20_layer_scores_grid";
+const BP_SELECT_GRID: &str = "rust_gpt20_layer_select_grid";
 const BP_MIX: &str = "rust_gpt20_mix";
 const BP_SAVE_ATTENTION: &str = "rust_gpt20_layer_save_attention";
 const BP_OUTPUT_PAIR: &str = "rust_gpt20_layer_output_pair";
@@ -1201,7 +1204,7 @@ impl Graph20 {
             let mut data = match token {
                 None => self.data.as_ptr().cast_mut(),
                 Some(t) => {
-                    if t >= width || ![BP_MIX, G20_SYMBOLS[0], G20_ROUTER_SCORES, G20_ROUTER_SELECT].contains(&sym) {
+                    if t >= width || sym != BP_MIX {
                         bail!("invalid per-token paired prefill stage");
                     }
                     ptr.wrapping_add(t * BP_STRIDE)
@@ -1217,11 +1220,13 @@ impl Graph20 {
                 (&raw mut control).cast(), (&raw mut plans).cast(),
                 (&raw mut batch).cast(), (&raw mut arg).cast(),
             ];
+            let y = if [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID].contains(&sym) { width as u32 } else { 1 };
             // SAFETY: all paired kernels use the same six-argument ABI.
-            // The bounded arena holds disjoint token records and the task list.
-            // Normalization, routing and mix take a record as the data/control pair;
-            // none reads the fifth argument. The stream owns every buffer.
-            unsafe { launch_rust_kernel_shared(sym, (grid as u32, 1, 1),
+            // The stream owns the initialized 16-record arena and its task list.
+            // Only the normalization and router grids use Y as a record index;
+            // their height cannot exceed the admitted width. Only pointwise
+            // mix receives a direct record pointer and never reads the fifth argument.
+            unsafe { launch_rust_kernel_shared(sym, (grid as u32, y, 1),
                 (threads as u32, 1, 1), 0, owner.device.stream, &mut args) }
         };
         const MIX_GRID: usize = G20_DIM.div_ceil(128);
@@ -1231,9 +1236,7 @@ impl Graph20 {
                 // Prepare independent projections first, but publish and
                 // consume each token's KV only in its original causal order.
                 call(BP_QKV_SEED, (width * G20_DIM).div_ceil(128), 128, width as u32, None)?;
-                for token in 0..width {
-                    call(G20_SYMBOLS[0], G20_NORM_BLOCKS, 128, layer, Some(token))?;
-                }
+                call(BP_NORM_GRID, G20_NORM_BLOCKS, 128, layer, None)?;
                 for token in (0..width).step_by(2) {
                     call(BP_QKV_PAIR, (G20_Q + 2 * G20_KV).div_ceil(8), 128,
                         ((token as u32) << 8) | layer, None)?;
@@ -1251,11 +1254,9 @@ impl Graph20 {
                     call(BP_OUTPUT_PAIR, G20_DIM.div_ceil(8), 128,
                         ((token as u32) << 8) | layer, None)?;
                 }
-                for token in 0..width {
-                    call(G20_SYMBOLS[0], G20_NORM_BLOCKS, 128, layer + G20_LAYERS as u32, Some(token))?;
-                    call(G20_ROUTER_SCORES, G20_EXPERTS.div_ceil(4), 128, layer, Some(token))?;
-                    call(G20_ROUTER_SELECT, 1, 128, layer, Some(token))?;
-                }
+                call(BP_NORM_GRID, G20_NORM_BLOCKS, 128, layer + G20_LAYERS as u32, None)?;
+                call(BP_SCORES_GRID, G20_ROUTER_SCORE_BLOCKS, 128, layer, None)?;
+                call(BP_SELECT_GRID, 1, 128, layer, None)?;
                 call(BP_PLAN, 1, 32, width as u32, None)?;
                 call(BP_GATE, 2 * BP_MAX_GROUPS * (G20_DIM / 4), 128, layer, None)?;
                 for t in 0..width { call(BP_MIX, ACT_GRID, 128, layer + G20_LAYERS as u32, Some(t))?; }

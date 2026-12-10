@@ -62,6 +62,15 @@
   patent clearance.
 
 
+### 2026-12-10 follow-up: grid batching for normalization and routing
+
+- **Result:** **NOT_TRIGGERED** for launching independent existing
+  normalization and router work in one bounded grid per stage. The same
+  token records, rank order, arithmetic, and causal attention are used.
+  No new routing, quantization, device interface, or cross-session
+  batching. This is a technical screen, not patent clearance.
+
+
 ## 2026-12-09 - Hosted GPT-OSS 20B normalization tiles
 
 - **Result:** **NOT_TRIGGERED** for conventional output tiling of the
