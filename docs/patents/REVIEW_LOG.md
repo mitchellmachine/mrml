@@ -34,6 +34,16 @@
   causal KV order and expert routing are unchanged. No cross-session
   batching, change of quantization, or new accelerator interface.
 
+### 2026-12-10 follow-up: attention output row reads
+
+- **Result:** **NOT_TRIGGERED** for applying the same bounded Q8 row reuse
+  to the attention output projection. It follows the unchanged
+  chronological KV and attention stages, retains independent FP32
+  sums and residuals, and uses existing per-position records. No
+  cross-session batching, quantization change, or new device interface.
+  This is a technical screen, not patent clearance.
+
+
 ## 2026-12-09 - Hosted GPT-OSS 20B normalization tiles
 
 - **Result:** **NOT_TRIGGERED** for conventional output tiling of the

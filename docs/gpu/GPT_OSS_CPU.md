@@ -54,9 +54,11 @@ It processes complete 16-position groups before the last prompt token.
 Within each layer, attention runs in the original causal order. A pair
 of inputs routed to the same expert can share its decoded weight read,
 but each input keeps its own binary32 dot product and residual order.
-Q/K/V projections also share a decoded Q8 row across two prompt positions,
-with independent FP32 sums. The same CUDA stream consumes the results in
-order, so earlier tokens never see later keys or values.
+Q/K/V projections share a decoded Q8 row across two prompt positions with
+independent FP32 sums. The same CUDA stream publishes and consumes keys and
+values in order. Each position saves its completed attention vector before
+the next reuses scratch. The attention output projection then shares its Q8
+row across two positions, retaining each original residual and routing step.
 The final vocabulary projection and one-token decode use ordinary FP32
 CUDA. There is no CPU fallback, INT8 head, 120B, or Gigakernel support
 in this mode. The existing CPU default and explicit CUDA mode are
@@ -75,6 +77,15 @@ On that GPU and those two conversations, the Q/K/V change reduced rollover
 first-token time by a median 129 ms (3.9%) in six matched pairs against the
 previous paired backend. All 60 paired replies matched the generated token
 IDs and stop IDs. The change targets prompt processing, not decode throughput.
+
+Against that Q/K/V build, paired attention output projections reduced
+rollover first-token time by a median 92 ms (3.1%) across six matched
+pairs, all faster. All 60 replies matched byte for byte, with the same
+token counts and stop reasons. Decode timing was effectively unchanged.
+In isolation, a 16-position projection using four real model layers
+took 30% less GPU time, with all 184,320 output floats bit-for-bit equal.
+That isolated result is not an end-to-end throughput measurement.
+
 
 See the [engineering screen](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-20b-paired-prefill).
 
