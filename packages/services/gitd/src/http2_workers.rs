@@ -148,23 +148,23 @@ impl GitdHttp2WorkerPool {
                                 crate::GitdHttp2StreamError::Transport => "http2_transport_failed",
                                 crate::GitdHttp2StreamError::Prepare(_) => "http2_prepare_failed",
                                 crate::GitdHttp2StreamError::Backend(error) => match error {
-                                    mrml_http::BackendError::MalformedIdentifier
-                                    | mrml_http::BackendError::MalformedPath
-                                    | mrml_http::BackendError::MalformedRevision => {
+                                    mrml_gitd_edge::BackendError::MalformedIdentifier
+                                    | mrml_gitd_edge::BackendError::MalformedPath
+                                    | mrml_gitd_edge::BackendError::MalformedRevision => {
                                         "http2_backend_malformed"
                                     }
-                                    mrml_http::BackendError::NotFound => "http2_backend_not_found",
-                                    mrml_http::BackendError::Private => "http2_backend_private",
-                                    mrml_http::BackendError::StaleGeneration => {
+                                    mrml_gitd_edge::BackendError::NotFound => "http2_backend_not_found",
+                                    mrml_gitd_edge::BackendError::Private => "http2_backend_private",
+                                    mrml_gitd_edge::BackendError::StaleGeneration => {
                                         "http2_backend_stale_generation"
                                     }
-                                    mrml_http::BackendError::ResourceLimit => {
+                                    mrml_gitd_edge::BackendError::ResourceLimit => {
                                         "http2_backend_resource_limit"
                                     }
-                                    mrml_http::BackendError::Unsupported => {
+                                    mrml_gitd_edge::BackendError::Unsupported => {
                                         "http2_backend_unsupported"
                                     }
-                                    mrml_http::BackendError::Storage => "http2_backend_storage",
+                                    mrml_gitd_edge::BackendError::Storage => "http2_backend_storage",
                                 },
                             }
                         );

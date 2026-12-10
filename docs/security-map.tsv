@@ -3,6 +3,7 @@ basis	2db41a5e8c44deac97654d8b810fc4168431b824
 folder	+	tools/security-map
 folder	+	packages/tools/keygen/src
 folder	+	packages/libraries/crypto/src/hqc256_round4
+folder	+	packages/libraries/gitd-edge/src
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
 path	packages/system/bootloader	Boot trust and recovery
@@ -60,6 +61,7 @@ path	packages/compiler/core	Compiler and build integrity
 path	packages/compiler/driver	Compiler and build integrity
 area	Network and repository inputs	High	Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy
 path	packages/libraries/http	Network and repository inputs
+path	packages/libraries/gitd-edge	Network and repository inputs
 path	packages/libraries/network-lease	Network and repository inputs
 path	packages/services/network	Network and repository inputs
 path	packages/services/gitd	Network and repository inputs

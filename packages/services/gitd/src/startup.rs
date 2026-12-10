@@ -1131,7 +1131,7 @@ mod tests {
     use mrml_git::{
         RepositoryGeneration, RepositoryIdentity, RevocationGeneration, TrustGeneration,
     };
-    use mrml_http::GitdBackend;
+    use mrml_gitd_edge::GitdBackend;
     use mrml_openpgp::SigningKeyV6;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
@@ -1338,16 +1338,16 @@ mod tests {
         assert_eq!(
             repositories
                 .repository_generation(
-                    &mrml_http::RepositoryIdentity::parse("owner/project").unwrap()
+                    &mrml_gitd_edge::RepositoryIdentity::parse("owner/project").unwrap()
                 )
                 .unwrap(),
-            mrml_http::RepositoryGeneration(4)
+            mrml_gitd_edge::RepositoryGeneration(4)
         );
         assert_eq!(
             repositories.repository_generation(
-                &mrml_http::RepositoryIdentity::parse("owner/absent").unwrap()
+                &mrml_gitd_edge::RepositoryIdentity::parse("owner/absent").unwrap()
             ),
-            Err(mrml_http::BackendError::NotFound)
+            Err(mrml_gitd_edge::BackendError::NotFound)
         );
         fs::remove_dir_all(root).unwrap();
     }

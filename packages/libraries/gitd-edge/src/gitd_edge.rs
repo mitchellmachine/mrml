@@ -1,11 +1,11 @@
 use mrml_crypto::Sha256;
+use mrml_http::{Header, RequestHead};
 use mrml_runtime::{Shared, Text, Vector};
 use mrml_zstd::{HttpEncodingProfile, encode_http};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::{
-    AuthenticatedAccess, GitdAuthentication, Header, ReceivePublicationAuthorization,
-    RepositoryAction, RequestHead,
+    AuthenticatedAccess, GitdAuthentication, ReceivePublicationAuthorization, RepositoryAction,
 };
 
 const MAX_IDENTITY: usize = 257;

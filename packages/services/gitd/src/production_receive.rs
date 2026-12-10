@@ -6,9 +6,9 @@ use mrml_git::{
     LinuxDurableTrustPolicyStore, ObjectFormat, ProtectedReceiveAuthority, QuarantineLimits,
     QuarantineTransactionId,
 };
-use mrml_http::{
-    BackendError, BoundedRead, BoundedWrite, SmartGitOperation, SmartGitRequest, SmartGitResponse,
-    WorkBudget,
+use mrml_gitd_edge::{
+    BackendError, BoundedRead, BoundedWrite, SmartGitOperation, SmartGitRequest,
+    SmartGitResponse, WorkBudget,
 };
 use mrml_runtime::DirectoryCapability;
 
@@ -238,7 +238,7 @@ impl ProductionReceiveRepository {
         }
         .map_err(map_core_error)?;
         Ok(SmartGitResponse {
-            generation: mrml_http::RepositoryGeneration(response.repository_generation.0),
+            generation: mrml_gitd_edge::RepositoryGeneration(response.repository_generation.0),
             bytes_read: response.bytes_read,
             bytes_written: response.bytes_written,
             refs_activated: response.refs_activated,

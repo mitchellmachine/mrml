@@ -5,9 +5,6 @@ use mrml_runtime::{Text, Vector};
 use mrml_tls::TlsClientStream;
 
 mod crlset_update;
-mod gitd_auth;
-mod gitd_edge;
-mod gitd_resource;
 mod http2;
 mod http3;
 mod huffman;
@@ -20,9 +17,6 @@ pub use crlset_update::{
     CHROMIUM_COMPONENT_UPDATE_URL, CHROMIUM_CRLSET_COMPONENT_ID,
     CHROMIUM_CRLSET_COMPONENT_SPKI_SHA256, ChromiumCrlSetPackage, ChromiumCrlSetUpdater,
 };
-pub use gitd_auth::*;
-pub use gitd_edge::*;
-pub use gitd_resource::*;
 pub use http2::{
     HTTP2_CLIENT_PREFACE, Http2Client, Http2ClientConnection, Http2ConnectionState, Http2Frame,
     Http2FrameKind, Http2Response, Http2Server, Http2ServerConnection,
@@ -41,6 +35,7 @@ pub use quic_connection::{QuicClientConnection, QuicConnection, QuicServerListen
 pub use quic_endpoint::{
     QuicAdmittedHandshake, QuicConnectionHandle, QuicEndpointDatagram, QuicEndpointMetrics,
     QuicEndpointPacketDisposition, QuicEndpointRoute, QuicInitialAdmission,
+    NoQuicEndpointResources, QuicEndpointResources, QuicEndpointWork,
     QuicPathClassification, QuicServerEndpoint,
 };
 pub use quic_retry::{

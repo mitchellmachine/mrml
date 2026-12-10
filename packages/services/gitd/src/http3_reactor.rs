@@ -1,4 +1,6 @@
-use mrml_http::{QuicError, QuicServerEndpoint};
+use mrml_http::QuicError;
+
+use crate::listener::GitdQuicEndpoint;
 use mrml_runtime::unix_time_seconds;
 
 use crate::{GitdHttp3LifecycleEvent, GitdHttp3WorkerError, GitdHttp3WorkerPool};
@@ -38,7 +40,7 @@ impl GitdHttp3Reactor {
 
     pub fn reconcile(
         &self,
-        endpoint: &mut QuicServerEndpoint,
+        endpoint: &mut GitdQuicEndpoint,
     ) -> Result<usize, GitdHttp3ReactorError> {
         let mut reconciled = 0usize;
         loop {
@@ -62,7 +64,7 @@ impl GitdHttp3Reactor {
     /// and after the blocking endpoint receive.
     pub fn step(
         &self,
-        endpoint: &mut QuicServerEndpoint,
+        endpoint: &mut GitdQuicEndpoint,
     ) -> Result<GitdHttp3ReactorStep, GitdHttp3ReactorError> {
         self.reconcile(endpoint)?;
         let datagram = endpoint
@@ -104,7 +106,7 @@ impl GitdHttp3Reactor {
 
     pub fn shutdown(
         mut self,
-        endpoint: &mut QuicServerEndpoint,
+        endpoint: &mut GitdQuicEndpoint,
     ) -> Result<crate::GitdHttp3WorkerMetrics, GitdHttp3ReactorError> {
         self.begin_drain();
         endpoint.drain_connections();
@@ -137,7 +139,7 @@ fn validate_reactor_limits(
 }
 
 fn apply_lifecycle_event(
-    endpoint: &mut QuicServerEndpoint,
+    endpoint: &mut GitdQuicEndpoint,
     event: GitdHttp3LifecycleEvent,
 ) -> Result<(), GitdHttp3ReactorError> {
     match event {

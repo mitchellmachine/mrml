@@ -71,6 +71,12 @@ package = "org.mrml.tool.git"
 scope = "compile"
 
 [[dependency]]
+alias = "mrml_gitd_edge"
+compile_name = "mrml-gitd-edge"
+package = "org.mrml.library.gitd-edge"
+scope = "compile"
+
+[[dependency]]
 alias = "mrml_http"
 compile_name = "mrml-http"
 package = "org.mrml.library.http"

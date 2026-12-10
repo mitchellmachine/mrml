@@ -63,7 +63,7 @@ pub use identity::{
     GitdIdentityValidationError, ValidatedGitdIdentity, prove_identity_signing_route,
     validate_identity_snapshot,
 };
-pub use listener::{GitdBoundListeners, GitdListenerError, load_quic_retry_key};
+pub use listener::{GitdBoundListeners, GitdListenerError, GitdQuicEndpoint, load_quic_retry_key};
 pub use production_receive::ProductionReceiveRepository;
 pub use startup::{
     AdmittedRepository, ProtectedPolicyInitializationError, RepositoryAdmissionError,
