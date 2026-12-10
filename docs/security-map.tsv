@@ -135,6 +135,7 @@ path	packages/libraries/terminal-style	Local command and utility logic
 path	packages/libraries/math	Local command and utility logic
 path	packages/libraries/error	Local command and utility logic
 area	Test fixtures	Very Low	Standalone development testing, probes, benchmarks and samples outside live authority
+path	packages/tools/mrml/src/tests.rs	Test fixtures
 path	packages/tests	Test fixtures
 path	deploy/compose/tests	Test fixtures
 path	docs/compiler/probes	Test fixtures
