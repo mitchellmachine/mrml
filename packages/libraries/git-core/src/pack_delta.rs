@@ -115,6 +115,14 @@ fn make_delta(
                     return Ok(None);
                 }
                 *work_remaining -= 1;
+                let next = previous[candidate];
+                probes += 1;
+                // Bucket membership narrows the search; only byte equality
+                // establishes the prefix of a copy instruction.
+                if base[candidate..candidate + MIN_MATCH] != target[cursor..cursor + MIN_MATCH] {
+                    candidate = next;
+                    continue;
+                }
                 let maximum = (base.len() - candidate)
                     .min(target.len() - cursor)
                     .min(MAX_COPY)
@@ -131,8 +139,7 @@ fn make_delta(
                     best_offset = candidate;
                     best_length = length;
                 }
-                candidate = previous[candidate];
-                probes += 1;
+                candidate = next;
             }
         }
         if best_length >= MIN_MATCH {
