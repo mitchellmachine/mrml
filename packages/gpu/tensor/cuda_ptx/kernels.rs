@@ -2306,6 +2306,11 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_mix(
     _rope: *const f32,
     phase: u32,
 ) {
+    g20_mix_apply(buf, ctrl, phase);
+}
+
+#[inline(always)]
+unsafe fn g20_mix_apply(buf: *mut f32, ctrl: *mut u32, phase: u32) {
     let i = global_index() as usize;
     // The private graph first uses this pointwise entry to consume the
     // two projections, then uses its original residual mode after down.
@@ -2874,4 +2879,16 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_select_grid(
     if token >= LAYER_B { return; }
     let record = batch.add(token * LAYER_STRIDE);
     g20_router_select_apply(record, record.add(G20_LOGITS).cast());
+}
+
+
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_mix_grid(
+    _w: *const u8, _buf: *mut f32, _ctrl: *mut u32, _plan: *const u64,
+    batch: *mut f32, phase: u32,
+) {
+    let token = _block_idx_y() as usize;
+    if token >= LAYER_B { return; }
+    let record = batch.add(token * LAYER_STRIDE);
+    g20_mix_apply(record, record.add(G20_LOGITS).cast(), phase);
 }

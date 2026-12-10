@@ -121,6 +121,17 @@ conversations, first-token time after a long rebuild fell a median
 byte for byte. Token generation speed was effectively unchanged.
 
 
+For the direct comparison with regular CUDA, see the [replay benchmark](GPT_OSS_REPLAY_BENCH.md).
+
+Pointwise activation and residual work are also scheduled together
+across the independent prompt records. The two stages stay separate
+from the expert projections that produce and consume them. This removes
+720 graph nodes from each sixteen-position batch and 336 from each
+eight-position batch. In six further matched long-chat comparisons
+against 7f6d2287, the median internal first-token saving was 35 ms
+(1.4%). All 60 replies matched byte for byte.
+
+
 See the [engineering screen](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-20b-paired-prefill).
 
 ### Experimental INT8 vocabulary head
