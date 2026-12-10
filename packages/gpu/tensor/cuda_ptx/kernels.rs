@@ -2529,50 +2529,71 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_plan(
     _w: *const u8, _buf: *mut f32, _ctrl: *mut u32, _plan: *const u64,
     batch: *mut u32, count: u32,
 ) {
-    if global_index() != 0 { return; }
+    // The host launches exactly one 32-lane warp. Each lane owns one
+    // expert and retains its matching slots in original token/rank order.
+    let expert = _thread_idx_x();
     let ctl = batch.add(LAYER_CTL);
-    *ctl = 0;
-    *ctl.add(1) = 0;
     if count == 0 || count as usize > LAYER_B {
-        *ctl.add(1) = 1;
+        if expert == 0 {
+            *ctl = 0;
+            *ctl.add(1) = 1;
+        }
         return;
     }
-    let mut jobs = 0;
-    let mut covered = 0;
-    for expert in 0..G20_EXPERTS as u32 {
-        let mut first = u32::MAX;
-        for slot in 0..count * 4 {
-            let id = *batch.add((slot as usize / 4) * LAYER_STRIDE + G20_LOGITS + 3 + slot as usize % 4);
-            if id == expert {
-                covered += 1;
-                if first == u32::MAX { first = slot; }
-                else {
-                    if jobs >= LAYER_GROUPS { *ctl.add(1) = 1; return; }
-                    let group = batch.add(LAYER_LIST + 3 * jobs);
-                    *group = expert;
-                    *group.add(1) = first;
-                    *group.add(2) = slot;
-                    jobs += 1;
-                    first = u32::MAX;
-                }
-            }
-        }
-        if first != u32::MAX {
-            if jobs >= LAYER_GROUPS { *ctl.add(1) = 1; return; }
-            let group = batch.add(LAYER_LIST + 3 * jobs);
-            *group = expert;
-            *group.add(1) = first;
-            *group.add(2) = u32::MAX;
-            jobs += 1;
+    const _: () = assert!(G20_EXPERTS == 32 && LAYER_B * 4 <= 64);
+    let mut matches = 0u64;
+    for slot in 0..count * 4 {
+        let id = *batch.add((slot as usize / 4) * LAYER_STRIDE + G20_LOGITS + 3 + slot as usize % 4);
+        if id == expert {
+            matches |= 1u64 << slot;
         }
     }
-    if covered == count * 4 { *ctl = jobs as u32; }
-    else { *ctl.add(1) = 1; }
+    let covered = matches.count_ones();
+    let pairs = covered.div_ceil(2);
+    // The two packed integer totals fit independently: no carry can
+    // cross the low byte because at most 64 slots are represented.
+    let mut prefix = (covered << 8) | pairs;
+    for distance in [1, 2, 4, 8, 16] {
+        let previous = shfl_index(f32::from_bits(prefix), expert.saturating_sub(distance)).to_bits();
+        if expert >= distance {
+            prefix += previous;
+        }
+    }
+    let total = shfl_index(f32::from_bits(prefix), 31).to_bits();
+    let jobs = total & 255;
+    if total >> 8 != count * 4 || jobs as usize > LAYER_GROUPS {
+        if expert == 0 {
+            *ctl = 0;
+            *ctl.add(1) = 1;
+        }
+        return;
+    }
+    let mut job = (prefix & 255) - pairs;
+    while matches != 0 {
+        let a = matches.trailing_zeros();
+        matches &= matches - 1;
+        let b = if matches == 0 {
+            u32::MAX
+        } else {
+            let slot = matches.trailing_zeros();
+            matches &= matches - 1;
+            slot
+        };
+        let group = batch.add(LAYER_LIST + 3 * job as usize);
+        *group = expert;
+        *group.add(1) = a;
+        *group.add(2) = b;
+        job += 1;
+    }
+    if expert == 0 {
+        *ctl = jobs;
+        *ctl.add(1) = 0;
+    }
 }
 
 
 #[inline(always)]
-unsafe fn g20_layer_dot2(
+unsafe fn g20_layer_dot<const PAIR: bool>(
     weights: *const u8, x: [*const f32; 2], lane: usize,
 ) -> [f32; 2] {
     let mut a = 0.0f32;
@@ -2580,9 +2601,9 @@ unsafe fn g20_layer_dot2(
     for i in 0..G20_DIM / 32 {
         let weight = g20_mx_weight(weights.add(i * 17), lane);
         a += weight * *x[0].add(i * 32 + lane);
-        b += weight * *x[1].add(i * 32 + lane);
+        if PAIR { b += weight * *x[1].add(i * 32 + lane); }
     }
-    [warp_sum(a), warp_sum(b)]
+    [warp_sum(a), if PAIR { warp_sum(b) } else { 0.0 }]
 }
 
 #[inline(always)]
@@ -2619,7 +2640,13 @@ unsafe fn g20_layer_projection2<const DOWN: bool>(
     let offset = expert * G20_DIM + row;
     let weights = g20_offset(w, plan, layer, field).add(offset * G20_MX_ROW);
     let lane = (_thread_idx_x() & 31) as usize;
-    let dots = g20_layer_dot2(weights, x, lane);
+    // Every CTA covers a whole group or a subset of its aligned rows.
+    // A singleton never needs the other accumulation or warp reduction.
+    let dots = if b == u32::MAX {
+        g20_layer_dot::<false>(weights, x, lane)
+    } else {
+        g20_layer_dot::<true>(weights, x, lane)
+    };
     if lane == 0 {
         let bias = *(g20_offset(w, plan, layer, field + 1) as *const f32).add(offset);
         *outs[0] = g20_value(dots[0] + bias, ctrls[0]);

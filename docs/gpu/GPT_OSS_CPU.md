@@ -97,6 +97,20 @@ including turns that did not use the remainder, the median saving was
 token generation showed no material change in these runs.
 
 
+The expert scheduler now assigns each expert to one GPU warp lane when
+building the paired request list. It writes the same expert, token and
+rank ordering as the former single-lane planner. When a request has no
+partner, its projection evaluates just one dot product and preserves the
+original FP32 sum and residual.
+
+On the same RTX 5070 Ti, these two changes reduced rollover first-token
+latency by a median 205 ms (7.2%) in six interleaved
+pairs on the same two conversations. All 60 replies matched byte for
+byte, with no meaningful change in token generation speed. A separate
+timing pass at the paired graph boundary measured less than 5 ms of
+uploads and readbacks per long rebuild; this is not GPU counter data.
+
+
 See the [engineering screen](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-20b-paired-prefill).
 
 ### Experimental INT8 vocabulary head
