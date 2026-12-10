@@ -123,6 +123,7 @@ struct Graph20 {
     prefill: Option<CudaGraphExec>,
     decode: Option<CudaGraphExec>,
     paired: Option<CudaGraphExec>,
+    paired_tail: Option<CudaGraphExec>,
     paired_data: Option<CudaBuffer<f32>>,
     data: CudaBuffer<f32>,
     control: CudaBuffer<u32>,
@@ -397,6 +398,7 @@ impl Projections {
             prefill: None,
             decode: None,
             paired: None,
+            paired_tail: None,
             paired_data: None,
             data: CudaBuffer::alloc_on(0, G20_WORDS)?,
             control: CudaBuffer::alloc_on(0, 7)?,
@@ -412,7 +414,8 @@ impl Projections {
             let mut zeros = Vector::new();
             zeros.resize(BP_WORDS, 0.0f32);
             runner.paired_data = Some(CudaBuffer::from_host_on(0, &zeros)?);
-            runner.paired = Some(runner.capture_paired(self)?);
+            runner.paired = Some(runner.capture_paired(self, G20_PAIRED_WIDTH)?);
+            runner.paired_tail = Some(runner.capture_paired(self, G20_PAIRED_TAIL)?);
         }
         self.graph20 = Some(runner);
         Ok(())
@@ -648,6 +651,7 @@ mod tests {
             prefill: None,
             decode: None,
             paired: None,
+            paired_tail: None,
             paired_data: None,
             data: CudaBuffer::alloc_on(0, DOWN + 4).unwrap(),
             control: CudaBuffer::from_host_on(0, &[0; 7]).unwrap(),
@@ -749,6 +753,7 @@ mod tests {
             prefill: None,
             decode: None,
             paired: None,
+            paired_tail: None,
             paired_data: None,
             data: CudaBuffer::alloc_on(0, UP + 4 * G20_DIM).unwrap(),
             control: CudaBuffer::from_host_on(0, &ctrl).unwrap(),
@@ -844,6 +849,7 @@ mod tests {
             prefill: None,
             decode: None,
             paired: None,
+            paired_tail: None,
             paired_data: None,
             data: CudaBuffer::alloc_on(0, ROUTE + G20_EXPERTS + 4).unwrap(),
             control: CudaBuffer::alloc_on(0, 7).unwrap(),
@@ -906,6 +912,7 @@ mod tests {
             prefill: None,
             decode: None,
             paired: None,
+            paired_tail: None,
             paired_data: None,
             data: CudaBuffer::alloc_on(0, PICK + WORDS + 1).unwrap(),
             control: CudaBuffer::from_host_on(0, &[0; 7]).unwrap(),
@@ -1159,6 +1166,7 @@ mod tests {
 
 
 pub(crate) const G20_PAIRED_WIDTH: usize = 16;
+pub(crate) const G20_PAIRED_TAIL: usize = 8;
 const _: () = assert!(G20_PAIRED_WIDTH.is_multiple_of(2) && G20_LAYERS <= 256);
 // Keep this private arena layout in sync with LAYER_* in the PTX crate.
 // Each token uses the existing FP32 hidden/FFN offsets, followed by control.
@@ -1181,7 +1189,8 @@ const BP_QKV_PAIR: &str = "rust_gpt20_layer_qkv_pair";
 const BP_QKV_RESTORE: &str = "rust_gpt20_layer_qkv_restore";
 
 impl Graph20 {
-    fn capture_paired(&self, owner: &Projections) -> Result<CudaGraphExec> {
+    fn capture_paired(&self, owner: &Projections, width: usize) -> Result<CudaGraphExec> {
+        if !matches!(width, G20_PAIRED_TAIL | G20_PAIRED_WIDTH) { bail!("invalid paired prefill width"); }
         let arena = self.paired_data.as_ref().ok_or_else(|| anyhow!("missing paired prefill arena"))?;
         if arena.len() != BP_WORDS { bail!("bad paired prefill scratch layout"); }
         let ptr = arena.as_ptr().cast_mut();
@@ -1192,7 +1201,7 @@ impl Graph20 {
             let mut data = match token {
                 None => self.data.as_ptr().cast_mut(),
                 Some(t) => {
-                    if t >= G20_PAIRED_WIDTH || ![BP_MIX, G20_SYMBOLS[0], G20_ROUTER_SCORES, G20_ROUTER_SELECT].contains(&sym) {
+                    if t >= width || ![BP_MIX, G20_SYMBOLS[0], G20_ROUTER_SCORES, G20_ROUTER_SELECT].contains(&sym) {
                         bail!("invalid per-token paired prefill stage");
                     }
                     ptr.wrapping_add(t * BP_STRIDE)
@@ -1221,40 +1230,40 @@ impl Graph20 {
             for layer in 0..G20_LAYERS as u32 {
                 // Prepare independent projections first, but publish and
                 // consume each token's KV only in its original causal order.
-                call(BP_QKV_SEED, (G20_PAIRED_WIDTH * G20_DIM).div_ceil(128), 128, 0, None)?;
-                for token in 0..G20_PAIRED_WIDTH {
+                call(BP_QKV_SEED, (width * G20_DIM).div_ceil(128), 128, width as u32, None)?;
+                for token in 0..width {
                     call(G20_SYMBOLS[0], G20_NORM_BLOCKS, 128, layer, Some(token))?;
                 }
-                for token in (0..G20_PAIRED_WIDTH).step_by(2) {
+                for token in (0..width).step_by(2) {
                     call(BP_QKV_PAIR, (G20_Q + 2 * G20_KV).div_ceil(8), 128,
                         ((token as u32) << 8) | layer, None)?;
                 }
-                for token in 0..G20_PAIRED_WIDTH {
+                for token in 0..width {
                     call(BP_QKV_RESTORE, (G20_Q + 2 * G20_KV).div_ceil(128), 128,
-                        token as u32, None)?;
+                        ((width as u32) << 8) | token as u32, None)?;
                     self.stage(owner, G20_SYMBOLS[2], ((G20_Q + G20_KV)/2).div_ceil(128), 0, layer)?;
                     self.stage(owner, G20_SYMBOLS[3], 64, (G20_CONTEXT * 4) as u32, layer)?;
                     call(BP_SAVE_ATTENTION, G20_Q.div_ceil(128), 128, token as u32, None)?;
                 }
                 // Attention already consumed the chronological KV stream.
                 // Output, the residual and routing now touch only their own records.
-                for token in (0..G20_PAIRED_WIDTH).step_by(2) {
+                for token in (0..width).step_by(2) {
                     call(BP_OUTPUT_PAIR, G20_DIM.div_ceil(8), 128,
                         ((token as u32) << 8) | layer, None)?;
                 }
-                for token in 0..G20_PAIRED_WIDTH {
+                for token in 0..width {
                     call(G20_SYMBOLS[0], G20_NORM_BLOCKS, 128, layer + G20_LAYERS as u32, Some(token))?;
                     call(G20_ROUTER_SCORES, G20_EXPERTS.div_ceil(4), 128, layer, Some(token))?;
                     call(G20_ROUTER_SELECT, 1, 128, layer, Some(token))?;
                 }
-                call(BP_PLAN, 1, 32, G20_PAIRED_WIDTH as u32, None)?;
+                call(BP_PLAN, 1, 32, width as u32, None)?;
                 call(BP_GATE, 2 * BP_MAX_GROUPS * (G20_DIM / 4), 128, layer, None)?;
-                for t in 0..G20_PAIRED_WIDTH { call(BP_MIX, ACT_GRID, 128, layer + G20_LAYERS as u32, Some(t))?; }
+                for t in 0..width { call(BP_MIX, ACT_GRID, 128, layer + G20_LAYERS as u32, Some(t))?; }
                 call(BP_DOWN, BP_MAX_GROUPS * (G20_DIM / 4), 128, layer, None)?;
-                for t in 0..G20_PAIRED_WIDTH { call(BP_MIX, MIX_GRID, 128, layer, Some(t))?; }
-                call(BP_ADVANCE, (G20_PAIRED_WIDTH * G20_DIM).div_ceil(128), 128, layer, None)?;
+                for t in 0..width { call(BP_MIX, MIX_GRID, 128, layer, Some(t))?; }
+                call(BP_ADVANCE, (width * G20_DIM).div_ceil(128), 128, width as u32, None)?;
             }
-            call(BP_REPORT, 1, 32, 0, None)?;
+            call(BP_REPORT, 1, 32, width as u32, None)?;
             Ok(())
         })
     }
@@ -1265,9 +1274,10 @@ impl Projections {
         self.graph20.as_ref().is_some_and(|p| p.paired.is_some())
     }
 
-    pub(crate) fn run_paired_prefill(&mut self, position: usize, embeddings: &[f32]) -> Result<()> {
-        if self.lost || position > G20_CONTEXT - G20_PAIRED_WIDTH
-            || embeddings.len() != G20_PAIRED_WIDTH * G20_DIM
+    pub(crate) fn run_paired_prefill(&mut self, position: usize, width: usize, embeddings: &[f32]) -> Result<()> {
+        if self.lost || !matches!(width, G20_PAIRED_TAIL | G20_PAIRED_WIDTH)
+            || position > G20_CONTEXT - width
+            || embeddings.len() != width * G20_DIM
             || embeddings.iter().any(|v| !v.is_finite()) {
             bail!("invalid paired GPT-OSS prefill input");
         }
@@ -1276,7 +1286,8 @@ impl Projections {
         buffer.copy_from_host_at(BP_HIDDEN, embeddings)?;
         // Each replay resets the accumulated failure flag before writing KV.
         buffer.copy_from_host_at(BP_REQUEST, &[f32::from_bits(position as u32), 0.0])?;
-        let exec = runner.paired.as_ref().ok_or_else(|| anyhow!("missing paired graph"))?;
+        let graph = if width == G20_PAIRED_WIDTH { &runner.paired } else { &runner.paired_tail };
+        let exec = graph.as_ref().ok_or_else(|| anyhow!("missing paired graph"))?;
         let launched = self.device.launch_graph(exec);
         if let Err(e) = self.device.sync() {
             self.lost = true;
@@ -1285,7 +1296,7 @@ impl Projections {
         launched?;
         let mut reply = [0u32; 2];
         runner.control.copy_prefix_to_host(&mut reply)?;
-        if reply[0] as usize != position + G20_PAIRED_WIDTH || reply[1] != 0 {
+        if reply[0] as usize != position + width || reply[1] != 0 {
             bail!("paired GPT-OSS graph returned an invalid position or numerical status");
         }
         Ok(())

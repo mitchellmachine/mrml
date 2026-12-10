@@ -2497,6 +2497,7 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_pick(
 // 16-position layer tile: one original attention scratch/KV
 // arena, disjoint per-position expert scratch and a bounded same-expert plan.
 const LAYER_B: usize = 16;
+const LAYER_TAIL: usize = 8;
 const LAYER_STRIDE: usize = G20_LOGITS + 7;
 const LAYER_HIDDEN: usize = LAYER_B * LAYER_STRIDE;
 const LAYER_CTL: usize = LAYER_HIDDEN + LAYER_B * G20_DIM;
@@ -2646,10 +2647,11 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_down2(
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn rust_gpt20_batch_advance(
     _w: *const u8, _buf: *mut f32, _ctrl: *mut u32, _plan: *const u64,
-    batch: *mut f32, _layer: u32,
+    batch: *mut f32, width: u32,
 ) {
     let i = global_index() as usize;
-    if i >= LAYER_B * G20_DIM { return; }
+    let width = width as usize;
+    if !matches!(width, LAYER_TAIL | LAYER_B) || i >= width * G20_DIM { return; }
     let token = i / G20_DIM;
     let slot = i % G20_DIM;
     let from = batch.add(token * LAYER_STRIDE);
@@ -2667,10 +2669,14 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_batch_advance(
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn rust_gpt20_batch_report(
     _w: *const u8, _buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
-    batch: *mut f32, _layer: u32,
+    batch: *mut f32, width: u32,
 ) {
     if global_index() != 0 { return; }
-    *ctrl = *batch.add(LAYER_REQUEST).cast::<u32>() + LAYER_B as u32;
+    if !matches!(width as usize, LAYER_TAIL | LAYER_B) {
+        *ctrl.add(1) = 1;
+        return;
+    }
+    *ctrl = *batch.add(LAYER_REQUEST).cast::<u32>() + width;
     *ctrl.add(1) = *batch.add(LAYER_FAILURE).cast::<u32>();
 }
 
@@ -2726,10 +2732,11 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_pair(
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_seed(
     _w: *const u8, _buf: *mut f32, _ctrl: *mut u32, _plan: *const u64,
-    batch: *mut f32, _arg: u32,
+    batch: *mut f32, width: u32,
 ) {
     let i = global_index() as usize;
-    if i >= LAYER_B * G20_DIM { return; }
+    let width = width as usize;
+    if !matches!(width, LAYER_TAIL | LAYER_B) || i >= width * G20_DIM { return; }
     let token = i / G20_DIM;
     let column = i % G20_DIM;
     let rec = batch.add(token * LAYER_STRIDE);
@@ -2742,12 +2749,16 @@ pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_seed(
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn rust_gpt20_layer_qkv_restore(
     _w: *const u8, buf: *mut f32, ctrl: *mut u32, _plan: *const u64,
-    batch: *mut f32, token: u32,
+    batch: *mut f32, arg: u32,
 ) {
     let i = global_index() as usize;
-    let token = token as usize;
+    let token = (arg & 255) as usize;
+    let width = (arg >> 8) as usize;
     let start = *batch.add(LAYER_REQUEST).cast::<u32>() as usize;
-    if token >= LAYER_B || start > G20_CTX - LAYER_B { return; }
+    if !matches!(width, LAYER_TAIL | LAYER_B) || token >= width
+        || start > G20_CTX - width {
+        return;
+    }
     let rec = batch.add(token * LAYER_STRIDE);
     if i < G20_Q + 2 * G20_KV {
         let slot = G20_QKV + i;

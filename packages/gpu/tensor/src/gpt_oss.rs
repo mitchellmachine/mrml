@@ -1077,30 +1077,34 @@ impl GptOssEngine {
         }
         #[cfg(feature = "cuda")]
         if self.projections.as_ref().is_some_and(|p| p.has_graph20()) {
-            use crate::cuda::gpt_oss::G20_PAIRED_WIDTH as WIDTH;
-            // Leave at least the final token for the existing vocabulary graph.
+            use crate::cuda::gpt_oss::{G20_PAIRED_TAIL as TAIL, G20_PAIRED_WIDTH as WIDTH};
+            // Always leave the final token for the ordinary vocabulary graph.
             let mut paired_prefix = 0;
-            if input.len() > WIDTH
+            let prompt = &input[..input.len() - 1];
+            if prompt.len() >= TAIL
                 && self.projections.as_ref().is_some_and(|p| p.has_paired_prefill())
             {
-                let mut embeddings = Vector::with_capacity(WIDTH * DIM)
+                let mut embeddings = Vector::with_capacity(WIDTH.min(prompt.len()) * DIM)
                     .map_err(|_| anyhow!("GPT-OSS paired embedding allocation failed"))?;
-                for chunk in input[..input.len() - 1].chunks_exact(WIDTH) {
-                    if self.broken || chunk.iter().any(|&id| id as usize >= VOCAB) {
-                        bail!("GPT-OSS paired graph token refused");
+                for width in [WIDTH, TAIL] {
+                    while prompt.len() - paired_prefix >= width {
+                        let chunk = &prompt[paired_prefix..paired_prefix + width];
+                        if self.broken || chunk.iter().any(|&id| id as usize >= VOCAB) {
+                            bail!("GPT-OSS paired graph token refused");
+                        }
+                        embeddings.clear();
+                        for &id in chunk {
+                            embeddings.extend(self.embedding(id)?);
+                        }
+                        self.broken = true;
+                        self.projections
+                            .as_mut()
+                            .expect("CUDA graph installed")
+                            .run_paired_prefill(self.position, width, &embeddings)?;
+                        self.position += width;
+                        self.broken = false;
+                        paired_prefix += width;
                     }
-                    embeddings.clear();
-                    for &id in chunk {
-                        embeddings.extend(self.embedding(id)?);
-                    }
-                    self.broken = true;
-                    self.projections
-                        .as_mut()
-                        .expect("CUDA graph installed")
-                        .run_paired_prefill(self.position, &embeddings)?;
-                    self.position += WIDTH;
-                    self.broken = false;
-                    paired_prefix += WIDTH;
                 }
             }
             for (i, &id) in input.iter().enumerate().skip(paired_prefix) {
@@ -1557,11 +1561,16 @@ mod chat_tests {
             );
             let inputs: Vector<u32> = (0..1024).map(|n| (n * 211 + 137) % 8192).collect();
             let mut results = Vector::new();
+            let reset_check = &inputs[..15];
+            let mut expected_after_reset = None;
             // Leave one final token for ordinary vocabulary selection even
             // when the input length is an exact multiple of the batch width.
-            for length in [15, 16, 17, 31, 32, 33] {
+            for length in [7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33] {
                 engine.retain_system_prefix(0);
                 let mut next = engine.next_from(&inputs[..length]).unwrap();
+                if length == reset_check.len() {
+                    expected_after_reset = Some(next);
+                }
                 results.push(next);
                 for _ in 0..4 {
                     next = engine.next_from(&[next]).unwrap();
@@ -1571,7 +1580,7 @@ mod chat_tests {
             }
             engine.retain_system_prefix(0);
             let mut previous = 0;
-            for endpoint in [121, 138, 1007, 1024] {
+            for endpoint in [121, 138, 1009, 1024] {
                 results.push(engine.next_from(&inputs[previous..endpoint]).unwrap());
                 assert_eq!(engine.position, endpoint);
                 previous = endpoint;
@@ -1579,7 +1588,7 @@ mod chat_tests {
             assert!(engine.next_from(&[1]).is_err());
             assert_eq!(engine.position, 1024);
             engine.retain_system_prefix(0);
-            assert_eq!(engine.next_from(&inputs[..15]).unwrap(), results[0]);
+            assert_eq!(Some(engine.next_from(reset_check).unwrap()), expected_after_reset);
             results
         }
 

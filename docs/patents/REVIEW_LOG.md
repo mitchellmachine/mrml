@@ -44,6 +44,15 @@
   This is a technical screen, not patent clearance.
 
 
+### 2026-12-10 follow-up: shorter prompt remainder
+
+- **Result:** **NOT_TRIGGERED** for adding an eight-position remainder
+  that uses the same weight reads, causal order, per-token math and
+  allocated arena as the sixteen-position graph. No new routing,
+  cross-session batching, quantization, or device interface.
+  This is a technical screen, not patent clearance.
+
+
 ## 2026-12-09 - Hosted GPT-OSS 20B normalization tiles
 
 - **Result:** **NOT_TRIGGERED** for conventional output tiling of the
