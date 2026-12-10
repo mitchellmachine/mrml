@@ -7,6 +7,7 @@ folder	+	packages/libraries/git-core/src
 folder	+	packages/libraries/git-core/src/deflate
 folder	-	packages/tools/git/src/deflate
 folder	+	packages/libraries/gitd-edge/src
+folder	+	packages/libraries/zstd-core/src
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
 path	packages/system/bootloader	Boot trust and recovery
@@ -98,6 +99,7 @@ area	Package and data parsing	Medium	Structured untrusted data parsed within the
 path	packages/libraries/package-format	Package and data parsing
 path	packages/libraries/json	Package and data parsing
 path	packages/libraries/zstd	Package and data parsing
+path	packages/libraries/zstd-core	Package and data parsing
 path	packages/libraries/zim	Package and data parsing
 path	packages/libraries/wikipedia	Package and data parsing
 path	packages/libraries/av1	Package and data parsing

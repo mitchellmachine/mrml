@@ -45,9 +45,9 @@ package = "org.mrml.library.runtime"
 scope = "compile"
 
 [[dependency]]
-alias = "mrml_zstd"
-compile_name = "mrml-zstd"
-package = "org.mrml.zstd"
+alias = "mrml_zstd_core"
+compile_name = "mrml-zstd-core"
+package = "org.mrml.library.zstd-core"
 scope = "compile"
 
 [[host_test]]
