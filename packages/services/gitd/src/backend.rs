@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use mrml_http::{
+use mrml_gitd_edge::{
     BackendError, BlobPage, BoundedRead, BoundedWrite, CommitPage, GitdBackend, ObjectId,
     QueryLimits, RepositoryGeneration, RepositoryIdentity, RepositoryPath, RepositorySummary,
     RevocationGeneration, SmartGitRequest, SmartGitResponse, TreePage, TrustGeneration,
@@ -312,7 +312,7 @@ impl GitdBackend for SharedGitdRepositorySet {
             .1
             .lock()
             .map_err(|_| BackendError::Storage)?;
-        if request.operation == mrml_http::SmartGitOperation::ReceivePack {
+        if request.operation == mrml_gitd_edge::SmartGitOperation::ReceivePack {
             let receive = self.repositories[index]
                 .2
                 .as_ref()
@@ -455,7 +455,7 @@ impl GitdBackend for GitdRepositorySet {
             .repositories
             .binary_search_by(|(identity, _, _, _, _)| identity.cmp(&repository))
             .map_err(|_| BackendError::NotFound)?;
-        if request.operation == mrml_http::SmartGitOperation::ReceivePack {
+        if request.operation == mrml_gitd_edge::SmartGitOperation::ReceivePack {
             let (_, adapter, receive, authority, _) = &mut self.repositories[index];
             let receive = receive.as_ref().ok_or(BackendError::Unsupported)?;
             if receive.requires_authority() {

@@ -1,10 +1,8 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mrml_http::{
-    BackendError, BoundedRead, BoundedWrite, GitdBackend, GitdHttp3Server, Http2ServerConnection,
-    RequestHead,
-};
+use mrml_http::{Http2ServerConnection, RequestHead};
+use mrml_gitd_edge::{BackendError, BoundedRead, BoundedWrite, GitdBackend, GitdHttp3Server};
 
 const HTTP2_INTERNAL_ERROR: u32 = 2;
 const HTTP2_RESPONSE_COALESCE_BYTES: usize = 16 * 1024;

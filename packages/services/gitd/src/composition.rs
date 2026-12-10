@@ -1,6 +1,7 @@
 use mrml_git::{ProtectedReceiveAuthority, RepositoryIdentity};
-use mrml_http::{
-    BackendError, GitdAuthentication, GitdHttp3Server, GitdOperationLimits, GitdOperationalHealth,
+use mrml_gitd_edge::{
+    BackendError, GitdAuthentication, GitdHttp3Server, GitdOperationLimits,
+    GitdOperationalHealth,
 };
 use mrml_runtime::Shared;
 
@@ -166,9 +167,9 @@ fn verify_protected_live_generations<A: ProtectedReceiveAuthority>(
 
 #[cfg(test)]
 pub(crate) fn empty_private_listener_test_service() -> GitdComposedService {
-    use mrml_http::{
-        RepositoryAccessPolicy, RepositoryIdentity as HttpRepositoryIdentity, RepositoryProfile,
-        TokenAuthority,
+    use mrml_gitd_edge::{
+        RepositoryAccessPolicy, RepositoryIdentity as HttpRepositoryIdentity,
+        RepositoryProfile, TokenAuthority,
     };
     let backend = GitdRepositorySet::new().into_shared().unwrap();
     let authentication = Shared::new(

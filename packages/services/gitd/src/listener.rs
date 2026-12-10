@@ -4,10 +4,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use mrml_http::{
-    GitdResourceController, QuicAdmissionController, QuicError, QuicRetryKey,
-    QuicRetryTokenManager, QuicServerEndpoint,
+    QuicAdmissionController, QuicError, QuicRetryKey, QuicRetryTokenManager,
+    QuicServerEndpoint,
 };
+use mrml_gitd_edge::{GitdResourceController};
 use mrml_runtime::TcpListener;
+
+pub type GitdQuicEndpoint = QuicServerEndpoint<GitdResourceController>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitdListenerError {
@@ -20,7 +23,7 @@ pub enum GitdListenerError {
 
 pub struct GitdBoundListeners {
     tcp: TcpListener,
-    quic: QuicServerEndpoint,
+    quic: GitdQuicEndpoint,
     port: u16,
 }
 
@@ -41,7 +44,7 @@ impl GitdBoundListeners {
             .min(65_536);
         let tcp = TcpListener::bind(ip, requested_port).map_err(|_| GitdListenerError::Tcp)?;
         let port = tcp.local_port().map_err(|_| GitdListenerError::Port)?;
-        let quic = QuicServerEndpoint::bind(ip, port, maximum_connections, maximum_retired_ids)
+        let quic = GitdQuicEndpoint::bind_for_resource_controller(ip, port, maximum_connections, maximum_retired_ids)
             .map_err(map_quic)?;
         Ok(Self { tcp, quic, port })
     }
@@ -54,15 +57,15 @@ impl GitdBoundListeners {
         &self.tcp
     }
 
-    pub const fn quic(&self) -> &QuicServerEndpoint {
+    pub const fn quic(&self) -> &GitdQuicEndpoint {
         &self.quic
     }
 
-    pub fn quic_mut(&mut self) -> &mut QuicServerEndpoint {
+    pub fn quic_mut(&mut self) -> &mut GitdQuicEndpoint {
         &mut self.quic
     }
 
-    pub fn into_parts(self) -> (TcpListener, QuicServerEndpoint) {
+    pub fn into_parts(self) -> (TcpListener, GitdQuicEndpoint) {
         (self.tcp, self.quic)
     }
 

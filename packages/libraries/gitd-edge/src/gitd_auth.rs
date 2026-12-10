@@ -3,7 +3,9 @@ use core::fmt;
 use mrml_crypto::{Sha256, hmac_sha256};
 use mrml_runtime::{Shared, SpinMutex, Text, Vector};
 
-use crate::{Header, RepositoryIdentity};
+use mrml_http::Header;
+
+use crate::RepositoryIdentity;
 
 const TOKEN_BYTES: usize = 32;
 const TOKEN_TEXT_BYTES: usize = TOKEN_BYTES * 2;

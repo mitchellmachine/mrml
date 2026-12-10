@@ -1,4 +1,4 @@
-use mrml_http::{
+use mrml_gitd_edge::{
     BackendError, BlobPage, BoundedRead, BoundedWrite, CommitPage, GitdBackend, ObjectId,
     QueryLimits, RepositoryGeneration, RepositoryIdentity, RepositoryPath, RepositorySummary,
     RevocationGeneration, SmartGitOperation, SmartGitRequest, SmartGitResponse, TreePage,

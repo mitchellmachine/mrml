@@ -1,3 +1,4 @@
+use mrml_http::{QuicEndpointResources, QuicEndpointWork};
 use mrml_runtime::Vector;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -284,5 +285,22 @@ mod tests {
         fill(GitdWorkClass::Zstd, 4);
         fill(GitdWorkClass::GitRead, 64);
         fill(GitdWorkClass::GitPush, 16);
+    }
+}
+
+impl QuicEndpointResources for GitdResourceController {
+    fn admit(&mut self, peer_ip: [u8; 4], work: QuicEndpointWork, tick: u64) -> bool {
+        self.admit(SourceIdentity::ipv4(peer_ip), gitd_quic_work(work), tick)
+    }
+
+    fn complete(&mut self, work: QuicEndpointWork) {
+        self.complete(gitd_quic_work(work));
+    }
+}
+
+const fn gitd_quic_work(work: QuicEndpointWork) -> GitdWorkClass {
+    match work {
+        QuicEndpointWork::Handshake => GitdWorkClass::Handshake,
+        QuicEndpointWork::OpenConnection => GitdWorkClass::OpenConnection,
     }
 }

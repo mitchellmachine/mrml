@@ -1,10 +1,8 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mrml_http::{
-    BackendError, BoundedRead, BoundedWrite, GitdBackend, GitdHttp3Server, Http3ServerConnection,
-    RequestHead,
-};
+use mrml_http::{Http3ServerConnection, RequestHead};
+use mrml_gitd_edge::{BackendError, BoundedRead, BoundedWrite, GitdBackend, GitdHttp3Server};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GitdHttp3StreamError {

@@ -11,9 +11,7 @@ use crate::quic_connection::QuicRoutedDatagram;
 use crate::quic_retry::{
     QuicAdmissionController, QuicAdmissionDecision, QuicRetryPurpose, QuicRetryTokenManager,
 };
-use crate::{
-    GitdResourceController, GitdWorkClass, QuicError, QuicVersion, RetryPacket, SourceIdentity,
-};
+use crate::{QuicError, QuicVersion, RetryPacket};
 
 const MAX_DATAGRAM: usize = 65_527;
 const MAX_CONNECTION_ID: usize = 20;
@@ -112,12 +110,39 @@ struct RetiredConnectionId {
     expires_at: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuicEndpointWork {
+    Handshake,
+    OpenConnection,
+}
+
+/// Optional application-owned limits on the two endpoint work lifetimes.
+/// Admission and completion are paired by the endpoint; the policy never
+/// replaces QUIC address validation or authenticates a peer.
+pub trait QuicEndpointResources {
+    fn admit(&mut self, peer_ip: [u8; 4], work: QuicEndpointWork, tick: u64) -> bool;
+    fn complete(&mut self, work: QuicEndpointWork);
+}
+
+/// The default endpoint has no application resource controller installed.
+pub enum NoQuicEndpointResources {}
+
+impl QuicEndpointResources for NoQuicEndpointResources {
+    fn admit(&mut self, _: [u8; 4], _: QuicEndpointWork, _: u64) -> bool {
+        match *self {}
+    }
+
+    fn complete(&mut self, _: QuicEndpointWork) {
+        match *self {}
+    }
+}
+
 /// Persistent UDP owner and bounded pre-decryption DCID router.
 ///
 /// This layer deliberately does not interpret an unauthenticated source-address
 /// change as migration. It labels it as a candidate for the connection's
 /// existing authenticated PATH_CHALLENGE/PATH_RESPONSE state machine.
-pub struct QuicServerEndpoint {
+pub struct QuicServerEndpoint<R = NoQuicEndpointResources> {
     socket: Option<Shared<UdpSocket>>,
     connections: Vector<EndpointConnection>,
     connection_ids: Vector<ConnectionIdEntry>,
@@ -126,7 +151,7 @@ pub struct QuicServerEndpoint {
     maximum_retired_ids: usize,
     admission: Option<QuicAdmissionController>,
     retry_tokens: Option<QuicRetryTokenManager>,
-    resources: Option<GitdResourceController>,
+    resources: Option<R>,
     resource_handshake_permits: Vector<u64>,
     metrics: QuicEndpointMetrics,
     next_connection_handle: u64,
@@ -139,11 +164,30 @@ impl QuicServerEndpoint {
         maximum_connections: usize,
         maximum_retired_ids: usize,
     ) -> Result<Self, QuicError> {
-        let socket = UdpSocket::bind(ip, port).map_err(|_| QuicError::SocketBind)?;
-        Self::from_socket(socket, maximum_connections, maximum_retired_ids)
+        Self::bind_for_resource_controller(ip, port, maximum_connections, maximum_retired_ids)
     }
 
     pub fn from_socket(
+        socket: UdpSocket,
+        maximum_connections: usize,
+        maximum_retired_ids: usize,
+    ) -> Result<Self, QuicError> {
+        Self::from_socket_for_resource_controller(socket, maximum_connections, maximum_retired_ids)
+    }
+}
+
+impl<R: QuicEndpointResources> QuicServerEndpoint<R> {
+    pub fn bind_for_resource_controller(
+        ip: [u8; 4],
+        port: u16,
+        maximum_connections: usize,
+        maximum_retired_ids: usize,
+    ) -> Result<Self, QuicError> {
+        let socket = UdpSocket::bind(ip, port).map_err(|_| QuicError::SocketBind)?;
+        Self::from_socket_for_resource_controller(socket, maximum_connections, maximum_retired_ids)
+    }
+
+    pub fn from_socket_for_resource_controller(
         socket: UdpSocket,
         maximum_connections: usize,
         maximum_retired_ids: usize,
@@ -180,7 +224,7 @@ impl QuicServerEndpoint {
         self.retry_tokens = Some(retry_tokens);
     }
 
-    pub fn configure_resource_controller(&mut self, resources: GitdResourceController) {
+    pub fn configure_resource_controller(&mut self, resources: R) {
         self.resources = Some(resources);
     }
 
@@ -216,15 +260,15 @@ impl QuicServerEndpoint {
             QuicAdmissionDecision::Admit { permit } => {
                 if let Some(resources) = &mut self.resources {
                     if !resources.admit(
-                        SourceIdentity::ipv4(peer.ip),
-                        GitdWorkClass::Handshake,
+                        peer.ip,
+                        QuicEndpointWork::Handshake,
                         now,
                     ) {
                         let _ = admission.release(permit);
                         return QuicInitialAdmission::Reject;
                     }
                     if self.resource_handshake_permits.try_push(permit).is_err() {
-                        resources.complete(GitdWorkClass::Handshake);
+                        resources.complete(QuicEndpointWork::Handshake);
                         let _ = admission.release(permit);
                         return QuicInitialAdmission::Reject;
                     }
@@ -238,7 +282,7 @@ impl QuicServerEndpoint {
                             .position(|candidate| *candidate == permit)
                         {
                             self.resource_handshake_permits.remove(index);
-                            resources.complete(GitdWorkClass::Handshake);
+                            resources.complete(QuicEndpointWork::Handshake);
                         }
                     }
                     return QuicInitialAdmission::Reject;
@@ -278,7 +322,7 @@ impl QuicServerEndpoint {
             .release(permit)?;
         if let (Some(resources), Some(index)) = (&mut self.resources, resource_index) {
             self.resource_handshake_permits.remove(index);
-            resources.complete(GitdWorkClass::Handshake);
+            resources.complete(QuicEndpointWork::Handshake);
         }
         Ok(())
     }
@@ -404,7 +448,7 @@ impl QuicServerEndpoint {
                 index += 1;
             } else {
                 self.resource_handshake_permits.remove(index);
-                resources.complete(GitdWorkClass::Handshake);
+                resources.complete(QuicEndpointWork::Handshake);
             }
         }
     }
@@ -450,8 +494,8 @@ impl QuicServerEndpoint {
         }
         if let Some(resources) = &mut self.resources {
             if !resources.admit(
-                SourceIdentity::ipv4(self.connections[index].validated_peer.ip),
-                GitdWorkClass::OpenConnection,
+                self.connections[index].validated_peer.ip,
+                QuicEndpointWork::OpenConnection,
                 now,
             ) {
                 return Err(QuicError::FlowControl);
@@ -601,7 +645,7 @@ impl QuicServerEndpoint {
         if self.connections[index].resource_connection_admitted
             && let Some(resources) = &mut self.resources
         {
-            resources.complete(GitdWorkClass::OpenConnection);
+            resources.complete(QuicEndpointWork::OpenConnection);
         }
         self.connections.remove(index);
         let mut id_index = 0;
@@ -909,7 +953,33 @@ mod tests {
         }
     }
 
-    fn endpoint(maximum_connections: usize, maximum_retired_ids: usize) -> QuicServerEndpoint {
+    #[derive(Default)]
+    struct TestResources {
+        active: [u32; 2],
+        refuse_open: bool,
+    }
+
+    impl TestResources {
+        fn active_count(&self, work: QuicEndpointWork) -> u32 {
+            self.active[work as usize]
+        }
+    }
+
+    impl QuicEndpointResources for TestResources {
+        fn admit(&mut self, _: [u8; 4], work: QuicEndpointWork, _: u64) -> bool {
+            if self.refuse_open && work == QuicEndpointWork::OpenConnection {
+                return false;
+            }
+            self.active[work as usize] += 1;
+            true
+        }
+
+        fn complete(&mut self, work: QuicEndpointWork) {
+            self.active[work as usize] -= 1;
+        }
+    }
+
+    fn endpoint(maximum_connections: usize, maximum_retired_ids: usize) -> QuicServerEndpoint<TestResources> {
         QuicServerEndpoint {
             socket: None,
             connections: Vector::new(),
@@ -1015,7 +1085,7 @@ mod tests {
             ip: [127, 0, 0, 1],
             port: client.local_port().unwrap(),
         };
-        let mut endpoint = QuicServerEndpoint::from_socket(server, 2, 4).unwrap();
+        let mut endpoint = QuicServerEndpoint::<TestResources>::from_socket_for_resource_controller(server, 2, 4).unwrap();
         endpoint.configure_public_admission(
             QuicAdmissionController::new(2, 2, 4096, 30, 0).unwrap(),
             QuicRetryTokenManager::new(
@@ -1027,7 +1097,7 @@ mod tests {
             )
             .unwrap(),
         );
-        endpoint.configure_resource_controller(GitdResourceController::new(2).unwrap());
+        endpoint.configure_resource_controller(TestResources::default());
 
         let original_id = [1, 2, 3, 4];
         let initial = initial_datagram(&original_id);
@@ -1143,7 +1213,7 @@ mod tests {
             )
             .unwrap(),
         );
-        endpoint.configure_resource_controller(GitdResourceController::new(2).unwrap());
+        endpoint.configure_resource_controller(TestResources::default());
         let initial = InitialPacket {
             destination_id: [1, 2, 3, 4].into(),
             source_id: [5, 6, 7, 8].into(),
@@ -1190,7 +1260,7 @@ mod tests {
                 .resources
                 .as_ref()
                 .unwrap()
-                .active_count(GitdWorkClass::Handshake),
+                .active_count(QuicEndpointWork::Handshake),
             1
         );
         assert_eq!(
@@ -1203,7 +1273,7 @@ mod tests {
                 .resources
                 .as_ref()
                 .unwrap()
-                .active_count(GitdWorkClass::Handshake),
+                .active_count(QuicEndpointWork::Handshake),
             0
         );
         let token = endpoint
@@ -1233,16 +1303,34 @@ mod tests {
                 .resources
                 .as_ref()
                 .unwrap()
-                .active_count(GitdWorkClass::Handshake),
+                .active_count(QuicEndpointWork::Handshake),
             0
         );
         assert!(endpoint.resource_handshake_permits.is_empty());
     }
 
     #[test]
+    fn supplied_resources_can_refuse_connection_establishment() {
+        let mut endpoint = endpoint(1, 4);
+        endpoint.configure_resource_controller(TestResources {
+            refuse_open: true,
+            ..TestResources::default()
+        });
+        let connection = QuicConnectionHandle(1);
+        endpoint.register_handshake(&[1, 2, 3, 4], connection, peer(443)).unwrap();
+        assert_eq!(endpoint.mark_established_at(connection, 1), Err(QuicError::FlowControl));
+        assert_eq!(endpoint.connections[0].phase, EndpointConnectionPhase::Handshake);
+        assert_eq!(
+            endpoint.resources.as_ref().unwrap().active_count(QuicEndpointWork::OpenConnection),
+            0,
+        );
+        endpoint.remove_connection(connection).unwrap();
+    }
+
+    #[test]
     fn endpoint_owns_bounded_connection_lifecycle_and_packet_spaces() {
         let mut endpoint = endpoint(1, 8);
-        endpoint.configure_resource_controller(GitdResourceController::new(2).unwrap());
+        endpoint.configure_resource_controller(TestResources::default());
         let connection = QuicConnectionHandle(7);
         endpoint
             .register_handshake(&[1, 2, 3, 4], connection, peer(443))
@@ -1279,7 +1367,7 @@ mod tests {
                 .resources
                 .as_ref()
                 .unwrap()
-                .active_count(GitdWorkClass::OpenConnection),
+                .active_count(QuicEndpointWork::OpenConnection),
             1
         );
         endpoint
@@ -1299,7 +1387,7 @@ mod tests {
                 .resources
                 .as_ref()
                 .unwrap()
-                .active_count(GitdWorkClass::OpenConnection),
+                .active_count(QuicEndpointWork::OpenConnection),
             0
         );
         assert_eq!(endpoint.connection_count(), 0);

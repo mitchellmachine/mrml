@@ -18,7 +18,7 @@ use mrml_gitd::{
     recover_admitted_protected_repository, recover_admitted_repository, refresh_certd_tls_config,
     revoke_access_token, validate_identity_snapshot, validate_storage_layout,
 };
-use mrml_http::{AccessScopes, GitdHealthDependency, RepositoryIdentity};
+use mrml_gitd_edge::{AccessScopes, GitdHealthDependency, RepositoryIdentity};
 use mrml_openpgp::{MAX_OPENPGP_PUBLIC_KEY_BYTES, parse_public_key_v6_ascii};
 use mrml_runtime::{DirectoryCapability, TcpListener};
 
@@ -540,7 +540,7 @@ fn serve(config_path: &Path, signer_identity: &str, enable_http3: bool) -> Resul
     authentication.set_publication_source(move |generation, publish| {
         publication_source
             .with_current_generation(generation, publish)
-            .map_err(|_| mrml_http::AuthenticationError::Denied)
+            .map_err(|_| mrml_gitd_edge::AuthenticationError::Denied)
     });
     authentication_store
         .reload(&authentication, &catalog)

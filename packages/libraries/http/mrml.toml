@@ -44,12 +44,6 @@ compile_name = "mrml-tls"
 package = "org.mrml.library.tls"
 scope = "compile"
 
-[[dependency]]
-alias = "mrml_zstd"
-compile_name = "mrml-zstd"
-package = "org.mrml.zstd"
-scope = "compile"
-
 [[build_input]]
 fingerprint = "fnv1a64:d11de88c7e456a1a"
 id = "external-command.audit-authenticated-loopback-when-configured.curl.1"

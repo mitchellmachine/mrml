@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use mrml_crypto::erase_secret_bytes;
-use mrml_http::{
+use mrml_gitd_edge::{
     AccessScopes, GitdAuthentication, OneTimeAccessToken, RepositoryAccessPolicy,
     RepositoryIdentity, RepositoryProfile, TokenAuthority, TokenRecord, MAX_TOKEN_STORE_BYTES,
 };
@@ -101,7 +101,7 @@ impl RetainedAuthenticationStore {
         current
             .replace_authenticated_snapshot(generation, authority, policies, records)
             .map_err(|error| match error {
-                mrml_http::AuthenticationError::StaleGeneration => {
+                mrml_gitd_edge::AuthenticationError::StaleGeneration => {
                     AuthenticationStoreError::Rollback
                 }
                 _ => AuthenticationStoreError::Catalog,
@@ -502,7 +502,7 @@ fn reload_gitd_authentication_from_store(
     current
         .replace_authenticated_snapshot(generation, authority, policies, records)
         .map_err(|error| match error {
-            mrml_http::AuthenticationError::StaleGeneration => AuthenticationStoreError::Rollback,
+            mrml_gitd_edge::AuthenticationError::StaleGeneration => AuthenticationStoreError::Rollback,
             _ => AuthenticationStoreError::Catalog,
         })
 }
@@ -887,8 +887,8 @@ mod tests {
             GitdAuthentication::new_with_generation(generation, authority, policies, records)
                 .unwrap();
         assert_eq!(
-            current.authorize(&headers, &repository, mrml_http::RepositoryAction::Read, 20),
-            Ok(mrml_http::AuthenticatedAccess::Token)
+            current.authorize(&headers, &repository, mrml_gitd_edge::RepositoryAction::Read, 20),
+            Ok(mrml_gitd_edge::AuthenticatedAccess::Token)
         );
         let previous = fs::read(&store_path).unwrap();
         assert_eq!(
@@ -907,8 +907,8 @@ mod tests {
         );
         assert_eq!(current.generation(), 3);
         assert_eq!(
-            current.authorize(&headers, &repository, mrml_http::RepositoryAction::Read, 20),
-            Err(mrml_http::AuthenticationError::Denied)
+            current.authorize(&headers, &repository, mrml_gitd_edge::RepositoryAction::Read, 20),
+            Err(mrml_gitd_edge::AuthenticationError::Denied)
         );
         fs::write(&store_path, previous).unwrap();
         assert_eq!(
