@@ -1,3 +1,4 @@
+use crate::repository_text::{self, ReadError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -285,17 +286,20 @@ pub fn source_name(root: &Path, path: &Path) -> Result<String, String> {
 }
 
 pub fn read_source(path: &Path) -> Result<String, String> {
-    let metadata =
-        fs::metadata(path).map_err(|error| format!("AuditFileMetadata {{ detail: {error} }}"))?;
-    if metadata.len() > MAX_AUDITED_SOURCE_BYTES {
-        return Err(format!(
-            "AuditSourceTooLarge {{ path: {}, bytes: {}, limit: {} }}",
-            clean_diagnostic(&path.display().to_string()),
-            metadata.len(),
-            MAX_AUDITED_SOURCE_BYTES
-        ));
-    }
-    fs::read_to_string(path).map_err(|error| format!("AuditSourceRead {{ detail: {error} }}"))
+    repository_text::read_regular_utf8(path, 0, MAX_AUDITED_SOURCE_BYTES).map_err(|error| {
+        match error {
+            ReadError::Metadata(error) => format!("AuditFileMetadata {{ detail: {error} }}"),
+            ReadError::Read(error) => format!("AuditSourceRead {{ detail: {error} }}"),
+            ReadError::NotRegular => format!(
+                "AuditSourceNotRegularFile {{ path: {} }}",
+                clean_diagnostic(&path.display().to_string())
+            ),
+            ReadError::Size(bytes) => format!(
+                "AuditSourceTooLarge {{ path: {}, bytes: {bytes}, limit: {MAX_AUDITED_SOURCE_BYTES} }}",
+                clean_diagnostic(&path.display().to_string())
+            ),
+        }
+    })
 }
 
 fn scan_file(root: &Path, path: &Path) -> Result<Vec<ObservedInputSite>, String> {

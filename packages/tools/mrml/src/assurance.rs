@@ -1,3 +1,4 @@
+use crate::repository_text::{self, ReadError};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -222,25 +223,25 @@ fn source_inventory(root: &Path) -> Result<SourceInventory, String> {
         unsafe_total: UnsafeCounts::default(),
     };
     for path in rust_files {
-        let metadata = fs::metadata(&path).map_err(|error| {
-            format!(
-                "AssuranceMetadata {{ path: {}, detail: {error} }}",
-                path.display()
-            )
-        })?;
-        if metadata.len() > MAX_ASSURANCE_FILE_BYTES {
-            return Err(format!(
-                "AssuranceSourceTooLarge {{ path: {}, bytes: {}, limit: {MAX_ASSURANCE_FILE_BYTES} }}",
-                path.display(),
-                metadata.len()
-            ));
-        }
-        let text = fs::read_to_string(&path).map_err(|error| {
-            format!(
-                "AssuranceRead {{ path: {}, detail: {error} }}",
-                path.display()
-            )
-        })?;
+        let text = repository_text::read_regular_utf8(&path, 0, MAX_ASSURANCE_FILE_BYTES)
+            .map_err(|error| match error {
+                ReadError::Metadata(error) => format!(
+                    "AssuranceMetadata {{ path: {}, detail: {error} }}",
+                    path.display()
+                ),
+                ReadError::Read(error) => format!(
+                    "AssuranceRead {{ path: {}, detail: {error} }}",
+                    path.display()
+                ),
+                ReadError::NotRegular => format!(
+                    "AssuranceSourceNotRegularFile {{ path: {} }}",
+                    path.display()
+                ),
+                ReadError::Size(bytes) => format!(
+                    "AssuranceSourceTooLarge {{ path: {}, bytes: {bytes}, limit: {MAX_ASSURANCE_FILE_BYTES} }}",
+                    path.display()
+                ),
+            })?;
         let relative = relative_path(root, &path)?;
         inventory.rust_files = inventory
             .rust_files

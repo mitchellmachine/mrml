@@ -28,6 +28,7 @@ pub mod manifest_catalog;
 mod manifest_input;
 pub mod migration;
 pub mod package;
+mod repository_text;
 pub mod resolver;
 #[path = "../../../libraries/package-format/src/runtime_inventory.rs"]
 pub mod runtime_inventory;

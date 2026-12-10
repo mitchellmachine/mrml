@@ -1,3 +1,4 @@
+use crate::repository_text::{self, ReadError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -29,16 +30,18 @@ struct LegacyPackage {
 }
 
 pub fn migrate(input: &Path, output: &Path) -> Result<usize, String> {
-    let size = fs::metadata(input)
-        .map_err(|error| format!("LegacyManifestMetadataError {{ detail: {error} }}"))?
-        .len();
-    if size == 0 || size > MAX_V1_BYTES {
-        return Err(format!(
-            "LegacyManifestSize {{ bytes: {size}, limit: {MAX_V1_BYTES} }}"
-        ));
-    }
-    let text = fs::read_to_string(input)
-        .map_err(|error| format!("LegacyManifestReadError {{ detail: {error} }}"))?;
+    let text = repository_text::read_regular_utf8(input, 1, MAX_V1_BYTES).map_err(|error| {
+        match error {
+            ReadError::Metadata(error) => {
+                format!("LegacyManifestMetadataError {{ detail: {error} }}")
+            }
+            ReadError::Read(error) => format!("LegacyManifestReadError {{ detail: {error} }}"),
+            ReadError::NotRegular => "LegacyManifestNotRegularFile".to_owned(),
+            ReadError::Size(bytes) => {
+                format!("LegacyManifestSize {{ bytes: {bytes}, limit: {MAX_V1_BYTES} }}")
+            }
+        }
+    })?;
     let packages = parse(&text)?;
     fs::create_dir(output)
         .map_err(|error| format!("MigrationOutputCreateError {{ detail: {error} }}"))?;
