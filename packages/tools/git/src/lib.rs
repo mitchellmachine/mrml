@@ -234,7 +234,7 @@ pub use remote::{
 pub use repository::{
     BlameLine, DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, FetchPackLimits, GitSignatureFormat,
     LocalCommitVerification, MergeOutcome, NativeChange, NativeChangeKind, RebaseOutcome,
-    Repository, RepositoryError, dual_commit_binding,
+    Repository, RepositoryError, StatusUntracked, dual_commit_binding,
 };
 pub use repository::{CheckpointPlan, LocalClonePlan, PlannedCheckpointObject, mailbox, migration};
 pub use repository_view::{

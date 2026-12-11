@@ -8,6 +8,7 @@ pub use local_clone_plan::LocalClonePlan;
 mod diff_stat;
 #[path = "release_porcelain.rs"]
 mod release_porcelain;
+pub use release_porcelain::StatusUntracked;
 #[path = "review_tar.rs"]
 mod review_tar;
 #[path = "recovery_log.rs"]
@@ -284,6 +285,7 @@ pub enum RepositoryError {
     NotRepository,
     AlreadyExists,
     UnsupportedLayout,
+    InvalidStatusUntrackedMode,
     InvalidHead,
     InvalidReference,
     TooManyFiles,
@@ -4487,6 +4489,16 @@ impl Repository {
     }
 
     pub fn read_tracked_worktree_file(&self, relative: &str, limit: usize) -> Result<Option<Vector<u8>>, RepositoryError> {
+        self.with_tracked_worktree_file(relative, |file| {
+            file.map(|file| read_open_file_bounded(file, limit)).transpose()
+        })
+    }
+
+    fn with_tracked_worktree_file<T>(
+        &self,
+        relative: &str,
+        inspect: impl FnOnce(Option<File>) -> Result<T, RepositoryError>,
+    ) -> Result<T, RepositoryError> {
         validate_worktree_path(relative)?;
         if relative.split('/').any(|name| name.eq_ignore_ascii_case(".git")) {
             return Err(RepositoryError::InvalidWorktreePath);
@@ -4504,7 +4516,7 @@ impl Repository {
         };
         #[cfg(target_os="linux")]
         let file = DirectoryCapability::open_root(&self.worktree)?.try_open_regular(relative)?;
-        file.map(|file| read_open_file_bounded(file, limit)).transpose()
+        inspect(file)
     }
 
     /// Create the two unsigned stash objects without updating the index, HEAD or refs.
@@ -5755,6 +5767,7 @@ impl fmt::Display for RepositoryError {
             Self::UnsupportedLayout => {
                 formatter.write_str("repository layout is unsupported for this operation")
             }
+            Self::InvalidStatusUntrackedMode => formatter.write_str("invalid status.showUntrackedFiles value"),
             Self::InvalidHead => formatter.write_str("invalid HEAD"),
             Self::InvalidReference => formatter.write_str("unsafe or invalid reference"),
             Self::TooManyFiles => formatter.write_str("working tree contains too many files"),
