@@ -612,19 +612,61 @@ fn help() {
     );
 }
 
-#[derive(Clone, Copy)]
-enum VerifiedRefOutput {
-    Named,
-    ObjectId,
-    Quiet,
+fn is_show_ref_verification(args: &[Text]) -> bool {
+    args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--verify")
 }
 
-fn verified_ref_output(flag: &str) -> Option<VerifiedRefOutput> {
-    match flag {
-        "--hash" | "-s" => Some(VerifiedRefOutput::ObjectId),
-        "--quiet" | "-q" => Some(VerifiedRefOutput::Quiet),
-        _ => None,
+fn show_ref_verify(repository: Option<&str>, args: &[Text]) -> Result<()> {
+    let mut dereference = false;
+    let mut quiet = false;
+    let mut hash_only = false;
+    let mut options = true;
+    let mut references = Vector::new();
+    for arg in args {
+        if options && arg.starts_with('-') {
+            match arg.as_str() {
+                "--" => options = false,
+                // Listing filters have no effect when an exact ref is selected.
+                "--verify" | "--head" | "--branches" | "--heads" | "--tags" => {}
+                "-d" | "--dereference" => dereference = true,
+                "-q" | "--quiet" => quiet = true,
+                "-s" | "--hash" => hash_only = true,
+                _ => return Err(anyhow!("unsupported show-ref --verify option {}", arg)),
+            }
+        } else {
+            if references.len() >= 64 {
+                return Err(anyhow!("show-ref --verify expects at most 64 exact local refs"));
+            }
+            references.push(arg.as_str());
+        }
     }
+    if references.is_empty() {
+        let _ = mrml_runtime::write_stderr(format_args!("fatal: --verify requires a reference\n"));
+        mrml_runtime::exit_process(128);
+    }
+    for reference in references {
+        let resolved = Repository::verified_local_ref_at(
+            repository.unwrap_or("."), reference, dereference && !quiet,
+        ).map_err(|error| anyhow!("{}", error))?;
+        let Some((id, peeled)) = resolved else {
+            if quiet {
+                mrml_runtime::exit_process(1);
+            }
+            let _ = mrml_runtime::write_stderr(format_args!("fatal: '{}' - not a valid ref\n", reference));
+            mrml_runtime::exit_process(128);
+        };
+        if !quiet {
+            if hash_only {
+                println!("{}", id);
+            } else {
+                println!("{} {}", id, reference);
+            }
+            if let Some(peeled) = peeled {
+                println!("{} {}^{{}}", peeled, reference);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn show_ref_listing(repository: Option<&str>, args: &[Text]) -> Result<()> {
@@ -3298,40 +3340,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 }
             }
         }
-        "show-ref" if !tail.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--verify") => {
-            show_ref_listing(repository, tail)
-        }
-        "show-ref" => {
-            let (output, args) = match tail {
-                [verify, flag, args @ ..] | [flag, verify, args @ ..]
-                    if verify == "--verify" && verified_ref_output(flag).is_some() => {
-                    (verified_ref_output(flag).unwrap_or(VerifiedRefOutput::Named), args)
-                }
-                [verify, args @ ..] if verify == "--verify" => (VerifiedRefOutput::Named, args),
-                _ => return Err(anyhow!("expected show-ref --verify with exact local refs")),
-            };
-            let references = match args {
-                [separator, references @ ..] if separator == "--" => references,
-                references => references,
-            };
-            if references.is_empty() || references.len() > 64 {
-                return Err(anyhow!("show-ref --verify expects 1 to 64 exact local refs"));
-            }
-            for reference in references {
-                match Repository::verified_local_ref_at(repository.unwrap_or("."), reference)
-                    .map_err(|error| anyhow!("{}", error))?
-                {
-                    Some(id) => match output {
-                        VerifiedRefOutput::Named => println!("{} {}", id, reference),
-                        VerifiedRefOutput::ObjectId => println!("{}", id),
-                        VerifiedRefOutput::Quiet => {}
-                    },
-                    None if matches!(output, VerifiedRefOutput::Quiet) => mrml_runtime::exit_process(1),
-                    None => return Err(anyhow!("'{}' - not a valid ref", reference)),
-                }
-            }
-            Ok(())
-        }
+        "show-ref" if is_show_ref_verification(tail) => show_ref_verify(repository, tail),
+        "show-ref" => show_ref_listing(repository, tail),
         "fsck" if matches!(tail, [mode] if mode == "--ref-graph") || matches!(tail, [mode, scope] if mode == "--ref-graph" && scope == "--current-worktree") => {
             for key in ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_DIR", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_INDEX_FILE"] {
                 if mrml_runtime::environment_variable(key).is_some() {
@@ -3514,11 +3524,9 @@ fn application_main() -> Result<()> {
         && matches!(&cli.arguments[..], [flag, selector] if flag == "-t"
             && (selector.starts_with("refs/tags/") || selector.ends_with("^{commit}") || selector.ends_with("^{tag}"))
             && !selector.strip_suffix("^{commit}").or_else(|| selector.strip_suffix("^{tag}")).unwrap_or(selector).contains('^'));
-    let verify_ref = cli.command == "show-ref" && match &cli.arguments[..] {
-        [verify, ..] if matches!(verify.as_str(), "--verify" | "--exists") => true,
-        [flag, verify, ..] => verified_ref_output(flag).is_some() && verify == "--verify",
-        _ => false,
-    };
+    let verify_ref = cli.command == "show-ref"
+        && (is_show_ref_verification(&cli.arguments)
+            || cli.arguments.first().is_some_and(|arg| arg == "--exists"));
     if verify_revision || inspect_tag_kind || verify_ref {
         if let Err(error) = &result {
             let _ = mrml_runtime::write_stderr(format_args!("error: {error}\n"));
