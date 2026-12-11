@@ -362,8 +362,11 @@ fn read_assurance_text(path: &Path, maximum: u64) -> Result<String, String> {
 }
 
 fn graph_inventory(root: &Path) -> Result<GraphInventory, String> {
-    let text = read_assurance_text(&root.join("mrml.lock"), MAX_ASSURANCE_FILE_BYTES)
-        .map_err(|error| format!("AssuranceLockRead {{ detail: {error} }}"))?;
+    let text = read_assurance_text(
+        &root.join("mrml.lock"),
+        crate::workspace_lock_file::MAX_BYTES,
+    )
+    .map_err(|error| format!("AssuranceLockRead {{ detail: {error} }}"))?;
     let mut graph = GraphInventory::default();
     let mut in_graphs = false;
     for line in text.lines() {
