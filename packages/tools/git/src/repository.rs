@@ -744,10 +744,54 @@ impl Repository {
     pub fn local_ref_exists_at(start: &str, reference: &str) -> Result<bool, RepositoryError> {
         validate_local_inspection_ref(reference)?;
         let repo = Self::discover_layout(start, true)?;
+        if repo.loose_ref_record_exists(reference)? {
+            return Ok(true);
+        }
+        if reference == "HEAD" {
+            return Ok(false);
+        }
+        Ok(repo.inspection_packed_refs()?.iter().any(|(name, _, _)| name == reference))
+    }
+
+    pub fn is_fully_qualified_ref(reference: &str) -> bool {
+        reference.len() <= 4096 && validate_reference(reference).is_ok()
+    }
+
+    /// Inspect ref records without resolving objects. The packed file is read
+    /// at most once, and a loose record takes precedence over any packed entry.
+    pub fn reference_records_exist_at(
+        start: &str,
+        references: &[&str],
+    ) -> Result<Vector<bool>, RepositoryError> {
+        if references.len() > 1024 {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let repo = Self::discover_layout(start, true)?;
+        let mut packed = None;
+        let mut results = Vector::new();
+        for &reference in references {
+            if !Self::is_fully_qualified_ref(reference) {
+                return Err(RepositoryError::InvalidReference);
+            }
+            let exists = if repo.loose_ref_record_exists(reference)? {
+                true
+            } else {
+                let records = match &mut packed {
+                    Some(records) => records,
+                    None => packed.insert(repo.inspection_packed_refs()?),
+                };
+                records.iter().any(|(name, _, _)| name == reference)
+            };
+            results.push(exists);
+        }
+        Ok(results)
+    }
+
+    fn loose_ref_record_exists(&self, reference: &str) -> Result<bool, RepositoryError> {
         let directory = if reference == "HEAD" {
-            repo.worktree_admin()
+            self.worktree_admin()
         } else {
-            &repo.git_dir
+            &self.git_dir
         };
         if let Some(file) = try_open_inspection_ref(directory, reference)? {
             let bytes = read_open_file_bounded(file, 4096)?;
@@ -756,20 +800,21 @@ impl Repository {
                 .trim();
             if let Some(target) = value.strip_prefix("ref: ") {
                 validate_reference(target)?;
-            } else if ObjectId::parse_for(repo.object_format, value).is_none() {
+            } else if ObjectId::parse_for(self.object_format, value).is_none() {
                 return Err(RepositoryError::InvalidReference);
             }
             return Ok(true);
         }
-        if reference == "HEAD" {
-            return Ok(false);
-        }
-        let Some(file) = try_open_inspection_ref(&repo.git_dir, "packed-refs")? else {
-            return Ok(false);
+        Ok(false)
+    }
+
+    fn inspection_packed_refs(&self) -> Result<Vector<(Text, ObjectId, Option<ObjectId>)>, RepositoryError> {
+        let Some(file) = try_open_inspection_ref(&self.git_dir, "packed-refs")? else {
+            return Ok(Vector::new());
         };
         let bytes = read_open_file_bounded(file, MAX_PACKED_REFS_BYTES)?;
         let text = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
-        Ok(repo.parse_packed_reference_records(text)?.iter().any(|(name, _, _)| name == reference))
+        self.parse_packed_reference_records(text)
     }
 
     pub fn branch_name_at(start: &str) -> Result<Option<Text>, RepositoryError> {

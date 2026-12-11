@@ -600,6 +600,8 @@ fn help() {
         "[-C PATH] tag [name] | tag --list [pattern...]",
         "[-C PATH] show-ref --verify [--hash|-s|--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
+        "[-C PATH] show-ref --exclude-existing[=<prefix>]",
+        "[-C PATH] show-ref [--branches] [--tags]",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
     ] {
@@ -623,6 +625,40 @@ fn verified_ref_output(flag: &str) -> Option<VerifiedRefOutput> {
         "--quiet" | "-q" => Some(VerifiedRefOutput::Quiet),
         _ => None,
     }
+}
+
+fn show_ref_exclude_existing(repository: Option<&str>, prefix: &str) -> Result<()> {
+    let input = mrml_runtime::read_stdin_to_end()
+        .map_err(|error| anyhow!("could not read ref records from stdin: {:?}", error))?;
+    if input.len() > 1024 * 1024 {
+        return Err(anyhow!("show-ref --exclude-existing input exceeds 1 MiB"));
+    }
+    let mut lines = Vector::new();
+    let mut references = Vector::new();
+    for (index, line) in input.split_terminator('\n').enumerate() {
+        if index >= 1024 || line.len() > 8192 {
+            return Err(anyhow!("show-ref --exclude-existing input exceeds its record limits"));
+        }
+        let line = line.strip_suffix("^{}").unwrap_or(line);
+        let reference = line.rsplit(|ch: char| ch.is_ascii_whitespace()).next().unwrap_or("");
+        if !reference.starts_with(prefix) {
+            continue;
+        }
+        if !Repository::is_fully_qualified_ref(reference) {
+            let _ = mrml_runtime::write_stderr(format_args!("warning: ref '{}' ignored\n", reference));
+            continue;
+        }
+        lines.push(line);
+        references.push(reference);
+    }
+    let existing = Repository::reference_records_exist_at(repository.unwrap_or("."), &references)
+        .map_err(|error| anyhow!("{}", error))?;
+    for (line, exists) in lines.into_iter().zip(existing) {
+        if !exists {
+            println!("{}", line);
+        }
+    }
+    Ok(())
 }
 
 fn require_arguments<'a>(command: &str, arguments: &'a [Text]) -> Result<&'a [Text]> {
@@ -3174,15 +3210,29 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        "show-ref" if tail.is_empty() => {
+        "show-ref" if tail.iter().all(|flag| matches!(flag.as_str(), "--branches" | "--heads" | "--tags")) => {
             let repo = native_repository(repository)?;
-            for (name, id) in repo.branches().map_err(|error| anyhow!("{}", error))? {
-                println!("{} refs/heads/{}", id, name);
+            let mut found = false;
+            if tail.is_empty() || tail.iter().any(|flag| matches!(flag.as_str(), "--branches" | "--heads")) {
+                for (name, id) in repo.branches().map_err(|error| anyhow!("{}", error))? {
+                    found = true;
+                    println!("{} refs/heads/{}", id, name);
+                }
             }
-            for (name, id) in repo.tags().map_err(|error| anyhow!("{}", error))? {
-                println!("{} refs/tags/{}", id, name);
+            if tail.is_empty() || tail.iter().any(|flag| flag == "--tags") {
+                for (name, id) in repo.tags().map_err(|error| anyhow!("{}", error))? {
+                    found = true;
+                    println!("{} refs/tags/{}", id, name);
+                }
+            }
+            if !tail.is_empty() && !found {
+                mrml_runtime::exit_process(1);
             }
             Ok(())
+        }
+        "show-ref" if matches!(tail, [flag] if flag == "--exclude-existing" || flag.starts_with("--exclude-existing=")) => {
+            let prefix = tail[0].strip_prefix("--exclude-existing=").unwrap_or("");
+            show_ref_exclude_existing(repository, prefix)
         }
         "show-ref" if tail.first().is_some_and(|flag| flag == "--exists") => {
             let reference = match &tail[1..] {
