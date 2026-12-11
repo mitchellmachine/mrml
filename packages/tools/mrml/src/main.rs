@@ -39,6 +39,7 @@ pub mod servicing;
 pub mod system_generation;
 #[path = "../../../libraries/package-format/src/system_release.rs"]
 pub mod system_release;
+mod workspace_lock_file;
 
 pub use activation::*;
 pub use component_launch::*;
@@ -1913,24 +1914,7 @@ fn write_workspace_lock(workspace: &Workspace, check: bool) -> Result<(), String
     if encoded.ends_with("\n\n") {
         encoded.pop();
     }
-    let canonical = encoded;
-    let path = workspace.root.join("mrml.lock");
-    let current = fs::read_to_string(&path).ok();
-    if check && current.as_deref() != Some(canonical.as_str()) {
-        return Err("WorkspaceLockOutOfDate".into());
-    }
-    if !check && current.as_deref() != Some(canonical.as_str()) {
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|error| format!("WorkspaceLockWriteError {{ detail: {error} }}"))?;
-        output
-            .write_all(canonical.as_bytes())
-            .and_then(|_| output.sync_all())
-            .map_err(|error| format!("WorkspaceLockWriteError {{ detail: {error} }}"))?;
-    }
+    workspace_lock_file::reconcile(&workspace.root.join("mrml.lock"), &encoded, check)?;
     println!(
         "manifest-lock|status=PASS|packages={}|interfaces={}|check={check}",
         workspace.components.len(),
