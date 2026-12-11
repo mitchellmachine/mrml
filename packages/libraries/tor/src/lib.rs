@@ -1,0 +1,31 @@
+#![no_std]
+#![forbid(unsafe_code)]
+//! Portable outbound Tor stream state. A trusted circuit owner supplies fresh
+//! admission, authenticated relay cells, flow control and retirement.
+//!
+//! Git and gitd can keep a [ConsumerSlot] per local isolation scope and call
+//! [ConsumerSlot::connect] with the selected destination and caller deadline.
+//! The allocation callback must obtain a fresh, destination-bound circuit
+//! from the platform owner. With no authorized owner it returns
+//! [Error::Unavailable]. The caller may start TLS or a byte protocol after
+//! [OutboundStream::poll_open] succeeds. It must drive
+//! [OutboundStream::poll_retire] before attempting a new connection on the
+//! same slot. Keep the stream and any application-owned result together in the
+//! caller while teardown is pending. Peer EOF can end reads before retirement.
+//! Report confirmed close only after retirement is ready, even if the original
+//! request deadline elapsed during teardown. An unavailable Tor owner means
+//! the connection is unavailable. The Network update lease remains specific to
+//! the updater.
+//!
+//! See `examples/echo_exchange.rs` for a Tor-only consumer that handles
+//! partial writes, short reads, and pending operations. The localhost fixture
+//! builds and drives that module with a bounded scratch buffer.
+
+#[cfg(test)]
+extern crate std;
+
+mod consumer;
+mod stream;
+pub mod wire;
+pub use consumer::{ConsumerSlot, OwnedCircuit};
+pub use stream::{CircuitTransport, Connect, Destination, Error, Isolation, OutboundStream};

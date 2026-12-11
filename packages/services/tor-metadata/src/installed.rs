@@ -1,0 +1,272 @@
+//! Read-only metadata response over an already admitted Network lease.
+
+use super::{
+    AdmittedStream, Capability, CapabilitySpace, GuestStream, InstalledLink, Poll, ReadError,
+    Selection, TorMetadataService,
+};
+use crate::intake::response::response_body;
+use mrml_package_format::MAX_SYSTEM_RELEASE_BYTES;
+use mrml_runtime::Vector;
+use mrml_tls::MetadataOriginPolicy;
+
+const MAX_FRAME: usize = 8192 + MAX_SYSTEM_RELEASE_BYTES;
+
+enum NextAttempt {
+    First,
+    Retry,
+    Closed,
+}
+
+/// One request and at most one retry under its original caller deadline.
+pub struct ReleaseRequest {
+    original: Selection,
+    next: NextAttempt,
+}
+
+impl ReleaseRequest {
+    pub fn new(original: Selection) -> Self {
+        Self {
+            original,
+            next: NextAttempt::First,
+        }
+    }
+
+    fn claim(&mut self, selected: Selection) -> Result<bool, ReadError> {
+        self.original.check_deadline()?;
+        let original = self.original;
+        let first = match self.next {
+            NextAttempt::First if selected == original => true,
+            NextAttempt::Retry
+                if selected.endpoint == original.endpoint
+                    && selected.consumer == original.consumer
+                    && selected.started == original.started
+                    && selected.budget == original.budget
+                    && selected.operation.provider_generation
+                        == original.operation.provider_generation
+                    && selected.attempt != original.attempt
+                    && selected.circuit != original.circuit
+                    && selected.operation.stream != original.operation.stream
+                    && selected.operation.operation != original.operation.operation =>
+            {
+                false
+            }
+            _ => return Err(ReadError::Denied),
+        };
+        self.next = NextAttempt::Closed;
+        Ok(first)
+    }
+}
+
+/// Holds both the exact response and its lease until Network confirms drain.
+///
+/// Dropping this value discards the response and closes the request. The
+/// lease holder must keep polling [TorMetadataService::poll_cancel_release]
+/// with the original selection until Network acknowledges retirement.
+pub struct PendingRelease<'a, L: InstalledLink> {
+    request: &'a mut ReleaseRequest,
+    lease: &'a mut AdmittedStream<GuestStream<L>>,
+    cancelled: &'a dyn Fn() -> bool,
+    received: Option<Result<Vector<u8>, ReadError>>,
+    first: bool,
+}
+
+/// Transport-authenticated HTTP response. The metadata verifier still checks
+/// the release signature and owner policy.
+pub struct RetiredRelease(Vector<u8>);
+
+impl RetiredRelease {
+    pub fn response(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl TorMetadataService {
+    pub fn begin_installed_release<'a, const N: usize, L: InstalledLink>(
+        &self,
+        caps: &CapabilitySpace<N>,
+        read: Capability,
+        request: &'a mut ReleaseRequest,
+        selected: Selection,
+        lease: Option<&'a mut AdmittedStream<GuestStream<L>>>,
+        origin: Option<&MetadataOriginPolicy<'_>>,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Result<PendingRelease<'a, L>, ReadError> {
+        self.authorize_read(caps, read)?;
+        let (lease, origin) = lease.zip(origin).ok_or(ReadError::Unavailable)?;
+        let issued = *lease.binding();
+        selected.require(
+            self.endpoint,
+            issued,
+            lease.with_guest_stream(|stream| stream.binding()),
+        )?;
+        let first = request.claim(selected)?;
+        let may_transfer = || !cancelled() && selected.check_deadline().is_ok();
+        let received = collect(origin, lease, &may_transfer);
+        lease.with_guest_stream(GuestStream::fence);
+        Ok(PendingRelease {
+            request,
+            lease,
+            cancelled,
+            received: Some(received),
+            first,
+        })
+    }
+}
+
+impl<L: InstalledLink> PendingRelease<'_, L> {
+    /// Cancellation or expiration discards any buffered response immediately.
+    /// Cleanup continues under the same lease even after the request expires.
+    pub fn poll_finish(&mut self) -> Poll<Result<RetiredRelease, ReadError>> {
+        if self.received.is_none() {
+            return Poll::Ready(Err(ReadError::Unavailable));
+        }
+        if (self.cancelled)() || self.request.original.check_deadline().is_err() {
+            self.received = Some(Err(ReadError::Unavailable));
+        }
+        match self.lease.with_guest_stream(GuestStream::poll_retire) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(())) => {
+                let received =
+                    self.received
+                        .take()
+                        .ok_or(ReadError::Unavailable)
+                        .and_then(|received| {
+                            self.request.original.check_deadline()?;
+                            if (self.cancelled)() {
+                                return Err(ReadError::Unavailable);
+                            }
+                            received
+                        });
+                if self.first && received.is_err() {
+                    self.request.next = NextAttempt::Retry;
+                }
+                Poll::Ready(received.map(RetiredRelease))
+            }
+            Err(_) => {
+                self.received = None;
+                Poll::Ready(Err(ReadError::Unavailable))
+            }
+        }
+    }
+}
+
+fn collect<L: InstalledLink>(
+    origin: &MetadataOriginPolicy<'_>,
+    lease: &mut AdmittedStream<GuestStream<L>>,
+    may_transfer: &dyn Fn() -> bool,
+) -> Result<Vector<u8>, ReadError> {
+    let mut response = origin
+        .request_installed(lease, may_transfer)
+        .map_err(|_| ReadError::TlsRejected)?;
+    let mut bytes = Vector::new();
+    let mut chunk = [0; 4096];
+    while may_transfer() {
+        let n = response
+            .read_until_close(&mut chunk)
+            .map_err(|_| ReadError::TlsRejected)?;
+        if !may_transfer() {
+            break;
+        }
+        if n == 0 {
+            response_body(&bytes)?;
+            return Ok(bytes);
+        }
+        if n > MAX_FRAME - bytes.len() {
+            return Err(ReadError::TooLarge);
+        }
+        bytes
+            .try_extend_from_slice(&chunk[..n])
+            .map_err(|_| ReadError::Unavailable)?;
+    }
+    Err(ReadError::Unavailable)
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_response_is_discarded_and_retry_keeps_the_original_deadline() {
+    use super::tests::CancelLink;
+    use core::{cell::Cell, num::NonZeroU64, time::Duration};
+    use mrml_kernel::ObjectId;
+    use mrml_network_lease::{
+        StreamOperation,
+        guest::{self, Binding, Peer},
+    };
+    use mrml_runtime::Instant;
+
+    let id = NonZeroU64::MIN;
+    let fresh = NonZeroU64::new(2).unwrap();
+    let operation = StreamOperation {
+        provider_generation: id,
+        stream: id,
+        operation: id,
+        scratch: id,
+    };
+    let original = Selection {
+        endpoint: ObjectId(1),
+        consumer: ObjectId(2),
+        attempt: id,
+        circuit: id,
+        operation,
+        started: Instant::now(),
+        budget: Duration::from_secs(10),
+    };
+    let mut request = ReleaseRequest::new(original);
+    let binding = Binding {
+        operation,
+        circuit: id,
+    };
+    let peer = Peer::from_task_token(8 << 32).unwrap();
+    let mut lease = guest::acquire(
+        CancelLink {
+            binding,
+            exchanges: 0,
+        },
+        peer,
+        binding,
+        original,
+    )
+    .unwrap();
+    let first = request.claim(original).unwrap();
+    let cancelled = Cell::new(false);
+    let mut buffered = Vector::new();
+    buffered
+        .try_extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nfixture")
+        .unwrap();
+    let mut exchange = PendingRelease {
+        request: &mut request,
+        lease: &mut lease,
+        cancelled: &|| cancelled.get(),
+        received: Some(Ok(buffered)),
+        first,
+    };
+    assert!(exchange.poll_finish().is_pending());
+    cancelled.set(true);
+    assert!(matches!(
+        exchange.poll_finish(),
+        Poll::Ready(Err(ReadError::Unavailable))
+    ));
+    assert!(matches!(
+        exchange.poll_finish(),
+        Poll::Ready(Err(ReadError::Unavailable))
+    ));
+    assert_eq!(request.claim(original), Err(ReadError::Denied));
+    let retry = Selection {
+        attempt: fresh,
+        circuit: fresh,
+        operation: StreamOperation {
+            stream: fresh,
+            operation: fresh,
+            ..operation
+        },
+        ..original
+    };
+    assert_eq!(
+        request.claim(Selection {
+            budget: Duration::from_secs(11),
+            ..retry
+        }),
+        Err(ReadError::Denied)
+    );
+    assert_eq!(request.claim(retry), Ok(false));
+    assert_eq!(request.claim(retry), Err(ReadError::Denied));
+}

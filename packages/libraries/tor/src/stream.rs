@@ -1,0 +1,393 @@
+use crate::wire::{MAX_RELAY_DATA, RELAY_BODY_LEN, RELAY_HEADER_LEN, RelayMessage};
+use core::{
+    fmt::Write,
+    net::Ipv6Addr,
+    num::{NonZeroU16, NonZeroU64},
+    ops::Range,
+    task::Poll,
+};
+
+const BEGIN: u8 = 1;
+const DATA: u8 = 2;
+const END: u8 = 3;
+const CONNECTED: u8 = 4;
+const END_DONE: u8 = 6;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Destination,
+    Unauthorized,
+    Unavailable,
+    Deadline,
+    Cancelled,
+    Clock,
+    Entropy,
+    Transport,
+    Protocol,
+    RemoteClosed,
+    NotOpen,
+    EmptyBuffer,
+}
+
+/// An exit destination. Hostnames are passed to Tor without local resolution.
+/// Onion destinations require a separate rendezvous path.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Destination<'a> {
+    host: &'a str,
+    port: NonZeroU16,
+}
+
+impl<'a> Destination<'a> {
+    pub fn new(host: &'a str, port: NonZeroU16) -> Result<Self, Error> {
+        if host.len() > 253 {
+            return Err(Error::Destination);
+        }
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if host.parse::<Ipv6Addr>().is_err()
+            && (name
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.eq_ignore_ascii_case("onion"))
+                || !name.split('.').all(valid_label))
+        {
+            return Err(Error::Destination);
+        }
+        Ok(Self { host, port })
+    }
+
+    pub fn host(self) -> &'a str {
+        self.host
+    }
+    pub fn port(self) -> NonZeroU16 {
+        self.port
+    }
+
+    fn encode(self, buffer: &mut [u8; MAX_RELAY_DATA]) -> Result<usize, Error> {
+        let mut start = &mut buffer[..];
+        if self.host.contains(':') {
+            write!(
+                &mut AddressWriter(&mut start),
+                "[{}]:{}\0",
+                self.host,
+                self.port
+            )
+        } else {
+            write!(
+                &mut AddressWriter(&mut start),
+                "{}:{}\0",
+                self.host,
+                self.port
+            )
+        }
+        .map_err(|_| Error::Destination)?;
+        let len = MAX_RELAY_DATA - start.len();
+        buffer[..len].make_ascii_lowercase();
+        Ok(len)
+    }
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+struct AddressWriter<'a, 'b>(&'a mut &'b mut [u8]);
+
+impl Write for AddressWriter<'_, '_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let (head, rest) = core::mem::take(self.0)
+            .split_at_mut_checked(text.len())
+            .ok_or(core::fmt::Error)?;
+        head.copy_from_slice(text.as_bytes());
+        *self.0 = rest;
+        Ok(())
+    }
+}
+
+/// Local connection partition selected by the caller. It never enters a cell.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Isolation(pub NonZeroU64);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Connect<'a, T> {
+    pub destination: Destination<'a>,
+    pub isolation: Isolation,
+    pub deadline: T,
+}
+
+/// The adapter owns one fresh circuit, not a socket factory. Admission binds the
+/// exact request independently of peer bytes in one monotonic clock epoch.
+pub trait CircuitTransport {
+    type Time: Copy + Ord;
+
+    fn authorizes(&self, request: &Connect<'_, Self::Time>) -> bool;
+    fn now(&mut self) -> Result<Self::Time, Error>;
+    fn fill_entropy(&mut self, output: &mut [u8]) -> Result<(), Error>;
+
+    /// Ready transfers one whole message. Pending retains none of this offer.
+    /// The owner handles partial ciphertext writes and relay flow control.
+    fn poll_send(
+        &mut self,
+        deadline: Self::Time,
+        message: RelayMessage<'_>,
+    ) -> Result<Poll<()>, Error>;
+
+    /// Ready supplies one complete, authenticated relay body for this circuit
+    /// and exit hop. The owner processes circuit control and flow-control cells.
+    /// Pending delivers no body. Keep pending state and buffers on the owner
+    /// side, without retaining the caller's scratch borrow across polls.
+    fn poll_receive(
+        &mut self,
+        deadline: Self::Time,
+        body: &mut [u8; RELAY_BODY_LEN],
+    ) -> Result<Poll<()>, Error>;
+
+    /// Fence this circuit immediately. Stop accepting I/O and prevent pending
+    /// I/O from delivering bytes to the consumer. Fencing leaves retirement
+    /// pending until the owner confirms drain.
+    fn fence(&mut self);
+
+    /// Drive teardown on the same owned circuit. Ready requires authenticated
+    /// owner confirmation and drained operations. Dropping the adapter before
+    /// Ready must abandon the selection without allowing its reuse.
+    fn poll_drain(&mut self) -> Result<Poll<()>, Error>;
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Phase {
+    Fresh,
+    SendBegin,
+    WaitConnected,
+    Open,
+    Fenced,
+    Retired,
+    Lost,
+}
+
+/// One outbound stream consumes one admitted circuit. The application owns
+/// TLS, HTTP and retry policy. The core has no dial or fallback path.
+pub struct OutboundStream<'a, T: CircuitTransport> {
+    owner: T,
+    request: Connect<'a, T::Time>,
+    last_time: Option<T::Time>,
+    phase: Phase,
+    stream: u16,
+    body: [u8; RELAY_BODY_LEN],
+    unread: Range<usize>,
+    eof: bool,
+}
+
+impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
+    pub fn new(owner: T, request: Connect<'a, T::Time>) -> Self {
+        Self {
+            owner,
+            request,
+            last_time: None,
+            phase: Phase::Fresh,
+            stream: 0,
+            body: [0; RELAY_BODY_LEN],
+            unread: 0..0,
+            eof: false,
+        }
+    }
+
+    pub fn poll_open(&mut self) -> Result<Poll<()>, Error> {
+        if self.phase == Phase::Fresh {
+            if !self.owner.authorizes(&self.request) {
+                return self.fail(Error::Unauthorized);
+            }
+            self.check_time()?;
+            let mut id = [0; 2];
+            if self.owner.fill_entropy(&mut id).is_err() {
+                return self.fail(Error::Entropy);
+            }
+            self.stream = u16::from_be_bytes(id);
+            if self.stream == 0 {
+                return self.fail(Error::Entropy);
+            }
+            self.phase = Phase::SendBegin;
+        }
+        match self.phase {
+            Phase::SendBegin => {
+                let mut body = [0; MAX_RELAY_DATA];
+                let count = self.request.destination.encode(&mut body)?;
+                if self.send(BEGIN, &body[..count])?.is_ready() {
+                    self.phase = Phase::WaitConnected;
+                }
+                Ok(Poll::Pending)
+            }
+            Phase::WaitConnected => {
+                let Some(message) = self.receive()? else {
+                    return Ok(Poll::Pending);
+                };
+                match message.command {
+                    CONNECTED if connected_body(message.data) => {
+                        self.phase = Phase::Open;
+                        Ok(Poll::Ready(()))
+                    }
+                    END => self.fail(Error::RemoteClosed),
+                    _ => self.fail(Error::Protocol),
+                }
+            }
+            Phase::Open => {
+                self.check_time()?;
+                Ok(Poll::Ready(()))
+            }
+            _ => Err(Error::Cancelled),
+        }
+    }
+
+    pub fn poll_read(&mut self, output: &mut [u8]) -> Result<Poll<usize>, Error> {
+        if output.is_empty() {
+            return Err(Error::EmptyBuffer);
+        }
+        if self.eof {
+            return Ok(Poll::Ready(0));
+        }
+        self.require_open()?;
+        self.check_time()?;
+        if self.unread.is_empty() {
+            let Some(message) = self.receive()? else {
+                return Ok(Poll::Pending);
+            };
+            match message.command {
+                DATA if !message.data.is_empty() => {
+                    self.unread = RELAY_HEADER_LEN..RELAY_HEADER_LEN + message.data.len();
+                }
+                END if message.data.first() == Some(&END_DONE) => {
+                    self.cancel();
+                    self.eof = true;
+                    return Ok(Poll::Ready(0));
+                }
+                END => return self.fail(Error::RemoteClosed),
+                _ => return self.fail(Error::Protocol),
+            }
+        }
+        let end = self.unread.start + self.unread.len().min(output.len());
+        let bytes = &self.body[self.unread.start..end];
+        output[..bytes.len()].copy_from_slice(bytes);
+        self.unread.start = end;
+        Ok(Poll::Ready(bytes.len()))
+    }
+
+    pub fn poll_write(&mut self, input: &[u8]) -> Result<Poll<usize>, Error> {
+        self.require_open()?;
+        self.check_time()?;
+        let count = input.len().min(MAX_RELAY_DATA);
+        if count == 0 {
+            return Err(Error::EmptyBuffer);
+        }
+        Ok(self.send(DATA, &input[..count])?.map(|()| count))
+    }
+
+    /// Immediately fence consumer I/O. Poll retirement even after cancellation
+    /// or deadline expiry. This operation never reports a drain by itself.
+    pub fn cancel(&mut self) {
+        if !matches!(self.phase, Phase::Fenced | Phase::Retired | Phase::Lost) {
+            self.phase = Phase::Fenced;
+            self.unread = 0..0;
+            self.owner.fence();
+        }
+    }
+
+    /// Fence this stream and poll for the exact circuit's authenticated drain.
+    /// Keep the stream while pending, including after the request deadline.
+    /// Peer EOF and completed application I/O leave retirement separate.
+    /// An undrained stream quarantines its consumer slot when dropped.
+    pub fn poll_retire(&mut self) -> Result<Poll<()>, Error> {
+        self.cancel();
+        match self.phase {
+            Phase::Retired => Ok(Poll::Ready(())),
+            Phase::Lost => Err(Error::Transport),
+            _ => match self.owner.poll_drain() {
+                Ok(Poll::Pending) => Ok(Poll::Pending),
+                Ok(Poll::Ready(())) => {
+                    self.phase = Phase::Retired;
+                    Ok(Poll::Ready(()))
+                }
+                Err(_) => {
+                    self.phase = Phase::Lost;
+                    Err(Error::Transport)
+                }
+            },
+        }
+    }
+
+    fn require_open(&self) -> Result<(), Error> {
+        match self.phase {
+            Phase::Open => Ok(()),
+            Phase::Fenced | Phase::Retired | Phase::Lost => Err(Error::Cancelled),
+            _ => Err(Error::NotOpen),
+        }
+    }
+
+    fn check_time(&mut self) -> Result<(), Error> {
+        let Ok(now) = self.owner.now() else {
+            return self.fail(Error::Clock);
+        };
+        if self.last_time.is_some_and(|last| now < last) {
+            return self.fail(Error::Clock);
+        }
+        self.last_time = Some(now);
+        if now >= self.request.deadline {
+            return self.fail(Error::Deadline);
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, command: u8, data: &[u8]) -> Result<Poll<()>, Error> {
+        self.check_time()?;
+        let result = self.owner.poll_send(
+            self.request.deadline,
+            RelayMessage {
+                command,
+                stream: self.stream,
+                data,
+            },
+        );
+        self.check_time()?;
+        result.or_else(|error| self.fail(error))
+    }
+
+    fn receive(&mut self) -> Result<Option<RelayMessage<'_>>, Error> {
+        self.check_time()?;
+        let result = self
+            .owner
+            .poll_receive(self.request.deadline, &mut self.body);
+        self.check_time()?;
+        match result {
+            Ok(Poll::Pending) => Ok(None),
+            Ok(Poll::Ready(())) => {
+                if RelayMessage::decode(&self.body)
+                    .is_ok_and(|message| message.stream == self.stream)
+                {
+                    Ok(RelayMessage::decode(&self.body).ok())
+                } else {
+                    self.fail(Error::Protocol)
+                }
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn fail<R>(&mut self, error: Error) -> Result<R, Error> {
+        self.cancel();
+        Err(error)
+    }
+}
+
+impl<T: CircuitTransport> Drop for OutboundStream<'_, T> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn connected_body(body: &[u8]) -> bool {
+    // Do not retain or use an exit's returned address or TTL.
+    body.is_empty() || body.len() == 8 || (body.len() == 25 && body[..5] == [0, 0, 0, 0, 6])
+}

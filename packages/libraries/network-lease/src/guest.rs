@@ -164,6 +164,18 @@ impl<L: InstalledLink, B> UpdateStreamLease<GuestStream<L>, B> {
 }
 
 impl<L: InstalledLink> GuestStream<L> {
+    /// The exact wire binding authenticated when acquiring this stream.
+    pub fn binding(&self) -> Binding {
+        self.binding
+    }
+
+    /// Stop local reads and writes. The owner still has to acknowledge drain.
+    pub fn fence(&mut self) {
+        if self.state == State::Active {
+            self.state = State::Retiring;
+        }
+    }
+
     pub fn poll_read(&mut self, output: &mut [u8]) -> Result<Poll<usize>, Error> {
         let count = io_count(output.len())?;
         let mut reply = [0; FRAME_BYTES];
@@ -185,7 +197,7 @@ impl<L: InstalledLink> GuestStream<L> {
         match self.state {
             State::Drained => return Ok(Poll::Ready(())),
             State::Lost => return Err(Error::Uncertain),
-            State::Active | State::Retiring => self.state = State::Retiring,
+            State::Active | State::Retiring => self.fence(),
         }
         let result = self.exchange(RETIRE, 0, &[], &mut [0; FRAME_BYTES])?;
         if result.is_ready() {

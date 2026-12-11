@@ -35,6 +35,8 @@ pub(super) fn validate_netinfo(cell: &[u8; FIXED_CELL]) -> Result<(), Error> {
     Ok(())
 }
 
+#[path = "hosted_stream_fixture.rs"]
+mod hosted_stream;
 #[path = "ntor_fixture.rs"]
 mod ntor;
 #[path = "relay_fixture.rs"]
@@ -143,7 +145,11 @@ mod checked {
         }
 
         pub(super) fn retire(&mut self, reservation: &Reservation) -> bool {
-            if self.draining.as_ref().is_some_and(|(id, _)| *id == reservation.sequence) {
+            if self
+                .draining
+                .as_ref()
+                .is_some_and(|(id, _)| *id == reservation.sequence)
+            {
                 return false;
             }
             if !reservation
@@ -175,7 +181,11 @@ mod checked {
             if !worker.as_ref().ok_or(Error::Cell)?.is_finished() {
                 return Ok(false);
             }
-            let worker = self.draining.as_mut().and_then(|(_, worker)| worker.take()).ok_or(Error::Cell)?;
+            let worker = self
+                .draining
+                .as_mut()
+                .and_then(|(_, worker)| worker.take())
+                .ok_or(Error::Cell)?;
             if worker.join().is_err() {
                 // The fixture cannot attest to teardown. Preserve a terminal fence.
                 return Err(Error::Cell);
@@ -207,6 +217,16 @@ mod checked {
             outcome: relay::Outcome,
             selected: &mut Option<relay::PayloadRecord>,
         ) -> Result<(), Error> {
+            let io = self.open_extension(ticket, relay, signals)?;
+            relay::client(io, outcome, selected);
+            Ok(())
+        }
+        pub(super) fn open_extension<'a>(
+            &'a mut self,
+            ticket: &Reservation,
+            relay: relay::FixtureRelay,
+            signals: &'a relay::Signals,
+        ) -> Result<relay::CircuitIo<'a>, Error> {
             if self.draining.is_some() {
                 return Err(Error::Cell);
             }
@@ -220,7 +240,7 @@ mod checked {
                 .find(|(id, _)| *id == ticket.sequence)
                 .ok_or(Error::Cell)?;
             self.draining = Some((ticket.sequence, Some(relay.worker)));
-            relay::client(
+            Ok(relay::open_circuit(
                 &mut self.stream,
                 0x80000000 | u32::try_from(ticket.sequence).unwrap(),
                 keys.as_mut()
@@ -230,10 +250,7 @@ mod checked {
                 relay.port,
                 relay.exit,
                 signals,
-                outcome,
-                selected,
-            );
-            Ok(())
+            ))
         }
         pub(super) fn check_first_hop(
             &mut self,
@@ -293,59 +310,68 @@ mod checked {
     }
 }
 
+fn open_fixture_channel(
+    peer: &str,
+    selected_identity: [u8; 32],
+    now: u64,
+    certified_leaf: [u8; 32],
+    early_netinfo: bool,
+) -> Result<(checked::FixtureChannel, TlsServerStream), Error> {
+    let dir = std::path::PathBuf::from(std::env::var_os("MRML_TLS_LEAF_FIXTURE").unwrap());
+    let config = TlsServerConfig::from_pem(
+        &std::fs::read(dir.join(format!("{peer}-chain.pem"))).unwrap(),
+        &std::fs::read(dir.join(format!("{peer}.key"))).unwrap(),
+    )
+    .unwrap();
+    let second = cert(5, 3, certified_leaf, &SIGN, 2, &[]);
+    let mut cell = initial_offer().to_vec();
+    cell.extend(certs_frame(&first(3), &second));
+    let mut netinfo = client_netinfo(LOOPBACK);
+    netinfo[5..9].copy_from_slice(&7199u32.to_be_bytes());
+    netinfo[15..22].copy_from_slice(&[1, 4, 4, 127, 0, 0, 1]);
+    if early_netinfo {
+        cell.extend(netinfo);
+    }
+    cell.extend([0, 0, 0, 0, 130, 0, 34]);
+    cell.extend([0; 34]); // inert challenge, no authentication methods
+    cell.extend(netinfo);
+    cell.push(peer.as_bytes()[0]); // Fixture marker following CERTS on this one connection.
+    let listener = mrml_runtime::TcpListener::bind([127, 0, 0, 1], 0).unwrap();
+    let port = listener.local_port().unwrap();
+    let server = std::thread::spawn(move || {
+        let socket = listener.accept().unwrap();
+        let mut peer = TlsServerStream::accept(socket, &config).unwrap();
+        peer.write_all(&cell).unwrap();
+        peer
+    });
+    let stream = TlsClientStream::connect_resolved("localhost", [127, 0, 0, 1], port).unwrap();
+    let result = checked::check(stream, selected_identity, now);
+    let mut responder = server.join().unwrap();
+    result.and_then(|mut channel| {
+        let mut transcript = [0; 9 + FIXED_CELL];
+        let mut rest = &mut transcript[..];
+        while !rest.is_empty() {
+            let n = responder.read(rest).unwrap();
+            assert_ne!(n, 0);
+            rest = &mut rest[n..];
+        }
+        assert_eq!(&transcript[..9], &initial_offer());
+        let reply = &transcript[9..];
+        assert_eq!(
+            &reply[..16],
+            &[0, 0, 0, 0, 8, 0, 0, 0, 0, 4, 4, 127, 0, 0, 1, 0]
+        );
+        assert!(reply[16..].iter().all(|&b| b == 0));
+        assert_eq!(channel.read_marker()?, peer.as_bytes()[0]);
+        Ok((channel, responder))
+    })
+}
+
 #[test]
 #[ignore = "requires disposable localhost chains a and b and a process-local CA bundle"]
 fn checks_certs_from_the_owned_tls_session() {
+    let run = open_fixture_channel;
     let dir = std::path::PathBuf::from(std::env::var_os("MRML_TLS_LEAF_FIXTURE").unwrap());
-    let run = |peer: &str, selected_identity, now, certified_leaf, early_netinfo| {
-        let config = TlsServerConfig::from_pem(
-            &std::fs::read(dir.join(format!("{peer}-chain.pem"))).unwrap(),
-            &std::fs::read(dir.join(format!("{peer}.key"))).unwrap(),
-        )
-        .unwrap();
-        let second = cert(5, 3, certified_leaf, &SIGN, 2, &[]);
-        let mut cell = initial_offer().to_vec();
-        cell.extend(certs_frame(&first(3), &second));
-        let mut netinfo = client_netinfo(LOOPBACK);
-        netinfo[5..9].copy_from_slice(&7199u32.to_be_bytes());
-        netinfo[15..22].copy_from_slice(&[1, 4, 4, 127, 0, 0, 1]);
-        if early_netinfo {
-            cell.extend(netinfo);
-        }
-        cell.extend([0, 0, 0, 0, 130, 0, 34]);
-        cell.extend([0; 34]); // inert challenge, no authentication methods
-        cell.extend(netinfo);
-        cell.push(peer.as_bytes()[0]); // Fixture marker following CERTS on this one connection.
-        let listener = mrml_runtime::TcpListener::bind([127, 0, 0, 1], 0).unwrap();
-        let port = listener.local_port().unwrap();
-        let server = std::thread::spawn(move || {
-            let socket = listener.accept().unwrap();
-            let mut peer = TlsServerStream::accept(socket, &config).unwrap();
-            peer.write_all(&cell).unwrap();
-            peer
-        });
-        let stream = TlsClientStream::connect_resolved("localhost", [127, 0, 0, 1], port).unwrap();
-        let result = checked::check(stream, selected_identity, now);
-        let mut responder = server.join().unwrap();
-        result.and_then(|mut channel| {
-            let mut transcript = [0; 9 + FIXED_CELL];
-            let mut rest = &mut transcript[..];
-            while !rest.is_empty() {
-                let n = responder.read(rest).unwrap();
-                assert_ne!(n, 0);
-                rest = &mut rest[n..];
-            }
-            assert_eq!(&transcript[..9], &initial_offer());
-            let reply = &transcript[9..];
-            assert_eq!(
-                &reply[..16],
-                &[0, 0, 0, 0, 8, 0, 0, 0, 0, 4, 4, 127, 0, 0, 1, 0]
-            );
-            assert!(reply[16..].iter().all(|&b| b == 0));
-            assert_eq!(channel.read_marker()?, peer.as_bytes()[0]);
-            Ok((channel, responder))
-        })
-    };
     let id = ed25519_public(&ID);
     let a = Sha256::digest(&std::fs::read(dir.join("a.der")).unwrap());
     let b = Sha256::digest(&std::fs::read(dir.join("b.der")).unwrap());

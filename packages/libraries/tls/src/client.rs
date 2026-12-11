@@ -844,6 +844,15 @@ impl<S: TlsRecordStream> MetadataResponse<S> {
     pub fn read(&mut self, output: &mut [u8]) -> Result<usize, TlsError> {
         self.0.read(output)
     }
+
+    /// Zero indicates an authenticated close_notify. A transport EOF or
+    /// another alert cannot complete a metadata response.
+    pub fn read_until_close(&mut self, output: &mut [u8]) -> Result<usize, TlsError> {
+        if output.is_empty() {
+            return Err(TlsError::InvalidRecord);
+        }
+        self.0.read_application(output, true)
+    }
 }
 /// Destination policy is provisioned separately from Network stream admission.
 /// There is no policy issuer in this revision.
@@ -860,6 +869,11 @@ impl MetadataOriginPolicy<'_> {
         update_request(lease.into_stream(), self.roots, self.trusted_seconds, UpdateObject::Metadata)
     }
 }
+
+#[path = "guest_metadata.rs"]
+mod guest_metadata;
+#[cfg(feature = "installed_metadata_fixture")]
+pub use guest_metadata::fixture::with_installed_fixture;
 
 enum UpdateObject {
     Metadata,
@@ -1128,6 +1142,10 @@ impl<S: TlsRecordStream> TlsClientStream<S> {
         self.negotiated_protocol.as_deref()
     }
     pub fn read(&mut self, output: &mut [u8]) -> Result<usize, TlsError> {
+        self.read_application(output, false)
+    }
+
+    fn read_application(&mut self, output: &mut [u8], require_close: bool) -> Result<usize, TlsError> {
         if self.pending_position < self.pending.len() {
             let n = output.len().min(self.pending.len() - self.pending_position);
             output[..n]
@@ -1153,9 +1171,14 @@ impl<S: TlsRecordStream> TlsClientStream<S> {
                 .map_err(|_| TlsError::AllocationFailed)?;
             let inner = self.read_keys.open(&complete, &mut self.pending)?;
             match inner {
-                23 => return self.read(output),
+                23 if require_close && self.pending.is_empty() => continue,
+                23 => return self.read_application(output, require_close),
                 21 => {
+                    let closed = matches!(&self.pending[..], [1 | 2, 0]);
                     self.pending.clear();
+                    if require_close && !closed {
+                        return Err(TlsError::InvalidRecord);
+                    }
                     return Ok(0);
                 }
                 22 => {
