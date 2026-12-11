@@ -598,7 +598,7 @@ fn help() {
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
-        "[-C PATH] show-ref --verify [--hash|-s|--quiet|-q] [--] <exact-local-ref>",
+        "[-C PATH] show-ref --verify [--hash|-s|--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
@@ -3210,23 +3210,27 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     (verified_ref_output(flag).unwrap_or(VerifiedRefOutput::Named), args)
                 }
                 [verify, args @ ..] if verify == "--verify" => (VerifiedRefOutput::Named, args),
-                _ => return Err(anyhow!("expected show-ref --verify with one local branch or tag ref")),
+                _ => return Err(anyhow!("expected show-ref --verify with exact local refs")),
             };
-            let reference = match args {
-                [reference] => reference,
-                [separator, reference] if separator == "--" => reference,
-                _ => return Err(anyhow!("expected one fully qualified local branch or tag ref")),
+            let references = match args {
+                [separator, references @ ..] if separator == "--" => references,
+                references => references,
             };
-            match Repository::verified_local_ref_at(repository.unwrap_or("."), reference)
-                .map_err(|error| anyhow!("{}", error))?
-            {
-                Some(id) => match output {
-                    VerifiedRefOutput::Named => println!("{} {}", id, reference),
-                    VerifiedRefOutput::ObjectId => println!("{}", id),
-                    VerifiedRefOutput::Quiet => {}
-                },
-                None if matches!(output, VerifiedRefOutput::Quiet) => mrml_runtime::exit_process(1),
-                None => return Err(anyhow!("'{}' - not a valid ref", reference)),
+            if references.is_empty() || references.len() > 64 {
+                return Err(anyhow!("show-ref --verify expects 1 to 64 exact local refs"));
+            }
+            for reference in references {
+                match Repository::verified_local_ref_at(repository.unwrap_or("."), reference)
+                    .map_err(|error| anyhow!("{}", error))?
+                {
+                    Some(id) => match output {
+                        VerifiedRefOutput::Named => println!("{} {}", id, reference),
+                        VerifiedRefOutput::ObjectId => println!("{}", id),
+                        VerifiedRefOutput::Quiet => {}
+                    },
+                    None if matches!(output, VerifiedRefOutput::Quiet) => mrml_runtime::exit_process(1),
+                    None => return Err(anyhow!("'{}' - not a valid ref", reference)),
+                }
             }
             Ok(())
         }
