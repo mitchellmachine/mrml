@@ -480,13 +480,34 @@ mod tests {
     };
     use mrml_crypto::{ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SECRET_KEY_BYTES, ml_dsa_65_keygen};
     use mrml_openpgp::SigningKeyV6;
-    use mrml_runtime::{process_id, remove_dir_all, write_new_file};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use mrml_runtime::{DirectoryCapability, process_id, remove_dir_all, write_new_file};
 
-    fn root(label: &str) -> Text {
-        join_path(
-            &mrml_runtime::temporary_directory(),
-            &mrml_runtime::mrml_format!("mrml-trust-policy-{label}-{}", process_id()),
-        )
+    struct PolicyScratch(Text);
+
+    impl PolicyScratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let parent = mrml_runtime::temporary_directory();
+            let name = mrml_runtime::mrml_format!(
+                "mrml-trust-policy-{}-{}",
+                process_id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            );
+            DirectoryCapability::open_root(&parent)
+                .unwrap()
+                .create_directory(&name, 0o700)
+                .unwrap();
+            Self(join_path(&parent, &name))
+        }
+
+        fn path(&self, child: &str) -> Text {
+            join_path(&self.0, child)
+        }
+
+        fn cleanup(self) {
+            remove_dir_all(&self.0).unwrap();
+        }
     }
 
     fn pair() -> AuthorizedHybridPair {
@@ -526,15 +547,15 @@ mod tests {
     }
 
     fn fixture() -> (
-        Text,
+        PolicyScratch,
         LinuxDurableTrustPolicyStore,
         TrustPolicyState,
         EmergencyRecoveryAuthority,
         EmergencyRecoveryAuthority,
         AuthorizedHybridPair,
     ) {
-        let root = root("fixture");
-        let _ = remove_dir_all(&root);
+        let scratch = PolicyScratch::new();
+        let root = scratch.path("policy");
         let repository = RepositoryIdentity::parse("owner/repository").unwrap();
         let pair = pair();
         let authority = EmergencyRecoveryAuthority::new(
@@ -568,12 +589,13 @@ mod tests {
         ))
         .unwrap();
         let store = LinuxDurableTrustPolicyStore::create(&root, &state).unwrap();
-        (root, store, state, authority, next_authority, pair)
+        (scratch, store, state, authority, next_authority, pair)
     }
 
     #[test]
     fn create_reopen_torn_tamper_and_stale_lock_fail_closed() {
-        let (root, store, state, _, _, _) = fixture();
+        let (scratch, store, state, _, _, _) = fixture();
+        let root = scratch.path("policy");
         assert_eq!(store.load().unwrap(), state);
         assert_eq!(
             LinuxDurableTrustPolicyStore::open(&root)
@@ -667,14 +689,14 @@ mod tests {
         file.sync().unwrap();
         assert!(LinuxDurableTrustPolicyStore::open(&root).is_err());
         drop(file);
-        remove_dir_all(&root).unwrap();
+        scratch.cleanup();
     }
 
     #[test]
     fn retained_policy_root_survives_ambient_replacement() {
-        let (root, _ambient, state, _, _, _) = fixture();
-        let displaced = mrml_runtime::mrml_format!("{root}-displaced");
-        let _ = remove_dir_all(&displaced);
+        let (scratch, _ambient, state, _, _, _) = fixture();
+        let root = scratch.path("policy");
+        let displaced = scratch.path("displaced");
         let capability = mrml_runtime::DirectoryCapability::open_root(&root).unwrap();
         let store = LinuxDurableTrustPolicyStore::open_capability(capability).unwrap();
         mrml_runtime::rename_file(&root, &displaced).unwrap();
@@ -688,19 +710,15 @@ mod tests {
             &root,
             "trust-policy.current",
         )));
-        remove_dir_all(&root).unwrap();
-        remove_dir_all(&displaced).unwrap();
+        scratch.cleanup();
     }
 
     #[test]
     fn retained_policy_creation_survives_ambient_replacement() {
-        let (fixture_root, fixture_store, state, _, _, _) = fixture();
+        let (scratch, fixture_store, state, _, _, _) = fixture();
         drop(fixture_store);
-        remove_dir_all(&fixture_root).unwrap();
-        let root = root("create-retained");
-        let displaced = mrml_runtime::mrml_format!("{root}-displaced");
-        let _ = remove_dir_all(&root);
-        let _ = remove_dir_all(&displaced);
+        let root = scratch.path("create-retained");
+        let displaced = scratch.path("displaced");
         create_dir_all(&root).unwrap();
         let capability = mrml_runtime::DirectoryCapability::open_root(&root).unwrap();
         mrml_runtime::rename_file(&root, &displaced).unwrap();
@@ -718,13 +736,13 @@ mod tests {
         )));
 
         drop(store);
-        remove_dir_all(&root).unwrap();
-        remove_dir_all(&displaced).unwrap();
+        scratch.cleanup();
     }
 
     #[test]
     fn emergency_update_reopens_exact_next_state_and_replay_is_stale() {
-        let (root, store, state, authority, next_authority, pair) = fixture();
+        let (scratch, store, state, authority, next_authority, pair) = fixture();
+        let root = scratch.path("policy");
         let next_policy = TrustPolicyState::from_emergency_candidate_for_test(candidate(
             state.repository().clone(),
             pair,
@@ -786,6 +804,6 @@ mod tests {
             ),
         );
         assert_eq!(replay.err(), Some(TrustPolicyFileError::StaleGeneration));
-        remove_dir_all(&root).unwrap();
+        scratch.cleanup();
     }
 }
