@@ -44,6 +44,26 @@ fn workspace(components: Vec<Component>) -> Workspace {
 }
 
 #[test]
+fn workspace_graph_validation_reports_exact_output_and_missing_action_errors() {
+    let mut workspace = load_workspace().unwrap();
+    let fixture = workspace
+        .components
+        .iter_mut()
+        .find(|component| component.id == "org.mrml.library.json")
+        .unwrap();
+    fixture.outputs = vec!["different_name:lib".into()];
+    assert_eq!(
+        workspace_validation::validate(&workspace.components),
+        Err("RustLibraryOutputDrift { component: org.mrml.library.json, outputs: different_name, libraries: mrml_json }".into())
+    );
+
+    assert_eq!(
+        workspace_validation::validate(&[component("fixture", &[])]),
+        Err("NativeActionMissing { component: org.mrml.fixture }".into())
+    );
+}
+
+#[test]
 #[ignore = "requires the pinned native host toolchain"]
 fn cold_declared_test_compiles_and_links_restricted_provider() {
     let host = host_family().unwrap();
