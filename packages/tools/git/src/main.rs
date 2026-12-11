@@ -598,7 +598,7 @@ fn help() {
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
-        "[-C PATH] show-ref --verify [--hash|-s|--quiet|-q] [--] <exact-local-ref>...",
+        "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
         "[-C PATH] show-ref [--branches] [--tags]",
@@ -616,10 +616,34 @@ fn is_show_ref_verification(args: &[Text]) -> bool {
     args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--verify")
 }
 
+fn parse_show_ref_abbreviation(
+    arg: &str,
+    hash_only: &mut bool,
+    abbreviation: &mut Option<usize>,
+) -> Result<bool> {
+    if arg == "--abbrev" {
+        *abbreviation = Some(0);
+        return Ok(true);
+    }
+    let length = if let Some(value) = arg.strip_prefix("--abbrev=") {
+        value
+    } else if let Some(value) = arg.strip_prefix("--hash=").or_else(|| arg.strip_prefix("-s")) {
+        *hash_only = true;
+        value
+    } else {
+        return Ok(false);
+    };
+    let length = length.parse::<usize>()
+        .map_err(|_| anyhow!("show-ref abbreviation requires a nonnegative length"))?;
+    *abbreviation = (length > 0).then_some(length);
+    Ok(true)
+}
+
 fn show_ref_verify(repository: Option<&str>, args: &[Text]) -> Result<()> {
     let mut dereference = false;
     let mut quiet = false;
     let mut hash_only = false;
+    let mut abbreviation = None;
     let mut options = true;
     let mut references = Vector::new();
     for arg in args {
@@ -631,7 +655,11 @@ fn show_ref_verify(repository: Option<&str>, args: &[Text]) -> Result<()> {
                 "-d" | "--dereference" => dereference = true,
                 "-q" | "--quiet" => quiet = true,
                 "-s" | "--hash" => hash_only = true,
-                _ => return Err(anyhow!("unsupported show-ref --verify option {}", arg)),
+                _ => {
+                    if !parse_show_ref_abbreviation(arg, &mut hash_only, &mut abbreviation)? {
+                        return Err(anyhow!("unsupported show-ref --verify option {}", arg));
+                    }
+                }
             }
         } else {
             if references.len() >= 64 {
@@ -644,27 +672,30 @@ fn show_ref_verify(repository: Option<&str>, args: &[Text]) -> Result<()> {
         let _ = mrml_runtime::write_stderr(format_args!("fatal: --verify requires a reference\n"));
         mrml_runtime::exit_process(128);
     }
-    for reference in references {
-        let resolved = Repository::verified_local_ref_at(
-            repository.unwrap_or("."), reference, dereference && !quiet,
-        ).map_err(|error| anyhow!("{}", error))?;
-        let Some((id, peeled)) = resolved else {
-            if quiet {
-                mrml_runtime::exit_process(1);
+    let missing = Repository::show_ref_verification(
+        repository.unwrap_or("."),
+        &references,
+        dereference && !quiet,
+        if quiet { None } else { abbreviation },
+        |reference, id, peeled| {
+            if !quiet {
+                if hash_only {
+                    println!("{}", id);
+                } else {
+                    println!("{} {}", id, reference);
+                }
+                if let Some(peeled) = peeled {
+                    println!("{} {}^{{}}", peeled, reference);
+                }
             }
-            let _ = mrml_runtime::write_stderr(format_args!("fatal: '{}' - not a valid ref\n", reference));
-            mrml_runtime::exit_process(128);
-        };
-        if !quiet {
-            if hash_only {
-                println!("{}", id);
-            } else {
-                println!("{} {}", id, reference);
-            }
-            if let Some(peeled) = peeled {
-                println!("{} {}^{{}}", peeled, reference);
-            }
+        },
+    ).map_err(|error| anyhow!("{}", error))?;
+    if let Some(reference) = missing {
+        if quiet {
+            mrml_runtime::exit_process(1);
         }
+        let _ = mrml_runtime::write_stderr(format_args!("fatal: '{}' - not a valid ref\n", reference));
+        mrml_runtime::exit_process(128);
     }
     Ok(())
 }
@@ -687,19 +718,10 @@ fn show_ref_listing(repository: Option<&str>, args: &[Text]) -> Result<()> {
                 "--tags" => tags = true,
                 "-d" | "--dereference" => dereference = true,
                 "-s" | "--hash" => hash_only = true,
-                "--abbrev" => abbreviation = Some(0),
                 _ => {
-                    let length = if let Some(value) = arg.strip_prefix("--abbrev=") {
-                        value
-                    } else if let Some(value) = arg.strip_prefix("--hash=").or_else(|| arg.strip_prefix("-s")) {
-                        hash_only = true;
-                        value
-                    } else {
+                    if !parse_show_ref_abbreviation(arg, &mut hash_only, &mut abbreviation)? {
                         return Err(anyhow!("unsupported show-ref listing option {}", arg));
-                    };
-                    let length = length.parse::<usize>()
-                        .map_err(|_| anyhow!("show-ref abbreviation requires a nonnegative length"))?;
-                    abbreviation = (length > 0).then_some(length);
+                    }
                 }
             }
         } else {

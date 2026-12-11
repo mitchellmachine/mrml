@@ -732,14 +732,44 @@ impl Repository {
         dereference: bool,
     ) -> Result<Option<(ObjectId, Option<ObjectId>)>, RepositoryError> {
         validate_local_inspection_ref(reference)?;
-        let repo = Self::discover_layout(start, true)?;
+        Self::discover_layout(start, true)?.verified_local_ref(reference, dereference)
+    }
+
+    fn verified_local_ref(
+        &self, reference: &str, dereference: bool,
+    ) -> Result<Option<(ObjectId, Option<ObjectId>)>, RepositoryError> {
         let id = if reference == "HEAD" {
-            repo.head()?
+            self.head()?
         } else {
-            repo.read_reference(reference)?
+            self.read_reference(reference)?
         };
-        id.map(|id| repo.inspect_ref_object(id, dereference).map(|peeled| (id, peeled)))
+        id.map(|id| self.inspect_ref_object(id, dereference).map(|peeled| (id, peeled)))
             .transpose()
+    }
+
+    /// Verify and display exact refs in order, returning the first missing ref.
+    pub fn show_ref_verification<'a>(
+        start: &str,
+        references: &[&'a str],
+        dereference: bool,
+        abbreviation: Option<usize>,
+        mut display: impl FnMut(&str, Text, Option<Text>),
+    ) -> Result<Option<&'a str>, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let mut prefixes = None;
+        for &reference in references {
+            validate_local_inspection_ref(reference)?;
+            let Some((id, peeled)) = repo.verified_local_ref(reference, dereference)? else {
+                return Ok(Some(reference));
+            };
+            if abbreviation.is_some() && prefixes.is_none() {
+                prefixes = repo.ref_display_prefixes(abbreviation)?;
+            }
+            let id = Self::render_ref_id(id, prefixes.as_ref())?;
+            let peeled = peeled.map(|id| Self::render_ref_id(id, prefixes.as_ref())).transpose()?;
+            display(reference, id, peeled);
+        }
+        Ok(None)
     }
 
     /// Check the exact ref record without dereferencing its object or symbolic target.
@@ -1799,29 +1829,38 @@ impl Repository {
         let refs: Vector<_> = refs.into_iter()
             .filter(|(name, _)| name == "HEAD" || select(name))
             .collect();
-        let names = if abbreviation.is_some_and(|length| length < repo.object_format.hash_len() * 2)
-            && !refs.is_empty()
-        {
-            if abbreviation == Some(0) {
-                repo.recovery_log_config()?;
-            }
-            Some(repo.object_names_for_abbreviation(true)?)
-        } else {
-            None
-        };
-        let format_id = |id: ObjectId| -> Result<Text, RepositoryError> {
-            let hex = id.to_hex();
-            if let Some((ids, automatic)) = &names {
-                let minimum = abbreviation.filter(|length| *length != 0).unwrap_or(*automatic).max(4);
-                let length = Self::unique_object_prefix_len(ids, id, &hex, minimum)?;
-                return Ok(Text::from(&hex[..length]));
-            }
-            Ok(hex)
-        };
+        let prefixes = if refs.is_empty() { None } else { repo.ref_display_prefixes(abbreviation)? };
         refs.into_iter().map(|(name, id)| {
             let peeled = repo.inspect_ref_object(id, dereference)?;
-            Ok((name, format_id(id)?, peeled.map(format_id).transpose()?))
+            let id = Self::render_ref_id(id, prefixes.as_ref())?;
+            let peeled = peeled.map(|id| Self::render_ref_id(id, prefixes.as_ref())).transpose()?;
+            Ok((name, id, peeled))
         }).collect()
+    }
+
+    fn ref_display_prefixes(
+        &self, abbreviation: Option<usize>,
+    ) -> Result<Option<(Vector<ObjectId>, usize)>, RepositoryError> {
+        let Some(length) = abbreviation.filter(|&length| length < self.object_format.hash_len() * 2) else {
+            return Ok(None);
+        };
+        if length == 0 {
+            self.recovery_log_config()?;
+        }
+        let (ids, automatic) = self.object_names_for_abbreviation(true)?;
+        let minimum = if length == 0 { automatic } else { length.max(4) };
+        Ok(Some((ids, minimum)))
+    }
+
+    fn render_ref_id(
+        id: ObjectId, prefixes: Option<&(Vector<ObjectId>, usize)>,
+    ) -> Result<Text, RepositoryError> {
+        let hex = id.to_hex();
+        if let Some((ids, minimum)) = prefixes {
+            let length = Self::unique_object_prefix_len(ids, id, &hex, *minimum)?;
+            return Ok(Text::from(&hex[..length]));
+        }
+        Ok(hex)
     }
 
     fn physical_ref_roots(&self, include_remote_head: bool) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
