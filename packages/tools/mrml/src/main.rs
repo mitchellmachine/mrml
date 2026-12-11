@@ -21,6 +21,7 @@ mod input_audit;
 mod module_inputs;
 #[path = "../../../libraries/package-format/src/interface_catalog.rs"]
 pub mod interface_catalog;
+mod interface_cli;
 pub mod isolation;
 pub mod loader;
 pub mod manifest;
@@ -91,7 +92,6 @@ mod boot_package_core;
 #[path = "../../../libraries/package-format/src/release.rs"]
 #[allow(dead_code)]
 mod boot_release_core;
-use schema::InterfaceSchema;
 
 const MAX_WORKSPACE_BYTES: u64 = 1024 * 1024;
 const MAX_COMPONENTS: usize = 256;
@@ -304,7 +304,7 @@ fn run() -> Result<(), String> {
         "audit" => audit(&workspace, &args[1..]),
         "assurance" => assurance::command(&workspace, &args[1..]),
         "manifest" => manifest_command(&workspace, &args[1..]),
-        "interface" => interface_command(&args[1..]),
+        "interface" => interface_cli::run(&args[1..]),
         "package" => package_command(&workspace, &args[1..]),
         "release" => release_command(&workspace, &args[1..]),
         command @ ("image" | "publish") => Err(format!(
@@ -1960,47 +1960,6 @@ fn classified_package_dependencies(
     }
     classified.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(classified)
-}
-
-fn interface_command(args: &[String]) -> Result<(), String> {
-    if args.len() != 3 || args[0] != "generate-rust" {
-        return Err("InterfaceUsageError { expected: generate-rust SCHEMA OUTPUT }".into());
-    }
-    let input_path = Path::new(&args[1]);
-    let metadata = fs::metadata(input_path)
-        .map_err(|error| format!("InterfaceSchemaMetadataError {{ detail: {error} }}"))?;
-    if metadata.len() == 0 || metadata.len() > schema::MAX_INTERFACE_SCHEMA_BYTES as u64 {
-        return Err(format!(
-            "InterfaceSchemaLengthError {{ bytes: {} }}",
-            metadata.len()
-        ));
-    }
-    let bytes = fs::read(input_path)
-        .map_err(|error| format!("InterfaceSchemaReadError {{ detail: {error} }}"))?;
-    let schema = InterfaceSchema::parse(&bytes)
-        .map_err(|error| format!("InterfaceSchemaError {{ detail: {error:?} }}"))?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&args[2])
-        .map_err(|error| format!("InterfaceOutputCreateError {{ detail: {error} }}"))?;
-    output
-        .write_all(schema.generate_rust().as_bytes())
-        .map_err(|error| format!("InterfaceOutputWriteError {{ detail: {error} }}"))?;
-    output
-        .sync_all()
-        .map_err(|error| format!("InterfaceOutputSyncError {{ detail: {error} }}"))?;
-    let fingerprint = schema
-        .fingerprint()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    println!(
-        "interface={} generation={} fingerprint={fingerprint}",
-        schema.identity().name(),
-        schema.identity().generation()
-    );
-    Ok(())
 }
 
 fn find_root() -> Result<PathBuf, String> {
