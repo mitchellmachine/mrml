@@ -598,6 +598,8 @@ fn help() {
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
+        "[-C PATH] show-ref --verify [--hash|-s|--quiet|-q] [--] <exact-local-ref>",
+        "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
     ] {
@@ -606,6 +608,21 @@ fn help() {
     println!(
         "\nPulls are fast-forward only. Native SSH is experimental and disabled unless MRML_GIT_EXPERIMENTAL_SSH=1; HTTPS is the production transport. Private-key files are disabled by default and accepted only by the explicit development provider with MRML_GIT_DEVELOPMENT_KEY_FILES=1; production uses narrow signer and credential providers. Capability-authorized isolated service routing remains planned. Fetch and clone install advertised branch references only; tag references are not installed. No command invokes host Git, GnuPG, or OpenSSH."
     );
+}
+
+#[derive(Clone, Copy)]
+enum VerifiedRefOutput {
+    Named,
+    ObjectId,
+    Quiet,
+}
+
+fn verified_ref_output(flag: &str) -> Option<VerifiedRefOutput> {
+    match flag {
+        "--hash" | "-s" => Some(VerifiedRefOutput::ObjectId),
+        "--quiet" | "-q" => Some(VerifiedRefOutput::Quiet),
+        _ => None,
+    }
 }
 
 fn require_arguments<'a>(command: &str, arguments: &'a [Text]) -> Result<&'a [Text]> {
@@ -3167,14 +3184,32 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        "show-ref" => {
-            let (quiet, args) = match tail {
-                [quiet, verify, args @ ..] | [verify, quiet, args @ ..]
-                    if verify == "--verify" && matches!(quiet.as_str(), "--quiet" | "-q") =>
-                {
-                    (true, args)
+        "show-ref" if tail.first().is_some_and(|flag| flag == "--exists") => {
+            let reference = match &tail[1..] {
+                [reference] if reference != "--" => reference,
+                [separator, reference] if separator == "--" => reference,
+                [] => return Err(anyhow!("--exists requires a reference")),
+                _ => return Err(anyhow!("--exists requires exactly one reference")),
+            };
+            match Repository::local_ref_exists_at(repository.unwrap_or("."), reference) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    let _ = mrml_runtime::write_stderr(format_args!("error: reference does not exist\n"));
+                    mrml_runtime::exit_process(2)
                 }
-                [verify, args @ ..] if verify == "--verify" => (false, args),
+                Err(error) => {
+                    let _ = mrml_runtime::write_stderr(format_args!("error: {error}\n"));
+                    mrml_runtime::exit_process(1)
+                }
+            }
+        }
+        "show-ref" => {
+            let (output, args) = match tail {
+                [verify, flag, args @ ..] | [flag, verify, args @ ..]
+                    if verify == "--verify" && verified_ref_output(flag).is_some() => {
+                    (verified_ref_output(flag).unwrap_or(VerifiedRefOutput::Named), args)
+                }
+                [verify, args @ ..] if verify == "--verify" => (VerifiedRefOutput::Named, args),
                 _ => return Err(anyhow!("expected show-ref --verify with one local branch or tag ref")),
             };
             let reference = match args {
@@ -3185,9 +3220,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
             match Repository::verified_local_ref_at(repository.unwrap_or("."), reference)
                 .map_err(|error| anyhow!("{}", error))?
             {
-                Some(id) if !quiet => println!("{} {}", id, reference),
-                Some(_) => {}
-                None if quiet => mrml_runtime::exit_process(1),
+                Some(id) => match output {
+                    VerifiedRefOutput::Named => println!("{} {}", id, reference),
+                    VerifiedRefOutput::ObjectId => println!("{}", id),
+                    VerifiedRefOutput::Quiet => {}
+                },
+                None if matches!(output, VerifiedRefOutput::Quiet) => mrml_runtime::exit_process(1),
                 None => return Err(anyhow!("'{}' - not a valid ref", reference)),
             }
             Ok(())
@@ -3375,8 +3413,8 @@ fn application_main() -> Result<()> {
             && (selector.starts_with("refs/tags/") || selector.ends_with("^{commit}") || selector.ends_with("^{tag}"))
             && !selector.strip_suffix("^{commit}").or_else(|| selector.strip_suffix("^{tag}")).unwrap_or(selector).contains('^'));
     let verify_ref = cli.command == "show-ref" && match &cli.arguments[..] {
-        [verify, ..] if verify == "--verify" => true,
-        [quiet, verify, ..] => matches!(quiet.as_str(), "--quiet" | "-q") && verify == "--verify",
+        [verify, ..] if matches!(verify.as_str(), "--verify" | "--exists") => true,
+        [flag, verify, ..] => verified_ref_output(flag).is_some() && verify == "--verify",
         _ => false,
     };
     if verify_revision || inspect_tag_kind || verify_ref {

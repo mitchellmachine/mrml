@@ -725,19 +725,51 @@ impl Repository {
         if commit_only { repo.peel_commit(id) } else { Ok(id) }
     }
 
-    /// Verify the stored target of a fully qualified local branch or tag ref.
+    /// Verify the stored target of HEAD or a fully qualified local branch or tag.
     pub fn verified_local_ref_at(start: &str, reference: &str) -> Result<Option<ObjectId>, RepositoryError> {
-        if reference.len() > 4096
-            || !(reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
-        {
-            return Err(RepositoryError::InvalidReference);
-        }
+        validate_local_inspection_ref(reference)?;
         let repo = Self::discover_layout(start, true)?;
-        let id = repo.read_reference(reference)?;
+        let id = if reference == "HEAD" {
+            repo.head()?
+        } else {
+            repo.read_reference(reference)?
+        };
         if let Some(id) = id {
             repo.read_object(id)?;
         }
         Ok(id)
+    }
+
+    /// Check the exact ref record without dereferencing its object or symbolic target.
+    pub fn local_ref_exists_at(start: &str, reference: &str) -> Result<bool, RepositoryError> {
+        validate_local_inspection_ref(reference)?;
+        let repo = Self::discover_layout(start, true)?;
+        let directory = if reference == "HEAD" {
+            repo.worktree_admin()
+        } else {
+            &repo.git_dir
+        };
+        if let Some(file) = try_open_inspection_ref(directory, reference)? {
+            let bytes = read_open_file_bounded(file, 4096)?;
+            let value = core::str::from_utf8(&bytes)
+                .map_err(|_| RepositoryError::InvalidReference)?
+                .trim();
+            if let Some(target) = value.strip_prefix("ref: ") {
+                validate_reference(target)?;
+            } else if ObjectId::parse_for(repo.object_format, value).is_none() {
+                return Err(RepositoryError::InvalidReference);
+            }
+            return Ok(true);
+        }
+        if reference == "HEAD" {
+            return Ok(false);
+        }
+        let Some(file) = try_open_inspection_ref(&repo.git_dir, "packed-refs")? else {
+            return Ok(false);
+        };
+        let bytes = read_open_file_bounded(file, MAX_PACKED_REFS_BYTES)?;
+        let text = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
+        Ok(repo.parse_packed_reference_records(text)?.iter().any(|(name, _, _)| name == reference))
     }
 
     pub fn branch_name_at(start: &str) -> Result<Option<Text>, RepositoryError> {
@@ -5070,6 +5102,26 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
         p += 1;
     }
     p == pattern.len()
+}
+
+fn try_open_inspection_ref(directory: &str, relative: &str) -> Result<Option<File>, RepositoryError> {
+    #[cfg(windows)]
+    let file = File::try_open_regular(&join_path(directory, relative))?;
+    #[cfg(target_os = "linux")]
+    let file = DirectoryCapability::open_root(directory)?.try_open_regular(relative)?;
+    Ok(file)
+}
+
+fn validate_local_inspection_ref(reference: &str) -> Result<(), RepositoryError> {
+    if reference == "HEAD" {
+        return Ok(());
+    }
+    if reference.len() > 4096
+        || !(reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
+    {
+        return Err(RepositoryError::InvalidReference);
+    }
+    validate_reference(reference)
 }
 
 fn validate_reference(reference: &str) -> Result<(), RepositoryError> {
