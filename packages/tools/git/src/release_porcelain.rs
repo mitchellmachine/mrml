@@ -89,7 +89,7 @@ fn short_status_path(prefix: &str, mut path: &str) -> Result<Text, RepositoryErr
     Ok(relative)
 }
 
-fn record(out: &mut Text, x: char, y: char, path: &str, prefix: &str) -> Result<(), RepositoryError> {
+fn record(out: &mut Text, x: char, y: char, path: &str, prefix: &str, nul: bool) -> Result<(), RepositoryError> {
     let relative;
     let path = if prefix.is_empty() {
         path
@@ -99,11 +99,46 @@ fn record(out: &mut Text, x: char, y: char, path: &str, prefix: &str) -> Result<
     };
     if out.len() + path.len() + 8 > MAX_INDEX_BYTES { return Err(RepositoryError::FileTooLarge); }
     out.push(x); out.push(y); out.push(' ');
-    if path.contains(' ') { out.push('"'); }
+    if !nul && path.contains(' ') { out.push('"'); }
     out.push_str(path);
-    if path.contains(' ') { out.push('"'); }
-    out.push('\n');
+    if !nul && path.contains(' ') { out.push('"'); }
+    out.push(if nul { '\0' } else { '\n' });
     Ok(())
+}
+
+enum StatusOutput {
+    ShortBranch,
+    V1 { nul: bool },
+    V2 { branch: bool, nul: bool },
+}
+
+fn append_v2(out: &mut Text, row: Text, nul: bool) -> Result<(), RepositoryError> {
+    if out.len() + row.len() + 1 > MAX_INDEX_BYTES {
+        return Err(RepositoryError::FileTooLarge);
+    }
+    out.push_str(&row);
+    out.push(if nul { '\0' } else { '\n' });
+    Ok(())
+}
+
+fn tracked_v2(
+    format: ObjectFormat,
+    status: (char, char),
+    entries: (Option<&IndexEntry>, Option<&IndexEntry>),
+    worktree_mode: u32,
+    path: &str,
+) -> Text {
+    let letter = |value| if value == ' ' { '.' } else { value };
+    let (x, y) = (letter(status.0), letter(status.1));
+    let details = |entry: Option<&IndexEntry>| match entry {
+        Some(entry) => (entry.mode, entry.id.to_hex()),
+        None => (0, ObjectId::zero(format).to_hex()),
+    };
+    let (head_mode, head_id) = details(entries.0);
+    let (index_mode, index_id) = details(entries.1);
+    mrml_runtime::mrml_format!(
+        "1 {x}{y} N... {head_mode:06o} {index_mode:06o} {worktree_mode:06o} {head_id} {index_id} {path}"
+    )
 }
 
 fn short_status_file(root: &str, relative: &str, limit: usize) -> Result<Option<Vector<u8>>, RepositoryError> {
@@ -166,13 +201,115 @@ fn tracking_value<'a>(
     Ok(value)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum StatusUntracked {
+    No,
+    Normal,
+    All,
+}
+
+impl StatusUntracked {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "normal" => Some(Self::Normal),
+            "all" => Some(Self::All),
+            _ if ["", "no", "false", "off"].iter().any(|word| value.eq_ignore_ascii_case(word)) => Some(Self::No),
+            _ if ["yes", "true", "on"].iter().any(|word| value.eq_ignore_ascii_case(word)) => Some(Self::Normal),
+            _ => {
+                let value = status_boolean_number(value)?;
+                Some(if value == 0 { Self::No } else { Self::Normal })
+            }
+        }
+    }
+}
+
+fn status_boolean_number(value: &str) -> Option<i32> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, value) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    if !value.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    let (value, multiplier) = match value.as_bytes().last() {
+        Some(b'k' | b'K') => (&value[..value.len() - 1], 1 << 10),
+        Some(b'm' | b'M') => (&value[..value.len() - 1], 1 << 20),
+        Some(b'g' | b'G') => (&value[..value.len() - 1], 1 << 30),
+        _ => (value, 1),
+    };
+    let (digits, radix) = if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        (hex, 16)
+    } else if value.starts_with('0') {
+        (value, 8)
+    } else {
+        (value, 10)
+    };
+    if digits.starts_with(['+', '-']) { return None; }
+    let magnitude = i64::from(u32::from_str_radix(digits, radix).ok()?).checked_mul(multiplier)?;
+    i32::try_from(if negative { -magnitude } else { magnitude }).ok()
+}
+
+fn status_config_mode(line: &str) -> Result<StatusUntracked, RepositoryError> {
+    if line.eq_ignore_ascii_case("showuntrackedfiles") {
+        return Ok(StatusUntracked::Normal);
+    }
+    let (key, value) = line.split_once('=').ok_or(RepositoryError::UnsupportedLayout)?;
+    if !key.trim().eq_ignore_ascii_case("showuntrackedfiles") {
+        return Err(RepositoryError::UnsupportedLayout);
+    }
+    let value = value.trim_start();
+    let value = if let Some(quoted) = value.strip_prefix('"') {
+        let (value, rest) = quoted.split_once('"').ok_or(RepositoryError::UnsupportedLayout)?;
+        let rest = rest.trim_start();
+        if !rest.is_empty() && !rest.starts_with(['#', ';']) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        value
+    } else {
+        value.split(['#', ';']).next().unwrap_or("").trim_end()
+    };
+    if value.contains(['"', '\\']) || value.chars().any(char::is_control) {
+        return Err(RepositoryError::UnsupportedLayout);
+    }
+    StatusUntracked::parse(value).ok_or(RepositoryError::InvalidStatusUntrackedMode)
+}
+
+fn status_config(root: &str) -> Result<Text, RepositoryError> {
+    let bytes = short_status_file(root, "config", 1024 * 1024)?
+        .ok_or(RepositoryError::UnsupportedLayout)?;
+    Text::try_from_utf8(bytes).map_err(|_| RepositoryError::UnsupportedLayout)
+}
+
 impl Repository {
     pub fn release_porcelain_at(start: &str, all: bool) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, all, false)
+        Self::release_porcelain_with_options(start, all.then_some(StatusUntracked::All), false)
+    }
+
+    pub fn release_porcelain_z_at(start: &str, all: bool) -> Result<Text, RepositoryError> {
+        Self::release_porcelain_with_options(start, all.then_some(StatusUntracked::All), true)
+    }
+
+    pub fn release_porcelain_with_options(
+        start: &str,
+        untracked: Option<StatusUntracked>,
+        nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::status_rows_at(start, untracked, StatusOutput::V1 { nul })
+    }
+
+    pub fn release_porcelain_v2_at(
+        start: &str,
+        untracked: Option<StatusUntracked>,
+        branch: bool,
+        nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul })
     }
 
     pub fn short_branch_status_at(start: &str) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, false, true)
+        Self::status_rows_at(start, None, StatusOutput::ShortBranch)
     }
 
     fn short_status_head(&self) -> Result<(Option<Text>, Option<ObjectId>), RepositoryError> {
@@ -278,7 +415,15 @@ impl Repository {
         )))
     }
 
-    fn status_rows_at(start: &str, all: bool, short_branch: bool) -> Result<Text, RepositoryError> {
+    fn status_rows_at(
+        start: &str,
+        untracked_override: Option<StatusUntracked>,
+        output: StatusOutput,
+    ) -> Result<Text, RepositoryError> {
+        let short_branch = matches!(output, StatusOutput::ShortBranch);
+        let v2 = matches!(output, StatusOutput::V2 { .. });
+        let print_branch = short_branch || matches!(output, StatusOutput::V2 { branch: true, .. });
+        let nul = matches!(output, StatusOutput::V1 { nul: true } | StatusOutput::V2 { nul: true, .. });
         #[cfg(windows)]
         let mut status_directory_pins = Vector::new();
         let (repo, prefix) = if short_branch {
@@ -314,35 +459,23 @@ impl Repository {
         } else {
             (Self::discover_layout(start, true)?, Text::new())
         };
-        for entry in read_directory(&repo.git_dir)? {
-            if entry.name.eq_ignore_ascii_case("info") {
-                if !entry.is_directory || entry.is_symlink { return Err(RepositoryError::UnsupportedLayout); }
-                let info = join_path(&repo.git_dir, &entry.name);
-                for item in read_directory(&info)? {
-                    if item.name.eq_ignore_ascii_case("attributes") { return Err(RepositoryError::UnsupportedLayout); }
-                    if item.name.eq_ignore_ascii_case("exclude") {
-                        if item.is_directory || item.is_symlink { return Err(RepositoryError::UnsupportedLayout); }
-                        let excluded = read_file_text_bounded(&join_path(&info,&item.name),65536)?;
-                        if excluded.lines().any(|line| !line.is_empty() && !line.starts_with('#')) {
-                            return Err(RepositoryError::UnsupportedLayout);
-                        }
-                    }
-                }
-            }
-        }
-        let config = read_file_text_bounded(&join_path(&repo.git_dir, "config"), 1024 * 1024)?;
+        let config = status_config(&repo.git_dir)?;
+        let mut configured_untracked = None;
         let mut section = "";
         for raw in config.lines() {
             let line = raw.trim();
-            if short_branch && line.ends_with('\\') {
+            if line.ends_with('\\') {
                 return Err(RepositoryError::UnsupportedLayout);
             }
             if line.starts_with('[') {
-                section = line;
-                if short_branch {
-                    let inner = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                section = line.split_at_checked("[status]".len())
+                    .filter(|(header, tail)| header.eq_ignore_ascii_case("[status]")
+                        && (tail.trim().is_empty() || tail.trim_start().starts_with(['#', ';'])))
+                    .map_or(line, |_| "[status]");
+                if print_branch {
+                    let inner = section.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                         .ok_or(RepositoryError::UnsupportedLayout)?;
-                    if !matches!(inner, "core" | "extensions" | "user" | "gpg" | "gpg \"ssh\"") {
+                    if !matches!(inner, "status" | "core" | "extensions" | "user" | "gpg" | "gpg \"ssh\"") {
                         let (kind, name) = inner.split_once(" \"").ok_or(RepositoryError::UnsupportedLayout)?;
                         let name = name.strip_suffix('"').ok_or(RepositoryError::UnsupportedLayout)?;
                         if !matches!(kind, "branch" | "remote") || !ordinary(name) || name.contains(' ') {
@@ -353,6 +486,10 @@ impl Repository {
                 continue;
             }
             if line.is_empty() || line.starts_with(['#',';']) { continue; }
+            if section == "[status]" {
+                configured_untracked = Some(status_config_mode(line)?);
+                continue;
+            }
             let (key, value) = line.split_once('=').ok_or(RepositoryError::UnsupportedLayout)?;
             let key = key.trim(); let value = value.trim();
             let safe = match section {
@@ -371,18 +508,37 @@ impl Repository {
                     && !value.is_empty()
                     && !value.contains(['"', '\\', '#', ';'])
                     && !value.chars().any(char::is_control),
-                _ if short_branch && section.starts_with("[branch \"") =>
+                _ if print_branch && section.starts_with("[branch \"") =>
                     matches!(key, "remote" | "merge") && !value.contains(['"', '\\', '#', ';']),
-                _ if short_branch && section.starts_with("[remote \"") =>
+                _ if print_branch && section.starts_with("[remote \"") =>
                     matches!(key, "url" | "fetch") && !value.ends_with('\\'),
                 _ => section.starts_with("[remote \"") || section.starts_with("[branch \""),
             };
             if !safe { return Err(RepositoryError::UnsupportedLayout); }
         }
+        let untracked = untracked_override
+            .or(configured_untracked)
+            .unwrap_or(StatusUntracked::Normal);
+        for entry in read_directory(&repo.git_dir)? {
+            if entry.name.eq_ignore_ascii_case("info") {
+                if !entry.is_directory || entry.is_symlink { return Err(RepositoryError::UnsupportedLayout); }
+                let info = join_path(&repo.git_dir, &entry.name);
+                for item in read_directory(&info)? {
+                    if item.name.eq_ignore_ascii_case("attributes") { return Err(RepositoryError::UnsupportedLayout); }
+                    if untracked != StatusUntracked::No && item.name.eq_ignore_ascii_case("exclude") {
+                        if item.is_directory || item.is_symlink { return Err(RepositoryError::UnsupportedLayout); }
+                        let excluded = read_file_text_bounded(&join_path(&info,&item.name),65536)?;
+                        if excluded.lines().any(|line| !line.is_empty() && !line.starts_with('#')) {
+                            return Err(RepositoryError::UnsupportedLayout);
+                        }
+                    }
+                }
+            }
+        }
         let monitors_mode = repo.config_value("core","filemode")?.as_deref() != Some("false");
         #[cfg(windows)]
         if monitors_mode { return Err(RepositoryError::UnsupportedLayout); }
-        let branch = short_branch.then(|| repo.short_status_head()).transpose()?;
+        let branch = (short_branch || v2).then(|| repo.short_status_head()).transpose()?;
         let head = if let Some((_, id)) = &branch {
             *id
         } else {
@@ -394,7 +550,7 @@ impl Repository {
         };
         let index_path = join_path(repo.worktree_admin(), "index");
         let read_index = || {
-            if short_branch {
+            if short_branch || v2 {
                 short_status_file(repo.worktree_admin(), "index", MAX_INDEX_BYTES)
             } else {
                 Ok(Some(read_open_file_bounded(File::open_regular(&index_path)?, MAX_INDEX_BYTES)?))
@@ -418,31 +574,56 @@ impl Repository {
         let attrs = repo.read_tracked_worktree_file(".gitattributes", 65536)?;
         if attrs.is_none() && index.entry(".gitattributes").is_some() { return Err(RepositoryError::UnsupportedLayout); }
         let rules = release_attributes(attrs.as_deref().unwrap_or_default())?;
+        if untracked == StatusUntracked::No {
+            repo.check_tracked_attribute_scope(&index)?;
+        }
         let ignore_case = repo.config_value("core","ignorecase")?.as_deref() == Some("true");
         let mut paths: Vector<Text> = base.entries.iter().chain(index.entries.iter()).map(|e| e.path.clone()).collect();
         paths.sort_unstable_by(|a,b| a.as_bytes().cmp(b.as_bytes()));
         let mut previous = "";
         let mut tracking = None;
-        let mut out = match &branch {
-            Some((Some(name), id)) => match repo.short_tracking_ref(&config, name)? {
-                Some((upstream, reference)) => {
-                    let local = id.ok_or(RepositoryError::UnsupportedLayout)?;
-                    let target = repo.short_status_ref(&reference)?;
-                    let suffix = match repo.short_tracking_counts(local, target)? {
-                        None => Text::from(" [gone]"),
-                        Some((0, 0)) => Text::new(),
-                        Some((ahead, 0)) => mrml_runtime::mrml_format!(" [ahead {ahead}]"),
-                        Some((0, behind)) => mrml_runtime::mrml_format!(" [behind {behind}]"),
-                        Some((ahead, behind)) => mrml_runtime::mrml_format!(" [ahead {ahead}, behind {behind}]"),
-                    };
-                    tracking = Some((reference, target));
-                    mrml_runtime::mrml_format!("## {name}...{upstream}{suffix}\n")
+        let mut out = if let (StatusOutput::V2 { branch: true, .. }, Some((name, id))) = (&output, &branch) {
+            let mut out = Text::new();
+            let oid = id.map_or_else(|| Text::from("(initial)"), ObjectId::to_hex);
+            let label = name.as_deref().unwrap_or("(detached)");
+            append_v2(&mut out, mrml_runtime::mrml_format!("# branch.oid {oid}"), nul)?;
+            append_v2(&mut out, mrml_runtime::mrml_format!("# branch.head {label}"), nul)?;
+            if let Some(name) = name
+                && let Some((upstream, reference)) = repo.short_tracking_ref(&config, name)?
+            {
+                let local = id.ok_or(RepositoryError::UnsupportedLayout)?;
+                let target = repo.short_status_ref(&reference)?;
+                append_v2(&mut out, mrml_runtime::mrml_format!("# branch.upstream {upstream}"), nul)?;
+                if let Some((ahead, behind)) = repo.short_tracking_counts(local, target)? {
+                    append_v2(&mut out, mrml_runtime::mrml_format!("# branch.ab +{ahead} -{behind}"), nul)?;
                 }
-                None if id.is_none() => mrml_runtime::mrml_format!("## No commits yet on {name}\n"),
-                None => mrml_runtime::mrml_format!("## {name}\n"),
-            },
-            Some((None, _)) => Text::from("## HEAD (no branch)\n"),
-            None => Text::new(),
+                tracking = Some((reference, target));
+            }
+            out
+        } else if short_branch {
+            match &branch {
+                Some((Some(name), id)) => match repo.short_tracking_ref(&config, name)? {
+                    Some((upstream, reference)) => {
+                        let local = id.ok_or(RepositoryError::UnsupportedLayout)?;
+                        let target = repo.short_status_ref(&reference)?;
+                        let suffix = match repo.short_tracking_counts(local, target)? {
+                            None => Text::from(" [gone]"),
+                            Some((0, 0)) => Text::new(),
+                            Some((ahead, 0)) => mrml_runtime::mrml_format!(" [ahead {ahead}]"),
+                            Some((0, behind)) => mrml_runtime::mrml_format!(" [behind {behind}]"),
+                            Some((ahead, behind)) => mrml_runtime::mrml_format!(" [ahead {ahead}, behind {behind}]"),
+                        };
+                        tracking = Some((reference, target));
+                        mrml_runtime::mrml_format!("## {name}...{upstream}{suffix}\n")
+                    }
+                    None if id.is_none() => mrml_runtime::mrml_format!("## No commits yet on {name}\n"),
+                    None => mrml_runtime::mrml_format!("## {name}\n"),
+                },
+                Some((None, _)) => Text::from("## HEAD (no branch)\n"),
+                None => Text::new(),
+            }
+        } else {
+            Text::new()
         };
         let mut added = false;
         let mut deleted = false;
@@ -458,10 +639,12 @@ impl Repository {
                 _ => ' ',
             };
             let mut y = ' ';
+            let mut worktree_mode = 0;
             if let Some(entry) = i {
                 match repo.read_tracked_worktree_file(path, MAX_WORKTREE_FILE)? {
                     None => y = 'D',
                     Some(bytes) => {
+                        worktree_mode = entry.mode;
                         let mut bytes = bytes;
                         // Git treats a differing nonzero cached worktree size as modified
                         // before comparing the cleaned blob.
@@ -483,30 +666,46 @@ impl Repository {
                         #[cfg(target_os="linux")]
                         if monitors_mode {
                             let file = DirectoryCapability::open_root(&repo.worktree)?.open_regular(path)?;
-                            if (file.metadata()?.mode & 0o100 != 0) != (entry.mode == 0o100755) { y = 'M'; }
+                            let observed = if file.metadata()?.mode & 0o100 != 0 { 0o100755 } else { 0o100644 };
+                            if observed != entry.mode { y = 'M'; }
+                            worktree_mode = observed;
                         }
                     }
                 }
             }
-            if x != ' ' || y != ' ' { record(&mut out,x,y,path,&prefix)?; }
-        }
-        if added && deleted { return Err(RepositoryError::UnsupportedLayout); }
-        let ignore = repo.read_tracked_worktree_file(".gitignore", 65536)?.unwrap_or_default();
-        let rules = core::str::from_utf8(&ignore).map_err(|_| RepositoryError::UnsupportedLayout)?;
-        for rule in rules.lines().filter(|r| !r.is_empty() && !r.starts_with('#')) {
-            let name = rule.strip_suffix('/').unwrap_or(rule);
-            let name = name.strip_prefix("**/").unwrap_or(name);
-            let name = name.strip_prefix("*.").or_else(|| name.strip_suffix('*')).unwrap_or(name);
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
-                return Err(RepositoryError::UnsupportedLayout);
+            if x != ' ' || y != ' ' {
+                if v2 {
+                    append_v2(&mut out, tracked_v2(repo.object_format, (x, y), (h, i), worktree_mode, path), nul)?;
+                } else {
+                    record(&mut out, x, y, path, &prefix, nul)?;
+                }
             }
         }
-        let mut unknown = Vector::new();
-        let mut budget = MAX_WORKTREE_ENTRIES;
-        repo.release_untracked("",0,&index,rules,all,&mut unknown,&mut budget)?;
-        unknown.sort_unstable_by(|a,b| a.as_bytes().cmp(b.as_bytes()));
-        for path in unknown { record(&mut out,'?','?',&path,&prefix)?; }
-        let head_changed = if short_branch {
+        if added && deleted { return Err(RepositoryError::UnsupportedLayout); }
+        if untracked != StatusUntracked::No {
+            let ignore = repo.read_tracked_worktree_file(".gitignore", 65536)?.unwrap_or_default();
+            let rules = core::str::from_utf8(&ignore).map_err(|_| RepositoryError::UnsupportedLayout)?;
+            for rule in rules.lines().filter(|r| !r.is_empty() && !r.starts_with('#')) {
+                let name = rule.strip_suffix('/').unwrap_or(rule);
+                let name = name.strip_prefix("**/").unwrap_or(name);
+                let name = name.strip_prefix("*.").or_else(|| name.strip_suffix('*')).unwrap_or(name);
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+            }
+            let mut unknown = Vector::new();
+            let mut budget = MAX_WORKTREE_ENTRIES;
+            repo.release_untracked("",0,&index,rules,untracked == StatusUntracked::All,&mut unknown,&mut budget)?;
+            unknown.sort_unstable_by(|a,b| a.as_bytes().cmp(b.as_bytes()));
+            for path in unknown {
+                if v2 {
+                    append_v2(&mut out, mrml_runtime::mrml_format!("? {path}"), nul)?;
+                } else {
+                    record(&mut out, '?', '?', &path, &prefix, nul)?;
+                }
+            }
+        }
+        let head_changed = if short_branch || v2 {
             Some(repo.short_status_head()?) != branch
         } else {
             repo.head()? != head
@@ -517,11 +716,36 @@ impl Repository {
         };
         if repo.read_tracked_worktree_file(".gitattributes",65536)? != attrs
             || head_changed || upstream_changed || read_index()? != image
-            || (short_branch && read_file_text_bounded(&join_path(&repo.git_dir, "config"), 1024 * 1024)? != config)
+            || status_config(&repo.git_dir)? != config
         {
             return Err(RepositoryError::UnsupportedLayout);
         }
+        if untracked == StatusUntracked::No {
+            repo.check_tracked_attribute_scope(&index)?;
+        }
         Ok(out)
+    }
+
+    // Only attribute files along indexed paths can affect tracked comparison.
+    fn check_tracked_attribute_scope(&self, index: &Index) -> Result<(), RepositoryError> {
+        let mut previous = "";
+        let mut budget = MAX_WORKTREE_ENTRIES;
+        for entry in &index.entries {
+            let Some((parent, _)) = entry.path.rsplit_once('/') else { continue };
+            for (offset, _) in parent.match_indices('/').chain(core::iter::once((parent.len(), ""))) {
+                let ancestor = &parent[..offset];
+                if previous == ancestor || previous.strip_prefix(ancestor).is_some_and(|tail| tail.starts_with('/')) {
+                    continue;
+                }
+                budget = budget.checked_sub(1).ok_or(RepositoryError::TooManyFiles)?;
+                let path = mrml_runtime::mrml_format!("{ancestor}/.gitattributes");
+                if self.with_tracked_worktree_file(&path, |file| Ok(file.is_some()))? {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+            }
+            previous = parent;
+        }
+        Ok(())
     }
 
     fn release_untracked(&self, prefix: &str, depth: usize, index: &Index, rules: &str, all: bool,

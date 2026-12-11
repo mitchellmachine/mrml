@@ -7,7 +7,7 @@ use mrml_git::{
     Cli, GitSignatureFormat, HttpsCredentialError, HttpsCredentialProvider, HttpsCredentialScope,
     HttpsRemote, HttpsTransport, LocalCommitVerification, MergeOutcome, NativeChangeKind, ObjectFormat,
     OpenPgpDigestAlgorithm, OpenPgpFingerprint, OpenPgpPublicKey, OpenPgpSigningKey,
-    OpenPgpVerificationPolicy, RebaseOutcome, Repository, ScopedBearerCredential, check_ssh,
+    OpenPgpVerificationPolicy, RebaseOutcome, Repository, RepositoryError, ScopedBearerCredential, StatusUntracked, check_ssh,
     fetch_https, fetch_https_authenticated, fetch_ssh, inspect_ssh, parse_public_key_ascii,
     parse_tree_with_format, push_ssh, sign_git_payload_via_interface, validate_positional,
     verify_detached_ascii,
@@ -574,6 +574,8 @@ fn help() {
         "[-C PATH] conflicts",
         "[-C PATH] branch [new-name]",
         #[cfg(windows)]
+        "[-C PATH] status --porcelain=v1 [-z] [--untracked-files=no|normal|all]",
+        "[-C PATH] status --porcelain=v2 [--branch] [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] worktree list --porcelain",
         "[-C PATH] branch-delete <name>",
         "[-C PATH] switch <name>",
@@ -2063,13 +2065,84 @@ fn print_signing_status(repository: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+enum InspectionStatus {
+    Branch,
+    Porcelain {
+        untracked: Option<StatusUntracked>,
+        nul: bool,
+        v2: bool,
+        branch: bool,
+    },
+}
+
+enum StatusUsage<'a> {
+    UnsupportedOption(&'a str),
+    InvalidUntrackedMode(&'a str),
+    MissingPorcelain,
+    BranchRequiresV2,
+}
+
+impl core::fmt::Display for StatusUsage<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnsupportedOption(option) => write!(f, "unsupported status option '{option}'"),
+            Self::InvalidUntrackedMode(mode) => write!(f, "invalid untracked files mode '{mode}'"),
+            Self::MissingPorcelain => f.write_str("status options require --porcelain or -z"),
+            Self::BranchRequiresV2 => f.write_str("--branch requires --porcelain=v2"),
+        }
+    }
+}
+
+fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionStatus>, StatusUsage<'_>> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    if matches!(args, [short, branch] if short == "--short" && branch == "--branch") {
+        return Ok(Some(InspectionStatus::Branch));
+    }
+    let (mut porcelain, mut nul, mut branch) = (None, false, None);
+    let mut untracked_mode = None;
+    for arg in args {
+        let option = arg.as_str();
+        match option {
+            "--porcelain" | "--porcelain=v1" => porcelain = Some(false),
+            "--porcelain=v2" => porcelain = Some(true),
+            "--branch" | "-b" => branch = Some(true),
+            "--no-branch" => branch = Some(false),
+            "-z" => nul = true,
+            "-u" | "--untracked-files" => untracked_mode = Some("all"),
+            _ => {
+                let mode = option.strip_prefix("--untracked-files=")
+                    .or_else(|| option.strip_prefix("-u"))
+                    .ok_or(StatusUsage::UnsupportedOption(option))?;
+                untracked_mode = Some(mode);
+            }
+        }
+    }
+    if porcelain.is_none() && !nul {
+        return Err(StatusUsage::MissingPorcelain);
+    }
+    let untracked = untracked_mode.map(|mode| StatusUntracked::parse(mode)
+        .ok_or(StatusUsage::InvalidUntrackedMode(mode))).transpose()?;
+    let v2 = porcelain.unwrap_or(false);
+    if !v2 && branch.is_some() {
+        return Err(StatusUsage::BranchRequiresV2);
+    }
+    Ok(Some(InspectionStatus::Porcelain { untracked, nul, v2, branch: branch.unwrap_or(false) }))
+}
+
+fn fatal_status_usage(error: StatusUsage<'_>) -> mrml_error::Error {
+    if let StatusUsage::InvalidUntrackedMode(mode) = error {
+        let _ = mrml_runtime::write_stderr(format_args!("fatal: Invalid untracked files mode '{mode}'\n"));
+        mrml_runtime::exit_process(128);
+    }
+    anyhow!("{}", error)
+}
+
 fn dispatch(cli: &Cli) -> Result<()> {
     let repository = cli.repository.as_deref();
     let tail: &[Text] = &cli.arguments;
-    match cli.command.as_str() {
-        "status" if matches!(tail, [p] if p.as_str() == "--porcelain")
-            || matches!(tail, [p,u] if p.as_str() == "--porcelain" && u.as_str() == "--untracked-files=all")
-            || matches!(tail, [s,b] if s == "--short" && b == "--branch") => {
+    if cli.command.as_str() == "status" && let Some(mode) = inspection_status(tail).map_err(fatal_status_usage)? {
             // A clean release verdict requires a known external config and attribute scope.
             let global = mrml_runtime::environment_variable("GIT_CONFIG_GLOBAL");
             let null_config = global.as_deref() == Some("/dev/null") || (cfg!(windows) && global.as_deref() == Some("NUL"));
@@ -2102,14 +2175,29 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 if mrml_runtime::environment_variable(key).is_some() { return Err(anyhow!("unsupported Git environment override")); }
             }
             let start = repository.unwrap_or(".");
-            let text = if tail[0] == "--short" {
-                Repository::short_branch_status_at(start)
+            let text = match mode {
+                InspectionStatus::Branch => Repository::short_branch_status_at(start),
+                InspectionStatus::Porcelain { untracked, nul, v2: false, .. } =>
+                    Repository::release_porcelain_with_options(start, untracked, nul),
+                InspectionStatus::Porcelain { untracked, nul, v2: true, branch } =>
+                    Repository::release_porcelain_v2_at(start, untracked, branch, nul),
+            }.map_err(|error| {
+                if matches!(error, RepositoryError::InvalidStatusUntrackedMode) {
+                    let _ = mrml_runtime::write_stderr(format_args!("fatal: {error}\n"));
+                    mrml_runtime::exit_process(128);
+                }
+                anyhow!("status refused: {}", error)
+            })?;
+            if matches!(mode, InspectionStatus::Porcelain { nul: true, .. }) {
+                if !mrml_runtime::write_stdout_bytes(text.as_bytes()) {
+                    return Err(anyhow!("incomplete status output"));
+                }
             } else {
-                Repository::release_porcelain_at(start, tail.len() == 2)
-            }.map_err(|e| anyhow!("status refused: {}",e))?;
-            mrml_runtime::write_stdout(format_args!("{}",text)).map_err(|e| anyhow!("{}",e))?;
-            Ok(())
-        }
+                mrml_runtime::write_stdout(format_args!("{}", text)).map_err(|e| anyhow!("{}", e))?;
+            }
+        return Ok(());
+    }
+    match cli.command.as_str() {
         "status" | "pulse" if tail.is_empty() => native_dashboard(repository),
         "help" | "--help" | "-h" if tail.is_empty() => {
             help();

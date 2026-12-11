@@ -63,6 +63,19 @@ and the common refs and objects. The linked status path checks the local drive
 layout, reciprocal gitdir record and commondir before opening the shared
 repository. On native Windows, stage/add can write the private index. For a protected fixture commit, the owner starts fixture-linked-session and grants a commit request for the fixed fixture-linked branch in the registered sibling checkout. The broker signs its private staged tree and parent. Run mrml-git -C PATH commit --verified-dual BRANCH COMMIT TRUSTED_SSH TRUSTED_PQ to verify both signatures and activate that exact tree and parent under lock. Other linked mutation commands continue to require implementation.
 
+For machine-readable status, use `status --porcelain=v1 -z` in a primary or
+registered linked checkout. The command emits NUL-terminated records with
+unquoted paths relative to the worktree root. Add `--untracked-files=all` to
+list individual untracked files, or use `--untracked-files=no` (`-uno`) for
+tracked changes only. The repository-local `status.showUntrackedFiles` sets
+the default for porcelain and `status --short --branch`. An explicit
+porcelain option takes precedence. Use `--porcelain=v2` for ordinary
+tracked and untracked records with full object IDs and file modes.
+Add `--branch` for branch and supported upstream headers and `-z` for
+NUL-terminated records. The existing repository, index, path, and
+configuration checks apply. Staged renames, unmerged indexes, and
+submodules are refused before output.
+
 Run packages/tools/git/tests/windows/signing-session.ps1 -LinkedWorktree -Format sha1 and repeat with sha256. The fixture records the primary index, HEAD, pending files and an unrelated branch before staging. It also checks stale staged content, duplicate branch ownership, filename case aliases and competing locks. Coverage is limited to attached, exactly spelled loose branches, ordinary files and index v2/v3 with supported flags and cache-tree metadata. This operation does not append reflogs. Desktop Handoff, abrupt power loss and general-purpose signer enrollment need separate tests.
 
 For Linux archive tests, check every ancestor of the private fixture directory,
