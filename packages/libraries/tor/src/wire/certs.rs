@@ -56,6 +56,7 @@ pub fn select(cell: &[u8]) -> Result<UnverifiedResponderCerts<'_>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{vec, vec::Vec};
     fn frame(body: &[u8]) -> Vec<u8> {
         let mut cell = vec![0, 0, 0, 0, 129];
         cell.extend(u16::try_from(body.len()).unwrap().to_be_bytes());

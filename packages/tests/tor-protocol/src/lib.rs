@@ -3,11 +3,11 @@
 //! https://spec.torproject.org/cert-spec.html
 //! https://spec.torproject.org/tor-spec/negotiating-channels.html#authenticating-the-responder-from-its-certs
 #![forbid(unsafe_code)]
-mod tor_certs;
+use mrml_tor::wire::certs as tor_certs;
 #[cfg(test)]
 mod tor_sha1;
 #[cfg(test)]
-mod tor_versions;
+use mrml_tor::wire::versions as tor_versions;
 use mrml_crypto::{Sha256, ed25519_verify};
 
 #[derive(Debug, PartialEq, Eq)]

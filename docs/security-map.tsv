@@ -12,6 +12,10 @@ folder	+	packages/compiler/core/src/linker
 folder	+	packages/gpu/tensor/src/gpt_oss
 folder	-	packages/tools/vmm
 folder	+	packages/libraries/zstd-core/src
+folder	+	packages/libraries/tor/examples
+folder	+	packages/libraries/tor/src
+folder	+	packages/libraries/tor/src/wire
+folder	+	packages/tests/tor-metadata-joined/src
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
 path	packages/system/bootloader	Boot trust and recovery
@@ -73,6 +77,7 @@ path	packages/libraries/http	Network and repository inputs
 path	packages/libraries/git-core	Network and repository inputs
 path	packages/libraries/gitd-edge	Network and repository inputs
 path	packages/libraries/network-lease	Network and repository inputs
+path	packages/libraries/tor	Network and repository inputs
 path	packages/services/network	Network and repository inputs
 path	packages/services/gitd	Network and repository inputs
 path	packages/tools/git	Network and repository inputs

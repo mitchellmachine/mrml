@@ -68,3 +68,10 @@ alias = "mrml_network_lease"
 compile_name = "mrml-network-lease"
 package = "org.mrml.library.network-lease"
 scope = "compile"
+
+[[dependency]]
+alias = "mrml_tls"
+compile_name = "mrml-tls"
+package = "org.mrml.library.tls"
+scope = "compile"
+targets = ["WINDOWS", "LINUX"]

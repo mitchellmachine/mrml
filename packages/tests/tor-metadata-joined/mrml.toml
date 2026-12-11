@@ -1,0 +1,80 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.test.tor-metadata-joined"
+kind = "test"
+name = "mrml-tor-metadata-joined"
+profile = "test"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_tor_metadata_joined"
+
+[rust]
+crate_name = "mrml_tor_metadata_joined"
+crate_type = "lib"
+source = "packages/tests/tor-metadata-joined/src/lib.rs"
+
+[test_policy]
+stack_bytes = 8388608
+
+[[dependency]]
+alias = "mrml_config"
+compile_name = "mrml-config"
+package = "org.mrml.service.config"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+provider_profile = "core"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_kernel"
+compile_name = "mrml-kernel"
+package = "org.mrml.system.kernel"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_network_lease"
+compile_name = "mrml-network-lease"
+package = "org.mrml.library.network-lease"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_package_format"
+compile_name = "mrml-package-format"
+package = "org.mrml.library.package-format"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"
+test_only = true
+
+[[dependency]]
+alias = "mrml_tls"
+compile_name = "mrml-tls"
+package = "org.mrml.library.tls"
+scope = "compile"
+test_provider_profile = "installed_metadata_fixture"

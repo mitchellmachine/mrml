@@ -1,6 +1,8 @@
 #![no_std]
 
 mod client;
+#[cfg(feature = "installed_metadata_fixture")]
+pub use client::with_installed_fixture;
 #[cfg(feature = "tor_exporter_fixture")]
 pub use client::{TlsRecordStream, fixture_payload_tls, metadata_tls};
 mod crlset;

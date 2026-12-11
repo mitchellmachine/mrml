@@ -51,3 +51,9 @@ alias = "mrml_package_format"
 compile_name = "mrml-package-format"
 package = "org.mrml.library.package-format"
 scope = "compile"
+
+[[dependency]]
+alias = "mrml_tor"
+compile_name = "mrml-tor"
+package = "org.mrml.library.tor"
+scope = "compile"

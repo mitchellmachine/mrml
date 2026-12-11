@@ -405,7 +405,7 @@ fn sign_certificate_verify(
     Ok((RSA_PSS_RSAE_SHA256, signature))
 }
 
-fn record(stream: &mut TcpStream) -> Result<Vector<u8>, TlsError> {
+fn record(stream: &mut impl crate::client::TlsRecordStream) -> Result<Vector<u8>, TlsError> {
     let mut h = [0; 5];
     stream.read_exact(&mut h).map_err(|_| TlsError::Io)?;
     if h[1] != 3 || !(1..=3).contains(&h[2]) {
@@ -423,7 +423,7 @@ fn record(stream: &mut TcpStream) -> Result<Vector<u8>, TlsError> {
     stream.read_exact(&mut out[5..]).map_err(|_| TlsError::Io)?;
     Ok(out)
 }
-fn send_plain(stream: &mut TcpStream, msg: &[u8]) -> Result<(), TlsError> {
+fn send_plain(stream: &mut impl crate::client::TlsRecordStream, msg: &[u8]) -> Result<(), TlsError> {
     let h = [22, 3, 3, (msg.len() >> 8) as u8, msg.len() as u8];
     stream.write_all(&h).map_err(|_| TlsError::Io)?;
     stream.write_all(msg).map_err(|_| TlsError::Io)
@@ -809,10 +809,10 @@ impl QuicTlsServerHandshake {
     }
 }
 
-pub struct TlsServerStream {
+pub struct TlsServerStream<S = TcpStream> {
     #[cfg(feature = "tor_exporter_fixture")]
     exporter: crate::TorExporter,
-    stream: TcpStream,
+    stream: S,
     read_keys: RecordKeys,
     write_keys: RecordKeys,
     pending: Vector<u8>,
@@ -830,7 +830,7 @@ impl TlsServerStream {
     }
 
     pub fn accept_with_timeout(
-        mut stream: TcpStream,
+        stream: TcpStream,
         config: &TlsServerConfig,
         timeout_millis: u64,
     ) -> Result<Self, TlsError> {
@@ -842,6 +842,12 @@ impl TlsServerStream {
         stream
             .set_write_timeout_millis(timeout_millis)
             .map_err(|_| TlsError::Io)?;
+        Self::accept_stream(stream, config)
+    }
+}
+
+impl<S: crate::client::TlsRecordStream> TlsServerStream<S> {
+    pub(crate) fn accept_stream(mut stream: S, config: &TlsServerConfig) -> Result<Self, TlsError> {
         let first = record(&mut stream)?;
         if first[0] != 22 {
             return Err(TlsError::Handshake);
@@ -1048,6 +1054,9 @@ impl TlsServerStream {
     pub fn negotiated_protocol(&self) -> Option<&str> {
         self.negotiated_protocol.as_deref()
     }
+}
+
+impl TlsServerStream {
     /// Change only the established application-data channel timeout. The
     /// handshake remains governed by the shorter bound supplied to `accept`.
     pub fn set_application_io_timeout_millis(
@@ -1062,6 +1071,9 @@ impl TlsServerStream {
             .and_then(|_| self.stream.set_write_timeout_millis(timeout_millis))
             .map_err(|_| TlsError::Io)
     }
+}
+
+impl<S: crate::client::TlsRecordStream> TlsServerStream<S> {
     pub fn write_all(&mut self, data: &[u8]) -> Result<(), TlsError> {
         for chunk in data.chunks(1 << 14) {
             let mut out = Vector::new();
@@ -1377,5 +1389,14 @@ mod tests {
             Err(TlsError::AuthenticationFailed)
         ));
         assert_eq!(a.verified_peer_leaf_sha256(), Some(&digest_a));
+    }
+}
+
+#[cfg(feature = "installed_metadata_fixture")]
+impl<S: crate::client::TlsRecordStream> TlsServerStream<S> {
+    pub(crate) fn fixture_send_close_notify(&mut self) -> Result<(), TlsError> {
+        let mut out = Vector::new();
+        self.write_keys.seal(21, &[1, 0], &mut out)?;
+        self.stream.write_all(&out)
     }
 }
