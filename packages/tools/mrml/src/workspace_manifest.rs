@@ -1,9 +1,10 @@
 use crate::isolation::IsolationPolicy;
 use crate::manifest::{self, Document as ManifestDocument};
 use crate::manifest_input::read_bounded_manifest;
+use crate::manifest_records;
 use crate::{
     InterfaceBindingLock, MAX_COMPONENTS, declared_build_inputs, input_audit, manifest_error,
-    safe_relative_path, v2_declarations, v2_target_family,
+    safe_relative_path,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -124,7 +125,7 @@ pub(super) fn load(root: &Path) -> Result<ManifestDeclarations, String> {
         }
         let target_families: Vec<_> = document
             .array_sections("target")
-            .map(v2_target_family)
+            .map(manifest_records::target_family)
             .collect::<Result<_, _>>()?;
         if let Some(interface) = document
             .sections
@@ -189,7 +190,7 @@ pub(super) fn load(root: &Path) -> Result<ManifestDeclarations, String> {
                 target_families.clone(),
             ));
         }
-        for declaration in v2_declarations(&document, member, &relative)? {
+        for declaration in manifest_records::translate(&document, member, &relative)? {
             let record_bytes = declaration.iter().map(String::len).sum::<usize>();
             let next = declaration_bytes
                 .checked_add(record_bytes)

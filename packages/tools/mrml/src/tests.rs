@@ -585,15 +585,6 @@ fn native_declarations_are_canonicalized() {
     assert!(split_declaration("").is_empty());
 }
 #[test]
-fn system_application_is_native_without_becoming_a_service() {
-    assert_eq!(
-        v2_build_class("application", "system-application"),
-        Ok("MRML_NATIVE")
-    );
-    assert!(v2_build_class("service", "system-application").is_err());
-    assert!(v2_build_class("application", "system-service").is_err());
-}
-#[test]
 fn rust_actions_reject_escaping_paths_and_invalid_crate_names() {
     assert!(safe_relative_path("packages/libraries/math/src/lib.rs"));
     assert!(!safe_relative_path(
