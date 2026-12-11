@@ -1,6 +1,6 @@
 # Reproducing the GPT-OSS 20B chat replay comparison
 
-This compares two backends from the same revision, not accumulated speedups
+The chat replay test compares two backends from the same revision, not accumulated speedups
 from successive builds. It uses the checksum-pinned 20B MXFP4 GGUF in the
 [model guide](GPT_OSS_CPU.md), an RTX 5070 Ti, and 64 generated tokens per turn.
 Each fixture drops the oldest turn and rebuilds retained history once.
@@ -24,6 +24,53 @@ The stock CLI prints only after the full reply
 is ready. The first-token field is internal engine time, not streaming
 latency. The change primarily reduces prompt processing time; token
 generation speed is not materially different.
+
+## Decode throughput against llama.cpp
+
+On December 10, 2026, we tested the packaged Windows MRML CLI from
+[0f048ec5](https://github.com/mitchellmachine/mrml/commit/0f048ec50ab64c43184446544fc78fdfa84c6f81)
+against `llama-completion` build 13098 (`7b9a6d7ec`, CUDA). Both ran on a
+GeForce RTX 5070 Ti (16 GB, driver 621.47) with the same checksum-pinned
+GPT-OSS 20B MXFP4 GGUF, a 1,024-token context, FP32 KV cache, and greedy
+generation. Three rounds per prompt rotated the three arms across
+fresh processes. OS file caches were not flushed.
+
+| Prompt | Input tokens | MRML CUDA | MRML paired CUDA | llama.cpp CUDA |
+| --- | ---: | ---: | ---: | ---: |
+| Water cycle | 55 | 175.9 | 158.8 | 231.4 |
+| Tides | 69 | 175.4 | 175.2 | 234.5 |
+| All six rounds | | 175.4 | 175.2 | 234.5 |
+
+All values are median decode tokens/s. Each run generated 128 tokens;
+divide the 127 steps after the first token by their measured decode time
+(`decode_seconds` in MRML, `eval time` in llama.cpp). Neither prompt
+evaluation nor model load is in that rate. The two MRML backends
+produced identical reply bytes in these runs. llama.cpp produced
+different text, so this is a throughput comparison, not an output
+quality or numerical-equivalence test. Vulkan was not remeasured.
+
+Use these two prompt texts, separately:
+
+```text
+Explain the water cycle in detail, including each major stage and its role.
+Explain clearly how the Moon causes tides on Earth. Compare spring and neap tides, and give a practical example for someone planning a coastal hike.
+```
+
+For each `$prompt`, substitute your verified local file for `$model` and
+run the following. Save the llama.cpp prompt without a BOM or trailing
+newline. Alternate which executable runs first between rounds.
+
+```powershell
+mrml-cli gpt-oss $model $prompt 128 --backend cuda
+mrml-cli gpt-oss $model $prompt 128 --backend cuda-paired
+
+$frame = "You are ChatGPT, a large language model trained by OpenAI.`nReasoning: low`n`n# Valid channels: analysis, final."
+$frame = "<|start|>system<|message|>${frame}<|end|><|start|>user<|message|>${prompt}<|end|><|start|>assistant<|channel|>final<|message|>"
+Set-Content -LiteralPath .\gpt-oss-prompt.txt -Value $frame -Encoding ascii -NoNewline
+llama-completion --offline -m $model -f .\gpt-oss-prompt.txt --no-conversation `
+  --no-display-prompt --verbose-prompt --perf --seed 1 --temp 0 -n 128 --device CUDA0 -ngl all `
+  --fit off -c 1024 -np 1 -ctk f32 -ctv f32 --no-warmup --log-colors off
+```
 
 ## Run it
 
