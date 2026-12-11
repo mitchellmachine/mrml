@@ -726,7 +726,11 @@ impl Repository {
     }
 
     /// Verify the stored target of HEAD or a fully qualified local branch or tag.
-    pub fn verified_local_ref_at(start: &str, reference: &str) -> Result<Option<ObjectId>, RepositoryError> {
+    pub fn verified_local_ref_at(
+        start: &str,
+        reference: &str,
+        dereference: bool,
+    ) -> Result<Option<(ObjectId, Option<ObjectId>)>, RepositoryError> {
         validate_local_inspection_ref(reference)?;
         let repo = Self::discover_layout(start, true)?;
         let id = if reference == "HEAD" {
@@ -734,10 +738,8 @@ impl Repository {
         } else {
             repo.read_reference(reference)?
         };
-        if let Some(id) = id {
-            repo.read_object(id)?;
-        }
-        Ok(id)
+        id.map(|id| repo.inspect_ref_object(id, dereference).map(|peeled| (id, peeled)))
+            .transpose()
     }
 
     /// Check the exact ref record without dereferencing its object or symbolic target.
@@ -1817,12 +1819,7 @@ impl Repository {
             Ok(hex)
         };
         refs.into_iter().map(|(name, id)| {
-            let peeled = if dereference {
-                repo.peeled_tag_target(id)?
-            } else {
-                repo.read_object(id)?;
-                None
-            };
+            let peeled = repo.inspect_ref_object(id, dereference)?;
             Ok((name, format_id(id)?, peeled.map(format_id).transpose()?))
         }).collect()
     }
@@ -2127,6 +2124,15 @@ impl Repository {
             Ok(())
         } else {
             Err(RepositoryError::InvalidReference)
+        }
+    }
+
+    fn inspect_ref_object(&self, id: ObjectId, dereference: bool) -> Result<Option<ObjectId>, RepositoryError> {
+        if dereference {
+            self.peeled_tag_target(id)
+        } else {
+            self.read_object(id)?;
+            Ok(None)
         }
     }
 
