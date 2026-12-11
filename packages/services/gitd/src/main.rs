@@ -352,7 +352,7 @@ fn run() -> Result<(), ()> {
         let identity = certd
             .get_identity_snapshot(&config.server_name)
             .map_err(|_| ())?;
-        let identity = validate_identity_snapshot(identity, None).map_err(|_| ())?;
+        let identity = validate_hosted_identity(identity).map_err(|_| ())?;
         prove_identity_signing_route(&mut certd, &identity, 1).map_err(|_| ())?;
         let mut receipt_authority = RemoteProtectedReceiveAuthority::new(authority);
         for repository in &catalog.repositories {
@@ -433,6 +433,9 @@ fn parse_scopes(input: &str) -> Result<AccessScopes, ()> {
 }
 
 fn serve(config_path: &Path, signer_identity: &str, enable_http3: bool) -> Result<(), ()> {
+    mrml_tls::TlsServerConfig::require_public_gitd_signing().map_err(|_| {
+        eprintln!("mrml-gitd: public TLS signing requires a qualified private-key provider");
+    })?;
     let _termination_signals = TerminationSignals::install()?;
     let config = load_gitd_config(config_path).map_err(|_| ())?;
     validate_storage_layout(&config).map_err(|_| ())?;
@@ -847,7 +850,7 @@ fn wait_for_initial_certd_identity(
             let snapshot = certd
                 .get_identity_snapshot(server_name)
                 .map_err(|_| mrml_gitd::GitdTlsRefreshError::Channel)?;
-            let identity = validate_identity_snapshot(snapshot, None)
+            let identity = validate_hosted_identity(snapshot)
                 .map_err(mrml_gitd::GitdTlsRefreshError::Identity)?;
             let request = next_logical_request;
             next_logical_request = next_logical_request
@@ -859,6 +862,9 @@ fn wait_for_initial_certd_identity(
         })();
         match result {
             Ok(identity) => return Ok((identity, next_logical_request)),
+            Err(mrml_gitd::GitdTlsRefreshError::Identity(
+                mrml_gitd::GitdIdentityValidationError::Algorithm,
+            )) => return Err(()),
             Err(error) => {
                 failures = failures.saturating_add(1);
                 let hard = !matches!(error, mrml_gitd::GitdTlsRefreshError::Channel);
@@ -873,6 +879,16 @@ fn wait_for_initial_certd_identity(
             }
         }
     }
+}
+
+fn validate_hosted_identity(
+    snapshot: mrml_gitd::GitdIdentitySnapshot,
+) -> Result<mrml_gitd::ValidatedGitdIdentity, mrml_gitd::GitdIdentityValidationError> {
+    validate_identity_snapshot(snapshot, None).inspect_err(|error| {
+        if *error == mrml_gitd::GitdIdentityValidationError::Algorithm {
+            eprintln!("mrml-gitd: TLS identity requires a bound RSA-3072 or P-384 leaf and its matching signature scheme. Use the verified RSA migration predecessor for an existing P-256 identity.");
+        }
+    })
 }
 
 fn operational_event(event: &'static str) {

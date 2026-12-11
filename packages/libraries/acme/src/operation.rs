@@ -2,14 +2,14 @@ use crate::{
     AccountError, AccountLifecycle, AccountOperation, AcmeDirectory, AcmeIdentifier,
     AcmeJwsEnvelopeWriter, AcmeJwsSigner, AcmePostError, AcmeProblem, AcmeTransport, AcmeUrl,
     CertificateProfile, ChallengeError, ChallengeKind, ChallengeLifecycle, DnsIdentifier,
-    JwkThumbprint, OrderError, OrderLifecycle, P256Jwk, ParsedAccountStatus,
-    ParsedAuthorizationResponse, ParsedChallenge, PayloadError, PreparedAccountAction,
-    PreparedFinalization, PreparedTermsTransition, PublicationReceipt, ResponseError,
-    account_contacts_digest, parse_account_response, parse_authorization_response,
-    parse_order_response, post_jws, write_account_contacts_payload, write_account_status_payload,
-    write_finalize_payload, write_key_change_inner_jws, write_new_account_payload,
-    write_new_order_identifiers_payload, write_preauthorization_identifier_payload,
-    write_revocation_payload, write_terms_agreement_payload,
+    JwkThumbprint, OrderError, OrderLifecycle, ParsedAccountStatus, ParsedAuthorizationResponse,
+    ParsedChallenge, PayloadError, PreparedAccountAction, PreparedFinalization,
+    PreparedTermsTransition, PublicationReceipt, ResponseError, account_contacts_digest,
+    parse_account_response, parse_authorization_response, parse_order_response, post_jws,
+    write_account_contacts_payload, write_account_status_payload, write_finalize_payload,
+    write_key_change_inner_jws, write_new_account_payload, write_new_order_identifiers_payload,
+    write_preauthorization_identifier_payload, write_revocation_payload,
+    write_terms_agreement_payload,
 };
 use mrml_crypto::Sha256;
 
@@ -1063,18 +1063,19 @@ pub fn execute_prepared_finalize<T: AcmeTransport>(
     Ok(())
 }
 
-pub fn execute_prepared_account_create<T: AcmeTransport>(
+pub fn execute_prepared_account_create<'key, T: AcmeTransport>(
     lifecycle: &mut AccountLifecycle,
     receipt: PreparedAccountAction,
     directory: &AcmeDirectory,
     contacts: &[&str],
     external_account_binding: Option<&str>,
-    public_key: &P256Jwk,
+    public_key: impl Into<crate::AccountJwk<'key>>,
     exchange: &mut crate::AcmeExchange,
     transport: &mut T,
     signer: &mut impl AcmeJwsEnvelopeWriter,
     buffers: AccountCreateBuffers<'_>,
 ) -> Result<AcmeUrl, CreateAccountError<T::Error>> {
+    let public_key = public_key.into();
     let expected_contacts =
         account_contacts_digest(contacts).map_err(CreateAccountError::Payload)?;
     if expected_contacts != receipt.contact_digest {
@@ -1096,7 +1097,7 @@ pub fn execute_prepared_account_create<T: AcmeTransport>(
         transport,
         &directory.new_nonce,
         &directory.new_account,
-        crate::ProtectedKey::Jwk(public_key),
+        public_key.protected_key(),
         payload.as_bytes(),
         0,
         signer,
@@ -1286,17 +1287,18 @@ pub fn execute_prepared_account_update<T: AcmeTransport>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn recover_uncertain_account_creation<T: AcmeTransport>(
+pub fn recover_uncertain_account_creation<'key, T: AcmeTransport>(
     lifecycle: &mut AccountLifecycle,
     receipt: PreparedAccountAction,
     directory: &AcmeDirectory,
     contacts: &[&str],
-    public_key: &P256Jwk,
+    public_key: impl Into<crate::AccountJwk<'key>>,
     exchange: &mut crate::AcmeExchange,
     transport: &mut T,
     signer: &mut impl AcmeJwsEnvelopeWriter,
     buffers: AccountCreateBuffers<'_>,
 ) -> Result<AcmeUrl, AccountRecoveryError<T::Error>> {
+    let public_key = public_key.into();
     if lifecycle.operation != AccountOperation::Uncertain
         || lifecycle.account_url.is_some()
         || receipt.action != AccountOperation::CreatePrepared
@@ -1319,7 +1321,7 @@ pub fn recover_uncertain_account_creation<T: AcmeTransport>(
         transport,
         &directory.new_nonce,
         &directory.new_account,
-        crate::ProtectedKey::Jwk(public_key),
+        public_key.protected_key(),
         payload.as_bytes(),
         0,
         signer,
@@ -1359,22 +1361,88 @@ pub fn recover_uncertain_account_creation<T: AcmeTransport>(
     Ok(account_url)
 }
 
+/// RFC 8555 section 7.3.1 lookup. Sign with the persisted replacement generation
+/// and accept only the account URL and contacts from the original account.
+pub const EXISTING_ACCOUNT_LOOKUP_PAYLOAD: &[u8] = br#"{"onlyReturnExisting":true}"#;
+
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_account_rollover<'key, T: AcmeTransport>(
+    directory: &AcmeDirectory,
+    account_url: &AcmeUrl,
+    account_generation: u64,
+    contact_digest: [u8; 32],
+    replacement_thumbprint: JwkThumbprint,
+    replacement: impl Into<crate::AccountJwk<'key>>,
+    exchange: &mut crate::AcmeExchange,
+    transport: &mut T,
+    signer: &mut impl AcmeJwsEnvelopeWriter,
+    response_body: &mut [u8],
+    jws_scratch: &mut [u8],
+) -> Result<(), AccountRecoveryError<T::Error>> {
+    let replacement = replacement.into();
+    if account_generation < 2
+        || replacement.thumbprint().ok() != Some(replacement_thumbprint)
+        || account_url
+            .require_origin(directory.new_account.origin())
+            .is_err()
+    {
+        return Err(AccountRecoveryError::PreparedMismatch);
+    }
+    let result = post_jws(
+        exchange,
+        transport,
+        &directory.new_nonce,
+        &directory.new_account,
+        replacement.protected_key(),
+        EXISTING_ACCOUNT_LOOKUP_PAYLOAD,
+        account_generation,
+        signer,
+        response_body,
+        jws_scratch,
+    )
+    .map_err(AccountRecoveryError::Post)?;
+    if let Some(problem) = result.problem {
+        return Err(AccountRecoveryError::Server(problem));
+    }
+    if result.metadata.status != 200
+        || result.metadata.response_type != crate::AcmeResponseType::Json
+    {
+        return Err(AccountRecoveryError::UnexpectedStatus);
+    }
+    let location = result
+        .metadata
+        .location
+        .ok_or(AccountRecoveryError::MissingLocation)?;
+    if location.as_str() != account_url.as_str() {
+        return Err(AccountRecoveryError::PreparedMismatch);
+    }
+    let body = core::str::from_utf8(&response_body[..result.metadata.body_length])
+        .map_err(|_| AccountRecoveryError::Response(ResponseError::Malformed))?;
+    let parsed = parse_account_response(body, account_url.origin())
+        .map_err(AccountRecoveryError::Response)?;
+    if parsed.status != ParsedAccountStatus::Valid || parsed.contacts_digest != contact_digest {
+        return Err(AccountRecoveryError::PreparedMismatch);
+    }
+    Ok(())
+}
+
 /// Resolves an ambiguous contact update, deactivation, or key rollover by
 /// authenticating POST-as-GET with the caller-selected old or new use-only key
 /// route and comparing the authoritative account representation with both the
 /// committed and prepared generations.
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_uncertain_account_action<T: AcmeTransport>(
+pub fn resolve_uncertain_account_action<'key, T: AcmeTransport>(
     lifecycle: &mut AccountLifecycle,
     receipt: PreparedAccountAction,
     directory: &AcmeDirectory,
-    signing_key: &P256Jwk,
+    signing_key: impl Into<crate::AccountJwk<'key>>,
     exchange: &mut crate::AcmeExchange,
     transport: &mut T,
     signer: &mut impl AcmeJwsEnvelopeWriter,
     response_body: &mut [u8],
     jws_scratch: &mut [u8],
 ) -> Result<u64, AccountActionResolutionError<T::Error>> {
+    let signing_key = signing_key.into();
     let signing_thumbprint = signing_key
         .thumbprint()
         .map_err(|_| AccountActionResolutionError::PreparedMismatch)?;
@@ -1598,18 +1666,20 @@ pub fn execute_prepared_terms_transition<T: AcmeTransport>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn execute_prepared_account_rollover<T: AcmeTransport>(
+pub fn execute_prepared_account_rollover<'old, 'new, T: AcmeTransport>(
     lifecycle: &mut AccountLifecycle,
     receipt: PreparedAccountAction,
     directory: &AcmeDirectory,
-    old_public_key: &P256Jwk,
-    new_public_key: &P256Jwk,
+    old_public_key: impl Into<crate::AccountJwk<'old>>,
+    new_public_key: impl Into<crate::AccountJwk<'new>>,
     old_key_signer: &mut impl AcmeJwsSigner,
     new_key_signer: &mut impl AcmeJwsSigner,
     exchange: &mut crate::AcmeExchange,
     transport: &mut T,
     buffers: AccountCreateBuffers<'_>,
 ) -> Result<(), AccountRolloverFailure<T::Error>> {
+    let old_public_key = old_public_key.into();
+    let new_public_key = new_public_key.into();
     if !lifecycle.active
         || lifecycle.operation != AccountOperation::RolloverPrepared
         || lifecycle.directory_generation != directory.generation
@@ -1618,6 +1688,7 @@ pub fn execute_prepared_account_rollover<T: AcmeTransport>(
         || old_public_key.thumbprint().ok() != receipt.old_key
         || new_public_key.thumbprint().ok() != receipt.new_key
         || receipt.old_key != Some(lifecycle.key)
+        || old_key_signer.jws_algorithm() != old_public_key.algorithm()
     {
         return Err(AccountRolloverFailure::Definitive(
             AccountRolloverError::PreparedMismatch,
@@ -1723,20 +1794,25 @@ fn uncertain<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RsaJwk;
     use crate::{
         AccountOperation, AccountPolicy, AcmeHttpMethod, AcmeTransportRequest,
         AcmeTransportResponse, ApprovedAcmeJwsDigest, CaClass, ChallengePublicationRequest,
-        ChallengePublisher, DnsIdentifier, Es256Signature, JoseError, PublicationState,
+        ChallengePublisher, DnsIdentifier, JoseError, PublicationState,
         publication_binding_digest,
     };
 
     struct Signer;
     impl AcmeJwsSigner for Signer {
+        fn jws_algorithm(&self) -> crate::AcmeJwsAlgorithm {
+            crate::AcmeJwsAlgorithm::Rs256
+        }
+
         fn sign_acme_jws(
             &mut self,
             _: &ApprovedAcmeJwsDigest,
-        ) -> Result<Es256Signature, JoseError> {
-            Es256Signature::from_raw([1; 64])
+        ) -> Result<crate::AcmeJwsSignature, JoseError> {
+            crate::AcmeJwsSignature::from_rs256(&[1; 384])
         }
     }
 
@@ -2001,41 +2077,17 @@ mod tests {
         .unwrap()
     }
 
-    fn key() -> P256Jwk {
-        P256Jwk::from_coordinates(
-            [
-                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-                0xd8, 0x98, 0xc2, 0x96,
-            ],
-            [
-                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
-                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
-                0x37, 0xbf, 0x51, 0xf5,
-            ],
-        )
-        .unwrap()
+    fn key() -> RsaJwk {
+        crate::test_rsa_jwk(1)
     }
 
-    fn replacement_key() -> P256Jwk {
-        P256Jwk::from_coordinates(
-            [
-                0x7c, 0xf2, 0x7b, 0x18, 0x8d, 0x03, 0x4f, 0x7e, 0x8a, 0x52, 0x38, 0x03, 0x04, 0xb5,
-                0x1a, 0xc3, 0xc0, 0x89, 0x69, 0xe2, 0x77, 0xf2, 0x1b, 0x35, 0xa6, 0x0b, 0x48, 0xfc,
-                0x47, 0x66, 0x99, 0x78,
-            ],
-            [
-                0x07, 0x77, 0x55, 0x10, 0xdb, 0x8e, 0xd0, 0x40, 0x29, 0x3d, 0x9a, 0xc6, 0x9f, 0x74,
-                0x30, 0xdb, 0xba, 0x7d, 0xad, 0xe6, 0x3c, 0xe9, 0x82, 0x29, 0x9e, 0x04, 0xb7, 0x9d,
-                0x22, 0x78, 0x73, 0xd1,
-            ],
-        )
-        .unwrap()
+    fn replacement_key() -> RsaJwk {
+        crate::test_rsa_jwk(2)
     }
 
     fn prepared() -> (
         AcmeDirectory,
-        P256Jwk,
+        RsaJwk,
         AccountLifecycle,
         PreparedAccountAction,
     ) {
@@ -2861,7 +2913,7 @@ mod tests {
                 &directory,
                 &[0x30, 0x01, 0x00],
                 Some(1),
-                crate::ProtectedKey::Jwk(&key()),
+                crate::ProtectedKey::RsaJwk(&key()),
                 12,
                 &mut exchange,
                 &mut transport,

@@ -1,4 +1,5 @@
-//! Authenticated local Unix-channel refresh regressions, not production certd evidence.
+//! Authenticated local Unix-channel refresh regressions.
+use crate::identity::rsa_fixture::FixtureSigner;
 use crate::{
     GitdCertdChannelClient, GitdCertdSigningRoute, GitdIdentityValidationError, GitdTlsConfigStore,
     GitdTlsRefreshError, refresh_certd_tls_config,
@@ -6,9 +7,11 @@ use crate::{
 use mrml_certificate::{
     CERTD_CHANNEL_HEADER_BYTES, CertdChannelCapability, CertdChannelOperation, CertdChannelPolicy,
     CertdChannelRequest, CertdChannelRole, CertdPeerIdentity, CertdReplayWindow,
-    MAX_CERTD_CHANNEL_PAYLOAD_BYTES, PemCertificateChain, UnixCertdListener,
-    decode_certd_channel_request, encode_certd_channel_request,
+    MAX_CERTD_CHANNEL_PAYLOAD_BYTES, PemCertificateChain, RSA3072_SIGNATURE_BYTES,
+    Rsa3072SigningProvider, UnixCertdListener, decode_certd_channel_request,
+    encode_certd_channel_request,
 };
+use mrml_tls::RSA_PSS_RSAE_SHA256;
 use std::{
     fs,
     os::unix::{fs::MetadataExt, net::UnixStream},
@@ -24,7 +27,7 @@ fn unchanged_generation_requires_current_identity_and_signer_revalidation() {
     fs::create_dir(&root).unwrap();
     fs::write(
         root.join("root.pem"),
-        include_bytes!("../../certificate/tests/fixtures/local-acme-root.pem"),
+        include_bytes!("../tests/fixtures/rsa-refresh-root.pem"),
     )
     .unwrap();
     // Scope the extra test trust root to a fresh process, avoiding global
@@ -57,7 +60,8 @@ fn refresh_unchanged_generation_child() {
         std::env::var_os("MRML_REFRESH_TEST_ROOT").expect("parent fixture only"),
     );
     let success = std::env::var_os("MRML_REFRESH_SUCCESS").is_some();
-    for mode in if success { 5..6 } else { 0..5 } {
+    let modes: &[u8] = if success { &[5] } else { &[0, 1, 2, 3, 4, 6] };
+    for &mode in modes {
         let peer = {
             let metadata = fs::metadata(&root).unwrap();
             CertdPeerIdentity {
@@ -75,7 +79,6 @@ fn refresh_unchanged_generation_child() {
         let completed = std::thread::scope(|scope| {
             let stop = stopped.clone();
             let listener_ref = &listener;
-            let root = &root;
             let server = scope.spawn(move || {
                 let mut seen = Vec::new();
                 let mut replay = CertdReplayWindow::new();
@@ -109,11 +112,12 @@ fn refresh_unchanged_generation_child() {
                         CertdChannelOperation::GetIdentitySnapshot => match mode {
                             0 => b"malformed current snapshot".to_vec(),
                             1 => identity_payload(false),
-                            4 => identity_payload_with_expiry(true, true),
+                            4 => identity_payload_for_scheme(true, true, RSA_PSS_RSAE_SHA256),
+                            6 => identity_payload_for_scheme(true, false, 0x0403),
                             _ => identity_payload(true),
                         },
                         CertdChannelOperation::SignTls13CertificateVerify if mode == 5 => {
-                            sign_refresh_fixture(request.payload, &root)
+                            sign_refresh_fixture(request.payload)
                         }
                         CertdChannelOperation::SignTls13CertificateVerify => break, // Authenticated request reaches unavailable signer.
                         _ => panic!("unexpected refresh operation {operation:?}"),
@@ -168,7 +172,7 @@ fn refresh_unchanged_generation_child() {
                     not_before_unix_seconds: validity.0,
                     not_after_unix_seconds: validity.1,
                     certificate_chain: chain,
-                    signature_schemes: vec![0x0403],
+                    signature_schemes: vec![RSA_PSS_RSAE_SHA256],
                     publication_digest: publication,
                 };
                 let identity = crate::validate_identity_snapshot(snapshot, None).unwrap();
@@ -275,6 +279,14 @@ fn refresh_unchanged_generation_child() {
                     ))
                 );
             }
+            if mode == 6 {
+                assert_eq!(
+                    result,
+                    Err(GitdTlsRefreshError::Identity(
+                        GitdIdentityValidationError::Algorithm
+                    ))
+                );
+            }
             let metrics = store.refresh_metrics();
             assert_eq!(metrics.attempts, 1);
             assert_eq!(metrics.timeouts, 0);
@@ -292,22 +304,18 @@ fn refresh_unchanged_generation_child() {
 }
 
 fn identity_payload(valid_certificate: bool) -> Vec<u8> {
-    identity_payload_with_expiry(valid_certificate, false)
+    identity_payload_for_scheme(valid_certificate, false, RSA_PSS_RSAE_SHA256)
 }
-fn identity_payload_with_expiry(valid_certificate: bool, expired: bool) -> Vec<u8> {
+fn identity_payload_for_scheme(valid_certificate: bool, expired: bool, scheme: u16) -> Vec<u8> {
     let generated = std::env::var_os("MRML_REFRESH_SUCCESS").map(std::path::PathBuf::from);
     let leaf_bytes = generated
         .as_ref()
         .map(|root| fs::read(root.join("leaf.pem")).unwrap())
-        .unwrap_or_else(|| {
-            include_bytes!("../../certificate/tests/fixtures/local-acme-leaf.pem").to_vec()
-        });
+        .unwrap_or_else(|| include_bytes!("../tests/fixtures/rsa-refresh-leaf.pem").to_vec());
     let root_bytes = generated
         .as_ref()
         .map(|root| fs::read(root.join("root.pem")).unwrap())
-        .unwrap_or_else(|| {
-            include_bytes!("../../certificate/tests/fixtures/local-acme-root.pem").to_vec()
-        });
+        .unwrap_or_else(|| include_bytes!("../tests/fixtures/rsa-refresh-root.pem").to_vec());
     let leaf = PemCertificateChain::parse(&leaf_bytes).unwrap();
     let root = PemCertificateChain::parse(&root_bytes).unwrap();
     let mut chain = if valid_certificate {
@@ -323,8 +331,8 @@ fn identity_payload_with_expiry(valid_certificate: bool, expired: bool) -> Vec<u
         // its issuer signature. Assert specifically that expiry rejects first;
         // this is not evidence for an authenticated expired PKIX chain.
         for (old, replacement) in [
-            (b"260901150802Z", b"240901150802Z"),
-            (b"270901150802Z", b"250901150802Z"),
+            (b"261206150954Z", b"240901150802Z"),
+            (b"361203150954Z", b"250901150802Z"),
         ] {
             let offset = chain[0]
                 .windows(old.len())
@@ -358,7 +366,7 @@ fn identity_payload_with_expiry(valid_certificate: bool, expired: bool) -> Vec<u
     digest.update(&before.to_be_bytes());
     digest.update(&after.to_be_bytes());
     digest.update(&[1]);
-    digest.update(&0x0403u16.to_be_bytes());
+    digest.update(&scheme.to_be_bytes());
     let mut output = b"MRGIDS01".to_vec();
     output.extend_from_slice(&7u64.to_be_bytes());
     output.extend_from_slice(&(name.len() as u16).to_be_bytes());
@@ -372,7 +380,7 @@ fn identity_payload_with_expiry(valid_certificate: bool, expired: bool) -> Vec<u
     output.extend_from_slice(&before.to_be_bytes());
     output.extend_from_slice(&after.to_be_bytes());
     output.push(1);
-    output.extend_from_slice(&0x0403u16.to_be_bytes());
+    output.extend_from_slice(&scheme.to_be_bytes());
     output.extend_from_slice(&digest.finalize());
     output.push(1);
     output
@@ -388,111 +396,41 @@ fn refresh_cpu_ticks() -> u64 {
         .collect();
     fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
 }
-fn sign_refresh_fixture(request: &[u8], root: &std::path::Path) -> Vec<u8> {
+fn sign_refresh_fixture(request: &[u8]) -> Vec<u8> {
     assert_eq!(request.len(), 58);
     assert_eq!(&request[..8], b"MRGSGN01");
     assert_eq!(&request[8..16], &7u64.to_be_bytes());
-    assert_eq!(&request[16..18], &0x0403u16.to_be_bytes());
-    let mut der = fs::read(root.join("key.der")).unwrap();
-    let marker = [2, 1, 1, 4, 32];
-    let offset = der
-        .windows(marker.len())
-        .position(|bytes| bytes == marker)
-        .unwrap()
-        + marker.len();
-    let key = mrml_crypto::P256SecretKey::from_bytes(der[offset..offset + 32].try_into().unwrap())
-        .unwrap();
-    mrml_crypto::erase_secret_bytes(&mut der);
+    assert_eq!(&request[16..18], &RSA_PSS_RSAE_SHA256.to_be_bytes());
+    let fixtures =
+        std::path::PathBuf::from(std::env::var_os("MRML_GITD_RSA_FIXTURE_ROOT").unwrap());
+    let mut key = FixtureSigner::load(&fixtures);
     let mut digest = mrml_crypto::Sha256::new();
     digest.update(&[0x20; 64]);
     digest.update(b"TLS 1.3, server CertificateVerify\0");
     digest.update(&request[18..50]);
-    let mut signature = key.sign_digest_raw(&digest.finalize()).unwrap();
-    let mut output = [0; 72];
-    let signature_der = mrml_crypto::encode_der_signature(&signature, &mut output).unwrap();
+    let mut signature = [0; RSA3072_SIGNATURE_BYTES];
+    key.sign_pss_sha256(&digest.finalize(), &mut signature)
+        .unwrap();
     let mut response = b"MRGSGS01".to_vec();
     response.extend_from_slice(&request[8..18]);
     response.extend_from_slice(&request[50..58]);
-    response.extend_from_slice(&(signature_der.len() as u16).to_be_bytes());
-    response.extend_from_slice(signature_der);
-    mrml_crypto::erase_secret_bytes(&mut signature);
-    mrml_crypto::erase_secret_bytes(&mut output);
+    response.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+    response.extend_from_slice(&signature);
     response
 }
 
 #[test]
-#[ignore = "explicit local OpenSSL certificate-generation oracle; authenticated mock RPC only"]
-fn successful_unchanged_refresh_with_ephemeral_openssl_identity() {
+#[ignore = "requires an explicit local RSA certificate and synthetic signer fixture"]
+fn successful_unchanged_refresh_with_rsa_fixture() {
     use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("mrml-refresh-success-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    let openssl = |args: &[&str]| {
-        let output = std::process::Command::new("openssl")
-            .current_dir(&root)
-            .args(args)
-            .output()
-            .expect("explicit oracle requires OpenSSL");
-        assert!(output.status.success(), "OpenSSL fixture generation failed");
-    };
-    openssl(&[
-        "ecparam",
-        "-name",
-        "prime256v1",
-        "-genkey",
-        "-noout",
-        "-out",
-        "key.pem",
-    ]);
-    openssl(&["ec", "-in", "key.pem", "-outform", "DER", "-out", "key.der"]);
-    openssl(&[
-        "req",
-        "-new",
-        "-x509",
-        "-key",
-        "key.pem",
-        "-sha256",
-        "-days",
-        "1",
-        "-subj",
-        "/CN=MRML local refresh test root",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-        "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
-        "-out",
-        "root.pem",
-    ]);
-    openssl(&[
-        "req",
-        "-new",
-        "-key",
-        "key.pem",
-        "-subj",
-        "/CN=git.example",
-        "-out",
-        "leaf.csr",
-    ]);
-    fs::write(root.join("extensions"), "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:git.example\n").unwrap();
-    openssl(&[
-        "x509",
-        "-req",
-        "-in",
-        "leaf.csr",
-        "-CA",
-        "root.pem",
-        "-CAkey",
-        "key.pem",
-        "-set_serial",
-        "2",
-        "-days",
-        "1",
-        "-sha256",
-        "-extfile",
-        "extensions",
-        "-out",
-        "leaf.pem",
-    ]);
+    let fixtures = std::path::PathBuf::from(
+        std::env::var_os("MRML_GITD_RSA_FIXTURE_ROOT").expect("explicit local fixture directory"),
+    );
+    fs::copy(fixtures.join("git-leaf.pem"), root.join("leaf.pem")).unwrap();
+    fs::copy(fixtures.join("git-root.pem"), root.join("root.pem")).unwrap();
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

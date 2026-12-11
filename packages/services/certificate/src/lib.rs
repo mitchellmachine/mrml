@@ -45,8 +45,6 @@ mod hosted_component_backup;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod hosted_daemon;
 #[cfg(target_os = "linux")]
-mod hosted_key_store;
-#[cfg(target_os = "linux")]
 mod hosted_secret;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod hot_reload;
@@ -58,16 +56,34 @@ mod lifecycle_service;
 mod lifecycle_transport_hosted;
 mod manager;
 mod native_service;
-mod p256_signer;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod p384_provider;
 mod renewal_executor;
 mod renewal_journal;
 mod revocation;
+mod rsa_provider;
+mod rsa_signer;
 mod scheduler;
 mod sealed_key_capability;
 mod service_loop;
 mod status;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod tls_signing_adapter;
+
+pub use mrml_acme::RsaJwk;
+pub use rsa_provider::{
+    RSA_PROVIDER_BINDING_BYTES, RSA_PROVIDER_REQUEST_BYTES, RSA_PROVIDER_RESPONSE_BYTES,
+    RsaKeyPurpose, RsaProviderBinding, RsaProviderKeyRole, RsaProviderRequest,
+    dispatch_rsa_provider_signature,
+};
+#[cfg(target_os = "linux")]
+pub use rsa_provider::hosted::{HostedRsaProvider, HostedRsaProviderChannel};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use rsa_signer::TemporaryRsa3072SigningProvider;
+pub use rsa_signer::{
+    AccountRsaSigningKey, CertificateRsaSigningKey, RSA3072_SIGNATURE_BYTES, Rsa3072ProviderError,
+    Rsa3072SigningProvider, RsaTlsAlpnSigningKey, rsa3072_key_identity,
+};
 
 pub use acme_operation_journal::{
     AcmeOperationJournal, AcmeOperationJournalError, AcmeOperationStage,
@@ -129,10 +145,10 @@ pub use certd_jws_protocol::{
 };
 pub use certd_key_protocol::{
     decode_certd_account_key_request, decode_certd_tls_key_request,
-    encode_certd_account_key_request, encode_certd_tls_key_request, encode_certd_tls_key_response,
-    CertdAccountKeyRequest, CertdKeyProtocolError, CertdTlsKeyRequest,
-    CERTD_ACCOUNT_KEY_REQUEST_BYTES, CERTD_P256_PUBLIC_KEY_BYTES, CERTD_TLS_KEY_REQUEST_BYTES,
-    CERTD_TLS_KEY_RESPONSE_BYTES,
+    encode_certd_account_key_request, encode_certd_tls_key_request,
+    CertdAccountKeyRequest, CertdKeyProtocolError, CertdPublicKey, CertdTlsKeyRequest,
+    CERTD_ACCOUNT_KEY_REQUEST_BYTES, CERTD_TLS_KEY_REQUEST_BYTES,
+    MAX_CERTD_PUBLIC_KEY_BYTES, MAX_CERTD_TLS_KEY_RESPONSE_BYTES,
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use certificate::HostedCertificateChainVerifier;
@@ -140,7 +156,7 @@ pub use certificate::{
     retrieve_and_select_certificate_chain, retrieve_and_verify_certificate,
     retrieve_certificate_chain, select_alternate_chain, AlternateChainPolicy,
     CertificateChainVerifier, CertificateRetrievalError, CertificateValidationError,
-    CertificateValidationPolicy, PemCertificateChain, RetrievedCertificate,
+    CertificateValidationPolicy, ExpectedCertificateKey, PemCertificateChain, RetrievedCertificate,
     SelectedCertificateChain, VerifiedCertificateReceipt, MAX_ALTERNATE_CHAINS, MAX_CERTIFICATES,
     MAX_CERTIFICATE_CHAIN_BYTES, MAX_CERTIFICATE_DER_BYTES, MAX_IDENTITY_NAMES,
 };
@@ -163,7 +179,7 @@ pub use challenge_service::{
 };
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use challenge_tls_alpn_hosted::{
-    HostedTlsAlpn01Challenge, HostedTlsAlpn01Error, TemporaryTlsAlpnSigningKey,
+    HostedTlsAlpn01Challenge, HostedTlsAlpn01Error,
     TLS_ALPN01_READ_TIMEOUT_MILLIS, TLS_ALPN01_WRITE_TIMEOUT_MILLIS,
 };
 pub use constrained_acme_signing::{
@@ -217,10 +233,6 @@ pub use hosted_daemon::{
     MAX_HOSTED_LIFECYCLE_SESSIONS_PER_RUN,
 };
 #[cfg(target_os = "linux")]
-pub use hosted_key_store::{
-    HostedP256KeyDescriptor, HostedP256KeyError, HostedP256KeyRole, HostedP256KeyStore,
-};
-#[cfg(target_os = "linux")]
 pub use hosted_secret::{
     load_durable_authenticator, HostedSecret, HostedSecretError, MAX_HOSTED_SECRET_BYTES,
     PRODUCTION_SECRET_MODE,
@@ -253,15 +265,13 @@ pub use manager::{
     CertificateManager, CertificateManagerError, ManagedIdentityStatus, RenewalLease,
     MAX_MANAGED_IDENTITIES,
 };
-pub use mrml_acme::{write_pkcs10_csr, MAX_CSR_BYTES, MAX_CSR_IDENTIFIERS};
-pub use mrml_crypto::p256_public_key_is_valid;
+pub use mrml_acme::{write_rsa_pkcs10_csr, MAX_CSR_BYTES, MAX_CSR_IDENTIFIERS};
 pub use native_service::{
     CertificateNativeRoute, CertificateNativeServiceError, CertificateNativeServiceLoop,
     CertificateNativeSyscalls, CertificateRawSyscall, CertificateSyscallFrame,
     CertificateUserspaceSyscallError, CertificateUserspaceSyscalls, ReceivedCertificateCall,
     MAX_CERTIFICATE_CALL_BYTES, MAX_CERTIFICATE_SHARED_BYTES,
 };
-pub use p256_signer::{AccountP256SigningKey, CertificateP256SigningKey};
 pub use renewal_executor::{
     execute_due_renewal, resolve_uncertain_renewal, validate_recovered_renewal_material,
     IssuedRenewalCandidate, RenewalExecutionError, RenewalIssuer, RenewalRecoveryError,

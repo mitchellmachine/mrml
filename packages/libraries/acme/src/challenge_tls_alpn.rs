@@ -1,14 +1,13 @@
-use crate::{DnsIdentifier, Es256Signature, P256Jwk};
-use mrml_crypto::{encode_der_signature, Sha256};
+use crate::csr::{MAX_RSA_SPKI, RSA_SHA256_ALGORITHM, write_rsa_spki};
+use crate::{DnsIdentifier, MAX_RSA_SIGNATURE_BYTES, RsaJwk};
+use mrml_crypto::{Sha256, rsa_pkcs1_sha256_verify_digest};
 
 pub const MAX_TLS_ALPN_CERTIFICATE: usize = 4096;
 pub const ACME_TLS_ALPN_PROTOCOL: &[u8] = b"acme-tls/1";
 
-const OID_ECDSA_SHA256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
-const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-const OID_PRIME256V1: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
 const OID_ACME_IDENTIFIER: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f];
+const CHALLENGE_NAME: &[u8] = b"\x30\x14\x31\x12\x30\x10\x06\x03\x55\x04\x03\x0c\x09MRML ACME";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TlsAlpnError {
@@ -59,11 +58,12 @@ impl ApprovedTlsAlpnCertificateDigest {
     }
 }
 
-pub trait TlsAlpnCertificateSigner {
-    fn sign_tls_alpn_certificate(
+pub trait RsaTlsAlpnCertificateSigner {
+    fn sign_rsa_tls_alpn_certificate(
         &mut self,
         approved: &ApprovedTlsAlpnCertificateDigest,
-    ) -> Result<Es256Signature, TlsAlpnError>;
+        signature: &mut [u8],
+    ) -> Result<(), TlsAlpnError>;
 }
 
 struct Writer<'a> {
@@ -126,8 +126,8 @@ fn validate_time(value: &[u8; 15]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn write_tls_alpn01_certificate<'a>(
-    key: &P256Jwk,
+pub fn write_rsa_tls_alpn01_certificate<'a>(
+    key: &RsaJwk,
     identifier: &DnsIdentifier,
     key_authorization_digest: [u8; 32],
     serial: &[u8],
@@ -135,7 +135,50 @@ pub fn write_tls_alpn01_certificate<'a>(
     not_after_generalized_time: &[u8; 15],
     challenge_generation: u64,
     key_generation: u64,
-    signer: &mut impl TlsAlpnCertificateSigner,
+    signer: &mut impl RsaTlsAlpnCertificateSigner,
+    output: &'a mut [u8],
+) -> Result<&'a [u8], TlsAlpnError> {
+    let mut spki = [0; MAX_RSA_SPKI];
+    let spki_len = write_rsa_spki(key, &mut spki).map_err(|_| TlsAlpnError::DerTooLarge)?;
+    write_signed_tls_alpn_certificate(
+        &spki[..spki_len],
+        RSA_SHA256_ALGORITHM,
+        identifier,
+        key_authorization_digest,
+        serial,
+        not_before_generalized_time,
+        not_after_generalized_time,
+        challenge_generation,
+        key_generation,
+        |approved, output| {
+            let signature = &mut output[..key.modulus().len()];
+            signer.sign_rsa_tls_alpn_certificate(approved, signature)?;
+            let (exponent, start) = key.exponent();
+            rsa_pkcs1_sha256_verify_digest(
+                key.modulus(),
+                &exponent[start..],
+                approved.digest(),
+                signature,
+            )
+            .map_err(|_| TlsAlpnError::InvalidSignature)?;
+            Ok(signature.len())
+        },
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_signed_tls_alpn_certificate<'a>(
+    spki: &[u8],
+    algorithm: &[u8],
+    identifier: &DnsIdentifier,
+    key_authorization_digest: [u8; 32],
+    serial: &[u8],
+    not_before_generalized_time: &[u8; 15],
+    not_after_generalized_time: &[u8; 15],
+    challenge_generation: u64,
+    key_generation: u64,
+    sign: impl FnOnce(&ApprovedTlsAlpnCertificateDigest, &mut [u8]) -> Result<usize, TlsAlpnError>,
     output: &'a mut [u8],
 ) -> Result<&'a [u8], TlsAlpnError> {
     if identifier.is_wildcard() {
@@ -150,24 +193,6 @@ pub fn write_tls_alpn01_certificate<'a>(
     if serial.is_empty() || serial.len() > 20 || serial[0] == 0 || serial[0] & 0x80 != 0 {
         return Err(TlsAlpnError::InvalidSerial);
     }
-
-    let mut algorithm = [0u8; 24];
-    let algorithm_len = wrap(0x30, OID_ECDSA_SHA256, &mut algorithm)?;
-
-    let mut spki_algorithm_content = [0u8; 32];
-    let mut spki_algorithm_writer = Writer::new(&mut spki_algorithm_content);
-    spki_algorithm_writer.push(OID_EC_PUBLIC_KEY)?;
-    spki_algorithm_writer.push(OID_PRIME256V1)?;
-    let mut spki_algorithm = [0u8; 40];
-    let spki_algorithm_len = wrap(0x30, spki_algorithm_writer.slice(), &mut spki_algorithm)?;
-    let mut point = [0u8; 66];
-    point[1..].copy_from_slice(&key.sec1_uncompressed());
-    let mut spki_content = [0u8; 128];
-    let mut spki_writer = Writer::new(&mut spki_content);
-    spki_writer.push(&spki_algorithm[..spki_algorithm_len])?;
-    spki_writer.tlv(0x03, &point)?;
-    let mut spki = [0u8; 140];
-    let spki_len = wrap(0x30, spki_writer.slice(), &mut spki)?;
 
     let mut san_names = [0u8; 260];
     let mut san_names_writer = Writer::new(&mut san_names);
@@ -216,11 +241,11 @@ pub fn write_tls_alpn01_certificate<'a>(
     let mut tbs_writer = Writer::new(&mut tbs_content);
     tbs_writer.push(&[0xa0, 0x03, 0x02, 0x01, 0x02])?;
     tbs_writer.tlv(0x02, serial)?;
-    tbs_writer.push(&algorithm[..algorithm_len])?;
-    tbs_writer.push(&[0x30, 0x00])?;
+    tbs_writer.push(algorithm)?;
+    tbs_writer.push(CHALLENGE_NAME)?;
     tbs_writer.push(&validity[..validity_len])?;
-    tbs_writer.push(&[0x30, 0x00])?;
-    tbs_writer.push(&spki[..spki_len])?;
+    tbs_writer.push(CHALLENGE_NAME)?;
+    tbs_writer.push(spki)?;
     tbs_writer.push(&extensions[..extensions_len])?;
     let mut tbs = [0u8; MAX_TLS_ALPN_CERTIFICATE];
     let tbs_len = wrap(0x30, tbs_writer.slice(), &mut tbs)?;
@@ -231,17 +256,13 @@ pub fn write_tls_alpn01_certificate<'a>(
         key_generation,
         key_authorization_digest,
     };
-    let signature = signer.sign_tls_alpn_certificate(&approved)?;
-    let mut signature_der = [0u8; 72];
-    let signature_der = encode_der_signature(signature.as_bytes(), &mut signature_der)
-        .map_err(|_| TlsAlpnError::InvalidSignature)?;
-    let mut signature_bits = [0u8; 73];
-    signature_bits[1..1 + signature_der.len()].copy_from_slice(signature_der);
+    let mut signature_bits = [0; MAX_RSA_SIGNATURE_BYTES + 1];
+    let signature_len = sign(&approved, &mut signature_bits[1..])?;
     let mut certificate_content = [0u8; MAX_TLS_ALPN_CERTIFICATE];
     let mut certificate_writer = Writer::new(&mut certificate_content);
     certificate_writer.push(&tbs[..tbs_len])?;
-    certificate_writer.push(&algorithm[..algorithm_len])?;
-    certificate_writer.tlv(0x03, &signature_bits[..signature_der.len() + 1])?;
+    certificate_writer.push(algorithm)?;
+    certificate_writer.tlv(0x03, &signature_bits[..signature_len + 1])?;
     let certificate_len = wrap(0x30, certificate_writer.slice(), output)?;
     Ok(&output[..certificate_len])
 }
@@ -249,37 +270,14 @@ pub fn write_tls_alpn01_certificate<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::JoseError;
-    struct Signer;
-    impl TlsAlpnCertificateSigner for Signer {
-        fn sign_tls_alpn_certificate(
-            &mut self,
-            approved: &ApprovedTlsAlpnCertificateDigest,
-        ) -> Result<Es256Signature, TlsAlpnError> {
-            assert_ne!(approved.digest(), &[0; 32]);
-            Es256Signature::from_raw([1; 64]).map_err(|_: JoseError| TlsAlpnError::InvalidSignature)
-        }
-    }
-    fn key() -> P256Jwk {
-        P256Jwk::from_coordinates(
-            [
-                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-                0xd8, 0x98, 0xc2, 0x96,
-            ],
-            [
-                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
-                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
-                0x37, 0xbf, 0x51, 0xf5,
-            ],
-        )
-        .unwrap()
-    }
     #[test]
     fn emits_exact_critical_acme_identifier_and_san() {
         let mut output = [0u8; MAX_TLS_ALPN_CERTIFICATE];
-        let cert = write_tls_alpn01_certificate(
-            &key(),
+        let mut spki = [0; MAX_RSA_SPKI];
+        let spki_len = write_rsa_spki(&crate::test_rsa_jwk(1), &mut spki).unwrap();
+        let cert = write_signed_tls_alpn_certificate(
+            &spki[..spki_len],
+            RSA_SHA256_ALGORITHM,
             &DnsIdentifier::parse("git.example", false).unwrap(),
             [7; 32],
             &[1],
@@ -287,21 +285,28 @@ mod tests {
             b"20260901010000Z",
             3,
             4,
-            &mut Signer,
+            |approved, signature| {
+                assert_ne!(approved.digest(), &[0; 32]);
+                signature[..384].fill(1);
+                Ok(384)
+            },
             &mut output,
         )
         .unwrap();
-        assert!(cert
-            .windows(OID_ACME_IDENTIFIER.len())
-            .any(|w| w == OID_ACME_IDENTIFIER));
-        assert!(cert
-            .windows(b"git.example".len())
-            .any(|w| w == b"git.example"));
+        assert!(
+            cert.windows(OID_ACME_IDENTIFIER.len())
+                .any(|w| w == OID_ACME_IDENTIFIER)
+        );
+        assert!(
+            cert.windows(b"git.example".len())
+                .any(|w| w == b"git.example")
+        );
         let mut encoded_digest = [7u8; 34];
         encoded_digest[..2].copy_from_slice(&[0x04, 0x20]);
-        assert!(cert
-            .windows(encoded_digest.len())
-            .any(|w| w == encoded_digest));
+        assert!(
+            cert.windows(encoded_digest.len())
+                .any(|w| w == encoded_digest)
+        );
         assert!(cert.windows(3).filter(|w| *w == [0x01, 0x01, 0xff]).count() >= 2);
     }
     #[test]

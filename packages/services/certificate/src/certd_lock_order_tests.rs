@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn candidate_publication_does_not_hold_key_while_waiting_for_durable_reader() {
-    let keys = Mutex::new(Vec::<CertificateP256SigningKey>::new());
+    let keys = Mutex::new(Vec::<HostedCertificateKey>::new());
     let durable = Mutex::new(());
     std::thread::scope(|scope| {
         // Match the real paths: staging has finished key use; an active

@@ -93,20 +93,24 @@ pub fn post_jws<T: AcmeTransport>(
 mod tests {
     use super::*;
     use crate::{
-        AcmeJwsSigner, AcmeTransportResponse, ApprovedAcmeJwsDigest, Es256Signature, ReplayNonce,
+        AcmeJwsSigner, AcmeTransportResponse, ApprovedAcmeJwsDigest, ReplayNonce,
     };
 
     struct Signer {
         calls: usize,
     }
     impl AcmeJwsSigner for Signer {
+        fn jws_algorithm(&self) -> crate::AcmeJwsAlgorithm {
+            crate::AcmeJwsAlgorithm::Rs256
+        }
+
         fn sign_acme_jws(
             &mut self,
             approved: &ApprovedAcmeJwsDigest,
-        ) -> Result<Es256Signature, JoseError> {
+        ) -> Result<crate::AcmeJwsSignature, JoseError> {
             assert_ne!(approved.digest(), &[0; 32]);
             self.calls += 1;
-            Es256Signature::from_raw([1; 64])
+            crate::AcmeJwsSignature::from_rs256(&[1; 384])
         }
     }
 

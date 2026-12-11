@@ -1,6 +1,6 @@
-use crate::AccountP256SigningKey;
 use mrml_acme::{
-    write_flattened_jws, AcmeUrl, P256Jwk, ProtectedKey, ReplayNonce, MAX_JWS_PAYLOAD,
+    AccountJwk, AcmeJwsSigner, AcmeUrl, MAX_JWS_PAYLOAD, ProtectedKey, ReplayNonce,
+    write_flattened_jws,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,6 +16,7 @@ pub enum AcmeJwsOperation {
     Certificate = 8,
     RevokeCertificate = 9,
     KeyChange = 10,
+    LookupExistingAccount = 11,
 }
 
 impl AcmeJwsOperation {
@@ -31,6 +32,7 @@ impl AcmeJwsOperation {
             8 => Self::Certificate,
             9 => Self::RevokeCertificate,
             10 => Self::KeyChange,
+            11 => Self::LookupExistingAccount,
             _ => return None,
         })
     }
@@ -67,11 +69,11 @@ pub enum ConstrainedAcmeJwsError {
     SigningUnavailable,
 }
 
-pub fn write_constrained_acme_jws<'a>(
+pub fn write_constrained_acme_jws<'a, 'key>(
     policy: ConstrainedAcmeJwsPolicy,
     request: ConstrainedAcmeJwsRequest<'_>,
-    account_public_key: &P256Jwk,
-    signer: &mut AccountP256SigningKey,
+    account_public_key: impl Into<AccountJwk<'key>>,
+    signer: &mut impl AcmeJwsSigner,
     output: &'a mut [u8],
 ) -> Result<&'a [u8], ConstrainedAcmeJwsError> {
     if policy.directory_generation == 0
@@ -100,9 +102,16 @@ pub fn write_constrained_acme_jws<'a>(
     {
         return Err(ConstrainedAcmeJwsError::EmptyPayload);
     }
+    if request.operation == AcmeJwsOperation::LookupExistingAccount
+        && request.payload != mrml_acme::EXISTING_ACCOUNT_LOOKUP_PAYLOAD
+    {
+        return Err(ConstrainedAcmeJwsError::PolicyMismatch);
+    }
     let protected_key = match (request.operation, request.account_url.as_ref()) {
-        (AcmeJwsOperation::NewAccount, None) => ProtectedKey::Jwk(account_public_key),
-        (AcmeJwsOperation::NewAccount, Some(_)) => {
+        (AcmeJwsOperation::NewAccount | AcmeJwsOperation::LookupExistingAccount, None) => {
+            account_public_key.into().protected_key()
+        }
+        (AcmeJwsOperation::NewAccount | AcmeJwsOperation::LookupExistingAccount, Some(_)) => {
             return Err(ConstrainedAcmeJwsError::AccountUrlForbidden);
         }
         (_, Some(account_url)) => {
@@ -133,16 +142,12 @@ pub fn write_constrained_acme_jws<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mrml_crypto::P256Error;
+    use crate::AccountRsaSigningKey;
+    use crate::rsa_signer::tests::{FixtureKey, fixture_key};
 
-    fn signer() -> AccountP256SigningKey {
-        let mut scalar = [0u8; 32];
-        scalar[31] = 9;
-        AccountP256SigningKey::generate(3, 4, |output| {
-            output.copy_from_slice(&scalar);
-            Ok::<(), P256Error>(())
-        })
-        .unwrap()
+    fn signer() -> AccountRsaSigningKey<FixtureKey> {
+        let key = fixture_key(0);
+        AccountRsaSigningKey::new(key.public, key, 3, 4).unwrap()
     }
 
     fn policy() -> ConstrainedAcmeJwsPolicy {
@@ -157,7 +162,7 @@ mod tests {
     #[test]
     fn certd_constructs_new_account_jws_and_binds_every_generation() {
         let mut signer = signer();
-        let public = signer.public_jwk().unwrap();
+        let public = *signer.public_jwk();
         let mut output = [0u8; 4096];
         let request = ConstrainedAcmeJwsRequest {
             operation: AcmeJwsOperation::NewAccount,
@@ -178,7 +183,7 @@ mod tests {
     #[test]
     fn cross_origin_account_confusion_and_arbitrary_empty_signing_fail_closed() {
         let mut signer = signer();
-        let public = signer.public_jwk().unwrap();
+        let public = *signer.public_jwk();
         let mut output = [0u8; 4096];
         fn make<'a>(
             operation: AcmeJwsOperation,

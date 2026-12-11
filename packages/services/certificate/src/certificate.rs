@@ -1,7 +1,8 @@
 use mrml_acme::{
-    post_jws, AccountLifecycle, AcmeDirectory, AcmeExchange, AcmeIdentifier, AcmeJwsEnvelopeWriter,
+    AccountLifecycle, AcmeDirectory, AcmeExchange, AcmeIdentifier, AcmeJwsEnvelopeWriter,
     AcmeJwsSigner, AcmePostError, AcmeProblem, AcmeResponseType, AcmeTransport, AriCertificateId,
-    CaClass, CertificateProfile, OrderLifecycle, OrderState, P256Jwk, ProtectedKey,
+    CaClass, CertificateProfile, OrderLifecycle, OrderState, ProtectedKey, RsaJwk,
+    post_jws,
 };
 use mrml_crypto::Sha256;
 
@@ -53,6 +54,29 @@ pub struct PemCertificateChain {
 }
 
 impl PemCertificateChain {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn require_rsa_tls_chain(&self) -> Result<(), CertificateValidationError> {
+        if self.count() == 0 {
+            return Err(CertificateValidationError::EmptyChain);
+        }
+        for index in 0..self.count() {
+            let der = self
+                .certificate(index)
+                .ok_or(CertificateValidationError::EmptyChain)?;
+            let certificate = mrml_tls::Certificate::parse(der)
+                .map_err(|_| CertificateValidationError::InvalidCertificate)?;
+            certificate
+                .require_rsa_sha256_algorithms()
+                .map_err(|_| CertificateValidationError::InvalidCertificate)?;
+            if index == 0 {
+                certificate
+                    .require_rsa3072_public_key()
+                    .map_err(|_| CertificateValidationError::PublicKeyMismatch)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_der_certificates(
         certificates: &[&[u8]],
     ) -> Result<Self, CertificateValidationError> {
@@ -171,12 +195,23 @@ impl PemCertificateChain {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+pub enum ExpectedCertificateKey {
+    Rsa3072(RsaJwk),
+}
+
+impl From<RsaJwk> for ExpectedCertificateKey {
+    fn from(key: RsaJwk) -> Self {
+        Self::Rsa3072(key)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct CertificateValidationPolicy {
     pub policy_generation: u64,
     pub ca_class: CaClass,
     pub profile: CertificateProfile,
     pub order_url_digest: [u8; 32],
-    pub expected_key: P256Jwk,
+    pub expected_key: ExpectedCertificateKey,
     pub identifiers: [Option<AcmeIdentifier>; MAX_IDENTITY_NAMES],
     pub identifier_count: u8,
     pub allow_ip_identifiers: bool,
@@ -530,7 +565,12 @@ impl CertificateChainVerifier for HostedCertificateChainVerifier<'_> {
         {
             return Err(CertificateValidationError::InvalidValidity);
         }
-        leaf.require_p256_public_key(&policy.expected_key.sec1_uncompressed())
+        let ExpectedCertificateKey::Rsa3072(key) = &policy.expected_key;
+        let (exponent, start) = key.exponent();
+        if &exponent[start..] != [1, 0, 1] {
+            return Err(CertificateValidationError::PublicKeyMismatch);
+        }
+        leaf.require_exact_rsa3072_public_key(key.modulus())
             .map_err(|_| CertificateValidationError::PublicKeyMismatch)?;
         let identifiers = &policy.identifiers[..usize::from(policy.identifier_count)];
         if identifiers.iter().any(Option::is_none)
@@ -672,12 +712,12 @@ fn pem_value(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use mrml_acme::{
-        account_contacts_digest, fetch_directory, fetch_renewal_info, AccountPolicy,
-        AcmeHttpMethod, AcmeTransportRequest, AcmeTransportResponse, ApprovedAcmeJwsDigest,
-        DeterministicAcmeAuthority, DnsIdentifier, Es256Signature, IpIdentifier, JoseError,
-        LocalJwsVerifier, OwnerTermsApproval, LOCAL_ACCOUNT_URL, LOCAL_AUTHORIZATION_URL,
-        LOCAL_CERTIFICATE_URL, LOCAL_CHALLENGE_URL, LOCAL_DIRECTORY_URL, LOCAL_FINALIZE_URL,
-        LOCAL_NEW_ORDER_URL, LOCAL_ORDER_URL,
+        AccountPolicy, AcmeHttpMethod, AcmeTransportRequest, AcmeTransportResponse,
+        ApprovedAcmeJwsDigest, DeterministicAcmeAuthority, DnsIdentifier,
+        IpIdentifier, JoseError, LOCAL_ACCOUNT_URL, LOCAL_AUTHORIZATION_URL, LOCAL_CERTIFICATE_URL,
+        LOCAL_CHALLENGE_URL, LOCAL_DIRECTORY_URL, LOCAL_FINALIZE_URL, LOCAL_NEW_ORDER_URL,
+        LOCAL_ORDER_URL, LocalJwsVerifier, OwnerTermsApproval, account_contacts_digest,
+        fetch_directory, fetch_renewal_info,
     };
     #[test]
     fn pem_chain_is_bounded_strict_and_digest_ordered() {
@@ -685,10 +725,12 @@ mod tests {
         assert_eq!(chain.count(), 2);
         assert_eq!(chain.certificate(0), Some(&[1, 2, 3][..]));
         assert_ne!(chain.chain_digest(), [0; 32]);
-        assert!(PemCertificateChain::parse(
-            b"-----BEGIN CERTIFICATE-----\nAQI=AAAA\n-----END CERTIFICATE-----"
-        )
-        .is_err());
+        assert!(
+            PemCertificateChain::parse(
+                b"-----BEGIN CERTIFICATE-----\nAQI=AAAA\n-----END CERTIFICATE-----"
+            )
+            .is_err()
+        );
     }
 
     struct ReceiptVerifier;
@@ -716,18 +758,22 @@ mod tests {
 
     struct Signer;
     impl AcmeJwsSigner for Signer {
+        fn jws_algorithm(&self) -> mrml_acme::AcmeJwsAlgorithm {
+            mrml_acme::AcmeJwsAlgorithm::Rs256
+        }
+
         fn sign_acme_jws(
             &mut self,
             _: &ApprovedAcmeJwsDigest,
-        ) -> Result<Es256Signature, JoseError> {
-            Es256Signature::from_raw([1; 64])
+        ) -> Result<mrml_acme::AcmeJwsSignature, JoseError> {
+            mrml_acme::AcmeJwsSignature::from_rs256(&[1; 384])
         }
     }
 
     struct LocalVerifier;
     impl LocalJwsVerifier for LocalVerifier {
-        fn verify(&mut self, _: &P256Jwk, digest: &[u8; 32], signature: &[u8; 64]) -> bool {
-            *digest != [0; 32] && *signature == [1; 64]
+        fn verify(&mut self, _: &RsaJwk, digest: &[u8; 32], signature: &[u8]) -> bool {
+            *digest != [0; 32] && signature == [1; 384]
         }
     }
     struct ScheduleEntropy;
@@ -791,20 +837,8 @@ mod tests {
         }
     }
 
-    fn test_key() -> P256Jwk {
-        P256Jwk::from_coordinates(
-            [
-                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-                0xd8, 0x98, 0xc2, 0x96,
-            ],
-            [
-                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
-                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
-                0x37, 0xbf, 0x51, 0xf5,
-            ],
-        )
-        .unwrap()
+    fn test_key() -> RsaJwk {
+        RsaJwk::from_components(&[0xa5; 384], &[1, 0, 1]).unwrap()
     }
 
     #[test]
@@ -873,7 +907,7 @@ mod tests {
             ca_class: CaClass::Staging,
             profile,
             order_url_digest: Sha256::digest(order.order_url.as_str().as_bytes()),
-            expected_key: key,
+            expected_key: key.into(),
             identifiers: policy_identifiers,
             identifier_count: 1,
             allow_ip_identifiers: false,
@@ -961,19 +995,7 @@ mod tests {
             ca_class: CaClass::Staging,
             profile: CertificateProfile::parse("test", 1).unwrap(),
             order_url_digest: [1; 32],
-            expected_key: P256Jwk::from_coordinates(
-                [
-                    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63,
-                    0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1,
-                    0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
-                ],
-                [
-                    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c,
-                    0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6,
-                    0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
-                ],
-            )
-            .unwrap(),
+            expected_key: test_key().into(),
             identifiers: [None; MAX_IDENTITY_NAMES],
             identifier_count: 1,
             allow_ip_identifiers: false,
@@ -1025,25 +1047,13 @@ mod tests {
         identifiers[1] = Some(AcmeIdentifier::Dns(
             DnsIdentifier::parse("raw.example", false).unwrap(),
         ));
-        let key = P256Jwk::from_coordinates(
-            [
-                0x83, 0x28, 0x77, 0xd9, 0x3d, 0x62, 0x0b, 0x0e, 0xec, 0x22, 0x03, 0xcd, 0x56, 0x95,
-                0x78, 0xb9, 0x34, 0xeb, 0xb3, 0xb7, 0x80, 0xbc, 0xe0, 0x4a, 0x8a, 0xff, 0xef, 0x63,
-                0xa1, 0x68, 0x10, 0xb0,
-            ],
-            [
-                0xf6, 0x0c, 0xee, 0x38, 0xea, 0x5e, 0x9f, 0xb2, 0x8b, 0xbf, 0x73, 0xc3, 0xef, 0xae,
-                0xd0, 0x86, 0xb2, 0xdf, 0x73, 0xce, 0x30, 0x15, 0x45, 0x14, 0xde, 0x2b, 0x43, 0xf9,
-                0xe8, 0x56, 0x1a, 0xed,
-            ],
-        )
-        .unwrap();
+        let key = crate::rsa_signer::tests::fixture_key(1).public;
         let policy = CertificateValidationPolicy {
             policy_generation: 4,
             ca_class: CaClass::Staging,
             profile: CertificateProfile::parse("classic", 7).unwrap(),
             order_url_digest: [3; 32],
-            expected_key: key,
+            expected_key: key.into(),
             identifiers,
             identifier_count: 2,
             allow_ip_identifiers: false,
@@ -1085,19 +1095,7 @@ mod tests {
         let root =
             PemCertificateChain::parse(include_bytes!("../tests/fixtures/ip-root.pem")).unwrap();
         let leaf = mrml_tls::Certificate::parse(chain.certificate(0).unwrap()).unwrap();
-        let key = P256Jwk::from_coordinates(
-            [
-                0xbc, 0x43, 0x95, 0x42, 0x47, 0x69, 0x7e, 0xc0, 0x1d, 0x37, 0xad, 0xe4, 0x4c, 0xdb,
-                0x82, 0xbf, 0x4c, 0xac, 0xf6, 0x33, 0x3e, 0xb4, 0xd3, 0x37, 0x21, 0x78, 0x24, 0x75,
-                0x29, 0x95, 0xaa, 0xc9,
-            ],
-            [
-                0xcb, 0x5b, 0xd0, 0x3a, 0x48, 0xb1, 0x17, 0x7b, 0x2d, 0x96, 0x13, 0x59, 0x63, 0x67,
-                0x65, 0x7e, 0x40, 0x11, 0xa6, 0x9b, 0xa6, 0xae, 0x2b, 0x97, 0x78, 0xe0, 0x27, 0xef,
-                0x73, 0x8c, 0x80, 0xdb,
-            ],
-        )
-        .unwrap();
+        let key = crate::rsa_signer::tests::fixture_key(1).public;
         let mut identifiers = [None; MAX_IDENTITY_NAMES];
         identifiers[0] = Some(AcmeIdentifier::Dns(
             DnsIdentifier::parse("git.example", false).unwrap(),
@@ -1113,7 +1111,7 @@ mod tests {
             ca_class: CaClass::Staging,
             profile: CertificateProfile::parse("ip-enabled", 8).unwrap(),
             order_url_digest: [6; 32],
-            expected_key: key,
+            expected_key: key.into(),
             identifiers,
             identifier_count: 3,
             allow_ip_identifiers: true,
@@ -1175,7 +1173,7 @@ mod tests {
             &mut authority,
             &directory.new_nonce,
             &directory.new_account,
-            ProtectedKey::Jwk(&account_key),
+            ProtectedKey::RsaJwk(&account_key),
             b"{}",
             0,
             &mut Signer,
@@ -1262,19 +1260,7 @@ mod tests {
             PemCertificateChain::parse(include_bytes!("../tests/fixtures/local-acme-leaf.pem"))
                 .unwrap();
         let leaf = mrml_tls::Certificate::parse(leaf_chain.certificate(0).unwrap()).unwrap();
-        let certificate_key = P256Jwk::from_coordinates(
-            [
-                0x5e, 0x25, 0xb1, 0x1e, 0xc2, 0x48, 0x51, 0xba, 0xcc, 0x4d, 0x0f, 0x9d, 0x44, 0x46,
-                0x29, 0x1c, 0xdb, 0x88, 0xa0, 0xba, 0x89, 0xb5, 0xde, 0xcc, 0x20, 0x73, 0x10, 0x35,
-                0xfb, 0xa6, 0x0c, 0x35,
-            ],
-            [
-                0xb5, 0xae, 0xa9, 0xee, 0x46, 0xf8, 0x40, 0xd1, 0xa8, 0x26, 0x5d, 0x7d, 0x8e, 0x75,
-                0xe6, 0x0e, 0xde, 0x83, 0x46, 0x3e, 0x9b, 0x1d, 0xba, 0xde, 0x47, 0x1c, 0xcd, 0x9b,
-                0x3a, 0x51, 0x5a, 0x04,
-            ],
-        )
-        .unwrap();
+        let certificate_key = crate::rsa_signer::tests::fixture_key(1).public;
         let mut identifiers = [None; MAX_IDENTITY_NAMES];
         identifiers[0] = Some(AcmeIdentifier::Dns(identifier));
         let policy = CertificateValidationPolicy {
@@ -1282,7 +1268,7 @@ mod tests {
             ca_class: CaClass::Staging,
             profile,
             order_url_digest: Sha256::digest(order.order_url.as_str().as_bytes()),
-            expected_key: certificate_key,
+            expected_key: certificate_key.into(),
             identifiers,
             identifier_count: 1,
             allow_ip_identifiers: false,

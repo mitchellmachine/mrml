@@ -35,6 +35,19 @@ features = ["installed_metadata_fixture"]
 name = "installed_metadata_fixture"
 targets = ["WINDOWS", "LINUX"]
 
+[[feature]]
+name = "rsa_only"
+
+[[feature_profile]]
+features = ["rsa_only"]
+name = "rsaonly"
+targets = ["WINDOWS", "LINUX"]
+
+[[extern_profile]]
+compile_name = "mrml-crypto"
+consumer = "rsaonly"
+provider = "rsaonly"
+
 [[artifact]]
 kind = "lib"
 name = "mrml_tls"

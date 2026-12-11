@@ -1,5 +1,5 @@
-use crate::{AcmeIdentifier, DnsIdentifier, Es256Signature, P256Jwk};
-use mrml_crypto::{Sha256, encode_der_signature};
+use crate::{AcmeIdentifier, DnsIdentifier, MAX_RSA_SIGNATURE_BYTES, RsaJwk};
+use mrml_crypto::{Sha256, rsa_pkcs1_sha256_verify_digest};
 
 pub const MAX_CSR_BYTES: usize = 4096;
 pub const MAX_CSR_IDENTIFIERS: usize = 16;
@@ -28,8 +28,12 @@ impl ApprovedCsrDigest {
     }
 }
 
-pub trait Pkcs10Signer {
-    fn sign_pkcs10(&mut self, approved: &ApprovedCsrDigest) -> Result<Es256Signature, CsrError>;
+pub trait RsaPkcs10Signer {
+    fn sign_rsa_pkcs10(
+        &mut self,
+        approved: &ApprovedCsrDigest,
+        signature: &mut [u8],
+    ) -> Result<(), CsrError>;
 }
 
 fn length_bytes(length: usize, out: &mut [u8; 3]) -> Result<usize, CsrError> {
@@ -95,13 +99,37 @@ impl<'a> Bytes<'a> {
     }
 }
 
-const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-const OID_PRIME256V1: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_EXTENSION_REQUEST: &[u8] = &[
     0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e,
 ];
 const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
-const OID_ECDSA_SHA256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+pub(crate) const RSA_SHA256_ALGORITHM: &[u8] = &[
+    0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00,
+];
+const RSA_PUBLIC_KEY_ALGORITHM: &[u8] = &[
+    0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+];
+pub(crate) const MAX_RSA_SPKI: usize = MAX_RSA_SIGNATURE_BYTES + 40;
+
+pub(crate) fn write_rsa_spki(key: &RsaJwk, output: &mut [u8]) -> Result<usize, CsrError> {
+    let mut modulus = [0; MAX_RSA_SIGNATURE_BYTES + 1];
+    modulus[1..1 + key.modulus().len()].copy_from_slice(key.modulus());
+    let (exponent, start) = key.exponent();
+    let mut positive_exponent = [0; 5];
+    positive_exponent[1..].copy_from_slice(&exponent);
+    let first = start + usize::from(exponent[start] & 0x80 == 0);
+    let mut key_content = [0; MAX_RSA_SIGNATURE_BYTES + 16];
+    let mut public_key = Bytes::new(&mut key_content);
+    public_key.push_tlv(0x02, &modulus[..1 + key.modulus().len()])?;
+    public_key.push_tlv(0x02, &positive_exponent[first..])?;
+    let mut bits = [0; MAX_RSA_SIGNATURE_BYTES + 21];
+    let key_len = tlv(0x30, public_key.as_slice(), &mut bits[1..])?;
+    let mut content = [0; MAX_RSA_SPKI];
+    let mut spki = Bytes::new(&mut content);
+    spki.push(RSA_PUBLIC_KEY_ALGORITHM)?;
+    spki.push_tlv(0x03, &bits[..1 + key_len])?;
+    tlv(0x30, spki.as_slice(), output)
+}
 
 trait CsrIdentifierValue {
     fn compare(&self, other: &Self) -> core::cmp::Ordering;
@@ -164,7 +192,7 @@ fn identifier_digest<I: CsrIdentifierValue>(identifiers: &[I]) -> [u8; 32] {
 }
 
 fn certification_request_info<I: CsrIdentifierValue>(
-    key: &P256Jwk,
+    spki: &[u8],
     identifiers: &[I],
     wildcard_authorized: bool,
     output: &mut [u8],
@@ -210,40 +238,25 @@ fn certification_request_info<I: CsrIdentifierValue>(
     let mut attributes = [0u8; 2500];
     let attributes_len = tlv(0xa0, &attribute_sequence[..attribute_len], &mut attributes)?;
 
-    let mut algorithm_content = [0u8; 32];
-    let mut algorithm = Bytes::new(&mut algorithm_content);
-    algorithm.push(OID_EC_PUBLIC_KEY)?;
-    algorithm.push(OID_PRIME256V1)?;
-    let mut algorithm_sequence = [0u8; 40];
-    let algorithm_len = tlv(0x30, algorithm.as_slice(), &mut algorithm_sequence)?;
-    let mut public_bit_string = [0u8; 66];
-    public_bit_string[1..].copy_from_slice(&key.sec1_uncompressed());
-    let mut spki_content = [0u8; 120];
-    let mut spki = Bytes::new(&mut spki_content);
-    spki.push(&algorithm_sequence[..algorithm_len])?;
-    spki.push_tlv(0x03, &public_bit_string)?;
-    let mut spki_sequence = [0u8; 128];
-    let spki_len = tlv(0x30, spki.as_slice(), &mut spki_sequence)?;
-
     let mut cri_content = [0u8; MAX_CSR_BYTES];
     let mut cri = Bytes::new(&mut cri_content);
     cri.push(&[0x02, 0x01, 0x00])?;
     cri.push(&[0x30, 0x00])?;
-    cri.push(&spki_sequence[..spki_len])?;
+    cri.push(spki)?;
     cri.push(&attributes[..attributes_len])?;
     tlv(0x30, cri.as_slice(), output)
 }
 
-pub fn write_pkcs10_csr<'a>(
-    key: &P256Jwk,
+pub fn write_rsa_pkcs10_csr<'a>(
+    key: &RsaJwk,
     identifiers: &[DnsIdentifier],
     wildcard_authorized: bool,
     key_generation: u64,
     policy_generation: u64,
-    signer: &mut impl Pkcs10Signer,
+    signer: &mut impl RsaPkcs10Signer,
     output: &'a mut [u8],
 ) -> Result<&'a [u8], CsrError> {
-    write_pkcs10_csr_inner(
+    write_rsa_pkcs10_csr_inner(
         key,
         identifiers,
         wildcard_authorized,
@@ -254,16 +267,16 @@ pub fn write_pkcs10_csr<'a>(
     )
 }
 
-pub fn write_pkcs10_csr_identifiers<'a>(
-    key: &P256Jwk,
+pub fn write_rsa_pkcs10_csr_identifiers<'a>(
+    key: &RsaJwk,
     identifiers: &[AcmeIdentifier],
     wildcard_authorized: bool,
     key_generation: u64,
     policy_generation: u64,
-    signer: &mut impl Pkcs10Signer,
+    signer: &mut impl RsaPkcs10Signer,
     output: &'a mut [u8],
 ) -> Result<&'a [u8], CsrError> {
-    write_pkcs10_csr_inner(
+    write_rsa_pkcs10_csr_inner(
         key,
         identifiers,
         wildcard_authorized,
@@ -274,36 +287,67 @@ pub fn write_pkcs10_csr_identifiers<'a>(
     )
 }
 
-fn write_pkcs10_csr_inner<'a, I: CsrIdentifierValue>(
-    key: &P256Jwk,
+fn write_rsa_pkcs10_csr_inner<'a, I: CsrIdentifierValue>(
+    key: &RsaJwk,
     identifiers: &[I],
     wildcard_authorized: bool,
     key_generation: u64,
     policy_generation: u64,
-    signer: &mut impl Pkcs10Signer,
+    signer: &mut impl RsaPkcs10Signer,
+    output: &'a mut [u8],
+) -> Result<&'a [u8], CsrError> {
+    let mut spki = [0; MAX_RSA_SPKI];
+    let spki_len = write_rsa_spki(key, &mut spki)?;
+    write_signed_csr(
+        &spki[..spki_len],
+        RSA_SHA256_ALGORITHM,
+        identifiers,
+        wildcard_authorized,
+        key_generation,
+        policy_generation,
+        |approved, output| {
+            let signature = &mut output[..key.modulus().len()];
+            signer.sign_rsa_pkcs10(approved, signature)?;
+            let (exponent, start) = key.exponent();
+            rsa_pkcs1_sha256_verify_digest(
+                key.modulus(),
+                &exponent[start..],
+                approved.digest(),
+                signature,
+            )
+            .map_err(|_| CsrError::InvalidSignature)?;
+            Ok(signature.len())
+        },
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_signed_csr<'a, I: CsrIdentifierValue>(
+    spki: &[u8],
+    signature_algorithm: &[u8],
+    identifiers: &[I],
+    wildcard_authorized: bool,
+    key_generation: u64,
+    policy_generation: u64,
+    sign: impl FnOnce(&ApprovedCsrDigest, &mut [u8]) -> Result<usize, CsrError>,
     output: &'a mut [u8],
 ) -> Result<&'a [u8], CsrError> {
     let mut cri = [0u8; MAX_CSR_BYTES];
-    let cri_len = certification_request_info(key, identifiers, wildcard_authorized, &mut cri)?;
+    let cri_len = certification_request_info(spki, identifiers, wildcard_authorized, &mut cri)?;
     let approved = ApprovedCsrDigest {
         digest: Sha256::digest(&cri[..cri_len]),
         key_generation,
         policy_generation,
         identifier_set_digest: identifier_digest(identifiers),
     };
-    let signature = signer.sign_pkcs10(&approved)?;
-    let mut signature_der = [0u8; 72];
-    let signature_der = encode_der_signature(signature.as_bytes(), &mut signature_der)
-        .map_err(|_| CsrError::InvalidSignature)?;
-    let mut signature_bits = [0u8; 73];
-    signature_bits[1..1 + signature_der.len()].copy_from_slice(signature_der);
-    let mut algorithm = [0u8; 16];
-    let algorithm_len = tlv(0x30, OID_ECDSA_SHA256, &mut algorithm)?;
+    let mut signature_bits = [0; MAX_RSA_SIGNATURE_BYTES + 1];
+    let signature_len = sign(&approved, &mut signature_bits[1..])?;
     let mut content = [0u8; MAX_CSR_BYTES];
     let mut csr = Bytes::new(&mut content);
     csr.push(&cri[..cri_len])?;
-    csr.push(&algorithm[..algorithm_len])?;
-    csr.push_tlv(0x03, &signature_bits[..1 + signature_der.len()])?;
+    csr.push(signature_algorithm)?;
+    csr.push_tlv(0x03, &signature_bits[..1 + signature_len])?;
     let total = tlv(0x30, csr.as_slice(), output)?;
     Ok(&output[..total])
 }
@@ -311,33 +355,30 @@ fn write_pkcs10_csr_inner<'a, I: CsrIdentifierValue>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::JoseError;
-
-    struct Signer;
-    impl Pkcs10Signer for Signer {
-        fn sign_pkcs10(
-            &mut self,
-            approved: &ApprovedCsrDigest,
-        ) -> Result<Es256Signature, CsrError> {
-            assert_ne!(approved.digest(), &[0; 32]);
-            Es256Signature::from_raw([1; 64]).map_err(|_: JoseError| CsrError::InvalidSignature)
-        }
-    }
-
-    fn generator() -> P256Jwk {
-        P256Jwk::from_coordinates(
-            [
-                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-                0xd8, 0x98, 0xc2, 0x96,
-            ],
-            [
-                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
-                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
-                0x37, 0xbf, 0x51, 0xf5,
-            ],
+    // Exercise DER policy independently of the RSA provider's signature.
+    fn test_csr<'a, I: CsrIdentifierValue>(
+        identifiers: &[I],
+        wildcard_authorized: bool,
+        key_generation: u64,
+        policy_generation: u64,
+        output: &'a mut [u8],
+    ) -> Result<&'a [u8], CsrError> {
+        let mut spki = [0; MAX_RSA_SPKI];
+        let len = write_rsa_spki(&crate::test_rsa_jwk(1), &mut spki)?;
+        write_signed_csr(
+            &spki[..len],
+            RSA_SHA256_ALGORITHM,
+            identifiers,
+            wildcard_authorized,
+            key_generation,
+            policy_generation,
+            |approved, signature| {
+                assert_ne!(approved.digest(), &[0; 32]);
+                signature[..384].fill(1);
+                Ok(384)
+            },
+            output,
         )
-        .unwrap()
     }
 
     #[test]
@@ -348,7 +389,7 @@ mod tests {
         ];
         let mut output = [0u8; MAX_CSR_BYTES];
         let csr =
-            write_pkcs10_csr(&generator(), &names, false, 4, 9, &mut Signer, &mut output).unwrap();
+            test_csr(&names, false, 4, 9, &mut output).unwrap();
         assert_eq!(csr[0], 0x30);
         assert!(
             csr.windows(b"git.mrml.ca".len())
@@ -367,22 +408,18 @@ mod tests {
         let wildcard = DnsIdentifier::parse("*.example", true).unwrap();
         let mut output = [0u8; MAX_CSR_BYTES];
         assert!(matches!(
-            write_pkcs10_csr(&generator(), &[b, a], false, 1, 1, &mut Signer, &mut output),
+            test_csr(&[b, a], false, 1, 1, &mut output),
             Err(CsrError::DuplicateOrUnsortedIdentifier)
         ));
         assert!(matches!(
-            write_pkcs10_csr(&generator(), &[a, a], false, 1, 1, &mut Signer, &mut output),
+            test_csr(&[a, a], false, 1, 1, &mut output),
             Err(CsrError::DuplicateOrUnsortedIdentifier)
         ));
         assert!(matches!(
-            write_pkcs10_csr(
-                &generator(),
-                &[wildcard],
+            test_csr(&[wildcard],
                 false,
                 1,
-                1,
-                &mut Signer,
-                &mut output
+                1, &mut output
             ),
             Err(CsrError::WildcardPolicyRequired)
         ));
@@ -396,14 +433,10 @@ mod tests {
             AcmeIdentifier::Ip(crate::IpIdentifier::parse("2001:db8::1").unwrap()),
         ];
         let mut output = [0u8; MAX_CSR_BYTES];
-        let csr = write_pkcs10_csr_identifiers(
-            &generator(),
-            &identifiers,
+        let csr = test_csr(&identifiers,
             false,
             5,
-            9,
-            &mut Signer,
-            &mut output,
+            9, &mut output,
         )
         .unwrap();
         assert!(csr.windows(6).any(|value| value == [0x87, 4, 192, 0, 2, 1]));

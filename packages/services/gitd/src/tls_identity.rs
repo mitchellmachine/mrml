@@ -1,10 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use mrml_tls::{
-    ECDSA_SECP256R1_SHA256, MAX_TLS13_SIGNATURE_BYTES, TlsError, TlsServerConfig,
-    TlsServerSigningKey,
-};
+use mrml_tls::{MAX_TLS13_SIGNATURE_BYTES, TlsError, TlsServerConfig, TlsServerSigningKey};
 
 use crate::{
     GitdCertdChannelClient, GitdIdentityValidationError, ValidatedGitdIdentity,
@@ -42,6 +39,7 @@ pub struct GitdTlsRefreshMetrics {
 pub struct GitdCertdTlsSigningKey {
     route: GitdCertdSigningRoute,
     identity_generation: u64,
+    signature_scheme: u16,
 }
 
 #[derive(Clone)]
@@ -186,17 +184,6 @@ impl GitdTlsConfigStore {
     }
 }
 
-impl GitdCertdTlsSigningKey {
-    pub fn new(
-        certd: GitdCertdChannelClient,
-        identity_generation: u64,
-        next_logical_request_id: u64,
-    ) -> Result<Self, TlsError> {
-        let route = GitdCertdSigningRoute::new(certd, next_logical_request_id)?;
-        route.signer(identity_generation)
-    }
-}
-
 impl GitdCertdSigningRoute {
     pub fn new(
         certd: GitdCertdChannelClient,
@@ -213,13 +200,18 @@ impl GitdCertdSigningRoute {
         })
     }
 
-    fn signer(&self, identity_generation: u64) -> Result<GitdCertdTlsSigningKey, TlsError> {
+    fn signer(
+        &self,
+        identity_generation: u64,
+        signature_scheme: u16,
+    ) -> Result<GitdCertdTlsSigningKey, TlsError> {
         if identity_generation == 0 {
             return Err(TlsError::Certificate);
         }
         Ok(GitdCertdTlsSigningKey {
             route: self.clone(),
             identity_generation,
+            signature_scheme,
         })
     }
 
@@ -234,7 +226,7 @@ impl GitdCertdSigningRoute {
 
 impl TlsServerSigningKey for GitdCertdTlsSigningKey {
     fn signature_scheme(&self) -> u16 {
-        ECDSA_SECP256R1_SHA256
+        self.signature_scheme
     }
 
     fn sign_certificate_verify_transcript(
@@ -250,7 +242,7 @@ impl TlsServerSigningKey for GitdCertdTlsSigningKey {
             .map_err(|_| TlsError::AuthenticationFailed)?
             .sign_tls13_certificate_verify(
                 self.identity_generation,
-                ECDSA_SECP256R1_SHA256,
+                self.signature_scheme,
                 *transcript_digest,
                 request_id,
             )
@@ -276,13 +268,14 @@ pub fn build_certd_tls_server_config_with_route(
     identity: ValidatedGitdIdentity,
     route: &GitdCertdSigningRoute,
 ) -> Result<TlsServerConfig, TlsError> {
+    let signature_scheme = identity.signature_scheme();
     let snapshot = identity.into_snapshot();
     let chain: Vec<&[u8]> = snapshot
         .certificate_chain
         .iter()
         .map(Vec::as_slice)
         .collect();
-    let signer = route.signer(snapshot.identity_generation)?;
+    let signer = route.signer(snapshot.identity_generation, signature_scheme)?;
     TlsServerConfig::from_der_chain(&chain)?
         .require_server_name(&snapshot.server_name)
         .map(|config| config.with_signing_key(signer))?

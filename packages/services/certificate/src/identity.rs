@@ -1,8 +1,8 @@
 use crate::{
     DurableDeploymentReceipt, DurableDeploymentStage, PemCertificateChain,
-    VerifiedCertificateReceipt,
+    RSA3072_SIGNATURE_BYTES, VerifiedCertificateReceipt,
 };
-use mrml_acme::{AcmeIdentifier, CertificateProfile, Es256Signature};
+use mrml_acme::{AcmeIdentifier, CertificateProfile};
 use mrml_crypto::Sha256;
 
 pub const MAX_IDENTITY_NAMES: usize = 16;
@@ -108,12 +108,8 @@ pub struct ApprovedTls13CertificateVerify {
 
 impl ApprovedTls13CertificateVerify {
     pub fn new(transcript_digest: [u8; 32], route: TlsSigningRoute) -> Self {
-        let mut digest = Sha256::new();
-        digest.update(&[0x20; 64]);
-        digest.update(b"TLS 1.3, server CertificateVerify\0");
-        digest.update(&transcript_digest);
         Self {
-            digest: digest.finalize(),
+            digest: Self::context_digest(&transcript_digest),
             identity: route.identity,
             identity_generation: route.identity_generation,
             key_identity: route.key_identity,
@@ -122,6 +118,14 @@ impl ApprovedTls13CertificateVerify {
     }
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
+    }
+
+    pub(crate) fn context_digest(transcript_digest: &[u8; 32]) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(&[0x20; 64]);
+        digest.update(b"TLS 1.3, server CertificateVerify\0");
+        digest.update(transcript_digest);
+        digest.finalize()
     }
 }
 
@@ -134,7 +138,8 @@ pub trait TlsCertificateSigningKey {
     fn sign_tls13_certificate_verify(
         &mut self,
         approved: &ApprovedTls13CertificateVerify,
-    ) -> Result<Es256Signature, IdentityError>;
+        signature: &mut [u8; RSA3072_SIGNATURE_BYTES],
+    ) -> Result<(), IdentityError>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

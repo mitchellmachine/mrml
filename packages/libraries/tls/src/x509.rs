@@ -101,11 +101,12 @@ impl<'a> Reader<'a> {
 }
 
 const SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
-const SHA256_WITH_ECDSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+#[cfg(not(feature = "rsa_only"))]
 const SHA384_WITH_ECDSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+#[cfg(not(feature = "rsa_only"))]
 const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-const PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+#[cfg(not(feature = "rsa_only"))]
 const SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
@@ -156,15 +157,26 @@ enum PublicKey<'a> {
         modulus: &'a [u8],
         exponent: &'a [u8],
     },
-    P256(&'a [u8]),
+    #[cfg(not(feature = "rsa_only"))]
     P384(&'a [u8]),
 }
 
 #[derive(Clone, Copy)]
 enum SignatureAlgorithm {
     RsaSha256,
-    EcdsaP256Sha256,
+    #[cfg(not(feature = "rsa_only"))]
     EcdsaP384Sha384,
+}
+
+pub const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
+
+/// The fixed server CertificateVerify input for a SHA-256 transcript.
+pub fn tls13_server_certificate_verify_input(transcript_digest: &[u8; 32]) -> [u8; 130] {
+    let mut signed = [0; 130];
+    signed[..64].fill(0x20);
+    signed[64..98].copy_from_slice(b"TLS 1.3, server CertificateVerify\0");
+    signed[98..].copy_from_slice(transcript_digest);
+    signed
 }
 
 impl<'a> Certificate<'a> {
@@ -181,13 +193,41 @@ impl<'a> Certificate<'a> {
         self.not_after
     }
 
-    pub fn require_p256_public_key(
-        &self,
-        expected_sec1: &[u8; 65],
-    ) -> Result<(), CertificateError> {
+    /// Check the RSA-only certificate algorithm policy. Callers still verify the chain.
+    pub fn require_rsa_sha256_algorithms(&self) -> Result<(), CertificateError> {
+        match (self.public_key, self.signature_algorithm) {
+            (PublicKey::Rsa { .. }, SignatureAlgorithm::RsaSha256) => Ok(()),
+            #[cfg(not(feature = "rsa_only"))]
+            _ => Err(CertificateError::UnsupportedAlgorithm),
+        }
+    }
+
+    pub fn require_rsa3072_public_key(&self) -> Result<(), CertificateError> {
         match self.public_key {
-            PublicKey::P256(point) if point == expected_sec1 => Ok(()),
-            PublicKey::P256(_) => Err(CertificateError::InvalidPurpose),
+            PublicKey::Rsa { modulus, exponent }
+                if modulus.len() == 384 && modulus[0] & 0x80 != 0 && exponent == [1, 0, 1] =>
+            {
+                Ok(())
+            }
+            _ => Err(CertificateError::UnsupportedAlgorithm),
+        }
+    }
+
+    pub fn require_exact_rsa3072_public_key(
+        &self,
+        expected_modulus: &[u8],
+    ) -> Result<(), CertificateError> {
+        self.require_rsa3072_public_key()?;
+        match self.public_key {
+            PublicKey::Rsa { modulus, .. } if modulus == expected_modulus => Ok(()),
+            _ => Err(CertificateError::InvalidPurpose),
+        }
+    }
+
+    pub fn require_p384_public_key(&self) -> Result<(), CertificateError> {
+        match self.public_key {
+            #[cfg(not(feature = "rsa_only"))]
+            PublicKey::P384(_) => Ok(()),
             _ => Err(CertificateError::UnsupportedAlgorithm),
         }
     }
@@ -201,14 +241,21 @@ impl<'a> Certificate<'a> {
         signature_scheme: u16,
         signature: &[u8],
     ) -> Result<(), CertificateError> {
-        if signature_scheme != crate::ECDSA_SECP256R1_SHA256 {
-            return Err(CertificateError::UnsupportedAlgorithm);
+        let signed = tls13_server_certificate_verify_input(transcript_digest);
+        match signature_scheme {
+            crate::RSA_PSS_RSAE_SHA256 => self.verify_tls_pss(&signed, signature),
+            #[cfg(not(feature = "rsa_only"))]
+            ECDSA_SECP384R1_SHA384 => self.verify_tls_ecdsa_p384(&signed, signature),
+            _ => Err(CertificateError::UnsupportedAlgorithm),
         }
-        let mut signed = [0u8; 130];
-        signed[..64].fill(0x20);
-        signed[64..98].copy_from_slice(b"TLS 1.3, server CertificateVerify\0");
-        signed[98..].copy_from_slice(transcript_digest);
-        self.verify_tls_ecdsa(&signed, signature)
+    }
+
+    fn rsa_components(&self) -> Result<(&'a [u8], &'a [u8]), CertificateError> {
+        match self.public_key {
+            PublicKey::Rsa { modulus, exponent } => Ok((modulus, exponent)),
+            #[cfg(not(feature = "rsa_only"))]
+            _ => Err(CertificateError::UnsupportedAlgorithm),
+        }
     }
 
     pub(crate) fn verify_tls_pss(
@@ -216,23 +263,11 @@ impl<'a> Certificate<'a> {
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), CertificateError> {
-        let PublicKey::Rsa { modulus, exponent } = self.public_key else {
-            return Err(CertificateError::UnsupportedAlgorithm);
-        };
+        let (modulus, exponent) = self.rsa_components()?;
         mrml_crypto::rsa_pss_sha256_verify(modulus, exponent, message, signature)
             .map_err(|_| CertificateError::InvalidSignature)
     }
-    pub(crate) fn verify_tls_ecdsa(
-        &self,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), CertificateError> {
-        let PublicKey::P256(point) = self.public_key else {
-            return Err(CertificateError::UnsupportedAlgorithm);
-        };
-        mrml_crypto::ecdsa_p256_sha256_verify(point, message, signature)
-            .map_err(|_| CertificateError::InvalidSignature)
-    }
+    #[cfg(not(feature = "rsa_only"))]
     pub(crate) fn verify_tls_ecdsa_p384(
         &self,
         message: &[u8],
@@ -259,14 +294,15 @@ impl<'a> Certificate<'a> {
         if tbs.tag != 0x30 || signature.tag != 0x03 || signature.value.first() != Some(&0) {
             return Err(CertificateError::Malformed);
         }
-        let signature_algorithm = if algorithm(signature_algorithm, SHA256_WITH_RSA).is_ok() {
-            SignatureAlgorithm::RsaSha256
-        } else if algorithm(signature_algorithm, SHA256_WITH_ECDSA).is_ok() {
-            SignatureAlgorithm::EcdsaP256Sha256
-        } else if algorithm(signature_algorithm, SHA384_WITH_ECDSA).is_ok() {
-            SignatureAlgorithm::EcdsaP384Sha384
-        } else {
-            return Err(CertificateError::UnsupportedAlgorithm);
+        let signature_algorithm = match () {
+            _ if algorithm(signature_algorithm, SHA256_WITH_RSA).is_ok() => {
+                SignatureAlgorithm::RsaSha256
+            }
+            #[cfg(not(feature = "rsa_only"))]
+            _ if algorithm(signature_algorithm, SHA384_WITH_ECDSA).is_ok() => {
+                SignatureAlgorithm::EcdsaP384Sha384
+            }
+            _ => return Err(CertificateError::UnsupportedAlgorithm),
         };
         let mut body = Reader::new(tbs.value);
         let first = body.next()?;
@@ -280,7 +316,7 @@ impl<'a> Certificate<'a> {
         let tbs_signature = body.next()?;
         match signature_algorithm {
             SignatureAlgorithm::RsaSha256 => algorithm(tbs_signature, SHA256_WITH_RSA)?,
-            SignatureAlgorithm::EcdsaP256Sha256 => algorithm(tbs_signature, SHA256_WITH_ECDSA)?,
+            #[cfg(not(feature = "rsa_only"))]
             SignatureAlgorithm::EcdsaP384Sha384 => algorithm(tbs_signature, SHA384_WITH_ECDSA)?,
         }
         let issuer = body.next()?;
@@ -338,19 +374,23 @@ impl<'a> Certificate<'a> {
             }
             PublicKey::Rsa { modulus, exponent }
         } else {
-            let mut parameters = Reader::new(public_algorithm.value);
-            let oid = parameters.next()?;
-            let curve = parameters.next()?;
-            parameters.finish()?;
-            if oid.tag != 0x06 || oid.value != EC_PUBLIC_KEY || curve.tag != 0x06 {
-                return Err(CertificateError::UnsupportedAlgorithm);
-            }
-            if curve.value == PRIME256V1 && bits.value.len() == 66 && bits.value[1] == 4 {
-                PublicKey::P256(&bits.value[1..])
-            } else if curve.value == SECP384R1 && bits.value.len() == 98 && bits.value[1] == 4 {
-                PublicKey::P384(&bits.value[1..])
-            } else {
-                return Err(CertificateError::UnsupportedAlgorithm);
+            #[cfg(feature = "rsa_only")]
+            return Err(CertificateError::UnsupportedAlgorithm);
+
+            #[cfg(not(feature = "rsa_only"))]
+            {
+                let mut parameters = Reader::new(public_algorithm.value);
+                let oid = parameters.next()?;
+                let curve = parameters.next()?;
+                parameters.finish()?;
+                if oid.tag != 0x06 || oid.value != EC_PUBLIC_KEY || curve.tag != 0x06 {
+                    return Err(CertificateError::UnsupportedAlgorithm);
+                }
+                if curve.value == SECP384R1 && bits.value.len() == 98 && bits.value[1] == 4 {
+                    PublicKey::P384(&bits.value[1..])
+                } else {
+                    return Err(CertificateError::UnsupportedAlgorithm);
+                }
             }
         };
         let mut extensions = &[][..];
@@ -385,14 +425,12 @@ impl<'a> Certificate<'a> {
                 rsa_pkcs1_sha256_verify(modulus, exponent, self.tbs, self.signature)
                     .map_err(|_| CertificateError::InvalidSignature)
             }
-            (SignatureAlgorithm::EcdsaP256Sha256, PublicKey::P256(point)) => {
-                mrml_crypto::ecdsa_p256_sha256_verify(point, self.tbs, self.signature)
-                    .map_err(|_| CertificateError::InvalidSignature)
-            }
+            #[cfg(not(feature = "rsa_only"))]
             (SignatureAlgorithm::EcdsaP384Sha384, PublicKey::P384(point)) => {
                 mrml_crypto::ecdsa_p384_sha384_verify(point, self.tbs, self.signature)
                     .map_err(|_| CertificateError::InvalidSignature)
             }
+            #[cfg(not(feature = "rsa_only"))]
             _ => Err(CertificateError::UnsupportedAlgorithm),
         }
     }
@@ -449,9 +487,7 @@ impl<'a> Certificate<'a> {
         data: &[u8],
         signature: &[u8],
     ) -> Result<(), CertificateError> {
-        let PublicKey::Rsa { modulus, exponent } = self.public_key else {
-            return Err(CertificateError::UnsupportedAlgorithm);
-        };
+        let (modulus, exponent) = self.rsa_components()?;
         rsa_pkcs1_sha256_verify(modulus, exponent, data, signature)
             .map_err(|_| CertificateError::InvalidSignature)
     }
@@ -1023,8 +1059,15 @@ fn dns_matches(pattern: &[u8], hostname: &[u8]) -> bool {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn fixture_certificate_valid_at(not_before: u64, not_after: u64) -> Certificate<'static> {
-        Certificate { not_before, not_after, ..certificate_with_extensions(&[]) }
+    pub(crate) fn fixture_certificate_valid_at(
+        not_before: u64,
+        not_after: u64,
+    ) -> Certificate<'static> {
+        Certificate {
+            not_before,
+            not_after,
+            ..certificate_with_extensions(&[])
+        }
     }
 
     fn certificate_with_extensions(extensions: &[u8]) -> Certificate<'_> {
@@ -1170,19 +1213,6 @@ pub(crate) mod tests {
         assert_eq!(
             certificate.require_exact_dns_names(&["a.example"]),
             Err(CertificateError::HostnameMismatch)
-        );
-    }
-    #[test]
-    fn exact_p256_key_binding_rejects_substitution() {
-        let point = [4u8; 65];
-        let mut certificate = certificate_with_extensions(&[]);
-        certificate.public_key = PublicKey::P256(&point);
-        assert_eq!(certificate.require_p256_public_key(&point), Ok(()));
-        let mut other = point;
-        other[64] ^= 1;
-        assert_eq!(
-            certificate.require_p256_public_key(&other),
-            Err(CertificateError::InvalidPurpose)
         );
     }
     #[test]

@@ -1,31 +1,32 @@
 mod certd_hosted_lifecycle;
+mod certd_hosted_p384;
+mod certd_hosted_signers;
 
-use mrml_acme::{AcmeIdentifier, CaClass, write_key_change_inner_jws};
+use certd_hosted_signers::{HostedAccountKey, HostedCertificateKey, HostedSigningKeys};
+
+use mrml_acme::{AcmeIdentifier, CaClass};
 use mrml_certificate::{
-    AccountP256SigningKey, AcmeJwsOperation, CERTD_CHANNEL_HEADER_BYTES, CertdAccountKeyRequest,
-    CertdActivationRequest, CertdCandidateStage, CertdCandidateState, CertdChannelCapability,
-    CertdChannelOperation, CertdChannelPolicy, CertdChannelRequest, CertdChannelRole, CertdConfig,
-    CertdDirectoryClass, CertdPeerIdentity, CertdReplayWindow, CertdTlsKeyRequest,
-    CertificateChainVerifier, CertificateP256SigningKey, CertificateValidationPolicy,
-    ConstrainedAcmeJwsPolicy, DurableNamespace, DurableObjectId, DurableRecord, DurableRecordKind,
-    DurableStateStore, HmacSha256DurableAuthenticator, HostedBackupRole, HostedBackupSource,
-    HostedCertificateChainVerifier, HostedDurableStateStore, HostedP256KeyDescriptor,
-    HostedP256KeyError, HostedP256KeyRole, HostedP256KeyStore, HostedSecret,
-    MAX_CERTD_CHANNEL_PAYLOAD_BYTES, MAX_CERTD_CONFIG_BYTES, MAX_CERTIFICATE_CHAIN_BYTES,
-    MAX_CERTIFICATES, MAX_CSR_BYTES, MAX_CSR_IDENTIFIERS, PRODUCTION_SECRET_MODE,
-    PemCertificateChain, TlsCertificateSigningKey, TlsIdentityId, TlsKeyIdentity, TlsSigningRoute,
-    UnixCertdListener, create_hosted_backup_manifest, create_hosted_component_backup,
+    AcmeJwsOperation, CERTD_CHANNEL_HEADER_BYTES, CertdAccountKeyRequest, CertdActivationRequest,
+    CertdCandidateStage, CertdCandidateState, CertdChannelCapability, CertdChannelOperation,
+    CertdChannelPolicy, CertdChannelRequest, CertdChannelRole, CertdConfig, CertdDirectoryClass,
+    CertdPeerIdentity, CertdReplayWindow, CertdTlsKeyRequest, CertificateChainVerifier,
+    CertificateValidationPolicy, ConstrainedAcmeJwsPolicy, DurableNamespace, DurableObjectId,
+    DurableRecord, DurableRecordKind, DurableStateStore, HmacSha256DurableAuthenticator,
+    HostedBackupRole, HostedBackupSource, HostedCertificateChainVerifier, HostedDurableStateStore,
+    CertdPublicKey, HostedSecret, MAX_CERTD_CHANNEL_PAYLOAD_BYTES, MAX_CERTD_CONFIG_BYTES,
+    MAX_CERTIFICATE_CHAIN_BYTES, MAX_CERTIFICATES, MAX_CSR_BYTES, MAX_CSR_IDENTIFIERS,
+    PRODUCTION_SECRET_MODE, PemCertificateChain, RSA3072_SIGNATURE_BYTES, UnixCertdListener,
+    create_hosted_backup_manifest, create_hosted_component_backup,
     decode_certd_account_key_request, decode_certd_candidate_request, decode_certd_channel_request,
     decode_certd_jws_request, decode_certd_tls_key_request, encode_certd_candidate_request,
-    encode_certd_channel_request, encode_certd_tls_key_response, parse_certd_config,
-    restore_hosted_component_backup, verify_hosted_backup_manifest, verify_hosted_component_backup,
-    write_constrained_acme_jws,
+    encode_certd_channel_request, parse_certd_config, restore_hosted_component_backup,
+    verify_hosted_backup_manifest, verify_hosted_component_backup, write_constrained_acme_jws,
 };
 use mrml_crypto::{Sha256, erase_secret_bytes, hmac_sha256};
-use mrml_crypto::{ecdsa_p256_digest_verify_raw, encode_der_signature};
+use mrml_tls::{Certificate, RSA_PSS_RSAE_SHA256};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const CERTD_UID: u32 = 21003;
@@ -44,12 +45,13 @@ const CERTD_PEER: CertdPeerIdentity = CertdPeerIdentity {
 const GITD_SOCKET: &str = "/run/mrml/certd-gitd/certd.sock";
 const ACMED_SOCKET: &str = "/run/mrml/certd-acmed/certd.sock";
 const UNLOCK_SECRET: &str = "/run/secrets/certd-unlock.key";
-const KEY_STORE_ROOT: &str = "/var/lib/mrml/certd/keys";
+
 const CANDIDATE_STATE_ROOT: &str = "/var/lib/mrml/certd/state";
-const CANDIDATE_PATH: &str = "/var/lib/mrml/publications/candidate.bin";
-const CANDIDATE_TEMP_PATH: &str = "/var/lib/mrml/publications/candidate.tmp";
-const ACTIVE_PATH: &str = "/var/lib/mrml/publications/active.bin";
-const ACTIVE_TEMP_PATH: &str = "/var/lib/mrml/publications/active.tmp";
+const PUBLICATION_ROOT: &str = "/var/lib/mrml/publications";
+const CANDIDATE_FILE: &str = "candidate.bin";
+const CANDIDATE_TEMP_FILE: &str = "candidate.tmp";
+const ACTIVE_FILE: &str = "active.bin";
+const ACTIVE_TEMP_FILE: &str = "active.tmp";
 const CONFIG_PATH: &str = "/etc/mrml/certd/config.json";
 const TRUST_ROOTS_PATH: &str = "/etc/mrml/certd/acme-trust-roots.pem";
 const GITD_CAPABILITY: &str = "/run/secrets/certd-gitd.cap";
@@ -64,17 +66,23 @@ const CERTIFICATE_VERIFY_REQUEST_MAGIC: &[u8; 8] = b"MRGSGN01";
 const CERTIFICATE_VERIFY_RESPONSE_MAGIC: &[u8; 8] = b"MRGSGS01";
 const GENERATION_WAIT_REQUEST_MAGIC: &[u8; 8] = b"MRGWAI01";
 const GENERATION_WAIT_RESPONSE_MAGIC: &[u8; 8] = b"MRGWAS01";
-const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+
 const MAX_GENERATION_WAIT_MILLISECONDS: u32 = 30_000;
 
 struct CertdHostedState {
     config: CertdConfig,
-    account_keys: Mutex<Vec<AccountP256SigningKey>>,
-    certificate_keys: Mutex<Vec<CertificateP256SigningKey>>,
+    account_key: Mutex<HostedAccountKey>,
+    certificate_keys: Mutex<Vec<HostedCertificateKey>>,
     trust_roots: PemCertificateChain,
     candidate: Mutex<Option<StagedCandidate>>,
     durable_authenticator: Mutex<HmacSha256DurableAuthenticator>,
     durable_state: Mutex<HostedDurableStateStore>,
+    publication: PublicationFiles,
+}
+
+struct PublicationFiles {
+    root: PathBuf,
+    owner_uid: u32,
 }
 
 struct StagedCandidate {
@@ -95,10 +103,18 @@ fn main() {
 
 fn application_main() -> Result<(), &'static str> {
     let command = std::env::args().nth(1).unwrap_or_else(|| "serve".into());
+    if command == "serve-p384-identity" {
+        if std::env::args_os().nth(2).is_some() {
+            return Err("serve-p384-identity takes no arguments");
+        }
+        return certd_hosted_p384::serve();
+    }
     let config = load_config()?;
+
     match command.as_str() {
         "check-config" => {
-            let (_authenticator, _key_store) = load_certd_storage()?;
+            let _keys = HostedSigningKeys::load(config)?;
+            let _authenticator = load_certd_authenticator()?;
             let _trust_roots = load_trust_roots(config)?;
             let _gitd = load_channel_capability(GITD_CAPABILITY)?;
             println!("mrml-certd configuration valid");
@@ -127,7 +143,7 @@ fn application_main() -> Result<(), &'static str> {
         "lifecycle-health" => check_hosted_lifecycle_health(config),
         "serve" => serve(config),
         _ => Err(
-            "usage: mrml-certd [serve|check-config|config-status|health|lifecycle-health|restore-check|backup-create GENERATION|backup-verify GENERATION|backup-restore GENERATION|backup-manifest-create GENERATION|backup-manifest-verify GENERATION]",
+            "usage: mrml-certd [serve|serve-p384-identity|check-config|config-status|health|lifecycle-health|restore-check|backup-create GENERATION|backup-verify GENERATION|backup-restore GENERATION|backup-manifest-create GENERATION|backup-manifest-verify GENERATION]",
         ),
     }
 }
@@ -308,17 +324,9 @@ fn check_hosted_process() -> Result<(), &'static str> {
 
 fn check_hosted_lifecycle_health(config: CertdConfig) -> Result<(), &'static str> {
     check_hosted_process()?;
-    let (_authenticator, key_store) = load_certd_storage()?;
+    let _keys = HostedSigningKeys::load(config)?;
+    let _authenticator = load_certd_authenticator()?;
     let _trust_roots = load_trust_roots(config)?;
-    key_store
-        .load_account(HostedP256KeyDescriptor {
-            role: HostedP256KeyRole::AcmeAccount,
-            object_id: config.account_identity,
-            key_generation: config.account_generation,
-            binding_generation: config.directory_generation,
-            binding_digest: directory_binding(config),
-        })
-        .map_err(|_| "ACME enrollment key is unavailable")?;
     // Lifecycle health proves initialization and live exact-UID listeners.
     // It neither requires a certificate nor grants any channel operation.
     // The server rejects this health process as an application peer and keeps
@@ -343,100 +351,36 @@ fn require_offline_restore_context() -> Result<(), &'static str> {
 }
 
 fn check_hosted_identity(config: CertdConfig) -> Result<(), &'static str> {
-    let (mut authenticator, key_store) = load_certd_storage()?;
-    key_store
-        .load_account(HostedP256KeyDescriptor {
-            role: HostedP256KeyRole::AcmeAccount,
-            object_id: config.account_identity,
-            key_generation: config.account_generation,
-            binding_generation: config.directory_generation,
-            binding_digest: directory_binding(config),
-        })
-        .map_err(|_| "configured ACME account key is unavailable")?;
-    key_store
-        .load_certificate(
-            HostedP256KeyDescriptor {
-                role: HostedP256KeyRole::TlsIdentity,
-                object_id: config.identity,
-                key_generation: config.key_generation,
-                binding_generation: config.policy_generation,
-                binding_digest: config.identifier_set_digest,
-            },
-            TlsSigningRoute {
-                identity: TlsIdentityId(config.identity),
-                identity_generation: config.key_generation,
-                key_identity: TlsKeyIdentity([0; 32]),
-                route_generation: config.policy_generation,
-                capability_id: route_capability(config, config.key_generation),
-            },
-        )
-        .map_err(|_| "configured TLS key is unavailable")?;
-    let state = HostedDurableStateStore::open(Path::new(CANDIDATE_STATE_ROOT))
-        .map_err(|_| "cannot open certd candidate state")?;
-    let object = DurableObjectId(config.identity);
-    let mut encoded = [0u8; mrml_certificate::MAX_DURABLE_RECORD_BYTES];
-    let length = state
-        .load_authoritative(DurableNamespace::PublicState, object, &mut encoded)
-        .map_err(|_| "cannot load active certificate state")?
-        .ok_or("active certificate state is absent")?;
-    let durable = DurableRecord::decode(&encoded[..length], &mut authenticator)
-        .map_err(|_| "active certificate state authentication failed")?;
-    let active = CertdCandidateState::decode(durable.payload())
-        .map_err(|_| "invalid active certificate state")?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "system time precedes Unix epoch")?
-        .as_secs();
-    if durable.kind != DurableRecordKind::Certificate
-        || durable.object != object
-        || active.stage != CertdCandidateStage::Active
-        || active.identity != config.identity
-        || now < active.not_before
-        || now >= active.not_after
-    {
-        return Err("no valid active certificate identity");
-    }
-    if active.key_generation != config.key_generation {
-        key_store
-            .load_certificate(
-                HostedP256KeyDescriptor {
-                    role: HostedP256KeyRole::TlsIdentity,
-                    object_id: config.identity,
-                    key_generation: active.key_generation,
-                    binding_generation: config.policy_generation,
-                    binding_digest: config.identifier_set_digest,
-                },
-                TlsSigningRoute {
-                    identity: TlsIdentityId(config.identity),
-                    identity_generation: active.key_generation,
-                    key_identity: TlsKeyIdentity([0; 32]),
-                    route_generation: config.policy_generation,
-                    capability_id: route_capability(config, active.key_generation),
-                },
-            )
-            .map_err(|_| "active TLS key is unavailable")?;
-    }
-    let publication = read_owned_publication(ACTIVE_PATH)?;
-    if Sha256::digest(&publication) != active.request_digest {
-        return Err("active certificate publication mismatch");
-    }
+    let state = open_hosted_state(config)?;
+    let (active, _, _) = load_active_candidate(&state)?;
     println!("mrml-certd ready generation={}", active.identity_generation);
     Ok(())
 }
 
-fn serve(config: CertdConfig) -> Result<(), &'static str> {
-    certd_hosted_lifecycle::install_termination_handlers()?;
-    let (durable_authenticator, key_store) = load_certd_storage()?;
+fn open_hosted_state(config: CertdConfig) -> Result<CertdHostedState, &'static str> {
+    let keys = HostedSigningKeys::load(config)?;
+    let durable_authenticator = load_certd_authenticator()?;
     let trust_roots = load_trust_roots(config)?;
     let durable_state = HostedDurableStateStore::open(Path::new(CANDIDATE_STATE_ROOT))
         .map_err(|_| "cannot open certd candidate state")?;
-    let state = Arc::new(load_or_create_keys(
+    Ok(CertdHostedState {
         config,
-        &key_store,
+        account_key: Mutex::new(keys.account),
+        certificate_keys: Mutex::new(keys.certificates),
         trust_roots,
-        durable_authenticator,
-        durable_state,
-    )?);
+        candidate: Mutex::new(None),
+        durable_authenticator: Mutex::new(durable_authenticator),
+        durable_state: Mutex::new(durable_state),
+        publication: PublicationFiles {
+            root: PathBuf::from(PUBLICATION_ROOT),
+            owner_uid: CERTD_UID,
+        },
+    })
+}
+
+fn serve(config: CertdConfig) -> Result<(), &'static str> {
+    certd_hosted_lifecycle::install_termination_handlers()?;
+    let state = Arc::new(open_hosted_state(config)?);
     let gitd_capability = load_channel_capability(GITD_CAPABILITY)?;
     let acmed_capability = load_channel_capability(ACMED_CAPABILITY)?;
     let gitd = UnixCertdListener::bind(
@@ -466,7 +410,15 @@ fn serve(config: CertdConfig) -> Result<(), &'static str> {
                 gitd_capability,
                 CertdChannelRole::Gitd,
                 GITD_PEER,
-                gitd_state,
+                |operation, payload, output| {
+                    dispatch_channel_request(
+                        &gitd_state,
+                        CertdChannelRole::Gitd,
+                        operation,
+                        payload,
+                        output,
+                    )
+                },
             )
         });
         let acmed_worker = scope.spawn(move || {
@@ -475,7 +427,15 @@ fn serve(config: CertdConfig) -> Result<(), &'static str> {
                 acmed_capability,
                 CertdChannelRole::Acmed,
                 ACMED_PEER,
-                state,
+                |operation, payload, output| {
+                    dispatch_channel_request(
+                        &state,
+                        CertdChannelRole::Acmed,
+                        operation,
+                        payload,
+                        output,
+                    )
+                },
             )
         });
         let gitd_result = gitd_worker
@@ -494,7 +454,7 @@ fn serve_channel(
     capability: CertdChannelCapability,
     role: CertdChannelRole,
     expected_peer: CertdPeerIdentity,
-    state: Arc<CertdHostedState>,
+    mut dispatch: impl FnMut(CertdChannelOperation, &[u8], &mut [u8]) -> Result<usize, ()>,
 ) -> Result<(), &'static str> {
     let _stop_on_exit = certd_hosted_lifecycle::StopOnWorkerExit;
     let mut replay = CertdReplayWindow::new();
@@ -523,13 +483,8 @@ fn serve_channel(
         let operation = request.operation;
         let request_id = request.request_id;
         let mut response_payload = [0u8; MAX_CERTD_CHANNEL_PAYLOAD_BYTES];
-        let Ok(response_length) = dispatch_channel_request(
-            &state,
-            role,
-            operation,
-            request.payload,
-            &mut response_payload,
-        ) else {
+        let Ok(response_length) = dispatch(operation, request.payload, &mut response_payload)
+        else {
             continue;
         };
         let response = CertdChannelRequest {
@@ -557,7 +512,7 @@ fn dispatch_channel_request(
         CertdChannelOperation::Health => {
             if !payload.is_empty()
                 || state.config.identity == [0; 16]
-                || state.account_keys.is_poisoned()
+                || state.account_key.is_poisoned()
                 || state.certificate_keys.is_poisoned()
                 || output.len() < 5
                 || (role == CertdChannelRole::Gitd && load_active_candidate(state).is_err())
@@ -579,17 +534,10 @@ fn dispatch_channel_request(
         CertdChannelOperation::GetAcmeAccountPublicIdentity => {
             let request = decode_certd_account_key_request(payload).map_err(|_| ())?;
             require_account_request(state.config, request)?;
-            let accounts = state.account_keys.lock().map_err(|_| ())?;
-            let account = accounts
-                .iter()
-                .find(|key| key.account_generation() == request.account_generation)
-                .ok_or(())?;
-            let public = account.public_jwk().map_err(|_| ())?.sec1_uncompressed();
-            if output.len() < public.len() {
-                return Err(());
-            }
-            output[..public.len()].copy_from_slice(&public);
-            Ok(public.len())
+            let account = state.account_key.lock().map_err(|_| ())?;
+            CertdPublicKey::Rsa3072(*account.public_jwk())
+                .write(output)
+                .map_err(|_| ())
         }
         CertdChannelOperation::SignAcmeJws => {
             let request = decode_certd_jws_request(
@@ -597,19 +545,18 @@ fn dispatch_channel_request(
                 state.config.directory_class == CertdDirectoryClass::LocalTest,
             )
             .map_err(|_| ())?;
-            let current = request.account_generation == state.config.account_generation;
-            let previous_for_rollover = request.operation == AcmeJwsOperation::KeyChange
-                && request.account_generation.checked_add(1)
-                    == Some(state.config.account_generation);
-            if !current && !previous_for_rollover {
+            if request.account_generation != state.config.account_generation
+                || matches!(
+                    request.operation,
+                    AcmeJwsOperation::NewAccount
+                        | AcmeJwsOperation::KeyChange
+                        | AcmeJwsOperation::LookupExistingAccount
+                )
+            {
                 return Err(());
             }
-            let mut accounts = state.account_keys.lock().map_err(|_| ())?;
-            let account = accounts
-                .iter_mut()
-                .find(|key| key.account_generation() == request.account_generation)
-                .ok_or(())?;
-            let public = account.public_jwk().map_err(|_| ())?;
+            let mut account = state.account_key.lock().map_err(|_| ())?;
+            let public = *account.public_jwk();
             let jws = write_constrained_acme_jws(
                 ConstrainedAcmeJwsPolicy {
                     directory_url: state.config.directory_url,
@@ -625,58 +572,6 @@ fn dispatch_channel_request(
             .map_err(|_| ())?;
             Ok(jws.len())
         }
-        CertdChannelOperation::CreateAccountRolloverInnerJws => {
-            let request = decode_certd_jws_request(
-                payload,
-                state.config.directory_class == CertdDirectoryClass::LocalTest,
-            )
-            .map_err(|_| ())?;
-            if request.operation != AcmeJwsOperation::KeyChange
-                || request.directory_generation != state.config.directory_generation
-                || request.account_generation != state.config.account_generation
-                || request.account_identity != state.config.account_identity
-                || request.payload != b"MRML account rollover inner v1"
-            {
-                return Err(());
-            }
-            let account_url = request.account_url.ok_or(())?;
-            account_url
-                .require_origin(state.config.directory_url.origin())
-                .map_err(|_| ())?;
-            request
-                .protected_url
-                .require_origin(state.config.directory_url.origin())
-                .map_err(|_| ())?;
-            let previous_generation = state.config.account_generation.checked_sub(1).ok_or(())?;
-            let mut accounts = state.account_keys.lock().map_err(|_| ())?;
-            let old_public = accounts
-                .iter()
-                .find(|key| key.account_generation() == previous_generation)
-                .ok_or(())?
-                .public_jwk()
-                .map_err(|_| ())?;
-            let new_key = accounts
-                .iter_mut()
-                .find(|key| key.account_generation() == state.config.account_generation)
-                .ok_or(())?;
-            let new_public = new_key.public_jwk().map_err(|_| ())?;
-            new_key.authorize_generation(state.config.directory_generation, previous_generation);
-            let result = write_key_change_inner_jws(
-                &new_public,
-                &old_public,
-                &account_url,
-                &request.protected_url,
-                state.config.directory_generation,
-                previous_generation,
-                &mut *new_key,
-                output,
-            );
-            new_key.authorize_generation(
-                state.config.directory_generation,
-                state.config.account_generation,
-            );
-            result.map(|jws| jws.len()).map_err(|_| ())
-        }
         CertdChannelOperation::CreateTlsKeyGeneration => {
             let request = decode_certd_tls_key_request(payload).map_err(|_| ())?;
             require_tls_request(state.config, request)?;
@@ -685,18 +580,10 @@ fn dispatch_channel_request(
                 .iter_mut()
                 .find(|key| key.key_generation() == state.config.key_generation)
                 .ok_or(())?;
-            let public = certificate
-                .public_jwk()
-                .map_err(|_| ())?
-                .sec1_uncompressed();
-            let response =
-                encode_certd_tls_key_response(public, certificate.route().key_identity.0)
-                    .map_err(|_| ())?;
-            if output.len() < response.len() {
-                return Err(());
-            }
-            output[..response.len()].copy_from_slice(&response);
-            Ok(response.len())
+            let length = certificate.public().write(output).map_err(|_| ())?;
+            let mut offset = length;
+            append(output, &mut offset, &certificate.route().key_identity.0)?;
+            Ok(offset)
         }
         CertdChannelOperation::CreateCertificateSigningRequest => {
             let request = decode_certd_tls_key_request(payload).map_err(|_| ())?;
@@ -716,7 +603,7 @@ fn dispatch_channel_request(
                 .find(|key| key.key_generation() == state.config.key_generation)
                 .ok_or(())?;
             let csr = certificate
-                .write_configured_dns_csr(
+                .write_csr(
                     &identifiers[..count],
                     state.config.wildcard_enabled,
                     output.get_mut(..MAX_CSR_BYTES).ok_or(())?,
@@ -726,6 +613,7 @@ fn dispatch_channel_request(
         }
         CertdChannelOperation::StageCertificateCandidate => {
             let request = decode_certd_candidate_request(payload).map_err(|_| ())?;
+            request.chain.require_rsa_tls_chain().map_err(|_| ())?;
             if request.identity != state.config.identity
                 || request.directory_generation != state.config.directory_generation
                 || request.account_generation != state.config.account_generation
@@ -752,7 +640,7 @@ fn dispatch_channel_request(
                 .iter_mut()
                 .find(|key| key.key_generation() == state.config.key_generation)
                 .ok_or(())?;
-            let expected_key = certificate.public_jwk().map_err(|_| ())?;
+            let expected_key = certificate.public();
             let mut approved_roots = [&[][..]; MAX_CERTIFICATES];
             for (index, root) in approved_roots
                 .iter_mut()
@@ -781,7 +669,7 @@ fn dispatch_channel_request(
                         ca_class,
                         profile: state.config.certificate_profile,
                         order_url_digest: request.order_url_digest,
-                        expected_key,
+                        expected_key: expected_key.into(),
                         identifiers,
                         identifier_count: state.config.identifier_count,
                         allow_ip_identifiers: false,
@@ -795,22 +683,16 @@ fn dispatch_channel_request(
                     },
                 )
                 .map_err(|_| ())?;
-            let approved = mrml_certificate::ApprovedTls13CertificateVerify::new(
-                [0x5a; 32],
-                certificate.route(),
-            );
-            let signature = certificate
-                .sign_tls13_certificate_verify(&approved)
-                .map_err(|_| ())?;
-            if ecdsa_p256_digest_verify_raw(
-                &expected_key.sec1_uncompressed(),
-                approved.digest(),
-                signature.as_bytes(),
-            )
-            .is_err()
-            {
-                return Err(());
-            }
+            let leaf =
+                Certificate::parse(request.chain.certificate(0).ok_or(())?).map_err(|_| ())?;
+            let mut proof_digest = Sha256::new();
+            proof_digest.update(b"MRML Certd candidate TLS proof v1\0");
+            proof_digest.update(&Sha256::digest(payload));
+            certificate.sign_for_leaf(
+                &leaf,
+                proof_digest.finalize(),
+                &mut [0; RSA3072_SIGNATURE_BYTES],
+            )?;
             publish_after_certificate_validation(certificates, || {
                 let mut candidate = state.candidate.lock().map_err(|_| ())?;
                 if let Some(existing) = candidate.as_ref() {
@@ -874,22 +756,22 @@ fn dispatch_channel_request(
             if !payload.is_empty() {
                 return Err(());
             }
-            let (active, _) = load_active_candidate(state).map_err(|_| ())?;
+            let (active, _, _) = load_active_candidate(state).map_err(|_| ())?;
             active.encode(output).map_err(|_| ())
         }
         CertdChannelOperation::GetActiveCertificateForRevocation => {
             if role != CertdChannelRole::Acmed || !payload.is_empty() {
                 return Err(());
             }
-            let (_, active) = load_active_candidate(state).map_err(|_| ())?;
+            let (_, active, _) = load_active_candidate(state).map_err(|_| ())?;
             encode_certd_candidate_request(&active, output).map_err(|_| ())
         }
         _ => Err(()),
     }
 }
 
-fn publish_after_certificate_validation<T>(
-    certificates: std::sync::MutexGuard<'_, Vec<CertificateP256SigningKey>>,
+fn publish_after_certificate_validation<T, K>(
+    certificates: std::sync::MutexGuard<'_, Vec<K>>,
     publish: impl FnOnce() -> Result<T, ()>,
 ) -> Result<T, ()> {
     // Key membership is fixed at daemon initialization. Verification and its
@@ -899,11 +781,7 @@ fn publish_after_certificate_validation<T>(
     publish()
 }
 
-fn write_identity_snapshot(
-    state: &CertdHostedState,
-    payload: &[u8],
-    output: &mut [u8],
-) -> Result<usize, ()> {
+fn parse_identity_name(payload: &[u8]) -> Result<&str, ()> {
     if payload.len() < 10 || payload.get(..8) != Some(IDENTITY_REQUEST_MAGIC) {
         return Err(());
     }
@@ -913,37 +791,62 @@ fn write_identity_snapshot(
     if payload.len() != 10usize.checked_add(name_length).ok_or(())? {
         return Err(());
     }
-    let server_name = core::str::from_utf8(&payload[10..]).map_err(|_| ())?;
+    core::str::from_utf8(&payload[10..]).map_err(|_| ())
+}
+
+fn write_identity_snapshot(
+    state: &CertdHostedState,
+    payload: &[u8],
+    output: &mut [u8],
+) -> Result<usize, ()> {
+    let server_name = parse_identity_name(payload)?;
     if !configured_server_name(state.config, server_name) {
         return Err(());
     }
-    let (candidate, request) = load_active_candidate(state).map_err(|_| ())?;
-    let name_length = u16::try_from(server_name.len()).map_err(|_| ())?;
-    let mut offset = 0usize;
-    append(output, &mut offset, IDENTITY_SNAPSHOT_MAGIC)?;
-    append(
-        output,
-        &mut offset,
-        &candidate.identity_generation.to_be_bytes(),
-    )?;
-    append(output, &mut offset, &name_length.to_be_bytes())?;
-    append(output, &mut offset, server_name.as_bytes())?;
-    append(output, &mut offset, &[request.chain.count() as u8])?;
-    for index in 0..request.chain.count() {
-        let certificate = request.chain.certificate(index).ok_or(())?;
-        let length = u32::try_from(certificate.len()).map_err(|_| ())?;
-        append(output, &mut offset, &length.to_be_bytes())?;
-        append(output, &mut offset, certificate)?;
+    let (candidate, request, scheme) = load_active_candidate(state).map_err(|_| ())?;
+    GitdIdentityPublication {
+        chain: &request.chain,
+        generation: candidate.identity_generation,
+        leaf_spki_digest: candidate.leaf_spki_digest,
+        leaf_validity: (candidate.not_before, candidate.not_after),
+        scheme,
     }
-    append(output, &mut offset, &candidate.leaf_spki_digest)?;
-    append(output, &mut offset, &candidate.not_before.to_be_bytes())?;
-    append(output, &mut offset, &candidate.not_after.to_be_bytes())?;
-    append(output, &mut offset, &[1])?;
-    append(output, &mut offset, &ECDSA_SECP256R1_SHA256.to_be_bytes())?;
-    let publication_digest = identity_snapshot_publication_digest(&output[..offset])?;
-    append(output, &mut offset, &publication_digest)?;
-    append(output, &mut offset, &[1])?;
-    Ok(offset)
+    .write(server_name, output)
+}
+
+struct GitdIdentityPublication<'a> {
+    chain: &'a PemCertificateChain,
+    generation: u64,
+    leaf_spki_digest: [u8; 32],
+    leaf_validity: (u64, u64),
+    scheme: u16,
+}
+
+impl GitdIdentityPublication<'_> {
+    fn write(&self, server_name: &str, output: &mut [u8]) -> Result<usize, ()> {
+        let name_length = u16::try_from(server_name.len()).map_err(|_| ())?;
+        let mut offset = 0usize;
+        append(output, &mut offset, IDENTITY_SNAPSHOT_MAGIC)?;
+        append(output, &mut offset, &self.generation.to_be_bytes())?;
+        append(output, &mut offset, &name_length.to_be_bytes())?;
+        append(output, &mut offset, server_name.as_bytes())?;
+        append(output, &mut offset, &[self.chain.count() as u8])?;
+        for index in 0..self.chain.count() {
+            let certificate = self.chain.certificate(index).ok_or(())?;
+            let length = u32::try_from(certificate.len()).map_err(|_| ())?;
+            append(output, &mut offset, &length.to_be_bytes())?;
+            append(output, &mut offset, certificate)?;
+        }
+        append(output, &mut offset, &self.leaf_spki_digest)?;
+        append(output, &mut offset, &self.leaf_validity.0.to_be_bytes())?;
+        append(output, &mut offset, &self.leaf_validity.1.to_be_bytes())?;
+        append(output, &mut offset, &[1])?;
+        append(output, &mut offset, &self.scheme.to_be_bytes())?;
+        let publication_digest = identity_snapshot_publication_digest(&output[..offset])?;
+        append(output, &mut offset, &publication_digest)?;
+        append(output, &mut offset, &[1])?;
+        Ok(offset)
+    }
 }
 
 // Gitd authenticates the complete published identity, independently of the
@@ -968,23 +871,54 @@ fn identity_snapshot_publication_digest(encoded: &[u8]) -> Result<[u8; 32], ()> 
     Ok(digest.finalize())
 }
 
+struct GitdCertificateVerifyRequest {
+    generation: u64,
+    scheme: u16,
+    transcript: [u8; 32],
+    request_id: u64,
+}
+
+impl GitdCertificateVerifyRequest {
+    fn parse(payload: &[u8]) -> Result<Self, ()> {
+        if payload.len() != 58 || payload.get(..8) != Some(CERTIFICATE_VERIFY_REQUEST_MAGIC) {
+            return Err(());
+        }
+        let generation = u64::from_be_bytes(payload[8..16].try_into().map_err(|_| ())?);
+        let scheme = u16::from_be_bytes(payload[16..18].try_into().map_err(|_| ())?);
+        let digest: [u8; 32] = payload[18..50].try_into().map_err(|_| ())?;
+        let logical_request_id = u64::from_be_bytes(payload[50..58].try_into().map_err(|_| ())?);
+        if logical_request_id == 0 {
+            return Err(());
+        }
+        Ok(Self {
+            generation,
+            scheme,
+            transcript: digest,
+            request_id: logical_request_id,
+        })
+    }
+
+    fn write_response(&self, signature: &[u8], output: &mut [u8]) -> Result<usize, ()> {
+        let signature_length = u16::try_from(signature.len()).map_err(|_| ())?;
+        let mut offset = 0usize;
+        append(output, &mut offset, CERTIFICATE_VERIFY_RESPONSE_MAGIC)?;
+        append(output, &mut offset, &self.generation.to_be_bytes())?;
+        append(output, &mut offset, &self.scheme.to_be_bytes())?;
+        append(output, &mut offset, &self.request_id.to_be_bytes())?;
+        append(output, &mut offset, &signature_length.to_be_bytes())?;
+        append(output, &mut offset, signature)?;
+        Ok(offset)
+    }
+}
+
 fn sign_gitd_certificate_verify(
     state: &CertdHostedState,
     payload: &[u8],
     output: &mut [u8],
 ) -> Result<usize, ()> {
-    if payload.len() != 58 || payload.get(..8) != Some(CERTIFICATE_VERIFY_REQUEST_MAGIC) {
-        return Err(());
-    }
-    let generation = u64::from_be_bytes(payload[8..16].try_into().map_err(|_| ())?);
-    let scheme = u16::from_be_bytes(payload[16..18].try_into().map_err(|_| ())?);
-    let digest: [u8; 32] = payload[18..50].try_into().map_err(|_| ())?;
-    let logical_request_id = u64::from_be_bytes(payload[50..58].try_into().map_err(|_| ())?);
-    let (candidate, _) = load_active_candidate(state).map_err(|_| ())?;
-    if generation != candidate.identity_generation
-        || scheme != ECDSA_SECP256R1_SHA256
-        || logical_request_id == 0
-    {
+    let approval = GitdCertificateVerifyRequest::parse(payload)?;
+    let (candidate, request, active_scheme) = load_active_candidate(state).map_err(|_| ())?;
+    if approval.generation != candidate.identity_generation || approval.scheme != active_scheme {
         return Err(());
     }
     let mut certificates = state.certificate_keys.lock().map_err(|_| ())?;
@@ -992,29 +926,13 @@ fn sign_gitd_certificate_verify(
         .iter_mut()
         .find(|key| key.key_generation() == candidate.key_generation)
         .ok_or(())?;
-    let approved =
-        mrml_certificate::ApprovedTls13CertificateVerify::new(digest, certificate.route());
-    let signature = certificate
-        .sign_tls13_certificate_verify(&approved)
-        .map_err(|_| ())?;
-    let mut der = [0u8; 72];
-    let der = encode_der_signature(signature.as_bytes(), &mut der).map_err(|_| ())?;
-    let der_length = u16::try_from(der.len()).map_err(|_| ())?;
-    let mut offset = 0usize;
-    append(output, &mut offset, CERTIFICATE_VERIFY_RESPONSE_MAGIC)?;
-    append(output, &mut offset, &generation.to_be_bytes())?;
-    append(output, &mut offset, &scheme.to_be_bytes())?;
-    append(output, &mut offset, &logical_request_id.to_be_bytes())?;
-    append(output, &mut offset, &der_length.to_be_bytes())?;
-    append(output, &mut offset, der)?;
-    Ok(offset)
+    let leaf = Certificate::parse(request.chain.certificate(0).ok_or(())?).map_err(|_| ())?;
+    let mut signature = [0; RSA3072_SIGNATURE_BYTES];
+    let signature = certificate.sign_for_leaf(&leaf, approval.transcript, &mut signature)?;
+    approval.write_response(signature, output)
 }
 
-fn write_generation_wait(
-    state: &CertdHostedState,
-    payload: &[u8],
-    output: &mut [u8],
-) -> Result<usize, ()> {
+fn parse_generation_wait_request(payload: &[u8]) -> Result<u64, ()> {
     if payload.len() != 20 || payload.get(..8) != Some(GENERATION_WAIT_REQUEST_MAGIC) {
         return Err(());
     }
@@ -1026,25 +944,45 @@ fn write_generation_wait(
     {
         return Err(());
     }
-    let (active, _) = load_active_candidate(state).map_err(|_| ())?;
-    if active.identity_generation < current_generation {
+    Ok(current_generation)
+}
+
+fn write_generation_wait(
+    state: &CertdHostedState,
+    payload: &[u8],
+    output: &mut [u8],
+) -> Result<usize, ()> {
+    let current_generation = parse_generation_wait_request(payload)?;
+    let (active, _, _) = load_active_candidate(state).map_err(|_| ())?;
+    write_generation_status(current_generation, active.identity_generation, output)
+}
+
+fn write_generation_status(
+    current_generation: u64,
+    active_generation: u64,
+    output: &mut [u8],
+) -> Result<usize, ()> {
+    if active_generation < current_generation {
         return Err(());
     }
-    let changed = u8::from(active.identity_generation > current_generation);
+    let changed = u8::from(active_generation > current_generation);
     let mut offset = 0usize;
     append(output, &mut offset, GENERATION_WAIT_RESPONSE_MAGIC)?;
-    append(
-        output,
-        &mut offset,
-        &active.identity_generation.to_be_bytes(),
-    )?;
+    append(output, &mut offset, &active_generation.to_be_bytes())?;
     append(output, &mut offset, &[changed])?;
     Ok(offset)
 }
 
 fn load_active_candidate(
     state: &CertdHostedState,
-) -> Result<(CertdCandidateState, mrml_certificate::CertdCandidateRequest), &'static str> {
+) -> Result<
+    (
+        CertdCandidateState,
+        mrml_certificate::CertdCandidateRequest,
+        u16,
+    ),
+    &'static str,
+> {
     let object = DurableObjectId(state.config.identity);
     let durable_state = state
         .durable_state
@@ -1061,14 +999,46 @@ fn load_active_candidate(
         .ok_or("active state is absent")?;
     let record = DurableRecord::decode(&encoded[..length], &mut *authenticator)
         .map_err(|_| "cannot authenticate active state")?;
-    let candidate =
+    let staged =
         CertdCandidateState::decode(record.payload()).map_err(|_| "cannot decode active state")?;
     if record.kind != DurableRecordKind::Certificate
         || record.object != object
-        || candidate.stage != CertdCandidateStage::Active
+        || record.namespace != DurableNamespace::PublicState
+        || staged.identity != state.config.identity
     {
         return Err("certificate is not active");
     }
+    let candidate = if staged.stage == CertdCandidateStage::Active {
+        staged
+    } else {
+        // Keep serving exactly the authenticated predecessor until activation
+        // commits. A replaced active file cannot authorize an early cutover.
+        let generation = record.previous_generation;
+        let length = durable_state
+            .load_committed_generation(
+                DurableNamespace::PublicState,
+                object,
+                generation,
+                &mut encoded,
+            )
+            .map_err(|_| "cannot load previous active certificate state")?;
+        let previous = DurableRecord::decode(&encoded[..length], &mut *authenticator)
+            .map_err(|_| "cannot authenticate previous active certificate state")?;
+        let active = CertdCandidateState::decode(previous.payload())
+            .map_err(|_| "cannot decode previous active certificate state")?;
+        if previous.namespace != DurableNamespace::PublicState
+            || previous.kind != DurableRecordKind::Certificate
+            || previous.object != object
+            || previous.generation != generation
+            || active.stage != CertdCandidateStage::Active
+            || active.identity != staged.identity
+            || active.identity_generation != staged.previous_identity_generation
+            || active.identity_generation.checked_add(1) != Some(staged.identity_generation)
+        {
+            return Err("staged certificate does not bind the previous active state");
+        }
+        active
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system time is before the Unix epoch")?
@@ -1076,7 +1046,7 @@ fn load_active_candidate(
     if now < candidate.not_before || now >= candidate.not_after {
         return Err("active certificate is outside its validity interval");
     }
-    let bytes = read_owned_publication(ACTIVE_PATH)?;
+    let bytes = state.publication.read(ACTIVE_FILE)?;
     if Sha256::digest(&bytes) != candidate.request_digest {
         return Err("active publication substitution detected");
     }
@@ -1094,17 +1064,31 @@ fn load_active_candidate(
     // Do not carry durable locks into key use on the independently served role.
     drop(authenticator);
     drop(durable_state);
+    request.chain.require_rsa_tls_chain()
+        .map_err(|_| "active publication requires an RSA-3072 leaf and RSA SHA-256 chain; complete migration with the verified predecessor")?;
     let keys = state
         .certificate_keys
         .lock()
         .map_err(|_| "certificate key store poisoned")?;
-    if !keys
+    let key = keys
         .iter()
-        .any(|key| key.key_generation() == candidate.key_generation)
+        .find(|key| key.key_generation() == candidate.key_generation)
+        .ok_or("active certificate key generation is unavailable")?;
+    let leaf = Certificate::parse(
+        request
+            .chain
+            .certificate(0)
+            .ok_or("active leaf is absent")?,
+    )
+    .map_err(|_| "invalid active leaf")?;
+    if leaf.spki_sha256() != candidate.leaf_spki_digest
+        || leaf.not_before() != candidate.not_before
+        || leaf.not_after() != candidate.not_after
+        || key.require_leaf(&leaf).is_err()
     {
-        return Err("active certificate key generation is unavailable");
+        return Err("active leaf disagrees with persisted signing key");
     }
-    Ok((candidate, request))
+    Ok((candidate, request, RSA_PSS_RSAE_SHA256))
 }
 
 fn configured_server_name(config: CertdConfig, server_name: &str) -> bool {
@@ -1134,8 +1118,7 @@ fn append(output: &mut [u8], offset: &mut usize, bytes: &[u8]) -> Result<(), ()>
 fn require_account_request(config: CertdConfig, request: CertdAccountKeyRequest) -> Result<(), ()> {
     if request.account_identity != config.account_identity
         || request.directory_generation != config.directory_generation
-        || (request.account_generation != config.account_generation
-            && request.account_generation.checked_add(1) != Some(config.account_generation))
+        || request.account_generation != config.account_generation
     {
         Err(())
     } else {
@@ -1153,89 +1136,6 @@ fn require_tls_request(config: CertdConfig, request: CertdTlsKeyRequest) -> Resu
     } else {
         Ok(())
     }
-}
-
-fn load_or_create_keys(
-    config: CertdConfig,
-    key_store: &HostedP256KeyStore,
-    trust_roots: PemCertificateChain,
-    durable_authenticator: HmacSha256DurableAuthenticator,
-    durable_state: HostedDurableStateStore,
-) -> Result<CertdHostedState, &'static str> {
-    let mut account_keys = Vec::new();
-    let first_retained_account_generation = config.account_generation.saturating_sub(63).max(1);
-    for generation in first_retained_account_generation..=config.account_generation {
-        let descriptor = HostedP256KeyDescriptor {
-            role: HostedP256KeyRole::AcmeAccount,
-            object_id: config.account_identity,
-            key_generation: generation,
-            binding_generation: config.directory_generation,
-            binding_digest: directory_binding(config),
-        };
-        match key_store.load_account(descriptor) {
-            Ok(key) => account_keys.push(key),
-            Err(HostedP256KeyError::NotFound) if generation < config.account_generation => {}
-            Err(HostedP256KeyError::NotFound) => {
-                let key = key_store
-                    .create_account(descriptor, fill_entropy)
-                    .or_else(|error| {
-                        if error == HostedP256KeyError::AlreadyExists {
-                            key_store.load_account(descriptor)
-                        } else {
-                            Err(error)
-                        }
-                    })
-                    .map_err(|_| "cannot create ACME account key")?;
-                account_keys.push(key);
-            }
-            Err(_) => return Err("cannot load retained ACME account key"),
-        }
-    }
-    let mut certificate_keys = Vec::new();
-    let first_retained_generation = config.key_generation.saturating_sub(63).max(1);
-    for generation in first_retained_generation..=config.key_generation {
-        let descriptor = HostedP256KeyDescriptor {
-            role: HostedP256KeyRole::TlsIdentity,
-            object_id: config.identity,
-            key_generation: generation,
-            binding_generation: config.policy_generation,
-            binding_digest: config.identifier_set_digest,
-        };
-        let route = TlsSigningRoute {
-            identity: TlsIdentityId(config.identity),
-            identity_generation: generation,
-            key_identity: TlsKeyIdentity([0; 32]),
-            route_generation: config.policy_generation,
-            capability_id: route_capability(config, generation),
-        };
-        match key_store.load_certificate(descriptor, route) {
-            Ok(key) => certificate_keys.push(key),
-            Err(HostedP256KeyError::NotFound) if generation < config.key_generation => {}
-            Err(HostedP256KeyError::NotFound) => {
-                let key = key_store
-                    .create_certificate(descriptor, route, fill_entropy)
-                    .or_else(|error| {
-                        if error == HostedP256KeyError::AlreadyExists {
-                            key_store.load_certificate(descriptor, route)
-                        } else {
-                            Err(error)
-                        }
-                    })
-                    .map_err(|_| "cannot create TLS certificate key")?;
-                certificate_keys.push(key);
-            }
-            Err(_) => return Err("cannot load retained TLS certificate key"),
-        }
-    }
-    Ok(CertdHostedState {
-        config,
-        account_keys: Mutex::new(account_keys),
-        certificate_keys: Mutex::new(certificate_keys),
-        trust_roots,
-        candidate: Mutex::new(None),
-        durable_authenticator: Mutex::new(durable_authenticator),
-        durable_state: Mutex::new(durable_state),
-    })
 }
 
 fn persist_staged_candidate(
@@ -1280,7 +1180,7 @@ fn persist_staged_candidate(
             {
                 return Err("candidate request digest binding mismatch");
             }
-            let file = read_owned_publication(CANDIDATE_PATH)?;
+            let file = state.publication.read(CANDIDATE_FILE)?;
             if Sha256::digest(&file) != request_digest || file != request {
                 return Err("candidate publication substitution detected");
             }
@@ -1320,7 +1220,7 @@ fn persist_staged_candidate(
         created_at_unix,
         previous_identity_generation,
     };
-    write_candidate_file(request)?;
+    write_candidate_file(&state.publication, request)?;
     let mut payload = [0u8; mrml_certificate::MAX_DURABLE_PAYLOAD];
     let length = candidate_state
         .encode(&mut payload)
@@ -1343,21 +1243,21 @@ fn persist_staged_candidate(
     Ok(())
 }
 
-fn write_candidate_file(request: &[u8]) -> Result<(), &'static str> {
+fn write_candidate_file(files: &PublicationFiles, request: &[u8]) -> Result<(), &'static str> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .custom_flags(LINUX_O_NOFOLLOW)
-        .open(CANDIDATE_TEMP_PATH)
+        .open(files.root.join(CANDIDATE_TEMP_FILE))
         .map_err(|_| "cannot create candidate publication")?;
     let metadata = file
         .metadata()
         .map_err(|_| "cannot inspect candidate publication")?;
     if !metadata.is_file()
         || metadata.nlink() != 1
-        || metadata.uid() != CERTD_UID
+        || metadata.uid() != files.owner_uid
         || metadata.mode() & 0o777 != 0o600
     {
         return Err("unsafe candidate publication file");
@@ -1366,9 +1266,12 @@ fn write_candidate_file(request: &[u8]) -> Result<(), &'static str> {
         .map_err(|_| "cannot write candidate publication")?;
     file.sync_all()
         .map_err(|_| "cannot sync candidate publication")?;
-    std::fs::rename(CANDIDATE_TEMP_PATH, CANDIDATE_PATH)
-        .map_err(|_| "cannot publish candidate file")?;
-    std::fs::File::open("/var/lib/mrml/publications")
+    std::fs::rename(
+        files.root.join(CANDIDATE_TEMP_FILE),
+        files.root.join(CANDIDATE_FILE),
+    )
+    .map_err(|_| "cannot publish candidate file")?;
+    std::fs::File::open(&files.root)
         .and_then(|directory| directory.sync_all())
         .map_err(|_| "cannot sync candidate publication directory")
 }
@@ -1409,19 +1312,44 @@ fn activate_staged_candidate(
     {
         return Err("activation request does not bind staged candidate");
     }
-    let publication = read_owned_publication(CANDIDATE_PATH)?;
+    let publication = state.publication.read(CANDIDATE_FILE)?;
     if Sha256::digest(&publication) != candidate.request_digest {
         return Err("candidate publication substitution detected");
     }
+    let binding =
+        decode_certd_candidate_request(&publication).map_err(|_| "invalid staged publication")?;
+    binding
+        .chain
+        .require_rsa_tls_chain()
+        .map_err(|_| "staged publication requires an RSA-3072 leaf and RSA SHA-256 chain")?;
     if candidate.stage == CertdCandidateStage::Active {
-        let active = read_owned_publication(ACTIVE_PATH)?;
+        let active = state.publication.read(ACTIVE_FILE)?;
         return if active == publication {
             Ok(())
         } else {
             Err("active publication substitution detected")
         };
     }
-    write_active_publication(&publication, candidate.identity_generation)?;
+    let leaf = Certificate::parse(binding.chain.certificate(0).ok_or("staged leaf absent")?)
+        .map_err(|_| "invalid staged leaf")?;
+    {
+        let keys = state
+            .certificate_keys
+            .lock()
+            .map_err(|_| "certificate key store poisoned")?;
+        let key = keys
+            .iter()
+            .find(|key| key.key_generation() == candidate.key_generation)
+            .ok_or("staged certificate key generation is unavailable")?;
+        if leaf.spki_sha256() != candidate.leaf_spki_digest || key.require_leaf(&leaf).is_err() {
+            return Err("staged leaf disagrees with persisted signing key");
+        }
+    }
+    write_active_publication(
+        &state.publication,
+        &publication,
+        candidate.identity_generation,
+    )?;
     candidate.stage = CertdCandidateStage::Active;
     let mut payload = [0u8; mrml_certificate::MAX_DURABLE_PAYLOAD];
     let payload_length = candidate
@@ -1452,42 +1380,52 @@ fn activate_staged_candidate(
     Ok(())
 }
 
-fn read_owned_publication(path: &str) -> Result<Vec<u8>, &'static str> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(LINUX_O_NOFOLLOW)
-        .open(path)
-        .map_err(|_| "cannot open certificate publication")?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| "cannot inspect certificate publication")?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.uid() != CERTD_UID
-        || metadata.mode() & 0o777 != 0o600
-        || metadata.len() > MAX_CERTD_CHANNEL_PAYLOAD_BYTES as u64
-    {
-        return Err("unsafe certificate publication file");
+impl PublicationFiles {
+    fn read(&self, filename: &str) -> Result<Vec<u8>, &'static str> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(LINUX_O_NOFOLLOW)
+            .open(self.root.join(filename))
+            .map_err(|_| "cannot open certificate publication")?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| "cannot inspect certificate publication")?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != self.owner_uid
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.len() > MAX_CERTD_CHANNEL_PAYLOAD_BYTES as u64
+        {
+            return Err("unsafe certificate publication file");
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::BufReader::new(file), &mut bytes)
+            .map_err(|_| "cannot read certificate publication")?;
+        Ok(bytes)
     }
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::BufReader::new(file), &mut bytes)
-        .map_err(|_| "cannot read certificate publication")?;
-    Ok(bytes)
 }
 
-fn write_active_publication(publication: &[u8], generation: u64) -> Result<(), &'static str> {
-    let generation_path = format!("/var/lib/mrml/publications/identity-{generation:016x}.bin");
-    write_publication_file(&generation_path, publication, true)?;
-    write_publication_file(ACTIVE_TEMP_PATH, publication, false)?;
-    std::fs::rename(ACTIVE_TEMP_PATH, ACTIVE_PATH)
-        .map_err(|_| "cannot activate certificate publication")?;
-    std::fs::File::open("/var/lib/mrml/publications")
+fn write_active_publication(
+    files: &PublicationFiles,
+    publication: &[u8],
+    generation: u64,
+) -> Result<(), &'static str> {
+    let generation_file = format!("identity-{generation:016x}.bin");
+    write_publication_file(files, &generation_file, publication, true)?;
+    write_publication_file(files, ACTIVE_TEMP_FILE, publication, false)?;
+    std::fs::rename(
+        files.root.join(ACTIVE_TEMP_FILE),
+        files.root.join(ACTIVE_FILE),
+    )
+    .map_err(|_| "cannot activate certificate publication")?;
+    std::fs::File::open(&files.root)
         .and_then(|directory| directory.sync_all())
         .map_err(|_| "cannot sync active publication directory")
 }
 
 fn write_publication_file(
-    path: &str,
+    files: &PublicationFiles,
+    filename: &str,
     publication: &[u8],
     immutable: bool,
 ) -> Result<(), &'static str> {
@@ -1501,7 +1439,7 @@ fn write_publication_file(
     } else {
         options.create(true).truncate(true);
     }
-    match options.open(path) {
+    match options.open(files.root.join(filename)) {
         Ok(mut file) => {
             file.write_all(publication)
                 .map_err(|_| "cannot write certificate publication")?;
@@ -1509,7 +1447,7 @@ fn write_publication_file(
                 .map_err(|_| "cannot sync certificate publication")
         }
         Err(error) if immutable && error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if read_owned_publication(path)? == publication {
+            if files.read(filename)? == publication {
                 Ok(())
             } else {
                 Err("immutable certificate generation substitution detected")
@@ -1582,10 +1520,6 @@ fn load_trust_roots_at(
     PemCertificateChain::parse(&roots).map_err(|_| "invalid certd trust roots")
 }
 
-fn fill_entropy(output: &mut [u8]) -> Result<(), mrml_crypto::P256Error> {
-    mrml_runtime::fill_random(output).map_err(|_| mrml_crypto::P256Error::EntropyUnavailable)
-}
-
 fn directory_binding(config: CertdConfig) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"mrml-certd-account-directory-binding-v1\0");
@@ -1609,11 +1543,15 @@ fn load_config() -> Result<CertdConfig, &'static str> {
     let config = HostedSecret::open(Path::new(CONFIG_PATH), 0, 0o444, MAX_CERTD_CONFIG_BYTES)
         .map_err(|_| "unsafe certd config")?;
     let source = core::str::from_utf8(config.expose()).map_err(|_| "certd config is not UTF-8")?;
-    parse_certd_config(source).map_err(|_| "invalid certd config")
+    parse_certd_config(source).map_err(|error| match error {
+        mrml_certificate::CertdConfigError::LegacyKeyRequiresMigration => {
+            "legacy P-256 Certd configuration: finish RSA-3072 migration with the verified predecessor before starting this service"
+        }
+        _ => "invalid certd config",
+    })
 }
 
-fn load_certd_storage() -> Result<(HmacSha256DurableAuthenticator, HostedP256KeyStore), &'static str>
-{
+fn load_certd_authenticator() -> Result<HmacSha256DurableAuthenticator, &'static str> {
     let secret = HostedSecret::open(
         Path::new(UNLOCK_SECRET),
         CERTD_UID,
@@ -1629,10 +1567,8 @@ fn load_certd_storage() -> Result<(HmacSha256DurableAuthenticator, HostedP256Key
         hmac_sha256(&unlock_key, &[b"mrml-certd-durable-authentication-key-v1"]);
     let authenticator = HmacSha256DurableAuthenticator::new(authentication_key);
     erase_secret_bytes(&mut authentication_key);
-    let key_store = HostedP256KeyStore::open(Path::new(KEY_STORE_ROOT), CERTD_UID, &unlock_key)
-        .map_err(|_| "cannot open certd key store");
     erase_secret_bytes(&mut unlock_key);
-    Ok((authenticator, key_store?))
+    Ok(authenticator)
 }
 
 fn load_channel_capability(path: &'static str) -> Result<CertdChannelCapability, &'static str> {
@@ -1653,3 +1589,6 @@ mod certd_publication_tests;
 
 #[cfg(test)]
 mod certd_lock_order_tests;
+
+#[cfg(test)]
+mod certd_rsa_hosted_tests;

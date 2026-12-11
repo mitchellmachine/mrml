@@ -18,13 +18,21 @@ activation.
 The `serve` process requires an absolute Unix-socket path, a single-link
 32-byte capability file, exact nonzero peer and socket-group identities, a lowercase DNS name,
 a nonzero identity generation, a bounded request count, a DER leaf and issuer,
-and a single-link 32-byte P-256 scalar file. Secret inputs must be owned by the
+and a single-link 768-byte synthetic RSA-3072 key file. The format is a
+384-byte big-endian modulus followed by a 384-byte big-endian private exponent.
+The leaf must use public exponent 65537. Secret inputs must be owned by the
 configured fixture owner and mode `0400` or `0600`. Before binding, the fixture
-parses the leaf, checks its hostname, and proves that its P-256 public key is
-the one in the certificate. The socket parent must be either owner-private
+parses the leaf, checks its hostname, and matches its RSA public key. The socket
+parent must be either owner-private
 mode `0700` or the exact production-style setgid group directory mode `2770`.
 The socket is mode `0660`; socket removal exact-matches the bound device and
 inode.
+
+Use `serve-split` in place of `serve` when the fixed-width test modulus and
+private exponent already live in separate files. Pass the exponent file in
+the key-file position and append the modulus path after the request limit.
+The fixture checks both files against the configured owner and keeps their
+contents in process memory. Use this mode only with disposable local keys.
 
 The companion `mrml-gitd-certd-test-probe` uses the production Gitd certd
 client. It checks health, obtains and independently validates the system-trusted
@@ -33,7 +41,7 @@ and checks the unchanged-generation wait response. A local test CA must be
 provided through `MRML_CA_BUNDLE`; this is test process configuration and is
 not a Gitd production identity fallback.
 
-Evidence on 2026-09-02 used an ephemeral OpenSSL-generated P-256 CA and
+Historical evidence on 2026-09-02 used an ephemeral OpenSSL-generated P-256 CA and
 `git.example` leaf under a mode-`0700` directory in `/tmp`. The fixture and
 probe ran as UID/GID 1000 over a real Unix socket. The probe reported:
 
@@ -75,5 +83,5 @@ This is configuration-render evidence; no container runtime result is implied.
 
 Patent review: **NOT_TRIGGERED**. The fixture composes already documented Unix
 peer credentials, bounded HMAC-authenticated framing, X.509 parsing, SHA-256,
-and TLS 1.3 ECDSA proof verification solely for testing. See
+and TLS 1.3 RSA-PSS proof verification solely for testing. See
 `docs/patents/REVIEW_LOG.md`.

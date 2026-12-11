@@ -421,7 +421,7 @@ mod tests {
     use super::*;
     use crate::{
         DeterministicAcmeAuthority, LOCAL_DIRECTORY_URL, LocalAuthorityFault, LocalJwsVerifier,
-        P256Jwk,
+        RsaJwk,
     };
     #[test]
     fn rejects_bad_windows_and_selects_inside() {
@@ -473,26 +473,14 @@ mod tests {
 
     struct Verifier;
     impl LocalJwsVerifier for Verifier {
-        fn verify(&mut self, _: &P256Jwk, _: &[u8; 32], _: &[u8; 64]) -> bool {
+        fn verify(&mut self, _: &RsaJwk, _: &[u8; 32], _: &[u8]) -> bool {
             false
         }
     }
     #[test]
     fn fetches_certificate_specific_ari_from_current_directory_generation() {
         let directory_url = AcmeUrl::parse(LOCAL_DIRECTORY_URL, false).unwrap();
-        let key = P256Jwk::from_coordinates(
-            [
-                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-                0xd8, 0x98, 0xc2, 0x96,
-            ],
-            [
-                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
-                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
-                0x37, 0xbf, 0x51, 0xf5,
-            ],
-        )
-        .unwrap();
+        let key = crate::test_rsa_jwk(1);
         let mut authority = DeterministicAcmeAuthority::new(Verifier, key);
         let mut exchange = AcmeExchange::new(7, directory_url);
         let mut response = [0u8; MAX_ARI_RESPONSE_BYTES];
@@ -506,10 +494,10 @@ mod tests {
         .unwrap();
         let id = AriCertificateId::derive(
             &[
-                0x92, 0x10, 0xe3, 0x57, 0xc1, 0x2d, 0x98, 0xb2, 0x1e, 0x56, 0x3b, 0xe7, 0xe9, 0x53,
-                0xdf, 0xdd, 0xc7, 0xc3, 0x01, 0x15,
+                0xc9, 0x55, 0xd0, 0x22, 0xc0, 0x48, 0x06, 0xee, 0x0d, 0x5a, 0x03, 0x88, 0xd3, 0xf3,
+                0xe5, 0x16, 0x99, 0x60, 0x3c, 0xb4,
             ],
-            &[2],
+            &[0, 0xd5],
         )
         .unwrap();
         authority.inject(LocalAuthorityFault::RateLimitAriOnce);

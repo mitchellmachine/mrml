@@ -10,15 +10,169 @@ record](gitd/operations/CERTD_REAL_ENROLLMENT_2026-09-05.md), and [combined Dock
 record](gitd/operations/FINAL_COMPLETION_2026-09-05.md). Earlier measurements
 below retain their original scope.
 
+## RSA-3072 migration stage
+
+The ACME library supports RSA account JWKs and RFC 8555 RSA-to-RSA rollover.
+The verified migration predecessor provides ES256-to-RSA rollover. RS256 JWS uses
+RSASSA-PKCS1-v1_5 with SHA-256. RSA CSRs and self-signed TLS-ALPN challenge
+certificates use the corresponding X.509 SHA-256 signature identifier. TLS
+1.3 CertificateVerify uses RSA-PSS with SHA-256 and a 32-byte salt. These are
+classical signatures. Let’s Encrypt accepts RSA-3072 for both account and
+certificate keys and requires separate keys.
+[Let’s Encrypt integration guide](https://letsencrypt.org/docs/integration-guide/#supported-key-algorithms)
+
+Hosted Certd selects RSA-3072 with an explicit provider UID and GID in
+`rsa_signing_provider`. A separate channel capability authenticates
+the provider at `/run/mrml/certd-rsa/provider.sock`. The owner supplies a
+root-owned, mode-0444 `RsaProviderBinding` record for each RSA generation
+under `/etc/mrml/certd/rsa-bindings`. The record commits to the
+role, object, key generation, policy generation, scope, and RSA public key.
+Certd proves possession at startup and checks every provider signature
+against that public key. Account and certificate keys are distinct.
+
+The same certificate binding governs CSR generation, candidate validation,
+activation, and ordinary Gitd CertificateVerify. During renewal Certd serves
+the authenticated predecessor while its publication remains active. The
+migration predecessor handles initial account setup, rollover, and rollover
+recovery. ACME account rollover uses a nested JWS signed with both the old
+and new keys and preserves the original account URL.
+[RFC 8555, section 7.3.5](https://www.rfc-editor.org/rfc/rfc8555.html#section-7.3.5)
+
+Before sending a key change, the migration build authenticates and persists
+the original account URL and the replacement
+generation's JWK thumbprint under the owner account and policy. If the CA
+response is lost, acmed uses the same replacement generation for an RFC 8555
+section 7.3.1 `newAccount` lookup with `onlyReturnExisting`. Only a valid
+account with the exact original URL and contact digest completes the rollover
+and permits renewal. If the CA reports the replacement key absent or returns
+a different URL, acmed keeps the pending record and refuses to renew. Preserve
+that record and both key bindings for owner recovery. A pending rollover
+requires owner intervention before any further account change.
+
+The Certd provider client authenticates the Unix peer and verifies a bounded
+response against the requested digest and persisted key before returning it.
+The in-tree test provider uses the software RSA private operation with
+synthetic keys. Production qualification requires a separately authorized
+private-key backend with evidence for blinding, fixed-shape execution and
+bounded concurrency. Post-sign verification is enforced at the requester.
+The repository provides the RPC boundary and test fixture for that contract.
+
+The general TLS profile verifies P-384 signatures. Certd defines a separate
+`SignP384CertificateVerify` provider operation for an already authorized
+leaf. The activation binds the leaf DER, SHA-256 SPKI identity, route, and
+key and policy generations. The provider receives a 32-byte transcript
+digest and constructs the fixed TLS server CertificateVerify input. Both
+ends verify the canonical P-384/SHA-384 signature before releasing it.
+The receiver and Linux requester admit one operation at a time per
+activation, without a queue. Provision a dedicated fresh channel capability
+for every activation and a non-overlapping request ID lease.
+
+Disposable OpenSSL qualification exercised the request across authenticated
+Unix peer boundaries. The explicit hosted Certd command `serve-p384-identity`
+loads one owner-provisioned pre-issued activation, proves its provider route,
+and exposes the authenticated Gitd identity operations. The activated chain
+and trust root are immutable for the life of the process. The hosted ACME
+account and certificate lifecycle continue to select their existing RSA
+provider path. Public Gitd startup still refuses activation pending
+production signer qualification.
+
+## RSA-only HTTPS cutover
+
+Use the [certificate operator handoff](ACME_CUTOVER.md) to review the staged
+migration, verify the applicable peer profile, and identify when to stop.
+
+The shared ACME, Certd, crypto, and general TLS builds exclude the P-256
+implementation. General TLS retains P-384 and RSA authentication. The Windows
+and Linux `rsaonly` builds of `org.mrml.library.http` select TLS and crypto
+builds limited to RSA authentication. They advertise RSA-PSS for TLS
+CertificateVerify and RSA PKCS#1 v1.5 with SHA-256 for certificate signatures.
+Certificate chain, trust-root, hostname, time, and OCSP checks still apply.
+Use this profile in environments where both endpoints support the narrower
+signature policy. Hybrid key exchange remains available.
+TLS 1.3 specifies P-256 signatures and key exchange as mandatory capabilities.
+MRML deliberately uses a restricted TLS profile. It cannot negotiate with
+peers that require P-256 for key exchange or CertificateVerify, or verify
+chains that require P-256 public keys or signatures. Its key exchange groups
+are X25519 and X25519MLKEM768.
+[RFC 9846, section 9.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-9.1)
+
+Existing ES256 installations must first use the owner-approved migration
+build to roll the account to its prepared RSA binding at the original account
+URL. Complete any pending rollover before upgrading. Use the authorized
+provider to issue and activate the separate RSA TLS identity under that
+account and verify the complete chain and ordinary Gitd handshake. Keep a
+verified migration build and the authenticated state needed to recover it.
+New RSA installations establish their first account and certificate using
+that build before enabling the cutover guard.
+
+The default hosted acmed binary requires an authenticated active account
+record matching the configured owner, policy, contact digest, and current
+RSA JWK. The optional `rsa_only_cutover` Boolean from earlier owner configs
+is accepted for compatibility. The account and certificate checks always
+apply. Certd must supply an active RSA-3072 leaf for the migrated policy
+and a separate provider-bound RSA-3072 renewal key. Missing, pending, stale,
+or substituted state stops the workflow before contacting the CA.
+
+Use the verified migration predecessor
+(`2a53d5b35e169a3c4d65640968d09c8489ecb215`)
+in a separate, owner-directed maintenance window for account creation,
+rollover, or recovery of a pending rollover. Finish that operation and activate
+the RSA certificate before
+starting the default services. Stop the migration processes after verifying
+the migrated account, active certificate, and signer. Keep their verified
+build and authenticated recovery state available for offline recovery.
+
+The offline hosted rollover qualification on archived tree
+`43e1b0d08c114a491d2ac00133345e5be8a04f4c` used fresh worker processes and
+authenticated state. It recovered the original account URL after a committed
+response was lost with the exact bound RSA successor. An absent or
+substituted replacement key, an unregistered replacement, and a different
+account URL all refused and preserved the predecessor. The retained migration
+build needs P-256 for ES256 account creation and the old key's outer rollover
+signature. It also retains the original P-256 certificate paths for legacy
+installations during maintenance. The default services use the committed
+RSA account record, including after restart.
+
+For the ordinary RSA issuance and renewal lifecycle, hosted Certd checks for an
+RSA-3072 leaf and RSA SHA-256 algorithms throughout the presented chain
+before staging, activating, or serving a certificate. Acmed applies the same
+check to a renewal before sending it to Certd. Certd rejects `P-256` when it
+parses configuration, including for `config-status`, and points to the
+verified migration predecessor. A parsed Certd configuration requires the
+RSA provider's explicit UID and GID. Tests retain P-256 wire identifiers and
+certificate fixtures to verify refusal. The offline bundle includes
+`deploy/compose/certd.example.json` as a staging
+configuration example. Replace its placeholder provider UID/GID and trust
+digest with the owner-approved values.
+
+Use `mrml build org.mrml.library.http --feature-profile rsaonly --release`
+for the standalone RSA-only HTTPS artifact. The profile reaches its TLS and
+crypto dependencies explicitly. Hosted Gitd and its Gitd Edge dependency
+share the same general HTTP and TLS types. Gitd accepts an exact scheme
+matching the provider-bound leaf. The default profile uses RSA-3072 with
+RSA-PSS, and the explicit pre-issued profile uses P-384 with ECDSA/SHA-384.
+Acmed uses general HTTPS for CA and DNS-provider connections. Certd uses
+general TLS for shared certificate parsing and verifies RSA-3072 identities
+against its configured owner policy. Hosted Gitd's public startup refuses
+activation before opening either signer or listener. The authenticated
+Certd route remains available to the disposable loopback fixture.
+
+Run `mrml test org.mrml.test.tls-rsa-cutover --release` on the target host to
+test the exact RSA-only dependency profile. The opt-in loopback test also
+requires `MRML_TLS_CONTROLLED_FIXTURE` with a disposable RSA server key, an
+RSA-issued chain and root, and a P-256-issued chain and root. Point
+`MRML_CA_BUNDLE` to the fixture's mixed issuer bundle for the ordinary HTTPS
+case. The fixture must remain on loopback with test keys.
+
 The initial `org.mrml.library.acme` package is one logical package with MRML,
 Windows, and Linux targets. It currently provides allocation-free bounded types
 for normalized ASCII DNS identifiers, explicitly authorized wildcards,
 HTTPS ACME endpoint origins, directory-generation-bound one-use nonces,
 directory-generation-bound profile identities, ARI renewal windows, and
 fail-closed account/order transitions. It also implements strict unpadded
-Base64url, P-256 public-point admission, canonical EC JWK thumbprints,
-deterministic ACME protected headers with exactly one of `jwk` or `kid`, raw
-ES256 scalar bounds, purpose-typed signing approval, and flattened JWS output.
+Base64url, bounded RSA public-key admission and canonical RSA JWK thumbprints,
+deterministic ACME protected headers with exactly one of `jwk` or `kid`,
+purpose-typed signing approval, and flattened RS256 JWS output.
 It parses a bounded ACME directory, rejects duplicate or cross-origin endpoint
 authority, records current profile advertisements by directory generation, and
 supports non-exporting HS256 external-account binding. The account lifecycle
@@ -83,7 +237,7 @@ path and exact DNS or IP Host authority (optionally port 80, with IPv6 brackets
 required), rejects percent/query/path/authority ambiguity,
 duplicate Host fields, oversized requests, and excess headers, and compares the
 active token without data-dependent early exit.
-The TLS-ALPN-01 encoder emits a bounded P-256 self-signed certificate with an
+The TLS-ALPN-01 encoder emits a bounded RSA self-signed certificate with an
 empty subject, one critical dNSName SAN, and the exact critical RFC 8737
 `acmeIdentifier` OCTET STRING. Signing is purpose- and generation-bound. ALPN
 selection rejects `acme-tls/1` unless the exact active SNI is present and never
@@ -134,7 +288,7 @@ executes both independently configured routes against the first-party
 authoritative role (`72 passed; 0 failed`).
 Certificate-chain retrieval has a strict fixed-capacity PEM decoder and a
 shared validation policy/receipt. The hosted first-party X.509 adapter verifies
-the exact P-256 SPKI, exact sorted typed DNS/IP SAN set with no extra
+the exact RSA-3072 SPKI, exact sorted typed DNS/IP SAN set with no extra
 GeneralNames, TLS server purpose, explicit validity bounds, supported critical
 extensions, bounded path
 length, signatures to explicitly supplied owner-approved roots, CA class,
@@ -158,14 +312,12 @@ server context. Deployment persists a prepared candidate before publication,
 requires separate TLS 1.3 and HTTP/3-over-QUIC-v2 test evidence, activates only
 the exact prepared generation, retains the previous generation, and represents
 ambiguous activation until authoritative target re-read resolves it.
-The first-party TLS server now accepts bounded DER certificate chains paired
-with a use-only P-256 signer object. For each TLS 1.3 handshake it supplies only
-the transcript digest; the certificate-service adapter constructs the fixed
-server CertificateVerify approval, binds the exact identity/key/route
-generations, obtains a raw ES256 signature, and strictly DER-encodes it. The TLS
-server permits only `ecdsa_secp256r1_sha256` on this route and has no private-key
-export path. The legacy RSA PEM constructor remains development-only and its
-public-gitd gate still fails closed.
+The first-party TLS server accepts bounded DER certificate chains paired
+with a use-only RSA signer. It passes the TLS 1.3 transcript digest to the
+certificate service. The service binds the approval to the exact identity,
+key, and route generations. The server verifies the RSA-PSS signature against
+the active leaf before returning it in CertificateVerify. Public Gitd startup
+is gated until a private-key provider is qualified.
 Each published hosted generation retains its complete public identity
 descriptor beside the TLS configuration. The current HTTPS server snapshots
 both together for every accepted connection and exposes an authenticated,
@@ -291,6 +443,32 @@ the frontend's read buffers after use. The endpoint only locates the service:
 it is fixed to literal loopback and does not authorize the request. Mixed or
 partial offline/live routes fail closed. Neither form reports secret or
 signing-route identifiers.
+
+The coordinator currently requires the replacement's absolute expiration to
+exceed the active certificate's expiration. The executor, manager and durable
+journal enforce that rule during staging and recovery. The scheduler uses
+actual certificate lifetime and the issuer's ARI window, so it can schedule a
+renewal that this independent activation rule refuses. That is a compatibility
+gap for authorized early renewals when an issuer shortens its certificate
+lifetime. Let's Encrypt's default transition from 90 to 64 days starts on
+February 10, 2027. [Let's Encrypt transition announcement](https://letsencrypt.org/2026/10/07/64-day-certs.html)
+
+The offline renewal qualification covers a January 26–April 26 active
+certificate and a valid February 10–April 15 P-384 candidate. The earlier
+expiration fails closed before publication and leaves the previous identity
+and schedule active after reopening the authenticated store. A later-expiring
+control passes under the same policy. The fixture uses public certificates
+and the coordinator's receipt boundary. The hosted P-384 command remains a
+pre-issued identity activation.
+
+Any owner-approved early-rotation rule must bind the previous certificate and
+current identity, key, policy, order, lease and generation. It must enforce
+fresh validated certificate evidence, the exact chain and signing route,
+minimum remaining lifetime, the deployment test receipts and preservation of
+the previous state until authenticated commit. Recovery must enforce the same
+rule, including replay and rollback refusal. The existing fail-closed default
+continues to apply. [Owner-authorized rotation design](ACME_EARLY_ROTATION.md)
+
 The unattended renewal coordinator acquires one identity-scoped lease, requires
 a fresh use-only candidate key and exact RFC 9773 replacement binding, verifies
 the returned chain receipt, stages the next schedule, publishes and exercises
@@ -382,28 +560,12 @@ substitution. They never manufacture authority.
 Wine exercises the Windows target; Wine is not a separate platform
 implementation or native-Windows evidence.
 
-The bounded PKCS#10 encoder now emits an empty subject, exact P-256 SPKI, and an
-extension-request containing only the sorted owner-approved SAN identifiers.
-The first-party P-256 signing path implements rejection-sampled private keys,
-a fixed four-candidate deterministic HMAC-SHA-256 nonce schedule, low-S output,
-strict DER, self-verification before release, and volatile clearing of private
-scalars, nonces, signatures, and HMAC state. Field multiplication executes all
-256 add-and-double steps and uses word masks to select each result. Secret
-scalar multiplication likewise computes both fixed-schedule branches and uses
-masked Jacobian selection; exceptional point cases are computed and selected
-without secret-dependent early returns. Account-JWS, PKCS#10, and TLS 1.3
-providers own non-cloneable keys, enforce their exact purpose generations, and
-expose only public SEC1/JWK data and signatures. Tests prove independently
-generated account and certificate keys differ and exercise real ES256 JWS,
-CSR, and TLS CertificateVerify signatures with self-verification.
-
-This is an implementation argument, not a claim of independently verified
-constant-time behavior. Compiler output, microarchitectural leakage, fault
-resistance, and the arithmetic construction still require independent human
-cryptographic review before **PRODUCTION_APPROVED** classification. The code is
-now in ordinary MRML/Windows/Linux profiles so integration can use and test the
-actual use-only provider; there is no fallback to the former experimental
-feature or to RSA private operations.
+The bounded PKCS#10 encoder emits an empty subject, exact RSA-3072 SPKI, and
+an extension request containing only the sorted owner-approved SAN identifiers.
+Certd checks that the provider signature covers the exact CSR digest before
+releasing it. The offline fixtures verify the CSR and leaf chain independently
+and exercise RS256 JWS, TLS-ALPN-01, and RSA-PSS CertificateVerify with separate
+account and certificate keys.
 
 The shared ACME transport contract now admits only exact current-directory
 same-origin endpoints, requires authenticated adapters to report the effective

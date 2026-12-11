@@ -2,12 +2,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mrml_certificate::RSA3072_SIGNATURE_BYTES;
+use mrml_certificate::p384_provider::MAX_P384_CERTIFICATE_VERIFY_SIGNATURE_BYTES;
 use mrml_certificate::{
     CERTD_CHANNEL_HEADER_BYTES, CertdChannelCapability, CertdChannelOperation, CertdChannelPolicy,
     CertdChannelRequest, CertdChannelRole, CertdPeerIdentity, CertdReplayWindow,
     MAX_CERTD_CHANNEL_PAYLOAD_BYTES, UnixCertdSession, decode_certd_channel_request,
     encode_certd_channel_request,
 };
+use mrml_tls::{ECDSA_SECP384R1_SHA384, RSA_PSS_RSAE_SHA256};
 
 const IDENTITY_REQUEST_MAGIC: &[u8; 8] = b"MRGIDR01";
 const IDENTITY_SNAPSHOT_MAGIC: &[u8; 8] = b"MRGIDS01";
@@ -15,8 +18,7 @@ const CERTIFICATE_VERIFY_REQUEST_MAGIC: &[u8; 8] = b"MRGSGN01";
 const CERTIFICATE_VERIFY_RESPONSE_MAGIC: &[u8; 8] = b"MRGSGS01";
 const GENERATION_WAIT_REQUEST_MAGIC: &[u8; 8] = b"MRGWAI01";
 const GENERATION_WAIT_RESPONSE_MAGIC: &[u8; 8] = b"MRGWAS01";
-pub const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
-const MAX_CERTIFICATE_VERIFY_SIGNATURE_BYTES: usize = 72;
+
 const MAX_GENERATION_WAIT_MILLISECONDS: u32 = 30_000;
 const MAX_SERVER_NAME_BYTES: usize = 253;
 const MAX_CERTIFICATE_CHAIN_ENTRIES: usize = 8;
@@ -136,7 +138,10 @@ impl GitdCertdChannelClient {
         logical_request_id: u64,
     ) -> Result<Vec<u8>, GitdCertdChannelError> {
         if identity_generation == 0
-            || signature_scheme != ECDSA_SECP256R1_SHA256
+            || !matches!(
+                signature_scheme,
+                RSA_PSS_RSAE_SHA256 | ECDSA_SECP384R1_SHA384
+            )
             || logical_request_id == 0
         {
             return Err(GitdCertdChannelError::Authenticate);
@@ -147,7 +152,7 @@ impl GitdCertdChannelClient {
         request.extend_from_slice(&signature_scheme.to_be_bytes());
         request.extend_from_slice(&transcript_hash);
         request.extend_from_slice(&logical_request_id.to_be_bytes());
-        let mut output = [0u8; 128];
+        let mut output = [0u8; 28 + RSA3072_SIGNATURE_BYTES];
         let written = self.exchange(
             CertdChannelOperation::SignTls13CertificateVerify,
             &request,
@@ -356,58 +361,26 @@ fn parse_certificate_verify_response(
     if cursor.take(8)? != CERTIFICATE_VERIFY_RESPONSE_MAGIC
         || cursor.u64()? != expected_generation
         || cursor.u16()? != expected_scheme
-        || expected_scheme != ECDSA_SECP256R1_SHA256
         || cursor.u64()? != expected_request_id
     {
         return Err(GitdCertdChannelError::Authenticate);
     }
     let signature_length = usize::from(cursor.u16()?);
-    if !(8..=MAX_CERTIFICATE_VERIFY_SIGNATURE_BYTES).contains(&signature_length) {
+    let permitted = match expected_scheme {
+        RSA_PSS_RSAE_SHA256 => signature_length == RSA3072_SIGNATURE_BYTES,
+        ECDSA_SECP384R1_SHA384 => {
+            (8..=MAX_P384_CERTIFICATE_VERIFY_SIGNATURE_BYTES).contains(&signature_length)
+        }
+        _ => false,
+    };
+    if !permitted {
         return Err(GitdCertdChannelError::Authenticate);
     }
     let signature = cursor.take(signature_length)?.to_vec();
-    if cursor.offset != input.len() || !valid_ecdsa_der(&signature) {
+    if cursor.offset != input.len() {
         return Err(GitdCertdChannelError::Authenticate);
     }
     Ok(signature)
-}
-
-fn valid_ecdsa_der(signature: &[u8]) -> bool {
-    if signature.len() < 8
-        || signature.len() > MAX_CERTIFICATE_VERIFY_SIGNATURE_BYTES
-        || signature[0] != 0x30
-        || signature[1] & 0x80 != 0
-        || usize::from(signature[1]) != signature.len() - 2
-    {
-        return false;
-    }
-    let mut offset = 2usize;
-    for _ in 0..2 {
-        if signature.get(offset) != Some(&0x02) {
-            return false;
-        }
-        let Some(&length) = signature.get(offset + 1) else {
-            return false;
-        };
-        let length = usize::from(length);
-        let start = offset + 2;
-        let Some(end) = start.checked_add(length) else {
-            return false;
-        };
-        let Some(integer) = signature.get(start..end) else {
-            return false;
-        };
-        if integer.is_empty()
-            || integer.len() > 33
-            || integer[0] & 0x80 != 0
-            || (integer.len() > 1 && integer[0] == 0 && integer[1] & 0x80 == 0)
-            || (integer.len() == 33 && integer[0] != 0)
-        {
-            return false;
-        }
-        offset = end;
-    }
-    offset == signature.len()
 }
 
 fn parse_generation_wait_response(
@@ -524,33 +497,34 @@ mod tests {
     }
 
     #[test]
-    fn certificate_verify_response_binds_generation_scheme_request_and_der() {
+    fn certificate_verify_response_binds_generation_scheme_request_and_rsa_length() {
         let mut response = Vec::new();
         response.extend_from_slice(CERTIFICATE_VERIFY_RESPONSE_MAGIC);
         response.extend_from_slice(&7u64.to_be_bytes());
-        response.extend_from_slice(&ECDSA_SECP256R1_SHA256.to_be_bytes());
+        response.extend_from_slice(&RSA_PSS_RSAE_SHA256.to_be_bytes());
         response.extend_from_slice(&11u64.to_be_bytes());
-        response.extend_from_slice(&8u16.to_be_bytes());
-        response.extend_from_slice(&[0x30, 6, 2, 1, 1, 2, 1, 1]);
+        response.extend_from_slice(&(RSA3072_SIGNATURE_BYTES as u16).to_be_bytes());
+        response.extend_from_slice(&[1; RSA3072_SIGNATURE_BYTES]);
         assert_eq!(
-            parse_certificate_verify_response(&response, 7, ECDSA_SECP256R1_SHA256, 11).unwrap(),
-            [0x30, 6, 2, 1, 1, 2, 1, 1]
+            parse_certificate_verify_response(&response, 7, RSA_PSS_RSAE_SHA256, 11).unwrap(),
+            [1; RSA3072_SIGNATURE_BYTES]
         );
+        assert!(parse_certificate_verify_response(&response, 8, RSA_PSS_RSAE_SHA256, 11).is_err());
+        assert!(parse_certificate_verify_response(&response, 7, RSA_PSS_RSAE_SHA256, 12).is_err());
         assert!(
-            parse_certificate_verify_response(&response, 8, ECDSA_SECP256R1_SHA256, 11).is_err()
+            parse_certificate_verify_response(
+                &response[..response.len() - 1],
+                7,
+                RSA_PSS_RSAE_SHA256,
+                11
+            )
+            .is_err()
         );
-        let mut trailing = response;
+        let mut trailing = response.clone();
         trailing.push(0);
-        assert!(
-            parse_certificate_verify_response(&trailing, 7, ECDSA_SECP256R1_SHA256, 11).is_err()
-        );
-        let mut noncanonical = trailing[..trailing.len() - 1].to_vec();
-        let signature_offset = 8 + 8 + 2 + 8 + 2;
-        noncanonical[signature_offset + 3] = 2;
-        assert!(
-            parse_certificate_verify_response(&noncanonical, 7, ECDSA_SECP256R1_SHA256, 11)
-                .is_err()
-        );
+        assert!(parse_certificate_verify_response(&trailing, 7, RSA_PSS_RSAE_SHA256, 11).is_err());
+        response[16..18].copy_from_slice(&0x0403u16.to_be_bytes());
+        assert!(parse_certificate_verify_response(&response, 7, 0x0403, 11).is_err());
     }
 
     #[test]

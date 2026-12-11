@@ -1,8 +1,8 @@
 use crate::{TlsIdentityId, TlsKeyIdentity};
 use mrml_acme::{
-    revoke_certificate, AcmeDirectory, AcmeExchange, AcmeJwsSigner, AcmeTransport, AcmeUrl,
-    AriCertificateId, JwkThumbprint, P256Jwk, ProtectedKey, RevocationOutcome,
-    RevokeCertificateError,
+    AcmeDirectory, AcmeExchange, AcmeJwsSigner, AcmeTransport, AcmeUrl, AriCertificateId,
+    JwkThumbprint, RsaJwk, ProtectedKey, RevocationOutcome, RevokeCertificateError,
+    revoke_certificate,
 };
 use mrml_crypto::Sha256;
 
@@ -181,7 +181,7 @@ pub enum AcmeRevocationSigningIdentity<'a> {
         account_key: JwkThumbprint,
     },
     Certificate {
-        public_key: &'a P256Jwk,
+        public_key: &'a RsaJwk,
         key_identity: TlsKeyIdentity,
         key_generation: u64,
     },
@@ -237,7 +237,7 @@ impl<T: AcmeTransport, S: AcmeJwsSigner> AcmeRevocationAuthority<'_, T, S> {
                     key_generation,
                 }) =>
             {
-                (ProtectedKey::Jwk(public_key), key_generation)
+                (ProtectedKey::RsaJwk(public_key), key_generation)
             }
             _ => return Err(RevocationError::Unauthorized),
         };
@@ -421,7 +421,7 @@ mod tests {
     use super::*;
     use mrml_acme::{
         AcmeHttpMethod, AcmeTransportRequest, AcmeTransportResponse, ApprovedAcmeJwsDigest,
-        Es256Signature, JoseError,
+        JoseError,
     };
     struct Authority {
         receipt: Option<RevocationReceipt>,
@@ -505,11 +505,15 @@ mod tests {
 
     struct Signer;
     impl AcmeJwsSigner for Signer {
+        fn jws_algorithm(&self) -> mrml_acme::AcmeJwsAlgorithm {
+            mrml_acme::AcmeJwsAlgorithm::Rs256
+        }
+
         fn sign_acme_jws(
             &mut self,
             _: &ApprovedAcmeJwsDigest,
-        ) -> Result<Es256Signature, JoseError> {
-            Es256Signature::from_raw([1; 64])
+        ) -> Result<mrml_acme::AcmeJwsSignature, JoseError> {
+            mrml_acme::AcmeJwsSignature::from_rs256(&[1; 384])
         }
     }
 

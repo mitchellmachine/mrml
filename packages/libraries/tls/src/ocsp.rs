@@ -2,7 +2,6 @@ use crate::{Certificate, CertificateError};
 
 const BASIC_OCSP_RESPONSE: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
 const SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
-const SHA256_WITH_ECDSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const MAX_OCSP_BYTES: usize = 64 * 1024;
 const MAX_AGE_WITHOUT_NEXT_UPDATE: u64 = 7 * 24 * 60 * 60;
@@ -10,7 +9,6 @@ const MAX_AGE_WITHOUT_NEXT_UPDATE: u64 = 7 * 24 * 60 * 60;
 #[derive(Clone, Copy)]
 enum OcspSignatureAlgorithm {
     RsaSha256,
-    EcdsaP256Sha256,
 }
 
 fn verify_ocsp_signature(
@@ -21,7 +19,6 @@ fn verify_ocsp_signature(
 ) -> Result<(), CertificateError> {
     match algorithm {
         OcspSignatureAlgorithm::RsaSha256 => signer.verify_pkcs1_sha256(message, signature),
-        OcspSignatureAlgorithm::EcdsaP256Sha256 => signer.verify_tls_ecdsa(message, signature),
     }
 }
 
@@ -286,12 +283,9 @@ pub fn verify_stapled_ocsp(
     if algorithm_oid.tag != 6 {
         return Err(CertificateError::OcspMalformed);
     }
-    let signature_algorithm = if algorithm_oid.value == SHA256_WITH_RSA {
-        OcspSignatureAlgorithm::RsaSha256
-    } else if algorithm_oid.value == SHA256_WITH_ECDSA {
-        OcspSignatureAlgorithm::EcdsaP256Sha256
-    } else {
-        return Err(CertificateError::UnsupportedAlgorithm);
+    let signature_algorithm = match algorithm_oid.value {
+        SHA256_WITH_RSA => OcspSignatureAlgorithm::RsaSha256,
+        _ => return Err(CertificateError::UnsupportedAlgorithm),
     };
     if matches!(signature_algorithm, OcspSignatureAlgorithm::RsaSha256) && alg.at < alg.bytes.len()
     {

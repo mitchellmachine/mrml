@@ -30,6 +30,14 @@ name = "runtime"
 [[feature]]
 name = "tor_directory_fixture"
 
+[[feature]]
+name = "rsa_only"
+
+[[feature_profile]]
+features = ["runtime", "rsa_only"]
+name = "rsaonly"
+targets = ["WINDOWS", "LINUX"]
+
 [[artifact]]
 kind = "lib"
 name = "mrml_crypto"

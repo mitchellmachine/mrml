@@ -1,6 +1,10 @@
 use crate::Sha256;
 
 const MAX_LIMBS: usize = 128;
+const SHA256_DIGEST_INFO_PREFIX: &[u8] = &[
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RsaError {
@@ -153,32 +157,38 @@ pub fn rsa_pkcs1_sha256_verify(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), RsaError> {
-    let mut encoded = mrml_runtime::Vector::new();
-    encoded
-        .try_resize(signature.len(), 0)
-        .map_err(|_| RsaError::UnsupportedSize)?;
-    modular_power(modulus, exponent, signature, &mut encoded)?;
-    const PREFIX: &[u8] = &[
-        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
-        0x05, 0x00, 0x04, 0x20,
-    ];
-    let digest = Sha256::digest(message);
+    rsa_pkcs1_sha256_verify_digest(modulus, exponent, &Sha256::digest(message), signature)
+}
+
+/// Verify an RSASSA-PKCS1-v1_5 signature over an already computed SHA-256 digest.
+pub fn rsa_pkcs1_sha256_verify_digest(
+    modulus: &[u8],
+    exponent: &[u8],
+    digest: &[u8; 32],
+    signature: &[u8],
+) -> Result<(), RsaError> {
+    let mut encoded = [0; MAX_LIMBS * 4];
+    let encoded = encoded
+        .get_mut(..signature.len())
+        .ok_or(RsaError::UnsupportedSize)?;
+    modular_power(modulus, exponent, signature, encoded)?;
+    let prefix = SHA256_DIGEST_INFO_PREFIX;
     let padding = encoded
         .len()
-        .checked_sub(3 + PREFIX.len() + digest.len())
+        .checked_sub(3 + prefix.len() + digest.len())
         .ok_or(RsaError::InvalidSignature)?;
     let mut difference = (padding < 8) as u8 | encoded[0] ^ 0 | encoded[1] ^ 1;
     for byte in &encoded[2..2 + padding] {
         difference |= *byte ^ 0xff;
     }
     difference |= encoded[2 + padding];
-    for (a, b) in encoded[3 + padding..3 + padding + PREFIX.len()]
+    for (a, b) in encoded[3 + padding..3 + padding + prefix.len()]
         .iter()
-        .zip(PREFIX)
+        .zip(prefix)
     {
         difference |= a ^ b;
     }
-    for (a, b) in encoded[3 + padding + PREFIX.len()..].iter().zip(digest) {
+    for (a, b) in encoded[3 + padding + prefix.len()..].iter().zip(digest) {
         difference |= a ^ b;
     }
     if difference == 0 {
@@ -194,29 +204,40 @@ pub fn rsa_pkcs1_sha256_sign(
     message: &[u8],
     signature: &mut [u8],
 ) -> Result<(), RsaError> {
-    const PREFIX: &[u8] = &[
-        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
-        0x05, 0x00, 0x04, 0x20,
-    ];
+    rsa_pkcs1_sha256_sign_digest(
+        modulus,
+        private_exponent,
+        &Sha256::digest(message),
+        signature,
+    )
+}
+
+/// Sign an already computed SHA-256 digest using RSASSA-PKCS1-v1_5.
+pub fn rsa_pkcs1_sha256_sign_digest(
+    modulus: &[u8],
+    private_exponent: &[u8],
+    digest: &[u8; 32],
+    signature: &mut [u8],
+) -> Result<(), RsaError> {
+    let prefix = SHA256_DIGEST_INFO_PREFIX;
     if modulus.is_empty()
         || signature.len() != modulus.len()
         || private_exponent.is_empty()
-        || modulus.len() < 3 + 8 + PREFIX.len() + 32
+        || modulus.len() < 3 + 8 + prefix.len() + digest.len()
     {
         return Err(RsaError::InvalidKey);
     }
-    let mut encoded = mrml_runtime::Vector::new();
-    encoded
-        .try_resize(modulus.len(), 0xff)
-        .map_err(|_| RsaError::UnsupportedSize)?;
+    let mut encoded = [0xff; MAX_LIMBS * 4];
+    let encoded = encoded
+        .get_mut(..modulus.len())
+        .ok_or(RsaError::UnsupportedSize)?;
     encoded[0] = 0;
     encoded[1] = 1;
-    let digest = Sha256::digest(message);
-    let separator = encoded.len() - PREFIX.len() - digest.len() - 1;
+    let separator = encoded.len() - prefix.len() - digest.len() - 1;
     encoded[separator] = 0;
-    encoded[separator + 1..separator + 1 + PREFIX.len()].copy_from_slice(PREFIX);
-    encoded[separator + 1 + PREFIX.len()..].copy_from_slice(&digest);
-    modular_power(modulus, private_exponent, &encoded, signature)
+    encoded[separator + 1..separator + 1 + prefix.len()].copy_from_slice(prefix);
+    encoded[separator + 1 + prefix.len()..].copy_from_slice(digest);
+    modular_power(modulus, private_exponent, encoded, signature)
 }
 
 fn mgf1_sha256(seed: &[u8], output: &mut [u8]) {
@@ -236,7 +257,23 @@ pub fn rsa_pss_sha256_sign(
     salt: &[u8; 32],
     signature: &mut [u8],
 ) -> Result<(), RsaError> {
-    if modulus.is_empty() || signature.len() != modulus.len() {
+    rsa_pss_sha256_sign_digest(
+        modulus,
+        private_exponent,
+        &Sha256::digest(message),
+        salt,
+        signature,
+    )
+}
+
+pub fn rsa_pss_sha256_sign_digest(
+    modulus: &[u8],
+    private_exponent: &[u8],
+    digest: &[u8; 32],
+    salt: &[u8; 32],
+    signature: &mut [u8],
+) -> Result<(), RsaError> {
+    if modulus.is_empty() || signature.len() != modulus.len() || private_exponent.is_empty() {
         return Err(RsaError::InvalidKey);
     }
     let modulus_bits = modulus.len() * 8 - modulus[0].leading_zeros() as usize;
@@ -245,27 +282,24 @@ pub fn rsa_pss_sha256_sign(
     if encoded_len < 66 || encoded_len > modulus.len() {
         return Err(RsaError::UnsupportedSize);
     }
-    let mut encoded = mrml_runtime::Vector::new();
-    encoded
-        .try_resize(modulus.len(), 0)
-        .map_err(|_| RsaError::UnsupportedSize)?;
+    let mut encoded = [0; MAX_LIMBS * 4];
+    let encoded = encoded
+        .get_mut(..modulus.len())
+        .ok_or(RsaError::UnsupportedSize)?;
     let start = modulus.len() - encoded_len;
     let database_len = encoded_len - 33;
     let padding_len = encoded_len - 66;
     encoded[start + padding_len] = 1;
     encoded[start + padding_len + 1..start + database_len].copy_from_slice(salt);
-    let message_hash = Sha256::digest(message);
     let mut hash = Sha256::new();
     hash.update(&[0; 8]);
-    hash.update(&message_hash);
+    hash.update(digest);
     hash.update(salt);
     let h = hash.finalize();
     encoded[start + database_len..start + database_len + 32].copy_from_slice(&h);
-    let mut mask = mrml_runtime::Vector::new();
-    mask.try_resize(database_len, 0)
-        .map_err(|_| RsaError::UnsupportedSize)?;
-    mgf1_sha256(&h, &mut mask);
-    for (byte, masking) in encoded[start..start + database_len].iter_mut().zip(mask) {
+    let mut mask = [0; MAX_LIMBS * 4];
+    mgf1_sha256(&h, &mut mask[..database_len]);
+    for (byte, masking) in encoded[start..start + database_len].iter_mut().zip(&mask) {
         *byte ^= masking;
     }
     let unused = encoded_len * 8 - encoded_bits;
@@ -273,13 +307,22 @@ pub fn rsa_pss_sha256_sign(
         encoded[start] &= 0xff >> unused;
     }
     encoded[modulus.len() - 1] = 0xbc;
-    modular_power(modulus, private_exponent, &encoded, signature)
+    modular_power(modulus, private_exponent, encoded, signature)
 }
 
 pub fn rsa_pss_sha256_verify(
     modulus: &[u8],
     exponent: &[u8],
     message: &[u8],
+    signature: &[u8],
+) -> Result<(), RsaError> {
+    rsa_pss_sha256_verify_digest(modulus, exponent, &Sha256::digest(message), signature)
+}
+
+pub fn rsa_pss_sha256_verify_digest(
+    modulus: &[u8],
+    exponent: &[u8],
+    digest: &[u8; 32],
     signature: &[u8],
 ) -> Result<(), RsaError> {
     if modulus.is_empty() {
@@ -292,10 +335,11 @@ pub fn rsa_pss_sha256_verify(
     if encoded_len < 66 || encoded_len > signature.len() {
         return Err(RsaError::InvalidSignature);
     }
-    let mut full = mrml_runtime::Vector::new();
-    full.try_resize(signature.len(), 0)
-        .map_err(|_| RsaError::UnsupportedSize)?;
-    modular_power(modulus, exponent, signature, &mut full)?;
+    let mut full = [0; MAX_LIMBS * 4];
+    let full = full
+        .get_mut(..signature.len())
+        .ok_or(RsaError::UnsupportedSize)?;
+    modular_power(modulus, exponent, signature, full)?;
     if full[..full.len() - encoded_len]
         .iter()
         .any(|byte| *byte != 0)
@@ -309,15 +353,15 @@ pub fn rsa_pss_sha256_verify(
     if unused != 0 {
         difference |= encoded[0] & (0xff << (8 - unused));
     }
-    let mut database = mrml_runtime::Vector::new();
-    database
-        .try_extend_from_slice(&encoded[..hash_start])
-        .map_err(|_| RsaError::UnsupportedSize)?;
-    let mut mask = mrml_runtime::Vector::new();
-    mask.try_resize(hash_start, 0)
-        .map_err(|_| RsaError::UnsupportedSize)?;
-    mgf1_sha256(&encoded[hash_start..hash_start + 32], &mut mask);
-    for (byte, masking) in database.iter_mut().zip(mask) {
+    let mut database = [0; MAX_LIMBS * 4];
+    let database = &mut database[..hash_start];
+    database.copy_from_slice(&encoded[..hash_start]);
+    let mut mask = [0; MAX_LIMBS * 4];
+    mgf1_sha256(
+        &encoded[hash_start..hash_start + 32],
+        &mut mask[..hash_start],
+    );
+    for (byte, masking) in database.iter_mut().zip(&mask) {
         *byte ^= masking;
     }
     if unused != 0 {
@@ -328,10 +372,9 @@ pub fn rsa_pss_sha256_verify(
         difference |= *byte;
     }
     difference |= database[padding_len] ^ 1;
-    let message_hash = Sha256::digest(message);
     let mut verify = Sha256::new();
     verify.update(&[0; 8]);
-    verify.update(&message_hash);
+    verify.update(digest);
     verify.update(&database[padding_len + 1..]);
     for (a, b) in verify
         .finalize()
@@ -347,7 +390,7 @@ pub fn rsa_pss_sha256_verify(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 mod tests {
     mod tor_directory;
     use super::*;

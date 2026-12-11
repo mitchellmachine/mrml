@@ -1,11 +1,11 @@
 use mrml_certificate::{
     CERTD_CHANNEL_HEADER_BYTES, CertdChannelCapability, CertdChannelOperation, CertdChannelPolicy,
     CertdChannelRequest, CertdChannelRole, CertdPeerIdentity, CertdReplayWindow,
-    MAX_CERTD_CHANNEL_PAYLOAD_BYTES, UnixCertdListener, decode_certd_channel_request,
-    encode_certd_channel_request,
+    MAX_CERTD_CHANNEL_PAYLOAD_BYTES, RSA3072_SIGNATURE_BYTES, UnixCertdListener,
+    decode_certd_channel_request, encode_certd_channel_request,
 };
-use mrml_crypto::{P256SecretKey, Sha256, encode_der_signature, erase_secret_bytes};
-use mrml_tls::Certificate;
+use mrml_crypto::{Sha256, erase_secret_bytes, rsa_pss_sha256_sign_digest};
+use mrml_tls::{Certificate, RSA_PSS_RSAE_SHA256};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -20,7 +20,7 @@ const CERTIFICATE_VERIFY_RESPONSE_MAGIC: &[u8; 8] = b"MRGSGS01";
 const GENERATION_WAIT_REQUEST_MAGIC: &[u8; 8] = b"MRGWAI01";
 const GENERATION_WAIT_RESPONSE_MAGIC: &[u8; 8] = b"MRGWAS01";
 const PUBLICATION_DOMAIN: &[u8] = b"MRML-GITD-TLS-IDENTITY-PUBLICATION-V1\0";
-const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const KEY_FILE_BYTES: usize = 2 * RSA3072_SIGNATURE_BYTES;
 const MAX_CERTIFICATE_DER_BYTES: usize = 8 * 1024;
 const MAX_REQUESTS: usize = 4096;
 
@@ -36,6 +36,7 @@ struct Configuration {
     leaf_file: PathBuf,
     issuer_file: PathBuf,
     key_file: PathBuf,
+    modulus_file: Option<PathBuf>,
     request_limit: usize,
 }
 
@@ -48,7 +49,16 @@ struct FixtureIdentity {
     not_before: u64,
     not_after: u64,
     publication_digest: [u8; 32],
-    key: P256SecretKey,
+    key: FixtureKey,
+}
+
+// The disposable fixture file contains the fixed-width modulus and private exponent.
+struct FixtureKey(Vec<u8>);
+
+impl Drop for FixtureKey {
+    fn drop(&mut self) {
+        erase_secret_bytes(&mut self.0);
+    }
 }
 
 fn main() {
@@ -225,7 +235,7 @@ fn write_snapshot(
     append(output, &mut offset, &identity.not_before.to_be_bytes())?;
     append(output, &mut offset, &identity.not_after.to_be_bytes())?;
     append(output, &mut offset, &[1])?;
-    append(output, &mut offset, &ECDSA_SECP256R1_SHA256.to_be_bytes())?;
+    append(output, &mut offset, &RSA_PSS_RSAE_SHA256.to_be_bytes())?;
     append(output, &mut offset, &identity.publication_digest)?;
     append(output, &mut offset, &[1])?;
     Ok(offset)
@@ -239,9 +249,7 @@ fn sign_verify(identity: &FixtureIdentity, payload: &[u8], output: &mut [u8]) ->
     let scheme = u16::from_be_bytes(payload[16..18].try_into().map_err(|_| ())?);
     let transcript_digest: [u8; 32] = payload[18..50].try_into().map_err(|_| ())?;
     let logical_request_id = u64::from_be_bytes(payload[50..58].try_into().map_err(|_| ())?);
-    if generation != identity.generation
-        || scheme != ECDSA_SECP256R1_SHA256
-        || logical_request_id == 0
+    if generation != identity.generation || scheme != RSA_PSS_RSAE_SHA256 || logical_request_id == 0
     {
         return Err(());
     }
@@ -250,25 +258,23 @@ fn sign_verify(identity: &FixtureIdentity, payload: &[u8], output: &mut [u8]) ->
     signed.update(b"TLS 1.3, server CertificateVerify\0");
     signed.update(&transcript_digest);
     let digest = signed.finalize();
-    let mut raw = identity.key.sign_digest_raw(&digest).map_err(|_| ())?;
-    let mut der_storage = [0u8; 72];
-    let der_length = match encode_der_signature(&raw, &mut der_storage) {
-        Ok(der) => der.len(),
-        Err(_) => {
-            erase_secret_bytes(&mut raw);
-            return Err(());
-        }
-    };
-    erase_secret_bytes(&mut raw);
-    let der = &der_storage[..der_length];
+    let mut signature = [0; RSA3072_SIGNATURE_BYTES];
+    let mut salt = [0; 32];
+    mrml_runtime::fill_random(&mut salt).map_err(|_| ())?;
+    let (modulus, private_exponent) = identity.key.0.split_at(RSA3072_SIGNATURE_BYTES);
+    rsa_pss_sha256_sign_digest(modulus, private_exponent, &digest, &salt, &mut signature)
+        .map_err(|_| ())?;
     let mut offset = 0;
     append(output, &mut offset, CERTIFICATE_VERIFY_RESPONSE_MAGIC)?;
     append(output, &mut offset, &generation.to_be_bytes())?;
     append(output, &mut offset, &scheme.to_be_bytes())?;
     append(output, &mut offset, &logical_request_id.to_be_bytes())?;
-    append(output, &mut offset, &(der.len() as u16).to_be_bytes())?;
-    append(output, &mut offset, der)?;
-    der_storage.fill(0);
+    append(
+        output,
+        &mut offset,
+        &(RSA3072_SIGNATURE_BYTES as u16).to_be_bytes(),
+    )?;
+    append(output, &mut offset, &signature)?;
     Ok(offset)
 }
 
@@ -308,18 +314,13 @@ fn load_identity(config: &Configuration) -> Result<FixtureIdentity, ()> {
         config.owner_uid,
         false,
     )?;
-    let mut secret = read_exact_file(&config.key_file, 32, config.owner_uid, true)?;
-    let mut key_bytes: [u8; 32] = secret.as_slice().try_into().map_err(|_| ())?;
-    let key_result = P256SecretKey::from_bytes(key_bytes).map_err(|_| ());
-    erase_secret_bytes(&mut key_bytes);
-    erase_secret_bytes(&mut secret);
-    let key = key_result?;
+    let key = load_fixture_key(config)?;
     let certificate = Certificate::parse(&leaf).map_err(|_| ())?;
     certificate
         .verify_hostname(&config.server_name)
         .map_err(|_| ())?;
     certificate
-        .require_p256_public_key(&key.public_key().map_err(|_| ())?)
+        .require_exact_rsa3072_public_key(&key.0[..RSA3072_SIGNATURE_BYTES])
         .map_err(|_| ())?;
     let spki_digest = certificate.spki_sha256();
     let not_before = certificate.not_before();
@@ -343,6 +344,35 @@ fn load_identity(config: &Configuration) -> Result<FixtureIdentity, ()> {
         publication_digest,
         key,
     })
+}
+
+fn load_fixture_key(config: &Configuration) -> Result<FixtureKey, ()> {
+    let Some(modulus_file) = &config.modulus_file else {
+        let key = FixtureKey(read_exact_file(
+            &config.key_file,
+            KEY_FILE_BYTES,
+            config.owner_uid,
+            true,
+        )?);
+        return (key.0.len() == KEY_FILE_BYTES).then_some(key).ok_or(());
+    };
+    let mut modulus = read_exact_file(
+        modulus_file,
+        RSA3072_SIGNATURE_BYTES,
+        config.owner_uid,
+        false,
+    )?;
+    let exponent = FixtureKey(read_exact_file(
+        &config.key_file,
+        RSA3072_SIGNATURE_BYTES,
+        config.owner_uid,
+        true,
+    )?);
+    if modulus.len() != RSA3072_SIGNATURE_BYTES || exponent.0.len() != RSA3072_SIGNATURE_BYTES {
+        return Err(());
+    }
+    modulus.extend_from_slice(&exponent.0);
+    Ok(FixtureKey(modulus))
 }
 
 fn publication_digest(
@@ -369,7 +399,7 @@ fn publication_digest(
     digest.update(&not_before.to_be_bytes());
     digest.update(&not_after.to_be_bytes());
     digest.update(&[1]);
-    digest.update(&ECDSA_SECP256R1_SHA256.to_be_bytes());
+    digest.update(&RSA_PSS_RSAE_SHA256.to_be_bytes());
     Ok(digest.finalize())
 }
 
@@ -390,11 +420,17 @@ fn parse_arguments(arguments: &[String]) -> Result<Configuration, ()> {
         issuer,
         key,
         request_limit,
+        key_format @ ..,
     ] = arguments
     else {
         return Err(());
     };
-    if command != "serve" || !valid_server_name(server_name) {
+    let modulus_file = match (command.as_str(), key_format) {
+        ("serve", []) => None,
+        ("serve-split", [modulus]) => Some(modulus.into()),
+        _ => return Err(()),
+    };
+    if !valid_server_name(server_name) {
         return Err(());
     }
     let nonzero = |value: &str| {
@@ -426,6 +462,7 @@ fn parse_arguments(arguments: &[String]) -> Result<Configuration, ()> {
         leaf_file: leaf.into(),
         issuer_file: issuer.into(),
         key_file: key.into(),
+        modulus_file,
         request_limit,
     })
 }
@@ -535,7 +572,17 @@ mod tests {
             "32",
         ]
         .map(String::from);
-        assert!(parse_arguments(&valid).is_ok());
+        assert!(parse_arguments(&valid).unwrap().modulus_file.is_none());
+        let mut split = valid.to_vec();
+        split[0] = "serve-split".into();
+        assert!(parse_arguments(&split).is_err());
+        split.push("/tmp/modulus".into());
+        assert_eq!(
+            parse_arguments(&split).unwrap().modulus_file.as_deref(),
+            Some(Path::new("/tmp/modulus"))
+        );
+        split[0] = "serve".into();
+        assert!(parse_arguments(&split).is_err());
         let mut uppercase = valid.clone();
         uppercase[9] = "Git.example".into();
         assert!(parse_arguments(&uppercase).is_err());

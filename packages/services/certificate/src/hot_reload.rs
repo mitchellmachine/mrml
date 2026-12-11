@@ -242,7 +242,6 @@ impl<R: HostedSigningRouteResolver, T: HostedCandidateHandshakeTester> IdentityD
 mod tests {
     use super::*;
     use crate::{ApprovedTls13CertificateVerify, TlsKeyIdentity};
-    use mrml_acme::Es256Signature;
 
     struct Key;
     impl TlsCertificateSigningKey for Key {
@@ -256,8 +255,10 @@ mod tests {
         fn sign_tls13_certificate_verify(
             &mut self,
             _: &ApprovedTls13CertificateVerify,
-        ) -> Result<Es256Signature, IdentityError> {
-            Es256Signature::from_raw([1; 64]).map_err(|_| IdentityError::SigningUnavailable)
+            output: &mut [u8; crate::RSA3072_SIGNATURE_BYTES],
+        ) -> Result<(), IdentityError> {
+            output.fill(1);
+            Ok(())
         }
     }
     struct Resolver;

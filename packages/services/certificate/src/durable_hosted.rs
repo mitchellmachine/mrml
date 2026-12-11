@@ -1,6 +1,6 @@
 use crate::{
     CommittedStoreReceipt, DurableError, DurableNamespace, DurableObjectId, DurableRecord,
-    DurableStateStore, PreparedStoreReceipt, MAX_DURABLE_RECORD_BYTES,
+    DurableStateStore, MAX_DURABLE_RECORD_BYTES, PreparedStoreReceipt,
 };
 use mrml_crypto::Sha256;
 extern crate std;
@@ -45,7 +45,28 @@ impl HostedDurableStateStore {
         let Some((path, _)) = self.find_authoritative(namespace, object)? else {
             return Ok(None);
         };
-        let mut file = open_regular_file(&path)?;
+        Self::read_record(&path, output).map(Some)
+    }
+
+    /// Read the exact committed predecessor of an authenticated record.
+    /// Callers still authenticate the encoded bytes and check the chain link.
+    pub fn load_committed_generation(
+        &self,
+        namespace: DurableNamespace,
+        object: DurableObjectId,
+        generation: u64,
+        output: &mut [u8],
+    ) -> Result<usize, DurableError> {
+        if generation == 0 {
+            return Err(DurableError::InvalidGeneration);
+        }
+        let base = record_file_name(namespace, object, generation);
+        let path = self.root.join(format!("{base}.record"));
+        Self::read_record(&path, output)
+    }
+
+    fn read_record(path: &Path, output: &mut [u8]) -> Result<usize, DurableError> {
+        let mut file = open_regular_file(path)?;
         let length = usize::try_from(
             file.metadata()
                 .map_err(|_| DurableError::StoreUnavailable)?
@@ -65,7 +86,7 @@ impl HostedDurableStateStore {
         {
             return Err(DurableError::Malformed);
         }
-        Ok(Some(length))
+        Ok(length)
     }
 
     fn find_authoritative(

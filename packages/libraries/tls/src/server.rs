@@ -5,7 +5,6 @@ use crate::{
 use mrml_crypto::{rsa_pss_sha256_sign, x25519_public, x25519_shared};
 use mrml_runtime::{Shared, TcpStream, Text, Vector};
 
-pub const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 pub const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
 pub const MAX_TLS13_SIGNATURE_BYTES: usize = 512;
 
@@ -347,7 +346,10 @@ impl TlsServerConfig {
     /// A future constant-time signer adapter can replace this gate without
     /// weakening the experimental loopback server profile.
     pub fn for_public_gitd(self) -> Result<Self, TlsError> {
-        let _ = self;
+        Self::require_public_gitd_signing().map(|()| self)
+    }
+
+    pub fn require_public_gitd_signing() -> Result<(), TlsError> {
         Err(TlsError::Certificate)
     }
 }
@@ -356,10 +358,21 @@ fn sign_certificate_verify(
     config: &TlsServerConfig,
     transcript_digest: &[u8; 32],
 ) -> Result<(u16, Vector<u8>), TlsError> {
+    #[cfg(feature = "rsa_only")]
+    for certificate in &config.certificates {
+        crate::Certificate::parse(certificate).map_err(|_| TlsError::Certificate)?;
+    }
     if let Some(signer) = &config.signing_key {
         let scheme = signer.signature_scheme();
-        if scheme != ECDSA_SECP256R1_SHA256 {
-            return Err(TlsError::Certificate);
+        let leaf = crate::Certificate::parse(&config.certificates[0])
+            .map_err(|_| TlsError::Certificate)?;
+        match scheme {
+            RSA_PSS_RSAE_SHA256 => {}
+            #[cfg(not(feature = "rsa_only"))]
+            crate::ECDSA_SECP384R1_SHA384 => leaf
+                .require_p384_public_key()
+                .map_err(|_| TlsError::Certificate)?,
+            _ => return Err(TlsError::Certificate),
         }
         let mut bounded = [0; MAX_TLS13_SIGNATURE_BYTES];
         let written = signer.sign_certificate_verify_transcript(transcript_digest, &mut bounded)?;
@@ -367,6 +380,8 @@ fn sign_certificate_verify(
             bounded.fill(0);
             return Err(TlsError::AuthenticationFailed);
         }
+        leaf.verify_tls13_server_certificate_verify(transcript_digest, scheme, &bounded[..written])
+            .map_err(|_| TlsError::AuthenticationFailed)?;
         let mut signature = Vector::new();
         signature
             .try_extend_from_slice(&bounded[..written])
@@ -440,6 +455,7 @@ fn compatibility_change_cipher_spec(record: &[u8]) -> Result<bool, TlsError> {
 }
 fn client_offer(
     msg: &[u8],
+    signature_scheme: u16,
 ) -> Result<
     (
         &[u8],
@@ -480,6 +496,7 @@ fn client_offer(
     let mut transport_parameters = None;
     let mut status_requested = false;
     let mut server_name = None;
+    let mut signature_algorithms = None;
     while !e.done() {
         let kind = e.u16()?;
         let n = e.u16()? as usize;
@@ -519,6 +536,21 @@ fn client_offer(
                     x25519_share = Some(share);
                 }
             }
+        } else if kind == 13 {
+            if signature_algorithms.is_some() {
+                return Err(TlsError::Handshake);
+            }
+            let mut list = Cursor::new(value);
+            let length = usize::from(list.u16()?);
+            let schemes = list.take(length)?;
+            if !list.done() || length == 0 || length % 2 != 0 {
+                return Err(TlsError::Handshake);
+            }
+            signature_algorithms = Some(
+                schemes
+                    .chunks_exact(2)
+                    .any(|scheme| scheme == signature_scheme.to_be_bytes()),
+            );
         } else if kind == 16 {
             let mut list = Cursor::new(value);
             let total = list.u16()? as usize;
@@ -550,6 +582,9 @@ fn client_offer(
             transport_parameters = Some(owned);
         }
     }
+    if signature_algorithms != Some(true) {
+        return Err(TlsError::Handshake);
+    }
     let (group, share) = hybrid_share
         .map(|share| (X25519_MLKEM768, share))
         .or_else(|| x25519_share.map(|share| (0x1d, share)))
@@ -574,6 +609,13 @@ fn require_configured_server_name(
         (Some(required), Some(offered)) if required.eq_ignore_ascii_case(offered) => Ok(()),
         _ => Err(TlsError::Handshake),
     }
+}
+
+fn configured_signature_scheme(config: &TlsServerConfig) -> u16 {
+    config
+        .signing_key
+        .as_ref()
+        .map_or(RSA_PSS_RSAE_SHA256, |signer| signer.signature_scheme())
 }
 
 pub struct QuicTlsServerFlight {
@@ -617,7 +659,7 @@ impl QuicTlsServerHandshake {
             peer_transport_parameters,
             status_requested,
             server_name,
-        ) = client_offer(client_hello)?;
+        ) = client_offer(client_hello, configured_signature_scheme(config))?;
         require_configured_server_name(config, server_name.as_deref())?;
         if !session.is_empty() || !protocols.iter().any(|offered| offered == protocol.name()) {
             return Err(TlsError::Handshake);
@@ -854,7 +896,7 @@ impl<S: crate::client::TlsRecordStream> TlsServerStream<S> {
         }
         let client_hello = &first[5..];
         let (session, group, share, offered_protocols, _, status_requested, server_name) =
-            client_offer(client_hello)?;
+            client_offer(client_hello, configured_signature_scheme(config))?;
         require_configured_server_name(config, server_name.as_deref())?;
         let negotiated_protocol = if config.protocols.is_empty() {
             None
@@ -1059,10 +1101,7 @@ impl<S: crate::client::TlsRecordStream> TlsServerStream<S> {
 impl TlsServerStream {
     /// Change only the established application-data channel timeout. The
     /// handshake remains governed by the shorter bound supplied to `accept`.
-    pub fn set_application_io_timeout_millis(
-        &self,
-        timeout_millis: u64,
-    ) -> Result<(), TlsError> {
+    pub fn set_application_io_timeout_millis(&self, timeout_millis: u64) -> Result<(), TlsError> {
         if !(1_000..=900_000).contains(&timeout_millis) {
             return Err(TlsError::Io);
         }
@@ -1150,27 +1189,20 @@ mod tests {
     }
 
     #[test]
-    fn external_p256_route_receives_only_context_digest() {
-        let config = TlsServerConfig::from_der_chain(&[b"certificate"])
-            .unwrap()
-            .with_signing_key(UseOnlySigner {
-                called: AtomicBool::new(false),
-                scheme: ECDSA_SECP256R1_SHA256,
-            });
-        let (scheme, signature) = sign_certificate_verify(&config, &[7; 32]).unwrap();
-        assert_eq!(scheme, ECDSA_SECP256R1_SHA256);
-        assert_eq!(&signature[..], b"bounded!");
-        assert!(config.signing_key.as_ref().unwrap().signature_scheme() == scheme);
-        let invalid = TlsServerConfig::from_der_chain(&[b"certificate"])
-            .unwrap()
-            .with_signing_key(UseOnlySigner {
-                called: AtomicBool::new(false),
-                scheme: RSA_PSS_RSAE_SHA256,
-            });
-        assert!(matches!(
-            sign_certificate_verify(&invalid, &[7; 32]),
-            Err(TlsError::Certificate)
-        ));
+    #[cfg(not(feature = "rsa_only"))]
+    fn external_legacy_scheme_cannot_request_a_signature() {
+        for scheme in [0x0403, 0xffff] {
+            let invalid = TlsServerConfig::from_der_chain(&[b"certificate"])
+                .unwrap()
+                .with_signing_key(UseOnlySigner {
+                    called: AtomicBool::new(false),
+                    scheme,
+                });
+            assert!(matches!(
+                sign_certificate_verify(&invalid, &[0; 32]),
+                Err(TlsError::Certificate)
+            ));
+        }
     }
 
     #[test]
