@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision fccff225c5e82971692aa62125bfbedaedae5367 (committed 2026-12-07T00:15:07-03:30). Classification path baseline 637a7276c0a080ee1888443e13fa037ff7c8c4c1.
+Source revision b101e6293da0a97f565c559df855919a64f0944a (committed 2026-12-11T18:17:01-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,34 +28,34 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 221 | 214734 | 7812799 | 7812803 | 1562560–3906400 | 78.128–195.320 | Uncalibrated |
-| High | 542 | 466744 | 17676505 | 17676570 | 3535301–8838253 | 176.765–441.913 | Uncalibrated |
-| Medium | 201 | 102291 | 3637587 | 3638243 | 727518–1818794 | 36.376–90.940 | Uncalibrated |
-| Low | 6 | 1195 | 36829 | 36896 | 7366–18415 | 0.368–0.921 | Uncalibrated |
-| Very Low | 137 | 37263 | 1546491 | 1546534 | 309299–773246 | 15.465–38.662 | Uncalibrated |
+| Critical | 229 | 216721 | 7882797 | 7882801 | 1576560–3941399 | 78.828–197.070 | Uncalibrated |
+| High | 585 | 474646 | 17952282 | 17952359 | 3590457–8976141 | 179.523–448.807 | Uncalibrated |
+| Medium | 207 | 106973 | 3807794 | 3808269 | 761559–1903897 | 38.078–95.195 | Uncalibrated |
+| Low | 6 | 1297 | 41576 | 41643 | 8316–20788 | 0.416–1.039 | Uncalibrated |
+| Very Low | 143 | 41487 | 1699520 | 1699563 | 339904–849760 | 16.995–42.488 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1107 | 822227 | 30710211 | 30711046 | 6142043–15355106 | 307.102–767.755 | Uncalibrated |
+| **Total** | 1170 | 841124 | 31383969 | 31384635 | 6276794–15691985 | 313.840–784.599 | Uncalibrated |
 
 ## Trust boundaries
 
 | Impact | Area | Rust files | Physical LOC | One-read tokens | Purchased credits | Pro 500 weekly pp | Impact rationale |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Critical | Boot trust and recovery | 29 | 32714 | 246619–616547 | 12.331–30.827 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
-| Critical | Hypervisor and platform execution | 35 | 36237 | 272994–682484 | 13.650–34.124 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
-| Critical | Kernel privilege and isolation | 71 | 93911 | 664855–1662137 | 33.243–83.107 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
-| Critical | Signing and release authority | 86 | 51872 | 378093–945233 | 18.905–47.262 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
-| High | Compiler and build integrity | 32 | 164210 | 1370776–3426938 | 68.539–171.347 | Uncalibrated | Generated code and build inputs shared by trusted software |
-| High | Cryptographic and identity primitives | 73 | 38325 | 271403–678506 | 13.570–33.925 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 139 | 91699 | 675713–1689282 | 33.786–84.464 | Uncalibrated | Externally reachable parsing, repository objects, remote requests and session or routing policy |
-| High | Runtime and host adapters | 77 | 40382 | 283211–708027 | 14.161–35.401 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| Critical | Hypervisor and platform execution | 35 | 36269 | 273229–683072 | 13.661–34.154 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
+| Critical | Kernel privilege and isolation | 71 | 93918 | 664922–1662305 | 33.246–83.115 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
+| Critical | Signing and release authority | 94 | 53820 | 391790–979475 | 19.590–48.974 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
+| High | Compiler and build integrity | 33 | 164218 | 1370839–3427096 | 68.542–171.355 | Uncalibrated | Generated code and build inputs shared by trusted software |
+| High | Cryptographic and identity primitives | 80 | 39250 | 277804–694510 | 13.890–34.725 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
+| High | Network and repository inputs | 156 | 97809 | 719680–1799200 | 35.984–89.960 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Runtime and host adapters | 95 | 41241 | 287934–719835 | 14.397–35.992 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 65 | 36918 | 279700–699249 | 13.985–34.962 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 156 | 95210 | 654501–1636252 | 32.725–81.813 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 66 | 13486 | 91712–229279 | 4.586–11.464 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
-| Medium | Local model and accelerator execution | 54 | 20386 | 140457–351142 | 7.023–17.557 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
-| Medium | Package and data parsing | 81 | 68419 | 495350–1238373 | 24.768–61.919 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
-| Low | Local command and utility logic | 6 | 1195 | 7366–18415 | 0.368–0.921 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
+| Medium | Local model and accelerator execution | 59 | 24912 | 173330–433324 | 8.667–21.666 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
+| Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
+| Low | Local command and utility logic | 6 | 1297 | 8316–20788 | 0.416–1.039 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 134 | 36286 | 302208–755518 | 15.110–37.776 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 140 | 40510 | 332813–832033 | 16.641–41.602 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -75,6 +75,91 @@ None.
 
 ## Rust paths added since the classification baseline
 
+- <code>packages/compiler/core/src/linker/archive.rs</code>
+- <code>packages/gpu/tensor/src/cuda/gpt_oss.rs</code>
+- <code>packages/gpu/tensor/src/gpt_oss.rs</code>
+- <code>packages/gpu/tensor/src/gpt_oss/session.rs</code>
+- <code>packages/gpu/tensor/src/gpt_oss_harmony.rs</code>
+- <code>packages/gpu/tensor/src/mxfp4.rs</code>
+- <code>packages/libraries/crypto/src/hqc256_round4/inner.rs</code>
+- <code>packages/libraries/crypto/src/hqc256_round4/mod.rs</code>
+- <code>packages/libraries/crypto/src/hqc256_round4/outer.rs</code>
+- <code>packages/libraries/crypto/src/hqc256_round4/ring.rs</code>
+- <code>packages/libraries/crypto/src/ml_dsa87.rs</code>
+- <code>packages/libraries/crypto/src/ml_dsa_core.rs</code>
+- <code>packages/libraries/git-core/src/deflate.rs</code>
+- <code>packages/libraries/git-core/src/deflate/incremental.rs</code>
+- <code>packages/libraries/git-core/src/inflate.rs</code>
+- <code>packages/libraries/git-core/src/lib.rs</code>
+- <code>packages/libraries/git-core/src/object.rs</code>
+- <code>packages/libraries/git-core/src/object_id_set.rs</code>
+- <code>packages/libraries/git-core/src/pack.rs</code>
+- <code>packages/libraries/git-core/src/pack_delta.rs</code>
+- <code>packages/libraries/git-core/src/pack_index.rs</code>
+- <code>packages/libraries/git-core/src/pkt_line.rs</code>
+- <code>packages/libraries/git-core/src/sha1.rs</code>
+- <code>packages/libraries/gitd-edge/src/gitd_auth.rs</code>
+- <code>packages/libraries/gitd-edge/src/gitd_edge.rs</code>
+- <code>packages/libraries/gitd-edge/src/gitd_resource.rs</code>
+- <code>packages/libraries/gitd-edge/src/lib.rs</code>
+- <code>packages/libraries/http/src/dns.rs</code>
+- <code>packages/libraries/http/src/dns_discovery.rs</code>
+- <code>packages/libraries/http/src/dns_tests.rs</code>
+- <code>packages/libraries/http/src/doq.rs</code>
+- <code>packages/libraries/http/src/ipv6_tests.rs</code>
+- <code>packages/libraries/http/src/service_binding.rs</code>
+- <code>packages/libraries/linux/src/ipv6.rs</code>
+- <code>packages/libraries/runtime/src/net_address.rs</code>
+- <code>packages/libraries/runtime/src/zeroize.rs</code>
+- <code>packages/libraries/tls/src/guest_metadata.rs</code>
+- <code>packages/libraries/tls/src/guest_metadata_fixture.rs</code>
+- <code>packages/libraries/tor/examples/echo_exchange.rs</code>
+- <code>packages/libraries/tor/src/consumer.rs</code>
+- <code>packages/libraries/tor/src/lib.rs</code>
+- <code>packages/libraries/tor/src/stream.rs</code>
+- <code>packages/libraries/tor/src/wire.rs</code>
+- <code>packages/libraries/tor/src/wire/certs.rs</code>
+- <code>packages/libraries/tor/src/wire/versions.rs</code>
+- <code>packages/libraries/vmm-task-package/src/lib.rs</code>
+- <code>packages/libraries/windows/src/ipv6.rs</code>
+- <code>packages/libraries/zstd-core/src/bits.rs</code>
+- <code>packages/libraries/zstd-core/src/fse.rs</code>
+- <code>packages/libraries/zstd-core/src/huffman.rs</code>
+- <code>packages/libraries/zstd-core/src/lib.rs</code>
+- <code>packages/libraries/zstd-core/src/sequences.rs</code>
+- <code>packages/services/certificate/src/certd_hosted_p384.rs</code>
+- <code>packages/services/certificate/src/certd_hosted_signers.rs</code>
+- <code>packages/services/certificate/src/certd_rsa_hosted_tests.rs</code>
+- <code>packages/services/certificate/src/p384_provider.rs</code>
+- <code>packages/services/certificate/src/p384_provider/hosted.rs</code>
+- <code>packages/services/certificate/src/renewal_executor/tests/renewal_lifetime_fixture.rs</code>
+- <code>packages/services/certificate/src/rsa_provider.rs</code>
+- <code>packages/services/certificate/src/rsa_provider/hosted.rs</code>
+- <code>packages/services/certificate/src/rsa_signer.rs</code>
+- <code>packages/services/certificate/src/rsa_signer/tests.rs</code>
+- <code>packages/services/gitd/src/identity/rsa_fixture.rs</code>
+- <code>packages/services/tor-metadata/src/installed.rs</code>
+- <code>packages/tests/tls-rsa-cutover/src/lib.rs</code>
+- <code>packages/tests/tor-metadata-joined/src/joined.rs</code>
+- <code>packages/tests/tor-metadata-joined/src/lib.rs</code>
+- <code>packages/tests/tor-protocol/src/tests/hosted_stream_fixture.rs</code>
+- <code>packages/tools/keygen/src/main.rs</code>
+- <code>packages/tools/keygen/src/prompt.rs</code>
+- <code>packages/tools/mrml/src/cli_args.rs</code>
+- <code>packages/tools/mrml/src/cli_output.rs</code>
+- <code>packages/tools/mrml/src/interface_cli.rs</code>
+- <code>packages/tools/mrml/src/manifest_cli.rs</code>
+- <code>packages/tools/mrml/src/manifest_input.rs</code>
+- <code>packages/tools/mrml/src/manifest_records.rs</code>
+- <code>packages/tools/mrml/src/module_inputs.rs</code>
+- <code>packages/tools/mrml/src/repository_text.rs</code>
+- <code>packages/tools/mrml/src/tests.rs</code>
+- <code>packages/tools/mrml/src/workspace_assembly.rs</code>
+- <code>packages/tools/mrml/src/workspace_lock.rs</code>
+- <code>packages/tools/mrml/src/workspace_lock_file.rs</code>
+- <code>packages/tools/mrml/src/workspace_manifest.rs</code>
+- <code>packages/tools/mrml/src/workspace_profiles.rs</code>
+- <code>packages/tools/mrml/src/workspace_validation.rs</code>
 - <code>tools/security-map/main.rs</code>
 - <code>tools/security-map/tests.rs</code>
 - <code>tools/security-map/usage.rs</code>
