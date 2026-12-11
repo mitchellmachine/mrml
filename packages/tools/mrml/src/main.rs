@@ -45,6 +45,7 @@ pub mod system_release;
 mod workspace_lock;
 mod workspace_lock_file;
 mod workspace_manifest;
+mod workspace_profiles;
 mod workspace_validation;
 
 pub use activation::*;
@@ -1768,10 +1769,7 @@ fn load_workspace() -> Result<Workspace, String> {
     let mut rust_ptx = Vec::new();
     let mut rust_compile_env = Vec::new();
     let mut rust_absent_compile_env = Vec::new();
-    let mut rust_feature_sets = Vec::new();
-    let mut rust_feature_profiles = Vec::new();
-    let mut rust_extern_profiles = Vec::new();
-    let mut rust_target_triples = Vec::new();
+    let mut profiles = workspace_profiles::BuildProfiles::default();
     for (index, record) in declarations.records.iter().enumerate() {
         let fields: Vec<&str> = record.iter().map(String::as_str).collect();
         match fields.as_slice() {
@@ -1968,51 +1966,7 @@ fn load_workspace() -> Result<Workspace, String> {
             ["compile-env-absent", component, name] => {
                 rust_absent_compile_env.push(((*component).to_owned(), (*name).to_owned()));
             }
-            ["feature-set", component, features] => {
-                rust_feature_sets.push((
-                    (*component).to_owned(),
-                    "*".to_owned(),
-                    (*features).to_owned(),
-                ));
-            }
-            ["feature-set", component, targets, features] => {
-                rust_feature_sets.push((
-                    (*component).to_owned(),
-                    (*targets).to_owned(),
-                    (*features).to_owned(),
-                ));
-            }
-            [
-                "feature-profile",
-                component,
-                name,
-                targets,
-                features,
-                consumer @ ..,
-            ] if consumer.len() <= 1 => {
-                rust_feature_profiles.push((
-                    (*component).to_owned(),
-                    (*name).to_owned(),
-                    (*targets).to_owned(),
-                    (*features).to_owned(),
-                    consumer.first().map(|id| (*id).to_owned()),
-                ));
-            }
-            ["extern-profile", component, package, consumer, provider] => {
-                rust_extern_profiles.push((
-                    (*component).to_owned(),
-                    (*package).to_owned(),
-                    (*consumer).to_owned(),
-                    (*provider).to_owned(),
-                ));
-            }
-            ["target-triple", component, target, triple] => {
-                rust_target_triples.push((
-                    (*component).to_owned(),
-                    (*target).to_owned(),
-                    (*triple).to_owned(),
-                ));
-            }
+            _ if profiles.record(fields.as_slice()) => {}
             _ => return Err(format!("WorkspaceSyntaxError {{ line: {} }}", index + 1)),
         }
     }
@@ -2092,185 +2046,7 @@ fn load_workspace() -> Result<Workspace, String> {
             target_triples: Vec::new(),
         });
     }
-    for (component_id, targets, features) in rust_feature_sets {
-        let component = components
-            .iter_mut()
-            .find(|component| component.id == component_id)
-            .ok_or_else(|| {
-                format!("RustFeatureComponentMissing {{ component: {component_id} }}")
-            })?;
-        let action = component
-            .rust_action
-            .as_mut()
-            .ok_or_else(|| format!("RustFeatureActionMissing {{ component: {component_id} }}"))?;
-        let features = split_declaration(&features);
-        let targets = if targets == "*" {
-            component.targets.clone()
-        } else {
-            split_declaration(&targets)
-        };
-        if features.iter().any(|feature| {
-            feature == "default" || !component.features.iter().any(|known| known == feature)
-        }) || targets.is_empty()
-            || targets
-                .iter()
-                .any(|target| !component.targets.iter().any(|known| known == target))
-            || action.feature_sets.iter().any(|set| {
-                set.targets
-                    .iter()
-                    .any(|existing| targets.iter().any(|target| target == existing))
-            })
-        {
-            return Err(format!(
-                "RustFeatureSetInvalid {{ component: {component_id}, features: {} }}",
-                features.join(",")
-            ));
-        }
-        action
-            .feature_sets
-            .push(RustFeatureSet { targets, features });
-    }
-    for (component_id, name, targets, features, direct_test_consumer) in rust_feature_profiles {
-        if let Some(id) = &direct_test_consumer
-            && !components.iter().any(|c| &c.id == id && c.class == "TEST")
-        {
-            return Err(format!(
-                "InvalidDirectTestConsumer {{ provider: {component_id}, consumer: {id} }}"
-            ));
-        }
-        let component = components
-            .iter_mut()
-            .find(|component| component.id == component_id)
-            .ok_or_else(|| {
-                format!("RustFeatureProfileComponentMissing {{ component: {component_id} }}")
-            })?;
-        let action = component.rust_action.as_mut().ok_or_else(|| {
-            format!("RustFeatureProfileActionMissing {{ component: {component_id} }}")
-        })?;
-        let features = split_declaration(&features);
-        let targets = if targets == "*" {
-            component.targets.clone()
-        } else {
-            split_declaration(&targets)
-        };
-        if name == "default"
-            || !rust_identifier(&name)
-            || features.iter().any(|feature| {
-                feature == "default" || !component.features.iter().any(|known| known == feature)
-            })
-            || targets.is_empty()
-            || targets
-                .iter()
-                .any(|target| !TARGET_FAMILIES.contains(&target.as_str()))
-            || action.feature_profiles.iter().any(|profile| {
-                profile.name == name && profile.direct_test_consumer != direct_test_consumer
-                    || profile.name == name
-                        && profile
-                            .targets
-                            .iter()
-                            .any(|existing| targets.iter().any(|target| target == existing))
-            })
-        {
-            return Err(format!(
-                "RustFeatureProfileInvalid {{ component: {component_id}, profile: {name} }}"
-            ));
-        }
-        action.feature_profiles.push(RustFeatureProfile {
-            direct_test_consumer,
-            name,
-            targets,
-            features,
-        });
-    }
-    for (component_id, package, consumer_profile, provider_profile) in rust_extern_profiles {
-        let component_index = components
-            .iter()
-            .position(|component| component.id == component_id)
-            .ok_or_else(|| {
-                format!("RustExternProfileComponentMissing {{ component: {component_id} }}")
-            })?;
-        let dependency_profiles = components
-            .iter()
-            .find(|component| component.cargo_package == package)
-            .and_then(|component| component.rust_action.as_ref())
-            .map(|action| action.feature_profiles.clone())
-            .ok_or_else(|| {
-                format!(
-                    "RustExternProfileDependencyMissing {{ component: {component_id}, dependency: {package} }}"
-                )
-            })?;
-        let component_targets = components[component_index].targets.clone();
-        let action = components[component_index]
-            .rust_action
-            .as_mut()
-            .ok_or_else(|| {
-                format!("RustExternProfileActionMissing {{ component: {component_id} }}")
-            })?;
-        let consumer = action
-            .feature_profiles
-            .iter()
-            .find(|profile| profile.name == consumer_profile)
-            .ok_or_else(|| {
-                format!(
-                    "RustExternConsumerProfileMissing {{ component: {component_id}, profile: {consumer_profile} }}"
-                )
-            })?;
-        let external = action
-            .externs
-            .iter_mut()
-            .find(|external| external.package == package)
-            .ok_or_else(|| {
-                format!(
-                    "RustExternProfileBindingMissing {{ component: {component_id}, dependency: {package} }}"
-                )
-            })?;
-        if !rust_identifier(&provider_profile)
-            || external.provider_profiles.contains_key(&consumer_profile)
-            || consumer.targets.iter().any(|target| {
-                component_targets.contains(target)
-                    && external.targets.contains(target)
-                    && !dependency_profiles.iter().any(|profile| {
-                        profile.name == provider_profile && profile.targets.contains(target)
-                    })
-            })
-        {
-            return Err(format!(
-                "RustExternProfileInvalid {{ component: {component_id}, dependency: {package}, consumer: {consumer_profile}, provider: {provider_profile} }}"
-            ));
-        }
-        external
-            .provider_profiles
-            .insert(consumer_profile, provider_profile);
-    }
-    for (component_id, target, triple) in rust_target_triples {
-        let component = components
-            .iter_mut()
-            .find(|component| component.id == component_id)
-            .ok_or_else(|| {
-                format!("RustTargetTripleComponentMissing {{ component: {component_id} }}")
-            })?;
-        let action = component.rust_action.as_mut().ok_or_else(|| {
-            format!("RustTargetTripleActionMissing {{ component: {component_id} }}")
-        })?;
-        let valid_pair = matches!(
-            (target.as_str(), triple.as_str()),
-            ("MRML_NATIVE", "x86_64-unknown-uefi")
-        );
-        if !valid_pair
-            || !component.targets.contains(&target)
-            || action
-                .target_triples
-                .iter()
-                .any(|declaration| declaration.target == target)
-        {
-            return Err(format!(
-                "RustTargetTripleInvalid {{ component: {component_id}, target: {target}, triple: {triple} }}"
-            ));
-        }
-        action
-            .target_triples
-            .push(RustTargetTriple { target, triple });
-    }
+    profiles.apply(&mut components)?;
     for (component_id, stack_bytes) in rust_test_policies {
         let component = components
             .iter_mut()
