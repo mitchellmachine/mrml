@@ -735,11 +735,10 @@ fn show_ref_listing(repository: Option<&str>, args: &[Text]) -> Result<()> {
 }
 
 fn show_ref_exclude_existing(repository: Option<&str>, prefix: &str) -> Result<()> {
-    let input = mrml_runtime::read_stdin_to_end()
-        .map_err(|error| anyhow!("could not read ref records from stdin: {:?}", error))?;
-    if input.len() > 1024 * 1024 {
-        return Err(anyhow!("show-ref --exclude-existing input exceeds 1 MiB"));
-    }
+    let input = mrml_runtime::read_stdin_to_end_bounded(1024 * 1024).map_err(|error| match error {
+        mrml_runtime::StdinError::TooLarge => anyhow!("show-ref --exclude-existing input exceeds 1 MiB"),
+        _ => anyhow!("could not read ref records from stdin: {:?}", error),
+    })?;
     let mut lines = Vector::new();
     let mut references = Vector::new();
     for (index, line) in input.split_terminator('\n').enumerate() {
