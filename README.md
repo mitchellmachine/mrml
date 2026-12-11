@@ -128,6 +128,31 @@ A hosted library or tool does not establish native MRML OS support.
 hardware bring-up. macOS host support and ARM64 (AArch64) support are planned;
 neither is currently a supported target.
 
+### GPT-OSS 20B benchmarks
+
+GPT-OSS 20B MXFP4, Windows, one NVIDIA GeForce RTX 5070 Ti (16 GB),
+December 10, 2026. Decode rates are medians across six matched rounds on
+two prompts and exclude model loading, prompt evaluation, and the first token.
+
+| Backend | Decode (tokens/s) |
+| --- | ---: |
+| MRML regular CUDA | 175.4 |
+| MRML opt-in paired CUDA | 175.2 |
+| llama.cpp CUDA (build 13098) | 234.5 |
+
+MRML's published CUDA paths were about 25% lower in decode throughput than
+llama.cpp CUDA in this test. Paired CUDA targets prompt processing: the
+latest attention change cut the median full-reply wait after a chat history
+rebuild from 2.93 s to 2.79 s versus the previous paired build (4.9% less time
+within matched pairs; all 60 replies were byte-identical).
+
+In a separate earlier run, an unpublished INT8 expert prototype reached
+246.6 tokens/s versus 234.0 for llama.cpp CUDA. The prototype changed the
+generated text and is not the published CUDA path.
+
+[Run GPT-OSS locally](docs/gpu/GPT_OSS_CPU.md) ·
+[Reproduce the decode and chat replay benchmarks](docs/gpu/GPT_OSS_REPLAY_BENCH.md)
+
 ## Toolchain and test-platform forks
 
 MRML develops and tests a [rustc fork](https://github.com/mitchellmachine/rustc-cet)
@@ -191,7 +216,7 @@ test, and exact scope of the result.
 | [Project overview](docs/human/OVERVIEW.md) | Goals, maturity, and current platform limits |
 | [Getting started](docs/human/GETTING_STARTED.md) | Source and supported local toolchain |
 | [UEFI USB bring-up](docs/platform/UEFI_BOOT_MANAGEMENT.md#bare-metal-usb-bring-up) | Firmware handoff and embedded FAT32 diagnostic on a spare USB stick |
-| [Verify every commit](docs/human/VERIFY_COMMITS.md) | Verify GitHub commits with the project's Ed25519 SSH signing key |
+| [Verify every commit](docs/human/VERIFY_COMMITS.md) | Verify published GitHub main and the commit-signing key transition |
 | [Documentation map](docs/human/DOCUMENTATION.md) | Architecture, security, compiler, platform, and evidence records |
 | [Machine documentation](docs/machine/README.md) | Detailed technical records for maintainers, tools, and auditors |
 
