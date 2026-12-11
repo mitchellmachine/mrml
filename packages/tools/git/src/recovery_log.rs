@@ -43,7 +43,7 @@ impl Repository {
             return Err(RepositoryError::InvalidHead);
         }
 
-        let (ids, minimum) = repo.log_object_names()?;
+        let (ids, minimum) = repo.object_names_for_abbreviation(false)?;
         let mut decorations = Vector::new();
         for (name, id) in refs.iter().rev() {
             if name.starts_with("refs/replace/") {
@@ -69,24 +69,7 @@ impl Repository {
         for id in repo.log_commit_order_limited(head, LOG_LIMIT)? {
             let commit = repo.read_commit(id)?;
             let hex = id.to_hex();
-            let index = ids
-                .binary_search_by(|object| object.as_bytes().cmp(id.as_bytes()))
-                .map_err(|_| RepositoryError::InvalidReference)?;
-            let mut length = minimum;
-            for adjacent in [index.checked_sub(1), Some(index + 1)]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(other) = ids.get(adjacent) {
-                    let other = other.to_hex();
-                    let shared = hex
-                        .bytes()
-                        .zip(other.bytes())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    length = length.max(shared + 1);
-                }
-            }
+            let length = Self::unique_object_prefix_len(&ids, id, &hex, minimum)?;
             output.push_str(&hex[..length]);
             let mut separator = " (";
             if id == head {
@@ -124,7 +107,7 @@ impl Repository {
         Ok(output)
     }
 
-    fn recovery_log_config(&self) -> Result<Text, RepositoryError> {
+    pub(super) fn recovery_log_config(&self) -> Result<Text, RepositoryError> {
         if path_exists(&join_path(&self.worktree_admin(), "config.worktree"))
             || path_exists(&join_path(&self.git_dir, "info/grafts"))
         {
@@ -172,23 +155,56 @@ impl Repository {
         Ok(Text::from(config))
     }
 
-    fn log_object_names(&self) -> Result<(Vector<ObjectId>, usize), RepositoryError> {
+    pub(super) fn unique_object_prefix_len(
+        ids: &[ObjectId], id: ObjectId, hex: &str, minimum: usize,
+    ) -> Result<usize, RepositoryError> {
+        let index = ids
+            .binary_search_by(|object| object.as_bytes().cmp(id.as_bytes()))
+            .map_err(|_| RepositoryError::InvalidReference)?;
+        let mut length = minimum;
+        for adjacent in [index.checked_sub(1), Some(index + 1)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(other) = ids.get(adjacent) {
+                let other = other.to_hex();
+                let shared = hex
+                    .bytes()
+                    .zip(other.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                length = length.max(shared + 1);
+            }
+        }
+        Ok(length)
+    }
+
+    pub(super) fn object_names_for_abbreviation(
+        &self, verify_packs: bool,
+    ) -> Result<(Vector<ObjectId>, usize), RepositoryError> {
         let (mut ids, packs) = self.storage_names_with_pack_metadata(true, true)?;
         let mut packed_count = 0usize;
+        let mut remaining = MAX_FSCK_EXPANSION;
         for checksum in packs {
-            let file = mrml_runtime::mrml_format!("objects/pack/pack-{checksum}.idx");
-            let path = join_path(&self.git_dir, &file);
-            let bytes = read_open_file_bounded(File::open_regular(&path)?, 64 * 1024 * 1024)?;
-            let index =
-                crate::parse_pack_index_v2(self.object_format, &bytes, MAX_LOG_OBJECT_NAMES as u32)
-                    .map_err(|_| RepositoryError::UnsupportedLayout)?;
-            if index.pack_checksum() != checksum
-                || ids.len() + index.entries().len() > MAX_LOG_OBJECT_NAMES
-            {
+            let entries = if verify_packs {
+                self.verified_pack_index_entries(checksum, &mut remaining)?
+            } else {
+                let file = mrml_runtime::mrml_format!("objects/pack/pack-{checksum}.idx");
+                let path = join_path(&self.git_dir, &file);
+                let bytes = read_open_file_bounded(File::open_regular(&path)?, 64 * 1024 * 1024)?;
+                let index =
+                    crate::parse_pack_index_v2(self.object_format, &bytes, MAX_LOG_OBJECT_NAMES as u32)
+                        .map_err(|_| RepositoryError::UnsupportedLayout)?;
+                if index.pack_checksum() != checksum {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                index.entries().iter().copied().collect()
+            };
+            if ids.len() + entries.len() > MAX_LOG_OBJECT_NAMES {
                 return Err(RepositoryError::UnsupportedLayout);
             }
-            packed_count += index.entries().len();
-            ids.extend(index.entries().iter().map(|entry| entry.id));
+            packed_count += entries.len();
+            ids.extend(entries.iter().map(|entry| entry.id));
         }
         ids.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
         let mut unique = Vector::new();
@@ -199,5 +215,30 @@ impl Repository {
         }
         let bits = usize::BITS - packed_count.leading_zeros();
         Ok((unique, (bits as usize).div_ceil(2).max(7)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abbreviation_extends_through_adjacent_shared_hex_prefixes() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let id_for = |prefix: &str| {
+                let mut hex = Text::from(prefix);
+                while hex.len() < format.hash_len() * 2 {
+                    hex.push('0');
+                }
+                ObjectId::parse_for(format, &hex).unwrap()
+            };
+            let left = id_for("12ab121");
+            let selected = id_for("12ab122");
+            let right = id_for("12ab13");
+            let ids = [left, selected, right];
+            let hex = selected.to_hex();
+            assert_eq!(Repository::unique_object_prefix_len(&ids, selected, &hex, 4), Ok(7));
+            assert_eq!(Repository::unique_object_prefix_len(&ids, selected, &hex, 9), Ok(9));
+        }
     }
 }
