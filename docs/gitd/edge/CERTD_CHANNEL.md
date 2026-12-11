@@ -17,7 +17,7 @@ ordered validity interval, one to eight strictly ordered nonzero signature
 schemes, a nonzero publication digest, and the exact ready state, with no
 trailing bytes. Gitd then independently verifies the system-trusted chain,
 server-auth purpose, exact hostname, current certificate validity, snapshot
-validity interval, leaf SPKI digest, exact P-256/SHA-256 scheme policy, and
+validity interval, leaf SPKI digest, exact leaf and signature scheme pairing, and
 canonical publication digest. A previous published generation must be strictly
 lower for a changed publication. An unchanged refresh must exactly match the
 already installed generation and publication digest after full validation.
@@ -25,17 +25,33 @@ The presented chain's intersected validity interval is retained with the TLS
 configuration and checked whenever a new handshake acquires a snapshot.
 
 The CertificateVerify client operation is purpose-limited to the active
-identity generation, TLS `ecdsa_secp256r1_sha256`, one exact 32-byte transcript
-hash, and a nonzero logical request identifier in addition to the authenticated
-channel sequence. Its response must repeat the generation, scheme, and logical
-request and contain one bounded canonical ECDSA DER signature. Long-form,
-negative, redundantly padded, oversized, truncated, substituted, or trailing
-signature encodings fail closed. The client offers no generic signing method.
+identity generation, the single published scheme, one exact 32-byte
+transcript hash, and a nonzero logical request identifier in addition to
+the authenticated channel sequence. Its response repeats the generation,
+scheme, and logical request. The default RSA identity uses RSA-PSS with
+SHA-256, exactly 384 raw signature bytes, and a corresponding RSA-3072
+leaf with exponent 65537. Malformed, substituted, or
+trailing signature encodings fail closed. A legacy identity is refused at
+startup and on refresh. Complete RSA certificate activation using the
+[migration predecessor](../../ACME.md#rsa-only-https-cutover) before starting
+the current Gitd binary.
+An explicitly activated pre-issued P-384 identity uses the same Gitd wire
+operations and a single advertised scheme, `ecdsa_secp384r1_sha384`. The
+provider request retains the 32-byte TLS_AES_128_GCM_SHA256 transcript and
+returns canonical ECDSA/SHA-384 DER of up to 104 bytes. Gitd proves the
+signing route against the exact published leaf before constructing the TLS
+configuration. The provider's bound leaf, SPKI, and key, route, identity
+and policy generations select one immutable activation.
+
+The client offers no generic signing method. Public `serve` and `serve-h2`
+check the TLS signing gate before opening configuration, signer channels,
+or listeners. The test-only fixture can exercise the authenticated
+CertificateVerify route with a disposable identity.
 
 Before dependency readiness, Gitd derives a domain-separated test transcript
 from the snapshot generation, publication digest, and hostname, requests the
 purpose-limited CertificateVerify operation, and verifies the returned
-canonical DER signature with the leaf certificate under the TLS library's fixed
+signature with the leaf certificate under the TLS library's fixed
 TLS 1.3 server context. The TLS verifier itself constructs that context; neither
 side gains a generic-message signing or verification shortcut.
 
@@ -43,7 +59,7 @@ After validation, `build_certd_tls_server_config` consumes the validated
 snapshot and the authenticated certd client. It constructs an exact-SNI TLS
 configuration from the DER chain and installs a `TlsServerSigningKey` that owns
 no private key: each handshake forwards only the 32-byte transcript digest,
-active identity generation, fixed ECDSA scheme, and a process-monotonic logical
+active identity generation, fixed RSA-PSS scheme, and a process-monotonic logical
 request ID through a mutex-serialized certd channel. Sequence exhaustion,
 poisoning, channel failure, wrong generation/scheme/request, or oversized output
 fails the handshake. Existing TLS configuration has no PEM or local-key
@@ -113,7 +129,7 @@ health only after configuration and storage validation. Authority and certd use
 separate monotonic request counters and separately owned capability files; one
 service's success cannot substitute for the other's failure.
 
-Focused hosted Linux evidence:
+Historical hosted Linux evidence from the earlier ECDSA identity route:
 
 - `./target/debug/mrml test org.mrml.service.gitd --target linux`: 16 tests
   passed, including real authenticated authority and certd Unix socket

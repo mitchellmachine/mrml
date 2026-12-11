@@ -1,8 +1,11 @@
 use crate::{AcmeUrl, ReplayNonce, encode_base64url};
-use mrml_crypto::{Sha256, p256_public_key_is_valid};
+use mrml_crypto::Sha256;
 
 pub const MAX_JWS_PAYLOAD: usize = 16 * 1024;
-const MAX_PROTECTED_JSON: usize = 2300;
+pub const MAX_RSA_SIGNATURE_BYTES: usize = 512;
+const MAX_RSA_BASE64URL: usize = (MAX_RSA_SIGNATURE_BYTES * 4).div_ceil(3);
+pub(crate) const MAX_JWK_JSON: usize = 736;
+const MAX_PROTECTED_JSON: usize = 3072;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JoseError {
@@ -16,79 +19,152 @@ pub enum JoseError {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub struct P256Jwk {
-    x: [u8; 32],
-    y: [u8; 32],
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct JwkThumbprint(pub [u8; 32]);
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Es256Signature([u8; 64]);
-impl Es256Signature {
-    pub fn from_raw(raw: [u8; 64]) -> Result<Self, JoseError> {
-        if !valid_p256_scalar(&raw[..32]) || !valid_p256_scalar(&raw[32..]) {
-            Err(JoseError::InvalidSignature)
-        } else {
-            Ok(Self(raw))
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcmeJwsAlgorithm {
+    Rs256,
+}
+
+impl AcmeJwsAlgorithm {
+    pub(crate) fn name(self) -> &'static [u8] {
+        match self {
+            Self::Rs256 => b"RS256",
         }
     }
-    pub fn as_bytes(&self) -> &[u8; 64] {
-        &self.0
-    }
 }
 
-fn valid_p256_scalar(value: &[u8]) -> bool {
-    const ORDER: [u8; 32] = [
-        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63,
-        0x25, 0x51,
-    ];
-    !value.iter().all(|byte| *byte == 0) && value < ORDER.as_slice()
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RsaJwk {
+    modulus: [u8; MAX_RSA_SIGNATURE_BYTES],
+    modulus_len: u16,
+    exponent: u32,
 }
 
-impl P256Jwk {
-    pub fn from_coordinates(x: [u8; 32], y: [u8; 32]) -> Result<Self, JoseError> {
-        let mut encoded = [0u8; 65];
-        encoded[0] = 4;
-        encoded[1..33].copy_from_slice(&x);
-        encoded[33..].copy_from_slice(&y);
-        if !p256_public_key_is_valid(&encoded) {
+impl RsaJwk {
+    pub fn from_components(modulus: &[u8], exponent: &[u8]) -> Result<Self, JoseError> {
+        if !matches!(modulus.len(), 256 | 384 | 512)
+            || modulus[0] & 0x80 == 0
+            || modulus[modulus.len() - 1] & 1 == 0
+            || exponent.is_empty()
+            || exponent.len() > 4
+            || exponent[0] == 0
+        {
             return Err(JoseError::InvalidPublicKey);
         }
-        Ok(Self { x, y })
+        let mut exponent_bytes = [0; 4];
+        exponent_bytes[4 - exponent.len()..].copy_from_slice(exponent);
+        let exponent = u32::from_be_bytes(exponent_bytes);
+        if exponent < 3 || exponent & 1 == 0 {
+            return Err(JoseError::InvalidPublicKey);
+        }
+        let mut bytes = [0; MAX_RSA_SIGNATURE_BYTES];
+        bytes[..modulus.len()].copy_from_slice(modulus);
+        Ok(Self {
+            modulus: bytes,
+            modulus_len: modulus.len() as u16,
+            exponent,
+        })
+    }
+
+    pub fn modulus(&self) -> &[u8] {
+        &self.modulus[..usize::from(self.modulus_len)]
+    }
+
+    pub fn exponent(&self) -> ([u8; 4], usize) {
+        (
+            self.exponent.to_be_bytes(),
+            (self.exponent.leading_zeros() / 8) as usize,
+        )
     }
 
     pub fn thumbprint(&self) -> Result<JwkThumbprint, JoseError> {
-        let mut x = [0u8; 43];
-        let mut y = [0u8; 43];
-        let x = encode_base64url(&self.x, &mut x).map_err(|_| JoseError::OutputTooSmall)?;
-        let y = encode_base64url(&self.y, &mut y).map_err(|_| JoseError::OutputTooSmall)?;
-        let mut hash = Sha256::new();
-        hash.update(b"{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"");
-        hash.update(x.as_bytes());
-        hash.update(b"\",\"y\":\"");
-        hash.update(y.as_bytes());
-        hash.update(b"\"}");
-        Ok(JwkThumbprint(hash.finalize()))
+        AccountJwk(self).thumbprint()
+    }
+}
+
+/// RSA account authentication uses a separate key from the certificate.
+#[derive(Clone, Copy)]
+pub struct AccountJwk<'a>(&'a RsaJwk);
+
+impl<'a> From<&'a RsaJwk> for AccountJwk<'a> {
+    fn from(key: &'a RsaJwk) -> Self {
+        Self(key)
+    }
+}
+
+impl<'a> AccountJwk<'a> {
+    pub fn thumbprint(self) -> Result<JwkThumbprint, JoseError> {
+        let mut bytes = [0; MAX_JWK_JSON];
+        Ok(JwkThumbprint(Sha256::digest(
+            self.canonical_json(&mut bytes)?,
+        )))
     }
 
-    pub fn sec1_uncompressed(&self) -> [u8; 65] {
-        let mut output = [0u8; 65];
-        output[0] = 4;
-        output[1..33].copy_from_slice(&self.x);
-        output[33..].copy_from_slice(&self.y);
-        output
+    pub(crate) fn canonical_json(self, output: &mut [u8]) -> Result<&[u8], JoseError> {
+        let mut writer = Writer::new(output);
+        self.write_json(&mut writer)?;
+        let len = writer.len;
+        Ok(&output[..len])
+    }
+
+    pub fn protected_key(self) -> ProtectedKey<'a> {
+        ProtectedKey::RsaJwk(self.0)
+    }
+
+    pub fn algorithm(self) -> AcmeJwsAlgorithm {
+        AcmeJwsAlgorithm::Rs256
+    }
+
+    pub(crate) fn signature_len(self) -> usize {
+        self.0.modulus().len()
+    }
+
+    fn write_json(self, writer: &mut Writer<'_>) -> Result<(), JoseError> {
+        let (exponent, start) = self.0.exponent();
+        writer.push(b"{\"e\":\"")?;
+        writer.base64url(&exponent[start..])?;
+        writer.push(b"\",\"kty\":\"RSA\",\"n\":\"")?;
+        writer.base64url(self.0.modulus())?;
+        writer.push(b"\"}")
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct AcmeJwsSignature {
+    algorithm: AcmeJwsAlgorithm,
+    bytes: [u8; MAX_RSA_SIGNATURE_BYTES],
+    len: u16,
+}
+
+impl AcmeJwsSignature {
+    pub fn from_rs256(raw: &[u8]) -> Result<Self, JoseError> {
+        if !matches!(raw.len(), 256 | 384 | 512) {
+            return Err(JoseError::InvalidSignature);
+        }
+        let mut bytes = [0; MAX_RSA_SIGNATURE_BYTES];
+        bytes[..raw.len()].copy_from_slice(raw);
+        Ok(Self {
+            algorithm: AcmeJwsAlgorithm::Rs256,
+            bytes,
+            len: raw.len() as u16,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
     }
 }
 
 #[derive(Clone, Copy)]
 pub enum ProtectedKey<'a> {
-    Jwk(&'a P256Jwk),
+    RsaJwk(&'a RsaJwk),
     Kid(&'a AcmeUrl),
 }
 
 pub struct ApprovedAcmeJwsDigest {
     digest: [u8; 32],
+    algorithm: AcmeJwsAlgorithm,
     pub directory_generation: u64,
     pub account_generation: u64,
 }
@@ -96,12 +172,18 @@ impl ApprovedAcmeJwsDigest {
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
     }
+
+    pub fn algorithm(&self) -> AcmeJwsAlgorithm {
+        self.algorithm
+    }
 }
 pub trait AcmeJwsSigner {
+    fn jws_algorithm(&self) -> AcmeJwsAlgorithm;
+
     fn sign_acme_jws(
         &mut self,
         approved: &ApprovedAcmeJwsDigest,
-    ) -> Result<Es256Signature, JoseError>;
+    ) -> Result<AcmeJwsSignature, JoseError>;
 }
 
 pub trait AcmeJwsEnvelopeWriter {
@@ -193,28 +275,37 @@ impl<'a> Writer<'a> {
         }
         self.push(b"\"")
     }
+
+    fn base64url(&mut self, value: &[u8]) -> Result<(), JoseError> {
+        let mut encoded = [0; MAX_RSA_BASE64URL];
+        let encoded =
+            encode_base64url(value, &mut encoded).map_err(|_| JoseError::OutputTooSmall)?;
+        self.push(encoded.as_bytes())
+    }
+}
+
+impl<'a> ProtectedKey<'a> {
+    fn account_jwk(self) -> Option<AccountJwk<'a>> {
+        match self {
+            Self::RsaJwk(key) => Some(key.into()),
+            Self::Kid(_) => None,
+        }
+    }
 }
 
 fn protected_json(
     header_key: ProtectedKey<'_>,
+    algorithm: AcmeJwsAlgorithm,
     nonce: &ReplayNonce,
     url: &AcmeUrl,
     out: &mut [u8],
 ) -> Result<usize, JoseError> {
     let mut w = Writer::new(out);
-    w.push(b"{\"alg\":\"ES256\",")?;
+    w.push(b"{\"alg\":\"")?;
+    w.push(algorithm.name())?;
+    w.push(b"\",")?;
     match header_key {
-        ProtectedKey::Jwk(jwk) => {
-            let mut x = [0u8; 43];
-            let mut y = [0u8; 43];
-            let x = encode_base64url(&jwk.x, &mut x).map_err(|_| JoseError::OutputTooSmall)?;
-            let y = encode_base64url(&jwk.y, &mut y).map_err(|_| JoseError::OutputTooSmall)?;
-            w.push(b"\"jwk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"")?;
-            w.push(x.as_bytes())?;
-            w.push(b"\",\"y\":\"")?;
-            w.push(y.as_bytes())?;
-            w.push(b"\"},")?
-        }
+        ProtectedKey::RsaJwk(jwk) => write_jwk_member(&mut w, jwk.into())?,
         ProtectedKey::Kid(kid) => {
             w.push(b"\"kid\":")?;
             w.json_string(kid.as_str())?;
@@ -227,6 +318,12 @@ fn protected_json(
     w.json_string(url.as_str())?;
     w.push(b"}")?;
     Ok(w.len)
+}
+
+fn write_jwk_member(writer: &mut Writer<'_>, key: AccountJwk<'_>) -> Result<(), JoseError> {
+    writer.push(b"\"jwk\":")?;
+    key.write_json(writer)?;
+    writer.push(b",")
 }
 
 pub fn write_flattened_jws<'a>(
@@ -242,42 +339,31 @@ pub fn write_flattened_jws<'a>(
     if payload.len() > MAX_JWS_PAYLOAD {
         return Err(JoseError::PayloadTooLarge);
     }
+    let algorithm = signer.jws_algorithm();
+    let public_key = key.account_jwk();
+    if public_key.is_some_and(|key| key.algorithm() != algorithm) {
+        return Err(JoseError::InvalidPublicKey);
+    }
     let mut protected = [0u8; MAX_PROTECTED_JSON];
-    let protected_len = protected_json(key, nonce, url, &mut protected)?;
-    let mut protected64 = [0u8; MAX_PROTECTED_JSON * 2];
-    let protected64 = encode_base64url(&protected[..protected_len], &mut protected64)
-        .map_err(|_| JoseError::OutputTooSmall)?;
+    let protected_len = protected_json(key, algorithm, nonce, url, &mut protected)?;
     let mut payload64 = [0u8; MAX_JWS_PAYLOAD * 2];
     let payload64 =
         encode_base64url(payload, &mut payload64).map_err(|_| JoseError::OutputTooSmall)?;
-    let mut digest = Sha256::new();
-    digest.update(protected64.as_bytes());
-    digest.update(b".");
-    digest.update(payload64.as_bytes());
-    let approved = ApprovedAcmeJwsDigest {
-        digest: digest.finalize(),
+    sign_envelope(
+        &protected[..protected_len],
+        payload64,
+        algorithm,
+        public_key.map(AccountJwk::signature_len),
         directory_generation,
         account_generation,
-    };
-    let signature = signer.sign_acme_jws(&approved)?;
-    let mut signature64 = [0u8; 86];
-    let signature64 = encode_base64url(signature.as_bytes(), &mut signature64)
-        .map_err(|_| JoseError::OutputTooSmall)?;
-    let mut w = Writer::new(output);
-    w.push(b"{\"protected\":\"")?;
-    w.push(protected64.as_bytes())?;
-    w.push(b"\",\"payload\":\"")?;
-    w.push(payload64.as_bytes())?;
-    w.push(b"\",\"signature\":\"")?;
-    w.push(signature64.as_bytes())?;
-    w.push(b"\"}")?;
-    let len = w.len;
-    Ok(&output[..len])
+        signer,
+        output,
+    )
 }
 
-pub fn write_key_change_inner_jws<'a>(
-    new_key: &P256Jwk,
-    old_key: &P256Jwk,
+pub fn write_key_change_inner_jws<'a, 'new, 'old>(
+    new_key: impl Into<AccountJwk<'new>>,
+    old_key: impl Into<AccountJwk<'old>>,
     account_url: &AcmeUrl,
     key_change_url: &AcmeUrl,
     directory_generation: u64,
@@ -285,72 +371,92 @@ pub fn write_key_change_inner_jws<'a>(
     new_key_signer: &mut impl AcmeJwsSigner,
     output: &'a mut [u8],
 ) -> Result<&'a [u8], JoseError> {
-    let mut new_x = [0u8; 43];
-    let mut new_y = [0u8; 43];
-    let new_x = encode_base64url(&new_key.x, &mut new_x).map_err(|_| JoseError::OutputTooSmall)?;
-    let new_y = encode_base64url(&new_key.y, &mut new_y).map_err(|_| JoseError::OutputTooSmall)?;
+    let new_key = new_key.into();
+    let old_key = old_key.into();
+    let algorithm = new_key.algorithm();
+    if new_key_signer.jws_algorithm() != algorithm {
+        return Err(JoseError::InvalidPublicKey);
+    }
     let mut protected = [0u8; MAX_PROTECTED_JSON];
     let mut protected_writer = Writer::new(&mut protected);
-    protected_writer
-        .push(b"{\"alg\":\"ES256\",\"jwk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"")?;
-    protected_writer.push(new_x.as_bytes())?;
-    protected_writer.push(b"\",\"y\":\"")?;
-    protected_writer.push(new_y.as_bytes())?;
-    protected_writer.push(b"\"},\"url\":")?;
+    protected_writer.push(b"{\"alg\":\"")?;
+    protected_writer.push(algorithm.name())?;
+    protected_writer.push(b"\",")?;
+    write_jwk_member(&mut protected_writer, new_key)?;
+    protected_writer.push(b"\"url\":")?;
     protected_writer.json_string(key_change_url.as_str())?;
     protected_writer.push(b"}")?;
     let protected_len = protected_writer.len;
 
-    let mut old_x = [0u8; 43];
-    let mut old_y = [0u8; 43];
-    let old_x = encode_base64url(&old_key.x, &mut old_x).map_err(|_| JoseError::OutputTooSmall)?;
-    let old_y = encode_base64url(&old_key.y, &mut old_y).map_err(|_| JoseError::OutputTooSmall)?;
     let mut payload = [0u8; MAX_PROTECTED_JSON];
     let mut payload_writer = Writer::new(&mut payload);
     payload_writer.push(b"{\"account\":")?;
     payload_writer.json_string(account_url.as_str())?;
-    payload_writer.push(b",\"oldKey\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"")?;
-    payload_writer.push(old_x.as_bytes())?;
-    payload_writer.push(b"\",\"y\":\"")?;
-    payload_writer.push(old_y.as_bytes())?;
-    payload_writer.push(b"\"}}")?;
+    payload_writer.push(b",\"oldKey\":")?;
+    old_key.write_json(&mut payload_writer)?;
+    payload_writer.push(b"}")?;
     let payload_len = payload_writer.len;
 
-    let mut protected64 = [0u8; MAX_PROTECTED_JSON * 2];
-    let protected64 = encode_base64url(&protected[..protected_len], &mut protected64)
-        .map_err(|_| JoseError::OutputTooSmall)?;
     let mut payload64 = [0u8; MAX_PROTECTED_JSON * 2];
     let payload64 = encode_base64url(&payload[..payload_len], &mut payload64)
         .map_err(|_| JoseError::OutputTooSmall)?;
+    sign_envelope(
+        &protected[..protected_len],
+        payload64,
+        algorithm,
+        Some(new_key.signature_len()),
+        directory_generation,
+        account_generation,
+        new_key_signer,
+        output,
+    )
+}
+
+fn sign_envelope<'a>(
+    protected: &[u8],
+    payload64: &str,
+    algorithm: AcmeJwsAlgorithm,
+    signature_len: Option<usize>,
+    directory_generation: u64,
+    account_generation: u64,
+    signer: &mut impl AcmeJwsSigner,
+    output: &'a mut [u8],
+) -> Result<&'a [u8], JoseError> {
+    let mut protected64 = [0u8; MAX_PROTECTED_JSON * 2];
+    let protected64 =
+        encode_base64url(protected, &mut protected64).map_err(|_| JoseError::OutputTooSmall)?;
     let mut digest = Sha256::new();
     digest.update(protected64.as_bytes());
     digest.update(b".");
     digest.update(payload64.as_bytes());
     let approved = ApprovedAcmeJwsDigest {
         digest: digest.finalize(),
+        algorithm,
         directory_generation,
         account_generation,
     };
-    let signature = new_key_signer.sign_acme_jws(&approved)?;
-    let mut signature64 = [0u8; 86];
-    let signature64 = encode_base64url(signature.as_bytes(), &mut signature64)
-        .map_err(|_| JoseError::OutputTooSmall)?;
+    let signature = signer.sign_acme_jws(&approved)?;
+    if signature.algorithm != algorithm
+        || signature_len.is_some_and(|len| len != signature.as_bytes().len())
+    {
+        return Err(JoseError::InvalidSignature);
+    }
     let mut writer = Writer::new(output);
     writer.push(b"{\"protected\":\"")?;
     writer.push(protected64.as_bytes())?;
     writer.push(b"\",\"payload\":\"")?;
     writer.push(payload64.as_bytes())?;
     writer.push(b"\",\"signature\":\"")?;
-    writer.push(signature64.as_bytes())?;
+    writer.base64url(signature.as_bytes())?;
     writer.push(b"\"}")?;
     let length = writer.len;
     Ok(&output[..length])
 }
 
-pub fn write_external_account_binding<'a>(
+pub fn write_external_account_binding<'a, 'key>(
     key_identifier: &str,
     new_account_url: &AcmeUrl,
-    account_key: &P256Jwk,
+    account_key: impl Into<AccountJwk<'key>>,
     directory_generation: u64,
     mac_provider: &mut impl ExternalAccountMac,
     output: &'a mut [u8],
@@ -370,19 +476,11 @@ pub fn write_external_account_binding<'a>(
     let protected64 = encode_base64url(&protected[..protected_len], &mut protected64)
         .map_err(|_| JoseError::OutputTooSmall)?;
 
-    let mut x = [0u8; 43];
-    let mut y = [0u8; 43];
-    let x = encode_base64url(&account_key.x, &mut x).map_err(|_| JoseError::OutputTooSmall)?;
-    let y = encode_base64url(&account_key.y, &mut y).map_err(|_| JoseError::OutputTooSmall)?;
-    let mut payload = [0u8; 192];
+    let mut payload = [0u8; MAX_JWK_JSON];
     let mut payload_writer = Writer::new(&mut payload);
-    payload_writer.push(b"{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"")?;
-    payload_writer.push(x.as_bytes())?;
-    payload_writer.push(b"\",\"y\":\"")?;
-    payload_writer.push(y.as_bytes())?;
-    payload_writer.push(b"\"}")?;
+    account_key.into().write_json(&mut payload_writer)?;
     let payload_len = payload_writer.len;
-    let mut payload64 = [0u8; 256];
+    let mut payload64 = [0u8; (MAX_JWK_JSON * 4).div_ceil(3)];
     let payload64 = encode_base64url(&payload[..payload_len], &mut payload64)
         .map_err(|_| JoseError::OutputTooSmall)?;
 
@@ -391,7 +489,7 @@ pub fn write_external_account_binding<'a>(
         .checked_add(1)
         .and_then(|value| value.checked_add(payload64.len()))
         .ok_or(JoseError::LengthOverflow)?;
-    let mut signing_input = [0u8; 3600];
+    let mut signing_input = [0u8; 4200];
     if signing_input.len() < signing_length {
         return Err(JoseError::OutputTooSmall);
     }
@@ -425,12 +523,16 @@ mod tests {
         seen: Option<[u8; 32]>,
     }
     impl AcmeJwsSigner for Signer {
+        fn jws_algorithm(&self) -> crate::AcmeJwsAlgorithm {
+            crate::AcmeJwsAlgorithm::Rs256
+        }
+
         fn sign_acme_jws(
             &mut self,
             a: &ApprovedAcmeJwsDigest,
-        ) -> Result<Es256Signature, JoseError> {
+        ) -> Result<crate::AcmeJwsSignature, JoseError> {
             self.seen = Some(*a.digest());
-            Es256Signature::from_raw([1u8; 64])
+            crate::AcmeJwsSignature::from_rs256(&[1; 384])
         }
     }
     struct Eab([u8; 32]);
@@ -448,47 +550,23 @@ mod tests {
         }
     }
     #[test]
-    fn thumbprint_matches_independent_ec_fixture() {
-        let jwk = P256Jwk::from_coordinates(
-            [
-                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-                0xd8, 0x98, 0xc2, 0x96,
-            ],
-            [
-                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
-                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
-                0x37, 0xbf, 0x51, 0xf5,
-            ],
-        )
-        .unwrap();
+    fn thumbprint_matches_independent_rsa_fixture() {
+        let jwk = crate::test_rsa_jwk(1);
         let mut encoded = [0u8; 43];
         assert_eq!(
             encode_base64url(&jwk.thumbprint().unwrap().0, &mut encoded).unwrap(),
-            "xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M"
+            "I51evtNn1INkg9CFgYR3BV8ZhH7_X2He-N4NnkgzI3M"
         );
     }
     #[test]
     fn writes_jwk_then_kid_forms_without_both() {
-        let jwk = P256Jwk::from_coordinates(
-            [
-                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-                0xd8, 0x98, 0xc2, 0x96,
-            ],
-            [
-                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
-                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
-                0x37, 0xbf, 0x51, 0xf5,
-            ],
-        )
-        .unwrap();
+        let jwk = crate::test_rsa_jwk(1);
         let nonce = ReplayNonce::parse("nonce-1").unwrap();
         let url = AcmeUrl::parse("https://ca.example/acme/new-order", false).unwrap();
         let mut signer = Signer { seen: None };
         let mut out = [0u8; 4096];
         let jws = write_flattened_jws(
-            ProtectedKey::Jwk(&jwk),
+            crate::ProtectedKey::RsaJwk(&jwk),
             &nonce,
             &url,
             b"{}",
@@ -557,38 +635,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_out_of_range_es256_scalars() {
-        assert!(matches!(
-            Es256Signature::from_raw([0; 64]),
-            Err(JoseError::InvalidSignature)
-        ));
-        let mut at_order = [1u8; 64];
-        at_order[..32].copy_from_slice(&[
-            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2,
-            0xfc, 0x63, 0x25, 0x51,
-        ]);
-        assert!(matches!(
-            Es256Signature::from_raw(at_order),
-            Err(JoseError::InvalidSignature)
-        ));
+    fn rejects_malformed_rs256_lengths() {
+        for length in [0, 64, 255, 385, 511] {
+            assert!(matches!(
+                AcmeJwsSignature::from_rs256(&[1; MAX_RSA_SIGNATURE_BYTES][..length]),
+                Err(JoseError::InvalidSignature)
+            ));
+        }
     }
 
     #[test]
     fn external_account_binding_uses_non_exporting_hs256_provider() {
-        let jwk = P256Jwk::from_coordinates(
-            [
-                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-                0xd8, 0x98, 0xc2, 0x96,
-            ],
-            [
-                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
-                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
-                0x37, 0xbf, 0x51, 0xf5,
-            ],
-        )
-        .unwrap();
+        let jwk = crate::test_rsa_jwk(1);
         let url = AcmeUrl::parse("https://ca.example/new-account", false).unwrap();
         let mut output = [0u8; 4096];
         let eab = write_external_account_binding(

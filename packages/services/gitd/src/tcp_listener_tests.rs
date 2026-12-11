@@ -72,31 +72,6 @@ fn slow_listener_queue_expires_and_all_permits_return() {
     drop((first, second, third, fourth));
 }
 
-struct OracleSigner(mrml_crypto::P256SecretKey);
-impl mrml_tls::TlsServerSigningKey for OracleSigner {
-    fn signature_scheme(&self) -> u16 {
-        0x0403
-    }
-    fn sign_certificate_verify_transcript(
-        &self,
-        transcript: &[u8; 32],
-        output: &mut [u8; mrml_tls::MAX_TLS13_SIGNATURE_BYTES],
-    ) -> Result<usize, mrml_tls::TlsError> {
-        let mut digest = mrml_crypto::Sha256::new();
-        digest.update(&[0x20; 64]);
-        digest.update(b"TLS 1.3, server CertificateVerify\0");
-        digest.update(transcript);
-        let mut raw = self
-            .0
-            .sign_digest_raw(&digest.finalize())
-            .map_err(|_| mrml_tls::TlsError::AuthenticationFailed)?;
-        let result = mrml_crypto::encode_der_signature(&raw, output)
-            .map(|bytes| bytes.len())
-            .map_err(|_| mrml_tls::TlsError::AuthenticationFailed);
-        mrml_crypto::erase_secret_bytes(&mut raw);
-        result
-    }
-}
 const H2_CLIENT: &str = r#"
 import os,socket,ssl,sys
 import h2.connection,h2.events
@@ -123,45 +98,21 @@ for i in range(count):
 fn real_listener_two_ipv4_sources_repeated_invalid_credentials() {
     let fd_before = std::fs::read_dir("/proc/self/fd").unwrap().count();
     {
-        let leaf = mrml_certificate::PemCertificateChain::parse(
-            &std::fs::read(std::env::var_os("MRML_HTTP2_HOSTILE_CERT").unwrap()).unwrap(),
-        )
-        .unwrap();
-        let issuer = mrml_certificate::PemCertificateChain::parse(
+        let mut chain =
+            std::fs::read(std::env::var_os("MRML_HTTP2_HOSTILE_CERT").unwrap()).unwrap();
+        chain.push(b'\n');
+        chain.extend_from_slice(
             &std::fs::read(std::env::var_os("MRML_HTTP2_HOSTILE_ISSUER").unwrap()).unwrap(),
-        )
-        .unwrap();
-        let mut key = Command::new("openssl")
-            .args(["ec", "-in"])
-            .arg(std::env::var_os("MRML_HTTP2_HOSTILE_KEY").unwrap())
-            .args(["-outform", "DER"])
-            .output()
-            .unwrap();
-        assert!(key.status.success());
-        let marker = [2, 1, 1, 4, 32];
-        let offset = key
-            .stdout
-            .windows(5)
-            .position(|bytes| bytes == marker)
-            .unwrap()
-            + 5;
-        let signer = OracleSigner(
-            mrml_crypto::P256SecretKey::from_bytes(
-                key.stdout[offset..offset + 32].try_into().unwrap(),
-            )
-            .unwrap(),
         );
-        mrml_crypto::erase_secret_bytes(&mut key.stdout);
-        let config = mrml_tls::TlsServerConfig::from_der_chain(&[
-            leaf.certificate(0).unwrap(),
-            issuer.certificate(0).unwrap(),
-        ])
-        .unwrap()
-        .require_server_name("localhost")
-        .unwrap()
-        .with_signing_key(signer)
-        .with_protocols(&["h2"])
-        .unwrap();
+        let mut key = std::fs::read(std::env::var_os("MRML_HTTP2_HOSTILE_KEY").unwrap()).unwrap();
+        let config = mrml_tls::TlsServerConfig::from_pem(&chain, &key);
+        mrml_crypto::erase_secret_bytes(&mut key);
+        let config = config
+            .unwrap()
+            .require_server_name("localhost")
+            .unwrap()
+            .with_protocols(&["h2"])
+            .unwrap();
         let tls = Arc::new(GitdTlsConfigStore::new(1, [1; 32], (0, u64::MAX), config).unwrap());
         let listener = mrml_runtime::TcpListener::bind([127, 0, 0, 1], 0).unwrap();
         let port = listener.local_port().unwrap();

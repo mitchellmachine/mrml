@@ -1,4 +1,4 @@
-use crate::{AcmeDirectory, AcmeUrl, JwkThumbprint, P256Jwk};
+use crate::{AccountJwk, AcmeDirectory, AcmeUrl, JwkThumbprint};
 use mrml_crypto::Sha256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,13 +116,13 @@ pub struct AccountLifecycle {
 
 impl AccountLifecycle {
     #[allow(clippy::too_many_arguments)]
-    pub fn restore_active(
+    pub fn restore_active<'key>(
         directory: &AcmeDirectory,
         ca_class: CaClass,
         account_generation: u64,
         policy_generation: u64,
         account_url: AcmeUrl,
-        key: &P256Jwk,
+        key: impl Into<AccountJwk<'key>>,
         contact_digest: [u8; 32],
     ) -> Result<Self, AccountError> {
         if account_generation == 0 || policy_generation == 0 {
@@ -137,7 +137,10 @@ impl AccountLifecycle {
             directory_generation: directory.generation,
             policy_generation,
             account_url: Some(account_url),
-            key: key.thumbprint().map_err(|_| AccountError::InvalidState)?,
+            key: key
+                .into()
+                .thumbprint()
+                .map_err(|_| AccountError::InvalidState)?,
             contact_digest,
             active: true,
             operation: AccountOperation::None,
@@ -146,10 +149,10 @@ impl AccountLifecycle {
         })
     }
 
-    pub fn prepare_create(
+    pub fn prepare_create<'key>(
         directory: &AcmeDirectory,
         policy: AccountPolicy,
-        key: &P256Jwk,
+        key: impl Into<AccountJwk<'key>>,
         terms: Option<&OwnerTermsApproval>,
         external_account_binding_present: bool,
     ) -> Result<(Self, PreparedAccountAction), AccountError> {
@@ -162,7 +165,10 @@ impl AccountLifecycle {
         if directory.external_account_required && !external_account_binding_present {
             return Err(AccountError::ExternalAccountBindingRequired);
         }
-        let key = key.thumbprint().map_err(|_| AccountError::InvalidState)?;
+        let key = key
+            .into()
+            .thumbprint()
+            .map_err(|_| AccountError::InvalidState)?;
         let prepared = PreparedAccountAction {
             account_generation: 1,
             directory_generation: directory.generation,
@@ -234,9 +240,9 @@ impl AccountLifecycle {
         Ok(prepared)
     }
 
-    pub fn prepare_rollover(
+    pub fn prepare_rollover<'key>(
         &mut self,
-        new_key: &P256Jwk,
+        new_key: impl Into<AccountJwk<'key>>,
         policy_generation: u64,
     ) -> Result<PreparedAccountAction, AccountError> {
         self.require_idle_active()?;
@@ -244,6 +250,7 @@ impl AccountLifecycle {
             return Err(AccountError::StaleGeneration);
         }
         let new_key = new_key
+            .into()
             .thumbprint()
             .map_err(|_| AccountError::InvalidState)?;
         if new_key == self.key {
@@ -520,35 +527,9 @@ impl AccountLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn key(last: u8) -> P256Jwk {
-        let (x, y) = if last == 1 {
-            (
-                [
-                    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63,
-                    0xa4, 0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1,
-                    0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
-                ],
-                [
-                    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c,
-                    0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6,
-                    0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
-                ],
-            )
-        } else {
-            (
-                [
-                    0x7c, 0xf2, 0x7b, 0x18, 0x8d, 0x03, 0x4f, 0x7e, 0x8a, 0x52, 0x38, 0x03, 0x04,
-                    0xb5, 0x1a, 0xc3, 0xc0, 0x89, 0x69, 0xe2, 0x77, 0xf2, 0x1b, 0x35, 0xa6, 0x0b,
-                    0x48, 0xfc, 0x47, 0x66, 0x99, 0x78,
-                ],
-                [
-                    0x07, 0x77, 0x55, 0x10, 0xdb, 0x8e, 0xd0, 0x40, 0x29, 0x3d, 0x9a, 0xc6, 0x9f,
-                    0x74, 0x30, 0xdb, 0xba, 0x7d, 0xad, 0xe6, 0x3c, 0xe9, 0x82, 0x29, 0x9e, 0x04,
-                    0xb7, 0x9d, 0x22, 0x78, 0x73, 0xd1,
-                ],
-            )
-        };
-        P256Jwk::from_coordinates(x, y).unwrap()
+    use crate::RsaJwk;
+    fn key(last: u8) -> RsaJwk {
+        crate::test_rsa_jwk(last)
     }
     fn directory() -> AcmeDirectory {
         AcmeDirectory::parse(r#"{"newNonce":"https://ca.example/n","newAccount":"https://ca.example/a","newOrder":"https://ca.example/o","revokeCert":"https://ca.example/r","keyChange":"https://ca.example/k"}"#,&AcmeUrl::parse("https://ca.example/d",false).unwrap(),4).unwrap()
@@ -621,12 +602,10 @@ mod tests {
         )
         .unwrap();
         assert!(restored == approval);
-        assert!(OwnerTermsApproval::from_content_digest(
-            4,
-            &d.terms_of_service.unwrap(),
-            [0; 32],
-        )
-        .is_err());
+        assert!(
+            OwnerTermsApproval::from_content_digest(4, &d.terms_of_service.unwrap(), [0; 32],)
+                .is_err()
+        );
         assert!(matches!(
             AccountLifecycle::prepare_create(&d, policy, &key(1), Some(&approval), false),
             Err(AccountError::ExternalAccountBindingRequired)

@@ -87,8 +87,16 @@ fn client_hello(
         extension(&mut extensions, 57, parameters)?;
     }
     extension(&mut extensions, 43, &[2, 3, 4])?;
-    extension(&mut extensions, 13, &[0, 8, 4, 3, 5, 3, 8, 4, 4, 1])?;
-    extension(&mut extensions, 50, &[0, 8, 4, 3, 5, 3, 8, 4, 4, 1])?;
+    #[cfg(feature = "rsa_only")]
+    {
+        extension(&mut extensions, 13, &[0, 2, 8, 4])?;
+        extension(&mut extensions, 50, &[0, 2, 4, 1])?;
+    }
+    #[cfg(not(feature = "rsa_only"))]
+    {
+        extension(&mut extensions, 13, &[0, 4, 5, 3, 8, 4])?;
+        extension(&mut extensions, 50, &[0, 4, 5, 3, 4, 1])?;
+    }
     if hybrid_enabled {
         extension(&mut extensions, 10, &[0, 4, 0x11, 0xec, 0, 0x1d])?;
     } else {
@@ -456,7 +464,7 @@ fn verify_certificate_message(
         .try_extend_from_slice(transcript_hash)
         .map_err(|_| TlsError::AllocationFailed)?;
     match scheme {
-        0x0403 => leaf.verify_tls_ecdsa(&signed, signature),
+        #[cfg(not(feature = "rsa_only"))]
         0x0503 => leaf.verify_tls_ecdsa_p384(&signed, signature),
         0x0804 => leaf.verify_tls_pss(&signed, signature),
         _ => return Err(TlsError::Handshake),

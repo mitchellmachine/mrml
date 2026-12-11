@@ -1,8 +1,9 @@
+use crate::jose::MAX_JWK_JSON;
 use crate::{
-    AcmeContentType, AcmeHttpMethod, AcmeTransport, AcmeTransportRequest, AcmeTransportResponse,
-    P256Jwk, decode_base64url, encode_base64url,
+    AccountJwk, AcmeContentType, AcmeHttpMethod, AcmeTransport, AcmeTransportRequest,
+    AcmeTransportResponse, MAX_RSA_SIGNATURE_BYTES, RsaJwk, decode_base64url,
 };
-use mrml_crypto::{Sha256, ecdsa_p256_digest_verify_raw};
+use mrml_crypto::{Sha256, rsa_pkcs1_sha256_verify_digest};
 pub const LOCAL_DIRECTORY_URL: &str = "https://local-ca.invalid/acme/directory";
 pub const LOCAL_NEW_NONCE_URL: &str = "https://local-ca.invalid/acme/new-nonce";
 pub const LOCAL_NEW_ACCOUNT_URL: &str = "https://local-ca.invalid/acme/new-account";
@@ -17,8 +18,9 @@ pub const LOCAL_ALTERNATE_CERTIFICATE_URL: &str =
     "https://local-ca.invalid/acme/certificate/1/alternate";
 pub const LOCAL_REVOKE_URL: &str = "https://local-ca.invalid/acme/revoke-cert";
 pub const LOCAL_RENEWAL_INFO_URL: &str = "https://local-ca.invalid/acme/renewal-info";
+// The authority key identifier and DER serial of the local Certd RSA fixture.
 pub const LOCAL_RENEWAL_INFO_CERTIFICATE_URL: &str =
-    "https://local-ca.invalid/acme/renewal-info/khDjV8EtmLIeVjvn6VPf3cfDARU.Ag";
+    "https://local-ca.invalid/acme/renewal-info/yVXQIsBIBu4NWgOI0_PlFplgPLQ.ANU";
 pub const LOCAL_KEY_CHANGE_URL: &str = "https://local-ca.invalid/acme/key-change";
 const DIRECTORY: &str = r#"{"newNonce":"https://local-ca.invalid/acme/new-nonce","newAccount":"https://local-ca.invalid/acme/new-account","newOrder":"https://local-ca.invalid/acme/new-order","revokeCert":"https://local-ca.invalid/acme/revoke-cert","keyChange":"https://local-ca.invalid/acme/key-change","renewalInfo":"https://local-ca.invalid/acme/renewal-info","meta":{"termsOfService":"https://local-ca.invalid/terms/v1","website":"https://local-ca.invalid/","caaIdentities":["local-ca.invalid"],"profiles":{"classic":"https://local-ca.invalid/profiles/classic"}}}"#;
 const DIRECTORY_EAB: &str = r#"{"newNonce":"https://local-ca.invalid/acme/new-nonce","newAccount":"https://local-ca.invalid/acme/new-account","newOrder":"https://local-ca.invalid/acme/new-order","revokeCert":"https://local-ca.invalid/acme/revoke-cert","keyChange":"https://local-ca.invalid/acme/key-change","renewalInfo":"https://local-ca.invalid/acme/renewal-info","meta":{"termsOfService":"https://local-ca.invalid/terms/v1","externalAccountRequired":true,"website":"https://local-ca.invalid/","caaIdentities":["local-ca.invalid"],"profiles":{"classic":"https://local-ca.invalid/profiles/classic"}}}"#;
@@ -28,7 +30,7 @@ const ACCOUNT: &str =
     r#"{"status":"valid","contact":[],"orders":"https://local-ca.invalid/acme/orders/1"}"#;
 const ACCOUNT_DEACTIVATED: &str =
     r#"{"status":"deactivated","contact":[],"orders":"https://local-ca.invalid/acme/orders/1"}"#;
-const RENEWAL_INFO: &str = r#"{"suggestedWindow":{"start":"2026-10-01T00:00:00Z","end":"2026-10-15T00:00:00Z"},"explanationURL":"https://local-ca.invalid/renewal-policy"}"#;
+const RENEWAL_INFO: &str = r#"{"suggestedWindow":{"start":"2027-10-01T00:00:00Z","end":"2027-10-15T00:00:00Z"},"explanationURL":"https://local-ca.invalid/renewal-policy"}"#;
 const ORDER_PENDING: &str = r#"{"status":"pending","identifiers":[{"type":"dns","value":"git.example"}],"authorizations":["https://local-ca.invalid/acme/authz/1"],"finalize":"https://local-ca.invalid/acme/order/1/finalize","profile":"classic"}"#;
 const ORDER_READY: &str = r#"{"status":"ready","identifiers":[{"type":"dns","value":"git.example"}],"authorizations":["https://local-ca.invalid/acme/authz/1"],"finalize":"https://local-ca.invalid/acme/order/1/finalize","profile":"classic"}"#;
 const ORDER_VALID: &str = r#"{"status":"valid","identifiers":[{"type":"dns","value":"git.example"}],"authorizations":["https://local-ca.invalid/acme/authz/1"],"finalize":"https://local-ca.invalid/acme/order/1/finalize","certificate":"https://local-ca.invalid/acme/certificate/1","profile":"classic"}"#;
@@ -90,6 +92,9 @@ pub enum LocalAuthorityFault {
     None,
     BadNonceOnce,
     DropResponseOnce,
+    DropKeyChangeBeforeCommitOnce,
+    DropKeyChangeAfterCommitOnce,
+    DifferentExistingAccountLocationOnce,
     DelayOrderOnce,
     RateLimitAriOnce,
     RateLimitOrderOnce,
@@ -113,21 +118,38 @@ pub enum LocalAuthorityError {
     InjectedDrop,
 }
 pub trait LocalJwsVerifier {
-    fn verify(&mut self, key: &P256Jwk, digest: &[u8; 32], signature: &[u8; 64]) -> bool;
+    fn verify(&mut self, key: &RsaJwk, digest: &[u8; 32], signature: &[u8]) -> bool;
     fn verify_eab(&mut self, _: &str, _: &[u8; 32], _: &[u8; 32]) -> bool {
         false
     }
 }
-pub struct FirstPartyP256JwsVerifier;
-impl LocalJwsVerifier for FirstPartyP256JwsVerifier {
-    fn verify(&mut self, key: &P256Jwk, digest: &[u8; 32], signature: &[u8; 64]) -> bool {
-        let public = key.sec1_uncompressed();
-        ecdsa_p256_digest_verify_raw(&public, digest, signature).is_ok()
+pub struct FirstPartyRsaJwsVerifier;
+impl LocalJwsVerifier for FirstPartyRsaJwsVerifier {
+    fn verify(&mut self, key: &RsaJwk, digest: &[u8; 32], signature: &[u8]) -> bool {
+        let (exponent, start) = key.exponent();
+        rsa_pkcs1_sha256_verify_digest(key.modulus(), &exponent[start..], digest, signature)
+            .is_ok()
     }
 }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct LocalAccountKey(RsaJwk);
+
+impl From<RsaJwk> for LocalAccountKey {
+    fn from(key: RsaJwk) -> Self {
+        Self(key)
+    }
+}
+
+impl LocalAccountKey {
+    fn jwk(&self) -> AccountJwk<'_> {
+        (&self.0).into()
+    }
+}
+
 pub struct DeterministicAcmeAuthority<V> {
     verifier: V,
-    key: P256Jwk,
+    key: LocalAccountKey,
     state: LocalAuthorityState,
     nonce: usize,
     nonce_live: bool,
@@ -141,10 +163,10 @@ pub struct DeterministicAcmeAuthority<V> {
     identifier: LocalAuthorityIdentifier,
 }
 impl<V> DeterministicAcmeAuthority<V> {
-    pub const fn new(verifier: V, key: P256Jwk) -> Self {
+    pub fn new(verifier: V, key: impl Into<LocalAccountKey>) -> Self {
         Self {
             verifier,
-            key,
+            key: key.into(),
             state: LocalAuthorityState::Empty,
             nonce: 0,
             nonce_live: false,
@@ -161,7 +183,7 @@ impl<V> DeterministicAcmeAuthority<V> {
     pub const fn state(&self) -> LocalAuthorityState {
         self.state
     }
-    pub const fn account_key(&self) -> P256Jwk {
+    pub const fn account_key(&self) -> LocalAccountKey {
         self.key
     }
     pub fn inject(&mut self, fault: LocalAuthorityFault) {
@@ -279,7 +301,7 @@ impl<V: LocalJwsVerifier> AcmeTransport for DeterministicAcmeAuthority<V> {
             return Err(LocalAuthorityError::InjectedDrop);
         }
         let mut payload_buffer = [0u8; 8192];
-        let payload_len = validate_jws(
+        let (payload_len, signed_by_account_key) = validate_jws(
             &mut self.verifier,
             &self.key,
             url,
@@ -312,15 +334,33 @@ impl<V: LocalJwsVerifier> AcmeTransport for DeterministicAcmeAuthority<V> {
         };
         match url {
             LOCAL_NEW_ACCOUNT_URL => {
-                if self.state == LocalAuthorityState::AccountValid
-                    && contains(payload, r#""onlyReturnExisting":true"#)
-                {
+                if contains(payload, r#""onlyReturnExisting":true"#) {
+                    if self.state != LocalAuthorityState::AccountValid || !signed_by_account_key {
+                        return reply(
+                            out,
+                            400,
+                            effective,
+                            next,
+                            None,
+                            Some("application/problem+json"),
+                            r#"{"type":"urn:ietf:params:acme:error:accountDoesNotExist","status":400}"#,
+                        );
+                    }
+                    let location = if self.fault
+                        == LocalAuthorityFault::DifferentExistingAccountLocationOnce
+                        && !self.fault_used
+                    {
+                        self.fault_used = true;
+                        "https://local-ca.invalid/acme/acct/different"
+                    } else {
+                        LOCAL_ACCOUNT_URL
+                    };
                     return reply(
                         out,
                         200,
                         effective,
                         next,
-                        Some(LOCAL_ACCOUNT_URL),
+                        Some(location),
                         Some("application/json"),
                         ACCOUNT,
                     );
@@ -376,7 +416,19 @@ impl<V: LocalJwsVerifier> AcmeTransport for DeterministicAcmeAuthority<V> {
                     return Err(LocalAuthorityError::InvalidState);
                 }
                 let new_key = validate_key_change(&mut self.verifier, &self.key, payload)?;
+                if self.fault == LocalAuthorityFault::DropKeyChangeBeforeCommitOnce
+                    && !self.fault_used
+                {
+                    self.fault_used = true;
+                    return Err(LocalAuthorityError::InjectedDrop);
+                }
                 self.key = new_key;
+                if self.fault == LocalAuthorityFault::DropKeyChangeAfterCommitOnce
+                    && !self.fault_used
+                {
+                    self.fault_used = true;
+                    return Err(LocalAuthorityError::InjectedDrop);
+                }
                 reply(
                     out,
                     200,
@@ -599,68 +651,91 @@ impl<V: LocalJwsVerifier> AcmeTransport for DeterministicAcmeAuthority<V> {
     }
 }
 fn validate_jws(
-    v: &mut impl LocalJwsVerifier,
-    key: &P256Jwk,
+    verifier: &mut impl LocalJwsVerifier,
+    key: &LocalAccountKey,
     url: &str,
     body: &[u8],
     nonce: &str,
     live: bool,
     payload: &mut [u8; 8192],
-) -> Result<usize, LocalAuthorityError> {
+) -> Result<(usize, bool), LocalAuthorityError> {
     if !live {
         return Err(LocalAuthorityError::InvalidNonce);
     }
     let text = core::str::from_utf8(body).map_err(|_| LocalAuthorityError::MalformedJws)?;
     let (protected64, payload64, signature64) = jws_fields(text)?;
-    let mut protected = [0u8; 2048];
+    let mut protected = [0u8; 3072];
     let protected = decode_base64url(protected64, &mut protected)
         .map_err(|_| LocalAuthorityError::MalformedJws)?;
     let protected =
         core::str::from_utf8(protected).map_err(|_| LocalAuthorityError::MalformedJws)?;
     let jwk_form = url == LOCAL_NEW_ACCOUNT_URL;
-    if !contains(protected, "\"alg\":\"ES256\"")
+    let payload_len = decode_base64url(payload64, payload)
+        .map_err(|_| LocalAuthorityError::MalformedJws)?
+        .len();
+    let offered_key =
+        if jwk_form && contains(&payload[..payload_len], r#""onlyReturnExisting":true"#) {
+            parse_jwk(protected)?
+        } else {
+            *key
+        };
+    if !matches_algorithm(protected, &offered_key)
         || !contains_json_string_field(protected, "nonce", nonce)
         || !contains_json_string_field(protected, "url", url)
-        || (jwk_form && (!contains(protected, "\"jwk\":") || contains(protected, "\"kid\":")))
+        || (jwk_form
+            && (!matches_jwk(protected, "\"jwk\":", &offered_key)?
+                || contains(protected, "\"kid\":")))
         || (!jwk_form
             && (!contains_json_string_field(protected, "kid", LOCAL_ACCOUNT_URL)
                 || contains(protected, "\"jwk\":")))
     {
         return Err(LocalAuthorityError::InvalidProtectedHeader);
     }
-    if jwk_form {
-        let public = key.sec1_uncompressed();
-        let mut x = [0u8; 43];
-        let mut y = [0u8; 43];
-        let x = encode_base64url(&public[1..33], &mut x)
-            .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?;
-        let y = encode_base64url(&public[33..], &mut y)
-            .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?;
-        if !contains_json_string_field(protected, "x", x)
-            || !contains_json_string_field(protected, "y", y)
-            || !contains_json_string_field(protected, "crv", "P-256")
-            || !contains_json_string_field(protected, "kty", "EC")
-        {
-            return Err(LocalAuthorityError::InvalidProtectedHeader);
-        }
-    }
-    let payload_len = decode_base64url(payload64, payload)
-        .map_err(|_| LocalAuthorityError::MalformedJws)?
-        .len();
-    let mut signature = [0u8; 64];
-    let decoded = decode_base64url(signature64, &mut signature)
+    verify_jws_signature(verifier, &offered_key, protected64, payload64, signature64)?;
+    Ok((payload_len, offered_key == *key))
+}
+
+fn matches_algorithm(protected: &str, key: &LocalAccountKey) -> bool {
+    let algorithm = core::str::from_utf8(key.jwk().algorithm().name()).unwrap_or("");
+    contains_json_string_field(protected, "alg", algorithm)
+}
+
+fn matches_jwk(
+    json: &str,
+    marker: &str,
+    key: &LocalAccountKey,
+) -> Result<bool, LocalAuthorityError> {
+    let mut canonical = [0; MAX_JWK_JSON];
+    let canonical = key
+        .jwk()
+        .canonical_json(&mut canonical)
+        .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?;
+    Ok(json
+        .split_once(marker)
+        .is_some_and(|(_, value)| value.as_bytes().starts_with(canonical)))
+}
+
+fn verify_jws_signature(
+    verifier: &mut impl LocalJwsVerifier,
+    key: &LocalAccountKey,
+    protected64: &str,
+    payload64: &str,
+    signature64: &str,
+) -> Result<(), LocalAuthorityError> {
+    let mut signature = [0; MAX_RSA_SIGNATURE_BYTES];
+    let signature = decode_base64url(signature64, &mut signature)
         .map_err(|_| LocalAuthorityError::MalformedJws)?;
-    if decoded.len() != 64 {
+    if signature.len() != key.jwk().signature_len() {
         return Err(LocalAuthorityError::MalformedJws);
     }
-    let mut h = Sha256::new();
-    h.update(protected64.as_bytes());
-    h.update(b".");
-    h.update(payload64.as_bytes());
-    if !v.verify(key, &h.finalize(), &signature) {
+    let mut digest = Sha256::new();
+    digest.update(protected64.as_bytes());
+    digest.update(b".");
+    digest.update(payload64.as_bytes());
+    if !verifier.verify(&key.0, &digest.finalize(), signature) {
         return Err(LocalAuthorityError::InvalidSignature);
     }
-    Ok(payload_len)
+    Ok(())
 }
 fn jws_fields(text: &str) -> Result<(&str, &str, &str), LocalAuthorityError> {
     let rest = text
@@ -695,79 +770,63 @@ fn canonical_endpoint(value: &str) -> Option<&'static str> {
 }
 fn validate_key_change(
     verifier: &mut impl LocalJwsVerifier,
-    old_key: &P256Jwk,
+    old_key: &LocalAccountKey,
     body: &[u8],
-) -> Result<P256Jwk, LocalAuthorityError> {
+) -> Result<LocalAccountKey, LocalAuthorityError> {
     let text = core::str::from_utf8(body).map_err(|_| LocalAuthorityError::MalformedJws)?;
     let (protected64, payload64, signature64) = jws_fields(text)?;
-    let mut protected_buffer = [0u8; 2048];
+    let mut protected_buffer = [0u8; 3072];
     let protected = decode_base64url(protected64, &mut protected_buffer)
         .map_err(|_| LocalAuthorityError::MalformedJws)?;
     let protected =
         core::str::from_utf8(protected).map_err(|_| LocalAuthorityError::MalformedJws)?;
-    if !contains(protected, "\"alg\":\"ES256\"")
+    let new_key = parse_jwk(protected)?;
+    if new_key == *old_key
         || !contains_json_string_field(protected, "url", LOCAL_KEY_CHANGE_URL)
+        || !matches_jwk(protected, "\"jwk\":", &new_key)?
         || contains(protected, "\"kid\":")
+        || contains(protected, "\"nonce\":")
     {
         return Err(LocalAuthorityError::InvalidProtectedHeader);
     }
-    let x = json_string_field(protected, "x")?;
-    let y = json_string_field(protected, "y")?;
-    let mut x_bytes = [0u8; 32];
-    let mut y_bytes = [0u8; 32];
-    if decode_base64url(x, &mut x_bytes)
-        .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?
-        .len()
-        != 32
-        || decode_base64url(y, &mut y_bytes)
-            .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?
-            .len()
-            != 32
-    {
-        return Err(LocalAuthorityError::InvalidProtectedHeader);
-    }
-    let new_key = P256Jwk::from_coordinates(x_bytes, y_bytes)
-        .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?;
-    let mut payload_buffer = [0u8; 2048];
+    let mut payload_buffer = [0u8; 3072];
     let inner_payload = decode_base64url(payload64, &mut payload_buffer)
         .map_err(|_| LocalAuthorityError::MalformedJws)?;
     let inner_payload =
         core::str::from_utf8(inner_payload).map_err(|_| LocalAuthorityError::MalformedJws)?;
-    if !contains_json_string_field(inner_payload, "account", LOCAL_ACCOUNT_URL) {
-        return Err(LocalAuthorityError::InvalidProtectedHeader);
-    }
-    let old_public = old_key.sec1_uncompressed();
-    let mut old_x = [0u8; 43];
-    let mut old_y = [0u8; 43];
-    let old_x = encode_base64url(&old_public[1..33], &mut old_x)
-        .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?;
-    let old_y = encode_base64url(&old_public[33..], &mut old_y)
-        .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?;
-    if !contains_json_string_field(inner_payload, "x", old_x)
-        || !contains_json_string_field(inner_payload, "y", old_y)
+    if !contains_json_string_field(inner_payload, "account", LOCAL_ACCOUNT_URL)
+        || !matches_jwk(inner_payload, "\"oldKey\":", old_key)?
     {
         return Err(LocalAuthorityError::InvalidProtectedHeader);
     }
-    let mut signature = [0u8; 64];
-    if decode_base64url(signature64, &mut signature)
-        .map_err(|_| LocalAuthorityError::MalformedJws)?
-        .len()
-        != signature.len()
-    {
-        return Err(LocalAuthorityError::MalformedJws);
-    }
-    let mut digest = Sha256::new();
-    digest.update(protected64.as_bytes());
-    digest.update(b".");
-    digest.update(payload64.as_bytes());
-    if !verifier.verify(&new_key, &digest.finalize(), &signature) {
-        return Err(LocalAuthorityError::InvalidSignature);
-    }
+    verify_jws_signature(verifier, &new_key, protected64, payload64, signature64)?;
     Ok(new_key)
+}
+
+fn parse_jwk(protected: &str) -> Result<LocalAccountKey, LocalAuthorityError> {
+    if json_string_field(protected, "alg")? != "RS256" {
+        return Err(LocalAuthorityError::InvalidProtectedHeader);
+    }
+    let mut modulus = [0; MAX_RSA_SIGNATURE_BYTES];
+    let mut exponent = [0; 4];
+    let modulus = decode_key_field(protected, "n", &mut modulus)?;
+    let exponent = decode_key_field(protected, "e", &mut exponent)?;
+    RsaJwk::from_components(modulus, exponent)
+        .map(Into::into)
+        .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)
+}
+
+fn decode_key_field<'a>(
+    protected: &str,
+    field: &str,
+    output: &'a mut [u8],
+) -> Result<&'a [u8], LocalAuthorityError> {
+    decode_base64url(json_string_field(protected, field)?, output)
+        .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)
 }
 fn validate_external_account_binding(
     verifier: &mut impl LocalJwsVerifier,
-    account_key: &P256Jwk,
+    account_key: &LocalAccountKey,
     account_payload: &[u8],
 ) -> Result<(), LocalAuthorityError> {
     let text =
@@ -793,18 +852,12 @@ fn validate_external_account_binding(
     let payload = decode_base64url(payload64, &mut payload_buffer)
         .map_err(|_| LocalAuthorityError::MalformedJws)?;
     let payload = core::str::from_utf8(payload).map_err(|_| LocalAuthorityError::MalformedJws)?;
-    let public = account_key.sec1_uncompressed();
-    let mut x = [0u8; 43];
-    let mut y = [0u8; 43];
-    let x = encode_base64url(&public[1..33], &mut x)
+    let mut canonical = [0; MAX_JWK_JSON];
+    let canonical = account_key
+        .jwk()
+        .canonical_json(&mut canonical)
         .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?;
-    let y = encode_base64url(&public[33..], &mut y)
-        .map_err(|_| LocalAuthorityError::InvalidProtectedHeader)?;
-    if !contains_json_string_field(payload, "x", x)
-        || !contains_json_string_field(payload, "y", y)
-        || !contains_json_string_field(payload, "crv", "P-256")
-        || !contains_json_string_field(payload, "kty", "EC")
-    {
+    if payload.as_bytes() != canonical {
         return Err(LocalAuthorityError::InvalidProtectedHeader);
     }
     let mut mac = [0u8; 32];
@@ -941,14 +994,14 @@ fn reply_with_retry<'a>(
 mod tests {
     use super::*;
     use crate::{
-        AcmeExchange, AcmeJwsSigner, ApprovedAcmeJwsDigest, ApprovedEabMac, Es256Signature,
+        AcmeExchange, AcmeJwsSigner, ApprovedAcmeJwsDigest, ApprovedEabMac,
         ExternalAccountMac, ProtectedKey, fetch_directory, post_jws,
         write_external_account_binding, write_key_change_inner_jws, write_new_account_payload,
     };
     struct Verifier;
     impl LocalJwsVerifier for Verifier {
-        fn verify(&mut self, _: &P256Jwk, d: &[u8; 32], s: &[u8; 64]) -> bool {
-            *d != [0; 32] && *s == [1; 64]
+        fn verify(&mut self, _: &RsaJwk, d: &[u8; 32], s: &[u8]) -> bool {
+            *d != [0; 32] && s == [1; 384]
         }
         fn verify_eab(&mut self, kid: &str, digest: &[u8; 32], mac: &[u8; 32]) -> bool {
             kid == LOCAL_EAB_KEY_IDENTIFIER && *digest != [0; 32] && *mac == [2; 32]
@@ -956,11 +1009,15 @@ mod tests {
     }
     struct Signer;
     impl AcmeJwsSigner for Signer {
+        fn jws_algorithm(&self) -> crate::AcmeJwsAlgorithm {
+            crate::AcmeJwsAlgorithm::Rs256
+        }
+
         fn sign_acme_jws(
             &mut self,
             _: &ApprovedAcmeJwsDigest,
-        ) -> Result<Es256Signature, crate::JoseError> {
-            Es256Signature::from_raw([1; 64])
+        ) -> Result<crate::AcmeJwsSignature, crate::JoseError> {
+            crate::AcmeJwsSignature::from_rs256(&[1; 384])
         }
     }
     struct EabMac;
@@ -983,20 +1040,8 @@ mod tests {
             Ok([3; 32])
         }
     }
-    fn key() -> P256Jwk {
-        P256Jwk::from_coordinates(
-            [
-                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
-                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
-                0xd8, 0x98, 0xc2, 0x96,
-            ],
-            [
-                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
-                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
-                0x37, 0xbf, 0x51, 0xf5,
-            ],
-        )
-        .unwrap()
+    fn key() -> RsaJwk {
+        crate::test_rsa_jwk(1)
     }
     fn url(v: &str) -> crate::AcmeUrl {
         crate::AcmeUrl::parse(v, false).unwrap()
@@ -1025,7 +1070,7 @@ mod tests {
             &mut authority,
             &directory.new_nonce,
             &directory.new_account,
-            ProtectedKey::Jwk(&public_key),
+            crate::ProtectedKey::RsaJwk(&public_key),
             b"{}",
             0,
             &mut signer,
@@ -1107,7 +1152,7 @@ mod tests {
             &mut authority,
             &directory.new_nonce,
             &directory.new_account,
-            ProtectedKey::Jwk(&public_key),
+            crate::ProtectedKey::RsaJwk(&public_key),
             b"{}",
             0,
             &mut signer,
@@ -1121,7 +1166,7 @@ mod tests {
             &mut authority,
             &directory.new_nonce,
             &directory.new_account,
-            ProtectedKey::Jwk(&public_key),
+            crate::ProtectedKey::RsaJwk(&public_key),
             br#"{"onlyReturnExisting":true}"#,
             0,
             &mut signer,
@@ -1171,19 +1216,7 @@ mod tests {
         let directory_url = url(LOCAL_DIRECTORY_URL);
         let mut exchange = AcmeExchange::new(3, directory_url);
         let old_key = key();
-        let new_key = P256Jwk::from_coordinates(
-            [
-                0x5e, 0x25, 0xb1, 0x1e, 0xc2, 0x48, 0x51, 0xba, 0xcc, 0x4d, 0x0f, 0x9d, 0x44, 0x46,
-                0x29, 0x1c, 0xdb, 0x88, 0xa0, 0xba, 0x89, 0xb5, 0xde, 0xcc, 0x20, 0x73, 0x10, 0x35,
-                0xfb, 0xa6, 0x0c, 0x35,
-            ],
-            [
-                0xb5, 0xae, 0xa9, 0xee, 0x46, 0xf8, 0x40, 0xd1, 0xa8, 0x26, 0x5d, 0x7d, 0x8e, 0x75,
-                0xe6, 0x0e, 0xde, 0x83, 0x46, 0x3e, 0x9b, 0x1d, 0xba, 0xde, 0x47, 0x1c, 0xcd, 0x9b,
-                0x3a, 0x51, 0x5a, 0x04,
-            ],
-        )
-        .unwrap();
+        let new_key = crate::test_rsa_jwk(2);
         let mut authority = DeterministicAcmeAuthority::new(Verifier, old_key);
         let mut response = [0u8; 65_536];
         let mut outer = [0u8; 49_152];
@@ -1201,7 +1234,7 @@ mod tests {
             &mut authority,
             &directory.new_nonce,
             &directory.new_account,
-            ProtectedKey::Jwk(&old_key),
+            crate::ProtectedKey::RsaJwk(&old_key),
             b"{}",
             0,
             &mut signer,
@@ -1238,7 +1271,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rolled.metadata.status, 200);
-        assert!(authority.account_key() == new_key);
+        assert!(authority.account_key() == new_key.into());
     }
 
     #[test]
@@ -1266,7 +1299,7 @@ mod tests {
                 &mut authority,
                 &directory.new_nonce,
                 &directory.new_account,
-                ProtectedKey::Jwk(&public_key),
+                crate::ProtectedKey::RsaJwk(&public_key),
                 b"{}",
                 0,
                 &mut signer,
@@ -1298,7 +1331,7 @@ mod tests {
                 &mut authority,
                 &directory.new_nonce,
                 &directory.new_account,
-                ProtectedKey::Jwk(&public_key),
+                crate::ProtectedKey::RsaJwk(&public_key),
                 &bad_payload[..bad_payload_len],
                 0,
                 &mut signer,
@@ -1328,7 +1361,7 @@ mod tests {
             &mut authority,
             &directory.new_nonce,
             &directory.new_account,
-            ProtectedKey::Jwk(&public_key),
+            crate::ProtectedKey::RsaJwk(&public_key),
             &payload[..payload_len],
             0,
             &mut signer,
@@ -1371,7 +1404,7 @@ mod tests {
                 &mut authority,
                 &directory.new_nonce,
                 &directory.new_account,
-                ProtectedKey::Jwk(&public_key),
+                crate::ProtectedKey::RsaJwk(&public_key),
                 b"{}",
                 0,
                 &mut signer,
@@ -1435,7 +1468,7 @@ mod tests {
             &mut authority,
             &directory.new_nonce,
             &directory.new_account,
-            ProtectedKey::Jwk(&public_key),
+            crate::ProtectedKey::RsaJwk(&public_key),
             b"{}",
             0,
             &mut signer,

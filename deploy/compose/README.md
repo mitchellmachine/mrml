@@ -13,6 +13,14 @@ is bounded test evidence, not authorization to activate a public service.
 
 ## Certificate and ACME operator guide
 
+Default hosted acmed and Certd images require the migrated RSA account,
+active certificate, and owner-authorized provider described in the
+[certificate operator handoff](../../docs/ACME_CUTOVER.md). The current
+`certd.example.json` selects RSA-3072 and has placeholder provider IDs and
+trust digest. The historical P-256 example and legacy enrollment steps apply
+to the retained migration predecessor. Complete and verify migration before
+using these images.
+
 This directory defines the isolated Linux/amd64 certificate and ACME worker
 images and the image-only Compose fragment. It does not redefine Gitd or the Git
 authority. The certificate daemon has no network namespace; the ACME worker has
@@ -135,11 +143,13 @@ submitted and restarts it on both success and failure:
 Do not retire or destroy the corresponding key merely because revocation was
 requested; first confirm the terminal revocation state with `status-acme.sh`.
 
-Account and TLS key rotation require both root-owned configuration files to be
-edited to the same exact next generation. The rotation helper verifies that
-agreement in one-shot containers before restarting either daemon. Runtime
-state machines reject skips and perform the nested ACME account rollover or
-immediate replacement issuance respectively:
+Run account rotation in an owner-authorized maintenance window using the
+verified migration predecessor. For RSA TLS key renewal, provision the next
+provider binding under the owner policy and keep the currently active binding
+available until the replacement certificate activates. Both root-owned
+configuration files must agree on the exact next generation. These helper
+commands assume the corresponding image and bindings have already been
+prepared:
 
 ```text
 ./rotate-acme-key.sh account EXPECTED_NEXT_GENERATION

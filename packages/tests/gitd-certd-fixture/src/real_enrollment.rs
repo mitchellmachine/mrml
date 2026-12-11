@@ -1,10 +1,11 @@
 //! Test-only public CSR/chain enrollment through the real certd ACME channel.
 //! No fixture server or private TLS key is used by these commands.
 use mrml_certificate::{
-    CERTD_ACTIVATION_REQUEST_BYTES, CERTD_CHANNEL_HEADER_BYTES, CERTD_TLS_KEY_RESPONSE_BYTES,
+    CERTD_ACTIVATION_REQUEST_BYTES, CERTD_CHANNEL_HEADER_BYTES,
     CertdActivationRequest, CertdCandidateRequest, CertdChannelCapability, CertdChannelOperation,
     CertdChannelPolicy, CertdChannelRequest, CertdChannelRole, CertdConfig, CertdDirectoryClass,
-    CertdPeerIdentity, CertdReplayWindow, CertdTlsKeyRequest, MAX_CERTD_CHANNEL_PAYLOAD_BYTES,
+    CertdPeerIdentity, CertdPublicKey, CertdReplayWindow, CertdTlsKeyRequest,
+    MAX_CERTD_CHANNEL_PAYLOAD_BYTES,
     MAX_CERTD_CONFIG_BYTES, MAX_CERTIFICATE_CHAIN_BYTES, MAX_CSR_BYTES, PemCertificateChain,
     UnixCertdSession, decode_certd_channel_request, encode_certd_candidate_request,
     encode_certd_channel_request, encode_certd_tls_key_request, parse_certd_config,
@@ -71,9 +72,7 @@ pub(super) fn run(args: &[String]) -> Result<(), ()> {
                 &payload,
             )?;
             eprintln!("enrollment key response received");
-            if public.len() != CERTD_TLS_KEY_RESPONSE_BYTES || public.iter().all(|b| *b == 0) {
-                return Err(());
-            }
+            CertdPublicKey::decode_tls_response(&public).map_err(|_| ())?;
             let csr = call(
                 socket,
                 &capability,

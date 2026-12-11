@@ -5,9 +5,9 @@ use mrml_acme::{
     MAX_CSR_IDENTIFIERS, MAX_URL_BYTES, OrderState, OwnerTermsApproval,
 };
 use mrml_certificate::{
-    Dns01PublicationReceipt, Dns01PublicationRequest, Dns01RecordName, Dns01TxtValue,
-    MAX_DNS01_PROVIDER_RECORD_ID_BYTES, RENEWAL_SCHEDULE_BYTES, RenewalPolicy, RenewalSchedule,
-    certd_identifier_set_digest, dns01_publication_binding,
+    CertdPublicKey, Dns01PublicationReceipt, Dns01PublicationRequest, Dns01RecordName,
+    Dns01TxtValue, MAX_DNS01_PROVIDER_RECORD_ID_BYTES, RENEWAL_SCHEDULE_BYTES, RenewalPolicy,
+    RenewalSchedule, certd_identifier_set_digest, dns01_publication_binding,
 };
 use mrml_crypto::Sha256;
 use mrml_json::Value;
@@ -296,6 +296,29 @@ fn read_nonzero_u64(input: &[u8]) -> Result<u64, AcmedAccountRecordError> {
 }
 
 impl AcmedAccountRecord {
+    pub fn require_active_rsa(
+        record: Option<&Self>,
+        config: &AcmedConfig,
+        public: &CertdPublicKey,
+        contact_digest: [u8; 32],
+    ) -> Result<AcmeUrl, AcmedAccountRecordError> {
+        let record = record.ok_or(AcmedAccountRecordError::InvalidState)?;
+        record.require_policy(config)?;
+        let CertdPublicKey::Rsa3072(key) = public;
+        if record.phase != AcmedAccountPhase::Active
+            || record.contact_digest != contact_digest
+            || key.thumbprint().ok() != Some(record.key_thumbprint)
+        {
+            return Err(AcmedAccountRecordError::PolicyMismatch);
+        }
+        let url = record
+            .account_url
+            .ok_or(AcmedAccountRecordError::InvalidState)?;
+        url.require_origin(config.directory_url.origin())
+            .map_err(|_| AcmedAccountRecordError::PolicyMismatch)?;
+        Ok(url)
+    }
+
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, AcmedAccountRecordError> {
         let url = self.account_url.as_ref().map(AcmeUrl::as_str).unwrap_or("");
         if self.directory_generation == 0
@@ -1116,6 +1139,7 @@ pub struct AcmedConfig {
     pub account_generation: u64,
     pub key_generation: u64,
     pub policy_generation: u64,
+
     pub certificate_profile: CertificateProfile,
     pub order_lifetime_seconds: u64,
     pub order_retry_limit: u8,
@@ -1177,7 +1201,7 @@ pub fn parse_acmed_config(source: &str) -> Result<AcmedConfig, AcmedConfigError>
     }
     let value = mrml_json::parse(source).map_err(|_| AcmedConfigError::Malformed)?;
     let object = value.as_object().ok_or(AcmedConfigError::Malformed)?;
-    const FIELDS: [&str; 37] = [
+    const FIELDS: [&str; 38] = [
         "directory_url",
         "directory_generation",
         "directory_class",
@@ -1192,6 +1216,7 @@ pub fn parse_acmed_config(source: &str) -> Result<AcmedConfig, AcmedConfigError>
         "account_generation",
         "key_generation",
         "policy_generation",
+        "rsa_only_cutover",
         "certificate_profile",
         "order_lifetime_seconds",
         "order_retry_limit",
@@ -1222,7 +1247,12 @@ pub fn parse_acmed_config(source: &str) -> Result<AcmedConfig, AcmedConfigError>
     {
         return Err(AcmedConfigError::UnknownField);
     }
-    if object.len() != FIELDS.len() {
+    // Older owner configs may still carry this field. Hosted RSA admission is mandatory.
+    let rsa_only_cutover = value
+        .get("rsa_only_cutover")
+        .map(|item| item.as_bool().ok_or(AcmedConfigError::Malformed))
+        .transpose()?;
+    if object.len() != FIELDS.len() - usize::from(rsa_only_cutover.is_none()) {
         return Err(AcmedConfigError::MissingField);
     }
     let directory_class = match text(&value, "directory_class")? {
@@ -1388,6 +1418,7 @@ pub fn parse_acmed_config(source: &str) -> Result<AcmedConfig, AcmedConfigError>
         account_generation,
         key_generation,
         policy_generation,
+
         certificate_profile,
         order_lifetime_seconds,
         order_retry_limit,
@@ -1595,6 +1626,53 @@ mod tests {
         assert!(
             AcmedAccountRecord::decode(&encoded[..length], &config.directory_url, false,).is_err()
         );
+    }
+
+    #[test]
+    fn rsa_cutover_requires_the_active_account_and_exact_rsa_key() {
+        assert!(parse_acmed_config(STAGING).is_ok());
+        let enabled = STAGING.replace(
+            "\"account_generation\":1",
+            "\"account_generation\":2,\"rsa_only_cutover\":true",
+        );
+        let config = parse_acmed_config(&enabled).unwrap();
+        assert!(parse_acmed_config(&enabled.replace("cutover\":true", "cutover\":false")).is_ok());
+        assert!(
+            parse_acmed_config(&enabled.replace("cutover\":true", "cutover\":\"true\"")).is_err()
+        );
+        let jwk = mrml_acme::RsaJwk::from_components(&[0xff; 384], &[1, 0, 1]).unwrap();
+        let key = CertdPublicKey::Rsa3072(jwk);
+        let account_url =
+            AcmeUrl::parse("https://acme-staging-v02.api.letsencrypt.org/acct/1", false).unwrap();
+        let record = AcmedAccountRecord {
+            phase: AcmedAccountPhase::Active,
+            directory_generation: config.directory_generation,
+            account_generation: config.account_generation,
+            policy_generation: config.policy_generation,
+            account_identity: config.account_identity,
+            key_thumbprint: jwk.thumbprint().unwrap(),
+            contact_digest: [4; 32],
+            account_url: Some(account_url),
+        };
+        let check = |proof: Option<&AcmedAccountRecord>, public: &CertdPublicKey| {
+            AcmedAccountRecord::require_active_rsa(proof, &config, public, [4; 32])
+        };
+        let mut encoded = [0; ACCOUNT_RECORD_HEADER_BYTES + MAX_URL_BYTES];
+        let length = record.encode(&mut encoded).unwrap();
+        let decoded =
+            AcmedAccountRecord::decode(&encoded[..length], &config.directory_url, false).unwrap();
+        assert!(check(Some(&decoded), &key).ok() == Some(account_url));
+        assert!(check(None, &key).is_err());
+        let mut rejected = record;
+        rejected.phase = AcmedAccountPhase::RolloverMayHaveBeenSent;
+        assert!(check(Some(&rejected), &key).is_err());
+        rejected.phase = AcmedAccountPhase::Active;
+        rejected.key_thumbprint.0[0] ^= 1;
+        assert!(check(Some(&rejected), &key).is_err());
+        rejected = record;
+        rejected.policy_generation += 1;
+        assert!(check(Some(&rejected), &key).is_err());
+        assert!(CertdPublicKey::decode(&[4; 65]).is_err());
     }
 
     #[test]

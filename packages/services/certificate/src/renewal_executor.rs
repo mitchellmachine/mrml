@@ -518,6 +518,10 @@ mod tests {
     };
     use mrml_acme::{AriCertificateId, CaClass, CertificateProfile, DnsIdentifier};
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[path = "renewal_lifetime_fixture.rs"]
+    mod renewal_lifetime_fixture;
+
     struct Entropy;
     impl RenewalEntropy for Entropy {
         fn random_u64(&mut self) -> Result<u64, crate::SchedulerError> {

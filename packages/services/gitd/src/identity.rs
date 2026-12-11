@@ -1,7 +1,12 @@
 use mrml_crypto::Sha256;
-use mrml_tls::{Certificate, ECDSA_SECP256R1_SHA256, verify_server_chain};
+use mrml_tls::{
+    Certificate, CertificateError, ECDSA_SECP384R1_SHA384, RSA_PSS_RSAE_SHA256, verify_server_chain,
+};
 
 use crate::{GitdCertdChannelClient, GitdIdentitySnapshot};
+
+#[cfg(test)]
+pub(crate) mod rsa_fixture;
 
 const PUBLICATION_DOMAIN: &[u8] = b"MRML-GITD-TLS-IDENTITY-PUBLICATION-V1\0";
 const PROOF_DOMAIN: &[u8] = b"MRML-GITD-TLS-IDENTITY-PROOF-V1\0";
@@ -28,6 +33,10 @@ impl ValidatedGitdIdentity {
         &self.snapshot
     }
 
+    pub(crate) fn signature_scheme(&self) -> u16 {
+        self.snapshot.signature_schemes[0]
+    }
+
     pub fn into_snapshot(self) -> GitdIdentitySnapshot {
         self.snapshot
     }
@@ -45,13 +54,19 @@ pub fn validate_identity_snapshot(
     if previous_generation.is_some_and(|previous| snapshot.identity_generation <= previous) {
         return Err(GitdIdentityValidationError::Generation);
     }
+    let scheme = match snapshot.signature_schemes.as_slice() {
+        [scheme @ (RSA_PSS_RSAE_SHA256 | ECDSA_SECP384R1_SHA384)] => *scheme,
+        _ => return Err(GitdIdentityValidationError::Algorithm),
+    };
     let chain: Vec<&[u8]> = snapshot
         .certificate_chain
         .iter()
         .map(Vec::as_slice)
         .collect();
-    verify_server_chain(&snapshot.server_name, &chain)
-        .map_err(GitdIdentityValidationError::Certificate)?;
+    verify_server_chain(&snapshot.server_name, &chain).map_err(|error| match error {
+        CertificateError::UnsupportedAlgorithm => GitdIdentityValidationError::Algorithm,
+        _ => GitdIdentityValidationError::Certificate(error),
+    })?;
     let mut validity = (0, u64::MAX);
     for encoded in &chain {
         let certificate =
@@ -76,9 +91,12 @@ pub fn validate_identity_snapshot(
     if leaf.spki_sha256() != snapshot.leaf_spki_sha256 {
         return Err(GitdIdentityValidationError::Spki);
     }
-    if snapshot.signature_schemes.as_slice() != [ECDSA_SECP256R1_SHA256] {
-        return Err(GitdIdentityValidationError::Algorithm);
+    match scheme {
+        RSA_PSS_RSAE_SHA256 => leaf.require_rsa3072_public_key(),
+        ECDSA_SECP384R1_SHA384 => leaf.require_p384_public_key(),
+        _ => return Err(GitdIdentityValidationError::Algorithm),
     }
+    .map_err(|_| GitdIdentityValidationError::Algorithm)?;
     if publication_digest(&snapshot)? != snapshot.publication_digest {
         return Err(GitdIdentityValidationError::Publication);
     }
@@ -97,22 +115,19 @@ pub fn prove_identity_signing_route(
     digest.update(&snapshot.publication_digest);
     digest.update(snapshot.server_name.as_bytes());
     let transcript_digest = digest.finalize();
+    let scheme = identity.signature_scheme();
     let signature = certd
         .sign_tls13_certificate_verify(
             snapshot.identity_generation,
-            ECDSA_SECP256R1_SHA256,
+            scheme,
             transcript_digest,
             logical_request_id,
         )
         .map_err(|_| GitdIdentityValidationError::Signing)?;
     let leaf = Certificate::parse(&snapshot.certificate_chain[0])
         .map_err(GitdIdentityValidationError::Certificate)?;
-    leaf.verify_tls13_server_certificate_verify(
-        &transcript_digest,
-        ECDSA_SECP256R1_SHA256,
-        &signature,
-    )
-    .map_err(|_| GitdIdentityValidationError::Signing)
+    leaf.verify_tls13_server_certificate_verify(&transcript_digest, scheme, &signature)
+        .map_err(|_| GitdIdentityValidationError::Signing)
 }
 
 fn publication_digest(
@@ -159,7 +174,7 @@ mod tests {
             leaf_spki_sha256: [1; 32],
             not_before_unix_seconds: 1,
             not_after_unix_seconds: 2,
-            signature_schemes: vec![ECDSA_SECP256R1_SHA256],
+            signature_schemes: vec![RSA_PSS_RSAE_SHA256],
             publication_digest: [2; 32],
         };
         assert!(matches!(

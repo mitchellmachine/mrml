@@ -18,11 +18,13 @@ pub use client::{
 pub use crlset::{CrlSet, CrlSetError, CrlSetResult};
 pub use ocsp::verify_stapled_ocsp;
 pub use server::{
-    ECDSA_SECP256R1_SHA256, MAX_TLS13_SIGNATURE_BYTES, QuicTlsServerFlight, QuicTlsServerHandshake,
-    RSA_PSS_RSAE_SHA256, TlsServerConfig, TlsServerSigningKey, TlsServerStream,
+    MAX_TLS13_SIGNATURE_BYTES, QuicTlsServerFlight, QuicTlsServerHandshake, RSA_PSS_RSAE_SHA256,
+    TlsServerConfig, TlsServerSigningKey, TlsServerStream,
 };
 pub use trust::{verify_server_chain, verify_server_chain_at};
-pub use x509::{Certificate, CertificateError};
+pub use x509::{
+    Certificate, CertificateError, ECDSA_SECP384R1_SHA384, tls13_server_certificate_verify_input,
+};
 
 use core::fmt;
 use mrml_crypto::{

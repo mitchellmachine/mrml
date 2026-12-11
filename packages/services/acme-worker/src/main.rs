@@ -1,13 +1,11 @@
 use mrml_acme::{
-    account_contacts_digest, dns01_txt_digest, execute_prepared_account_create,
-    execute_prepared_finalize, execute_prepared_order_create, fetch_authorization, fetch_directory,
-    fetch_renewal_info, parse_account_response, poll_order, post_jws, prepare_order_creation,
-    recover_uncertain_account_creation, resolve_uncertain_account_action, revoke_certificate,
-    trigger_propagated_dns01_challenge, write_key_authorization, AccountCreateBuffers,
-    AccountLifecycle, AccountPolicy, AccountRecoveryError, AcmeExchange, AcmeIdentifier,
-    AcmeJwsEnvelopeWriter, AcmeUrl, AuthorizationResource, AuthorizationState, CaClass,
-    ChallengeKind, Dns01ActivationEvidence, HostedAcmeTransport, JoseError, OrderCreateBuffers,
-    OrderLifecycle, P256Jwk, ParsedAccountStatus, ProtectedKey, ReplayNonce, RevocationOutcome,
+    account_contacts_digest, dns01_txt_digest, execute_prepared_finalize,
+    execute_prepared_order_create, fetch_authorization, fetch_directory, fetch_renewal_info,
+    poll_order, prepare_order_creation, revoke_certificate,
+    trigger_propagated_dns01_challenge, write_key_authorization, AccountCreateBuffers, AccountLifecycle,
+    AcmeExchange, AcmeIdentifier, AcmeJwsEnvelopeWriter, AcmeUrl, AuthorizationResource,
+    AuthorizationState, CaClass, ChallengeKind, Dns01ActivationEvidence, HostedAcmeTransport,
+    JoseError, OrderCreateBuffers, OrderLifecycle, ProtectedKey, ReplayNonce, RevocationOutcome,
     MAX_ACME_PAYLOAD_BYTES, MAX_AUTHORIZATIONS, MAX_CSR_IDENTIFIERS, MAX_DIRECTORY_BYTES,
     MAX_JWS_REQUEST_BYTES, MAX_KEY_AUTHORIZATION,
 };
@@ -22,18 +20,18 @@ use mrml_certificate::{
     create_hosted_component_backup, decode_certd_candidate_request, decode_certd_channel_request,
     encode_certd_account_key_request, encode_certd_candidate_request, encode_certd_channel_request,
     encode_certd_jws_request, encode_certd_tls_key_request, load_durable_authenticator,
-    p256_public_key_is_valid, restore_hosted_component_backup, retrieve_certificate_chain,
+    restore_hosted_component_backup, retrieve_certificate_chain,
     verify_hosted_component_backup, AcmeJwsOperation, CertdAccountKeyRequest,
     CertdActivationRequest, CertdCandidateRequest, CertdCandidateStage, CertdCandidateState,
     CertdChannelCapability, CertdChannelOperation, CertdChannelPolicy, CertdChannelRequest,
-    CertdChannelRole, CertdPeerIdentity, CertdReplayWindow, CertdTlsKeyRequest,
+    CertdChannelRole, CertdPeerIdentity, CertdPublicKey, CertdReplayWindow, CertdTlsKeyRequest,
     CloudflareDns01Provider, ConstrainedAcmeJwsRequest, Dns01Provider, Dns01PublicationRequest,
     DnsObservationClass, DnsObservationRoute, DnsPropagationObserver, DnsPropagationPolicy,
     DurableAuthenticator, DurableNamespace, DurableObjectId, DurableRecord, DurableRecordKind,
     DurableStateStore, HostedBackupRole, HostedBackupSource, HostedDnsObservationEndpoint,
     HostedDnsPropagationQuery, HostedDurableStateStore, HostedSecret, RenewalEntropy,
     RenewalSchedule, SchedulerError, TlsIdentityId, UnixCertdSession, CERTD_CHANNEL_HEADER_BYTES,
-    CERTD_P256_PUBLIC_KEY_BYTES, CERTD_TLS_KEY_RESPONSE_BYTES, MAX_CERTD_CHANNEL_PAYLOAD_BYTES,
+    MAX_CERTD_PUBLIC_KEY_BYTES, MAX_CERTD_TLS_KEY_RESPONSE_BYTES, MAX_CERTD_CHANNEL_PAYLOAD_BYTES,
     MAX_CERTIFICATE_CHAIN_BYTES, MAX_CSR_BYTES, MAX_DURABLE_PAYLOAD, MAX_DURABLE_RECORD_BYTES,
     PRODUCTION_SECRET_MODE, RENEWAL_SCHEDULE_BYTES,
 };
@@ -71,28 +69,10 @@ struct CertdEnvelopeWriter<'a> {
 }
 
 struct CertdBootstrap {
-    account_public_key: [u8; CERTD_P256_PUBLIC_KEY_BYTES],
-    tls_public_key: [u8; CERTD_P256_PUBLIC_KEY_BYTES],
+    account_public_key: CertdPublicKey,
     csr: [u8; MAX_CSR_BYTES],
     csr_length: usize,
     next_request_id: u64,
-}
-
-impl CertdEnvelopeWriter<'_> {
-    fn request_account_generation(&self, supplied: u64) -> Result<u64, JoseError> {
-        if self.operation == AcmeJwsOperation::NewAccount && supplied == 0 {
-            return Ok(self.configured_account_generation);
-        }
-        if supplied != self.configured_account_generation {
-            if self.operation == AcmeJwsOperation::KeyChange
-                && supplied.checked_add(1) == Some(self.configured_account_generation)
-            {
-                return Ok(supplied);
-            }
-            return Err(JoseError::SigningUnavailable);
-        }
-        Ok(supplied)
-    }
 }
 
 impl AcmeJwsEnvelopeWriter for CertdEnvelopeWriter<'_> {
@@ -106,13 +86,11 @@ impl AcmeJwsEnvelopeWriter for CertdEnvelopeWriter<'_> {
         account_generation: u64,
         output: &'a mut [u8],
     ) -> Result<&'a [u8], JoseError> {
-        let account_generation = self.request_account_generation(account_generation)?;
-        let account_url = match key {
-            ProtectedKey::Jwk(_) if self.operation == AcmeJwsOperation::NewAccount => None,
-            ProtectedKey::Kid(account_url) if self.operation != AcmeJwsOperation::NewAccount => {
-                Some(*account_url)
-            }
-            _ => return Err(JoseError::SigningUnavailable),
+        if account_generation != self.configured_account_generation {
+            return Err(JoseError::SigningUnavailable);
+        }
+        let ProtectedKey::Kid(account_url) = key else {
+            return Err(JoseError::SigningUnavailable);
         };
         let request = ConstrainedAcmeJwsRequest {
             operation: self.operation,
@@ -121,7 +99,7 @@ impl AcmeJwsEnvelopeWriter for CertdEnvelopeWriter<'_> {
             account_identity: self.account_identity,
             protected_url: *url,
             nonce: *nonce,
-            account_url,
+            account_url: Some(*account_url),
             payload,
         };
         let mut encoded = [0u8; MAX_CERTD_CHANNEL_PAYLOAD_BYTES];
@@ -530,19 +508,20 @@ fn revoke_command(
     let mut state = HostedDurableStateStore::open(Path::new(STATE_ROOT))
         .map_err(|_| "cannot open acmed durable state")?;
     let reservation = reserve_channel_request_ids(&config, &mut state, &mut authenticator)?;
-    let bootstrap = bootstrap_certd(&config, &capability, reservation.next)?;
+    let bootstrap = bootstrap_certd(
+        &config, &capability, reservation.next, &state, &mut authenticator,
+    )?;
     let mut signer = CertdEnvelopeWriter {
         capability: &capability,
         account_identity: config.account_identity,
         configured_account_generation: config.account_generation,
-        operation: AcmeJwsOperation::NewAccount,
+        operation: AcmeJwsOperation::NewOrder,
         next_request_id: bootstrap.next_request_id,
     };
     let account = establish_account(
         &config,
         &bootstrap.account_public_key,
-        &mut signer,
-        &mut state,
+        &state,
         &mut authenticator,
     )?;
     let mut active_bytes = [0u8; MAX_CERTD_CHANNEL_PAYLOAD_BYTES];
@@ -907,22 +886,22 @@ fn serve(
     let mut state = HostedDurableStateStore::open(Path::new(STATE_ROOT))
         .map_err(|_| "cannot open acmed durable state")?;
     let reservation = reserve_channel_request_ids(&config, &mut state, &mut state_authenticator)?;
-    let bootstrap = bootstrap_certd(&config, &capability, reservation.next)?;
+    let bootstrap = bootstrap_certd(
+        &config, &capability, reservation.next, &state, &mut state_authenticator,
+    )?;
     let _account_public_key = bootstrap.account_public_key;
-    let _tls_public_key = bootstrap.tls_public_key;
     let csr = &bootstrap.csr[..bootstrap.csr_length];
     let mut envelope_writer = CertdEnvelopeWriter {
         capability: &capability,
         account_identity: config.account_identity,
         configured_account_generation: config.account_generation,
-        operation: AcmeJwsOperation::NewAccount,
+        operation: AcmeJwsOperation::NewOrder,
         next_request_id: bootstrap.next_request_id,
     };
     let account = establish_account(
         &config,
         &bootstrap.account_public_key,
-        &mut envelope_writer,
-        &mut state,
+        &state,
         &mut state_authenticator,
     )?;
     let (mut order, mut authorization_resources, mut order_durable_generation) = establish_order(
@@ -1086,6 +1065,8 @@ fn retrieve_and_stage_certificate(
         &mut jws,
     )
     .map_err(|_| "cannot retrieve bound ACME certificate chain")?;
+    chain.require_rsa_tls_chain()
+        .map_err(|_| "renewal chain requires an RSA-3072 leaf and RSA SHA-256 issuers; verify the owner-approved CA profile")?;
     let chain_digest = chain.chain_digest();
     let order_url_digest = mrml_crypto::Sha256::digest(order.order_url.as_str().as_bytes());
     let identity_generation = next_identity_generation(config, order_url_digest, signer)?;
@@ -1480,12 +1461,12 @@ fn reserve_channel_request_ids(
 
 fn establish_account(
     config: &AcmedConfig,
-    encoded_public_key: &[u8; CERTD_P256_PUBLIC_KEY_BYTES],
-    signer: &mut CertdEnvelopeWriter<'_>,
-    state: &mut HostedDurableStateStore,
+    public_key: &CertdPublicKey,
+    state: &HostedDurableStateStore,
     authenticator: &mut impl DurableAuthenticator,
 ) -> Result<AccountLifecycle, &'static str> {
-    let public_key = account_public_key(encoded_public_key)?;
+    let loaded = load_account_record(config, state, authenticator)?;
+    let account_url = require_rsa_account_cutover(config, loaded.as_ref(), public_key)?;
     let mut exchange = AcmeExchange::new(config.directory_generation, config.directory_url);
     let mut transport = HostedAcmeTransport::new();
     let mut directory_response = [0u8; MAX_DIRECTORY_BYTES];
@@ -1497,521 +1478,22 @@ fn establish_account(
         &mut directory_response,
     )
     .map_err(|_| "cannot retrieve trusted ACME directory")?;
-    let terms = config
+    config
         .terms_approval(&directory)
         .map_err(|_| "ACME terms approval does not match directory")?;
-    let contacts: [&str; 0] = [];
-    let contact_digest =
-        account_contacts_digest(&contacts).map_err(|_| "invalid ACME account contacts")?;
-    let policy = AccountPolicy {
-        ca_class: match config.directory_class {
+    AccountLifecycle::restore_active(
+        &directory,
+        match config.directory_class {
             AcmeDirectoryClass::PublicProduction => CaClass::Production,
             AcmeDirectoryClass::LocalTest | AcmeDirectoryClass::PublicStaging => CaClass::Staging,
         },
-        policy_generation: config.policy_generation,
-        contact_digest,
-    };
-    let loaded = load_account_record(config, state, authenticator)?;
-    match loaded {
-        Some((record, _durable_generation)) if record.phase == AcmedAccountPhase::Active => {
-            if record.account_generation.checked_add(1) == Some(config.account_generation) {
-                return rollover_account(
-                    config,
-                    record,
-                    _durable_generation,
-                    &directory,
-                    &public_key,
-                    contact_digest,
-                    signer,
-                    state,
-                    authenticator,
-                    &mut exchange,
-                    &mut transport,
-                );
-            }
-            record
-                .require_policy(config)
-                .map_err(|_| "stale ACME account policy")?;
-            if record.key_thumbprint
-                != public_key.thumbprint().map_err(|_| "invalid account key")?
-                || record.contact_digest != contact_digest
-            {
-                return Err("ACME account record binding mismatch");
-            }
-            AccountLifecycle::restore_active(
-                &directory,
-                policy.ca_class,
-                record.account_generation,
-                record.policy_generation,
-                record.account_url.ok_or("active account URL missing")?,
-                &public_key,
-                contact_digest,
-            )
-            .map_err(|_| "cannot restore active ACME account")
-        }
-        Some((record, durable_generation))
-            if record.phase == AcmedAccountPhase::RequestMayHaveBeenSent =>
-        {
-            if config.account_generation != 1 {
-                return Err("initial ACME account recovery requires generation one");
-            }
-            record
-                .require_policy(config)
-                .map_err(|_| "stale ACME account policy")?;
-            if record.key_thumbprint
-                != public_key.thumbprint().map_err(|_| "invalid account key")?
-                || record.contact_digest != contact_digest
-            {
-                return Err("ACME account recovery binding mismatch");
-            }
-            let (mut lifecycle, receipt) = AccountLifecycle::prepare_create(
-                &directory,
-                policy,
-                &public_key,
-                terms.as_ref(),
-                false,
-            )
-            .map_err(|_| "cannot prepare ACME account recovery")?;
-            lifecycle
-                .mark_uncertain()
-                .map_err(|_| "cannot mark ACME account recovery uncertain")?;
-            match recover_account(
-                &mut lifecycle,
-                receipt,
-                &directory,
-                &contacts,
-                &public_key,
-                &mut exchange,
-                &mut transport,
-                signer,
-            ) {
-                Ok(account_url) => {
-                    persist_account_record(
-                        config,
-                        state,
-                        authenticator,
-                        durable_generation,
-                        AcmedAccountPhase::Active,
-                        public_key.thumbprint().map_err(|_| "invalid account key")?,
-                        contact_digest,
-                        Some(account_url),
-                    )?;
-                    Ok(lifecycle)
-                }
-                Err(AccountRecoveryError::Server(problem))
-                    if problem.problem_type.as_str()
-                        == "urn:ietf:params:acme:error:accountDoesNotExist" =>
-                {
-                    create_account(
-                        config,
-                        &directory,
-                        policy,
-                        terms.as_ref(),
-                        &contacts,
-                        &public_key,
-                        &mut exchange,
-                        &mut transport,
-                        signer,
-                        state,
-                        authenticator,
-                        durable_generation,
-                    )
-                }
-                Err(_) => Err("ACME account recovery remains uncertain"),
-            }
-        }
-        Some((record, durable_generation))
-            if record.phase == AcmedAccountPhase::RolloverMayHaveBeenSent =>
-        {
-            recover_account_rollover(
-                config,
-                record,
-                durable_generation,
-                &directory,
-                &public_key,
-                contact_digest,
-                signer,
-                state,
-                authenticator,
-                &mut exchange,
-                &mut transport,
-            )
-        }
-        Some(_) => Err("unsupported ACME account durable phase"),
-        None => {
-            if config.account_generation != 1 {
-                return Err("missing ACME account state for configured generation");
-            }
-            create_account(
-                config,
-                &directory,
-                policy,
-                terms.as_ref(),
-                &contacts,
-                &public_key,
-                &mut exchange,
-                &mut transport,
-                signer,
-                state,
-                authenticator,
-                0,
-            )
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rollover_account(
-    config: &AcmedConfig,
-    previous: AcmedAccountRecord,
-    durable_generation: u64,
-    directory: &mrml_acme::AcmeDirectory,
-    new_public_key: &P256Jwk,
-    contact_digest: [u8; 32],
-    signer: &mut CertdEnvelopeWriter<'_>,
-    state: &mut HostedDurableStateStore,
-    authenticator: &mut impl DurableAuthenticator,
-    exchange: &mut AcmeExchange,
-    transport: &mut HostedAcmeTransport,
-) -> Result<AccountLifecycle, &'static str> {
-    if previous.policy_generation != config.policy_generation
-        || previous.account_identity != config.account_identity
-        || previous.contact_digest != contact_digest
-    {
-        return Err("stale ACME account rollover policy");
-    }
-    let account_url = previous.account_url.ok_or("active account URL missing")?;
-    let old_public_key = certd_account_public_key(config, previous.account_generation, signer)?;
-    if old_public_key
-        .thumbprint()
-        .map_err(|_| "invalid previous ACME account key")?
-        != previous.key_thumbprint
-    {
-        return Err("previous ACME account key binding mismatch");
-    }
-    let ca_class = match config.directory_class {
-        AcmeDirectoryClass::PublicProduction => CaClass::Production,
-        AcmeDirectoryClass::LocalTest | AcmeDirectoryClass::PublicStaging => CaClass::Staging,
-    };
-    let mut lifecycle = AccountLifecycle::restore_active(
-        directory,
-        ca_class,
-        previous.account_generation,
-        previous.policy_generation,
-        account_url,
-        &old_public_key,
-        contact_digest,
-    )
-    .map_err(|_| "cannot restore account for rollover")?;
-    let receipt = lifecycle
-        .prepare_rollover(new_public_key, config.policy_generation)
-        .map_err(|_| "cannot prepare account rollover")?;
-    let new_thumbprint = new_public_key
-        .thumbprint()
-        .map_err(|_| "invalid replacement ACME account key")?;
-    let pending_generation = persist_account_record(
-        config,
-        state,
-        authenticator,
-        durable_generation,
-        AcmedAccountPhase::RolloverMayHaveBeenSent,
-        new_thumbprint,
-        contact_digest,
-        Some(account_url),
-    )?;
-    let marker = b"MRML account rollover inner v1";
-    let inner_request = ConstrainedAcmeJwsRequest {
-        operation: AcmeJwsOperation::KeyChange,
-        directory_generation: config.directory_generation,
-        account_generation: config.account_generation,
-        account_identity: config.account_identity,
-        protected_url: directory.key_change,
-        nonce: ReplayNonce::parse("mrml-account-rollover")
-            .map_err(|_| "cannot construct account rollover request")?,
-        account_url: Some(account_url),
-        payload: marker,
-    };
-    let mut encoded = [0u8; MAX_CERTD_CHANNEL_PAYLOAD_BYTES];
-    let encoded_length = encode_certd_jws_request(&inner_request, &mut encoded)
-        .map_err(|_| "cannot encode account rollover inner request")?;
-    let mut inner = [0u8; MAX_JWS_REQUEST_BYTES];
-    let inner_length = certd_call(
-        signer.capability,
-        signer.next_request_id,
-        CertdChannelOperation::CreateAccountRolloverInnerJws,
-        &encoded[..encoded_length],
-        &mut inner,
-    )?;
-    signer.next_request_id = signer
-        .next_request_id
-        .checked_add(1)
-        .ok_or("channel request ID exhausted")?;
-    signer.operation = AcmeJwsOperation::KeyChange;
-    let mut response = [0u8; MAX_DIRECTORY_BYTES];
-    let mut jws = [0u8; MAX_JWS_REQUEST_BYTES];
-    let result = post_jws(
-        exchange,
-        transport,
-        &directory.new_nonce,
-        &directory.key_change,
-        ProtectedKey::Kid(&account_url),
-        &inner[..inner_length],
-        previous.account_generation,
-        signer,
-        &mut response,
-        &mut jws,
-    )
-    .map_err(|_| "ACME account rollover response is uncertain")?;
-    if result.problem.is_some()
-        || result.metadata.status != 200
-        || result.metadata.response_type != mrml_acme::AcmeResponseType::Json
-    {
-        return Err("ACME account rollover response is uncertain or rejected");
-    }
-    let body = core::str::from_utf8(&response[..result.metadata.body_length])
-        .map_err(|_| "invalid ACME account rollover response")?;
-    let parsed = parse_account_response(body, account_url.origin())
-        .map_err(|_| "invalid ACME account rollover response")?;
-    if parsed.status != ParsedAccountStatus::Valid || parsed.contacts_digest != contact_digest {
-        return Err("ACME account rollover response binding mismatch");
-    }
-    lifecycle
-        .commit(receipt)
-        .map_err(|_| "cannot commit ACME account rollover")?;
-    persist_account_record(
-        config,
-        state,
-        authenticator,
-        pending_generation,
-        AcmedAccountPhase::Active,
-        new_thumbprint,
-        contact_digest,
-        Some(account_url),
-    )?;
-    Ok(lifecycle)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn recover_account_rollover(
-    config: &AcmedConfig,
-    record: AcmedAccountRecord,
-    durable_generation: u64,
-    directory: &mrml_acme::AcmeDirectory,
-    new_public_key: &P256Jwk,
-    contact_digest: [u8; 32],
-    signer: &mut CertdEnvelopeWriter<'_>,
-    state: &mut HostedDurableStateStore,
-    authenticator: &mut impl DurableAuthenticator,
-    exchange: &mut AcmeExchange,
-    transport: &mut HostedAcmeTransport,
-) -> Result<AccountLifecycle, &'static str> {
-    record
-        .require_policy(config)
-        .map_err(|_| "stale ACME account rollover policy")?;
-    if record.key_thumbprint
-        != new_public_key
-            .thumbprint()
-            .map_err(|_| "invalid replacement ACME account key")?
-        || record.contact_digest != contact_digest
-    {
-        return Err("ACME account rollover recovery binding mismatch");
-    }
-    let previous_generation = config
-        .account_generation
-        .checked_sub(1)
-        .ok_or("invalid ACME account rollover generation")?;
-    let old_public_key = certd_account_public_key(config, previous_generation, signer)?;
-    let account_url = record.account_url.ok_or("account rollover URL missing")?;
-    let ca_class = match config.directory_class {
-        AcmeDirectoryClass::PublicProduction => CaClass::Production,
-        AcmeDirectoryClass::LocalTest | AcmeDirectoryClass::PublicStaging => CaClass::Staging,
-    };
-    let mut lifecycle = AccountLifecycle::restore_active(
-        directory,
-        ca_class,
-        previous_generation,
+        config.account_generation,
         config.policy_generation,
         account_url,
-        &old_public_key,
-        contact_digest,
-    )
-    .map_err(|_| "cannot restore uncertain account rollover")?;
-    let receipt = lifecycle
-        .prepare_rollover(new_public_key, config.policy_generation)
-        .map_err(|_| "cannot reconstruct account rollover")?;
-    lifecycle
-        .mark_uncertain()
-        .map_err(|_| "cannot mark account rollover uncertain")?;
-    signer.operation = AcmeJwsOperation::AccountUpdate;
-    let mut response = [0u8; MAX_DIRECTORY_BYTES];
-    let mut jws = [0u8; MAX_JWS_REQUEST_BYTES];
-    let generation = resolve_uncertain_account_action(
-        &mut lifecycle,
-        receipt,
-        directory,
-        new_public_key,
-        exchange,
-        transport,
-        signer,
-        &mut response,
-        &mut jws,
-    )
-    .map_err(|_| "ACME account rollover remains uncertain")?;
-    if generation != config.account_generation {
-        return Err("ACME account rollover was not committed by the CA");
-    }
-    persist_account_record(
-        config,
-        state,
-        authenticator,
-        durable_generation,
-        AcmedAccountPhase::Active,
-        record.key_thumbprint,
-        contact_digest,
-        Some(account_url),
-    )?;
-    Ok(lifecycle)
-}
-
-fn certd_account_public_key(
-    config: &AcmedConfig,
-    account_generation: u64,
-    signer: &mut CertdEnvelopeWriter<'_>,
-) -> Result<P256Jwk, &'static str> {
-    let request = CertdAccountKeyRequest {
-        account_identity: config.account_identity,
-        directory_generation: config.directory_generation,
-        account_generation,
-    };
-    let encoded = encode_certd_account_key_request(request)
-        .map_err(|_| "cannot encode certd account key request")?;
-    let mut response = [0u8; CERTD_P256_PUBLIC_KEY_BYTES];
-    let response_length = certd_call(
-        signer.capability,
-        signer.next_request_id,
-        CertdChannelOperation::GetAcmeAccountPublicIdentity,
-        &encoded,
-        &mut response,
-    )?;
-    signer.next_request_id = signer
-        .next_request_id
-        .checked_add(1)
-        .ok_or("channel request ID exhausted")?;
-    if response_length != response.len() {
-        return Err("invalid certd account public key response");
-    }
-    account_public_key(&response)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create_account(
-    config: &AcmedConfig,
-    directory: &mrml_acme::AcmeDirectory,
-    policy: AccountPolicy,
-    terms: Option<&mrml_acme::OwnerTermsApproval>,
-    contacts: &[&str],
-    public_key: &P256Jwk,
-    exchange: &mut AcmeExchange,
-    transport: &mut HostedAcmeTransport,
-    signer: &mut CertdEnvelopeWriter<'_>,
-    state: &mut HostedDurableStateStore,
-    authenticator: &mut impl DurableAuthenticator,
-    previous_durable_generation: u64,
-) -> Result<AccountLifecycle, &'static str> {
-    let (mut lifecycle, receipt) =
-        AccountLifecycle::prepare_create(directory, policy, public_key, terms, false)
-            .map_err(|_| "cannot prepare ACME account creation")?;
-    let pending_generation = persist_account_record(
-        config,
-        state,
-        authenticator,
-        previous_durable_generation,
-        AcmedAccountPhase::RequestMayHaveBeenSent,
-        public_key.thumbprint().map_err(|_| "invalid account key")?,
-        policy.contact_digest,
-        None,
-    )?;
-    let mut payload = [0u8; MAX_ACME_PAYLOAD_BYTES];
-    let mut response = [0u8; MAX_DIRECTORY_BYTES];
-    let mut jws = [0u8; MAX_JWS_REQUEST_BYTES];
-    signer.operation = AcmeJwsOperation::NewAccount;
-    let account_url = execute_prepared_account_create(
-        &mut lifecycle,
-        receipt,
-        directory,
-        contacts,
-        None,
         public_key,
-        exchange,
-        transport,
-        signer,
-        AccountCreateBuffers {
-            payload: &mut payload,
-            response: &mut response,
-            jws: &mut jws,
-        },
+        account_contacts_digest(&[]).map_err(|_| "invalid ACME account contacts")?,
     )
-    .map_err(|_| "ACME account creation is uncertain or rejected")?;
-    persist_account_record(
-        config,
-        state,
-        authenticator,
-        pending_generation,
-        AcmedAccountPhase::Active,
-        public_key.thumbprint().map_err(|_| "invalid account key")?,
-        policy.contact_digest,
-        Some(account_url),
-    )?;
-    Ok(lifecycle)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn recover_account(
-    lifecycle: &mut AccountLifecycle,
-    receipt: mrml_acme::PreparedAccountAction,
-    directory: &mrml_acme::AcmeDirectory,
-    contacts: &[&str],
-    public_key: &P256Jwk,
-    exchange: &mut AcmeExchange,
-    transport: &mut HostedAcmeTransport,
-    signer: &mut CertdEnvelopeWriter<'_>,
-) -> Result<AcmeUrl, AccountRecoveryError<mrml_acme::HostedTransportError>> {
-    let mut payload = [0u8; MAX_ACME_PAYLOAD_BYTES];
-    let mut response = [0u8; MAX_DIRECTORY_BYTES];
-    let mut jws = [0u8; MAX_JWS_REQUEST_BYTES];
-    signer.operation = AcmeJwsOperation::NewAccount;
-    recover_uncertain_account_creation(
-        lifecycle,
-        receipt,
-        directory,
-        contacts,
-        public_key,
-        exchange,
-        transport,
-        signer,
-        AccountCreateBuffers {
-            payload: &mut payload,
-            response: &mut response,
-            jws: &mut jws,
-        },
-    )
-}
-
-fn account_public_key(
-    encoded: &[u8; CERTD_P256_PUBLIC_KEY_BYTES],
-) -> Result<P256Jwk, &'static str> {
-    if encoded[0] != 4 {
-        return Err("invalid certd account public key encoding");
-    }
-    P256Jwk::from_coordinates(
-        encoded[1..33]
-            .try_into()
-            .map_err(|_| "invalid certd account public key")?,
-        encoded[33..65]
-            .try_into()
-            .map_err(|_| "invalid certd account public key")?,
-    )
-    .map_err(|_| "invalid certd account public key")
+    .map_err(|_| "cannot restore active RSA ACME account")
 }
 
 fn load_account_record(
@@ -2045,48 +1527,6 @@ fn load_account_record(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn persist_account_record(
-    config: &AcmedConfig,
-    state: &mut impl DurableStateStore,
-    authenticator: &mut impl DurableAuthenticator,
-    previous_generation: u64,
-    phase: AcmedAccountPhase,
-    key_thumbprint: mrml_acme::JwkThumbprint,
-    contact_digest: [u8; 32],
-    account_url: Option<AcmeUrl>,
-) -> Result<u64, &'static str> {
-    let account = AcmedAccountRecord {
-        phase,
-        directory_generation: config.directory_generation,
-        account_generation: config.account_generation,
-        policy_generation: config.policy_generation,
-        account_identity: config.account_identity,
-        key_thumbprint,
-        contact_digest,
-        account_url,
-    };
-    let mut payload = [0u8; MAX_DURABLE_PAYLOAD];
-    let length = account
-        .encode(&mut payload)
-        .map_err(|_| "cannot encode ACME account state")?;
-    let durable = DurableRecord::prepare(
-        DurableNamespace::PublicState,
-        DurableRecordKind::Account,
-        DurableObjectId(config.account_identity),
-        previous_generation,
-        &payload[..length],
-        authenticator,
-    )
-    .map_err(|_| "cannot authenticate ACME account state")?;
-    let prepared = state
-        .prepare(&durable)
-        .map_err(|_| "cannot prepare ACME account state")?;
-    let committed = state
-        .commit(prepared)
-        .map_err(|_| "ACME account state commit uncertain")?;
-    Ok(committed.generation)
-}
-
 fn establish_order(
     config: &AcmedConfig,
     account: &AccountLifecycle,
@@ -3487,10 +2927,28 @@ fn certd_call(
     Ok(response.payload.len())
 }
 
+fn require_rsa_account_cutover(
+    config: &AcmedConfig,
+    loaded: Option<&(AcmedAccountRecord, u64)>,
+    key: &CertdPublicKey,
+) -> Result<AcmeUrl, &'static str> {
+    let (record, _) = loaded.ok_or(
+        "missing migrated ACME account: finish account rollover and certificate activation with the verified RSA migration predecessor",
+    )?;
+    if record.phase != AcmedAccountPhase::Active {
+        return Err("pending ACME account transition: finish account rollover and certificate activation with the verified RSA migration predecessor");
+    }
+    let contacts = account_contacts_digest(&[]).map_err(|_| "invalid ACME account contacts")?;
+    AcmedAccountRecord::require_active_rsa(Some(record), config, key, contacts)
+        .map_err(|_| "ACME account policy or RSA key mismatch: verify the migrated account and Certd RSA binding")
+}
+
 fn bootstrap_certd(
     config: &AcmedConfig,
     capability: &CertdChannelCapability,
     first_request_id: u64,
+    state: &HostedDurableStateStore,
+    authenticator: &mut impl DurableAuthenticator,
 ) -> Result<CertdBootstrap, &'static str> {
     let account_request = encode_certd_account_key_request(CertdAccountKeyRequest {
         account_identity: config.account_identity,
@@ -3498,7 +2956,7 @@ fn bootstrap_certd(
         account_generation: config.account_generation,
     })
     .map_err(|_| "invalid account key request")?;
-    let mut account_public = [0u8; CERTD_P256_PUBLIC_KEY_BYTES];
+    let mut account_public = [0u8; MAX_CERTD_PUBLIC_KEY_BYTES];
     let length = certd_call(
         capability,
         first_request_id,
@@ -3506,8 +2964,34 @@ fn bootstrap_certd(
         &account_request,
         &mut account_public,
     )?;
-    if length != account_public.len() || !p256_public_key_is_valid(&account_public) {
-        return Err("invalid certd account public key");
+    let account_public_key = CertdPublicKey::decode(&account_public[..length])
+        .map_err(|_| "invalid certd account public key")?;
+    let mut request_id = first_request_id
+        .checked_add(1)
+        .ok_or("channel request ID exhausted")?;
+    {
+        let loaded = load_account_record(config, state, authenticator)?;
+        require_rsa_account_cutover(config, loaded.as_ref(), &account_public_key)?;
+        let mut active_bytes = [0u8; MAX_CERTD_CHANNEL_PAYLOAD_BYTES];
+        let length = certd_call(
+            capability,
+            request_id,
+            CertdChannelOperation::GetActiveCertificateForRevocation,
+            &[],
+            &mut active_bytes,
+        )?;
+        let active = decode_certd_candidate_request(&active_bytes[..length])
+            .map_err(|_| "invalid active certificate publication")?;
+        if active.identity != config.identity
+            || active.directory_generation != config.directory_generation
+            || active.account_generation != config.account_generation
+            || active.policy_generation != config.policy_generation
+        {
+            return Err("active certificate policy mismatch: finish account rollover and certificate activation with the verified RSA migration predecessor");
+        }
+        active.chain.require_rsa_tls_chain()
+            .map_err(|_| "active certificate requires an RSA-3072 leaf and RSA SHA-256 chain; complete migration with the verified predecessor")?;
+        request_id = request_id.checked_add(1).ok_or("channel request ID exhausted")?;
     }
 
     let tls_request = encode_certd_tls_key_request(CertdTlsKeyRequest {
@@ -3517,31 +3001,25 @@ fn bootstrap_certd(
         identifier_set_digest: config.identifier_set_digest,
     })
     .map_err(|_| "invalid TLS key request")?;
-    let mut tls_response = [0u8; CERTD_TLS_KEY_RESPONSE_BYTES];
+    let mut tls_response = [0u8; MAX_CERTD_TLS_KEY_RESPONSE_BYTES];
     let length = certd_call(
         capability,
-        first_request_id
-            .checked_add(1)
-            .ok_or("channel request ID exhausted")?,
+        request_id,
         CertdChannelOperation::CreateTlsKeyGeneration,
         &tls_request,
         &mut tls_response,
     )?;
-    if length != tls_response.len()
-        || !p256_public_key_is_valid(&tls_response[..CERTD_P256_PUBLIC_KEY_BYTES])
-        || tls_response[CERTD_P256_PUBLIC_KEY_BYTES..]
-            .iter()
-            .all(|byte| *byte == 0)
-    {
-        return Err("invalid certd TLS key response");
+    let certificate_key = CertdPublicKey::decode_tls_response(&tls_response[..length])
+        .map_err(|_| "Certd TLS key is invalid or legacy: finish RSA-3072 migration with the verified predecessor")?;
+    if certificate_key == account_public_key {
+        return Err("certd reused an account key as the TLS key");
     }
 
+    request_id = request_id.checked_add(1).ok_or("channel request ID exhausted")?;
     let mut csr = [0u8; MAX_CSR_BYTES];
     let csr_length = certd_call(
         capability,
-        first_request_id
-            .checked_add(2)
-            .ok_or("channel request ID exhausted")?,
+        request_id,
         CertdChannelOperation::CreateCertificateSigningRequest,
         &tls_request,
         &mut csr,
@@ -3549,16 +3027,11 @@ fn bootstrap_certd(
     if csr_length < 4 || csr[0] != 0x30 {
         return Err("invalid certd certificate signing request");
     }
-    let mut tls_public_key = [0u8; CERTD_P256_PUBLIC_KEY_BYTES];
-    tls_public_key.copy_from_slice(&tls_response[..CERTD_P256_PUBLIC_KEY_BYTES]);
     Ok(CertdBootstrap {
-        account_public_key: account_public,
-        tls_public_key,
+        account_public_key,
         csr,
         csr_length,
-        next_request_id: first_request_id
-            .checked_add(3)
-            .ok_or("channel request ID exhausted")?,
+        next_request_id: request_id.checked_add(1).ok_or("channel request ID exhausted")?,
     })
 }
 

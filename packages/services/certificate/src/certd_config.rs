@@ -1,5 +1,5 @@
+use crate::{CertdPeerIdentity, certd_identifier_set_digest};
 use mrml_acme::{AcmeUrl, CertificateProfile, DnsIdentifier, MAX_CSR_IDENTIFIERS};
-use crate::certd_identifier_set_digest;
 use mrml_json::Value;
 
 pub const MAX_CERTD_CONFIG_BYTES: usize = 16 * 1024;
@@ -20,6 +20,7 @@ pub struct CertdConfig {
     pub account_generation: u64,
     pub identity: [u8; 16],
     pub key_generation: u64,
+    rsa_signing_provider: CertdPeerIdentity,
     pub policy_generation: u64,
     pub identifiers: [Option<DnsIdentifier>; MAX_CSR_IDENTIFIERS],
     pub identifier_count: u8,
@@ -42,8 +43,17 @@ pub enum CertdConfigError {
     ProductionNotEnabled,
     InvalidIdentity,
     InvalidGeneration,
+    LegacyKeyRequiresMigration,
+    UnsupportedKeyAlgorithm,
+    InvalidSigningProvider,
     InvalidIdentifiers,
     WildcardNotEnabled,
+}
+
+impl CertdConfig {
+    pub fn rsa_signing_provider(&self) -> CertdPeerIdentity {
+        self.rsa_signing_provider
+    }
 }
 
 pub fn parse_certd_config(source: &str) -> Result<CertdConfig, CertdConfigError> {
@@ -73,16 +83,34 @@ pub fn parse_certd_config(source: &str) -> Result<CertdConfig, CertdConfigError>
     ];
     if object
         .iter()
-        .any(|(key, _)| !FIELDS.contains(&key.as_str()))
+        .any(|(key, _)| !FIELDS.contains(&key.as_str()) && key.as_str() != "rsa_signing_provider")
     {
         return Err(CertdConfigError::UnknownField);
     }
-    if object.len() != FIELDS.len() {
+    if FIELDS.iter().any(|field| value.get(field).is_none()) {
         return Err(CertdConfigError::MissingField);
     }
-    if text(&value, "key_algorithm")? != "P-256" {
-        return Err(CertdConfigError::Malformed);
+    match text(&value, "key_algorithm")? {
+        "P-256" => return Err(CertdConfigError::LegacyKeyRequiresMigration),
+        "RSA-3072" => {}
+        _ => return Err(CertdConfigError::UnsupportedKeyAlgorithm),
     }
+    let provider = value
+        .get("rsa_signing_provider")
+        .filter(|provider| provider.as_object().is_some_and(|fields| fields.len() == 2))
+        .ok_or(CertdConfigError::InvalidSigningProvider)?;
+    let provider_id = |key| {
+        provider
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value != 0)
+            .ok_or(CertdConfigError::InvalidSigningProvider)
+    };
+    let rsa_signing_provider = CertdPeerIdentity {
+        uid: provider_id("uid")?,
+        gid: provider_id("gid")?,
+    };
     let directory_class = match text(&value, "directory_class")? {
         "local-test" => CertdDirectoryClass::LocalTest,
         "public-staging" => CertdDirectoryClass::PublicStaging,
@@ -161,6 +189,7 @@ pub fn parse_certd_config(source: &str) -> Result<CertdConfig, CertdConfigError>
         account_generation,
         identity,
         key_generation,
+        rsa_signing_provider,
         policy_generation,
         identifiers,
         identifier_count: list.len() as u8,
@@ -250,7 +279,7 @@ fn nibble(value: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
-    const CONFIG: &str = r#"{"directory_url":"https://acme-staging-v02.api.letsencrypt.org/directory","directory_generation":1,"directory_class":"public-staging","production_enabled":false,"account_identity":"11111111111111111111111111111111","account_generation":1,"identity":"22222222222222222222222222222222","key_generation":1,"policy_generation":1,"identifiers":["example.com","www.example.com"],"wildcard_enabled":false,"key_algorithm":"P-256","trust_store_sha256":"1111111111111111111111111111111111111111111111111111111111111111","maximum_validity_seconds":7776000,"minimum_remaining_lifetime_seconds":604800,"maximum_chain_length":4,"certificate_profile":"classic"}"#;
+    const CONFIG: &str = r#"{"directory_url":"https://acme-staging-v02.api.letsencrypt.org/directory","directory_generation":1,"directory_class":"public-staging","production_enabled":false,"account_identity":"11111111111111111111111111111111","account_generation":1,"identity":"22222222222222222222222222222222","key_generation":1,"policy_generation":1,"identifiers":["example.com","www.example.com"],"wildcard_enabled":false,"key_algorithm":"RSA-3072","rsa_signing_provider":{"uid":21007,"gid":21008},"trust_store_sha256":"1111111111111111111111111111111111111111111111111111111111111111","maximum_validity_seconds":7776000,"minimum_remaining_lifetime_seconds":604800,"maximum_chain_length":4,"certificate_profile":"classic"}"#;
 
     #[test]
     fn exact_policy_derives_stable_identifier_binding() {
@@ -264,9 +293,47 @@ mod tests {
     }
 
     #[test]
+    fn legacy_key_requires_migration_even_with_an_rsa_provider() {
+        let legacy_with_provider = CONFIG.replace("RSA-3072", "P-256");
+        let legacy_without_provider =
+            legacy_with_provider.replace(r#","rsa_signing_provider":{"uid":21007,"gid":21008}"#, "");
+        for source in [&legacy_with_provider, &legacy_without_provider] {
+            assert!(matches!(
+                parse_certd_config(source),
+                Err(CertdConfigError::LegacyKeyRequiresMigration)
+            ));
+        }
+        assert!(matches!(
+            parse_certd_config(&CONFIG.replace("RSA-3072", "RSA")),
+            Err(CertdConfigError::UnsupportedKeyAlgorithm)
+        ));
+    }
+
+    #[test]
+    fn rsa_configuration_requires_an_exact_nonzero_provider_peer() {
+        let peer = parse_certd_config(CONFIG).unwrap().rsa_signing_provider();
+        assert_eq!(peer.uid, 21007);
+        assert_eq!(peer.gid, 21008);
+        let missing = CONFIG.replace(r#","rsa_signing_provider":{"uid":21007,"gid":21008}"#, "");
+        assert!(matches!(
+            parse_certd_config(&missing),
+            Err(CertdConfigError::InvalidSigningProvider)
+        ));
+        for provider in [r#"{"uid":0,"gid":21008}"#, r#"{"uid":21007,"other":21008}"#] {
+            assert!(matches!(
+                parse_certd_config(&CONFIG.replace(r#"{"uid":21007,"gid":21008}"#, provider)),
+                Err(CertdConfigError::InvalidSigningProvider)
+            ));
+        }
+    }
+
+    #[test]
     fn unknown_fields_unsorted_names_and_implicit_production_fail_closed() {
         assert!(matches!(
-            parse_certd_config(&CONFIG.replace("}", ",\"extra\":true}")),
+            parse_certd_config(&CONFIG.replace(
+                r#""wildcard_enabled":false"#,
+                r#""wildcard_enabled":false,"extra":true"#
+            )),
             Err(CertdConfigError::UnknownField)
         ));
         assert!(matches!(

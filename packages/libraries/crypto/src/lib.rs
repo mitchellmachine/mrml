@@ -15,11 +15,9 @@ mod ml_dsa;
 mod ml_dsa87;
 #[cfg(feature = "runtime")]
 mod ml_kem;
-mod p256;
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(feature = "rsa_only")))]
 mod p384;
 mod poly1305;
-#[cfg(feature = "runtime")]
 mod rsa;
 #[cfg(feature = "tor_directory_fixture")]
 pub use rsa::{verify_authority_pair, verify_directory_sha256};
@@ -62,18 +60,16 @@ pub use ml_kem::{
     MlKem768Ciphertext, MlKem768DecapsulationKey, MlKem768EncapsulationKey, MlKemError,
     ml_kem_768_decapsulate, ml_kem_768_encapsulate, ml_kem_768_keygen,
 };
-pub use p256::P256SecretKey;
-pub use p256::{
-    P256Error, ecdsa_p256_digest_verify_raw, ecdsa_p256_sha256_verify, encode_der_signature,
-    p256_public_key_is_valid,
-};
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(feature = "rsa_only")))]
 pub use p384::{P384Error, ecdsa_p384_sha384_verify};
 pub use poly1305::poly1305;
-#[cfg(feature = "runtime")]
 pub use rsa::{
-    RsaError, rsa_pkcs1_sha256_sign, rsa_pkcs1_sha256_verify, rsa_pss_sha256_sign,
-    rsa_pss_sha256_verify,
+    RsaError, rsa_pkcs1_sha256_sign, rsa_pkcs1_sha256_sign_digest, rsa_pkcs1_sha256_verify,
+    rsa_pkcs1_sha256_verify_digest,
+};
+pub use rsa::{
+    rsa_pss_sha256_sign, rsa_pss_sha256_sign_digest, rsa_pss_sha256_verify,
+    rsa_pss_sha256_verify_digest,
 };
 pub use sha3::{Sha3_256, Sha3_512, Shake128, Shake256};
 pub use sha256::Sha256;

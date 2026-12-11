@@ -1,0 +1,47 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.test.tls-rsa-cutover"
+kind = "test"
+name = "mrml-tls-rsa-cutover"
+profile = "test"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_tls_rsa_cutover"
+
+[rust]
+crate_name = "mrml_tls_rsa_cutover"
+crate_type = "lib"
+source = "packages/tests/tls-rsa-cutover/src/lib.rs"
+
+[[dependency]]
+alias = "mrml_tls"
+compile_name = "mrml-tls"
+package = "org.mrml.library.tls"
+provider_profile = "rsaonly"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_http"
+compile_name = "mrml-http"
+package = "org.mrml.library.http"
+provider_profile = "rsaonly"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"

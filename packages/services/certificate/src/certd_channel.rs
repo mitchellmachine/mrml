@@ -11,6 +11,8 @@ const VERSION: u16 = 1;
 pub enum CertdChannelRole {
     Gitd = 1,
     Acmed = 2,
+    RsaProvider = 3,
+    P384Provider = 4,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +33,8 @@ pub enum CertdChannelOperation {
     RequestCertificateKeyProofForRevocation = 24,
     GetActiveCertificateForRevocation = 25,
     CreateAccountRolloverInnerJws = 26,
+    SignBoundRsaDigest = 32,
+    SignP384CertificateVerify = 33,
 }
 
 impl CertdChannelOperation {
@@ -51,6 +55,8 @@ impl CertdChannelOperation {
             24 => Self::RequestCertificateKeyProofForRevocation,
             25 => Self::GetActiveCertificateForRevocation,
             26 => Self::CreateAccountRolloverInnerJws,
+            32 => Self::SignBoundRsaDigest,
+            33 => Self::SignP384CertificateVerify,
             _ => return None,
         })
     }
@@ -79,6 +85,8 @@ impl CertdChannelOperation {
                     | Self::GetActiveCertificateForRevocation
                     | Self::CreateAccountRolloverInnerJws
             ),
+            CertdChannelRole::RsaProvider => matches!(self, Self::SignBoundRsaDigest),
+            CertdChannelRole::P384Provider => matches!(self, Self::SignP384CertificateVerify),
         }
     }
 }
@@ -231,6 +239,8 @@ pub fn decode_certd_channel_request<'a>(
     let role = match input[10] {
         1 => CertdChannelRole::Gitd,
         2 => CertdChannelRole::Acmed,
+        3 => CertdChannelRole::RsaProvider,
+        4 => CertdChannelRole::P384Provider,
         _ => return Err(CertdChannelError::InvalidFrame),
     };
     let operation =

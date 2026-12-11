@@ -247,7 +247,14 @@ fn integer(input: &[u8], at: &mut usize) -> Option<U384> {
     let end = at.checked_add(length)?;
     let mut bytes = input.get(*at..end)?;
     *at = end;
-    if bytes.first() == Some(&0) {
+    let first = *bytes.first()?;
+    if first & 0x80 != 0 {
+        return None;
+    }
+    if first == 0 {
+        if bytes.get(1)? & 0x80 == 0 {
+            return None;
+        }
         bytes = &bytes[1..];
     }
     let value = from_be(bytes)?;
@@ -309,6 +316,15 @@ pub fn ecdsa_p384_sha384_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signature_integers_are_canonical_positive_der() {
+        assert!(integer(&[2, 1, 1], &mut 0).is_some());
+        assert!(integer(&[2, 2, 0, 0x80], &mut 0).is_some());
+        assert!(integer(&[2, 1, 0x80], &mut 0).is_none());
+        assert!(integer(&[2, 2, 0, 1], &mut 0).is_none());
+        assert!(integer(&[2, 1, 0], &mut 0).is_none());
+    }
+
     #[test]
     fn verifies_independent_openssl_signature_when_configured() {
         let Some(public_path) = mrml_runtime::environment_variable("MRML_P384_TEST_PUBLIC_DER")

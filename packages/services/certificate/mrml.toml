@@ -249,25 +249,9 @@ path = "packages/services/certificate/src/certificate.rs"
 reason = "Compile the checked-in local-acme-root.pem public certificate into the certificate validation fixture, not the runtime trust store."
 
 [[build_input]]
-fingerprint = "fnv1a64:60a426f6509e8689"
-id = "external-command.audit-sign-tls13-certificate-verify.openssl.11"
-kind = "external-command"
-line = 282
-path = "packages/services/certificate/src/challenge_tls_alpn_hosted.rs"
-reason = "Use OpenSSL only in the local TLS-ALPN integration test for sign_tls13_certificate_verify, with temporary test keys."
-
-[[build_input]]
-fingerprint = "fnv1a64:f5f39edd71a06566"
-id = "external-command.audit-tcp-443-role-completes-exact-acme-tls-1-loopback.openssl.12"
-kind = "external-command"
-line = 364
-path = "packages/services/certificate/src/challenge_tls_alpn_hosted.rs"
-reason = "Use OpenSSL only in the local TLS-ALPN integration test for tcp_443_role_completes_exact_acme_tls_1_loopback, with temporary test keys."
-
-[[build_input]]
-fingerprint = "fnv1a64:f5f39fdd71a06719"
-id = "external-command.audit-tcp-443-role-completes-exact-acme-tls-1-loopback.openssl.13"
-kind = "external-command"
-line = 390
-path = "packages/services/certificate/src/challenge_tls_alpn_hosted.rs"
-reason = "Use OpenSSL only in the local TLS-ALPN integration test for tcp_443_role_completes_exact_acme_tls_1_loopback, with temporary test keys."
+fingerprint = "fnv1a64:7ea7794defef7293"
+id = "included-file.audit-renewal-lifetime-p384-public-fixture"
+kind = "included-file"
+line = 14
+path = "packages/services/certificate/src/renewal_executor/tests/renewal_lifetime_fixture.rs"
+reason = "Compile only public certificate bytes into the offline 90-to-64-day renewal fixture."

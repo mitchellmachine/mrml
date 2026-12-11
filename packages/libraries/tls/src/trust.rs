@@ -24,7 +24,11 @@ pub fn verify_server_chain_at(
     }
     let last = Certificate::parse(chain[chain.len() - 1])?;
     for root_der in approved_roots {
-        let root = Certificate::parse(root_der)?;
+        let root = match Certificate::parse(root_der) {
+            Ok(root) => root,
+            Err(CertificateError::UnsupportedAlgorithm) => continue,
+            Err(error) => return Err(error),
+        };
         root.require_certificate_signing()?;
         root.verify_time(now_unix)?;
         let subordinate_ca_count =

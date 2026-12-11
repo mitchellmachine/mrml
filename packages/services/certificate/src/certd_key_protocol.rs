@@ -1,7 +1,79 @@
+use crate::{
+    ExpectedCertificateKey, RSA3072_SIGNATURE_BYTES, RsaJwk, TlsKeyIdentity, rsa3072_key_identity,
+};
+use mrml_acme::{AccountJwk, JoseError, JwkThumbprint};
+
 pub const CERTD_ACCOUNT_KEY_REQUEST_BYTES: usize = 32;
 pub const CERTD_TLS_KEY_REQUEST_BYTES: usize = 64;
-pub const CERTD_P256_PUBLIC_KEY_BYTES: usize = 65;
-pub const CERTD_TLS_KEY_RESPONSE_BYTES: usize = 97;
+pub const MAX_CERTD_PUBLIC_KEY_BYTES: usize = RSA3072_SIGNATURE_BYTES;
+pub const MAX_CERTD_TLS_KEY_RESPONSE_BYTES: usize = MAX_CERTD_PUBLIC_KEY_BYTES + 32;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum CertdPublicKey {
+    Rsa3072(RsaJwk),
+}
+
+impl<'a> From<&'a CertdPublicKey> for AccountJwk<'a> {
+    fn from(key: &'a CertdPublicKey) -> Self {
+        match key {
+            CertdPublicKey::Rsa3072(key) => key.into(),
+        }
+    }
+}
+
+impl From<CertdPublicKey> for ExpectedCertificateKey {
+    fn from(key: CertdPublicKey) -> Self {
+        match key {
+            CertdPublicKey::Rsa3072(key) => Self::Rsa3072(key),
+        }
+    }
+}
+
+impl CertdPublicKey {
+    pub fn thumbprint(&self) -> Result<JwkThumbprint, JoseError> {
+        AccountJwk::from(self).thumbprint()
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, CertdKeyProtocolError> {
+        let error = CertdKeyProtocolError::InvalidPublicKey;
+        if input.len() != RSA3072_SIGNATURE_BYTES {
+            return Err(error);
+        }
+        RsaJwk::from_components(input, &[1, 0, 1]).map(Self::Rsa3072).map_err(|_| error)
+    }
+
+    pub fn key_identity(&self) -> Result<TlsKeyIdentity, CertdKeyProtocolError> {
+        let Self::Rsa3072(key) = self;
+        rsa3072_key_identity(key).map_err(|_| CertdKeyProtocolError::InvalidPublicKey)
+    }
+
+    pub fn write(&self, output: &mut [u8]) -> Result<usize, CertdKeyProtocolError> {
+        let Self::Rsa3072(key) = self;
+        self.key_identity()?;
+        let bytes = key.modulus();
+        output
+            .get_mut(..bytes.len())
+            .ok_or(CertdKeyProtocolError::InvalidLength)?
+            .copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    pub fn decode_tls_response(input: &[u8]) -> Result<Self, CertdKeyProtocolError> {
+        let (encoded, identity) = input
+            .split_at_checked(
+                input
+                    .len()
+                    .checked_sub(32)
+                    .ok_or(CertdKeyProtocolError::InvalidLength)?,
+            )
+            .ok_or(CertdKeyProtocolError::InvalidLength)?;
+        let key = Self::decode(encoded)?;
+        if identity != key.key_identity()?.0 {
+            return Err(CertdKeyProtocolError::InvalidPublicKey);
+        }
+        Ok(key)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CertdAccountKeyRequest {
@@ -87,19 +159,6 @@ pub fn decode_certd_tls_key_request(
     Ok(request)
 }
 
-pub fn encode_certd_tls_key_response(
-    public_key: [u8; CERTD_P256_PUBLIC_KEY_BYTES],
-    key_identity: [u8; 32],
-) -> Result<[u8; CERTD_TLS_KEY_RESPONSE_BYTES], CertdKeyProtocolError> {
-    if public_key[0] != 4 || key_identity == [0; 32] {
-        return Err(CertdKeyProtocolError::InvalidPublicKey);
-    }
-    let mut output = [0u8; CERTD_TLS_KEY_RESPONSE_BYTES];
-    output[..CERTD_P256_PUBLIC_KEY_BYTES].copy_from_slice(&public_key);
-    output[CERTD_P256_PUBLIC_KEY_BYTES..].copy_from_slice(&key_identity);
-    Ok(output)
-}
-
 fn validate_account(request: CertdAccountKeyRequest) -> Result<(), CertdKeyProtocolError> {
     if request.account_identity == [0; 16] {
         return Err(CertdKeyProtocolError::InvalidIdentity);
@@ -164,9 +223,9 @@ mod tests {
             decode_certd_tls_key_request(&[0; CERTD_TLS_KEY_REQUEST_BYTES]),
             Err(CertdKeyProtocolError::InvalidIdentity)
         );
-        assert_eq!(
-            encode_certd_tls_key_response([0; 65], [1; 32]),
+        assert!(matches!(
+            CertdPublicKey::decode_tls_response(&[0; 97]),
             Err(CertdKeyProtocolError::InvalidPublicKey)
-        );
+        ));
     }
 }

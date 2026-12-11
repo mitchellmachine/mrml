@@ -1,4 +1,4 @@
-use mrml_acme::DnsIdentifier;
+use mrml_acme::{CsrError, DnsIdentifier, MAX_CSR_IDENTIFIERS};
 use mrml_crypto::Sha256;
 
 /// Reproduces the sealed certd policy binding on every platform. Callers
@@ -12,6 +12,27 @@ pub fn certd_identifier_set_digest(identifiers: &[Option<DnsIdentifier>]) -> [u8
         digest.update(identifier.as_str().as_bytes());
     }
     digest.finalize()
+}
+
+pub(crate) fn configured_csr_binding(
+    identifiers: &[DnsIdentifier],
+    expected_digest: [u8; 32],
+) -> Result<[u8; 32], CsrError> {
+    if identifiers.is_empty() || identifiers.len() > MAX_CSR_IDENTIFIERS {
+        return Err(CsrError::SigningUnavailable);
+    }
+    let mut configured = [None; MAX_CSR_IDENTIFIERS];
+    let mut digest = Sha256::new();
+    digest.update(b"mrml-acme-csr-identifiers-v1\0");
+    for (entry, identifier) in configured.iter_mut().zip(identifiers) {
+        *entry = Some(*identifier);
+        digest.update(&(identifier.as_str().len() as u16).to_be_bytes());
+        digest.update(identifier.as_str().as_bytes());
+    }
+    if certd_identifier_set_digest(&configured[..identifiers.len()]) != expected_digest {
+        return Err(CsrError::SigningUnavailable);
+    }
+    Ok(digest.finalize())
 }
 
 #[cfg(test)]
