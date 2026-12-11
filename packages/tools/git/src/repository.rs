@@ -1402,19 +1402,27 @@ impl Repository {
         checksum: ObjectId,
         remaining: &mut usize,
     ) -> Result<usize, RepositoryError> {
+        Ok(self.verified_pack_index_entries(checksum, remaining)?.len())
+    }
+
+    pub(super) fn verified_pack_index_entries(
+        &self,
+        checksum: ObjectId,
+        remaining: &mut usize,
+    ) -> Result<Vector<mrml_git_core::PackIndexEntry>, RepositoryError> {
         let stem = mrml_runtime::mrml_format!("objects/pack/pack-{}", checksum.to_hex());
         let open = |suffix: &str| -> Result<Vector<u8>, RepositoryError> {
             let path = join_path(&self.git_dir, &mrml_runtime::mrml_format!("{stem}.{suffix}"));
             Ok(read_open_file_bounded(File::open_regular(&path)?, 64 * 1024 * 1024)?)
         };
         let pack = open("pack")?;
-        let (objects, entries) =
+        let (_, entries) =
             mrml_git_core::parse_pack_with_index_bounded(&pack, self.object_format, remaining)?;
         if !pack.ends_with(checksum.as_bytes()) { return Err(RepositoryError::InvalidReference); }
         let expected = crate::build_pack_index_v2(self.object_format, &entries, checksum)
             .map_err(|_| RepositoryError::InvalidReference)?;
         if open("idx")? != expected { return Err(RepositoryError::InvalidReference); }
-        Ok(objects.len())
+        Ok(entries)
     }
 
     /// Default revision order selects the newest pending committer time, retaining
@@ -1756,7 +1764,77 @@ impl Repository {
         self.physical_ref_roots(false)
     }
 
+    pub fn show_ref_listing(
+        start: &str,
+        include_head: bool,
+        dereference: bool,
+        abbreviation: Option<usize>,
+        mut select: impl FnMut(&str) -> bool,
+    ) -> Result<Vector<(Text, Text, Option<Text>)>, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let mut refs = repo.physical_ref_records(true)?;
+        if repo.linked_admin.is_some() {
+            let admin = repo.worktree_admin();
+            let admin_entries = read_directory(admin)?;
+            if let Some(private) = admin_entries.iter().find(|entry| entry.name == "refs") {
+                if private.is_symlink || !private.is_directory
+                    || !read_directory(&join_path(admin, "refs"))?.is_empty()
+                {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+            }
+            if refs.iter().any(|(name, _)| {
+                matches!(name.split('/').nth(1), Some("bisect" | "rewritten" | "worktree"))
+            }) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        let head = if include_head { repo.head_record(repo.worktree_admin(), &refs)? } else { None };
+        if let Some(id) = head {
+            refs.push(("HEAD".into(), id));
+        }
+        refs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let refs: Vector<_> = refs.into_iter()
+            .filter(|(name, _)| name == "HEAD" || select(name))
+            .collect();
+        let names = if abbreviation.is_some_and(|length| length < repo.object_format.hash_len() * 2)
+            && !refs.is_empty()
+        {
+            if abbreviation == Some(0) {
+                repo.recovery_log_config()?;
+            }
+            Some(repo.object_names_for_abbreviation(true)?)
+        } else {
+            None
+        };
+        let format_id = |id: ObjectId| -> Result<Text, RepositoryError> {
+            let hex = id.to_hex();
+            if let Some((ids, automatic)) = &names {
+                let minimum = abbreviation.filter(|length| *length != 0).unwrap_or(*automatic).max(4);
+                let length = Self::unique_object_prefix_len(ids, id, &hex, minimum)?;
+                return Ok(Text::from(&hex[..length]));
+            }
+            Ok(hex)
+        };
+        refs.into_iter().map(|(name, id)| {
+            let peeled = if dereference {
+                repo.peeled_tag_target(id)?
+            } else {
+                repo.read_object(id)?;
+                None
+            };
+            Ok((name, format_id(id)?, peeled.map(format_id).transpose()?))
+        }).collect()
+    }
+
     fn physical_ref_roots(&self, include_remote_head: bool) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
+        let mut refs = self.physical_ref_records(include_remote_head)?;
+        refs.push(("HEAD".into(), self.graph_head(self.worktree_admin(), &refs)?));
+        refs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        Ok(refs)
+    }
+
+    fn physical_ref_records(&self, include_remote_head: bool) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
         let admin = read_directory(&self.git_dir)?;
         for entry in &admin {
             if matches!(entry.name.as_str(), "shallow" | "commondir" | "reftable" | "packed-refs.lock")
@@ -1788,12 +1866,17 @@ impl Repository {
             }
             refs.push((name, id));
         }
-        refs.push(("HEAD".into(), self.graph_head(self.worktree_admin(), &refs)?));
-        refs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        if refs.len() > MAX_WORKTREE_ENTRIES {
+            return Err(RepositoryError::TooManyFiles);
+        }
         Ok(refs)
     }
 
     fn graph_head(&self, admin: &str, refs: &[(Text, ObjectId)]) -> Result<ObjectId, RepositoryError> {
+        self.head_record(admin, refs)?.ok_or(RepositoryError::ReferenceMissing)
+    }
+
+    fn head_record(&self, admin: &str, refs: &[(Text, ObjectId)]) -> Result<Option<ObjectId>, RepositoryError> {
         let head_path = join_path(admin, "HEAD");
         let head = read_open_file_bounded(File::open_regular(&head_path)?, 4096)?;
         let value = core::str::from_utf8(&head).map_err(|_| RepositoryError::InvalidReference)?.trim_end_matches(['\r','\n']);
@@ -1802,10 +1885,9 @@ impl Repository {
             if !target.starts_with("refs/heads/") {
                 return Err(RepositoryError::UnsupportedLayout);
             }
-            refs.iter().find(|(name, _)| name == target).map(|(_, id)| *id)
-                .ok_or(RepositoryError::ReferenceMissing)
+            Ok(refs.iter().find(|(name, _)| name == target).map(|(_, id)| *id))
         } else {
-            ObjectId::parse_for(self.object_format, value).ok_or(RepositoryError::InvalidReference)
+            ObjectId::parse_for(self.object_format, value).map(Some).ok_or(RepositoryError::InvalidReference)
         }
     }
 
@@ -2040,28 +2122,36 @@ impl Repository {
         Ok(self.packed_reference_records()?.into_iter().map(|(name, id, _)| (name, id)).collect())
     }
 
-    fn verify_packed_peel(&self, mut id: ObjectId, expected: ObjectId) -> Result<(), RepositoryError> {
+    fn verify_packed_peel(&self, id: ObjectId, expected: ObjectId) -> Result<(), RepositoryError> {
+        if self.peeled_tag_target(id)? == Some(expected) {
+            Ok(())
+        } else {
+            Err(RepositoryError::InvalidReference)
+        }
+    }
+
+    fn peeled_tag_target(&self, mut id: ObjectId) -> Result<Option<ObjectId>, RepositoryError> {
         let invalid = RepositoryError::InvalidReference;
-        let mut target_kind = ObjectKind::Tag;
+        let mut target_kind = None;
         for _ in 0..128 {
             let object = self.read_object(id)?;
-            if object.kind != target_kind {
+            if target_kind.is_some_and(|kind| object.kind != kind) {
                 return Err(invalid);
             }
-            if target_kind != ObjectKind::Tag {
-                return if id == expected { Ok(()) } else { Err(invalid) };
+            if object.kind != ObjectKind::Tag {
+                return Ok(target_kind.map(|_| id));
             }
             let text = core::str::from_utf8(&object.contents).map_err(|_| invalid)?;
             let mut lines = text.lines();
             id = lines.next().and_then(|line| line.strip_prefix("object "))
                 .and_then(|hex| ObjectId::parse_for(self.object_format, hex)).ok_or(invalid)?;
-            target_kind = match lines.next().and_then(|line| line.strip_prefix("type ")) {
+            target_kind = Some(match lines.next().and_then(|line| line.strip_prefix("type ")) {
                 Some("commit") => ObjectKind::Commit,
                 Some("tree") => ObjectKind::Tree,
                 Some("blob") => ObjectKind::Blob,
                 Some("tag") => ObjectKind::Tag,
                 _ => return Err(invalid),
-            };
+            });
         }
         Err(RepositoryError::TooDeep)
     }

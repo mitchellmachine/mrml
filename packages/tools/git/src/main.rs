@@ -627,6 +627,71 @@ fn verified_ref_output(flag: &str) -> Option<VerifiedRefOutput> {
     }
 }
 
+fn show_ref_listing(repository: Option<&str>, args: &[Text]) -> Result<()> {
+    let mut head = false;
+    let mut branches = false;
+    let mut tags = false;
+    let mut dereference = false;
+    let mut hash_only = false;
+    let mut abbreviation = None;
+    let mut options = true;
+    let mut patterns = Vector::new();
+    for arg in args {
+        if options && arg.starts_with('-') {
+            match arg.as_str() {
+                "--" => options = false,
+                "--head" => head = true,
+                "--branches" | "--heads" => branches = true,
+                "--tags" => tags = true,
+                "-d" | "--dereference" => dereference = true,
+                "-s" | "--hash" => hash_only = true,
+                "--abbrev" => abbreviation = Some(0),
+                _ => {
+                    let length = if let Some(value) = arg.strip_prefix("--abbrev=") {
+                        value
+                    } else if let Some(value) = arg.strip_prefix("--hash=").or_else(|| arg.strip_prefix("-s")) {
+                        hash_only = true;
+                        value
+                    } else {
+                        return Err(anyhow!("unsupported show-ref listing option {}", arg));
+                    };
+                    let length = length.parse::<usize>()
+                        .map_err(|_| anyhow!("show-ref abbreviation requires a nonnegative length"))?;
+                    abbreviation = (length > 0).then_some(length);
+                }
+            }
+        } else {
+            if patterns.len() >= 64 || arg.len() > 4096 {
+                return Err(anyhow!("show-ref listing pattern limit exceeded"));
+            }
+            patterns.push(arg.as_str());
+        }
+    }
+
+    let rows = Repository::show_ref_listing(repository.unwrap_or("."), head, dereference, abbreviation, |name| {
+        ((!branches && !tags)
+            || branches && name.starts_with("refs/heads/")
+            || tags && name.starts_with("refs/tags/"))
+            && (patterns.is_empty() || patterns.iter().any(|pattern| {
+                name.strip_suffix(*pattern).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+            }))
+    }).map_err(|error| anyhow!("{}", error))?;
+    if rows.is_empty() {
+        mrml_runtime::exit_process(1);
+    }
+    for (name, id, peeled) in rows {
+        if hash_only {
+            println!("{}", id);
+        } else {
+            println!("{} {}", id, name);
+        }
+        if let Some(peeled) = peeled {
+            println!("{} {}^{{}}", peeled, name);
+        }
+    }
+    Ok(())
+}
+
 fn show_ref_exclude_existing(repository: Option<&str>, prefix: &str) -> Result<()> {
     let input = mrml_runtime::read_stdin_to_end()
         .map_err(|error| anyhow!("could not read ref records from stdin: {:?}", error))?;
@@ -3210,26 +3275,6 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        "show-ref" if tail.iter().all(|flag| matches!(flag.as_str(), "--branches" | "--heads" | "--tags")) => {
-            let repo = native_repository(repository)?;
-            let mut found = false;
-            if tail.is_empty() || tail.iter().any(|flag| matches!(flag.as_str(), "--branches" | "--heads")) {
-                for (name, id) in repo.branches().map_err(|error| anyhow!("{}", error))? {
-                    found = true;
-                    println!("{} refs/heads/{}", id, name);
-                }
-            }
-            if tail.is_empty() || tail.iter().any(|flag| flag == "--tags") {
-                for (name, id) in repo.tags().map_err(|error| anyhow!("{}", error))? {
-                    found = true;
-                    println!("{} refs/tags/{}", id, name);
-                }
-            }
-            if !tail.is_empty() && !found {
-                mrml_runtime::exit_process(1);
-            }
-            Ok(())
-        }
         "show-ref" if matches!(tail, [flag] if flag == "--exclude-existing" || flag.starts_with("--exclude-existing=")) => {
             let prefix = tail[0].strip_prefix("--exclude-existing=").unwrap_or("");
             show_ref_exclude_existing(repository, prefix)
@@ -3252,6 +3297,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     mrml_runtime::exit_process(1)
                 }
             }
+        }
+        "show-ref" if !tail.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--verify") => {
+            show_ref_listing(repository, tail)
         }
         "show-ref" => {
             let (output, args) = match tail {
