@@ -598,6 +598,7 @@ fn help() {
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
+        "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
@@ -610,6 +611,56 @@ fn help() {
     println!(
         "\nPulls are fast-forward only. Native SSH is experimental and disabled unless MRML_GIT_EXPERIMENTAL_SSH=1; HTTPS is the production transport. Private-key files are disabled by default and accepted only by the explicit development provider with MRML_GIT_DEVELOPMENT_KEY_FILES=1; production uses narrow signer and credential providers. Capability-authorized isolated service routing remains planned. Fetch and clone install advertised branch references only; tag references are not installed. No command invokes host Git, GnuPG, or OpenSSH."
     );
+}
+
+fn is_rev_parse_short(args: &[Text]) -> bool {
+    args.iter()
+        .take_while(|arg| *arg != "--end-of-options" && *arg != "--")
+        .any(|arg| arg == "--short" || arg.starts_with("--short="))
+}
+
+fn rev_parse_short_missing(quiet: bool) -> ! {
+    if quiet {
+        mrml_runtime::exit_process(1);
+    }
+    let _ = mrml_runtime::write_stderr(format_args!("fatal: Needed a single revision\n"));
+    mrml_runtime::exit_process(128);
+}
+
+fn rev_parse_short(repository: Option<&str>, args: &[Text]) -> Result<()> {
+    let mut options = true;
+    let mut quiet = false;
+    let mut minimum = None;
+    let mut revision = None;
+    let mut multiple = false;
+    for arg in args {
+        if options && arg.starts_with('-') {
+            match arg.as_str() {
+                "--end-of-options" => options = false,
+                "--verify" => {}
+                "--quiet" | "-q" => quiet = true,
+                "--short" => minimum = None,
+                option => {
+                    let value = option.strip_prefix("--short=")
+                        .ok_or_else(|| anyhow!("unsupported rev-parse --short option {}", option))?;
+                    minimum = Some(value.parse::<usize>()
+                        .map_err(|_| anyhow!("rev-parse --short requires a nonnegative length"))?);
+                }
+            }
+        } else {
+            multiple |= revision.replace(arg).is_some();
+        }
+    }
+    let Some(revision) = revision.filter(|_| !multiple) else {
+        rev_parse_short_missing(quiet);
+    };
+    checked_positionals(core::slice::from_ref(revision))?;
+    match Repository::verified_short_revision_at(repository.unwrap_or("."), revision, minimum) {
+        Ok(id) => println!("{}", id),
+        Err(mrml_git::RepositoryError::ReferenceMissing) => rev_parse_short_missing(quiet),
+        Err(error) => return Err(anyhow!("{}", error)),
+    }
+    Ok(())
 }
 
 fn is_show_ref_verification(args: &[Text]) -> bool {
@@ -3211,6 +3262,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        "rev-parse" if is_rev_parse_short(tail) => rev_parse_short(repository, tail),
         "rev-parse" if matches!(tail, [head] if head == "HEAD")
             || matches!(tail, [flag, _] if flag == "--verify") =>
         {
@@ -3540,7 +3592,8 @@ fn application_main() -> Result<()> {
         Cli::parse(mrml_runtime::command_arguments()).map_err(|error| anyhow!("{}", error))?;
     let result = dispatch(&cli).context("mrml-git");
     let verify_revision = cli.command == "rev-parse"
-        && cli.arguments.first().is_some_and(|arg| arg == "--verify");
+        && (cli.arguments.first().is_some_and(|arg| arg == "--verify")
+            || is_rev_parse_short(&cli.arguments));
     let inspect_tag_kind = cli.command == "cat-file"
         && matches!(&cli.arguments[..], [flag, selector] if flag == "-t"
             && (selector.starts_with("refs/tags/") || selector.ends_with("^{commit}") || selector.ends_with("^{tag}"))

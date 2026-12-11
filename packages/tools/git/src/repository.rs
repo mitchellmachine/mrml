@@ -680,10 +680,33 @@ impl Repository {
     }
 
     pub fn verified_revision_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
+        Self::discover_layout(start, true)?.verified_revision(revision)
+    }
+
+    /// Resolve and verify the complete object ID before choosing its display prefix.
+    pub fn verified_short_revision_at(
+        start: &str, revision: &str, minimum: Option<usize>,
+    ) -> Result<Text, RepositoryError> {
+        let name = revision.strip_prefix("refs/").unwrap_or(revision);
+        if name.split_once('/').is_some_and(|(namespace, _)| {
+            ["worktree", "bisect", "rewritten"]
+                .iter()
+                .any(|private| namespace.eq_ignore_ascii_case(private))
+        }) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
         let repo = Self::discover_layout(start, true)?;
+        let id = repo.verified_revision(revision)?;
+        repo.read_object(id)?;
+        let length = minimum.map_or(0, |length| length.max(4));
+        let prefixes = repo.ref_display_prefixes(Some(length))?;
+        Self::render_ref_id(id, prefixes.as_ref())
+    }
+
+    fn verified_revision(&self, revision: &str) -> Result<ObjectId, RepositoryError> {
         if revision == "HEAD^1" {
-            let parent = repo.resolve_revision(revision)?;
-            repo.read_commit(parent)?;
+            let parent = self.resolve_revision(revision)?;
+            self.read_commit(parent)?;
             return Ok(parent);
         }
         let tag_only = revision.strip_suffix("^{tag}");
@@ -692,7 +715,7 @@ impl Repository {
             None => (tag_only.unwrap_or(revision), false),
         };
         let id = if name == "FETCH_HEAD" {
-            let file = File::open_regular(&join_path(repo.worktree_admin(), "FETCH_HEAD"))?;
+            let file = File::open_regular(&join_path(self.worktree_admin(), "FETCH_HEAD"))?;
             let bytes = read_open_file_bounded(file, 8192)?;
             let line = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
             let line = line.strip_suffix('\n').unwrap_or(line);
@@ -700,29 +723,29 @@ impl Repository {
             if description.is_empty() || description.chars().any(char::is_control) {
                 return Err(RepositoryError::InvalidReference);
             }
-            let id = ObjectId::parse_for(repo.object_format, oid).ok_or(RepositoryError::InvalidReference)?;
-            repo.read_object(id)?;
+            let id = ObjectId::parse_for(self.object_format, oid).ok_or(RepositoryError::InvalidReference)?;
+            self.read_object(id)?;
             id
-        } else if name == "HEAD" || ObjectId::parse_for(repo.object_format, name).is_some() {
-            repo.resolve_revision(name)?
+        } else if name == "HEAD" || ObjectId::parse_for(self.object_format, name).is_some() {
+            self.resolve_revision(name)?
         } else if name.starts_with("refs/") {
-            repo.read_reference(name)?.ok_or(RepositoryError::ReferenceMissing)?
+            self.read_reference(name)?.ok_or(RepositoryError::ReferenceMissing)?
         } else {
             // Search explicit ref namespaces in Git's precedence order.
             let mut found = None;
             for prefix in ["refs", "refs/tags", "refs/heads", "refs/remotes"] {
                 let reference = mrml_runtime::mrml_format!("{prefix}/{name}");
-                if let Some(id) = repo.read_reference(&reference)? {
+                if let Some(id) = self.read_reference(&reference)? {
                     found = Some(id);
                     break;
                 }
             }
             found.ok_or(RepositoryError::ReferenceMissing)?
         };
-        if tag_only.is_some() && repo.read_object(id)?.kind != ObjectKind::Tag {
+        if tag_only.is_some() && self.read_object(id)?.kind != ObjectKind::Tag {
             return Err(RepositoryError::InvalidReference);
         }
-        if commit_only { repo.peel_commit(id) } else { Ok(id) }
+        if commit_only { self.peel_commit(id) } else { Ok(id) }
     }
 
     /// Verify the stored target of HEAD or a fully qualified local branch or tag.
