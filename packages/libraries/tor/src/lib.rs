@@ -25,9 +25,11 @@
 #[cfg(test)]
 extern crate std;
 
+mod admission;
 mod consumer;
 mod stream;
 pub mod wire;
+pub use admission::{OwnerAdmission, OwnerCircuit, ScopedCircuitTransport};
 pub use consumer::{ConsumerSlot, OwnedCircuit};
 pub use stream::{
     CircuitTransport, Connect, Destination, Error, Isolation, OutboundStream, RetiringStream,

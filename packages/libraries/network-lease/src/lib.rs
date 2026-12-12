@@ -3,6 +3,7 @@
 
 //! Ownership contract for a single Network-admitted updater stream.
 //! Network retains the stream selection until fenced I/O has drained.
+pub mod circuit;
 pub mod guest;
 
 use core::num::NonZeroU64;

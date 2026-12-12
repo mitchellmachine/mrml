@@ -128,6 +128,8 @@ impl<C: CircuitTransport> CircuitTransport for OwnedCircuit<'_, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::{OwnerAdmission, ScopedCircuitTransport, stream_request};
+    use mrml_network_lease::circuit::{CircuitRoute, CircuitScope};
 
     enum Reply {
         AtDeadline,
@@ -136,6 +138,7 @@ mod tests {
     }
 
     struct FixtureOwner<'a> {
+        owner_scope: Option<(CircuitScope<'static, u64>, &'a Cell<bool>)>,
         request: Connect<'static, u64>,
         now: &'a Cell<u64>,
         connected: bool,
@@ -144,6 +147,13 @@ mod tests {
         fence_calls: &'a Cell<usize>,
         drain_error: &'a Cell<bool>,
         drain_calls: &'a Cell<usize>,
+    }
+
+    impl ScopedCircuitTransport for FixtureOwner<'_> {
+        fn authorizes_scope(&self, scope: &CircuitScope<'_, u64>) -> bool {
+            self.owner_scope
+                .is_some_and(|(expected, current)| current.get() && expected == *scope)
+        }
     }
 
     impl CircuitTransport for FixtureOwner<'_> {
@@ -251,6 +261,7 @@ mod tests {
             let drain_calls = Cell::new(0);
             let allocate = |request| {
                 Ok(FixtureOwner {
+                    owner_scope: None,
                     request,
                     now: &now,
                     connected: false,
@@ -324,6 +335,7 @@ mod tests {
             let drain_error = Cell::new(false);
             let allocate = |request| {
                 Ok(FixtureOwner {
+                    owner_scope: None,
                     request,
                     now: &now,
                     connected: false,
@@ -395,6 +407,7 @@ mod tests {
         let mut stream = slot
             .connect(request, |request| {
                 Ok(FixtureOwner {
+                    owner_scope: None,
                     request,
                     now: &now,
                     connected: false,
@@ -458,6 +471,7 @@ mod tests {
             let mut stream = slot
                 .connect(request, |request| {
                     Ok(FixtureOwner {
+                        owner_scope: None,
                         request,
                         now: &now,
                         connected: false,
@@ -490,6 +504,178 @@ mod tests {
                 }),
                 Err(Error::Unavailable)
             ));
+        }
+    }
+
+    fn fixture_scope() -> CircuitScope<'static, u64> {
+        use core::num::{NonZeroU16, NonZeroU64};
+        use mrml_network_lease::{
+            StreamOperation,
+            guest::{Binding, Peer},
+        };
+
+        let id = NonZeroU64::MIN;
+        CircuitScope {
+            route: CircuitRoute {
+                requester: Peer::from_task_token((2 << 32) | 1).unwrap(),
+                network: Peer::from_task_token((3 << 32) | 1).unwrap(),
+                launcher: Peer::from_task_token((4 << 32) | 1).unwrap(),
+                control_object: NonZeroU64::new(10).unwrap(),
+                reply_object: NonZeroU64::new(11).unwrap(),
+            },
+            binding: Binding {
+                circuit: id,
+                operation: StreamOperation {
+                    provider_generation: id,
+                    stream: id,
+                    operation: id,
+                    scratch: id,
+                },
+            },
+            host: "offline.example",
+            port: NonZeroU16::new(443).unwrap(),
+            isolation: id,
+            deadline: 10,
+        }
+    }
+
+    #[test]
+    fn owner_proof_matches_all_fields_and_retires_only_its_circuit() {
+        use core::num::{NonZeroU16, NonZeroU64};
+        use mrml_network_lease::guest::Peer;
+
+        let scope = fixture_scope();
+        let request = stream_request(scope).unwrap();
+        let slot = ConsumerSlot::new(request.destination, request.isolation);
+        let now = Cell::new(2);
+        let current = Cell::new(true);
+        let fence_calls = Cell::new(0);
+        let drain_calls = Cell::new(0);
+        let unrelated_fence = Cell::new(0);
+        let unrelated_drain = Cell::new(0);
+        let drain_error = Cell::new(false);
+        let owner = |scope: CircuitScope<'static, u64>, fence, drain| FixtureOwner {
+            owner_scope: Some((scope, &current)),
+            request: stream_request(scope).unwrap(),
+            now: &now,
+            connected: false,
+            fenced: false,
+            reply: Reply::DataThenEof { data_sent: false },
+            fence_calls: fence,
+            drain_error: &drain_error,
+            drain_calls: drain,
+        };
+        let mut proof = OwnerAdmission::fixture(scope, 2, owner(scope, &fence_calls, &drain_calls));
+        let other = NonZeroU64::new(99).unwrap();
+        let check = |change: fn(&mut CircuitScope<'static, u64>)| {
+            let mut mismatch = scope;
+            change(&mut mismatch);
+            mismatch
+        };
+        let mismatches = [
+            check(|s| s.route.requester = Peer::from_task_token((2 << 32) | 2).unwrap()),
+            check(|s| s.route.network = Peer::from_task_token((3 << 32) | 2).unwrap()),
+            check(|s| s.route.launcher = Peer::from_task_token((4 << 32) | 2).unwrap()),
+            check(|s| s.route.control_object = s.route.reply_object),
+            check(|s| s.route.reply_object = s.route.control_object),
+            check(|s| s.binding.operation.provider_generation = NonZeroU64::new(2).unwrap()),
+            check(|s| s.binding.operation.stream = NonZeroU64::new(2).unwrap()),
+            check(|s| s.binding.operation.operation = NonZeroU64::new(2).unwrap()),
+            check(|s| s.binding.operation.scratch = NonZeroU64::new(2).unwrap()),
+            check(|s| s.binding.circuit = NonZeroU64::new(2).unwrap()),
+            check(|s| s.host = "OFFLINE.example"),
+            check(|s| s.port = NonZeroU16::new(8443).unwrap()),
+            check(|s| s.isolation = NonZeroU64::new(2).unwrap()),
+            check(|s| s.deadline += 1),
+        ];
+        for mismatch in mismatches {
+            assert!(matches!(
+                slot.connect_owner(mismatch, Some(&mut proof)),
+                Err(Error::Unauthorized)
+            ));
+        }
+        assert_eq!(fence_calls.get(), 0);
+        assert_eq!(drain_calls.get(), 0);
+        assert!(matches!(
+            slot.connect_owner::<FixtureOwner<'_>>(scope, None),
+            Err(Error::Unavailable)
+        ));
+        let mut stream = slot.connect_owner(scope, Some(&mut proof)).unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(stream.poll_write(b"request"), Ok(Poll::Ready(7)));
+        let mut reply = [0; 5];
+        assert_eq!(stream.poll_read(&mut reply), Ok(Poll::Ready(5)));
+        let mut unrelated = scope;
+        unrelated.binding.circuit = other;
+        unrelated.binding.operation.operation = other;
+        let mut second = OwnerAdmission::fixture(
+            unrelated,
+            2,
+            owner(unrelated, &unrelated_fence, &unrelated_drain),
+        );
+        // Scope is still owner-local while draining, even after its deadline.
+        now.set(scope.deadline + 1);
+        let mut retiring = stream.retire_with(reply);
+        assert_eq!(retiring.poll_complete(), Ok(Poll::Pending));
+        assert!(matches!(
+            slot.connect_owner(unrelated, Some(&mut second)),
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(retiring.poll_complete(), Ok(Poll::Ready(*b"reply")));
+        assert_eq!(retiring.poll_complete(), Err(Error::Cancelled));
+        assert_eq!((fence_calls.get(), drain_calls.get()), (1, 2));
+        assert_eq!((unrelated_fence.get(), unrelated_drain.get()), (0, 0));
+        assert!(matches!(
+            slot.connect_owner(scope, Some(&mut proof)),
+            Err(Error::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn owner_proof_refuses_revocation_and_expiry_without_reactivation() {
+        let scope = fixture_scope();
+        for (active, original_time, same_circuit, error) in [
+            (false, 2, true, Error::Unauthorized),
+            (true, 2, false, Error::Unauthorized),
+            (true, 1, true, Error::Clock),
+            (true, scope.deadline, true, Error::Deadline),
+        ] {
+            let request = stream_request(scope).unwrap();
+            let slot = ConsumerSlot::new(request.destination, request.isolation);
+            let now = Cell::new(original_time);
+            let current = Cell::new(active);
+            let fence_calls = Cell::new(0);
+            let drain_calls = Cell::new(0);
+            let drain_error = Cell::new(false);
+            let mut held_scope = scope;
+            if !same_circuit {
+                held_scope.binding.circuit = core::num::NonZeroU64::new(2).unwrap();
+            }
+            let mut proof = OwnerAdmission::fixture(
+                scope,
+                2,
+                FixtureOwner {
+                    owner_scope: Some((held_scope, &current)),
+                    request: stream_request(scope).unwrap(),
+                    now: &now,
+                    connected: false,
+                    fenced: false,
+                    reply: Reply::Pending,
+                    fence_calls: &fence_calls,
+                    drain_error: &drain_error,
+                    drain_calls: &drain_calls,
+                },
+            );
+            assert!(
+                matches!(slot.connect_owner(scope, Some(&mut proof)), Err(actual) if actual == error)
+            );
+            current.set(true);
+            now.set(2);
+            assert!(
+                matches!(slot.connect_owner(scope, Some(&mut proof)), Err(actual) if actual == error)
+            );
+            assert_eq!((fence_calls.get(), drain_calls.get()), (0, 0));
         }
     }
 }
