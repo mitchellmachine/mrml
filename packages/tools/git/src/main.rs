@@ -568,6 +568,7 @@ fn help() {
         "[-C PATH] clone <url> [path]",
         "[-C PATH] log [count]",
         "[-C PATH] diff [--staged] [path]...",
+        "[-C PATH] diff --cached --raw --no-abbrev --no-renames [-z] [-- PATH...]",
         "[-C PATH] diff-ref <revision> [path]...",
         "[-C PATH] show [revision]",
         "[-C PATH] history <path>",
@@ -2321,6 +2322,34 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     commit.message.lines().next().unwrap_or("")
                 );
                 println!("  {}", commit.author.dimmed());
+            }
+            Ok(())
+        }
+        "diff" if tail.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--raw") => {
+            let end = tail.iter().position(|arg| arg == "--").unwrap_or(tail.len());
+            let (options, selection) = tail.split_at(end);
+            let mut staged = false;
+            let mut full_ids = false;
+            let mut no_renames = false;
+            let mut nul = false;
+            for option in options {
+                match option.as_str() {
+                    "--cached" | "--staged" => staged = true,
+                    "--raw" => {}
+                    "--no-abbrev" => full_ids = true,
+                    "--no-renames" => no_renames = true,
+                    "-z" => nul = true,
+                    _ => return Err(anyhow!("unsupported staged raw diff option: {}", option)),
+                }
+            }
+            if !staged || !full_ids || !no_renames {
+                return Err(anyhow!("expected diff --cached --raw --no-abbrev --no-renames"));
+            }
+            let output = Repository::staged_diff_raw_at(
+                repository.unwrap_or("."), selection.get(1..).unwrap_or(&[]), nul,
+            ).map_err(|error| anyhow!("staged raw diff refused: {}", error))?;
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete staged raw diff output"));
             }
             Ok(())
         }

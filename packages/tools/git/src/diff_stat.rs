@@ -39,6 +39,198 @@ fn literal_path(path: &str) -> Result<(), RepositoryError> {
     Ok(())
 }
 
+fn listing_path(path: &str) -> Result<(), RepositoryError> {
+    validate_worktree_path(path)?;
+    for component in path.split('/') {
+        if component.eq_ignore_ascii_case(".git") {
+            return Err(RepositoryError::InvalidWorktreePath);
+        }
+        #[cfg(windows)]
+        {
+            let stem = component.split('.').next().unwrap_or("");
+            if !linked_write::git_path_component(component)
+                || (stem.ends_with(' ') && !linked_write::git_path_component(stem.trim_end_matches(' ')))
+            {
+                return Err(RepositoryError::InvalidWorktreePath);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_listing_index(index: &Index) -> Result<(), RepositoryError> {
+    let mut previous = None;
+    for entry in &index.entries {
+        let path = entry.path.as_str();
+        listing_path(path)?;
+        if previous.is_some_and(|previous: &str| previous >= path)
+            || entry.stage != 0
+            || !matches!(entry.mode, 0o100644 | 0o100755)
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        previous = Some(path);
+    }
+    Ok(())
+}
+
+fn append_listed_path(
+    output: &mut Text,
+    path: &str,
+    nul: bool,
+    quote_high: bool,
+) -> Result<(), RepositoryError> {
+    append_path_field(output, path, if nul { '\0' } else { '\n' }, quote_high)
+}
+
+fn append_path_field(
+    output: &mut Text,
+    path: &str,
+    delimiter: char,
+    quote_high: bool,
+) -> Result<(), RepositoryError> {
+    let escape_len = |c: char| match c {
+        '"' | '\\' => 2,
+        _ if quote_high && !c.is_ascii() => 4 * c.len_utf8(),
+        _ => c.len_utf8(),
+    };
+    let length = if delimiter == '\0' { path.len() } else { path.chars().map(escape_len).sum() };
+    let quoted = length != path.len();
+    let record_length = length + (if quoted { 3 } else { 1 });
+    if output.len() + record_length > crate::diff::MAX_DIFF_OUTPUT {
+        return Err(RepositoryError::FileTooLarge);
+    }
+    if quoted {
+        output.try_push('"').map_err(|_| RepositoryError::FileTooLarge)?;
+        for c in path.chars() {
+            match c {
+                '"' | '\\' => output.try_push('\\').map_err(|_| RepositoryError::FileTooLarge)?,
+                _ if quote_high && !c.is_ascii() => {
+                    let mut encoded = [0; 4];
+                    for byte in c.encode_utf8(&mut encoded).bytes() {
+                        for part in [b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)] {
+                            output.try_push(char::from(part)).map_err(|_| RepositoryError::FileTooLarge)?;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            output.try_push(c).map_err(|_| RepositoryError::FileTooLarge)?;
+        }
+        output.try_push('"').map_err(|_| RepositoryError::FileTooLarge)?;
+    } else {
+        output.try_push_str(path).map_err(|_| RepositoryError::FileTooLarge)?;
+    }
+    output.try_push(delimiter)
+        .map_err(|_| RepositoryError::FileTooLarge)
+}
+
+fn diff_quote_high(value: &str) -> Result<bool, RepositoryError> {
+    let value = value.split(['#', ';']).next().unwrap_or("").trim();
+    let value = if let Some(quoted) = value.strip_prefix('"') {
+        quoted.strip_suffix('"').ok_or(RepositoryError::UnsupportedLayout)?
+    } else {
+        value
+    };
+    if ["true", "yes", "on", "1"].iter().any(|word| value.eq_ignore_ascii_case(word)) {
+        return Ok(true);
+    }
+    if ["false", "no", "off", "0", ""].iter().any(|word| value.eq_ignore_ascii_case(word)) {
+        return Ok(false);
+    }
+    Err(RepositoryError::UnsupportedLayout)
+}
+
+struct ListingSelection<'a> {
+    prefix: &'a str,
+    selectors: &'a [(&'a str, bool)],
+}
+
+const MAX_LISTING_SELECTORS: usize = 64;
+const MAX_LISTING_SELECTOR_BYTES: usize = 4096;
+
+fn listing_selectors(paths: &[Text]) -> Result<Vector<(&str, bool)>, RepositoryError> {
+    if paths.len() > MAX_LISTING_SELECTORS || paths.iter().any(|path| path.len() > MAX_LISTING_SELECTOR_BYTES) {
+        return Err(RepositoryError::FileTooLarge);
+    }
+    let mut selectors =
+        Vector::with_capacity(paths.len()).map_err(|_| RepositoryError::FileTooLarge)?;
+    for path in paths {
+        let name = path.strip_suffix('/').unwrap_or(path);
+        if name != "." {
+            listing_path(name)?;
+            if name.contains(['*', '?', '[', ':']) {
+                return Err(RepositoryError::InvalidWorktreePath);
+            }
+        }
+        selectors.push((name, path.ends_with('/')));
+    }
+    Ok(selectors)
+}
+
+fn below<'a>(path: &'a str, directory: &str) -> Option<&'a str> {
+    path.strip_prefix(directory)?.strip_prefix('/')
+}
+
+impl ListingSelection<'_> {
+    fn relative<'a>(&self, path: &'a str) -> Option<&'a str> {
+        if self.prefix.is_empty() { Some(path) } else { below(path, self.prefix) }
+    }
+
+    fn matches(relative: &str, (name, directory_only): (&str, bool)) -> bool {
+        name == "." || (!directory_only && relative == name) || below(relative, name).is_some()
+    }
+
+    fn selects(&self, relative: &str) -> bool {
+        self.selectors.is_empty()
+            || self.selectors.iter().any(|&spec| Self::matches(relative, spec))
+    }
+}
+
+fn append_staged_raw_row(
+    output: &mut Text,
+    path: &str,
+    (old, new): (Option<&IndexEntry>, Option<&IndexEntry>),
+    format: ObjectFormat,
+    nul: bool,
+    quote_high: bool,
+) -> Result<(), RepositoryError> {
+    let status = match (old, new) {
+        (None, Some(_)) => "A",
+        (Some(_), None) => "D",
+        (Some(_), Some(_)) => "M",
+        (None, None) => return Err(RepositoryError::UnsupportedLayout),
+    };
+    let zero = &ZERO_OBJECT_ID[..2 * format.hash_len()];
+    let old_id = old.map(|entry| entry.id.to_hex());
+    let new_id = new.map(|entry| entry.id.to_hex());
+    let old_mode = old.map_or(0, |entry| entry.mode);
+    let new_mode = new.map_or(0, |entry| entry.mode);
+    let fields = mrml_runtime::mrml_format!(
+        ":{old_mode:06o} {new_mode:06o} {} {} ",
+        old_id.as_deref().unwrap_or(zero), new_id.as_deref().unwrap_or(zero),
+    );
+    if fields.len() > crate::diff::MAX_DIFF_OUTPUT.saturating_sub(output.len()) {
+        return Err(RepositoryError::FileTooLarge);
+    }
+    output.try_push_str(&fields).map_err(patch_too_large)?;
+    append_diff_status(output, status, nul)?;
+    append_listed_path(output, path, nul, quote_high)
+}
+
+fn append_diff_status(output: &mut Text, status: &str, nul: bool) -> Result<(), RepositoryError> {
+    if output.len() + status.len() + 1 > crate::diff::MAX_DIFF_OUTPUT {
+        return Err(RepositoryError::FileTooLarge);
+    }
+    output.try_push_str(status).map_err(|_| RepositoryError::FileTooLarge)?;
+    output.try_push(if nul { '\0' } else { '\t' }).map_err(|_| RepositoryError::FileTooLarge)
+}
+
+const ZERO_OBJECT_ID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn patch_too_large<T>(_: T) -> RepositoryError { RepositoryError::FileTooLarge }
+
 fn auto_crlf_text(bytes: &[u8]) -> bool {
     let (mut printable, mut controls) = (0usize, 0usize);
     for (i, byte) in bytes.iter().copied().enumerate() {
@@ -180,6 +372,124 @@ fn stat_path_selected(
 }
 
 impl Repository {
+    fn worktree_relative_prefix(&self, start: &str) -> Result<Text, RepositoryError> {
+        let cwd = canonical_path(start)?;
+        if cwd == self.worktree {
+            Ok(Text::new())
+        } else {
+            let suffix = cwd
+                .strip_prefix(self.worktree.as_str())
+                .and_then(|rest| rest.strip_prefix(['/', '\\']))
+                .ok_or(RepositoryError::InvalidWorktreePath)?;
+            let prefix = Text::from(suffix).replace("\\", "/");
+            literal_path(&prefix)?;
+            Ok(prefix)
+        }
+    }
+
+    pub fn staged_diff_raw_at(
+        start: &str, paths: &[Text], nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        for key in [
+            c"GIT_COMMON_DIR", c"GIT_OBJECT_DIRECTORY", c"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            c"GIT_NAMESPACE", c"GIT_REPLACE_REF_BASE", c"GIT_GRAFT_FILE", c"GIT_SHALLOW_FILE",
+            c"GIT_CONFIG", c"GIT_CONFIG_SYSTEM", c"GIT_DIFF_OPTS", c"GIT_LITERAL_PATHSPECS",
+            c"GIT_GLOB_PATHSPECS", c"GIT_NOGLOB_PATHSPECS", c"GIT_ICASE_PATHSPECS",
+        ] {
+            if mrml_runtime::environment_variable_is_set(key) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        let selectors = listing_selectors(paths)?;
+        let repo = Self::discover_layout(start, true)?;
+        let prefix = if paths.is_empty() { Text::new() } else { repo.worktree_relative_prefix(start)? };
+        let selection = ListingSelection { prefix: &prefix, selectors: &selectors };
+        let common = StatDirectory::open(&repo.git_dir)?;
+        let admin = StatDirectory::open(repo.worktree_admin())?;
+        let config = common.read_required("config", 1 << 20)?;
+        repo.stat_profile(&common)?;
+        let read_global = || -> Result<Option<Text>, RepositoryError> {
+            Ok(global_git_config_path().filter(|path| path_is_file(path))
+                .map(|path| read_file_text_bounded(&path, 1 << 20)).transpose()?)
+        };
+        let global = read_global()?;
+        let local = core::str::from_utf8(&config).map_err(|_| RepositoryError::UnsupportedLayout)?;
+        config_profile(local)?;
+        if let Some(global) = &global {
+            config_profile(global)?;
+        }
+        let quote_path = config_text_value(local, "core", "quotepath")
+            .or_else(|| global.as_deref().and_then(|text| config_text_value(text, "core", "quotepath")));
+        let quote_high = quote_path.as_deref().map(diff_quote_high).transpose()?.unwrap_or(true);
+        for marker in ["shallow", "info/grafts", "objects/info/alternates", "objects/info/http-alternates", "refs/replace"] {
+            if common.read_optional(marker, MAX_INDEX_BYTES)?.is_some() {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        if let Some(bytes) = common.read_optional("packed-refs", MAX_PACKED_REFS_BYTES)? {
+            let packed = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
+            if repo.parse_packed_reference_records(packed)?.iter().any(|(name, _, _)| name.starts_with("refs/replace/")) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        let head = repo.stat_head(&common, &admin)?;
+        let index_image = admin.read_optional("index", MAX_INDEX_BYTES)?;
+        let index = match &index_image {
+            Some(bytes) => repo.parse_stat_index(bytes)?,
+            None => Index::empty_with_format(repo.object_format),
+        };
+        validate_listing_index(&index)?;
+        let mut base = Vector::new();
+        let mut read_budget = MAX_READ_BYTES;
+        let mut tree_budget = MAX_INDEX_ENTRIES;
+        repo.stat_tree(
+            repo.read_commit(head.1.ok_or(RepositoryError::InvalidHead)?)?.tree,
+            "", 0, &mut tree_budget, &mut read_budget, &mut base, listing_path,
+        )?;
+        base.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+
+        let mut output = Text::new();
+        let mut remaining_rows = MAX_STAT_ROWS;
+        let mut before = base.iter().peekable();
+        let mut after = index.entries.iter().peekable();
+        while before.peek().is_some() || after.peek().is_some() {
+            use core::cmp::Ordering;
+            let (old, new) = match (before.peek(), after.peek()) {
+                (Some(old), Some(new)) => match old.path.as_bytes().cmp(new.path.as_bytes()) {
+                    Ordering::Less => (before.next(), None),
+                    Ordering::Greater => (None, after.next()),
+                    Ordering::Equal => (before.next(), after.next()),
+                },
+                (Some(_), None) => (before.next(), None),
+                (None, Some(_)) => (None, after.next()),
+                (None, None) => break,
+            };
+            let path = &old.or(new).ok_or(RepositoryError::UnsupportedLayout)?.path;
+            if !selection.relative(path).is_some_and(|local| selection.selects(local))
+                || matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode)
+            {
+                continue;
+            }
+            remaining_rows = remaining_rows.checked_sub(1).ok_or(RepositoryError::FileTooLarge)?;
+            if let Some(old) = old {
+                repo.read_diff_blob(old, &mut read_budget)?;
+            }
+            if let Some(new) = new
+                && old.is_none_or(|old| old.id != new.id)
+            {
+                repo.read_diff_blob(new, &mut read_budget)?;
+            }
+            append_staged_raw_row(&mut output, path, (old, new), repo.object_format, nul, quote_high)?;
+        }
+        if repo.stat_head(&common, &admin)? != head
+            || admin.read_optional("index", MAX_INDEX_BYTES)? != index_image
+            || common.read_required("config", 1 << 20)? != config
+            || read_global()? != global
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(output)
+    }
     fn stat_selection(&self, start: &str, paths: &[Text]) -> Result<Vector<Text>, RepositoryError> {
         let cwd = canonical_path(start)?;
         let prefix = if cwd == self.worktree {
@@ -379,6 +689,7 @@ impl Repository {
                 &mut tree_budget,
                 &mut read_budget,
                 &mut base,
+                literal_path,
             )?;
         }
         base.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
@@ -518,6 +829,7 @@ impl Repository {
         tree_budget: &mut usize,
         read_budget: &mut usize,
         out: &mut Vector<IndexEntry>,
+        validate_path: fn(&str) -> Result<(), RepositoryError>,
     ) -> Result<(), RepositoryError> {
         if depth > MAX_DEPTH {
             return Err(RepositoryError::TooDeep);
@@ -543,10 +855,10 @@ impl Repository {
             } else {
                 mrml_runtime::mrml_format!("{prefix}/{}", entry.name)
             };
-            literal_path(&path)?;
+            validate_path(&path)?;
             match entry.mode {
                 0o40000 => {
-                    self.stat_tree(entry.id, &path, depth + 1, tree_budget, read_budget, out)?
+                    self.stat_tree(entry.id, &path, depth + 1, tree_budget, read_budget, out, validate_path)?
                 }
                 0o100644 | 0o100755 => out.push(IndexEntry {
                     path,
@@ -654,6 +966,7 @@ impl Repository {
                 &mut tree_budget,
                 &mut read_budget,
                 &mut base,
+                literal_path,
             )?;
             base.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
         }

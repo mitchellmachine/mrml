@@ -42,18 +42,24 @@ impl Drop for Lock {
 }
 
 pub(super) fn ordinary_name(name: &str) -> bool {
+    name.is_ascii() && git_path_component(name)
+}
+
+// The index-only diff renderer can admit UTF-8 components without opening them.
+pub(super) fn git_path_component(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("");
     !name.is_empty()
-        && name.is_ascii()
         && !name.chars().any(char::is_control)
         && !name.ends_with([' ', '.'])
         && !name.contains(['<', '>', '"', ':', '|', '?', '*', '~'])
         && !["CON", "NUL", "AUX", "PRN", "CONIN$", "CONOUT$"]
             .iter()
             .any(|n| stem.eq_ignore_ascii_case(n))
-        && !(stem.len() == 4
-            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit())
+        && !stem.split_at_checked(3).is_some_and(|(prefix, number)| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && (matches!(number, "¹" | "²" | "³")
+                    || matches!(number.as_bytes(), [digit] if digit.is_ascii_digit()))
+        })
 }
 
 pub(super) fn pin(path: &str, handles: &mut Vector<File>) -> Result<(), RepositoryError> {
