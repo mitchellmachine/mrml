@@ -1,3 +1,4 @@
+use mrml_tls::{AuthenticatedH2Channel, TlsRecordStream};
 use core::fmt;
 use mrml_http::{
     Header, Http2ClientConnection, Http3ClientConnection, HttpError, RequestBodySource,
@@ -783,6 +784,121 @@ impl ResponseBodySink for LimitedResponseBody {
         self.bytes
             .try_extend_from_slice(bytes)
             .map_err(|_| HttpError::Allocation)
+    }
+}
+
+/// Read one repository over an already authenticated HTTP/2 connection.
+/// This path cannot dial, follow redirects, or replace a failed transport.
+pub struct HttpsUploadSession<'a, S> {
+    remote: &'a HttpsRemote,
+    connection: Http2ClientConnection<S>,
+    discovery: HttpsDiscovery,
+}
+
+impl HttpsRemote {
+    pub fn upload_session<'a, S: TlsRecordStream>(
+        &'a self,
+        channel: AuthenticatedH2Channel<S>,
+        credential: Option<&crate::ScopedBearerCredential>,
+    ) -> Result<HttpsUploadSession<'a, S>, HttpsRemoteError> {
+        if self.transport != HttpsTransport::Http2 {
+            return Err(HttpsRemoteError::InvalidUrl);
+        }
+        let scope = self.credential_scope(crate::HttpsCredentialAction::Read)?;
+        let authorization = upload_authorization(credential, &scope)?;
+        let mut connection =
+            Http2ClientConnection::from_authenticated_channel(channel, &self.authority())
+                .map_err(HttpsRemoteError::Transport)?;
+        let headers = request_headers(
+            "application/x-git-upload-pack-advertisement",
+            None,
+            authorization,
+        );
+        let response = connection.request(
+            "GET",
+            &self.authority(),
+            &self.discovery_target(SmartGitService::UploadPack),
+            &headers,
+        ).map_err(HttpsRemoteError::Transport)?;
+        let discovery =
+            validate_discovery_response(response.status, &response.headers, &response.body)?;
+        Ok(HttpsUploadSession { remote: self, connection, discovery })
+    }
+}
+
+fn upload_authorization<'a>(
+    credential: Option<&'a crate::ScopedBearerCredential>,
+    scope: &crate::HttpsCredentialScope,
+) -> Result<Option<&'a str>, HttpsRemoteError> {
+    credential.map(|value| value.authorization_for(scope))
+        .transpose()
+        .map_err(|_| HttpsRemoteError::Credential)
+}
+
+impl<S: TlsRecordStream> HttpsUploadSession<'_, S> {
+    pub fn discovery(&self) -> &HttpsDiscovery {
+        &self.discovery
+    }
+
+    pub fn list_refs(
+        &mut self,
+        credential: Option<&crate::ScopedBearerCredential>,
+    ) -> Result<HttpsRefAdvertisement, HttpsRemoteError> {
+        if !self.discovery.ls_refs_unborn {
+            return Err(HttpsRemoteError::Protocol);
+        }
+        let body = scoped_ls_refs_request(self.discovery.object_format, false, None)?;
+        let scope = self.remote.credential_scope(crate::HttpsCredentialAction::Read)?;
+        let headers = request_headers(
+            "application/x-git-upload-pack-result",
+            Some("application/x-git-upload-pack-request"),
+            upload_authorization(credential, &scope)?,
+        );
+        let response = self.connection.request_with_body(
+            "POST",
+            &self.remote.authority(),
+            &self.remote.service_target(SmartGitService::UploadPack),
+            &headers,
+            &body,
+        ).map_err(HttpsRemoteError::Transport)?;
+        validate_service_response(
+            response.status, &response.headers, &response.body,
+            "application/x-git-upload-pack-result",
+        )?;
+        parse_ls_refs(self.discovery.object_format, &response.body, false)
+    }
+
+    /// The output is staging storage. Only successful return permits a caller
+    /// to use the pack for object verification and repository admission.
+    pub fn fetch<O: crate::PackOutput>(
+        &mut self,
+        wants: &[crate::ObjectId],
+        haves: &[crate::ObjectId],
+        credential: Option<&crate::ScopedBearerCredential>,
+        output: O,
+    ) -> Result<(O, u64), HttpsRemoteError> {
+        if !self.discovery.fetch_ofs_delta {
+            return Err(HttpsRemoteError::Protocol);
+        }
+        let body = fetch_request(self.discovery.object_format, wants, haves)?;
+        let scope = self.remote.credential_scope(crate::HttpsCredentialAction::Read)?;
+        let headers = request_headers(
+            "application/x-git-upload-pack-result",
+            Some("application/x-git-upload-pack-request"),
+            upload_authorization(credential, &scope)?,
+        );
+        let mut decoder = crate::V2PackResponseDecoder::new(output);
+        let head = self.connection.request_with_body_to(
+            "POST",
+            &self.remote.authority(),
+            &self.remote.service_target(SmartGitService::UploadPack),
+            &headers,
+            &body,
+            &mut decoder,
+        ).map_err(HttpsRemoteError::Transport)?;
+        validate_service_response(head.status, &head.headers, &[],
+            "application/x-git-upload-pack-result")?;
+        decoder.finish().map_err(map_pack_error)
     }
 }
 

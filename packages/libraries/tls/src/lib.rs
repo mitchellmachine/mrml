@@ -4,7 +4,7 @@ mod client;
 #[cfg(feature = "installed_metadata_fixture")]
 pub use client::with_installed_fixture;
 #[cfg(feature = "tor_exporter_fixture")]
-pub use client::{TlsRecordStream, fixture_payload_tls, metadata_tls};
+pub use client::{fixture_payload_tls, metadata_tls};
 mod crlset;
 mod ocsp;
 mod server;
@@ -13,7 +13,9 @@ mod x509;
 #[cfg(test)]
 mod local_console_clock_fixture;
 pub use client::{
-    MetadataOriginPolicy, MetadataResponse, QuicApplicationSecrets, QuicHandshakeSecrets, QuicTlsClientHandshake, TlsClientStream,
+    AuthenticatedH2Channel, MetadataOriginPolicy, MetadataResponse, QuicApplicationSecrets,
+    QuicHandshakeSecrets, QuicTlsClientHandshake, TlsClientStream, TlsRecordStream,
+    authenticate_h2_over,
 };
 pub use crlset::{CrlSet, CrlSetError, CrlSetResult};
 pub use ocsp::verify_stapled_ocsp;

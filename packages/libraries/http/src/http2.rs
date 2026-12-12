@@ -1,5 +1,5 @@
 use mrml_runtime::{Text, Vector};
-use mrml_tls::{TlsClientStream, TlsError, TlsServerStream};
+use mrml_tls::{AuthenticatedH2Channel, TlsClientStream, TlsError, TlsRecordStream, TlsServerStream};
 
 use crate::{
     Header, HttpError, RequestBodySource, RequestHead, ResponseBodySink, ResponseHead,
@@ -876,7 +876,10 @@ pub struct Http2Response {
     pub body: Vector<u8>,
 }
 
-fn tls_read_exact_client(stream: &mut TlsClientStream, out: &mut [u8]) -> Result<(), HttpError> {
+fn tls_read_exact_client<S: TlsRecordStream>(
+    stream: &mut TlsClientStream<S>,
+    out: &mut [u8],
+) -> Result<(), HttpError> {
     let mut at = 0;
     while at < out.len() {
         let count = stream.read(&mut out[at..]).map_err(map_tls_read_error)?;
@@ -908,7 +911,9 @@ fn tls_read_exact_server(stream: &mut TlsServerStream, out: &mut [u8]) -> Result
     }
     Ok(())
 }
-fn read_client_frame(stream: &mut TlsClientStream) -> Result<Http2Frame, HttpError> {
+fn read_client_frame<S: TlsRecordStream>(
+    stream: &mut TlsClientStream<S>,
+) -> Result<Http2Frame, HttpError> {
     let mut header = [0; 9];
     tls_read_exact_client(stream, &mut header)?;
     let length = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
@@ -939,8 +944,9 @@ fn read_server_frame(stream: &mut TlsServerStream) -> Result<Http2Frame, HttpErr
     Http2Frame::decode(&wire).map(|value| value.0)
 }
 
-pub struct Http2ClientConnection {
-    stream: TlsClientStream,
+pub struct Http2ClientConnection<S = mrml_runtime::TcpStream> {
+    stream: TlsClientStream<S>,
+    bound_authority: Option<(Text, u16)>,
     protocol: Http2Client,
     decoder: HpackDecoder,
     send_connection_window: i64,
@@ -991,17 +997,63 @@ impl Http2ClientConnection {
     pub fn connect(host: &str, port: u16) -> Result<Self, HttpError> {
         let stream =
             TlsClientStream::connect_with_alpn(host, port, &["h2"]).map_err(map_tls_read_error)?;
-        Self::establish(stream)
+        Self::establish_direct(stream)
     }
 
     /// Connect to an exact IP endpoint using the original hostname and h2 ALPN.
     pub fn connect_endpoint(host: &str, endpoint: core::net::SocketAddr) -> Result<Self, HttpError> {
         let stream = TlsClientStream::connect_endpoint(host, endpoint, &["h2"])
             .map_err(map_tls_read_error)?;
-        Self::establish(stream)
+        Self::establish_direct(stream)
     }
 
-    fn establish(mut stream: TlsClientStream) -> Result<Self, HttpError> {
+    fn establish_direct(stream: TlsClientStream) -> Result<Self, HttpError> {
+        let connection = Self::establish(stream, None)?;
+        connection
+            .stream
+            .set_application_io_timeout_millis(ESTABLISHED_HTTP2_IO_TIMEOUT_MILLIS)
+            .map_err(map_tls_read_error)?;
+        Ok(connection)
+    }
+}
+
+fn require_bound_authority(host: &str, port: u16, authority: &str) -> Result<(), HttpError> {
+    let (requested_host, requested_port) = match authority.rsplit_once(':') {
+        Some((name, number)) => {
+            if number.starts_with('0') || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(HttpError::InvalidUrl);
+            }
+            (
+                name,
+                number.parse().map_err(|_| HttpError::InvalidUrl)?,
+            )
+        }
+        None => (authority, 443),
+    };
+    if requested_host.eq_ignore_ascii_case(host) && requested_port == port {
+        Ok(())
+    } else {
+        Err(HttpError::InvalidUrl)
+    }
+}
+
+impl<S: TlsRecordStream> Http2ClientConnection<S> {
+    /// Start h2 over a previously authenticated channel for this authority.
+    /// The authority must match before the preface or any request is written.
+    pub fn from_authenticated_channel(
+        channel: AuthenticatedH2Channel<S>,
+        authority: &str,
+    ) -> Result<Self, HttpError> {
+        let (host, port) = channel.authority();
+        require_bound_authority(host, port, authority)?;
+        let (stream, host, port) = channel.into_parts();
+        Self::establish(stream, Some((host, port)))
+    }
+
+    fn establish(
+        mut stream: TlsClientStream<S>,
+        bound_authority: Option<(Text, u16)>,
+    ) -> Result<Self, HttpError> {
         if stream.negotiated_protocol() != Some("h2") {
             return Err(HttpError::Tls);
         }
@@ -1025,12 +1077,10 @@ impl Http2ClientConnection {
                 .encode()?,
             )
             .map_err(map_tls_read_error)?;
-        stream
-            .set_application_io_timeout_millis(ESTABLISHED_HTTP2_IO_TIMEOUT_MILLIS)
-            .map_err(map_tls_read_error)?;
         let initial_window = initial_window.unwrap_or(65_535);
         Ok(Self {
             stream,
+            bound_authority,
             protocol,
             decoder: HpackDecoder::new(),
             send_connection_window: 65_535,
@@ -1176,6 +1226,14 @@ impl Http2ClientConnection {
     ) -> Result<ResponseHead, HttpError> {
         if self.failed {
             return Err(HttpError::Io);
+        }
+        if let Some((host, port)) = &self.bound_authority {
+            require_bound_authority(host, *port, authority)?;
+            for (name, value) in headers {
+                if name.eq_ignore_ascii_case("host") {
+                    require_bound_authority(host, *port, value)?;
+                }
+            }
         }
         let result = self.exchange(method, authority, target, headers, source, output);
         if result.is_err() {

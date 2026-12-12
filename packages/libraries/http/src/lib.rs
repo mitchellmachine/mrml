@@ -12,6 +12,7 @@ mod quic;
 mod quic_connection;
 mod quic_endpoint;
 mod quic_retry;
+mod tor_h2;
 
 pub use crlset_update::{
     CHROMIUM_COMPONENT_UPDATE_URL, CHROMIUM_CRLSET_COMPONENT_ID,
@@ -42,6 +43,8 @@ pub use quic_retry::{
     QuicAdmissionController, QuicAdmissionDecision, QuicRetryKey, QuicRetryPurpose,
     QuicRetryTokenManager,
 };
+
+pub use tor_h2::{TorH2Error, TorH2Policy, TorH2RecordIo, run_admitted_tor_h2};
 
 const MAX_HEADER: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

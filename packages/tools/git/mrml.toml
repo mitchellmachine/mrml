@@ -77,6 +77,12 @@ package = "org.mrml.library.http"
 scope = "compile"
 
 [[dependency]]
+alias = "mrml_tls"
+compile_name = "mrml-tls"
+package = "org.mrml.library.tls"
+scope = "compile"
+
+[[dependency]]
 alias = "mrml_openpgp"
 compile_name = "mrml-openpgp"
 package = "org.mrml.library.openpgp"

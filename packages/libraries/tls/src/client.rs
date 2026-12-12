@@ -845,6 +845,66 @@ impl TlsClientStream {
     }
 }
 
+/// A completed, DNS-authenticated h2 handshake bound to a caller-approved destination.
+pub struct AuthenticatedH2Channel<S> {
+    stream: TlsClientStream<S>,
+    host: Text,
+    port: u16,
+}
+
+impl<S> AuthenticatedH2Channel<S> {
+    pub fn authority(&self) -> (&str, u16) {
+        (&self.host, self.port)
+    }
+
+    /// Consume the channel and hand its stream and authority to the application protocol.
+    pub fn into_parts(self) -> (TlsClientStream<S>, Text, u16) {
+        (self.stream, self.host, self.port)
+    }
+}
+
+/// Authenticate the DNS host with the supplied trust anchors and trusted UTC
+/// time, and require h2. The caller must admit the stream and authorize the
+/// destination port before calling. The certificate authenticates only the
+/// host. This function uses the supplied stream for all TLS I/O.
+pub fn authenticate_h2_over<S: TlsRecordStream>(
+    stream: S,
+    host: &str,
+    port: u16,
+    roots: &[&[u8]],
+    trusted_seconds: u64,
+) -> Result<AuthenticatedH2Channel<S>, TlsError> {
+    if port == 0
+        || host.len() > 253
+        || host.parse::<core::net::Ipv4Addr>().is_ok()
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err(TlsError::Handshake);
+    }
+    if roots.is_empty() {
+        return Err(TlsError::Certificate);
+    }
+    let approved_host = Text::try_from_str(host).map_err(|_| TlsError::AllocationFailed)?;
+    let stream =
+        TlsClientStream::handshake(stream, host, &["h2"], None, Some((roots, trusted_seconds)))?;
+    if stream.negotiated_protocol() != Some("h2") {
+        return Err(TlsError::Handshake);
+    }
+    Ok(AuthenticatedH2Channel {
+        stream,
+        host: approved_host,
+        port,
+    })
+}
+
 /// Authenticate the fixed update origin over a caller-provided stream with
 /// explicitly supplied DER trust anchors and trusted UTC seconds.
 pub struct MetadataResponse<S>(TlsClientStream<MetadataStream<S>>);
