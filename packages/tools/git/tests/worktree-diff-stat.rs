@@ -41,6 +41,686 @@ fn checked(result: Output) -> Vec<u8> {
     result.stdout
 }
 
+fn staged_numstat_nul_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let primary = root.join("primary checkout");
+    let linked = root.join("linked checkout");
+    fs::create_dir(&primary).unwrap();
+    let git = |cwd: &Path, args: &[&str]| checked(run(stock, cwd, root, args));
+    git(&primary, &["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&primary, &["config", "--local", "--no-includes", "core.autocrlf", "false"]);
+    fs::create_dir(primary.join("pick")).unwrap();
+    fs::create_dir(primary.join("pick sibling")).unwrap();
+    for (name, bytes) in [
+        ("pick/café change.txt", &b"old\ncommon\n"[..]),
+        ("pick/old text.txt", &b"gone\n"[..]),
+        ("pick/drop.bin", &b"old\0binary"[..]),
+        ("pick/touch.bin", &b"before\0binary"[..]),
+        ("pick sibling/neighbor.txt", &b"neighbor\n"[..]),
+        ("primary.txt", &b"primary\n"[..]),
+    ] {
+        fs::write(primary.join(name), bytes).unwrap();
+    }
+    git(&primary, &["add", "--", "."]);
+    checked(command(stock, &primary, root, &["commit", "-qm", "Path selection fixture"])
+        .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output().unwrap());
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    fs::write(primary.join("primary.txt"), b"primary\nprimary only\n").unwrap();
+    git(&primary, &["add", "--", "primary.txt"]);
+
+    let nested = linked.join("pick");
+    fs::write(nested.join("café change.txt"), b"new\ncommon\n").unwrap();
+    fs::write(nested.join("--new +.bin"), b"new\0binary").unwrap();
+    fs::write(nested.join("new text.txt"), b"added\n").unwrap();
+    fs::remove_file(nested.join("old text.txt")).unwrap();
+    fs::remove_file(nested.join("drop.bin")).unwrap();
+    fs::write(nested.join("touch.bin"), b"after\0binary").unwrap();
+    fs::write(linked.join("pick sibling/neighbor.txt"), b"neighbor\nlinked only\n").unwrap();
+    git(&linked, &["add", "-A", "--", "pick", "pick sibling"]);
+
+    let marker = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(marker.trim_end().strip_prefix("gitdir: ").unwrap());
+    assert!(admin.canonicalize().unwrap().starts_with(primary.join(".git").canonicalize().unwrap()));
+    let held = [
+        primary.join(".git/index"), primary.join(".git/HEAD"), primary.join(".git/refs/heads/main"),
+        primary.join(".git/config"), linked.join(".git"), admin.join("HEAD"), admin.join("index"),
+    ];
+    let snapshot = || held.each_ref().map(|path| fs::read(path).unwrap());
+    let before = snapshot();
+    assert_ne!(before[0], before[6], "primary and linked indexes must differ");
+
+    let mut comparisons = 0;
+    let mut compare = |cwd: &Path, args: &[&str], bytes: &[u8], status: i32| {
+        let oracle = root.join("temp/numstat-oracle.index");
+        let selected_index = if cwd == &primary { &held[0] } else { &held[6] };
+        fs::copy(selected_index, &oracle).unwrap();
+        let expected = command(stock, cwd, root, args).env("GIT_INDEX_FILE", oracle).output().unwrap();
+        assert_eq!(expected.status.code(), Some(status), "{format} stock {args:?}: {expected:?}");
+        assert_eq!(expected.stdout, bytes, "{format} stock {args:?}");
+        assert_eq!(snapshot(), before, "{format}: stock changed metadata");
+        let actual = run(native, cwd, root, args);
+        assert_eq!(actual.status.code(), Some(status), "{format} MRML {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, expected.stdout, "{format} MRML {args:?}");
+        assert!(actual.stderr.is_empty() && expected.stderr.is_empty());
+        assert_eq!(snapshot(), before, "{format}: MRML changed metadata");
+        comparisons += 1;
+    };
+    compare(&nested, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--",
+        "café change.txt", "--new +.bin", "new text.txt", "café change.txt"],
+        "-\t-\tpick/--new +.bin\x001\t1\tpick/café change.txt\x001\t0\tpick/new text.txt\0".as_bytes(), 0);
+    compare(&nested, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--", ".", "."],
+        "-\t-\tpick/--new +.bin\x001\t1\tpick/café change.txt\0-\t-\tpick/drop.bin\x001\t0\tpick/new text.txt\x000\t1\tpick/old text.txt\0-\t-\tpick/touch.bin\0".as_bytes(), 0);
+    compare(&linked, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "pick sibling", "primary.txt"],
+        b"1\t0\tpick sibling/neighbor.txt\0", 0);
+    compare(&primary, &["diff", "--staged", "--numstat", "-z", "--no-renames", "--", "pick/", "primary.txt"],
+        b"1\t0\tprimary.txt\0", 0);
+    compare(&linked, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "absent"], b"", 0);
+
+    compare(&nested, &["diff", "--cached", "--numstat", "-z", "--find-renames=100%", "--", "new text.txt"],
+        b"1\t0\tpick/new text.txt\0", 0);
+
+    let mut refusals = 0;
+    let mut refuse = |args: &[&str]| {
+        let prior = snapshot();
+        let result = run(native, &linked, root, args);
+        assert!(!result.status.success() && result.stdout.is_empty(), "{format} {args:?}: {result:?}");
+        assert_eq!(snapshot(), prior, "{format}: rejected invocation changed metadata");
+        refusals += 1;
+    };
+    refuse(&["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "pick/*.txt"]);
+    for args in [
+        &["diff", "--cached", "--numstat", "--no-renames"][..],
+        &["diff", "--cached", "--numstat", "-z"][..],
+        &["diff", "--numstat", "-z", "--no-renames"][..],
+        &["diff", "--cached", "--numstat", "-z", "--no-renames", "--shortstat"][..],
+        &["diff", "--cached", "--numstat", "-z", "--no-renames", "--find-renames=100%"][..],
+    ] {
+        refuse(args);
+    }
+    let all = ["diff", "--cached", "--numstat", "-z", "--no-renames"];
+    let oid = String::from_utf8(git(&linked, &["rev-parse", "HEAD:pick/old text.txt"])).unwrap();
+    let wrong_type = format!("120000,{},pick/z guarded.txt", oid.trim());
+    git(&linked, &["update-index", "--add", "--cacheinfo", &wrong_type]);
+    refuse(&all);
+    fs::write(admin.join("index"), &before[6]).unwrap();
+
+    for attributes in [linked.join(".gitattributes"), nested.join(".gitattributes")] {
+        fs::write(&attributes, b"*.bin diff\n").unwrap();
+        refuse(&all);
+        fs::remove_file(&attributes).unwrap();
+    }
+
+    let unsupported = nested.join("z unsupported.bin");
+    let mut late_nul = vec![b'q'; 8000];
+    late_nul.push(0);
+    for data in [late_nul, vec![0; (256 << 10) + 1]] {
+        fs::write(&unsupported, data).unwrap();
+        git(&linked, &["add", "--", "pick/z unsupported.bin"]);
+        refuse(&all);
+        fs::write(admin.join("index"), &before[6]).unwrap();
+    }
+    fs::remove_file(unsupported).unwrap();
+    assert_eq!(snapshot(), before);
+    println!("{format} staged numstat pathspec: {comparisons} exact comparisons and {refusals} empty-output refusals");
+}
+
+fn staged_summary_fixture(
+    stock: &Path, native: &Path, root: &Path, format: &str, integrate: bool, stat_summary: bool,
+) {
+    let primary = root.join("primary checkout");
+    let linked = root.join("linked checkout");
+    fs::create_dir(&primary).unwrap();
+    let git = |cwd: &Path, args: &[&str]| checked(run(stock, cwd, root, args));
+    git(&primary, &["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&primary, &["config", "--local", "--no-includes", "core.autocrlf", "false"]);
+    fs::create_dir(primary.join("pick")).unwrap();
+    fs::create_dir(primary.join("pick sibling")).unwrap();
+    for (name, bytes) in [
+        ("pick/café change.txt", &b"old\ncommon\n"[..]),
+        ("pick/old text.txt", &b"gone\n"[..]),
+        ("pick/drop.bin", &b"old\0binary"[..]),
+        ("pick sibling/neighbor.txt", &b"neighbor\n"[..]),
+        ("primary.txt", &b"primary\n"[..]),
+    ] {
+        fs::write(primary.join(name), bytes).unwrap();
+    }
+    fs::write(primary.join("mode.txt"), b"mode only
+").unwrap();
+    let graph_long = "graph long ascii report filename with a visible report-tail.txt";
+    let graph_cases = [
+        ("ga.txt", 0, 140), ("gb.txt", 60, 60), ("gc.txt", 3, 91),
+        ("gd.txt", 1, 1), ("ge.txt", 93, 1), ("gf.txt", 0, 1),
+        (graph_long, 14, 165),
+    ];
+    if stat_summary {
+        fs::write(primary.join("mode.bin"), b"binary\0mode").unwrap();
+        for (path, deleted, _) in graph_cases {
+            fs::write(primary.join(path), "old line\n".repeat(deleted)).unwrap();
+        }
+    }
+    git(&primary, &["add", "--", "."]);
+    git(&primary, &["update-index", "--chmod=+x", "--", "mode.txt"]);
+    checked(command(stock, &primary, root, &["commit", "-qm", "Path selection fixture"])
+        .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output().unwrap());
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    fs::write(primary.join("primary.txt"), b"primary\nprimary only\n").unwrap();
+    fs::write(primary.join("primary added.txt"), b"only primary\n").unwrap();
+    git(&primary, &["add", "--", "primary.txt", "primary added.txt"]);
+
+    let nested = linked.join("pick");
+    let long_name = "pick/zz very long ascii report filename with a visible report-tail.txt";
+    let wide = "pick/\u{4e2d} wide.txt";
+    let combining = "pick/e\u{301}.txt";
+    let composed = "pick/\u{e9}.txt";
+    let literal_quote = "pick/\"quoted\".txt";
+    if stat_summary {
+        fs::write(linked.join(long_name), b"hidden insertion\n").unwrap();
+        for path in [wide, combining, composed] {
+            fs::write(linked.join(path), b"new text\n").unwrap();
+        }
+        if !cfg!(windows) {
+            fs::write(linked.join(literal_quote), b"new quoted name\n").unwrap();
+        }
+    }
+    fs::write(nested.join("café change.txt"), b"new\ncommon\n").unwrap();
+    fs::write(nested.join("--new +.bin"), b"new\0binary").unwrap();
+    fs::write(nested.join("new text.txt"), b"added\n").unwrap();
+    fs::remove_file(nested.join("old text.txt")).unwrap();
+    fs::remove_file(nested.join("drop.bin")).unwrap();
+    fs::write(linked.join("pick sibling/neighbor.txt"), b"neighbor\nlinked only\n").unwrap();
+    git(&linked, &["add", "-A", "--", "pick", "pick sibling"]);
+    git(&linked, &["update-index", "--chmod=+x", "--", "pick/café change.txt"]);
+    git(&linked, &["update-index", "--chmod=-x", "--", "mode.txt"]);
+    if stat_summary {
+        git(&linked, &["update-index", "--chmod=+x", "--", "mode.bin"]);
+        let mut stage = vec!["add", "--"];
+        for (path, _, inserted) in graph_cases {
+            fs::write(linked.join(path), "new line\n".repeat(inserted)).unwrap();
+            stage.push(path);
+        }
+        git(&linked, &stage);
+    }
+
+    let marker = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(marker.trim_end().strip_prefix("gitdir: ").unwrap());
+    assert!(admin.canonicalize().unwrap().starts_with(primary.join(".git").canonicalize().unwrap()));
+    let held = [
+        primary.join(".git/index"), primary.join(".git/HEAD"), primary.join(".git/refs/heads/main"),
+        primary.join(".git/config"), linked.join(".git"), admin.join("HEAD"), admin.join("index"),
+    ];
+    let snapshot = || held.each_ref().map(|path| fs::read(path).unwrap());
+    let before = snapshot();
+    assert_ne!(before[0], before[6], "primary and linked indexes must differ");
+
+    let mut comparisons = 0;
+    let mut compare = |cwd: &Path, args: &[&str], bytes: Option<&[u8]>, status: i32| {
+        let prior = snapshot();
+        let oracle = root.join("temp/summary-oracle.index");
+        let selected_index = if cwd == &primary { &held[0] } else { &held[6] };
+        fs::copy(selected_index, &oracle).unwrap();
+        let expected = command(stock, cwd, root, args).env("GIT_INDEX_FILE", oracle).output().unwrap();
+        assert_eq!(expected.status.code(), Some(status), "{format} stock {args:?}: {expected:?}");
+        if let Some(bytes) = bytes {
+            assert_eq!(expected.stdout, bytes, "{format} stock {args:?}");
+        }
+        assert_eq!(snapshot(), prior, "{format}: stock changed metadata");
+        let actual = run(native, cwd, root, args);
+        assert_eq!(actual.status.code(), Some(status), "{format} MRML {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, expected.stdout, "{format} MRML {args:?}");
+        assert!(actual.stderr.is_empty() && expected.stderr.is_empty());
+        assert_eq!(snapshot(), prior, "{format}: MRML changed metadata");
+        comparisons += 1;
+    };
+    if stat_summary {
+        let selected = ["mode.txt", "pick/drop.bin", "pick/new text.txt", "pick/old text.txt", long_name];
+        let prefix = ["diff", "--cached", "--stat", "--summary", "--no-renames"];
+        for (cwd, limits, paths) in [
+            (&primary, &[][..], &[][..]),
+            (&linked, &[][..], &selected[..4]),
+            (&linked, &["--stat-width=40", "--stat-name-width=8", "--stat-count=1"][..], &selected[..]),
+            (&linked, &["--stat-name-width=12", "--stat-count=2"][..], &selected[..]),
+            (&linked, &["--stat-width=40", "--stat-name-width=12"][..], &[long_name][..]),
+            (&linked, &["--stat-width=40"][..], &["mode.txt", "pick/drop.bin"][..]),
+            (&nested, &["--stat-count=1"][..], &["missing.txt"][..]),
+            (&nested, &[][..], &["new text.txt"][..]),
+            (&linked, &[][..], &["mode.bin"][..]),
+            (&linked, &["--stat-width=80"][..], &[long_name][..]),
+            (&linked, &["--stat-count=1"][..], &["mode.txt", "pick/drop.bin"][..]),
+            (&linked, &["--stat", "--summary"][..], &["mode.txt"][..]),
+        ] {
+            let mut args = prefix.to_vec();
+            args.extend(limits);
+            args.push("--");
+            args.extend(paths);
+            compare(cwd, &args, None, 0);
+        }
+        let mixed = ["ga.txt", "gb.txt", "gc.txt", "gd.txt", "ge.txt", "gf.txt",
+            "mode.txt", "mode.bin", "pick/drop.bin"];
+        let scaled = ["ga.txt", "gb.txt", "gc.txt", "gd.txt", "ge.txt", "gf.txt", graph_long];
+        for (limits, paths) in [
+            (&["--stat-width=40"][..], &mixed[..]),
+            (&["--stat-width=41"][..], &mixed[..]),
+            (&["--stat-width=45"][..], &mixed[..]),
+            (&["--stat-width=80"][..], &mixed[..]),
+            (&["--stat-width=256"][..], &mixed[..]),
+            (&["--stat-width=40", "--stat-name-width=8"][..], &mixed[..]),
+            (&["--stat-width=40", "--stat-count=3"][..], &scaled[..]),
+            (&["--stat-width=40"][..], &scaled[..]),
+            (&["--stat-width=79", "--stat-name-width=30"][..], &scaled[..]),
+            (&["--stat-width=120"][..], &scaled[..]),
+            (&["--stat-width=256"][..], &scaled[..]),
+        ] {
+            let mut args = prefix.to_vec();
+            args.extend(limits);
+            args.push("--");
+            args.extend(paths);
+            compare(&linked, &args, None, 0);
+        }
+
+        let escaped = ["mode.txt", "pick/café change.txt", wide, combining, composed];
+        let mut with_limits = prefix.to_vec();
+        with_limits.extend(["--stat-width=120", "--stat-name-width=48", "--"]);
+        with_limits.extend(escaped);
+        compare(&linked, &with_limits, None, 0);
+        let mut mixed = prefix.to_vec();
+        mixed.extend(["--stat-width=80", "--", "ga.txt", "mode.bin", "pick/drop.bin", wide, combining]);
+        compare(&linked, &mixed, None, 0);
+        mixed.insert(prefix.len(), "--stat-count=2");
+        compare(&linked, &mixed, None, 0);
+        for path in [wide, combining, composed] {
+            let mut args = prefix.to_vec();
+            args.extend(["--stat-width=40", "--", path.strip_prefix("pick/").unwrap()]);
+            compare(&nested, &args, None, 0);
+        }
+        if !cfg!(windows) {
+            let mut args = prefix.to_vec();
+            args.extend(["--", literal_quote, wide]);
+            compare(&linked, &args, None, 0);
+        }
+
+        let mut refusals = 0;
+        let mut refuse = |flags: &[&str], paths: &[&str]| {
+            let prior = snapshot();
+            let mut args = prefix.to_vec();
+            args.extend(flags);
+            args.push("--");
+            args.extend(paths);
+            let result = run(native, &linked, root, &args);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{format} {args:?}: {result:?}");
+            assert_eq!(snapshot(), prior);
+            refusals += 1;
+        };
+        for flags in [
+            &["--stat-width=39"][..], &["--stat-name-width=5"], &["--stat-count=65"],
+            &["--stat-count=+2"], &["--stat-count=1", "--stat-count=2"], &["--stat-width"],
+            &["--numstat", "-z"], &["--raw", "--no-abbrev"], &["-z"], &["-M"],
+        ] {
+            refuse(flags, &["mode.txt"]);
+        }
+        refuse(&["--stat-name-width=8"], &["mode.txt", wide]);
+        refuse(&[], &["../outside"]);
+        refuse(&[], &[".git/config"]);
+        if cfg!(windows) {
+            refuse(&[], &[literal_quote]);
+            refuse(&[], &["pick/COM\u{b9}.txt"]);
+        }
+        git(&linked, &["config", "--local", "--no-includes", "core.quotePath", "false"]);
+        refuse(&[], &["mode.txt", wide]);
+        fs::write(&held[3], &before[3]).unwrap();
+        let result = run(native, &linked, root, &["diff", "--cached", "--stat", "--summary"]);
+        assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+        refuse(&["--stat-width=40", "--stat-name-width=40"], &[long_name, "pick/drop.bin"]);
+        let attributes = linked.join(".gitattributes");
+        fs::write(&attributes, b"*.bin -diff\n").unwrap();
+        refuse(&[], &selected[..4]);
+        assert_eq!(fs::read(&attributes).unwrap(), b"*.bin -diff\n");
+        fs::remove_file(attributes).unwrap();
+        refuse(&["--stat-width=40"], &[graph_long, "ga.txt", "pick/drop.bin"]);
+        let oversized_label = format!("pick/{}.txt", "\u{4e2d}".repeat(32));
+        fs::write(linked.join(&oversized_label), b"oversized label\n").unwrap();
+        fs::write(nested.join("oversized.bin"), vec![0; (256 << 10) + 1]).unwrap();
+        git(&linked, &["add", "--", "pick/oversized.bin", &oversized_label]);
+        refuse(&["--stat-width=256", "--stat-count=1"], &["mode.txt", &oversized_label]);
+        refuse(&[], &["mode.txt", "pick/oversized.bin"]);
+        fs::write(admin.join("index"), &before[6]).unwrap();
+        assert_eq!(snapshot(), before);
+        refusals += 1;
+        println!("{format} staged stat and summary: {comparisons} exact comparisons and {refusals} empty-output refusals");
+        return;
+    }
+    let mut compare = |cwd: &Path, args: &[&str], bytes: &[u8], status| compare(cwd, args, Some(bytes), status);
+    if integrate {
+        let summary = concat!(
+            " create mode 100644 pick/--new +.bin\n",
+            " mode change 100644 => 100755 \"pick/caf\\303\\251 change.txt\"\n",
+            " delete mode 100644 pick/drop.bin\n",
+            " create mode 100644 pick/new text.txt\n",
+            " delete mode 100644 pick/old text.txt\n",
+        );
+        let counts = "-\t-\tpick/--new +.bin\x001\t1\tpick/café change.txt\0-\t-\tpick/drop.bin\x001\t0\tpick/new text.txt\x000\t1\tpick/old text.txt\0";
+        let mode = String::from_utf8(git(&linked, &["rev-parse", "HEAD:mode.txt"])).unwrap();
+        let mode = mode.trim();
+        let raw = format!(":100755 100644 {mode} {mode} M\0mode.txt\0");
+        compare(&linked, &["diff", "--cached", "--summary", "--summary", "--no-renames",
+            "--no-renames", "--", "pick/"], summary.as_bytes(), 0);
+        compare(&nested, &["diff", "--staged", "--numstat", "--numstat", "-z", "-z",
+            "--no-renames", "--no-renames", "--", "."], counts.as_bytes(), 0);
+        compare(&linked, &["diff", "--cached", "--raw", "--raw", "--no-abbrev",
+            "--no-renames", "-z", "--", "mode.txt"], raw.as_bytes(), 0);
+        compare(&primary, &["diff", "--cached", "--summary", "--no-renames"],
+            b" create mode 100644 primary added.txt\n", 0);
+        compare(&primary, &["diff", "--cached", "--numstat", "-z", "--no-renames"],
+            b"1\t0\tprimary added.txt\x001\t0\tprimary.txt\0", 0);
+
+        let mut refusals = 0;
+        let mut refuse = |args: &[&str], diagnostic: Option<&str>| {
+            let prior = snapshot();
+            let result = run(native, &linked, root, args);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{format} {args:?}: {result:?}");
+            if let Some(diagnostic) = diagnostic {
+                assert!(String::from_utf8_lossy(&result.stderr).contains(diagnostic), "{result:?}");
+            }
+            assert_eq!(snapshot(), prior);
+            refusals += 1;
+        };
+        for args in [
+            &["diff", "--cached", "--summary", "--numstat", "-z", "--no-renames"][..],
+            &["diff", "--cached", "--numstat", "--summary", "-z", "--no-renames"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--numstat", "-z", "--no-renames"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--summary", "--no-renames"][..],
+            &["diff", "--cached", "--summary", "--stat-count=1", "--no-renames"][..],
+        ] {
+            refuse(args, None);
+        }
+
+        let attributes = linked.join(".gitattributes");
+        fs::write(&attributes, b"*.bin -diff\n").unwrap();
+        refuse(&["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "pick/"], None);
+        compare(&linked, &["diff", "--cached", "--summary", "--no-renames", "--", "pick/"],
+            summary.as_bytes(), 0);
+        compare(&linked, &["diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--", "mode.txt"],
+            raw.as_bytes(), 0);
+        assert_eq!(fs::read(&attributes).unwrap(), b"*.bin -diff\n");
+        fs::remove_file(attributes).unwrap();
+
+        let oversized = nested.join("z oversized.bin");
+        fs::write(&oversized, vec![0; (256 << 10) + 1]).unwrap();
+        git(&linked, &["add", "--", "pick/z oversized.bin"]);
+        refuse(&["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "pick/"],
+            Some("exceeds the native status limit"));
+        compare(&linked, &["diff", "--cached", "--summary", "--no-renames", "--", "pick/z oversized.bin"],
+            b" create mode 100644 pick/z oversized.bin\n", 0);
+        compare(&nested, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "café change.txt"],
+            "1\t1\tpick/café change.txt\0".as_bytes(), 0);
+        fs::write(admin.join("index"), &before[6]).unwrap();
+        fs::remove_file(oversized).unwrap();
+        assert_eq!(snapshot(), before);
+        println!("{format} staged report integration: {comparisons} exact comparisons and {refusals} empty-output refusals");
+        return;
+    }
+    let expected = concat!(
+        " create mode 100644 pick/--new +.bin\n",
+        " mode change 100644 => 100755 \"pick/caf\\303\\251 change.txt\"\n",
+        " delete mode 100644 pick/drop.bin\n",
+        " create mode 100644 pick/new text.txt\n",
+        " delete mode 100644 pick/old text.txt\n",
+    );
+    compare(&linked, &["diff", "--cached", "--summary", "--no-renames",
+        "--", "pick/", "pick/old text.txt", "pick/"], expected.as_bytes(), 0);
+    compare(&nested, &["diff", "--summary", "--staged", "--no-renames", "--", "café change.txt"],
+        b" mode change 100644 => 100755 \"pick/caf\\303\\251 change.txt\"\n", 0);
+    compare(&linked, &["diff", "--cached", "--summary", "--no-renames", "--", "mode.txt"],
+        b" mode change 100755 => 100644 mode.txt\n", 0);
+    compare(&primary, &["diff", "--cached", "--summary", "--no-renames", "--", "primary.txt"], b"", 0);
+    compare(&primary, &["diff", "--cached", "--summary", "--no-renames", "--", "pick/"], b"", 0);
+    compare(&linked, &["diff", "--cached", "--summary", "--no-renames", "--", "pick sibling"], b"", 0);
+    compare(&primary, &["diff", "--cached", "--summary", "--no-renames"],
+        b" create mode 100644 primary added.txt\n", 0);
+
+    let mut refusals = 0;
+    let mut refuse = |args: &[&str]| {
+        let prior = snapshot();
+        let result = run(native, &linked, root, args);
+        assert!(!result.status.success() && result.stdout.is_empty(), "{format} {args:?}: {result:?}");
+        assert_eq!(snapshot(), prior, "{format}: rejected invocation changed metadata");
+        refusals += 1;
+    };
+    for args in [
+        &["diff", "--cached", "--summary"][..],
+        &["diff", "--summary", "--no-renames"][..],
+        &["diff", "--cached", "--summary", "--no-renames", "-z"][..],
+        &["diff", "--cached", "--summary", "--no-renames", "--stat"][..],
+        &["diff", "--cached", "--summary", "--no-renames", "--find-renames=100%"][..],
+        &["diff", "--cached", "--summary", "--no-renames", "-C"][..],
+        &["diff", "--cached", "--summary", "--no-renames", "--exit-code"][..],
+        &["diff", "--cached", "--summary", "--no-renames", "--", "pick/*.txt"][..],
+    ] {
+        refuse(args);
+    }
+    let with_guarded_entry = ["diff", "--cached", "--summary", "--no-renames", "--",
+        "pick/--new +.bin", "pick/z guarded.txt"];
+    let oid = String::from_utf8(git(&linked, &["rev-parse", "HEAD:pick/old text.txt"])).unwrap();
+    let wrong_type = format!("120000,{},pick/z guarded.txt", oid.trim());
+    git(&linked, &["update-index", "--add", "--cacheinfo", &wrong_type]);
+    refuse(&with_guarded_entry);
+    fs::write(admin.join("index"), &before[6]).unwrap();
+    assert_eq!(snapshot(), before);
+    println!("{format} staged summary: {comparisons} exact comparisons and {refusals} empty-output refusals");
+}
+
+
+fn staged_stat_rename_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let repo = root.join("rename report");
+    for dir in ["pick", "before", "after", "old dir", "new dir"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    let git = |args: &[&str]| checked(run(stock, &repo, root, args));
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&["config", "--local", "--no-includes", "core.autocrlf", "false"]);
+    for (path, content) in [
+        ("pick/old name.txt", &b"first\n"[..]),
+        ("before/source.txt", &b"second\n"[..]),
+        ("old.bin", &b"\0binary"[..]),
+        ("old dir/same.txt", &b"third\n"[..]),
+        ("changed.txt", &b"old\n"[..]),
+    ] {
+        fs::write(repo.join(path), content).unwrap();
+    }
+    let mut label_pairs = vec![
+        ("pick/old \u{e9}.txt", "pick/new \u{4e2d}.txt"),
+        ("split/keep/left/old.txt", "split/keep/right/new.txt"),
+        ("chain/left/stable/same.txt", "chain/right/stable/same.txt"),
+        ("old dir/same.txt", "new dir/same.txt"),
+        ("edge/file.txt", "edge/file-dir/file.txt"),
+        ("left/plain.txt", "right/e\u{301}.txt"),
+    ];
+    if !cfg!(windows) {
+        label_pairs.push(("pick/\"old quote\".txt", "pick/new quote.txt"));
+    }
+    for (at, (from, _)) in label_pairs.iter().enumerate() {
+        let source = repo.join(from);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(source, format!("label pair {at}\n")).unwrap();
+    }
+    git(&["add", "."]);
+    checked(command(stock, &repo, root, &["commit", "-qm", "Exact rename fixture"])
+        .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output().unwrap());
+    for (from, to) in [
+        ("pick/old name.txt", "pick/new name.txt"),
+        ("before/source.txt", "after/destination.txt"),
+        ("old.bin", "new.bin"),
+    ] {
+        fs::rename(repo.join(from), repo.join(to)).unwrap();
+    }
+    fs::write(repo.join("changed.txt"), b"new\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["update-index", "--chmod=+x", "--", "pick/new name.txt"]);
+
+    let index = repo.join(".git/index");
+    let oracle = root.join("temp/rename-oracle.index");
+    let snapshot = || [".git/index", ".git/HEAD", ".git/config", ".git/refs/heads/main"]
+        .map(|path| fs::read(repo.join(path)).unwrap());
+    let mut comparisons = 0;
+    let mut compare = |cwd: &Path, args: &[&str]| {
+        let before = snapshot();
+        fs::copy(&index, &oracle).unwrap();
+        let expected = command(stock, cwd, root, args).env("GIT_INDEX_FILE", &oracle).output().unwrap();
+        let actual = run(native, cwd, root, args);
+        assert!(expected.status.success(), "{format} stock {args:?}: {expected:?}");
+        assert_eq!(actual.status, expected.status, "{format} {args:?}: {actual:?}");
+        assert_eq!(String::from_utf8_lossy(&actual.stdout), String::from_utf8_lossy(&expected.stdout), "{format} {args:?}");
+        assert_eq!(actual.stdout, expected.stdout);
+        assert!(actual.stderr.is_empty() && expected.stderr.is_empty(), "{format} {args:?}");
+        assert_eq!(snapshot(), before);
+        comparisons += 1;
+    };
+    for suffix in [
+        &[][..],
+        &["--stat-width=120", "--stat-name-width=46", "--stat-count=2"][..],
+        &["--", "pick"][..],
+        &["--", "pick/old name.txt"][..],
+        &["--", "pick/new name.txt"][..],
+        &["--", "before/source.txt", "after/destination.txt"][..],
+        &["--", "old.bin", "new.bin"][..],
+    ] {
+        let mut args = vec!["diff", "--cached", "--summary", "--stat", "--find-renames=100%"];
+        args.extend(suffix);
+        compare(&repo, &args);
+    }
+    compare(&repo.join("pick"), &["diff", "--cached", "--summary", "--find-renames=100%", "--", "."]);
+    compare(&repo, &["diff", "--cached", "--summary", "--stat", "--no-renames"]);
+    compare(&repo, &["diff", "--cached", "--summary", "--find-renames=100%"]);
+
+    let mut rename_paths = vec!["add", "-A", "--"];
+    for (from, to) in &label_pairs {
+        let destination = repo.join(to);
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::rename(repo.join(from), destination).unwrap();
+        rename_paths.extend([*from, *to]);
+    }
+    git(&rename_paths);
+    let pair_report = ["diff", "--cached", "--summary", "--find-renames=100%"];
+    for (from, to) in &label_pairs {
+        let mut args = pair_report.to_vec();
+        args.extend(["--stat", "--stat-width=120", "--", from, to]);
+        compare(&repo, &args);
+        args.remove(4);
+        args.remove(4);
+        compare(&repo, &args);
+    }
+    compare(&repo, &["diff", "--cached", "--summary", "--stat", "--find-renames=100%",
+        "--stat-width=160", "--stat-count=4"]);
+
+    let numeric = ["diff", "--cached", "--numstat", "--find-renames=100%"];
+    for paths in [
+        &[][..],
+        &["old.bin", "new.bin"][..],
+        &["pick/old name.txt", "pick/new name.txt"][..],
+        &["pick/old name.txt"][..],
+        &["changed.txt"][..],
+        &[label_pairs[0].0, label_pairs[0].1][..],
+        &[label_pairs[2].0, label_pairs[2].1][..],
+    ] {
+        let mut args = numeric.to_vec();
+        args.push("--");
+        args.extend(paths);
+        compare(&repo, &args);
+        args.insert(4, "-z");
+        compare(&repo, &args);
+    }
+    for (from, to) in &label_pairs[5..] {
+        let mut args = numeric.to_vec();
+        args.extend(["--", from, to]);
+        compare(&repo, &args);
+        args.insert(4, "-z");
+        compare(&repo, &args);
+    }
+    compare(&repo, &["diff", "--cached", "--numstat", "-z", "--no-renames"]);
+    let config = repo.join(".git/config");
+    let saved_config = fs::read(&config).unwrap();
+    git(&["config", "--local", "--no-includes", "core.quotePath", "false"]);
+    let mut raw_names = numeric.to_vec();
+    raw_names.extend(["-z", "--", label_pairs[0].0, label_pairs[0].1]);
+    compare(&repo, &raw_names);
+    fs::write(&config, &saved_config).unwrap();
+
+    let mut refusals = 0;
+    let mut refuse = |args: &[&str]| {
+        let before = snapshot();
+        let result = run(native, &repo, root, args);
+        assert!(!result.status.success() && result.stdout.is_empty(), "{format} {args:?}: {result:?}");
+        assert_eq!(snapshot(), before);
+        refusals += 1;
+    };
+    for flags in [
+        &["--find-renames=100%", "--no-renames"][..], &["--find-renames=80%"], &["--find-copies"],
+        &["--find-renames=100%", "--stat-name-width=8"], &["--find-renames=100%", "--", "../outside"],
+    ] {
+        let mut args = vec!["diff", "--cached", "--summary", "--stat"];
+        args.extend(flags);
+        refuse(&args);
+    }
+    let exact = ["diff", "--cached", "--summary", "--stat", "--find-renames=100%"];
+    refuse(&["diff", "--cached", "--numstat", "--no-renames"]);
+    refuse(&["diff", "--cached", "--numstat", "--find-renames=100%", "--no-renames", "-z"]);
+    refuse(&["diff", "--cached", "--numstat", "--find-renames=80%"]);
+    refuse(&["diff", "--cached", "--numstat", "--find-copies"]);
+    refuse(&["diff", "--cached", "--numstat", "--find-renames=100%", "--", "../outside"]);
+    let original_index = fs::read(&index).unwrap();
+    fs::copy(repo.join("pick/new name.txt"), repo.join("competing.txt")).unwrap();
+    git(&["add", "--", "competing.txt"]);
+    refuse(&exact);
+    refuse(&numeric);
+    fs::write(&index, &original_index).unwrap();
+
+    let config = repo.join(".git/config");
+    let initial_config = fs::read(&config).unwrap();
+    git(&["config", "--local", "--no-includes", "core.quotePath", "false"]);
+    let mut unquoted = pair_report.to_vec();
+    unquoted.extend(["--", label_pairs[0].0, label_pairs[0].1]);
+    refuse(&unquoted);
+    unquoted.insert(4, "--stat");
+    refuse(&unquoted);
+    let mut unquoted_numstat = numeric.to_vec();
+    unquoted_numstat.extend(["--", label_pairs[0].0, label_pairs[0].1]);
+    refuse(&unquoted_numstat);
+    fs::write(config, initial_config).unwrap();
+
+    let mut truncated = exact.to_vec();
+    truncated.extend(["--stat-name-width=8", "--", label_pairs[0].0, label_pairs[0].1]);
+    refuse(&truncated);
+
+    if cfg!(windows) {
+        let mut invalid_component = exact.to_vec();
+        invalid_component.extend(["--", "pick/\"old quote\".txt"]);
+        refuse(&invalid_component);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let invalid = std::ffi::OsStr::from_bytes(b"invalid-\xff.txt");
+        fs::write(repo.join(invalid), b"invalid UTF-8 label\n").unwrap();
+        checked(command(stock, &repo, root, &["add", "--"]).arg(invalid).output().unwrap());
+        refuse(&exact);
+        fs::write(&index, &original_index).unwrap();
+    }
+
+    fs::write(repo.join("before/.gitattributes"), b"*.txt -diff\n").unwrap();
+    refuse(&exact);
+    refuse(&numeric);
+    println!("{format} exact staged rename reports: {comparisons} stock comparisons and {refusals} empty-output refusals");
+}
 fn staged_raw_unborn_fixture(stock: &Path, native: &Path, scope: &Path, format: &str) {
     let root = scope.join("new checkout");
     let nested = root.join("review");
@@ -427,6 +1107,11 @@ fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let integrated = args.get(3).is_some_and(|arg| arg == "--staged-raw-unborn-exact");
     let staged_raw_exact = args.get(3).is_some_and(|arg| arg == "--staged-raw-exact");
+    let staged_numstat_nul = args.get(3).is_some_and(|arg| arg == "--staged-numstat-nul");
+    let rename_report = args.get(3).is_some_and(|arg| arg == "--staged-stat-rename");
+    let stat_summary = args.get(3).is_some_and(|arg| arg == "--staged-stat-summary");
+    let staged_summary = args.get(3).is_some_and(|arg| arg == "--staged-summary");
+    let staged_integration = args.get(3).is_some_and(|arg| arg == "--staged-report-integration");
     let staged_raw = args.get(3).is_some_and(|arg| arg == "--staged-raw");
     let cached = args.get(3).is_some_and(|arg| arg == "--cached");
     let detail = args.get(3).is_some_and(|arg| arg == "--linked-detail");
@@ -435,7 +1120,7 @@ fn main() {
     let path_detail = args.get(3).is_some_and(|arg| arg == "--path-detail");
     assert_eq!(
         args.len(),
-        if integrated || staged_raw_exact || staged_raw || cached || detail || cached_detail || head_detail || path_detail {
+        if integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_raw || cached || detail || cached_detail || head_detail || path_detail {
             4
         } else {
             3
@@ -445,13 +1130,21 @@ fn main() {
     assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
     fs::create_dir(root).unwrap();
     for format in ["sha1", "sha256"] {
-        if integrated || staged_raw_exact || staged_raw {
+        if integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_raw {
             let scope = root.join(format);
             fs::create_dir_all(scope.join("temp")).unwrap();
-            if integrated {
-                staged_raw_unborn_fixture(stock, native, &scope, format);
+            if rename_report {
+                staged_stat_rename_fixture(stock, native, &scope, format);
+            } else if stat_summary || staged_summary || staged_integration {
+                staged_summary_fixture(stock, native, &scope, format, staged_integration, stat_summary);
+            } else if staged_numstat_nul {
+                staged_numstat_nul_fixture(stock, native, &scope, format);
+            } else {
+                if integrated {
+                    staged_raw_unborn_fixture(stock, native, &scope, format);
+                }
+                staged_raw_fixture(stock, native, &scope, format, staged_raw_exact || integrated, integrated);
             }
-            staged_raw_fixture(stock, native, &scope, format, staged_raw_exact || integrated, integrated);
             continue;
         }
         if path_detail {

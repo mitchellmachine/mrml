@@ -4,6 +4,7 @@ const MAX_FILE: usize = 8 << 20;
 const MAX_READ_BYTES: usize = 128 << 20;
 const MAX_INDEX_ENTRIES: usize = 16_384;
 const MAX_STAT_ROWS: usize = 1024;
+const MAX_STAT_WIDTH: usize = 256;
 const MAX_EDIT_CELLS: usize = 16_000_000;
 
 #[cfg(windows)]
@@ -80,7 +81,9 @@ fn append_listed_path(
     nul: bool,
     quote_high: bool,
 ) -> Result<(), RepositoryError> {
-    append_path_field(output, path, if nul { '\0' } else { '\n' }, quote_high)
+    append_bounded_path_field(
+        output, path, Some(if nul { '\0' } else { '\n' }), quote_high, crate::diff::MAX_DIFF_OUTPUT,
+    )
 }
 
 fn append_path_field(
@@ -89,15 +92,25 @@ fn append_path_field(
     delimiter: char,
     quote_high: bool,
 ) -> Result<(), RepositoryError> {
+    append_bounded_path_field(output, path, Some(delimiter), quote_high, crate::diff::MAX_DIFF_OUTPUT)
+}
+
+fn append_bounded_path_field(
+    output: &mut Text,
+    path: &str,
+    delimiter: Option<char>,
+    quote_high: bool,
+    limit: usize,
+) -> Result<(), RepositoryError> {
     let escape_len = |c: char| match c {
         '"' | '\\' => 2,
         _ if quote_high && !c.is_ascii() => 4 * c.len_utf8(),
         _ => c.len_utf8(),
     };
-    let length = if delimiter == '\0' { path.len() } else { path.chars().map(escape_len).sum() };
+    let length = if delimiter == Some('\0') { path.len() } else { path.chars().map(escape_len).sum() };
     let quoted = length != path.len();
-    let record_length = length + (if quoted { 3 } else { 1 });
-    if output.len() + record_length > crate::diff::MAX_DIFF_OUTPUT {
+    let record_length = length + (if quoted { 2 } else { 0 }) + usize::from(delimiter.is_some());
+    if record_length > limit.saturating_sub(output.len()) {
         return Err(RepositoryError::FileTooLarge);
     }
     if quoted {
@@ -122,8 +135,32 @@ fn append_path_field(
     } else {
         output.try_push_str(path).map_err(|_| RepositoryError::FileTooLarge)?;
     }
-    output.try_push(delimiter)
-        .map_err(|_| RepositoryError::FileTooLarge)
+    if let Some(delimiter) = delimiter {
+        output.try_push(delimiter).map_err(patch_too_large)?;
+    }
+    Ok(())
+}
+
+fn stat_display_path(path: &str, quote_high: bool) -> Result<Text, RepositoryError> {
+    if path.is_ascii() && !path.contains('"') {
+        literal_path(path)?;
+        return Ok(Text::from(path));
+    }
+    listing_path(path)?;
+    if path.bytes().any(|byte| {
+        byte.is_ascii() && !byte.is_ascii_alphanumeric() && !b" ._-/\"".contains(&byte)
+    }) {
+        return Err(RepositoryError::InvalidWorktreePath);
+    }
+    // Escaping leaves only ASCII columns. Unquoted UTF-8 requires a
+    // display-width policy that this bounded renderer does not have.
+    if !quote_high && !path.is_ascii() {
+        return Err(RepositoryError::UnsupportedLayout);
+    }
+    let mut display = Text::new();
+    // A complete escaped label can never fit beyond the maximum stat width.
+    append_bounded_path_field(&mut display, path, None, quote_high, MAX_STAT_WIDTH)?;
+    Ok(display)
 }
 
 fn diff_quote_high(value: &str) -> Result<bool, RepositoryError> {
@@ -242,6 +279,87 @@ fn pair_exact_renames(changes: &mut [ComparedEntries<'_>]) -> Result<(), Reposit
     Ok(())
 }
 
+fn staged_rename_display(old: &str, new: &str, quote_high: bool) -> Result<Text, RepositoryError> {
+    if old.len() + new.len() + 7 > MAX_STAT_WIDTH {
+        return Err(RepositoryError::FileTooLarge);
+    }
+    let old_display = stat_display_path(old, quote_high)?;
+    let new_display = stat_display_path(new, quote_high)?;
+    let display = if old_display.starts_with('"') || new_display.starts_with('"') {
+        // Git displays complete, individually escaped paths when either
+        // side needs quoting, even if they share directory components.
+        mrml_runtime::mrml_format!("{old_display} => {new_display}")
+    } else {
+        staged_unquoted_rename_display(old, new)
+    };
+    if display.len() > MAX_STAT_WIDTH {
+        return Err(RepositoryError::FileTooLarge);
+    }
+    Ok(display)
+}
+
+fn staged_unquoted_rename_display(old: &str, new: &str) -> Text {
+    // Prefixes and suffixes meet only at path-component boundaries. Match
+    // the suffix after excluding the shared leading directories.
+    let mut prefix = 0;
+    for (left, right) in old.split('/').zip(new.split('/')) {
+        if left != right || prefix + left.len() >= old.len() || prefix + right.len() >= new.len() {
+            break;
+        }
+        prefix += left.len() + 1;
+    }
+    let head = &old[..prefix];
+    let old = &old[prefix..];
+    let new = &new[prefix..];
+    let mut suffix = 0;
+    for (left, right) in old.rsplit('/').zip(new.rsplit('/')) {
+        if left != right {
+            break;
+        }
+        suffix += left.len() + usize::from(suffix != 0);
+    }
+    if suffix != 0 {
+        let tail = &old[old.len() - suffix..];
+        let from = old[..old.len() - suffix].trim_end_matches('/');
+        let to = new[..new.len() - suffix].trim_end_matches('/');
+        mrml_runtime::mrml_format!("{head}{{{from} => {to}}}/{tail}")
+    } else if prefix != 0 {
+        mrml_runtime::mrml_format!("{head}{{{old} => {new}}}")
+    } else {
+        mrml_runtime::mrml_format!("{old} => {new}")
+    }
+}
+fn append_staged_rename_summary(
+    output: &mut Text, display: &str, old: u32, new: u32,
+) -> Result<(), RepositoryError> {
+    let rename = mrml_runtime::mrml_format!(" rename {display} (100%)\n");
+    let mode = if old != new {
+        mrml_runtime::mrml_format!(" mode change {old:06o} => {new:06o}\n")
+    } else {
+        Text::new()
+    };
+    if rename.len() + mode.len() > crate::diff::MAX_DIFF_OUTPUT.saturating_sub(output.len()) {
+        return Err(RepositoryError::FileTooLarge);
+    }
+    output.try_push_str(&rename).map_err(patch_too_large)?;
+    output.try_push_str(&mode).map_err(patch_too_large)
+}
+
+fn append_staged_summary_row(
+    output: &mut Text, path: &str, old: Option<u32>, new: Option<u32>, quote_high: bool,
+) -> Result<(), RepositoryError> {
+    let prefix = match (old, new) {
+        (None, Some(new)) => mrml_runtime::mrml_format!(" create mode {new:06o} "),
+        (Some(old), None) => mrml_runtime::mrml_format!(" delete mode {old:06o} "),
+        (Some(old), Some(new)) if old != new => {
+            mrml_runtime::mrml_format!(" mode change {old:06o} => {new:06o} ")
+        }
+        _ => return Ok(()),
+    };
+    output.try_push_str(&prefix).map_err(patch_too_large)?;
+    append_listed_path(output, path, false, quote_high)
+}
+
 fn append_staged_raw_row(
     output: &mut Text,
     path: &str,
@@ -350,6 +468,13 @@ fn config_profile(config: &str) -> Result<(), RepositoryError> {
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum StagedMetadataReport {
+    Numstat { nul: bool, exact_renames: bool },
+    Summary { exact_renames: bool },
+    StatSummary { width: usize, name_width: Option<usize>, row_count: Option<usize>, exact_renames: bool },
 }
 
 struct StatDirectory {
@@ -628,6 +753,249 @@ impl Repository {
             || read_global()? != global
         {
             return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(output)
+    }
+    pub fn staged_diff_numstat_at(
+        start: &str, paths: &[Text], nul: bool, exact_renames: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::staged_diff_metadata_at(start, paths, StagedMetadataReport::Numstat { nul, exact_renames })
+    }
+
+    pub fn staged_diff_summary_at(
+        start: &str, paths: &[Text], exact_renames: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::staged_diff_metadata_at(start, paths, StagedMetadataReport::Summary { exact_renames })
+    }
+
+    pub fn staged_diff_stat_summary_at(
+        start: &str, paths: &[Text], width: usize,
+        name_width: Option<usize>, row_count: Option<usize>, exact_renames: bool,
+    ) -> Result<Text, RepositoryError> {
+        if !(40..=MAX_STAT_WIDTH).contains(&width)
+            || name_width.is_some_and(|value| !(6..=128).contains(&value))
+            || row_count.is_some_and(|value| !(1..=64).contains(&value))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Self::staged_diff_metadata_at(
+            start, paths, StagedMetadataReport::StatSummary { width, name_width, row_count, exact_renames },
+        )
+    }
+
+    fn staged_diff_metadata_at(
+        start: &str, paths: &[Text], report: StagedMetadataReport,
+    ) -> Result<Text, RepositoryError> {
+        for key in [
+            c"GIT_COMMON_DIR", c"GIT_OBJECT_DIRECTORY", c"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            c"GIT_NAMESPACE", c"GIT_REPLACE_REF_BASE", c"GIT_GRAFT_FILE", c"GIT_SHALLOW_FILE",
+            c"GIT_CONFIG", c"GIT_CONFIG_SYSTEM", c"GIT_DIFF_OPTS", c"GIT_LITERAL_PATHSPECS",
+            c"GIT_GLOB_PATHSPECS", c"GIT_NOGLOB_PATHSPECS", c"GIT_ICASE_PATHSPECS",
+        ] {
+            if mrml_runtime::environment_variable_is_set(key) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        let selectors = listing_selectors(paths)?;
+        let repo = Self::discover_layout(start, true)?;
+        let prefix = if paths.is_empty() { Text::new() } else { repo.worktree_relative_prefix(start)? };
+        let selection = ListingSelection { prefix: &prefix, selectors: &selectors };
+        let common = StatDirectory::open(&repo.git_dir)?;
+        let admin = StatDirectory::open(repo.worktree_admin())?;
+        let config = common.read_required("config", 1 << 20)?;
+        repo.stat_profile(&common)?;
+        let read_global = || -> Result<Option<Text>, RepositoryError> {
+            Ok(global_git_config_path().filter(|path| path_is_file(path))
+                .map(|path| read_file_text_bounded(&path, 1 << 20)).transpose()?)
+        };
+        let global = read_global()?;
+        let local = core::str::from_utf8(&config).map_err(|_| RepositoryError::UnsupportedLayout)?;
+        config_profile(local)?;
+        if let Some(global) = &global {
+            config_profile(global)?;
+        }
+        let quote_path = config_text_value(local, "core", "quotepath")
+            .or_else(|| global.as_deref().and_then(|text| config_text_value(text, "core", "quotepath")));
+        let quote_high = quote_path.as_deref().map(diff_quote_high).transpose()?.unwrap_or(true);
+        for marker in ["shallow", "info/grafts", "objects/info/alternates", "objects/info/http-alternates", "refs/replace"] {
+            if common.read_optional(marker, MAX_INDEX_BYTES)?.is_some() {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        if let Some(bytes) = common.read_optional("packed-refs", MAX_PACKED_REFS_BYTES)? {
+            let packed = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
+            if repo.parse_packed_reference_records(packed)?.iter().any(|(name, _, _)| name.starts_with("refs/replace/")) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        let head = repo.stat_head(&common, &admin)?;
+        let index_image = admin.read_optional("index", MAX_INDEX_BYTES)?;
+        let index = match &index_image {
+            Some(bytes) => repo.parse_stat_index(bytes)?,
+            None => Index::empty_with_format(repo.object_format),
+        };
+        validate_listing_index(&index)?;
+        let mut base = Vector::new();
+        let mut read_budget = MAX_READ_BYTES;
+        let mut tree_budget = MAX_INDEX_ENTRIES;
+        repo.stat_tree(
+            repo.read_commit(head.1.ok_or(RepositoryError::InvalidHead)?)?.tree,
+            "", 0, &mut tree_budget, &mut read_budget, &mut base, listing_path,
+        )?;
+        base.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+
+        let mut output = Text::new();
+        let mut edit_budget = MAX_EDIT_CELLS;
+        let mut stat_rows = Vector::new();
+        let numeric = matches!(report, StagedMetadataReport::Numstat { .. } | StagedMetadataReport::StatSummary { .. });
+        let mut attribute_paths = Vector::new();
+        if numeric {
+            let root_attributes = ".gitattributes";
+            if index.entry(root_attributes).is_some()
+                || repo.read_tracked_worktree_file(root_attributes, 65536)?.is_some()
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            attribute_paths.push(Text::from(root_attributes));
+        }
+        let exact_renames = matches!(report,
+            StagedMetadataReport::Numstat { exact_renames: true, .. }
+                | StagedMetadataReport::Summary { exact_renames: true }
+                | StagedMetadataReport::StatSummary { exact_renames: true, .. }
+        );
+        let mut changes = Vector::new();
+        let mut remaining_rows = MAX_STAT_ROWS;
+        let mut before = base.iter().peekable();
+        let mut after = index.entries.iter().peekable();
+        while before.peek().is_some() || after.peek().is_some() {
+            use core::cmp::Ordering;
+            let (old, new) = match (before.peek(), after.peek()) {
+                (Some(old), Some(new)) => match old.path.as_bytes().cmp(new.path.as_bytes()) {
+                    Ordering::Less => (before.next(), None),
+                    Ordering::Greater => (None, after.next()),
+                    Ordering::Equal => (before.next(), after.next()),
+                },
+                (Some(_), None) => (before.next(), None),
+                (None, Some(_)) => (None, after.next()),
+                (None, None) => break,
+            };
+            let path = &old.or(new).ok_or(RepositoryError::UnsupportedLayout)?.path;
+            if !selection.relative(path).is_some_and(|local| selection.selects(local))
+                || matches!((old, new), (Some(a), Some(b)) if a.id == b.id && a.mode == b.mode)
+            {
+                continue;
+            }
+            remaining_rows = remaining_rows.checked_sub(1).ok_or(RepositoryError::FileTooLarge)?;
+            changes.push((old, new));
+        }
+        if exact_renames {
+            pair_exact_renames(&mut changes)?;
+        }
+        for (old, new) in changes {
+            let Some(entry) = new.or(old) else { continue };
+            let path = &entry.path;
+            let rename = match (old, new) {
+                (Some(old), Some(new)) if old.path != new.path => Some((old, new)),
+                _ => None,
+            };
+            match report {
+                StagedMetadataReport::Summary { .. } => {
+                    if let Some(old) = old {
+                        repo.read_diff_blob(old, &mut read_budget)?;
+                    }
+                    if let Some(new) = new
+                        && old.is_none_or(|old| old.id != new.id)
+                    {
+                        repo.read_diff_blob(new, &mut read_budget)?;
+                    }
+                    if let Some((old, new)) = rename {
+                        let display = staged_rename_display(&old.path, &new.path, quote_high)?;
+                        append_staged_rename_summary(&mut output, &display, old.mode, new.mode)?;
+                    } else {
+                        append_staged_summary_row(
+                            &mut output, path, old.map(|entry| entry.mode), new.map(|entry| entry.mode), quote_high,
+                        )?;
+                    }
+                }
+                StagedMetadataReport::Numstat { .. } | StagedMetadataReport::StatSummary { .. } => {
+                    repo.check_stat_attribute_directories(&index, path, &mut attribute_paths)?;
+                    if let Some((old, _)) = rename {
+                        repo.check_stat_attribute_directories(&index, &old.path, &mut attribute_paths)?;
+                    }
+                    let mut read_blob = |entry: &IndexEntry| repo.read_diff_blob(entry, &mut read_budget);
+                    let before = old.map(&mut read_blob).transpose()?;
+                    let same_blob = matches!((old, new), (Some(a), Some(b)) if a.id == b.id);
+                    let after = if same_blob { None } else { new.map(&mut read_blob).transpose()? };
+                    let before = before.as_deref().unwrap_or_default();
+                    let after = if same_blob { before } else { after.as_deref().unwrap_or_default() };
+                    if matches!(report, StagedMetadataReport::StatSummary { .. }) {
+                        let display = if let Some((old, new)) = rename {
+                            let display = staged_rename_display(&old.path, &new.path, quote_high)?;
+                            append_staged_rename_summary(&mut output, &display, old.mode, new.mode)?;
+                            display
+                        } else {
+                            append_staged_summary_row(
+                                &mut output, path, old.map(|entry| entry.mode), new.map(|entry| entry.mode), quote_high,
+                            )?;
+                            stat_display_path(path, quote_high)?
+                        };
+                        stat_rows.push(crate::diff::StatRow::checked(
+                            display, before, after, same_blob, &mut edit_budget,
+                        )?);
+                        continue;
+                    }
+                    let counts = if crate::diff::git_numstat_binary(before, after)? {
+                        Text::from("-\t-")
+                    } else {
+                        let (inserted, deleted) = crate::diff::git_numstat_counts(before, after, &mut edit_budget)?;
+                        mrml_runtime::mrml_format!("{inserted}\t{deleted}")
+                    };
+                    let StagedMetadataReport::Numstat { nul, .. } = report else {
+                        return Err(RepositoryError::UnsupportedLayout);
+                    };
+                    append_diff_status(&mut output, &counts, false)?;
+                    match (nul, rename) {
+                        (true, Some((old, new))) => {
+                            // An empty path field marks the two following NUL-terminated paths.
+                            append_listed_path(&mut output, "", true, false)?;
+                            append_listed_path(&mut output, &old.path, true, false)?;
+                            append_listed_path(&mut output, &new.path, true, false)?;
+                        }
+                        (false, Some((old, new))) => {
+                            let display = staged_rename_display(&old.path, &new.path, quote_high)?;
+                            if display.len() + 1 > crate::diff::MAX_DIFF_OUTPUT.saturating_sub(output.len()) {
+                                return Err(RepositoryError::FileTooLarge);
+                            }
+                            output.try_push_str(&display).map_err(patch_too_large)?;
+                            output.try_push('\n').map_err(patch_too_large)?;
+                        }
+                        (_, None) => append_listed_path(&mut output, path, nul, quote_high)?,
+                    }
+                }
+            }
+        }
+        for attribute in attribute_paths {
+            if base.binary_search_by(|entry| entry.path.as_bytes().cmp(attribute.as_bytes())).is_ok()
+                || repo.read_tracked_worktree_file(&attribute, 65536)?.is_some()
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        if repo.stat_head(&common, &admin)? != head
+            || admin.read_optional("index", MAX_INDEX_BYTES)? != index_image
+            || common.read_required("config", 1 << 20)? != config
+            || read_global()? != global
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        if let StagedMetadataReport::StatSummary { width, name_width, row_count, .. } = report {
+            let mut stat = crate::diff::render_stat_with_limits(&stat_rows, Some(width), name_width, row_count)
+                .ok_or(RepositoryError::FileTooLarge)?;
+            if output.len() > crate::diff::MAX_DIFF_OUTPUT.saturating_sub(stat.len()) {
+                return Err(RepositoryError::FileTooLarge);
+            }
+            stat.try_push_str(&output).map_err(patch_too_large)?;
+            return Ok(stat);
         }
         Ok(output)
     }

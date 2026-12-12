@@ -569,6 +569,10 @@ fn help() {
         "[-C PATH] log [count]",
         "[-C PATH] diff [--staged] [path]...",
         "[-C PATH] diff --cached --raw --no-abbrev {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
+        "[-C PATH] diff --cached --numstat -z --no-renames [-- PATH...]",
+        "[-C PATH] diff --cached --numstat [-z] --find-renames=100% [-- PATH...]",
+        "[-C PATH] diff --cached --summary {--no-renames|--find-renames=100%} [-- PATH...]",
+        "[-C PATH] diff --cached --stat --summary {--no-renames|--find-renames=100%} [--stat-width=N] [--stat-name-width=N] [--stat-count=N] [-- PATH...]",
         "[-C PATH] diff-ref <revision> [path]...",
         "[-C PATH] show [revision]",
         "[-C PATH] history <path>",
@@ -2322,6 +2326,77 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     commit.message.lines().next().unwrap_or("")
                 );
                 println!("  {}", commit.author.dimmed());
+            }
+            Ok(())
+        }
+        "diff" if tail.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--summary") => {
+            let end = tail.iter().position(|arg| arg == "--").unwrap_or(tail.len());
+            let (options, selection) = tail.split_at(end);
+            let mut staged = false;
+            let mut no_renames = false;
+            let mut exact_renames = false;
+            let mut stat = false;
+            let mut width = None;
+            let mut name_width = None;
+            let mut row_count = None;
+            for option in options {
+                let slot = match option.as_str() {
+                    "--cached" | "--staged" => { staged = true; continue; }
+                    "--summary" => continue,
+                    "--no-renames" => { no_renames = true; continue; }
+                    "--find-renames=100%" => { exact_renames = true; continue; }
+                    "--stat" => { stat = true; continue; }
+                    arg if arg.starts_with("--stat-width=") => &mut width,
+                    arg if arg.starts_with("--stat-name-width=") => &mut name_width,
+                    arg if arg.starts_with("--stat-count=") => &mut row_count,
+                    _ => return Err(anyhow!("unsupported staged summary option: {}", option)),
+                };
+                let value = option.split_once('=').map_or("", |(_, value)| value);
+                if slot.is_some() || value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(anyhow!("invalid staged stat limit: {}", option));
+                }
+                *slot = Some(value.parse::<usize>().map_err(|_| anyhow!("invalid staged stat limit: {}", option))?);
+            }
+            if !staged || no_renames == exact_renames || (!stat && [width, name_width, row_count].iter().any(Option::is_some)) {
+                return Err(anyhow!("expected diff --cached [--stat] --summary with one explicit rename mode"));
+            }
+            let start = repository.unwrap_or(".");
+            let paths = selection.get(1..).unwrap_or(&[]);
+            let output = if stat {
+                Repository::staged_diff_stat_summary_at(start, paths, width.unwrap_or(80), name_width, row_count, exact_renames)
+            } else {
+                Repository::staged_diff_summary_at(start, paths, exact_renames)
+            }.map_err(|error| anyhow!("staged summary refused: {}", error))?;
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete staged summary output"));
+            }
+            Ok(())
+        }
+        "diff" if tail.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--numstat") => {
+            let end = tail.iter().position(|arg| arg == "--").unwrap_or(tail.len());
+            let (options, selection) = tail.split_at(end);
+            let mut staged = false;
+            let mut no_renames = false;
+            let mut exact_renames = false;
+            let mut nul = false;
+            for option in options {
+                match option.as_str() {
+                    "--cached" | "--staged" => staged = true,
+                    "--numstat" => {}
+                    "--no-renames" => no_renames = true,
+                    "--find-renames=100%" => exact_renames = true,
+                    "-z" => nul = true,
+                    _ => return Err(anyhow!("unsupported staged numstat option: {}", option)),
+                }
+            }
+            if !staged || no_renames == exact_renames || (no_renames && !nul) {
+                return Err(anyhow!("expected staged numstat with --find-renames=100% or -z --no-renames"));
+            }
+            let output = Repository::staged_diff_numstat_at(
+                repository.unwrap_or("."), selection.get(1..).unwrap_or(&[]), nul, exact_renames,
+            ).map_err(|error| anyhow!("staged numstat refused: {}", error))?;
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete staged numstat output"));
             }
             Ok(())
         }
