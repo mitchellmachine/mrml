@@ -27,6 +27,7 @@ extern crate std;
 
 mod admission;
 mod consumer;
+pub mod sendme;
 mod stream;
 pub mod wire;
 pub use admission::{OwnerAdmission, OwnerCircuit, ScopedCircuitTransport};

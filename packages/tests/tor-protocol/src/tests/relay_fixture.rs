@@ -121,6 +121,594 @@ fn directions(keys: &[u8; 92]) -> (Direction, Direction) {
     )
 }
 
+mod circuit_sendme {
+    use super::*;
+    use core::{cell::Cell, num::NonZeroU16, task::Poll};
+    use mrml_tor::Error as TorError;
+    use mrml_tor::sendme::{
+        LegacyCircuitFlow, LegacyDeliveryHop, LegacyPackageWindow, LegacySendmeHop,
+        LegacyStreamDelivery, encode_v1,
+    };
+
+    const CIRCUIT: u32 = 0x8000_0007;
+    const RELAY: u8 = 3;
+    const SENDME: u8 = 5;
+
+    struct FixtureHop<'a> {
+        directions: (Direction, Direction),
+        accepted: &'a Cell<Option<[u8; FIXED_CELL]>>,
+        blocked: &'a Cell<bool>,
+        pending_sendme: Option<(u16, Option<[u8; 23]>, [u8; FIXED_CELL])>,
+        control_prefix: Option<&'a Cell<Option<[u8; 13]>>>,
+    }
+
+    impl LegacySendmeHop for FixtureHop<'_> {
+        type Cell = [u8; FIXED_CELL];
+
+        fn poll_commit_data(
+            &mut self,
+            message: RelayMessage<'_>,
+        ) -> Result<Poll<[u8; 20]>, TorError> {
+            if self.blocked.get() {
+                return Ok(Poll::Pending);
+            }
+            assert!(self.accepted.take().is_none());
+            let frame = self.directions.0.encode_message(CIRCUIT, RELAY, message);
+            self.accepted.set(Some(frame));
+            Ok(Poll::Ready(self.directions.0.digest.clone().finalize()))
+        }
+
+        fn authenticate_relay<'cell>(
+            &mut self,
+            cell: &'cell mut Self::Cell,
+        ) -> Result<RelayMessage<'cell>, TorError> {
+            self.directions
+                .1
+                .decode_message(CIRCUIT, RELAY, None, cell)
+                .map_err(|_| TorError::Protocol)
+        }
+    }
+
+    impl LegacyDeliveryHop for FixtureHop<'_> {
+        fn received_digest(&self) -> [u8; 20] {
+            self.directions.1.digest.clone().finalize()
+        }
+
+        fn poll_commit_sendme(&mut self, message: RelayMessage<'_>) -> Result<Poll<()>, TorError> {
+            assert_eq!(message.command, SENDME);
+            let payload = if message.stream == 0 {
+                Some(message.data.try_into().unwrap())
+            } else {
+                assert!(message.data.is_empty());
+                None
+            };
+            let frame = if let Some((stream, held, frame)) = self.pending_sendme {
+                assert_eq!((message.stream, payload), (stream, held));
+                frame
+            } else {
+                self.directions.0.encode_message(CIRCUIT, RELAY, message)
+            };
+            if self.blocked.get() {
+                let prefix = frame[..13].try_into().unwrap();
+                if let Some(progress) = self.control_prefix
+                    && progress.get().is_none()
+                {
+                    progress.set(Some(prefix));
+                }
+                self.pending_sendme = Some((message.stream, payload, frame));
+                return Ok(Poll::Pending);
+            }
+            assert!(self.accepted.take().is_none());
+            self.accepted.set(Some(frame));
+            self.pending_sendme = None;
+            Ok(Poll::Ready(()))
+        }
+    }
+
+    fn fixture<'a>(
+        accepted: &'a Cell<Option<[u8; FIXED_CELL]>>,
+        blocked: &'a Cell<bool>,
+    ) -> (LegacyPackageWindow<FixtureHop<'a>>, (Direction, Direction)) {
+        let keys = [37; 92];
+        let hop = FixtureHop {
+            directions: directions(&keys),
+            accepted,
+            blocked,
+            pending_sendme: None,
+            control_prefix: None,
+        };
+        (LegacyPackageWindow::new(hop), directions(&keys))
+    }
+
+    fn send_data(
+        window: &mut LegacyPackageWindow<FixtureHop<'_>>,
+        relay: &mut Direction,
+        accepted: &Cell<Option<[u8; FIXED_CELL]>>,
+        count: usize,
+    ) -> [u8; 20] {
+        for marker in 0..count {
+            let data = (marker as u64).to_be_bytes();
+            let message = RelayMessage {
+                command: 2,
+                stream: 1,
+                data: &data,
+            };
+            assert_eq!(window.poll_data(message), Ok(Poll::Ready(())));
+            let mut frame = accepted.take().unwrap();
+            let received = relay
+                .decode_message(CIRCUIT, RELAY, Some((2, 1)), &mut frame)
+                .unwrap();
+            assert_eq!(received.data, data);
+        }
+        relay.digest.clone().finalize()
+    }
+
+    fn acknowledgement(
+        relay: &mut Direction,
+        circuit: u32,
+        stream: u16,
+        digest: &[u8; 20],
+    ) -> [u8; FIXED_CELL] {
+        relay.encode_message(
+            circuit,
+            RELAY,
+            RelayMessage {
+                command: SENDME,
+                stream,
+                data: &encode_v1(digest),
+            },
+        )
+    }
+
+    fn deliver_data(
+        flow: &mut LegacyCircuitFlow<FixtureHop<'_>>,
+        peer: &mut Direction,
+        count: usize,
+    ) {
+        for index in 0..count {
+            let data = (index as u64).to_be_bytes();
+            let mut frame = peer.encode_message(
+                CIRCUIT,
+                RELAY,
+                RelayMessage {
+                    command: 2,
+                    stream: 1,
+                    data: &data,
+                },
+            );
+            assert_eq!(flow.receive(&mut frame).unwrap().unwrap().data, data);
+        }
+    }
+
+    fn established_stream<'a>(
+        accepted: &'a Cell<Option<[u8; FIXED_CELL]>>,
+        blocked: &'a Cell<bool>,
+        selected: NonZeroU16,
+        reply_id: u16,
+    ) -> (
+        LegacyCircuitFlow<FixtureHop<'a>>,
+        (Direction, Direction),
+        [u8; FIXED_CELL],
+    ) {
+        let keys = [37; 92];
+        let (mut forward, backward) = directions(&keys);
+        let (mut peer_forward, mut peer_backward) = directions(&keys);
+        let begin = RelayMessage {
+            command: 1,
+            stream: selected.get(),
+            data: b"offline.example:443\0",
+        };
+        let mut cell = forward.encode_message(CIRCUIT, RELAY, begin);
+        peer_forward
+            .decode_message(CIRCUIT, RELAY, Some((1, selected.get())), &mut cell)
+            .unwrap();
+        let connected = peer_backward.encode_message(
+            CIRCUIT,
+            RELAY,
+            RelayMessage {
+                command: 4,
+                stream: reply_id,
+                data: &[],
+            },
+        );
+        let flow = LegacyCircuitFlow::new(FixtureHop {
+            directions: (forward, backward),
+            accepted,
+            blocked,
+            pending_sendme: None,
+            control_prefix: None,
+        });
+        (flow, (peer_forward, peer_backward), connected)
+    }
+
+    fn stream_data(peer: &mut Direction, stream: u16, payload: &[u8]) -> [u8; FIXED_CELL] {
+        peer.encode_message(
+            CIRCUIT,
+            RELAY,
+            RelayMessage {
+                command: 2,
+                stream,
+                data: payload,
+            },
+        )
+    }
+
+    #[test]
+    fn legacy_stream_sendme_waits_for_flush_and_completes_before_circuit_sendme() {
+        let accepted = Cell::new(None);
+        let blocked = Cell::new(false);
+        let id = NonZeroU16::new(7).unwrap();
+        let (mut flow, (mut peer_forward, mut peer_backward), mut connected) =
+            established_stream(&accepted, &blocked, id, id.get());
+        let mut stream = LegacyStreamDelivery::on_connected(&mut flow, id, &mut connected).unwrap();
+        let payload = [0x42; MAX_RELAY_DATA];
+        for _ in 0..50 {
+            let mut cell = stream_data(&mut peer_backward, id.get(), &payload);
+            assert_eq!(stream.receive(&mut cell).unwrap().unwrap().data, payload);
+        }
+        assert_eq!(stream.deliver_credit(), 450);
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Ready(false)));
+        stream.note_flushed(40 * MAX_RELAY_DATA).unwrap();
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Ready(false)));
+
+        stream.note_flushed(1).unwrap();
+        blocked.set(true);
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Pending));
+        assert_eq!(stream.deliver_credit(), 450);
+        assert!(accepted.get().is_none());
+        for _ in 0..50 {
+            let mut cell = stream_data(&mut peer_backward, id.get(), &payload);
+            stream.receive(&mut cell).unwrap();
+        }
+        assert_eq!(stream.deliver_credit(), 400);
+        assert_eq!(stream.circuit_deliver_credit(), 900);
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Pending));
+
+        blocked.set(false);
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Ready(true)));
+        let mut cell = accepted.take().unwrap();
+        let sent = peer_forward
+            .decode_message(CIRCUIT, RELAY, Some((SENDME, id.get())), &mut cell)
+            .unwrap();
+        assert!(sent.data.is_empty());
+        assert_eq!(stream.deliver_credit(), 450);
+        assert_eq!(stream.circuit_deliver_credit(), 900);
+
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Ready(true)));
+        let mut cell = accepted.take().unwrap();
+        let sent = peer_forward
+            .decode_message(CIRCUIT, RELAY, Some((SENDME, 0)), &mut cell)
+            .unwrap();
+        assert_eq!(
+            sent.data,
+            encode_v1(&peer_backward.digest.clone().finalize())
+        );
+        assert_eq!(stream.deliver_credit(), 450);
+        assert_eq!(stream.circuit_deliver_credit(), 1_000);
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Ready(false)));
+
+        stream.note_flushed(60 * MAX_RELAY_DATA - 1).unwrap();
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Ready(true)));
+        let mut cell = accepted.take().unwrap();
+        let sent = peer_forward
+            .decode_message(CIRCUIT, RELAY, Some((SENDME, id.get())), &mut cell)
+            .unwrap();
+        assert!(sent.data.is_empty());
+        assert_eq!(stream.deliver_credit(), 500);
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Ready(false)));
+    }
+
+    #[test]
+    fn legacy_stream_delivery_rejects_substitution_and_unsolicited_credit() {
+        let accepted = Cell::new(None);
+        let blocked = Cell::new(false);
+        let id = NonZeroU16::new(7).unwrap();
+        let (mut flow, _, mut connected) =
+            established_stream(&accepted, &blocked, id, id.get() + 1);
+        assert!(matches!(
+            LegacyStreamDelivery::on_connected(&mut flow, id, &mut connected),
+            Err(TorError::Protocol)
+        ));
+        assert_eq!(flow.poll_sendme(), Err(TorError::Cancelled));
+
+        let (mut flow, (_, mut peer), mut connected) =
+            established_stream(&accepted, &blocked, id, id.get());
+        let stream = LegacyStreamDelivery::on_connected(&mut flow, id, &mut connected).unwrap();
+        // A second grant remains invalid even when the first guard's Drop did not run.
+        core::mem::forget(stream);
+        let mut repeated = peer.encode_message(
+            CIRCUIT,
+            RELAY,
+            RelayMessage {
+                command: 4,
+                stream: id.get(),
+                data: &[],
+            },
+        );
+        assert!(matches!(
+            LegacyStreamDelivery::on_connected(&mut flow, id, &mut repeated),
+            Err(TorError::Protocol)
+        ));
+
+        for wrong_stream in [false, true] {
+            let (mut flow, (_, mut peer), mut connected) =
+                established_stream(&accepted, &blocked, id, id.get());
+            let mut stream =
+                LegacyStreamDelivery::on_connected(&mut flow, id, &mut connected).unwrap();
+            let mut cell = if wrong_stream {
+                stream_data(&mut peer, id.get() + 1, b"other stream")
+            } else {
+                peer.encode_message(
+                    CIRCUIT,
+                    RELAY,
+                    RelayMessage {
+                        command: SENDME,
+                        stream: id.get(),
+                        data: &[],
+                    },
+                )
+            };
+            assert!(matches!(stream.receive(&mut cell), Err(TorError::Protocol)));
+            assert_eq!(stream.poll_sendme(), Err(TorError::Cancelled));
+            assert!(accepted.get().is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_stream_delivery_fences_a_pending_offer_when_owner_drops_it() {
+        let accepted = Cell::new(None);
+        let blocked = Cell::new(true);
+        let id = NonZeroU16::new(7).unwrap();
+        let (mut flow, (_, mut peer), mut connected) =
+            established_stream(&accepted, &blocked, id, id.get());
+        let mut stream = LegacyStreamDelivery::on_connected(&mut flow, id, &mut connected).unwrap();
+        for _ in 0..50 {
+            let mut cell = stream_data(&mut peer, id.get(), b"held");
+            assert_eq!(stream.receive(&mut cell).unwrap().unwrap().data, b"held");
+        }
+        stream.note_flushed(50 * b"held".len()).unwrap();
+        assert_eq!(stream.poll_sendme(), Ok(Poll::Pending));
+        assert_eq!(stream.deliver_credit(), 450);
+        drop(stream);
+        blocked.set(false);
+        assert_eq!(flow.poll_sendme(), Err(TorError::Cancelled));
+        assert!(accepted.get().is_none());
+    }
+
+    #[test]
+    fn circuit_sendme_deliver_handoff_preserves_checkpoint_and_credits_once() {
+        let accepted = Cell::new(None);
+        let blocked = Cell::new(false);
+        let prefix = Cell::new(None);
+        let (forward, backward) = directions(&[37; 92]);
+        let mut flow = LegacyCircuitFlow::new(FixtureHop {
+            directions: (backward, forward),
+            accepted: &accepted,
+            blocked: &blocked,
+            pending_sendme: None,
+            control_prefix: Some(&prefix),
+        });
+        let peer_accepted = Cell::new(None);
+        let peer_blocked = Cell::new(false);
+        let (mut peer, _) = fixture(&peer_accepted, &peer_blocked);
+        let data = RelayMessage {
+            command: 2,
+            stream: 1,
+            data: b"delivery",
+        };
+        for group in 0..2 {
+            for _ in 0..100 {
+                assert_eq!(peer.poll_data(data), Ok(Poll::Ready(())));
+                let mut frame = peer_accepted.take().unwrap();
+                assert_eq!(flow.receive(&mut frame).unwrap().unwrap().data, data.data);
+            }
+            assert_eq!(flow.deliver_credit(), 900 - 100 * group);
+            blocked.set(true);
+            assert_eq!(flow.poll_sendme(), Ok(Poll::Pending));
+            assert!(prefix.get().is_some());
+            assert!(accepted.get().is_none());
+        }
+        let sent_prefix = prefix.get().unwrap();
+        assert_eq!(flow.poll_sendme(), Ok(Poll::Pending));
+        assert_eq!(prefix.get(), Some(sent_prefix));
+        assert_eq!(flow.deliver_credit(), 800);
+
+        blocked.set(false);
+        assert_eq!(flow.poll_sendme(), Ok(Poll::Ready(true)));
+        let mut first = accepted.take().unwrap();
+        assert_eq!(&first[..sent_prefix.len()], &sent_prefix);
+        assert!(peer.receive(&mut first).unwrap().is_none());
+        assert_eq!(peer.available(), 900);
+        assert_eq!(flow.deliver_credit(), 900);
+
+        assert_eq!(flow.poll_sendme(), Ok(Poll::Ready(true)));
+        assert!(
+            peer.receive(&mut accepted.take().unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(peer.available(), 1_000);
+        assert_eq!(flow.deliver_credit(), 1_000);
+        assert_eq!(flow.poll_sendme(), Ok(Poll::Ready(false)));
+        assert!(accepted.get().is_none());
+    }
+
+    #[test]
+    fn circuit_sendme_deliver_window_stops_on_overrun_or_explicit_fence() {
+        for fence in [false, true] {
+            let accepted = Cell::new(None);
+            let blocked = Cell::new(true);
+            let (forward, backward) = directions(&[37; 92]);
+            let mut flow = LegacyCircuitFlow::new(FixtureHop {
+                directions: (backward, forward),
+                accepted: &accepted,
+                blocked: &blocked,
+                pending_sendme: None,
+                control_prefix: None,
+            });
+            let (mut peer, _) = directions(&[37; 92]);
+            deliver_data(&mut flow, &mut peer, if fence { 100 } else { 1_000 });
+            let remaining = if fence { 900 } else { 0 };
+            assert_eq!(flow.deliver_credit(), remaining);
+            let mut stream_sendme = peer.encode_message(
+                CIRCUIT,
+                RELAY,
+                RelayMessage {
+                    command: SENDME,
+                    stream: 1,
+                    data: &[],
+                },
+            );
+            assert_eq!(flow.receive(&mut stream_sendme).unwrap().unwrap().stream, 1);
+            assert_eq!(flow.deliver_credit(), remaining);
+
+            assert_eq!(flow.poll_sendme(), Ok(Poll::Pending));
+            if fence {
+                flow.fence();
+            } else {
+                let mut excess = peer.encode_message(
+                    CIRCUIT,
+                    RELAY,
+                    RelayMessage {
+                        command: 2,
+                        stream: 1,
+                        data: b"excess",
+                    },
+                );
+                assert!(matches!(flow.receive(&mut excess), Err(TorError::Protocol)));
+            }
+            blocked.set(false);
+            assert_eq!(flow.poll_sendme(), Err(TorError::Cancelled));
+            assert!(accepted.get().is_none());
+            assert_eq!(flow.package_credit(), 0);
+            assert_eq!(flow.deliver_credit(), 0);
+        }
+    }
+
+    #[test]
+    fn circuit_sendme_deliver_rejects_data_outside_selected_circuit_or_hop() {
+        for wrong_hop in [false, true] {
+            let accepted = Cell::new(None);
+            let blocked = Cell::new(false);
+            let (forward, backward) = directions(&[37; 92]);
+            let mut flow = LegacyCircuitFlow::new(FixtureHop {
+                directions: (backward, forward),
+                accepted: &accepted,
+                blocked: &blocked,
+                pending_sendme: None,
+                control_prefix: None,
+            });
+            let (mut peer, _) = directions(&[37; 92]);
+            deliver_data(&mut flow, &mut peer, 99);
+            assert_eq!(flow.deliver_credit(), 901);
+            assert_eq!(flow.poll_sendme(), Ok(Poll::Ready(false)));
+            if wrong_hop {
+                peer.key = [38; 16];
+            }
+            let circuit = if wrong_hop { CIRCUIT } else { CIRCUIT + 1 };
+            let mut frame = peer.encode_message(
+                circuit,
+                RELAY,
+                RelayMessage {
+                    command: 2,
+                    stream: 1,
+                    data: b"other",
+                },
+            );
+            assert!(matches!(flow.receive(&mut frame), Err(TorError::Protocol)));
+            assert_eq!(flow.poll_sendme(), Err(TorError::Cancelled));
+            assert!(accepted.get().is_none());
+        }
+    }
+
+    #[test]
+    fn circuit_sendme_unblocks_only_after_ordered_authenticated_credit() {
+        let accepted = Cell::new(None);
+        let blocked = Cell::new(true);
+        let (mut window, (mut forward, mut backward)) = fixture(&accepted, &blocked);
+        let message = RelayMessage {
+            command: 2,
+            stream: 1,
+            data: b"wait",
+        };
+        assert_eq!(window.poll_data(message), Ok(Poll::Pending));
+        assert_eq!(window.available(), 1_000);
+        assert!(accepted.take().is_none());
+        blocked.set(false);
+
+        let digests: [[u8; 20]; 10] =
+            std::array::from_fn(|_| send_data(&mut window, &mut forward, &accepted, 100));
+        // Independent SHA-1 of the seed and the first hundred zero-digest bodies.
+        assert_eq!(
+            digests[0],
+            [
+                0xda, 0x05, 0x00, 0x85, 0x27, 0x9e, 0x60, 0x6c, 0xd8, 0x73, 0xb0, 0xf0, 0x31, 0x8c,
+                0xcd, 0x16, 0x24, 0x78, 0x0d, 0x23,
+            ]
+        );
+        assert_eq!(window.available(), 0);
+        assert_eq!(window.poll_data(message), Ok(Poll::Pending));
+        assert!(accepted.take().is_none());
+
+        let mut stream = acknowledgement(&mut backward, CIRCUIT, 1, &digests[0]);
+        assert_eq!(window.receive(&mut stream).unwrap().unwrap().stream, 1);
+        assert_eq!(window.available(), 0);
+
+        let mut first = acknowledgement(&mut backward, CIRCUIT, 0, &digests[0]);
+        assert!(window.receive(&mut first).unwrap().is_none());
+        assert_eq!(window.available(), 100);
+        let wrapped = send_data(&mut window, &mut forward, &accepted, 100);
+        assert_eq!(window.available(), 0);
+        for digest in digests[1..].iter().chain(core::iter::once(&wrapped)) {
+            let mut cell = acknowledgement(&mut backward, CIRCUIT, 0, digest);
+            assert!(window.receive(&mut cell).unwrap().is_none());
+        }
+        assert_eq!(window.available(), 1_000);
+
+        let mut replay = acknowledgement(&mut backward, CIRCUIT, 0, &digests[0]);
+        assert!(matches!(
+            window.receive(&mut replay),
+            Err(TorError::Protocol)
+        ));
+        assert_eq!(window.available(), 0);
+    }
+
+    #[test]
+    fn circuit_sendme_refuses_wrong_circuit_hop_digest_and_sequence() {
+        for case in 0..5 {
+            let accepted = Cell::new(None);
+            let blocked = Cell::new(false);
+            let (mut window, (mut forward, mut backward)) = fixture(&accepted, &blocked);
+            let first = send_data(&mut window, &mut forward, &accepted, 100);
+            let second = send_data(&mut window, &mut forward, &accepted, 100);
+            let mut wrong_digest = first;
+            wrong_digest[19] ^= 1;
+            let mut other_hop = Direction::new(&[38; 16], &[37; 20]);
+            let mut cell = match case {
+                0 => acknowledgement(&mut backward, CIRCUIT + 1, 0, &first),
+                1 => acknowledgement(&mut other_hop, CIRCUIT, 0, &first),
+                2 => acknowledgement(&mut backward, CIRCUIT, 0, &wrong_digest),
+                3 => acknowledgement(&mut backward, CIRCUIT, 0, &second),
+                _ => backward.encode_message(
+                    CIRCUIT,
+                    RELAY,
+                    RelayMessage {
+                        command: SENDME,
+                        stream: 0,
+                        data: &[],
+                    },
+                ),
+            };
+            assert!(matches!(window.receive(&mut cell), Err(TorError::Protocol)));
+            assert_eq!(window.available(), 0);
+            assert!(matches!(
+                window.receive(&mut cell),
+                Err(TorError::Cancelled)
+            ));
+        }
+    }
+}
+
 mod outbound_consumer {
     use super::*;
     use core::{

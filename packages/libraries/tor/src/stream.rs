@@ -431,7 +431,7 @@ impl<T: CircuitTransport> Drop for OutboundStream<'_, T> {
     }
 }
 
-fn connected_body(body: &[u8]) -> bool {
+pub(crate) fn connected_body(body: &[u8]) -> bool {
     // Do not retain or use an exit's returned address or TTL.
     body.is_empty() || body.len() == 8 || (body.len() == 25 && body[..5] == [0, 0, 0, 0, 6])
 }
