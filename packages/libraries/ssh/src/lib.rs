@@ -7,6 +7,7 @@ mod auth;
 mod channel;
 mod client;
 mod keyfile;
+mod p521_git;
 mod protocol;
 mod session;
 mod signing;
@@ -23,6 +24,7 @@ pub use channel::{
 };
 pub use client::{AuthenticatedSsh, GitChannel, SshWire, WireError};
 pub use keyfile::{parse_rsa_private_pem, parse_rsa_public_line};
+pub use p521_git::{P521GitPublicKey, P521GitVerificationInput};
 pub use protocol::{
     AlgorithmProposal, BinaryReader, BinaryWriter, EncryptedPacketReader, EncryptedPacketWriter,
     ExchangeKeys, Identification, ProtocolError, decode_plain_packet, derive_exchange_keys,

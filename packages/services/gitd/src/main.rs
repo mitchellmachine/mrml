@@ -1,3 +1,5 @@
+mod mirror_ingest;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -25,6 +27,18 @@ use mrml_runtime::{DirectoryCapability, TcpListener};
 const REQUEST_ID_LEASE_SIZE: u64 = 1 << 32;
 
 fn main() {
+    let mut probe_args = std::env::args_os().skip(1);
+    if probe_args.next().as_deref() == Some(OsStr::new("mirror-check"))
+        && let Some(config) = probe_args.next()
+        && probe_args.next().as_deref() == Some(OsStr::new("--probe-v1"))
+    {
+        let options: Vec<_> = probe_args.collect();
+        let status = mirror_probe_exit_code(Path::new(&config), &options);
+        if status != 0 {
+            std::process::exit(status);
+        }
+        return;
+    }
     if run().is_err() {
         eprintln!("mrml-gitd: health check failed closed");
         std::process::exit(1);
@@ -32,7 +46,128 @@ fn main() {
 }
 
 fn run() -> Result<(), ()> {
-    let arguments: Vec<String> = std::env::args().collect();
+    run_arguments(std::env::args().collect())
+}
+
+struct MirrorSelection {
+    generation: u64,
+    head: mrml_git::FullRefName,
+    tip: mrml_runtime::Text,
+}
+
+impl MirrorSelection {
+    fn matches(&self, generation: &OsStr, head: &OsStr, tip: &OsStr) -> bool {
+        generation == OsStr::new(&self.generation.to_string())
+            && head == OsStr::new(self.head.as_str())
+            && tip == OsStr::new(self.tip.as_str())
+    }
+}
+
+fn check_mirror_for_cli(
+    config_path: &Path,
+    report_error: impl FnOnce(&dyn std::fmt::Display),
+) -> Result<MirrorSelection, ()> {
+    let config = load_gitd_config(config_path).map_err(|_| ())?;
+    let catalog = load_deployment_catalog(&config).map_err(|_| ())?;
+    let (generation, head, tip) = mrml_gitd::check_configured_mirror(&config, &catalog)
+        .map_err(|error| report_error(&error))?;
+    Ok(MirrorSelection { generation, head, tip: tip.to_hex() })
+}
+
+fn mirror_probe_exit_code(config: &Path, options: &[std::ffi::OsString]) -> i32 {
+    let expected = match options {
+        [] => None,
+        [option, generation, head, tip] if option == "--expect" => Some((generation, head, tip)),
+        _ => {
+            println!("mirror-check-v1 result=usage");
+            return 64;
+        }
+    };
+    let Ok(selected) = check_mirror_for_cli(config, |_| {}) else {
+        println!("mirror-check-v1 result=unavailable");
+        return 1;
+    };
+    if let Some((generation, head, tip)) = expected
+        && !selected.matches(generation, head, tip)
+    {
+        println!("mirror-check-v1 result=expectation-mismatch");
+        return 2;
+    }
+    println!(
+        "mirror-check-v1 result=ready generation={} head={} tip={}",
+        selected.generation, selected.head.as_str(), selected.tip,
+    );
+    0
+}
+
+fn run_arguments(arguments: Vec<String>) -> Result<(), ()> {
+    if let [_, command, config_path, generation, pack, refs, head, key, signature] =
+        arguments.as_slice()
+        && command == "mirror-ingest"
+    {
+        let config = load_gitd_config(Path::new(config_path)).map_err(|_| ())?;
+        let catalog = load_deployment_catalog(&config).map_err(|_| ())?;
+        let (identity, root, format) = config.mirror.as_ref().ok_or(())?;
+        if !catalog.repositories.iter().any(|entry| entry.repository.as_str() == identity.as_str()) {
+            return Err(());
+        }
+        let key = read_public_file(key, config.gitd_uid, 1, MAX_OPENPGP_PUBLIC_KEY_BYTES)?;
+        if Some(mrml_crypto::Sha256::digest(&key)) != config.mirror_key_sha256 {
+            return Err(());
+        }
+        mirror_ingest::ingest(
+            root, identity.as_str(), *format, generation.parse().map_err(|_| ())?,
+            Path::new(pack), Path::new(refs), Path::new(head), &key, Path::new(signature),
+            |active, generation, candidate, statement| {
+                mrml_gitd::verify_mirror_commit_transition(&config, active, generation, candidate, statement)
+            },
+        ).map_err(|error| eprintln!("component=mrml-gitd event=mirror_ingest_failed reason={error}"))?;
+        return Ok(());
+    }
+    let mirror_check = match arguments.as_slice() {
+        [_, command, config] if command == "mirror-check" => Some((config, None)),
+        [_, command, config, option, generation, head, tip]
+            if command == "mirror-check" && option == "--expect" =>
+        {
+            Some((config, Some((generation, head, tip))))
+        }
+        _ => None,
+    };
+    if let Some((config_path, expected)) = mirror_check {
+        let selected = check_mirror_for_cli(Path::new(config_path), |error| {
+            eprintln!("component=mrml-gitd event=mirror_check_failed reason={error}");
+        })?;
+        if let Some((generation, head, tip)) = expected
+            && !selected.matches(generation.as_ref(), head.as_ref(), tip.as_ref())
+        {
+            eprintln!("component=mrml-gitd event=mirror_check_expected_selection_mismatch");
+            return Err(());
+        }
+        println!(
+            "generation={} head={} tip={}",
+            selected.generation, selected.head.as_str(), selected.tip,
+        );
+        return Ok(());
+    }
+
+    if let [_, command, config_path] = arguments.as_slice()
+        && command == "mirror-status"
+    {
+        let config = load_gitd_config(Path::new(config_path)).map_err(|_| ())?;
+        let catalog = load_deployment_catalog(&config).map_err(|_| ())?;
+        let (identity, root, format) = config.mirror.as_ref().ok_or(())?;
+        if !catalog.repositories.iter().any(|entry| entry.repository.as_str() == identity.as_str()) {
+            return Err(());
+        }
+        let generation = mrml_gitd::mirror_status(root, identity.as_str(), *format).map_err(|_| ())?;
+        if let Some(generation) = generation {
+            println!("repository={} object_format={} generation={generation}", identity.as_str(), format.name());
+        } else {
+            println!("repository={} object_format={} generation=none", identity.as_str(), format.name());
+        }
+        return Ok(());
+    }
+
     if let [
         _,
         command,
@@ -138,7 +273,11 @@ fn run() -> Result<(), ()> {
             let mut discard = 0u32;
             let mut reverify = 0u32;
             let mut uncertain = 0u32;
+            mrml_gitd::validate_configured_mirror(&config, &catalog).map_err(|_| ())?;
             for repository in &catalog.repositories {
+                if config.is_mirror(repository.repository.as_str()) {
+                    continue;
+                }
                 let admitted = admit_catalog_repository(&config, repository).map_err(|error| {
                     eprintln!(
                         "component=mrml-gitd event=recovery_admission_failed category={error:?}"
@@ -179,7 +318,11 @@ fn run() -> Result<(), ()> {
         operational_event("validation_catalog_authenticated");
         load_gitd_authentication(&config, &catalog).map_err(|_| ())?;
         operational_event("validation_authentication_loaded");
+        mrml_gitd::validate_configured_mirror(&config, &catalog).map_err(|_| ())?;
         for repository in &catalog.repositories {
+            if config.is_mirror(repository.repository.as_str()) {
+                continue;
+            }
             admit_catalog_repository(&config, repository).map_err(|error| {
                 eprintln!(
                     "component=mrml-gitd event=validation_repository_admission_failed category={error:?}"
@@ -298,7 +441,11 @@ fn run() -> Result<(), ()> {
         validate_storage_layout(&config).map_err(|_| ())?;
         let catalog = load_deployment_catalog(&config).map_err(|_| ())?;
         load_gitd_authentication(&config, &catalog).map_err(|_| ())?;
+        mrml_gitd::validate_configured_mirror(&config, &catalog).map_err(|_| ())?;
         for repository in &catalog.repositories {
+            if config.is_mirror(repository.repository.as_str()) {
+                continue;
+            }
             admit_catalog_repository(&config, repository).map_err(|_| ())?;
         }
         let authority_capability =
@@ -355,7 +502,11 @@ fn run() -> Result<(), ()> {
         let identity = validate_hosted_identity(identity).map_err(|_| ())?;
         prove_identity_signing_route(&mut certd, &identity, 1).map_err(|_| ())?;
         let mut receipt_authority = RemoteProtectedReceiveAuthority::new(authority);
+        mrml_gitd::validate_configured_mirror(&config, &catalog).map_err(|_| ())?;
         for repository in &catalog.repositories {
+            if config.is_mirror(repository.repository.as_str()) {
+                continue;
+            }
             let admitted = admit_catalog_repository(&config, repository).map_err(|_| ())?;
             if repository.profile.class == mrml_gitd::DeploymentRepositoryProfile::Protected {
                 recover_admitted_protected_repository(
@@ -393,7 +544,7 @@ fn run() -> Result<(), ()> {
     ] = arguments.as_slice()
     else {
         eprintln!(
-            "usage: mrml-gitd validate-config CONFIG | listener-health CONFIG | recovery-status CONFIG | initialize-repository CONFIG REPOSITORY | initialize-protected-policy CONFIG REPOSITORY OPENPGP_PUBLIC ML_DSA_PUBLIC VALID_FROM VALID_UNTIL | initialize-token-store TOKEN_STORE PEPPER EXPECTED_UID | issue-token TOKEN_STORE PEPPER EXPECTED_UID REPOSITORY SCOPES VALID_FROM EXPIRES_AT REVOCATION_GENERATION LABEL | revoke-token TOKEN_STORE PEPPER EXPECTED_UID < TOKEN | dependencies-health CONFIG SIGNER_IDENTITY_HEX | recover-safe CONFIG SIGNER_IDENTITY_HEX | serve-h2 CONFIG SIGNER_IDENTITY_HEX | serve CONFIG SIGNER_IDENTITY_HEX | authority-health SOCKET CAPABILITY OWN_UID OWN_GID AUTHORITY_UID AUTHORITY_GID SIGNER_IDENTITY_HEX REQUEST_ID"
+            "usage: mrml-gitd mirror-ingest CONFIG GENERATION PACK REFS HEAD KEY SIGNATURE | mirror-status CONFIG | mirror-check CONFIG [--probe-v1] [--expect GENERATION HEAD TIP] | validate-config CONFIG | listener-health CONFIG | recovery-status CONFIG | initialize-repository CONFIG REPOSITORY | initialize-protected-policy CONFIG REPOSITORY OPENPGP_PUBLIC ML_DSA_PUBLIC VALID_FROM VALID_UNTIL | initialize-token-store TOKEN_STORE PEPPER EXPECTED_UID | issue-token TOKEN_STORE PEPPER EXPECTED_UID REPOSITORY SCOPES VALID_FROM EXPIRES_AT REVOCATION_GENERATION LABEL | revoke-token TOKEN_STORE PEPPER EXPECTED_UID < TOKEN | dependencies-health CONFIG SIGNER_IDENTITY_HEX | recover-safe CONFIG SIGNER_IDENTITY_HEX | serve-h2 CONFIG SIGNER_IDENTITY_HEX | serve CONFIG SIGNER_IDENTITY_HEX | authority-health SOCKET CAPABILITY OWN_UID OWN_GID AUTHORITY_UID AUTHORITY_GID SIGNER_IDENTITY_HEX REQUEST_ID"
         );
         std::process::exit(64);
     };

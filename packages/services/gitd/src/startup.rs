@@ -236,6 +236,9 @@ pub fn initialize_catalog_repository(
     config: &GitdConfig,
     entry: &DeploymentRepository,
 ) -> Result<mrml_git::ObjectId, RepositoryInitializationError> {
+    if config.is_mirror(entry.repository.as_str()) {
+        return Err(RepositoryInitializationError::Identity);
+    }
     validate_storage_layout(config).map_err(|_| RepositoryInitializationError::Layout)?;
     let (owner, repository) = entry
         .repository
@@ -458,6 +461,9 @@ pub fn admit_catalog_repository(
     config: &GitdConfig,
     entry: &DeploymentRepository,
 ) -> Result<AdmittedRepository, RepositoryAdmissionError> {
+    if config.is_mirror(entry.repository.as_str()) {
+        return Err(RepositoryAdmissionError::Identity);
+    }
     let (owner, repository) = entry
         .repository
         .as_str()

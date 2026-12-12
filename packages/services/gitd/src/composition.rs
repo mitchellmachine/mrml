@@ -75,7 +75,13 @@ pub fn compose_gitd_service<A: ProtectedReceiveAuthority + Send + Clone + 'stati
     recovery
         .try_reserve_exact(catalog.repositories.len())
         .map_err(|_| GitdCompositionError::Backend)?;
+    let mirror = crate::mirror_read::open_configured_mirror(config, catalog)
+        .map_err(|_| GitdCompositionError::Backend)?
+        .map(std::sync::Arc::new);
     for entry in &catalog.repositories {
+        if config.is_mirror(entry.repository.as_str()) {
+            continue;
+        }
         let admitted =
             admit_catalog_repository(config, entry).map_err(GitdCompositionError::Admission)?;
         let summary = if entry.profile.class == crate::DeploymentRepositoryProfile::Protected {
@@ -90,22 +96,23 @@ pub fn compose_gitd_service<A: ProtectedReceiveAuthority + Send + Clone + 'stati
         }
         .map_err(GitdCompositionError::Recovery)?;
         recovery.push((entry.repository.clone(), summary));
-        admitted_repositories.push(admitted);
+        admitted_repositories.push((entry, admitted));
     }
     repositories
         .configure_receive_authority(authority)
         .map_err(|_| GitdCompositionError::Backend)?;
-    for (entry, admitted) in catalog.repositories.iter().zip(admitted_repositories) {
+    for (entry, admitted) in admitted_repositories {
         repositories
             .add_production(config, entry, admitted)
             .map_err(|_| GitdCompositionError::Backend)?;
     }
-    if repositories.len() != catalog.repositories.len() {
+    if repositories.len() + usize::from(mirror.is_some()) != catalog.repositories.len() {
         return Err(GitdCompositionError::Backend);
     }
-    let shared = repositories
+    let mut shared = repositories
         .into_shared()
         .map_err(|_| GitdCompositionError::Backend)?;
+    shared.mirror = mirror;
     let authentication = Shared::new(authentication);
     let health = Shared::new(GitdOperationalHealth::starting());
     let operation_limits = Shared::new(

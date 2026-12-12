@@ -52,7 +52,7 @@ fn edge_object(value: mrml_git_core::ObjectId) -> Result<ObjectId, BackendError>
     }
 }
 
-fn map_error(error: GitdCoreError) -> BackendError {
+pub(crate) fn map_error(error: GitdCoreError) -> BackendError {
     match error {
         GitdCoreError::MalformedIdentifier => BackendError::MalformedIdentifier,
         GitdCoreError::MalformedPath => BackendError::MalformedPath,
@@ -71,7 +71,7 @@ fn map_error(error: GitdCoreError) -> BackendError {
     }
 }
 
-struct ReadBridge<'a>(&'a mut dyn BoundedRead);
+pub(crate) struct ReadBridge<'a>(pub(crate) &'a mut dyn BoundedRead);
 impl mrml_git::BoundedRead for ReadBridge<'_> {
     fn remaining(&self) -> u64 {
         self.0.remaining()
@@ -81,7 +81,7 @@ impl mrml_git::BoundedRead for ReadBridge<'_> {
     }
 }
 
-struct WriteBridge<'a>(&'a mut dyn BoundedWrite);
+pub(crate) struct WriteBridge<'a>(pub(crate) &'a mut dyn BoundedWrite);
 impl mrml_git::BoundedWrite for WriteBridge<'_> {
     fn remaining(&self) -> u64 {
         self.0.remaining()

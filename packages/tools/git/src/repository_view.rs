@@ -33,6 +33,7 @@ const SELECTED_PACK_SET_LIMITS: PackSetLimits = PackSetLimits {
     max_index_bytes: 16 * 1024 * 1024 * 1024,
     max_work_units: 16 * 1024 * 1024 * 1024 * 1024,
 };
+const MAX_FETCH_GRAPH_OBJECTS: usize = 1_000_000;
 #[cfg(test)]
 const FETCH_PACK_PROFILE_VERSION: u32 = 1;
 #[cfg(test)]
@@ -169,10 +170,96 @@ fn append_reachable_children(
     Ok(())
 }
 
+enum RepositoryRefs {
+    Live(ActiveRefFile),
+    #[cfg(target_os = "linux")]
+    Immutable(crate::ActiveRefState),
+}
+
+impl RepositoryRefs {
+    fn load(&self) -> Result<crate::ActiveRefState, GitdCoreError> {
+        match self {
+            Self::Live(file) => file.load().map_err(|_| GitdCoreError::Storage),
+            #[cfg(target_os = "linux")]
+            Self::Immutable(state) => Ok(state.clone()),
+        }
+    }
+
+    fn live(&self) -> Result<&ActiveRefFile, GitdCoreError> {
+        match self {
+            Self::Live(file) => Ok(file),
+            #[cfg(target_os = "linux")]
+            Self::Immutable(_) => Err(GitdCoreError::Unsupported),
+        }
+    }
+}
+
+/// An immutable snapshot exposes the shared Git upload path without exposing
+/// an active-ref store, arrival storage, or any receive operation.
+#[cfg(target_os = "linux")]
+pub struct ImmutableUploadRepository(FilesystemRepositoryView);
+
+#[cfg(target_os = "linux")]
+impl ImmutableUploadRepository {
+    pub fn open(
+        identity: RepositoryIdentity,
+        generation: RepositoryGeneration,
+        directory: DirectoryCapability,
+        default_branch: FullRefName,
+        refs: Vector<(FullRefName, ObjectId)>,
+    ) -> Result<Self, GitdCoreError> {
+        if generation.0 == 0
+            || !default_branch.as_str().starts_with("refs/heads/")
+            || refs.len() > crate::MAX_ACTIVE_REFS
+            || !refs.iter().any(|(name, _)| name == &default_branch)
+            || refs.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || refs.iter().any(|(name, id)| {
+                id.format() != ObjectFormat::Sha256
+                    || id.is_zero()
+                    || name.as_str().starts_with("refs/replace/")
+            })
+        {
+            return Err(GitdCoreError::MalformedRef);
+        }
+        let objects =
+            Repository::open_sha256_capability(directory).map_err(|_| GitdCoreError::Storage)?;
+        let state = crate::ActiveRefState {
+            repository: identity.clone(),
+            repository_generation: generation,
+            trust_generation: TrustGeneration(0),
+            revocation_generation: RevocationGeneration(0),
+            pack_generation: PackGeneration(0),
+            pack_set_digest: [0; 32],
+            object_format: ObjectFormat::Sha256,
+            default_branch,
+            refs,
+        };
+        Ok(Self(FilesystemRepositoryView {
+            identity,
+            objects,
+            refs: RepositoryRefs::Immutable(state),
+            arrivals: None,
+            #[cfg(test)]
+            pack_cache: None,
+            verification: VerificationSummaryStore::new(Vector::new())?,
+        }))
+    }
+
+    pub fn upload(
+        &mut self,
+        request: SmartGitRequest,
+        input: &mut dyn BoundedRead,
+        output: &mut dyn BoundedWrite,
+        budget: WorkBudget,
+    ) -> Result<SmartGitResponse, GitdCoreError> {
+        self.0.smart_git(request, input, output, budget)
+    }
+}
+
 pub struct FilesystemRepositoryView {
     identity: RepositoryIdentity,
     objects: Repository,
-    refs: ActiveRefFile,
+    refs: RepositoryRefs,
     arrivals: Option<ArrivalPackStore>,
     #[cfg(test)]
     pack_cache: Option<ImmutablePackCacheDirectory>,
@@ -414,11 +501,14 @@ impl GitdCoreBackend for FilesystemRepositoryView {
                 wants,
                 haves,
                 done,
-                thin_pack,
+                thin_pack: _,
                 ofs_delta: _,
+                include_tag,
                 sideband_all,
             } => {
-                if !done || thin_pack || sideband_all || wants.is_empty() {
+                // Permission to use thin deltas does not require them. The pack
+                // encoders here emit whole objects with no external delta bases.
+                if sideband_all || wants.is_empty() {
                     return Err(GitdCoreError::Unsupported);
                 }
                 if wants
@@ -427,27 +517,39 @@ impl GitdCoreBackend for FilesystemRepositoryView {
                 {
                     return Err(GitdCoreError::Authorization);
                 }
+                let common = self.common_fetch_objects(&state, &wants, &haves, &mut protocol)?;
+                if !done && common.is_empty() {
+                    self.ensure_exact_generation(&state)?;
+                    write_fetch_acknowledgments(output, &mut protocol, &common)?;
+                    write_pkt_line(output, &PktLine::Flush, &mut protocol)?;
+                    return Ok(SmartGitResponse {
+                        repository_generation: state.repository_generation,
+                        bytes_read: budget.max_input_bytes - protocol.input_remaining(),
+                        bytes_written: budget.max_output_bytes - protocol.output_remaining(),
+                        refs_activated: false,
+                    });
+                }
                 #[cfg(not(test))]
-                self.stream_pack_response(
-                    &state,
-                    &wants,
-                    &haves,
-                    output,
-                    &mut protocol,
-                    budget.max_memory_bytes,
-                )?;
+                let use_cache = false;
                 #[cfg(test)]
-                if self.pack_cache.is_none() {
+                let use_cache = self.pack_cache.is_some() && done && !include_tag;
+                if !use_cache {
+                    let mut ids = self.negotiated_object_ids(&state, &wants, &common)?;
+                    if include_tag {
+                        self.include_fetch_tags(&state, &mut ids, &mut protocol)?;
+                    }
                     self.stream_pack_response(
                         &state,
-                        &wants,
-                        &haves,
+                        &ids,
+                        if done { &[] } else { &common },
                         output,
                         &mut protocol,
                         budget.max_memory_bytes,
                     )?;
-                } else {
-                    let pack = self.fetch_pack(&state, &wants, &haves)?;
+                }
+                #[cfg(test)]
+                if use_cache {
+                    let pack = self.fetch_pack(&state, &wants, &common)?;
                     if pack.len() as u64 > budget.max_memory_bytes {
                         return Err(GitdCoreError::Resource);
                     }
@@ -495,7 +597,7 @@ impl FilesystemRepositoryView {
         Ok(Self {
             identity,
             objects,
-            refs,
+            refs: RepositoryRefs::Live(refs),
             arrivals: None,
             #[cfg(test)]
             pack_cache: None,
@@ -515,7 +617,7 @@ impl FilesystemRepositoryView {
         {
             return Err(GitdCoreError::Authorization);
         }
-        self.refs = refs;
+        self.refs = RepositoryRefs::Live(refs);
         Ok(())
     }
 
@@ -664,7 +766,7 @@ impl FilesystemRepositoryView {
         output: &mut dyn BoundedWrite,
         work_budget: WorkBudget,
     ) -> Result<SmartGitResponse, GitdCoreError> {
-        let active = self.refs.load().map_err(|_| GitdCoreError::Storage)?;
+        let active = self.refs.live()?.load().map_err(|_| GitdCoreError::Storage)?;
         if active.repository != self.identity
             || request.repository != self.identity
             || request.repository_generation != active.repository_generation
@@ -706,7 +808,7 @@ impl FilesystemRepositoryView {
         output: &mut dyn BoundedWrite,
         work_budget: WorkBudget,
     ) -> Result<SmartGitResponse, GitdCoreError> {
-        let active = self.refs.load().map_err(|_| GitdCoreError::Storage)?;
+        let active = self.refs.live()?.load().map_err(|_| GitdCoreError::Storage)?;
         if active.repository != self.identity
             || request.repository != self.identity
             || request.repository_generation != active.repository_generation
@@ -751,7 +853,7 @@ impl FilesystemRepositoryView {
         output: &mut dyn BoundedWrite,
         work_budget: WorkBudget,
     ) -> Result<SmartGitResponse, GitdCoreError> {
-        let active = self.refs.load().map_err(|_| GitdCoreError::Storage)?;
+        let active = self.refs.live()?.load().map_err(|_| GitdCoreError::Storage)?;
         if active.repository != self.identity
             || request.repository != self.identity
             || request.repository_generation != active.repository_generation
@@ -782,8 +884,8 @@ impl FilesystemRepositoryView {
     fn stream_pack_response(
         &self,
         state: &crate::ActiveRefState,
-        wants: &[ObjectId],
-        haves: &[ObjectId],
+        ids: &[ObjectId],
+        ready_common: &[ObjectId],
         output: &mut dyn BoundedWrite,
         protocol: &mut ProtocolBudget,
         max_object_memory: u64,
@@ -791,21 +893,25 @@ impl FilesystemRepositoryView {
         let max_object_memory = max_object_memory
             .checked_sub(mrml_git_core::STREAM_SCRATCH_BYTES)
             .ok_or(GitdCoreError::Resource)?;
-        let ids = self.negotiated_object_ids(state, wants, haves)?;
         self.ensure_exact_generation(state)?;
+        if !ready_common.is_empty() {
+            write_fetch_acknowledgments(output, protocol, ready_common)?;
+            write_data_line(output, b"ready\n", protocol)?;
+            write_pkt_line(output, &PktLine::Delimiter, protocol)?;
+        }
         write_data_line(output, b"packfile\n", protocol)?;
         let mut sideband = SidebandPackWriter::new(output, protocol);
         let result = (|| {
             let mut encoder = PackStreamEncoder::new(ids.len(), state.object_format, &mut sideband)
                 .map_err(|_| GitdCoreError::ObjectValidation)?;
             for id in ids {
-                let object = self.read_object(state, id)?;
+                let object = self.read_object(state, *id)?;
                 if object.contents.len() as u64 > max_object_memory {
                     return Err(GitdCoreError::Resource);
                 }
                 encoder
                     .write_object(&PackObject {
-                        id,
+                        id: *id,
                         kind: object.kind,
                         contents: object.contents,
                     })
@@ -859,7 +965,7 @@ impl FilesystemRepositoryView {
             }
             let mut line = mrml_runtime::mrml_format!("{} {}", id.to_hex(), name.as_str());
             if peel {
-                if let Some(peeled) = self.peel_annotated_tag(state, *id)? {
+                if let Some((peeled, _)) = self.peel_annotated_tag(state, *id, budget)? {
                     line.push_str(" peeled:");
                     line.push_str(&peeled.to_hex());
                 }
@@ -875,13 +981,17 @@ impl FilesystemRepositoryView {
         &self,
         state: &crate::ActiveRefState,
         mut id: ObjectId,
-    ) -> Result<Option<ObjectId>, GitdCoreError> {
-        let original = id;
+        budget: &mut ProtocolBudget,
+    ) -> Result<Option<(ObjectId, Vector<ObjectId>)>, GitdCoreError> {
+        let mut chain = Vector::new();
         for _ in 0..16 {
+            budget.consume_external_work(1)?;
             let object = self.read_object(state, id)?;
             if object.kind != ObjectKind::Tag {
-                return Ok((id != original).then_some(id));
+                return Ok((!chain.is_empty()).then_some((id, chain)));
             }
+            budget.consume_external_work(object.contents.len() as u64)?;
+            chain.push(id);
             let headers = object
                 .contents
                 .split(|byte| *byte == b'\n')
@@ -920,7 +1030,7 @@ impl FilesystemRepositoryView {
         Ok(Self {
             identity,
             objects,
-            refs,
+            refs: RepositoryRefs::Live(refs),
             arrivals: None,
             #[cfg(test)]
             pack_cache: None,
@@ -1110,7 +1220,7 @@ impl FilesystemRepositoryView {
         trust_generation: TrustGeneration,
         revocation_generation: RevocationGeneration,
     ) -> Result<(), GitdCoreError> {
-        self.refs
+        self.refs.live()?
             .advance_authority_generations(
                 repository_generation,
                 trust_generation,
@@ -1651,7 +1761,7 @@ impl FilesystemRepositoryView {
             return Ok(Some(state.pack_set_digest));
         }
         let manifest = self
-            .refs
+            .refs.live()?
             .load_selected_pack_set(SELECTED_PACK_SET_LIMITS)
             .map_err(|_| GitdCoreError::Storage)?;
         if manifest.repository_generation() != state.repository_generation
@@ -1869,6 +1979,83 @@ impl FilesystemRepositoryView {
         Ok(seen)
     }
 
+    fn common_fetch_objects(
+        &self,
+        state: &crate::ActiveRefState,
+        wants: &[ObjectId],
+        haves: &[ObjectId],
+        budget: &mut ProtocolBudget,
+    ) -> Result<Vector<ObjectId>, GitdCoreError> {
+        let mut common = Vector::new();
+        if haves.is_empty() {
+            return Ok(common);
+        }
+        let mut candidates = ObjectIdSet::new(haves.len()).map_err(|_| GitdCoreError::Resource)?;
+        let mut remaining = 0;
+        for &id in haves {
+            remaining += usize::from(candidates.try_insert(id).map_err(|_| GitdCoreError::Resource)?);
+        }
+        let mut seen = ObjectIdSet::new(MAX_FETCH_GRAPH_OBJECTS)
+            .map_err(|_| GitdCoreError::Resource)?;
+        let mut pending: Vector<ObjectId> = wants.iter().copied().collect();
+        // Only traverse from approved wants. Client-supplied haves never
+        // direct an object read or receive an acknowledgment on their own.
+        while let Some(id) = pending.pop() {
+            budget.consume_external_work(1)?;
+            if !seen.try_insert(id).map_err(|_| GitdCoreError::Resource)? {
+                continue;
+            }
+            let object = self.read_object(state, id)?;
+            if candidates.contains(&id) {
+                common.push(id);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            budget.consume_external_work(object.contents.len() as u64)?;
+            append_reachable_children(&object, state.object_format, &mut pending)?;
+            if pending.len() > MAX_FETCH_GRAPH_OBJECTS {
+                return Err(GitdCoreError::Resource);
+            }
+        }
+        Ok(common)
+    }
+
+    fn include_fetch_tags(
+        &self,
+        state: &crate::ActiveRefState,
+        ids: &mut Vector<ObjectId>,
+        budget: &mut ProtocolBudget,
+    ) -> Result<(), GitdCoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut selected = ObjectIdSet::new(MAX_FETCH_GRAPH_OBJECTS)
+            .map_err(|_| GitdCoreError::Resource)?;
+        for &id in ids.iter() {
+            budget.consume_external_work(1)?;
+            selected.try_insert(id).map_err(|_| GitdCoreError::Resource)?;
+        }
+        for (name, id) in &state.refs {
+            budget.consume_external_work(1)?;
+            if !name.as_str().starts_with("refs/tags/") || selected.contains(id) {
+                continue;
+            }
+            let Some((target, chain)) = self.peel_annotated_tag(state, *id, budget)? else {
+                continue;
+            };
+            if selected.contains(&target) {
+                for tag in chain {
+                    if selected.try_insert(tag).map_err(|_| GitdCoreError::Resource)? {
+                        ids.push(tag);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn fetch_pack(
         &self,
@@ -1918,7 +2105,7 @@ impl FilesystemRepositoryView {
     }
 
     fn load_state(&self) -> Result<crate::ActiveRefState, GitdCoreError> {
-        self.refs.load().map_err(|_| GitdCoreError::Storage)
+        self.refs.load()
     }
 
     fn load_for(
@@ -2030,6 +2217,22 @@ fn annotated_tag_bytes(details: &AnnotatedTagDetails) -> Result<u64, GitdCoreErr
 
 fn prefix_matches(name: &[u8], prefixes: &[Vector<u8>]) -> bool {
     prefixes.is_empty() || prefixes.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn write_fetch_acknowledgments(
+    output: &mut dyn BoundedWrite,
+    budget: &mut ProtocolBudget,
+    common: &[ObjectId],
+) -> Result<(), GitdCoreError> {
+    write_data_line(output, b"acknowledgments\n", budget)?;
+    if common.is_empty() {
+        return write_data_line(output, b"NAK\n", budget);
+    }
+    for id in common {
+        let line = mrml_runtime::mrml_format!("ACK {}\n", id.to_hex());
+        write_data_line(output, line.as_bytes(), budget)?;
+    }
+    Ok(())
 }
 
 fn write_data_line(
@@ -2737,12 +2940,15 @@ mod tests {
 
         let want = mrml_runtime::mrml_format!("want {}\n", commit.to_hex());
         let mut fetch_input = protocol_request(&[
-            Some(b"command=fetch\n"),
-            Some(b"object-format=sha256\n"),
+            Some(b"command=fetch"),
+            Some(b"agent=git/2.56.1"),
+            Some(b"object-format=sha256"),
             None,
+            Some(b"thin-pack"),
+            Some(b"no-progress"),
+            Some(b"ofs-delta"),
             Some(want.as_bytes()),
             Some(b"done\n"),
-            Some(b"ofs-delta\n"),
         ]);
         let mut fetch_output = Writer(Vector::new());
         view.smart_git(request, &mut fetch_input, &mut fetch_output, work_budget())

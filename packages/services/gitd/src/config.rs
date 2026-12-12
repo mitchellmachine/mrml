@@ -1,6 +1,15 @@
 use std::path::{Component, Path, PathBuf};
 
+use mrml_git_core::ObjectId;
 use mrml_runtime::DirectoryCapability;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MirrorP521Config {
+    pub(crate) key: PathBuf,
+    pub(crate) key_sha256: [u8; 32],
+    pub(crate) frontier_key: PathBuf,
+    pub(crate) genesis_tip: Option<ObjectId>,
+}
 
 const MAX_CONFIG_BYTES: usize = 32 * 1024;
 
@@ -8,6 +17,9 @@ const MAX_CONFIG_BYTES: usize = 32 * 1024;
 pub struct GitdConfig {
     pub server_name: String,
     pub listen_port: u16,
+    pub(crate) mirror_p521: Option<MirrorP521Config>,
+    pub mirror_key_sha256: Option<[u8; 32]>,
+    pub mirror: Option<(mrml_gitd_edge::RepositoryIdentity, PathBuf, mrml_git_core::ObjectFormat)>,
     pub repository_root: PathBuf,
     pub state_root: PathBuf,
     pub quarantine_root: PathBuf,
@@ -40,6 +52,12 @@ pub struct GitdConfig {
     pub max_body_bytes: u64,
     pub minimum_free_space_bytes: u64,
     pub drain_seconds: u32,
+}
+
+impl GitdConfig {
+    pub fn is_mirror(&self, repository: &str) -> bool {
+        self.mirror.as_ref().is_some_and(|(identity, _, _)| identity.as_str() == repository)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,6 +128,12 @@ pub fn parse_gitd_config(input: &[u8]) -> Result<GitdConfig, GitdConfigError> {
     let mut version = None;
     let mut server_name = None;
     let mut listen_port = None;
+    let mut mirror = None;
+    let mut mirror_key_sha256 = None;
+    let mut mirror_p521_key = None;
+    let mut mirror_p521_key_sha256 = None;
+    let mut mirror_frontier_key = None;
+    let mut mirror_p521_genesis_tip = None;
     let mut repository_root = None;
     let mut state_root = None;
     let mut quarantine_root = None;
@@ -165,6 +189,28 @@ pub fn parse_gitd_config(input: &[u8]) -> Result<GitdConfig, GitdConfigError> {
         match key {
             "version" => set!(version, number::<u16>(value)?),
             "server_name" => set!(server_name, parse_server_name(value)?),
+            "sha1_mirror_key_sha256" | "mirror_key_sha256" => set!(mirror_key_sha256, sha256_digest(value)?),
+            "mirror_p521_key" => set!(mirror_p521_key, absolute_path(value)?),
+            "mirror_p521_key_sha256" => set!(mirror_p521_key_sha256, sha256_digest(value)?),
+            "mirror_frontier_key" => set!(mirror_frontier_key, absolute_path(value)?),
+            "mirror_p521_genesis_tip" => {
+                let tip = ObjectId::Sha256(sha256_digest(value)?);
+                if tip.is_zero() {
+                    return Err(GitdConfigError::InvalidValue);
+                }
+                set!(mirror_p521_genesis_tip, tip);
+            }
+            "sha1_mirror" | "sha256_mirror" => {
+                let (identity, root) = value.split_once('|').ok_or(GitdConfigError::InvalidValue)?;
+                let identity = mrml_gitd_edge::RepositoryIdentity::parse(identity)
+                    .map_err(|_| GitdConfigError::InvalidValue)?;
+                let format = if key == "sha1_mirror" {
+                    mrml_git_core::ObjectFormat::Sha1
+                } else {
+                    mrml_git_core::ObjectFormat::Sha256
+                };
+                set!(mirror, (identity, absolute_path(root)?, format));
+            }
             "listen_port" => set!(listen_port, nonzero_number::<u16>(value)?),
             "repository_root" => set!(repository_root, absolute_path(value)?),
             "state_root" => set!(state_root, absolute_path(value)?),
@@ -223,9 +269,28 @@ pub fn parse_gitd_config(input: &[u8]) -> Result<GitdConfig, GitdConfigError> {
             $slot.ok_or(GitdConfigError::MissingField)?
         };
     }
+    let mirror_p521 = match (
+        mirror_p521_key, mirror_p521_key_sha256, mirror_frontier_key, mirror_p521_genesis_tip,
+    ) {
+        (None, None, None, None) => None,
+        (Some(key), Some(key_sha256), Some(frontier_key), genesis_tip)
+            if mirror.as_ref().is_some_and(|(_, root, format)| {
+                *format == mrml_git_core::ObjectFormat::Sha256
+                    && !key.starts_with(root)
+                    && !frontier_key.starts_with(root)
+                    && key != frontier_key
+            }) =>
+        {
+            Some(MirrorP521Config { key, key_sha256, frontier_key, genesis_tip })
+        }
+        _ => return Err(GitdConfigError::InvalidValue),
+    };
     let config = GitdConfig {
+        mirror_p521,
         server_name: required!(server_name),
         listen_port: required!(listen_port),
+        mirror,
+        mirror_key_sha256,
         repository_root: required!(repository_root),
         state_root: required!(state_root),
         quarantine_root: required!(quarantine_root),
@@ -277,7 +342,15 @@ pub fn parse_gitd_config(input: &[u8]) -> Result<GitdConfig, GitdConfigError> {
             }
         }
     }
-    if !is_direct_child(&config.repository_catalog, &config.policy_root)
+    if config.mirror.is_some() != config.mirror_key_sha256.is_some()
+        || config.mirror_p521.as_ref().is_some_and(|policy| {
+            [&config.token_pepper, &config.quic_retry_key, &config.authority_capability, &config.certd_capability]
+                .contains(&&policy.frontier_key)
+        })
+        || config.mirror.as_ref().is_some_and(|(_, root, _)| {
+            authoritative.iter().any(|path| root.starts_with(path) || path.starts_with(root))
+        })
+        || !is_direct_child(&config.repository_catalog, &config.policy_root)
         || !is_direct_child(&config.profile_catalog, &config.policy_root)
         || !is_direct_child(&config.token_records, &config.state_root)
         || config.token_pepper.parent() != Some(Path::new("/run/secrets"))
@@ -413,6 +486,35 @@ mod tests {
         assert_eq!(config.certd_uid, 21003);
         assert_eq!(config.listen_port, 8443);
         assert_eq!(config.minimum_free_space_bytes, 40 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sha1_mirror_binding_is_explicit_and_validated() {
+        assert!(parse_gitd_config(VALID.as_bytes()).unwrap().mirror.is_none());
+        let configured = format!("{VALID}sha1_mirror=owner/mirror|/srv/snapshots\nsha1_mirror_key_sha256={}\n", "11".repeat(32));
+        let (identity, root, format) = parse_gitd_config(configured.as_bytes()).unwrap().mirror.unwrap();
+        assert_eq!(identity.as_str(), "owner/mirror");
+        assert_eq!(root, Path::new("/srv/snapshots"));
+        assert_eq!(format, mrml_git_core::ObjectFormat::Sha1);
+        let sha256 = configured.replace("sha1_mirror=", "sha256_mirror=").replace("sha1_mirror_key_sha256=", "mirror_key_sha256=");
+        assert_eq!(parse_gitd_config(sha256.as_bytes()).unwrap().mirror.unwrap().2, mrml_git_core::ObjectFormat::Sha256);
+        assert!(parse_gitd_config(format!("{VALID}sha1_mirror=owner/mirror|relative\n").as_bytes()).is_err());
+        assert!(parse_gitd_config(format!("{configured}sha1_mirror=owner/other|/srv/other\n").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn p521_mirror_policy_requires_explicit_sha256_binding_and_separate_files() {
+        let mirror = format!("{VALID}sha256_mirror=owner/mirror|/srv/snapshots\nmirror_key_sha256={}\n", "11".repeat(32));
+        let fields = format!("mirror_p521_key=/etc/mirror/commit.pub\nmirror_p521_key_sha256={}\n", "33".repeat(32));
+        let secret = "mirror_frontier_key=/run/secrets/mirror-frontier\n";
+        let complete = format!("{mirror}{fields}{secret}");
+        let config = parse_gitd_config(complete.as_bytes()).unwrap();
+        assert_eq!(config.mirror_p521.unwrap().key_sha256, [0x33; 32]);
+        assert!(parse_gitd_config(format!("{mirror}{fields}").as_bytes()).is_err());
+        assert!(parse_gitd_config(format!("{VALID}{fields}{secret}").as_bytes()).is_err());
+        assert!(parse_gitd_config(complete.replace("sha256_mirror=", "sha1_mirror=").as_bytes()).is_err());
+        assert!(parse_gitd_config(complete.replace("/run/secrets/mirror-frontier", "/srv/snapshots/secret").as_bytes()).is_err());
+        assert!(parse_gitd_config(complete.replace("/run/secrets/mirror-frontier", "/run/secrets/gitd-token-pepper").as_bytes()).is_err());
     }
 
     #[test]

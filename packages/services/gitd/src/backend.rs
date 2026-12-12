@@ -140,6 +140,7 @@ impl GitdRepositorySet {
         }
         Ok(SharedGitdRepositorySet {
             repositories: Arc::new(repositories),
+            mirror: None,
         })
     }
 
@@ -156,6 +157,7 @@ impl GitdRepositorySet {
 
 #[derive(Clone)]
 pub struct SharedGitdRepositorySet {
+    pub(crate) mirror: Option<Arc<crate::mirror_read::HostedMirror>>,
     repositories: Arc<
         Vec<(
             RepositoryIdentity,
@@ -182,6 +184,21 @@ impl SharedGitdRepositorySet {
 }
 
 impl GitdBackend for SharedGitdRepositorySet {
+    fn mirror_repository(&self) -> Option<&RepositoryIdentity> {
+        self.mirror.as_deref().map(|mirror| &mirror.repository)
+    }
+
+    fn mirror_uses_smart_git(&self) -> bool {
+        self.mirror.as_deref().is_some_and(crate::mirror_read::HostedMirror::uses_smart_git)
+    }
+
+    fn issued_mirror_generation(&self, generation: RepositoryGeneration) -> Result<(), BackendError> {
+        self.mirror.as_deref().ok_or(BackendError::NotFound)?.issued_smart_generation(generation)
+    }
+
+    fn read_mirror(&self, path: &str) -> Result<mrml_gitd_edge::MirrorRead, BackendError> {
+        self.mirror.as_deref().ok_or(BackendError::NotFound)?.read(path)
+    }
     fn candidate_status(
         &self,
         repository: &RepositoryIdentity,
@@ -307,6 +324,11 @@ impl GitdBackend for SharedGitdRepositorySet {
         output: &mut dyn BoundedWrite,
         budget: WorkBudget,
     ) -> Result<SmartGitResponse, BackendError> {
+        if let Some(mirror) = &self.mirror {
+            if mirror.repository == request.repository {
+                return mirror.smart_git(request, input, output, budget);
+            }
+        }
         let index = self.index(&request.repository)?;
         let mut adapter = self.repositories[index]
             .1
