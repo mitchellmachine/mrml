@@ -1,6 +1,6 @@
 #[path = "fixed_peer.rs"]
 mod fixed_peer;
-pub use fixed_peer::{FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError, FixedPeerReceipt, LauncherReceiptRoute, NetworkPacketDispatcher};
+pub use fixed_peer::{FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError, FixedPeerReceipt, FixedPeerRouteId, LauncherReceiptRoute, NetworkPacketDispatcher};
 
 use core::array;
 use core::mem::size_of;
@@ -2350,6 +2350,14 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
     /// Returns only the bounded shape of the next queued message without
     /// exposing its contents, capabilities, or consuming the inbox entry.
     pub fn peek_ipc_shape(&self, task: TaskId) -> Result<QueuedMessageShape, TaskRuntimeError> {
+        let message = self.peek_ipc_envelope(task)?.message();
+        Ok(QueuedMessageShape {
+            payload_length: message.payload().len(),
+            capability_count: message.capability_count(),
+        })
+    }
+
+    fn peek_ipc_envelope(&self, task: TaskId) -> Result<&ReceivedMessage, TaskRuntimeError> {
         let slot = self.domain_slot(task)?;
         if !self.scheduler.contains(task) {
             return Err(TaskRuntimeError::IntegrityFailure);
@@ -2362,14 +2370,9 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
             return Err(TaskRuntimeError::InboxEmpty);
         }
         let head = usize::from(domain.inbox_head);
-        let message = domain.inbox[head]
+        domain.inbox[head]
             .as_ref()
-            .ok_or(TaskRuntimeError::IntegrityFailure)?
-            .message();
-        Ok(QueuedMessageShape {
-            payload_length: message.payload().len(),
-            capability_count: message.capability_count(),
-        })
+            .ok_or(TaskRuntimeError::IntegrityFailure)
     }
 
     fn validate_inbox_state(domain: &TaskDomain<CAPS>) -> Result<(), TaskRuntimeError> {

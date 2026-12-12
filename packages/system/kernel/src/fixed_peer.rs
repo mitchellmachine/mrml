@@ -43,6 +43,23 @@ pub struct FixedPeerBinding {
     directions: [FixedPeerDirection; 2],
 }
 
+/// Identity of an existing route. Delayed cleanup must name the exact binding
+/// it intends to withdraw. This identity carries no capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FixedPeerRouteId {
+    runtime: u64,
+    generation: u64,
+}
+
+impl FixedPeerBinding {
+    pub const fn route_id(&self) -> FixedPeerRouteId {
+        FixedPeerRouteId {
+            runtime: self.runtime,
+            generation: self.generation,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FixedPeerDelivery {
     generation: u64,
@@ -182,6 +199,37 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         })
     }
 
+    /// Keep the current receiver's exact inbox head under kernel owner
+    /// custody for later acknowledgement or withdrawal. An occupied slot,
+    /// wrong head, or insufficient capacity leaves the inbox untouched.
+    /// Revocation still permits retaining a delivery for exact cleanup.
+    pub fn receive_fixed_peer_retained(
+        &mut self,
+        binding: &FixedPeerBinding,
+        delivery: FixedPeerDelivery,
+        payload_capacity: usize,
+        retained: &mut Option<(FixedPeerDelivery, ReceivedMessage)>,
+    ) -> Result<(), FixedPeerError> {
+        if retained.is_some() {
+            return Err(FixedPeerError::Pending);
+        }
+        let receiver = self.current().ok_or(FixedPeerError::Unauthorized)?;
+        let head = self
+            .peek_ipc_envelope(receiver)
+            .map_err(FixedPeerError::Runtime)?;
+        self.validate_fixed_peer_envelope(binding, receiver, delivery, head)?;
+        if head.message().payload().len() > payload_capacity
+            || head.message().capability_count() != 0
+        {
+            return Err(FixedPeerError::Runtime(TaskRuntimeError::ReceiveCapacity));
+        }
+        let envelope = self
+            .receive_ipc_envelope(receiver)
+            .map_err(FixedPeerError::Runtime)?;
+        *retained = Some((delivery, envelope));
+        Ok(())
+    }
+
     /// Confirm an exact completion on the current receiver's retained route.
     /// The expected bytes correlate the operation. Authority comes from the
     /// consumed kernel envelope and the pending delivery in the owned binding.
@@ -200,11 +248,64 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         Ok(FixedPeerReceipt(delivery))
     }
 
+    /// Acknowledge the selected retained delivery and clear its owner slot
+    /// only on success. A delayed acknowledgement cannot consume a newer
+    /// receipt, even when the payload is identical.
+    pub fn confirm_retained_fixed_peer(
+        &self,
+        binding: &mut FixedPeerBinding,
+        delivery: FixedPeerDelivery,
+        retained: &mut Option<(FixedPeerDelivery, ReceivedMessage)>,
+        expected: &[u8],
+    ) -> Result<FixedPeerReceipt, FixedPeerError> {
+        let (held, envelope) = retained.as_ref().ok_or(FixedPeerError::StaleDelivery)?;
+        if *held != delivery {
+            return Err(FixedPeerError::StaleDelivery);
+        }
+        let receipt = self.confirm_fixed_peer_receipt(binding, delivery, envelope, expected)?;
+        *retained = None;
+        Ok(receipt)
+    }
+
+    /// Return the original endpoint directions together from an owner's
+    /// quiescent binding slot. Stale identities and pending deliveries leave
+    /// the slot untouched. Revoked send rights do not prevent owner cleanup.
+    pub fn withdraw_fixed_peer(
+        &self,
+        slot: &mut Option<FixedPeerBinding>,
+        expected: FixedPeerRouteId,
+    ) -> Result<[FixedPeerDirection; 2], FixedPeerError> {
+        let binding = slot.as_ref().ok_or(FixedPeerError::StaleDelivery)?;
+        if binding.runtime != self.identity() || binding.route_id() != expected {
+            return Err(FixedPeerError::StaleDelivery);
+        }
+        if binding
+            .directions
+            .iter()
+            .any(|direction| direction.pending.is_some())
+        {
+            return Err(FixedPeerError::Pending);
+        }
+        Ok(slot.take().ok_or(FixedPeerError::StaleDelivery)?.directions)
+    }
+
     /// The authenticated receiver acknowledges a consumed kernel envelope.
     /// Revocation stops new sends immediately and still permits exact drain.
     pub fn retire_fixed_peer(
         &self,
         binding: &mut FixedPeerBinding,
+        receiver: TaskId,
+        delivery: FixedPeerDelivery,
+        envelope: &ReceivedMessage,
+    ) -> Result<(), FixedPeerError> {
+        self.validate_fixed_peer_envelope(binding, receiver, delivery, envelope)?;
+        binding.directions[delivery.direction].pending = None;
+        Ok(())
+    }
+
+    fn validate_fixed_peer_envelope(
+        &self,
+        binding: &FixedPeerBinding,
         receiver: TaskId,
         delivery: FixedPeerDelivery,
         envelope: &ReceivedMessage,
@@ -217,7 +318,7 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         {
             return Err(FixedPeerError::Unauthorized);
         }
-        let direction = &mut binding.directions[delivery.direction];
+        let direction = &binding.directions[delivery.direction];
         if direction.pending != Some(delivery.sequence)
             || envelope.fixed_peer_generation != Some(binding.generation)
             || envelope.endpoint() != direction.endpoint.object()
@@ -226,7 +327,6 @@ impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
         {
             return Err(FixedPeerError::StaleDelivery);
         }
-        direction.pending = None;
         Ok(())
     }
 }
@@ -404,6 +504,238 @@ mod tests {
                 UserContext::new(PhysAddr::new(root).unwrap(), 0x40_0000, 0x70_0000).unwrap(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn retained_fixed_peer_receive_checks_head_before_dequeue() {
+        let mut runtime = TaskRuntime::<3, 2>::new(1000, 1).unwrap();
+        let receiver = task(&mut runtime, 0x20_0000);
+        let sender = task(&mut runtime, 0x30_0000);
+        let owner = task(&mut runtime, 0x40_0000);
+        let control = ObjectId(71);
+        let reply = ObjectId(72);
+        let [forward, reverse] = [(sender, control), (receiver, reply)].map(|(task, object)| {
+            let control = runtime
+                .capabilities_mut(owner)
+                .unwrap()
+                .insert(object, Rights::CONTROL)
+                .unwrap();
+            let signal = runtime
+                .capabilities_mut(task)
+                .unwrap()
+                .insert(object, Rights::SIGNAL)
+                .unwrap();
+            FixedPeerDirection::new(task, Endpoint::new(object), signal, control)
+        });
+        let forward_signal = forward.signal;
+        let mut binding = runtime.install_fixed_peer(owner, forward, reverse).unwrap();
+        runtime.start();
+        assert_eq!(runtime.current(), Some(receiver));
+
+        let bytes = b"stopped decision";
+        runtime
+            .deliver_ipc(
+                sender,
+                receiver,
+                &mut Endpoint::new(control),
+                forward_signal,
+                bytes,
+                &[],
+            )
+            .unwrap();
+        let delivery = runtime
+            .deliver_fixed_peer(&mut binding, sender, bytes, 0)
+            .unwrap();
+        let mut retained = None;
+        assert_eq!(
+            runtime.receive_fixed_peer_retained(&binding, delivery, bytes.len(), &mut retained),
+            Err(FixedPeerError::StaleDelivery)
+        );
+        assert!(retained.is_none());
+        let ordinary = runtime
+            .receive_ipc_envelope_bounded(receiver, bytes.len(), 0)
+            .unwrap();
+        assert_eq!(
+            (
+                ordinary.sender(),
+                ordinary.endpoint(),
+                ordinary.message().payload()
+            ),
+            (sender, control, &bytes[..])
+        );
+        assert_eq!(
+            runtime.receive_fixed_peer_retained(&binding, delivery, bytes.len() - 1, &mut retained),
+            Err(FixedPeerError::Runtime(TaskRuntimeError::ReceiveCapacity))
+        );
+        assert!(retained.is_none());
+
+        runtime.revoke_capability(sender, forward_signal).unwrap();
+        runtime
+            .receive_fixed_peer_retained(&binding, delivery, bytes.len(), &mut retained)
+            .unwrap();
+        assert_eq!(
+            runtime.receive_fixed_peer_retained(&binding, delivery, bytes.len(), &mut retained),
+            Err(FixedPeerError::Pending)
+        );
+        let (held_delivery, envelope) = retained.as_ref().unwrap();
+        assert_eq!(*held_delivery, delivery);
+        assert_eq!(
+            runtime
+                .confirm_fixed_peer_receipt(&mut binding, delivery, envelope, bytes)
+                .unwrap()
+                .delivery(),
+            delivery,
+        );
+        assert_eq!(
+            runtime.confirm_fixed_peer_receipt(&mut binding, delivery, envelope, bytes),
+            Err(FixedPeerError::StaleDelivery)
+        );
+        assert!(
+            binding
+                .directions
+                .iter()
+                .all(|direction| direction.pending.is_none())
+        );
+        assert_eq!(
+            [
+                binding.directions[0].endpoint.object(),
+                binding.directions[1].endpoint.object()
+            ],
+            [control, reply]
+        );
+    }
+
+    #[test]
+    fn retained_route_acknowledgement_and_withdrawal_are_generation_bound() {
+        let mut runtime = TaskRuntime::<3, 2>::new(1000, 1).unwrap();
+        let receiver = task(&mut runtime, 0x20_0000);
+        let sender = task(&mut runtime, 0x30_0000);
+        let owner = task(&mut runtime, 0x40_0000);
+        let [forward, reverse] =
+            [(sender, ObjectId(81)), (receiver, ObjectId(82))].map(|(task, object)| {
+                let control = runtime
+                    .capabilities_mut(owner)
+                    .unwrap()
+                    .insert(object, Rights::CONTROL)
+                    .unwrap();
+                let signal = runtime
+                    .capabilities_mut(task)
+                    .unwrap()
+                    .insert(object, Rights::SIGNAL)
+                    .unwrap();
+                FixedPeerDirection::new(task, Endpoint::new(object), signal, control)
+            });
+        let describe = |direction: &FixedPeerDirection| {
+            (
+                direction.sender,
+                direction.endpoint.object(),
+                direction.signal,
+                direction.control,
+            )
+        };
+        let original_directions = [describe(&forward), describe(&reverse)];
+        let mut slot = Some(runtime.install_fixed_peer(owner, forward, reverse).unwrap());
+        runtime.start();
+        assert_eq!(runtime.current(), Some(receiver));
+
+        let bytes = b"release";
+        let old_route = slot.as_ref().unwrap().route_id();
+        let old_delivery = runtime
+            .deliver_fixed_peer(slot.as_mut().unwrap(), sender, bytes, 0)
+            .unwrap();
+        let mut retained = None;
+        assert!(matches!(
+            runtime.withdraw_fixed_peer(&mut slot, old_route),
+            Err(FixedPeerError::Pending)
+        ));
+        runtime
+            .receive_fixed_peer_retained(
+                slot.as_ref().unwrap(),
+                old_delivery,
+                bytes.len(),
+                &mut retained,
+            )
+            .unwrap();
+        assert!(matches!(
+            runtime.withdraw_fixed_peer(&mut slot, old_route),
+            Err(FixedPeerError::Pending)
+        ));
+        assert_eq!(
+            runtime.confirm_retained_fixed_peer(
+                slot.as_mut().unwrap(),
+                old_delivery,
+                &mut retained,
+                b"mismatch"
+            ),
+            Err(FixedPeerError::StaleDelivery),
+        );
+        assert_eq!(retained.as_ref().unwrap().0, old_delivery);
+        assert_eq!(
+            runtime
+                .confirm_retained_fixed_peer(
+                    slot.as_mut().unwrap(),
+                    old_delivery,
+                    &mut retained,
+                    bytes
+                )
+                .unwrap()
+                .delivery(),
+            old_delivery,
+        );
+        assert!(retained.is_none());
+        let returned = runtime.withdraw_fixed_peer(&mut slot, old_route).unwrap();
+        assert_eq!(returned.each_ref().map(describe), original_directions);
+        assert!(slot.is_none());
+        assert!(matches!(
+            runtime.withdraw_fixed_peer(&mut slot, old_route),
+            Err(FixedPeerError::StaleDelivery)
+        ));
+
+        let [forward, reverse] = returned;
+        slot = Some(runtime.install_fixed_peer(owner, forward, reverse).unwrap());
+        let replacement = slot.as_ref().unwrap().route_id();
+        assert_ne!(replacement, old_route);
+        assert!(matches!(
+            runtime.withdraw_fixed_peer(&mut slot, old_route),
+            Err(FixedPeerError::StaleDelivery)
+        ));
+        assert_eq!(slot.as_ref().unwrap().route_id(), replacement);
+        let delivery = runtime
+            .deliver_fixed_peer(slot.as_mut().unwrap(), sender, bytes, 0)
+            .unwrap();
+        assert_eq!(
+            runtime.receive_fixed_peer_retained(
+                slot.as_ref().unwrap(),
+                old_delivery,
+                bytes.len(),
+                &mut retained
+            ),
+            Err(FixedPeerError::StaleDelivery),
+        );
+        runtime
+            .receive_fixed_peer_retained(
+                slot.as_ref().unwrap(),
+                delivery,
+                bytes.len(),
+                &mut retained,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.confirm_retained_fixed_peer(
+                slot.as_mut().unwrap(),
+                old_delivery,
+                &mut retained,
+                bytes
+            ),
+            Err(FixedPeerError::StaleDelivery),
+        );
+        assert_eq!(retained.as_ref().unwrap().0, delivery);
+        runtime
+            .confirm_retained_fixed_peer(slot.as_mut().unwrap(), delivery, &mut retained, bytes)
+            .unwrap();
+        let returned = runtime.withdraw_fixed_peer(&mut slot, replacement).unwrap();
+        assert_eq!(returned.each_ref().map(describe), original_directions);
+        assert!(slot.is_none());
     }
 
     #[test]
