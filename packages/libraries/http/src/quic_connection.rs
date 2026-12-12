@@ -874,7 +874,8 @@ impl QuicClientConnection {
             .map_err(|_| QuicError::SocketWrite)?;
         // Confirm with an authenticated 1-RTT HANDSHAKE_DONE, not a
         // particular datagram ordering or a separate Handshake ACK.
-        let state = QuicConnectionState::new(QuicRole::Client, &peer_parameters);
+        let state = QuicConnectionState::new(QuicRole::Client, &peer_parameters)
+            .with_local_stream_limits(&local_parameters);
         let recovery = QuicRecovery::new(peer_parameters.max_udp_payload_size)?;
         let mut connection = QuicConnection {
             socket: QuicDatagramTransport::Direct(socket),
@@ -1209,7 +1210,8 @@ impl QuicServerListener {
         {
             return Err(QuicError::ProtocolViolation);
         }
-        state = QuicConnectionState::new(QuicRole::Server, &peer_parameters);
+        state = QuicConnectionState::new(QuicRole::Server, &peer_parameters)
+            .with_local_stream_limits(&local_parameters);
         state.validate_address();
         state.activate()?;
         let recovery = QuicRecovery::new(peer_parameters.max_udp_payload_size)?;

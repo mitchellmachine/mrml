@@ -342,6 +342,7 @@ pub struct QuicConnectionState {
     peer_max_uni: u64,
     peer_max_streams_bidi: u64,
     peer_max_streams_uni: u64,
+    local_max_streams_bidi: u64,
     sent_stream_data: u64,
     sent_streams: Vector<SendStreamState>,
     opened_bidi: u64,
@@ -379,7 +380,7 @@ struct ReceiveStreamState {
     maximum: u64,
 }
 
-const MAX_TRACKED_RECEIVE_STREAMS: usize = 256;
+const MAX_TRACKED_STREAMS: usize = 256;
 
 impl QuicReceiveFlowController {
     pub(crate) fn new(role: QuicRole, local: &QuicTransportParameters) -> Self {
@@ -436,7 +437,7 @@ impl QuicReceiveFlowController {
         let index = if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
             index
         } else {
-            if self.streams.len() >= MAX_TRACKED_RECEIVE_STREAMS {
+            if self.streams.len() >= MAX_TRACKED_STREAMS {
                 return Err(QuicError::FlowControl);
             }
             self.streams
@@ -513,6 +514,7 @@ impl QuicConnectionState {
             peer_max_uni: peer.initial_max_stream_data_uni,
             peer_max_streams_bidi: peer.initial_max_streams_bidi,
             peer_max_streams_uni: peer.initial_max_streams_uni,
+            local_max_streams_bidi: 0,
             sent_stream_data: 0,
             sent_streams: Vector::new(),
             opened_bidi: 0,
@@ -521,6 +523,10 @@ impl QuicConnectionState {
             next_uni_stream: if role == QuicRole::Client { 2 } else { 3 },
             pending_path_challenge: None,
         }
+    }
+    pub(crate) fn with_local_stream_limits(mut self, local: &QuicTransportParameters) -> Self {
+        self.local_max_streams_bidi = local.initial_max_streams_bidi;
+        self
     }
     pub fn phase(&self) -> QuicConnectionPhase {
         self.phase
@@ -634,12 +640,26 @@ impl QuicConnectionState {
         if maximum >= (1 << 62) {
             return Err(QuicError::FlowControl);
         }
-        let stream = self
-            .sent_streams
-            .iter_mut()
-            .find(|stream| stream.id == id)
-            .ok_or(QuicError::ProtocolViolation)?;
-        stream.maximum = stream.maximum.max(maximum);
+        if let Some(stream) = self.sent_streams.iter_mut().find(|stream| stream.id == id) {
+            stream.maximum = stream.maximum.max(maximum);
+            return Ok(());
+        }
+        let peer_bidi = if self.role == QuicRole::Server { 0 } else { 1 };
+        if id >= (1 << 62) || id & 3 != peer_bidi {
+            return Err(QuicError::ProtocolViolation);
+        }
+        if id / 4 >= self.local_max_streams_bidi || self.sent_streams.len() >= MAX_TRACKED_STREAMS {
+            return Err(QuicError::FlowControl);
+        }
+        // A peer can open a bidirectional stream by granting send credit
+        // before any STREAM data arrives (RFC 9000, section 3.2).
+        self.sent_streams
+            .try_push(SendStreamState {
+                id,
+                highest: 0,
+                maximum: self.peer_max_bidi_local.max(maximum),
+            })
+            .map_err(|_| QuicError::Allocation)?;
         Ok(())
     }
     pub fn open_uni_stream(&mut self) -> Result<u64, QuicError> {
@@ -2711,6 +2731,35 @@ mod tests {
         server.on_max_stream_data(1, 5).unwrap();
         server.on_max_data(9).unwrap();
         server.authorize_stream_send(1, 4, 1).unwrap();
+    }
+    #[test]
+    fn peer_bidirectional_stream_credit_is_available_before_the_first_send() {
+        let parameters = QuicTransportParameters {
+            initial_max_stream_data_bidi_local: 4,
+            initial_max_streams_bidi: 2,
+            ..QuicTransportParameters::default()
+        };
+        let mut server = QuicConnectionState::new(QuicRole::Server, &parameters)
+            .with_local_stream_limits(&parameters);
+        server.activate().unwrap();
+        server.on_max_stream_data(0, 8).unwrap();
+        server.on_max_stream_data(0, 5).unwrap();
+        server.authorize_stream_send(0, 0, 8).unwrap();
+        assert_eq!(
+            server.authorize_stream_send(0, 8, 1),
+            Err(QuicError::FlowControl)
+        );
+        server.on_max_stream_data(4, 1).unwrap();
+        server.authorize_stream_send(4, 0, 4).unwrap();
+        assert_eq!(server.on_max_stream_data(8, 8), Err(QuicError::FlowControl));
+        assert_eq!(
+            server.on_max_stream_data(2, 8),
+            Err(QuicError::ProtocolViolation)
+        );
+        assert_eq!(
+            server.on_max_stream_data(1, 8),
+            Err(QuicError::ProtocolViolation)
+        );
     }
     #[test]
     fn receive_flow_control_enforces_stream_connection_count_and_final_size() {

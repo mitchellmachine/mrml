@@ -1937,13 +1937,21 @@ mod tests {
         {
             let endpoint = mrml_runtime::mrml_format!("localhost:{port}:127.0.0.1");
             let url = mrml_runtime::mrml_format!("https://localhost:{port}/loopback");
-            let output = mrml_runtime::Command::new(&curl)
+            let mut client = mrml_runtime::Command::new(&curl);
+            if let Some(pin) = mrml_runtime::environment_variable("MRML_HTTP3_LOOPBACK_PIN") {
+                client.arg("--pinnedpubkey").arg(&pin);
+            }
+            let output = client
                 .args([
                     "--http3-only",
                     "--silent",
                     "--show-error",
                     "--noproxy",
                     "*",
+                    "--max-time",
+                    "5",
+                    "--write-out",
+                    "\n%{http_version} %{response_code}\n",
                     "--cacert",
                 ])
                 .arg(&issuer_path)
@@ -1957,7 +1965,7 @@ mod tests {
                 "curl failed: {}",
                 core::str::from_utf8(&output.stderr).unwrap_or("non-UTF-8 error")
             );
-            assert_eq!(&output.stdout[..], b"http3 loopback");
+            assert_eq!(&output.stdout[..], b"http3 loopback\n3 200\n");
         } else {
             let mut client = if test_v2 {
                 let mut connection = QuicClientConnection::connect_resolved(
