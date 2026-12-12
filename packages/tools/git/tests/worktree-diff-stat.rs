@@ -41,7 +41,160 @@ fn checked(result: Output) -> Vec<u8> {
     result.stdout
 }
 
-fn staged_raw_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn staged_raw_unborn_fixture(stock: &Path, native: &Path, scope: &Path, format: &str) {
+    let root = scope.join("new checkout");
+    let nested = root.join("review");
+    fs::create_dir_all(&nested).unwrap();
+    let git = |args: &[&str]| checked(run(stock, &root, scope, args));
+    git(&["init", "-b", "topic/start", &format!("--object-format={format}")]);
+    git(&["config", "--local", "--no-includes", "core.autocrlf", "false"]);
+    let git_dir = root.join(".git");
+    let head = git_dir.join("HEAD");
+    let index = git_dir.join("index");
+    let config = git_dir.join("config");
+    let loose = git_dir.join("refs/heads/topic/start");
+    let packed = git_dir.join("packed-refs");
+    let snapshot = || {
+        [&head, &index, &config, &loose, &packed].map(|path| match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("{path:?}: {error}"),
+        })
+    };
+    let mut comparisons = 0;
+    let mut compare = |cwd: &Path, tail: &[&str], expected_bytes: &[u8]| {
+        let mut args = vec!["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%"];
+        args.extend(tail);
+        let before = snapshot();
+        let oracle_index = scope.join("temp").join(format!("oracle-{comparisons}.index"));
+        if index.exists() {
+            fs::copy(&index, &oracle_index).unwrap();
+        }
+        let expected = command(stock, cwd, scope, &args).env("GIT_INDEX_FILE", oracle_index).output().unwrap();
+        assert!(expected.status.success(), "stock {format} {args:?}: {expected:?}");
+        assert_eq!(expected.stdout, expected_bytes, "stock {format} {args:?}");
+        let actual = run(native, cwd, scope, &args);
+        assert_eq!(actual.status, expected.status, "{format} {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, expected.stdout, "{format} {args:?}");
+        assert_eq!(actual.stderr, expected.stderr, "{format} {args:?}");
+        assert_eq!(snapshot(), before);
+        assert!(!index.with_extension("lock").exists());
+        comparisons += 1;
+    };
+
+    assert_eq!(fs::read_to_string(&head).unwrap().trim_end(), "ref: refs/heads/topic/start");
+    assert!(!index.exists() && !loose.exists() && !packed.exists());
+    compare(&root, &[], b"");
+    fs::write(root.join("readme.txt"), b"first change\n").unwrap();
+    fs::write(nested.join("café.bin"), b"\x00data").unwrap();
+    git(&["add", "--", "readme.txt", "review/café.bin"]);
+    git(&["update-index", "--chmod=+x", "--", "readme.txt"]);
+    let oid = |name| String::from_utf8(git(&["rev-parse", name])).unwrap().trim().to_owned();
+    let first = oid(":readme.txt");
+    let second = oid(":review/café.bin");
+    let zero = "0".repeat(if format == "sha1" { 40 } else { 64 });
+    let text = format!(
+        ":000000 100755 {zero} {first} A\treadme.txt\n\
+         :000000 100644 {zero} {second} A\t\"review/caf\\303\\251.bin\"\n");
+    let nul = format!(
+        ":000000 100755 {zero} {first} A\0readme.txt\0\
+         :000000 100644 {zero} {second} A\0review/café.bin\0");
+    compare(&root, &[], text.as_bytes());
+    compare(&root, &["-z"], nul.as_bytes());
+    compare(&nested, &["-z", "--", "café.bin"],
+        format!(":000000 100644 {zero} {second} A\0review/café.bin\0").as_bytes());
+    compare(&nested, &["-z", "--", "caf"], b"");
+
+    // An unrelated packed tag does not create the current branch.
+    git(&["update-ref", "refs/tags/fixture-blob", &second]);
+    git(&["pack-refs", "--all"]);
+    assert!(packed.is_file() && !loose.exists());
+    compare(&root, &["-z"], nul.as_bytes());
+    let saved_index = fs::read(&index).unwrap();
+    let batch = nested.join("batch");
+    fs::create_dir(&batch).unwrap();
+    let stage_batch = |from, to| {
+        for at in from..to {
+            fs::write(batch.join(format!("{at:04}.txt")), b"first change\n").unwrap();
+        }
+        git(&["add", "--", "review/batch"]);
+    };
+    stage_batch(0, 127);
+    let mut expected = format!(":000000 100755 {zero} {first} A\0readme.txt\0");
+    for at in 0..127 {
+        expected.push_str(&format!(":000000 100644 {zero} {first} A\0review/batch/{at:04}.txt\0"));
+    }
+    expected.push_str(&format!(":000000 100644 {zero} {second} A\0review/café.bin\0"));
+    compare(&root, &["-z"], expected.as_bytes());
+
+    // There are no possible renames among 129 additions, but the raw scan
+    // must still refuse when the ordinary limit of 1024 changed rows is exceeded.
+    stage_batch(127, 1023);
+    let before_limit = snapshot();
+    let args = ["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z"];
+    let limit = run(native, &root, scope, &args);
+    assert!(!limit.status.success() && limit.stdout.is_empty(), "{format}: {limit:?}");
+    assert!(String::from_utf8_lossy(&limit.stderr).contains("exceeds the native status limit"));
+    assert_eq!(snapshot(), before_limit);
+    fs::write(&index, saved_index).unwrap();
+
+    let observe_stock = |label| {
+        let before = snapshot();
+        let oracle = scope.join("temp/invalid-head.index");
+        fs::copy(&index, &oracle).unwrap();
+        let stock_result = command(stock, &root, scope, &args)
+            .env("GIT_INDEX_FILE", oracle).output().unwrap();
+        println!("{format} {label}: stock status {:?}, {} stdout bytes; MRML refuses",
+            stock_result.status.code(), stock_result.stdout.len());
+        assert_eq!(snapshot(), before);
+    };
+    let saved_head = fs::read(&head).unwrap();
+    let saved_packed = fs::read(&packed).unwrap();
+    let mut refusals = 0;
+    let mut refuse = || {
+        let before = snapshot();
+        let result = run(native, &root, scope, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z"]);
+        assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {result:?}");
+        assert_eq!(snapshot(), before);
+        assert!(!index.with_extension("lock").exists());
+        refusals += 1;
+    };
+    fs::remove_file(&head).unwrap();
+    refuse();
+    for record in [
+        "not a HEAD record\n", "ref: refs/heads/../wrong\n", "ref: refs/tags/missing\n",
+        "ref: refs/heads/topic/start\n\n",
+    ] {
+        fs::write(&head, record).unwrap();
+        refuse();
+        if record == "not a HEAD record\n" {
+            observe_stock("malformed HEAD");
+        }
+    }
+    let missing = "a".repeat(zero.len());
+    fs::write(&head, format!("{missing}\n")).unwrap();
+    refuse();
+    observe_stock("dangling detached HEAD");
+    fs::write(&head, &saved_head).unwrap();
+    fs::create_dir_all(loose.parent().unwrap()).unwrap();
+    for record in [format!("{missing}\n"), "bad object id\n".to_owned()] {
+        fs::write(&loose, record).unwrap();
+        refuse();
+    }
+    fs::remove_file(&loose).unwrap();
+    fs::write(&packed, format!("{missing} refs/heads/topic/start\n")).unwrap();
+    refuse();
+    fs::write(&packed, b"bad packed ref record\n").unwrap();
+    refuse();
+    fs::write(&packed, &saved_packed).unwrap();
+    assert_eq!(fs::read(&head).unwrap(), saved_head);
+    assert!(!loose.exists());
+    refusals += 1;
+    println!("PASS {format}: {comparisons} unborn exact-mode stock comparisons and {refusals} empty-output refusals");
+}
+fn staged_raw_fixture(
+    stock: &Path, native: &Path, root: &Path, format: &str, exact: bool, integrated: bool,
+) {
     let primary = root.join("primary");
     let linked = root.join("linked checkout");
     let git = |cwd: &Path, args: &[&str]| checked(run(stock, cwd, root, args));
@@ -110,31 +263,62 @@ fn staged_raw_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
             assert_eq!(result.stderr, expected.stderr, "{format} {args:?}");
             comparisons += 1;
         };
-        let text = format!(
-            ":000000 100644 {zero} {added} A\treview/add.txt\n\
-             :100644 000000 {renamed} {zero} D\t\"review/caf\\303\\251 old.txt\"\n\
-             :100644 000000 {deleted} {zero} D\treview/delete.txt\n\
-             :000000 100755 {zero} {renamed} A\t\"review/d\\303\\251plac\\303\\251 new.txt\"\n\
-             :100644 100755 {mode} {mode} M\treview/mode.txt\n\
-             :100644 100644 {before_edit} {edited} M\treview/modify.txt\n");
-        compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames"], text.as_bytes());
-        let nul = format!(
-            ":000000 100644 {zero} {added} A\0review/add.txt\0\
-             :100644 000000 {renamed} {zero} D\0review/café old.txt\0\
-             :100644 000000 {deleted} {zero} D\0review/delete.txt\0\
-             :000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0\
-             :100644 100755 {mode} {mode} M\0review/mode.txt\0\
-             :100644 100644 {before_edit} {edited} M\0review/modify.txt\0");
-        compare(&dir, &["diff", "--raw", "--staged", "--no-abbrev", "--no-renames", "-z", "--", "."], nul.as_bytes());
-        let deletion = format!(":100644 000000 {renamed} {zero} D\0review/café old.txt\0");
-        let creation = format!(":000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0");
-        compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "café old.txt"], deletion.as_bytes());
-        compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "déplacé new.txt"], creation.as_bytes());
-        compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "review/café old.txt", "review/déplacé new.txt"],
-            format!("{deletion}{creation}").as_bytes());
-        compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--", "modify.txt"],
-            format!(":100644 100644 {before_edit} {edited} M\treview/modify.txt\n").as_bytes());
-        compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "unchanged.txt"], b"");
+        if exact {
+            let text = format!(
+                ":000000 100644 {zero} {added} A\treview/add.txt\n\
+                 :100644 000000 {deleted} {zero} D\treview/delete.txt\n\
+                 :100644 100755 {renamed} {renamed} R100\t\"review/caf\\303\\251 old.txt\"\t\"review/d\\303\\251plac\\303\\251 new.txt\"\n\
+                 :100644 100755 {mode} {mode} M\treview/mode.txt\n\
+                 :100644 100644 {before_edit} {edited} M\treview/modify.txt\n");
+            compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%"], text.as_bytes());
+            let nul = format!(
+                ":000000 100644 {zero} {added} A\0review/add.txt\0\
+                 :100644 000000 {deleted} {zero} D\0review/delete.txt\0\
+                 :100644 100755 {renamed} {renamed} R100\0review/café old.txt\0review/déplacé new.txt\0\
+                 :100644 100755 {mode} {mode} M\0review/mode.txt\0\
+                 :100644 100644 {before_edit} {edited} M\0review/modify.txt\0");
+            compare(&dir, &["diff", "--raw", "--staged", "--no-abbrev", "--find-renames=100%", "-z", "--", "."], nul.as_bytes());
+            let deletion = format!(":100644 000000 {renamed} {zero} D\0review/café old.txt\0");
+            let creation = format!(":000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0");
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z", "--", "café old.txt"], deletion.as_bytes());
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z", "--", "déplacé new.txt"], creation.as_bytes());
+            compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "review/café old.txt", "review/déplacé new.txt"],
+                format!("{deletion}{creation}").as_bytes());
+            if integrated {
+                assert_eq!(protected.map(|path| fs::read(path).unwrap()), snapshots);
+                assert!(!index.with_extension("lock").exists());
+                continue;
+            }
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "--", "modify.txt"],
+                format!(":100644 100644 {before_edit} {edited} M\treview/modify.txt\n").as_bytes());
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z", "--", "unchanged.txt"], b"");
+        } else {
+            let text = format!(
+                ":000000 100644 {zero} {added} A\treview/add.txt\n\
+                 :100644 000000 {renamed} {zero} D\t\"review/caf\\303\\251 old.txt\"\n\
+                 :100644 000000 {deleted} {zero} D\treview/delete.txt\n\
+                 :000000 100755 {zero} {renamed} A\t\"review/d\\303\\251plac\\303\\251 new.txt\"\n\
+                 :100644 100755 {mode} {mode} M\treview/mode.txt\n\
+                 :100644 100644 {before_edit} {edited} M\treview/modify.txt\n");
+            compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames"], text.as_bytes());
+            let nul = format!(
+                ":000000 100644 {zero} {added} A\0review/add.txt\0\
+                 :100644 000000 {renamed} {zero} D\0review/café old.txt\0\
+                 :100644 000000 {deleted} {zero} D\0review/delete.txt\0\
+                 :000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0\
+                 :100644 100755 {mode} {mode} M\0review/mode.txt\0\
+                 :100644 100644 {before_edit} {edited} M\0review/modify.txt\0");
+            compare(&dir, &["diff", "--raw", "--staged", "--no-abbrev", "--no-renames", "-z", "--", "."], nul.as_bytes());
+            let deletion = format!(":100644 000000 {renamed} {zero} D\0review/café old.txt\0");
+            let creation = format!(":000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0");
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "café old.txt"], deletion.as_bytes());
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "déplacé new.txt"], creation.as_bytes());
+            compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "review/café old.txt", "review/déplacé new.txt"],
+                format!("{deletion}{creation}").as_bytes());
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--", "modify.txt"],
+                format!(":100644 100644 {before_edit} {edited} M\treview/modify.txt\n").as_bytes());
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "unchanged.txt"], b"");
+        }
 
         let mut refuse = |args: &[&str]| {
             let result = run(native, &dir, root, args);
@@ -145,7 +329,7 @@ fn staged_raw_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
             &["diff", "--cached", "--raw"][..],
             &["diff", "--raw", "--no-abbrev"][..],
             &["diff", "--cached", "--raw", "--no-abbrev"][..],
-            &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "--no-renames"][..],
             &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=50%"][..],
             &["diff", "--cached", "--raw", "--no-abbrev", "--find-copies"][..],
             &["diff", "--cached", "--raw", "--no-abbrev", "--abbrev=7"][..],
@@ -163,13 +347,86 @@ fn staged_raw_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
         assert_eq!(fs::read(&index).unwrap(), unsupported_index);
         let prior = if cwd == &primary { &snapshots[0] } else { &snapshots[1] };
         fs::write(&index, prior).unwrap();
-        assert_eq!(protected.map(|path| fs::read(path).unwrap()), snapshots);
+        if exact {
+            let second_destination = dir.join("competing.txt");
+            fs::copy(dir.join("déplacé new.txt"), &second_destination).unwrap();
+            git(cwd, &["add", "--", "review/competing.txt"]);
+            let ambiguous_index = fs::read(&index).unwrap();
+            let args = ["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z"];
+            let oracle_index = root.join("temp/ambiguous-oracle-index");
+            fs::copy(&index, &oracle_index).unwrap();
+            let stock_choice = checked(command(stock, &dir, root, &args)
+                .env("GIT_INDEX_FILE", oracle_index).output().unwrap());
+            assert!(stock_choice.windows(6).any(|bytes| bytes == b" R100\0"));
+            refuse(&args);
+            assert_eq!(fs::read(&index).unwrap(), ambiguous_index);
+            fs::write(&index, prior).unwrap();
+            fs::remove_file(second_destination).unwrap();
+        }        assert_eq!(protected.map(|path| fs::read(path).unwrap()), snapshots);
         assert!(!index.with_extension("lock").exists());
     }
-    println!("PASS {format}: {comparisons} exact staged raw comparisons and {refusals} empty-output refusals");
+    if integrated {
+        println!("PASS {format}: {comparisons} committed primary and detached linked stock comparisons");
+        return;
+    }
+    if exact {
+        let repo = root.join("rename bounds");
+        let old_dir = repo.join("old");
+        let new_dir = repo.join("new");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir(&new_dir).unwrap();
+        git(&repo, &["init", "-b", "main", &format!("--object-format={format}")]);
+        git(&repo, &["config", "--local", "--no-includes", "user.name", "Fixture"]);
+        git(&repo, &["config", "--local", "--no-includes", "user.email", "fixture@example.invalid"]);
+        git(&repo, &["config", "--local", "--no-includes", "core.autocrlf", "false"]);
+        for at in 0..129 {
+            fs::write(old_dir.join(format!("{at:03}.txt")), format!("unique content {at}\n")).unwrap();
+        }
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "bounded exact rename sources"]);
+        for at in 0..128 {
+            let name = format!("{at:03}.txt");
+            fs::rename(old_dir.join(&name), new_dir.join(&name)).unwrap();
+        }
+        git(&repo, &["add", "-A"]);
+        let args = ["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z"];
+        let index = repo.join(".git/index");
+        let old_index = fs::read(&index).unwrap();
+        let oracle_index = root.join("temp/bounds-oracle-index");
+        fs::copy(&index, &oracle_index).unwrap();
+        let expected = command(stock, &repo, root, &args).env("GIT_INDEX_FILE", oracle_index).output().unwrap();
+        assert!(expected.status.success(), "{expected:?}");
+        assert_eq!(expected.stdout.windows(6).filter(|bytes| *bytes == b" R100\0").count(), 128);
+        let actual = run(native, &repo, root, &args);
+        assert_eq!(actual.status, expected.status, "{actual:?}");
+        assert_eq!(actual.stdout, expected.stdout);
+        assert_eq!(actual.stderr, expected.stderr);
+        assert_eq!(fs::read(&index).unwrap(), old_index);
+        comparisons += 1;
+
+        let refuse_limit = || {
+            let before = fs::read(&index).unwrap();
+            let result = run(native, &repo, root, &args);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {result:?}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("exceeds the native status limit"),
+                "{format}: {result:?}");
+            assert_eq!(fs::read(&index).unwrap(), before);
+        };
+        fs::write(new_dir.join("extra.txt"), b"unmatched addition\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        refuse_limit(); // 129 additions, 128 deletions
+        fs::remove_file(new_dir.join("extra.txt")).unwrap();
+        fs::remove_file(old_dir.join("128.txt")).unwrap();
+        git(&repo, &["add", "-A"]);
+        refuse_limit(); // 128 additions, 129 deletions
+        refusals += 2;
+        println!("PASS {format}: the raw exact matcher accepts 128 pairs and refuses either side at 129");
+    }    println!("PASS {format}: {comparisons} exact staged raw comparisons and {refusals} empty-output refusals");
 }
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    let integrated = args.get(3).is_some_and(|arg| arg == "--staged-raw-unborn-exact");
+    let staged_raw_exact = args.get(3).is_some_and(|arg| arg == "--staged-raw-exact");
     let staged_raw = args.get(3).is_some_and(|arg| arg == "--staged-raw");
     let cached = args.get(3).is_some_and(|arg| arg == "--cached");
     let detail = args.get(3).is_some_and(|arg| arg == "--linked-detail");
@@ -178,7 +435,7 @@ fn main() {
     let path_detail = args.get(3).is_some_and(|arg| arg == "--path-detail");
     assert_eq!(
         args.len(),
-        if staged_raw || cached || detail || cached_detail || head_detail || path_detail {
+        if integrated || staged_raw_exact || staged_raw || cached || detail || cached_detail || head_detail || path_detail {
             4
         } else {
             3
@@ -188,10 +445,13 @@ fn main() {
     assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
     fs::create_dir(root).unwrap();
     for format in ["sha1", "sha256"] {
-        if staged_raw {
+        if integrated || staged_raw_exact || staged_raw {
             let scope = root.join(format);
             fs::create_dir_all(scope.join("temp")).unwrap();
-            staged_raw_fixture(stock, native, &scope, format);
+            if integrated {
+                staged_raw_unborn_fixture(stock, native, &scope, format);
+            }
+            staged_raw_fixture(stock, native, &scope, format, staged_raw_exact || integrated, integrated);
             continue;
         }
         if path_detail {

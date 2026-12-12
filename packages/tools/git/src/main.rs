@@ -568,7 +568,7 @@ fn help() {
         "[-C PATH] clone <url> [path]",
         "[-C PATH] log [count]",
         "[-C PATH] diff [--staged] [path]...",
-        "[-C PATH] diff --cached --raw --no-abbrev --no-renames [-z] [-- PATH...]",
+        "[-C PATH] diff --cached --raw --no-abbrev {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff-ref <revision> [path]...",
         "[-C PATH] show [revision]",
         "[-C PATH] history <path>",
@@ -2331,6 +2331,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let mut staged = false;
             let mut full_ids = false;
             let mut no_renames = false;
+            let mut exact_renames = false;
             let mut nul = false;
             for option in options {
                 match option.as_str() {
@@ -2338,15 +2339,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     "--raw" => {}
                     "--no-abbrev" => full_ids = true,
                     "--no-renames" => no_renames = true,
+                    "--find-renames=100%" => exact_renames = true,
                     "-z" => nul = true,
                     _ => return Err(anyhow!("unsupported staged raw diff option: {}", option)),
                 }
             }
-            if !staged || !full_ids || !no_renames {
-                return Err(anyhow!("expected diff --cached --raw --no-abbrev --no-renames"));
+            if !staged || !full_ids || no_renames == exact_renames {
+                return Err(anyhow!("staged raw diff requires --cached, --no-abbrev and exactly one rename mode"));
             }
             let output = Repository::staged_diff_raw_at(
-                repository.unwrap_or("."), selection.get(1..).unwrap_or(&[]), nul,
+                repository.unwrap_or("."), selection.get(1..).unwrap_or(&[]), nul, exact_renames,
             ).map_err(|error| anyhow!("staged raw diff refused: {}", error))?;
             if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
                 return Err(anyhow!("incomplete staged raw diff output"));

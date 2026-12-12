@@ -188,10 +188,64 @@ impl ListingSelection<'_> {
     }
 }
 
+type ComparedEntries<'a> = (Option<&'a IndexEntry>, Option<&'a IndexEntry>);
+
+fn pair_exact_renames(changes: &mut [ComparedEntries<'_>]) -> Result<(), RepositoryError> {
+    const MAX_CANDIDATES: usize = 128;
+    let mut deletes = Vector::new();
+    let mut adds = Vector::new();
+    for (at, &(old, new)) in changes.iter().enumerate() {
+        let slots = match (old, new) {
+            (Some(_), None) => &mut deletes,
+            (None, Some(_)) => &mut adds,
+            _ => continue,
+        };
+        if slots.len() == MAX_CANDIDATES {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        slots.push(at);
+    }
+
+    fn basename(entry: &IndexEntry) -> &str {
+        entry.path.rsplit('/').next().unwrap_or(&entry.path)
+    }
+    for (position, &at) in adds.iter().enumerate() {
+        let dest = changes[at].1.ok_or(RepositoryError::UnsupportedLayout)?;
+        let mut sources = deletes.iter().copied().filter_map(|source_at| {
+            let source = changes[source_at].0?;
+            (source.id == dest.id).then_some((source_at, source))
+        });
+        let Some(first) = sources.next() else { continue };
+        let mut preferred = None;
+        let mut multiple_sources = false;
+        let mut different_mode = false;
+        for candidate in core::iter::once(first).chain(sources) {
+            multiple_sources |= candidate.0 != first.0;
+            different_mode |= candidate.1.mode != dest.mode;
+            if basename(candidate.1) == basename(dest) && preferred.replace(candidate).is_some() {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        // Same-basename preference is qualified. Do not resolve other ties
+        // by relying on Git's incidental iteration order.
+        let competing_dest = adds[position + 1..].iter().any(|&other| {
+            changes[other].1.is_some_and(|entry| entry.id == dest.id
+                && (preferred.is_none() || basename(entry) == basename(dest)))
+        });
+        if competing_dest || (multiple_sources && (preferred.is_none() || different_mode)) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let (source_at, source) = preferred.unwrap_or(first);
+        changes[source_at] = (None, None);
+        changes[at].0 = Some(source);
+    }
+    Ok(())
+}
+
 fn append_staged_raw_row(
     output: &mut Text,
     path: &str,
-    (old, new): (Option<&IndexEntry>, Option<&IndexEntry>),
+    (old, new): ComparedEntries<'_>,
     format: ObjectFormat,
     nul: bool,
     quote_high: bool,
@@ -199,6 +253,7 @@ fn append_staged_raw_row(
     let status = match (old, new) {
         (None, Some(_)) => "A",
         (Some(_), None) => "D",
+        (Some(old), Some(new)) if old.path != new.path => "R100",
         (Some(_), Some(_)) => "M",
         (None, None) => return Err(RepositoryError::UnsupportedLayout),
     };
@@ -216,6 +271,11 @@ fn append_staged_raw_row(
     }
     output.try_push_str(&fields).map_err(patch_too_large)?;
     append_diff_status(output, status, nul)?;
+    if let Some(old) = old
+        && status == "R100"
+    {
+        append_path_field(output, &old.path, if nul { '\0' } else { '\t' }, quote_high)?;
+    }
     append_listed_path(output, path, nul, quote_high)
 }
 
@@ -328,6 +388,25 @@ impl StatDirectory {
             .transpose()
     }
 
+    fn read_raw_loose_ref(&self, relative: &str) -> Result<Option<Vector<u8>>, RepositoryError> {
+        listing_path(relative)?;
+        #[cfg(windows)]
+        {
+            // The optional open distinguishes an absent leaf from an I/O error.
+            // Check one component at a time so a missing parent is also proved.
+            let parent = relative.rsplit_once('/').ok_or(RepositoryError::InvalidReference)?.0;
+            let mut pins = Vector::new();
+            let mut directory = self.path.clone();
+            for component in parent.split('/') {
+                directory = join_path(&directory, component);
+                let Some(pin) = File::try_pin_directory(&directory)? else { return Ok(None) };
+                pins.push(pin);
+            }
+            return self.read_optional(relative, 4096);
+        }
+        #[cfg(target_os = "linux")]
+        self.read_optional(relative, 4096)
+    }
     fn read_required(&self, relative: &str, limit: usize) -> Result<Vector<u8>, RepositoryError> {
         validate_worktree_path(relative)?;
         #[cfg(windows)]
@@ -388,7 +467,7 @@ impl Repository {
     }
 
     pub fn staged_diff_raw_at(
-        start: &str, paths: &[Text], nul: bool,
+        start: &str, paths: &[Text], nul: bool, exact_renames: bool,
     ) -> Result<Text, RepositoryError> {
         for key in [
             c"GIT_COMMON_DIR", c"GIT_OBJECT_DIRECTORY", c"GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -404,6 +483,10 @@ impl Repository {
         let repo = Self::discover_layout(start, true)?;
         let prefix = if paths.is_empty() { Text::new() } else { repo.worktree_relative_prefix(start)? };
         let selection = ListingSelection { prefix: &prefix, selectors: &selectors };
+        #[cfg(windows)]
+        let mut git_pins = Vector::new();
+        #[cfg(windows)]
+        linked_write::pin(&repo.git_dir, &mut git_pins)?;
         let common = StatDirectory::open(&repo.git_dir)?;
         let admin = StatDirectory::open(repo.worktree_admin())?;
         let config = common.read_required("config", 1 << 20)?;
@@ -426,13 +509,15 @@ impl Repository {
                 return Err(RepositoryError::UnsupportedLayout);
             }
         }
-        if let Some(bytes) = common.read_optional("packed-refs", MAX_PACKED_REFS_BYTES)? {
-            let packed = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidReference)?;
+        let packed_refs = common.read_optional("packed-refs", MAX_PACKED_REFS_BYTES)?;
+        if let Some(bytes) = &packed_refs {
+            let packed = core::str::from_utf8(bytes).map_err(|_| RepositoryError::InvalidReference)?;
             if repo.parse_packed_reference_records(packed)?.iter().any(|(name, _, _)| name.starts_with("refs/replace/")) {
                 return Err(RepositoryError::UnsupportedLayout);
             }
         }
-        let head = repo.stat_head(&common, &admin)?;
+        let read_head = || repo.stat_head_with_loose_reader(&common, &admin, |name| common.read_raw_loose_ref(name));
+        let head = read_head()?;
         let index_image = admin.read_optional("index", MAX_INDEX_BYTES)?;
         let index = match &index_image {
             Some(bytes) => repo.parse_stat_index(bytes)?,
@@ -442,14 +527,43 @@ impl Repository {
         let mut base = Vector::new();
         let mut read_budget = MAX_READ_BYTES;
         let mut tree_budget = MAX_INDEX_ENTRIES;
-        repo.stat_tree(
-            repo.read_commit(head.1.ok_or(RepositoryError::InvalidHead)?)?.tree,
-            "", 0, &mut tree_budget, &mut read_budget, &mut base, listing_path,
-        )?;
+        if let Some(id) = head.1 {
+            repo.stat_tree(
+                repo.read_commit(id)?.tree,
+                "", 0, &mut tree_budget, &mut read_budget, &mut base, listing_path,
+            )?;
+        } else {
+            // Only the validated absence of a symbolic local branch can supply
+            // an empty baseline. Keep this new scope to primary repositories.
+            let text = core::str::from_utf8(&head.0).map_err(|_| RepositoryError::InvalidHead)?;
+            let record = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
+            if repo.linked_admin.is_some()
+                || !record.starts_with("ref: refs/heads/")
+                || record.chars().any(char::is_control)
+            {
+                return Err(RepositoryError::InvalidHead);
+            }
+        }
         base.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
 
         let mut output = Text::new();
         let mut remaining_rows = MAX_STAT_ROWS;
+        // An unborn branch has no source entries. Its additions use the raw
+        // row limit, without spending the committed rename candidate budget.
+        let pair_renames = exact_renames && head.1.is_some();
+        let mut changes = Vector::new();
+        let mut render = |(old, new): ComparedEntries<'_>| {
+            let path = &new.or(old).ok_or(RepositoryError::UnsupportedLayout)?.path;
+            if let Some(old) = old {
+                repo.read_diff_blob(old, &mut read_budget)?;
+            }
+            if let Some(new) = new
+                && old.is_none_or(|old| old.id != new.id)
+            {
+                repo.read_diff_blob(new, &mut read_budget)?;
+            }
+            append_staged_raw_row(&mut output, path, (old, new), repo.object_format, nul, quote_high)
+        };
         let mut before = base.iter().peekable();
         let mut after = index.entries.iter().peekable();
         while before.peek().is_some() || after.peek().is_some() {
@@ -471,17 +585,44 @@ impl Repository {
                 continue;
             }
             remaining_rows = remaining_rows.checked_sub(1).ok_or(RepositoryError::FileTooLarge)?;
-            if let Some(old) = old {
-                repo.read_diff_blob(old, &mut read_budget)?;
+            if pair_renames {
+                changes.push((old, new));
+            } else {
+                render((old, new))?;
             }
-            if let Some(new) = new
-                && old.is_none_or(|old| old.id != new.id)
-            {
-                repo.read_diff_blob(new, &mut read_budget)?;
-            }
-            append_staged_raw_row(&mut output, path, (old, new), repo.object_format, nul, quote_high)?;
         }
-        if repo.stat_head(&common, &admin)? != head
+        if pair_renames {
+            pair_exact_renames(&mut changes)?;
+            // A verified pair takes the destination's original slot.
+            for entries in changes {
+                if entries.0.is_some() || entries.1.is_some() {
+                    render(entries)?;
+                }
+            }
+        }
+        if head.1.is_none() {
+            let current = Self::discover_layout(start, true)?;
+            if current.linked_admin.is_some()
+                || current.worktree != repo.worktree
+                || current.git_dir != repo.git_dir
+                || current.object_format != repo.object_format
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let original = common.root.metadata()?;
+                let original_admin = admin.root.metadata()?;
+                let current_git = DirectoryCapability::open_root(&current.git_dir)?.metadata()?;
+                if (original.device, original.inode) != (current_git.device, current_git.inode)
+                    || (original_admin.device, original_admin.inode) != (current_git.device, current_git.inode)
+                {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+            }
+        }
+        if read_head()? != head
+            || common.read_optional("packed-refs", MAX_PACKED_REFS_BYTES)? != packed_refs
             || admin.read_optional("index", MAX_INDEX_BYTES)? != index_image
             || common.read_required("config", 1 << 20)? != config
             || read_global()? != global
@@ -779,6 +920,15 @@ impl Repository {
         common: &StatDirectory,
         admin: &StatDirectory,
     ) -> Result<(Vector<u8>, Option<ObjectId>), RepositoryError> {
+        self.stat_head_with_loose_reader(common, admin, |name| common.read_optional(name, 4096))
+    }
+
+    fn stat_head_with_loose_reader(
+        &self,
+        common: &StatDirectory,
+        admin: &StatDirectory,
+        read_loose: impl FnOnce(&str) -> Result<Option<Vector<u8>>, RepositoryError>,
+    ) -> Result<(Vector<u8>, Option<ObjectId>), RepositoryError> {
         let image = admin.read_required("HEAD", 4096)?;
         let value = core::str::from_utf8(&image)
             .map_err(|_| RepositoryError::InvalidHead)?
@@ -788,7 +938,7 @@ impl Repository {
                 return Err(RepositoryError::InvalidHead);
             }
             validate_reference(reference)?;
-            match common.read_optional(reference, 4096)? {
+            match read_loose(reference)? {
                 Some(bytes) => {
                     let value = core::str::from_utf8(&bytes)
                         .map_err(|_| RepositoryError::InvalidReference)?;
