@@ -9,9 +9,20 @@ permissions:
   contents: read
 
 jobs:
-  address-sanitizer:
+  address-sanitizer-shard:
+    name: AddressSanitizer shard ${{ matrix.shard }}/4
     runs-on: ubuntu-latest
     timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    # Unique output keys let the aggregate distinguish every successful test step.
+    outputs:
+      shard-1: ${{ matrix.shard == 1 && steps.asan.outcome == 'success' && 'success' || '' }}
+      shard-2: ${{ matrix.shard == 2 && steps.asan.outcome == 'success' && 'success' || '' }}
+      shard-3: ${{ matrix.shard == 3 && steps.asan.outcome == 'success' && 'success' || '' }}
+      shard-4: ${{ matrix.shard == 4 && steps.asan.outcome == 'success' && 'success' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,4 +38,28 @@ jobs:
             exit 1
           fi
       - run: cargo build --locked
-      - run: ./target/debug/mrml test --all --target linux --sanitizer address --output structured --keep-going
+      - name: Run the Linux AddressSanitizer shard
+        id: asan
+        env:
+          ASAN_SHARD: ${{ matrix.shard }}/4
+        run: ./target/debug/mrml test --all --target linux --sanitizer address --output structured --keep-going --asan-shard "$ASAN_SHARD"
+
+  address-sanitizer:
+    name: address-sanitizer
+    needs: address-sanitizer-shard
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all four AddressSanitizer shards
+        env:
+          SHARDS_RESULT: ${{ needs.address-sanitizer-shard.result }}
+          SHARD_1: ${{ needs.address-sanitizer-shard.outputs.shard-1 }}
+          SHARD_2: ${{ needs.address-sanitizer-shard.outputs.shard-2 }}
+          SHARD_3: ${{ needs.address-sanitizer-shard.outputs.shard-3 }}
+          SHARD_4: ${{ needs.address-sanitizer-shard.outputs.shard-4 }}
+        run: >-
+          test "$SHARDS_RESULT" = success &&
+          test "$SHARD_1" = success &&
+          test "$SHARD_2" = success &&
+          test "$SHARD_3" = success &&
+          test "$SHARD_4" = success

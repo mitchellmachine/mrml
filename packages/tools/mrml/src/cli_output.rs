@@ -80,6 +80,8 @@ pub(super) fn print_help() {
     println!("  --feature-profile P   select a declared Rust feature profile");
     println!("  --compile-env N=V     set an allowlisted manifest compile input");
     println!("  --sanitizer address   instrument Linux native tests with AddressSanitizer");
+    println!("  --asan-shard I/N      select a one-based partition of Linux AddressSanitizer --all tests");
+    println!("  --asan-plan           print the selected Linux AddressSanitizer --all components without running them");
     println!("  --output structured   emit stable key=value records");
 }
 

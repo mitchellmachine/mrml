@@ -2086,6 +2086,35 @@ fn build_or_test(workspace: &Workspace, args: &[String]) -> Result<(), String> {
         return Err(format!("NoMatchingComponents {{ target: {target} }}"));
     }
 
+    let plan = args.iter().any(|arg| arg == "--asan-plan");
+    let shard = requested_option(args, "--asan-shard")?;
+    if plan || shard.is_some() {
+        if operation != "test"
+            || !all
+            || selected.is_some()
+            || target != "LINUX"
+            || sanitizer != Some("address")
+        {
+            return Err("ASanPlanningRequiresLinuxAddressSanitizerAllTests".into());
+        }
+        if let Some(shard) = shard {
+            let (part, total) = parse_asan_shard(shard, components.len())?;
+            // Partition the same final selection used by an unsharded run,
+            // including host-model and default supplemental components.
+            components = components
+                .into_iter()
+                .skip(part - 1)
+                .step_by(total)
+                .collect();
+        }
+        if plan {
+            for component in components {
+                println!("asan-plan|id={}|target=LINUX|sanitizer=address", component.id);
+            }
+            return Ok(());
+        }
+    }
+
     let keep_going = args.iter().any(|arg| arg == "--keep-going");
     let mut failures = Vec::new();
     let mut attempted = 0_u32;
@@ -2165,6 +2194,22 @@ fn build_or_test(workspace: &Workspace, args: &[String]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn parse_asan_shard(shard: &str, component_count: usize) -> Result<(usize, usize), String> {
+    let invalid = || format!("InvalidASanShard {{ value: {shard}, expected: 1 <= part <= total <= {component_count} }}");
+    let (part, total) = shard.split_once('/').ok_or_else(invalid)?;
+    let parse = |value: &str| {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        value.parse::<usize>().map_err(|_| invalid())
+    };
+    let (part, total) = (parse(part)?, parse(total)?);
+    if part == 0 || part > total || total > component_count {
+        return Err(invalid());
+    }
+    Ok((part, total))
 }
 
 fn run_rust_action(
