@@ -1,5 +1,13 @@
 use crate::{Text, Vector};
 
+/// Check presence without interpreting or allocating the environment value.
+pub fn environment_variable_is_set(name: &core::ffi::CStr) -> bool {
+    #[cfg(windows)]
+    return mrml_windows::environment_variable_is_set(name);
+    #[cfg(unix)]
+    return mrml_linux::environment_variable_is_set(name);
+}
+
 pub fn environment_variable(name: &str) -> Option<Text> {
     if name.as_bytes().contains(&0) {
         return None;
@@ -54,6 +62,8 @@ mod tests {
     fn reads_environment_into_mrml_text() {
         let path = environment_variable("PATH").expect("PATH should be set");
         assert!(!path.is_empty());
+        assert!(environment_variable_is_set(c"PATH"));
+        assert!(!environment_variable_is_set(c"MRML_ENV_TEST_DEFINITELY_MISSING"));
         assert_eq!(
             environment_variable("MRML_ENV_TEST_DEFINITELY_MISSING"),
             None

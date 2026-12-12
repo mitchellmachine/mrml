@@ -28,7 +28,7 @@ pub use channel::{
     Receiver, RecvError, SendError, Sender, TryRecvError, TrySendError, blocking_channel,
     sync_channel,
 };
-pub use env::environment_variable;
+pub use env::{environment_variable, environment_variable_is_set};
 pub use file::sync_directory;
 #[cfg(target_os = "linux")]
 pub use file::{DirectoryCapability, DirectoryMetadata, FileMetadata};
