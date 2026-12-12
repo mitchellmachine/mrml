@@ -16,6 +16,8 @@ pub mod hf;
 #[cfg(feature = "runtime")]
 pub mod inference_client;
 #[cfg(feature = "runtime")]
+pub mod response_metadata;
+#[cfg(feature = "runtime")]
 pub mod rules;
 #[cfg(feature = "runtime")]
 pub mod tool_call;
