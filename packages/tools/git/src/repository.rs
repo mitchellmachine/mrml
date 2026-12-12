@@ -337,6 +337,31 @@ impl Repository {
         Ok(verify(&repo.commit_verification(), id))
     }
 
+    /// Verify one exact local commit using a caller-selected public verifier.
+    pub fn verify_exact_commit_at(
+        start: &str,
+        revision: &str,
+        format: GitSignatureFormat,
+        verifier: impl FnOnce(&[u8], &str) -> Result<(), RepositoryError>,
+    ) -> Result<ObjectId, RepositoryError> {
+        for key in [
+            c"GIT_DIR", c"GIT_COMMON_DIR", c"GIT_WORK_TREE", c"GIT_IMPLICIT_WORK_TREE",
+            c"GIT_CEILING_DIRECTORIES", c"GIT_DISCOVERY_ACROSS_FILESYSTEM", c"GIT_OBJECT_DIRECTORY",
+            c"GIT_ALTERNATE_OBJECT_DIRECTORIES", c"GIT_CONFIG", c"GIT_CONFIG_COUNT",
+            c"GIT_CONFIG_PARAMETERS", c"GIT_NAMESPACE", c"GIT_REPLACE_REF_BASE", c"GIT_GRAFT_FILE",
+            c"GIT_SHALLOW_FILE", c"GIT_CONFIG_SYSTEM",
+        ] {
+            if mrml_runtime::environment_variable_is_set(key) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        let repo = Self::discover_layout(start, true)?;
+        let id = ObjectId::parse_for(repo.object_format, revision)
+            .ok_or(RepositoryError::InvalidReference)?;
+        repo.verify_commit_signature_with(id, format, verifier)?;
+        Ok(id)
+    }
+
     pub fn status_snapshot(start: &str) -> Result<StatusSnapshot, RepositoryError> {
         let repo = Self::discover_layout(start, true)?;
         let branch = repo.current_branch()?;

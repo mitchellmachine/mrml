@@ -563,6 +563,7 @@ fn help() {
         "[-C PATH] fetch-dual <remote> <branch> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
         "verify-mrml --mirrors BASE TIP BRANCH MAILBOX SSH_KEY COMMIT_PQ_KEY LOG_PQ_KEY NEW_STORE_A NEW_STORE_B",
         "[-C PATH] verify-dual [--all] <revision> <trusted-ssh-signers> <trusted-ml-dsa65-public-key>",
+        "[-C PATH] verify-commit --mrml-guide-p521 FULL_COMMIT_ID",
         "[-C PATH] init [--object-format=sha1|--object-format=sha256] [path]",
         "[-C PATH] clone <url> [path]",
         "[-C PATH] log [count]",
@@ -1637,6 +1638,34 @@ fn repository_signed_tag(
             repository_result_with_detail(result, signing_error)
         }
     }
+}
+
+fn guide_commit_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+// Public key from docs/keys/mrml-ssh-p521.pub (Git blob 88761654a34b6570579c0ac3ea504fd751e5701e).
+// Selected only by the explicit guide option. Repository config cannot select this pin.
+const MRML_GUIDE_P521_KEY: &str = "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAGNtvrZseEoVQFmnfzlH9wnsrz3pzPrf8TMmmSEHc4jVK3eE3eCBSMZZq81ecjB2gAojbNkQDZZAov0/eQMT8Ok7wC+L7g0c2xcJDyM+vdowcEBMKyuvxXw6ajk7ZGxok5sQfA3wuUqz4CPcl9AipVzKUfHS7Uoiawfq/SqzvUkzrML7w==";
+
+fn verify_guide_commit(repository: &str, revision: &str) -> Result<()> {
+    if !guide_commit_id(revision) {
+        return Err(anyhow!("--mrml-guide-p521 requires one full commit ID"));
+    }
+    let key = mrml_ssh::P521GitPublicKey::parse(MRML_GUIDE_P521_KEY)
+        .map_err(|error| anyhow!("invalid MRML guide public key: {}", error))?;
+    let id = Repository::verify_exact_commit_at(
+        repository,
+        revision,
+        GitSignatureFormat::Ssh,
+        |payload, armor| {
+            key.verify_git(payload, armor)
+                .map_err(|_| mrml_git::RepositoryError::Signing)
+        },
+    )
+    .map_err(|error| anyhow!("MRML guide P-521 commit verification failed: {}", error))?;
+    println!("valid MRML guide SSH P-521 signature for commit {}", id);
+    Ok(())
 }
 
 fn repository_verify_commit(repository: &LocalCommitVerification<'_>, id: mrml_git::ObjectId) -> Result<Text> {
@@ -3198,6 +3227,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             })
             .map_err(|err| anyhow!("{}", err))?
         }
+        "verify-commit" if matches!(tail, [flag, _] if flag == "--mrml-guide-p521") => {
+            verify_guide_commit(repository.unwrap_or("."), &tail[1])
+        }
         "verify-commit" if tail.len() == 1 => {
             checked_positionals(tail)?;
             let (id, format) = Repository::verify_selected_history_at(
@@ -3702,6 +3734,17 @@ fn application_main() -> Result<()> {
 mod tests {
     use super::*;
     use mrml_runtime::{join_path, process_id, remove_dir_all, temporary_directory, write_file};
+
+    #[test]
+    fn guide_verify_requires_a_full_plain_object_id() {
+        let sha1 = "40b128b82293d377f9771eb6fd5e171d215fbeb8";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(guide_commit_id(sha1));
+        assert!(guide_commit_id(sha256));
+        for selector in ["HEAD", &sha1[..39], "40b128b8", "HEAD^{commit}", "--other-key"] {
+            assert!(!guide_commit_id(selector));
+        }
+    }
 
     fn invoke(repository: &str, command: &str, arguments: &[&str]) {
         dispatch(&Cli {
