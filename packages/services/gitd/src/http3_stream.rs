@@ -180,7 +180,7 @@ pub fn serve_gitd_http3_connection_with_drain<B: GitdBackend>(
         let (stream_id, request) = connection
             .next_request()
             .map_err(|_| GitdHttp3StreamError::Transport)?;
-        if is_smart_git_target(&request.target) {
+        if !edge.is_mirror_target(&request.target) && is_smart_git_target(&request.target) {
             match serve_smart_git_http3_with_drain(
                 edge,
                 connection,

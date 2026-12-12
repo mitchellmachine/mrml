@@ -1586,7 +1586,15 @@ impl Repository {
         &self,
         include_packs: bool,
     ) -> Result<(usize, usize), RepositoryError> {
-        let names = self.storage_names(include_packs)?;
+        self.check_object_storage_with_pack_metadata(include_packs, false)
+    }
+
+    fn check_object_storage_with_pack_metadata(
+        &self,
+        include_packs: bool,
+        allow_pack_metadata: bool,
+    ) -> Result<(usize, usize), RepositoryError> {
+        let names = self.storage_names_with_pack_metadata(include_packs, allow_pack_metadata)?;
         let root = join_path(&self.git_dir, "objects");
         let mut remaining = self.fsck_remaining.get().unwrap_or(MAX_FSCK_EXPANSION);
         for id in &names.0 {
@@ -1605,7 +1613,9 @@ impl Repository {
         if self.fsck_remaining.get().is_some() {
             self.fsck_remaining.set(Some(remaining));
         }
-        if self.storage_names(include_packs)? != names { return Err(RepositoryError::CheckpointChanged); }
+        if self.storage_names_with_pack_metadata(include_packs, allow_pack_metadata)? != names {
+            return Err(RepositoryError::CheckpointChanged);
+        }
         Ok((names.0.len(),names.1.len()))
     }
 
@@ -1619,13 +1629,27 @@ impl Repository {
         start: &str,
         selected_worktree: bool,
     ) -> Result<usize, RepositoryError> {
+        Self::check_ref_graph_storage_at(start, selected_worktree, false).map(|refs| refs.len())
+    }
+
+    /// Checks a published mirror whose storage includes the derived transport
+    /// pack listing. The ref graph and stored object checks are unchanged.
+    pub fn check_mirror_ref_graph_at(start: &str) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
+        Self::check_ref_graph_storage_at(start, false, true)
+    }
+
+    fn check_ref_graph_storage_at(
+        start: &str,
+        selected_worktree: bool,
+        allow_pack_metadata: bool,
+    ) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
         let repo = Self::discover_layout(start, true)?;
         repo.fsck_remaining.set(Some(MAX_FSCK_EXPANSION));
-        repo.check_object_storage(true)?;
+        repo.check_object_storage_with_pack_metadata(true, allow_pack_metadata)?;
         repo.check_ref_graph(selected_worktree)
     }
 
-    fn check_ref_graph(&self, selected_worktree: bool) -> Result<usize, RepositoryError> {
+    fn check_ref_graph(&self, selected_worktree: bool) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
         let roots = self.ref_graph_roots()?;
         let admins = self.graph_worktree_admins(selected_worktree)?;
         let auxiliary = self.index_and_reflog_roots(&admins, &roots)?;
@@ -1648,7 +1672,7 @@ impl Repository {
         {
             return Err(RepositoryError::CheckpointChanged);
         }
-        Ok(roots.len())
+        Ok(roots)
     }
 
     fn graph_worktree_admins(&self, selected_worktree: bool) -> Result<Vector<Text>, RepositoryError> {

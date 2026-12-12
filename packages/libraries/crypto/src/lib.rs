@@ -17,6 +17,7 @@ mod ml_dsa87;
 mod ml_kem;
 #[cfg(all(feature = "runtime", not(feature = "rsa_only")))]
 mod p384;
+mod p521;
 mod poly1305;
 mod rsa;
 #[cfg(feature = "tor_directory_fixture")]
@@ -62,6 +63,7 @@ pub use ml_kem::{
 };
 #[cfg(all(feature = "runtime", not(feature = "rsa_only")))]
 pub use p384::{P384Error, ecdsa_p384_sha384_verify};
+pub use p521::{P521Error, ecdsa_p521_sha512_verify_digest};
 pub use poly1305::poly1305;
 pub use rsa::{
     RsaError, rsa_pkcs1_sha256_sign, rsa_pkcs1_sha256_sign_digest, rsa_pkcs1_sha256_verify,

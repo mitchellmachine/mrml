@@ -36,6 +36,7 @@ pub enum ProtocolV2Request {
         done: bool,
         thin_pack: bool,
         ofs_delta: bool,
+        include_tag: bool,
         sideband_all: bool,
     },
 }
@@ -550,7 +551,7 @@ pub fn read_v2_request(
     budget: &mut ProtocolBudget,
 ) -> Result<ProtocolV2Request, GitdCoreError> {
     let command = data_line(read_pkt_line(input, budget)?)?;
-    let command = strip_lf(&command)?;
+    let command = v2_text_line(&command)?;
     let command_name = command
         .strip_prefix(b"command=")
         .ok_or(GitdCoreError::MalformedInput)?;
@@ -568,7 +569,7 @@ pub fn read_v2_request(
                 if capability_count > 16 {
                     return Err(GitdCoreError::Resource);
                 }
-                let capability = strip_lf(&line)?;
+                let capability = v2_text_line(&line)?;
                 if let Some(agent) = capability.strip_prefix(b"agent=") {
                     if saw_agent
                         || agent.is_empty()
@@ -625,7 +626,7 @@ fn read_ls_refs(
             PktLine::Data(line) => line,
             _ => return Err(GitdCoreError::MalformedInput),
         };
-        let argument = strip_lf(&line)?;
+        let argument = v2_text_line(&line)?;
         match argument {
             b"peel" => set_once(&mut peel)?,
             b"symrefs" => set_once(&mut symrefs)?,
@@ -658,7 +659,9 @@ fn read_fetch(
     let mut haves = Vector::new();
     let mut done = false;
     let mut thin_pack = false;
+    let mut no_progress = false;
     let mut ofs_delta = false;
+    let mut include_tag = false;
     let mut sideband_all = false;
     for _ in 0..MAX_V2_ARGUMENTS {
         let line = match read_pkt_line(input, budget)? {
@@ -672,13 +675,14 @@ fn read_fetch(
                     done,
                     thin_pack,
                     ofs_delta,
+                    include_tag,
                     sideband_all,
                 });
             }
             PktLine::Data(line) => line,
             _ => return Err(GitdCoreError::MalformedInput),
         };
-        let argument = strip_lf(&line)?;
+        let argument = v2_text_line(&line)?;
         if let Some(hex) = argument.strip_prefix(b"want ") {
             wants.push(parse_wire_id(format, hex)?);
         } else if let Some(hex) = argument.strip_prefix(b"have ") {
@@ -687,7 +691,10 @@ fn read_fetch(
             match argument {
                 b"done" => set_once(&mut done)?,
                 b"thin-pack" => set_once(&mut thin_pack)?,
+                // This server never sends progress output.
+                b"no-progress" => set_once(&mut no_progress)?,
                 b"ofs-delta" => set_once(&mut ofs_delta)?,
+                b"include-tag" => set_once(&mut include_tag)?,
                 b"sideband-all" => set_once(&mut sideband_all)?,
                 // Includes shallow/deepen/filter/want-ref/packfile-uris and
                 // every future feature until implemented and tested.
@@ -713,10 +720,13 @@ fn data_line(packet: PktLine) -> Result<Vector<u8>, GitdCoreError> {
     }
 }
 
-fn strip_lf(line: &[u8]) -> Result<&[u8], GitdCoreError> {
-    line.strip_suffix(b"\n")
-        .filter(|line| !line.contains(&b'\r') && !line.contains(&0))
-        .ok_or(GitdCoreError::MalformedInput)
+fn v2_text_line(line: &[u8]) -> Result<&[u8], GitdCoreError> {
+    // Git pkt-line text has an optional single trailing LF.
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    if line.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
+        return Err(GitdCoreError::MalformedInput);
+    }
+    Ok(line)
 }
 
 fn set_once(value: &mut bool) -> Result<(), GitdCoreError> {
@@ -1158,6 +1168,7 @@ mod tests {
             done,
             thin_pack,
             ofs_delta,
+            include_tag,
             sideband_all,
         } = parsed
         else {
@@ -1166,6 +1177,62 @@ mod tests {
         assert_eq!(wants.len(), 1);
         assert_eq!(haves.len(), 1);
         assert!(done && thin_pack && ofs_delta && sideband_all);
+        assert!(!include_tag);
+    }
+
+    #[test]
+    fn stock_v2_text_packets_accept_optional_lf_in_both_formats() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let capability = mrml_runtime::mrml_format!("object-format={}", format.name());
+            let mut refs = request(&[
+                b"command=ls-refs\n",
+                b"agent=git/2.56.1",
+                capability.as_bytes(),
+                b"DELIM",
+                b"peel\n",
+                b"symrefs\n",
+                b"unborn\n",
+                b"ref-prefix refs/heads/\n",
+                b"FLUSH",
+            ]);
+            assert_eq!(
+                read_v2_request(&mut refs, format, &mut budget(16_384)),
+                Ok(ProtocolV2Request::LsRefs {
+                    peel: true,
+                    symrefs: true,
+                    unborn: true,
+                    prefixes: [Vector::from(*b"refs/heads/")].into(),
+                })
+            );
+
+            let id = mrml_git_core::hash_object(format, crate::ObjectKind::Blob, b"ordinary fixture");
+            let want = mrml_runtime::mrml_format!("want {}\n", id.to_hex());
+            let mut fetch = request(&[
+                b"command=fetch",
+                b"agent=git/2.56.1",
+                capability.as_bytes(),
+                b"DELIM",
+                b"thin-pack",
+                b"no-progress",
+                b"ofs-delta",
+                b"include-tag",
+                want.as_bytes(),
+                b"done\n",
+                b"FLUSH",
+            ]);
+            assert_eq!(
+                read_v2_request(&mut fetch, format, &mut budget(16_384)),
+                Ok(ProtocolV2Request::Fetch {
+                    wants: [id].into(),
+                    haves: Vector::new(),
+                    done: true,
+                    thin_pack: true,
+                    ofs_delta: true,
+                    include_tag: true,
+                    sideband_all: false,
+                })
+            );
+        }
     }
 
     #[test]

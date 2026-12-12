@@ -237,6 +237,8 @@ pub use repository::{
     Repository, RepositoryError, StatusUntracked, dual_commit_binding,
 };
 pub use repository::{CheckpointPlan, LocalClonePlan, PlannedCheckpointObject, mailbox, migration};
+#[cfg(target_os = "linux")]
+pub use repository_view::ImmutableUploadRepository;
 pub use repository_view::{
     FilesystemRepositoryView, MAX_VERIFICATION_SUMMARY_EVIDENCE,
     PRODUCTION_FULL_PACK_CACHE_ENABLED, VerificationSummaryEvidence, VerificationSummaryStore,

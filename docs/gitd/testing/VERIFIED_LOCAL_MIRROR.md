@@ -1,0 +1,208 @@
+# Verified local mirror ingestion
+
+Configure one of `sha1_mirror=OWNER/REPOSITORY|ABSOLUTE_EXPORT_ROOT` or
+`sha256_mirror=OWNER/REPOSITORY|ABSOLUTE_EXPORT_ROOT` and set
+`mirror_key_sha256=HEX` in Gitd's trusted configuration.
+Existing SHA-1 configurations can keep `sha1_mirror_key_sha256=HEX`. The repository
+must already appear in the authenticated server catalog. Pre-create the export as a canonical directory. The export must be
+separate from the normal Gitd writable roots. Keep filesystem write access to
+the export with the publisher and give the hosted reader a read-only view.
+The key pin is SHA-256 over the exact armored OpenPGP v6 public-key file.
+The command uses the existing Gitd public-file ownership and 0444 mode checks
+for that input. Key material and artifacts are local to this publisher.
+
+`mrml-gitd mirror-ingest CONFIG GENERATION PACK REFS HEAD KEY SIGNATURE` reads
+a bounded pack in the configured object format and canonical LF-terminated input files. REFS uses sorted
+`refs/... OBJECT_ID` lines, and HEAD is the single full branch name followed
+by LF. The detached OpenPGP v6 signature covers these ASCII bytes with final LF:
+
+    MRML Gitd SHA-1 snapshot v1
+    repository=OWNER/REPOSITORY
+    generation=DECIMAL
+    pack-sha256=LOWERCASE_HEX
+    refs-sha256=LOWERCASE_HEX
+    head-sha256=LOWERCASE_HEX
+
+For SHA-256, use `MRML Gitd SHA-256 snapshot v1` as the first line.
+This format-specific line is covered by the signature.
+Each digest covers the complete original file bytes. Generation must advance.
+The publisher verifies the statement before staging, validates the complete selected ref and object graph
+independently of the statement signature, and synchronizes the immutable generation before selecting it. The
+signature attests the snapshot inputs as a unit. Individual commit signatures
+remain as original object bytes. The publisher statement is separate from
+verification of a repository's P-521 commit-signing history.
+
+`mrml-gitd mirror-status CONFIG` reports the selected generation or `none`
+for an uninitialized store. Use `mirror-check` to verify snapshot admission. A signature failure leaves the existing
+pointer intact. A failed validator may leave a private candidate that requires
+a fresh generation number. Retain published snapshots for readers using
+generation-specific URLs. SHA-1 uses the existing static serving profile.
+SHA-256 uses Smart Git protocol v2. Its stable discovery URL redirects to the
+selected generation. The generation URL serves capability discovery, ls-refs,
+and fetch from the retained read-only snapshot. Each request requires a current
+repository-scoped read token. The mirror exposes only upload-pack operations
+and cannot be admitted as a writable repository.
+
+Generation checks after restart use `mrml-gitd mirror-check CONFIG`.
+This opens the atomically selected snapshot in a fresh process and verifies
+its retained detached snapshot signature against the configured public-key
+pin. It compares the signed ref inventory and symbolic HEAD to the stored
+repository and checks the selected object graph. It prints the generation,
+branch and full tip object ID. The check opens no listener and does not
+promote, repair or roll back a snapshot. A publisher may leave incomplete
+candidate directories; the command reads only the active generation.
+A concurrent change to the selected generation requires rerunning the check.
+
+For a release gate, run `mrml-gitd mirror-check CONFIG --expect GENERATION HEAD TIP`.
+Supply the independently reviewed canonical decimal generation, full symbolic
+branch name and lowercase object ID for the configured format. The command
+checks all three against the same authenticated selection. If any differ,
+it exits unsuccessfully without a success record. A publisher may still
+advance after the check returns.
+
+A readiness probe can run `mrml-gitd mirror-check CONFIG --probe-v1`, with
+optional `--expect GENERATION HEAD TIP` after `--probe-v1`. It emits one
+LF-terminated, space-delimited ASCII record on stdout and leaves stderr
+empty for the outcomes below. Split each field at its first equals sign.
+The canonical branch has no whitespace and is at most 1,024 bytes. A
+probe should require both exit 0 and a ready record.
+
+| Exit | Stdout |
+| --- | --- |
+| 0 | `mirror-check-v1 result=ready generation=DECIMAL head=FULL_BRANCH tip=HEX` |
+| 1 | `mirror-check-v1 result=unavailable` |
+| 2 | `mirror-check-v1 result=expectation-mismatch` |
+| 64 | `mirror-check-v1 result=usage` |
+
+Unavailable covers absent selection, configuration or catalog problems,
+a changing selection, and failed snapshot or receipt verification. The
+expectation outcome requires a successfully authenticated selection. Failure
+records contain only the result code. The probe checks the selection
+without changing the active pointer or its admission receipt.
+
+Mirror ingestion takes local signed snapshot artifacts. A scoped HTTPS
+credential authenticates to a Git server. Network authorization and snapshot
+provenance are independent. Keep any future Tor-scoped acquisition outside
+the hosted reader and use the shared authenticated upload-pack session once
+Network can issue a destination-scoped grant for the mirror publisher.
+Acquisition requires that grant and uses only its Tor scope.
+
+New ingests retain the public armored key and detached signature alongside
+the signed manifest before publication. Older snapshots can still be opened
+using the existing reader and status command. An older snapshot without these
+sidecars cannot complete the offline proof check. The next verified ingest
+of a fresh generation records them without changing the Git objects.
+
+## Optional SHA-256 commit-signature policy
+
+### Staged onboarding
+
+Record the owner-approved repository identity, SHA-256 object format,
+canonical export path, and public signer pin independently of the
+pack and signature submitted to the publisher. Verify the repository
+identity against the authenticated catalog. Record the expected initial
+symbolic HEAD and signed ref inventory from the reviewed source. Compare
+the intake refs and HEAD with that inventory before ingest.
+Configure the snapshot publisher pin and the separate commit signer pin
+from their respective trusted public keys.
+
+```text
+sha256_mirror=OWNER/REPOSITORY|ABSOLUTE_EXPORT_ROOT
+mirror_key_sha256=OPENPGP_PUBLISHER_KEY_DIGEST
+mirror_p521_key=/etc/gitd/mirror-commit.pub
+mirror_p521_key_sha256=HEX
+mirror_frontier_key=/run/secrets/gitd-mirror-frontier
+mirror_p521_genesis_tip=REVIEWED_SHA256_HEAD_TIP
+```
+
+Pin the SHA-256 of the exact canonical two-field OpenSSH P-521 public key
+file. Install it as a single-link regular file owned by the Gitd UID with
+mode 0444. Provision an independent random 32-byte frontier key outside the
+export. Use a single-link regular file owned by the Gitd UID with mode 0400
+or 0600. The publisher and configured hosted reader need the frontier key
+on a protected mount. Only the publisher needs write access to the export.
+The OpenPGP publisher pin still authenticates the submitted snapshot.
+The commit pin requires exact Git commit payloads signed with OpenSSH P-521
+in the `git` namespace using SHA-512. OpenPGP and ML-DSA commit policies
+for other Gitd operations remain independent.
+
+The optional `mirror_p521_genesis_tip` binds first admission to the
+independently reviewed HEAD tip. Supply the exact nonzero SHA-256 Git
+object ID in 64 lowercase hexadecimal digits. Gitd compares the tip
+of the branch named by the authenticated snapshot HEAD before writing
+the first receipt. A different correctly signed tip is refused. Later
+generations may advance to new signed tips. Their receipts continue to
+authenticate the original genesis pin. Existing unpinned receipts keep
+their original format and remain usable with the existing configuration.
+Enable or change the genesis pin only on a new empty export.
+
+Start with an empty dedicated export. Use `mirror-status` to confirm the
+absence of a selection. Run `mirror-ingest` offline against the reviewed
+generation. The first generation must verify every reachable commit;
+the publisher creates the initial receipt only after all checks pass.
+There is no initial receipt to import, and a caller-supplied tip cannot
+establish the frontier. Run `mirror-check` in a fresh process before
+opening discovery and compare its generation, symbolic HEAD, and full
+tip against the reviewed values. Each later ingest authenticates and checks the selected
+generation before accepting its reachable commits as already admitted. The
+walk starts at every ref, follows annotated tags and follows every parent
+of each newly reached commit. Each walk is bounded to 16,384 distinct
+visited objects and 64 MiB of visited object contents. Failed checks keep
+the previous pointer and receipt intact.
+
+The publisher persists the HMAC-SHA-256 receipt with the snapshot before
+switching `active`. The receipt binds the commit pin and canonical export
+path to the signed statement, which binds the mirror identity, format,
+generation, pack, refs and HEAD. `mirror-check` and a configured reader
+require a valid receipt. An existing export without a matching receipt
+fails closed on opt-in. Resolve a missing or mismatched pin, frontier key,
+or receipt against the independently recorded setup. Preserve an existing
+selection and its data for review. A legacy selection cannot establish the
+P-521 frontier.
+
+The three P-521 fields are an all-or-none opt-in on SHA-256. With all
+three absent, SHA-256 remains on the snapshot-signature policy and legacy
+SHA-1 uses its static profile and existing OpenPGP snapshot key pin.
+The older `sha1_mirror_key_sha256` field remains a valid spelling for
+SHA-1. A configured mirror always requires its snapshot key pin. Keep the export
+and selection under publisher control. The receipt authenticates admission
+of a generation and does not provide protection against an administrator
+rolling back the entire store. [HMAC](https://www.rfc-editor.org/rfc/rfc2104)
+and [OpenSSH SSHSIG](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.sshsig).
+
+Publication synchronizes the receipt and staged repository, renames the
+generation into the export, and synchronizes the export directory. Then
+it synchronizes the pending pointer, atomically replaces `active`, and
+synchronizes the export directory again. A process exit before replacing
+`active` leaves the prior generation selected. A fresh reader can see the
+admitted new generation after that rename, before the final directory
+sync returns. If the final sync fails, inspect the selected generation
+with `mirror-check` before retrying. An already-published orphan and a
+pending pointer can remain after an interrupted publisher. A new ingest
+uses a fresh generation number and keeps these files out of discovery.
+
+The host recovery test terminates the publisher at six boundaries and
+checks the selected generation in fresh offline and hosted-reader
+validation processes. This exercises process exit and restart. Physical
+power-loss behavior requires a separate storage test.
+
+A reader process retains up to eight distinct advertised generations. At
+capacity, new-generation discovery fails closed until a controlled reader
+restart. Use the stable repository URL for new Git operations after restart.
+Previously issued URLs depend on that reader's generation registry. The
+publisher keeps older snapshots for active readers.
+
+### Release and runtime boundaries
+
+Build the regular Gitd release target. The signed stock-Git fixture and
+process-exit hooks are compiled through `cfg(test)`. The separate RSA
+hosted integration is a local test checkpoint. Keep its provider, authority
+and transport fixture binaries and data outside the release artifact.
+Provisioning the production pins and qualifying the matching P-384
+Certd handshake remain separate tasks.
+
+A runtime qualification may reuse an already approved isolated gVisor
+profile with a read-only reader export and a separate writable publisher.
+Check hostname and certificate authentication, clone and fetch, and a
+reader restart with the exact admitted receipt. Treat host-only results
+and the disposable RSA HTTPS proof as separate from that runtime gate.

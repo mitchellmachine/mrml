@@ -459,7 +459,28 @@ pub enum BackendError {
     Storage,
 }
 
+pub enum MirrorRead {
+    Redirect(Text),
+    Bytes(Vector<u8>),
+}
+
 pub trait GitdBackend {
+    fn mirror_repository(&self) -> Option<&RepositoryIdentity> {
+        None
+    }
+
+    fn mirror_uses_smart_git(&self) -> bool {
+        false
+    }
+
+    fn issued_mirror_generation(&self, _generation: RepositoryGeneration) -> Result<(), BackendError> {
+        Err(BackendError::NotFound)
+    }
+
+    fn read_mirror(&self, _path: &str) -> Result<MirrorRead, BackendError> {
+        Err(BackendError::NotFound)
+    }
+
     fn candidate_status(
         &self,
         repository: &RepositoryIdentity,
@@ -1125,7 +1146,47 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
         self.trust = trust;
         self.revocations = revocations;
     }
+    pub fn is_mirror_target(&self, target: &str) -> bool {
+        self.mirror_route(target).is_some_and(|(_, path)| {
+            !self.backend.mirror_uses_smart_git() || !path.starts_with("generation/")
+        })
+    }
+
+    fn mirror_route<'a>(&self, target: &'a str) -> Option<(&RepositoryIdentity, &'a str)> {
+        let repository = self.backend.mirror_repository()?;
+        let tail = target.strip_prefix('/')?.strip_prefix(repository.as_str())?;
+        Some((repository, tail.strip_prefix(".git/")?))
+    }
+
     pub fn handle(&mut self, request: &RequestHead) -> GitdHttpResponse {
+        if let Some((repository, path)) = self.mirror_route(&request.target).filter(|_| self.is_mirror_target(&request.target)) {
+            if self.authorize_repository(&request.headers, repository, RepositoryAction::Read)
+                != Ok(AuthenticatedAccess::Token)
+            {
+                return self.error(404, "Not found");
+            }
+            if request.method.as_str() != "GET" {
+                return self.error(405, "Method not allowed");
+            }
+            let response = match self.backend.read_mirror(path) {
+                Ok(MirrorRead::Redirect(location)) => {
+                    self.text(302, "application/octet-stream", b"", true)
+                        .and_then(|mut response| {
+                            set_header(&mut response.headers, "location", &location)?;
+                            Ok(response)
+                        })
+                }
+                Ok(MirrorRead::Bytes(body)) => {
+                    self.text(200, "application/octet-stream", &body, true)
+                }
+                Err(BackendError::NotFound) => return self.error(404, "Not found"),
+                Err(_) => return self.error(503, "Mirror unavailable"),
+            };
+            return response.and_then(|mut response| {
+                set_header(&mut response.headers, "cache-control", "no-store")?;
+                Ok(response)
+            }).unwrap_or_else(|_| self.error(503, "Mirror unavailable"));
+        }
         match self.handle_inner(request) {
             Ok(response) => response,
             Err(
@@ -1188,7 +1249,7 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
         };
         let relative = path.strip_prefix('/').ok_or(BackendError::NotFound)?;
         let pieces: Vector<&str> = relative.split('/').collect();
-        if pieces.len() < 3 || pieces.len() > 4 || !pieces[1].ends_with(".git") {
+        if pieces.len() < 3 || pieces.len() > 6 || !pieces[1].ends_with(".git") {
             return Err(BackendError::NotFound);
         }
         let name = pieces[1]
@@ -1196,7 +1257,23 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
             .ok_or(BackendError::NotFound)?;
         let repository =
             RepositoryIdentity::parse(&mrml_runtime::mrml_format!("{}/{}", pieces[0], name))?;
-        let (operation, response_type) = match (request.method.as_str(), &pieces[2..], query) {
+        let mirror = self.mirror_route(path);
+        let (route, mirror_generation) = if let Some((_, tail)) = mirror {
+            if !self.backend.mirror_uses_smart_git() {
+                return Err(BackendError::NotFound);
+            }
+            let (number, route) = tail.strip_prefix("generation/")
+                .and_then(|tail| tail.split_once('/'))
+                .ok_or(BackendError::NotFound)?;
+            let generation = number.parse::<u64>().map_err(|_| BackendError::NotFound)?;
+            if generation == 0 || mrml_runtime::mrml_format!("{generation}") != number {
+                return Err(BackendError::NotFound);
+            }
+            (route.split('/').collect::<Vector<_>>(), Some(RepositoryGeneration(generation)))
+        } else {
+            (pieces[2..].iter().copied().collect::<Vector<_>>(), None)
+        };
+        let (operation, response_type) = match (request.method.as_str(), &route[..], query) {
             ("GET", ["info", "refs"], Some("service=git-upload-pack")) => (
                 SmartGitOperation::Discovery,
                 "application/x-git-upload-pack-advertisement",
@@ -1221,6 +1298,11 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
             }
             _ => return Err(BackendError::NotFound),
         };
+        if mirror_generation.is_some()
+            && !matches!(operation, SmartGitOperation::Discovery | SmartGitOperation::UploadPack)
+        {
+            return Err(BackendError::Private);
+        }
         let action = if matches!(
             operation,
             SmartGitOperation::ReceiveDiscovery | SmartGitOperation::ReceivePack
@@ -1242,10 +1324,18 @@ impl<B: GitdBackend> GitdHttp3Server<B> {
                 .map_err(|_| BackendError::Private)?,
             )
         } else {
-            self.authorize_repository(&request.headers, &repository, action)?;
+            let access = self.authorize_repository(&request.headers, &repository, action)?;
+            if mirror_generation.is_some() && access != AuthenticatedAccess::Token {
+                return Err(BackendError::Private);
+            }
             None
         };
-        let generation = self.backend.repository_generation(&repository)?;
+        let generation = if let Some(generation) = mirror_generation {
+            self.backend.issued_mirror_generation(generation)?;
+            generation
+        } else {
+            self.backend.repository_generation(&repository)?
+        };
         let operation_permit = match self.operation_limits.as_ref() {
             Some(limits) => GitdOperationLimits::try_acquire(limits, operation)?,
             None => None,
@@ -2474,6 +2564,7 @@ mod tests {
     }
 
     struct MockBackend {
+        mirror: Option<RepositoryIdentity>,
         generation: RepositoryGeneration,
     }
 
@@ -2482,6 +2573,19 @@ mod tests {
     }
 
     impl GitdBackend for MockBackend {
+        fn mirror_repository(&self) -> Option<&RepositoryIdentity> {
+            self.mirror.as_ref()
+        }
+
+        fn read_mirror(&self, path: &str) -> Result<MirrorRead, BackendError> {
+            if path == "info/refs?service=git-upload-pack" {
+                Ok(MirrorRead::Redirect("/mitchellrenouf/mrml.git/generation/2/info/refs?service=git-upload-pack".into()))
+            } else if path == "generation/2/HEAD" {
+                Ok(MirrorRead::Bytes([b'x'].into()))
+            } else {
+                Err(BackendError::NotFound)
+            }
+        }
         fn candidate_status(
             &self,
             _repository: &RepositoryIdentity,
@@ -2649,6 +2753,7 @@ mod tests {
     fn smart_git_routes_share_one_bounded_backend_and_validate_exact_http_metadata() {
         let mut server = GitdHttp3Server::new(
             MockBackend {
+                mirror: None,
                 generation: RepositoryGeneration(7),
             },
             4 * 1024 * 1024,
@@ -2827,6 +2932,7 @@ mod tests {
         }
         let mut server = GitdHttp3Server::new(
             MockBackend {
+                mirror: None,
                 generation: RepositoryGeneration(7),
             },
             4096,
@@ -2853,6 +2959,7 @@ mod tests {
     fn operational_health_distinguishes_liveness_readiness_and_drain() {
         let mut server = GitdHttp3Server::new(
             MockBackend {
+                mirror: None,
                 generation: RepositoryGeneration(7),
             },
             4096,
@@ -2931,9 +3038,42 @@ mod tests {
     }
 
     #[test]
+    fn configured_mirror_requires_repository_read_token_on_each_route() {
+        let mut server = GitdHttp3Server::new(MockBackend { mirror: Some(RepositoryIdentity::parse("mitchellrenouf/mrml").unwrap()), generation: RepositoryGeneration(7) }, 4096).unwrap();
+        let authority = crate::TokenAuthority::new([7; 32]).unwrap();
+        let repository = RepositoryIdentity::parse("mitchellrenouf/mrml").unwrap();
+        let now = mrml_runtime::unix_time_seconds().unwrap();
+        let (mut token, record) = authority.issue(repository.clone(), crate::AccessScopes::READ, now, now + 60, 1, "mirror fixture").unwrap();
+        let token = token.reveal_once().unwrap();
+        server.configure_authentication(crate::GitdAuthentication::new(
+            authority,
+            [crate::RepositoryAccessPolicy { repository, profile: crate::RepositoryProfile::PublicRead, revocation_generation: 1 }].into(),
+            [record].into(),
+        ).unwrap());
+        let discovery = "/mitchellrenouf/mrml.git/info/refs?service=git-upload-pack";
+        let pinned = "/mitchellrenouf/mrml.git/generation/2/HEAD";
+        assert!(server.is_mirror_target(discovery));
+        assert!(!server.is_mirror_target("/owner/other.git/info/refs?service=git-upload-pack"));
+        for (path, allowed) in [(discovery, 302), (pinned, 200)] {
+            let mut request = request("GET", path, false);
+            assert_eq!(server.handle(&request).status, 404);
+            request.headers.try_push(Header {
+                name: "authorization".into(),
+                value: mrml_runtime::mrml_format!("Bearer {}", token.as_str()),
+            }).unwrap();
+            let response = server.handle(&request);
+            assert_eq!(response.status, allowed);
+            assert!(response.headers.iter().any(|header| header.name == "cache-control" && header.value == "no-store"));
+            request.method = "POST".into();
+            assert_eq!(server.handle(&request).status, 405);
+        }
+    }
+
+    #[test]
     fn repository_reads_require_current_access_even_with_cached_content() {
         let mut server = GitdHttp3Server::new(
             MockBackend {
+                mirror: None,
                 generation: RepositoryGeneration(7),
             },
             4 * 1024 * 1024,
@@ -2976,6 +3116,7 @@ mod tests {
     fn every_required_web_route_runs_against_mock_backend() {
         let mut server = GitdHttp3Server::new(
             MockBackend {
+                mirror: None,
                 generation: RepositoryGeneration(7),
             },
             4 * 1024 * 1024,
@@ -3035,6 +3176,7 @@ mod tests {
     fn cache_hit_serves_precomputed_zstd_without_regeneration() {
         let mut server = GitdHttp3Server::new(
             MockBackend {
+                mirror: None,
                 generation: RepositoryGeneration(7),
             },
             4 * 1024 * 1024,
@@ -3287,6 +3429,7 @@ mod tests {
     fn verification_cache_key_binds_policy_and_revocation_generations() {
         let mut server = GitdHttp3Server::new(
             MockBackend {
+                mirror: None,
                 generation: RepositoryGeneration(7),
             },
             4 * 1024 * 1024,
@@ -3429,6 +3572,7 @@ mod tests {
         };
         let mut server = GitdHttp3Server::new(
             MockBackend {
+                mirror: None,
                 generation: RepositoryGeneration(7),
             },
             1024,

@@ -52,6 +52,12 @@ source = "packages/services/gitd/src/backup_main.rs"
 targets = ["LINUX"]
 
 [[dependency]]
+alias = "mrml_ssh"
+compile_name = "mrml-ssh"
+package = "org.mrml.library.ssh"
+scope = "compile"
+
+[[dependency]]
 alias = "mrml_git_core"
 compile_name = "mrml-git-core"
 package = "org.mrml.library.git-core"
@@ -119,6 +125,14 @@ targets = ["LINUX"]
 stack_bytes = 8388608
 
 [[build_input]]
+fingerprint = "fnv1a64:e725a43deeb77435"
+id = "external-command.audit-run-child.std-env-current-exe-unwrap.1"
+kind = "external-command"
+line = 106
+path = "packages/services/gitd/src/mirror_recovery_tests.rs"
+reason = "Launch the selected mirror test child to verify publication interruption and fresh hosted reader validation."
+
+[[build_input]]
 fingerprint = "fnv1a64:a8589f316d58b747"
 id = "external-command.audit-token-store-recovers-process-exit-at-every-replace-boundary.std-env-current-exe-unwrap.1"
 kind = "external-command"
@@ -173,3 +187,11 @@ kind = "external-command"
 line = 434
 path = "packages/services/gitd/src/tls_refresh_tests.rs"
 reason = "Run the authenticated refresh test child with process-scoped disposable RSA fixtures."
+
+[[build_input]]
+fingerprint = "fnv1a64:e623a07f7b07d2b6"
+id = "external-command.audit-sha256-mirror-stock-git-oracle"
+kind = "external-command"
+line = 17
+path = "packages/services/gitd/src/mirror_smart_tests.rs"
+reason = "Run stock Git only in the ignored disposable local SHA-256 mirror compatibility fixture."

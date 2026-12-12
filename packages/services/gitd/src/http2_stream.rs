@@ -303,7 +303,7 @@ pub fn serve_gitd_http2_connection_with_drain<B: GitdBackend>(
                 eprintln!("component=mrml-gitd event=http2_connection_read_failed");
                 GitdHttp2StreamError::Transport
             })?;
-        if is_smart_git_target(&request.target) {
+        if !edge.is_mirror_target(&request.target) && is_smart_git_target(&request.target) {
             match serve_smart_git_http2_with_drain(
                 edge,
                 connection,
