@@ -10,8 +10,9 @@
 //! [Error::Unavailable]. The caller may start TLS or a byte protocol after
 //! [OutboundStream::poll_open] succeeds. It must drive
 //! [OutboundStream::poll_retire] before attempting a new connection on the
-//! same slot. Keep the stream and any application-owned result together in the
-//! caller while teardown is pending. Peer EOF can end reads before retirement.
+//! same slot. To defer delivery of a completed application result, move it
+//! and the stream into [OutboundStream::retire_with], then poll
+//! [RetiringStream::poll_complete]. Peer EOF can end reads before retirement.
 //! Report confirmed close only after retirement is ready, even if the original
 //! request deadline elapsed during teardown. An unavailable Tor owner means
 //! the connection is unavailable. The Network update lease remains specific to
@@ -28,4 +29,6 @@ mod consumer;
 mod stream;
 pub mod wire;
 pub use consumer::{ConsumerSlot, OwnedCircuit};
-pub use stream::{CircuitTransport, Connect, Destination, Error, Isolation, OutboundStream};
+pub use stream::{
+    CircuitTransport, Connect, Destination, Error, Isolation, OutboundStream, RetiringStream,
+};

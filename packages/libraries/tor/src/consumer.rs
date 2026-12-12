@@ -382,19 +382,6 @@ mod tests {
     fn generic_consumer_keeps_reply_through_eof_and_expired_deadline() {
         use core::num::{NonZeroU16, NonZeroU64};
 
-        // A consumer can move its result and the generic stream to a
-        // separate retirement step without borrowing the I/O scratch.
-        fn finish<T: CircuitTransport>(
-            mut stream: OutboundStream<'_, T>,
-            reply: [u8; 5],
-            after_pending: impl FnOnce(),
-        ) -> [u8; 5] {
-            assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
-            after_pending();
-            assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
-            reply
-        }
-
         let request = Connect {
             destination: Destination::new("offline.example", NonZeroU16::MIN).unwrap(),
             isolation: Isolation(NonZeroU64::MIN),
@@ -430,17 +417,79 @@ mod tests {
         assert_eq!(fence_calls.get(), 1);
         assert_eq!(drain_calls.get(), 0);
 
-        let reply = finish(stream, reply, || {
-            now.set(request.deadline + 1);
+        let mut retiring = stream.retire_with(reply);
+        assert_eq!(retiring.poll_complete(), Ok(Poll::Pending));
+        now.set(request.deadline + 1);
+        assert!(matches!(
+            slot.connect(request, |_| -> Result<FixtureOwner<'_>, Error> {
+                panic!("the undrained slot must refuse before allocation")
+            }),
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(retiring.poll_complete(), Ok(Poll::Ready(*b"reply")));
+        assert_eq!(retiring.poll_complete(), Err(Error::Cancelled));
+        assert_eq!(drain_calls.get(), 2);
+        assert_eq!(fence_calls.get(), 1);
+    }
+
+    #[test]
+    fn failed_or_abandoned_retirement_discards_the_application_result() {
+        use core::num::{NonZeroU16, NonZeroU64};
+
+        struct TrackedResult<'a>(&'a Cell<usize>);
+        impl Drop for TrackedResult<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let request = Connect {
+            destination: Destination::new("offline.example", NonZeroU16::MIN).unwrap(),
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 5,
+        };
+        for fail_drain in [false, true] {
+            let slot = ConsumerSlot::new(request.destination, request.isolation);
+            let now = Cell::new(1);
+            let fence_calls = Cell::new(0);
+            let drain_calls = Cell::new(0);
+            let drain_error = Cell::new(fail_drain);
+            let discarded = Cell::new(0);
+            let mut stream = slot
+                .connect(request, |request| {
+                    Ok(FixtureOwner {
+                        request,
+                        now: &now,
+                        connected: false,
+                        fenced: false,
+                        reply: Reply::Pending,
+                        fence_calls: &fence_calls,
+                        drain_error: &drain_error,
+                        drain_calls: &drain_calls,
+                    })
+                })
+                .unwrap();
+            assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+            assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+            let mut retiring = stream.retire_with(TrackedResult(&discarded));
+            assert_eq!(fence_calls.get(), 1);
+            assert!(matches!(retiring.poll_complete(), Ok(Poll::Pending)));
+            assert_eq!(discarded.get(), 0);
+
+            if fail_drain {
+                assert!(matches!(retiring.poll_complete(), Err(Error::Transport)));
+                assert_eq!(discarded.get(), 1);
+                assert!(matches!(retiring.poll_complete(), Err(Error::Cancelled)));
+            }
+            drop(retiring);
+            assert_eq!(discarded.get(), 1);
+            assert_eq!(drain_calls.get(), if fail_drain { 2 } else { 1 });
             assert!(matches!(
                 slot.connect(request, |_| -> Result<FixtureOwner<'_>, Error> {
-                    panic!("the undrained slot must refuse before allocation")
+                    panic!("the owner has not confirmed drain")
                 }),
                 Err(Error::Unavailable)
             ));
-        });
-        assert_eq!(reply, *b"reply");
-        assert_eq!(drain_calls.get(), 2);
-        assert_eq!(fence_calls.get(), 1);
+        }
     }
 }

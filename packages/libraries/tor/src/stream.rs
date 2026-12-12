@@ -182,6 +182,36 @@ pub struct OutboundStream<'a, T: CircuitTransport> {
     eof: bool,
 }
 
+/// Owns an application result and the fenced stream awaiting retirement.
+/// Dropping this value discards the result and abandons an undrained stream.
+#[must_use = "keep polling retirement to receive the result and release the consumer slot"]
+pub struct RetiringStream<'a, T: CircuitTransport, R> {
+    pending: Option<(OutboundStream<'a, T>, R)>,
+}
+
+impl<T: CircuitTransport, R> RetiringStream<'_, T, R> {
+    /// Returns the result once, after the owner confirms drain. A drain error
+    /// discards the result and ends this operation. Polling after a terminal
+    /// result returns [Error::Cancelled].
+    pub fn poll_complete(&mut self) -> Result<Poll<R>, Error> {
+        let Some((stream, _)) = &mut self.pending else {
+            return Err(Error::Cancelled);
+        };
+        match stream.poll_retire() {
+            Ok(Poll::Pending) => Ok(Poll::Pending),
+            Ok(Poll::Ready(())) => self
+                .pending
+                .take()
+                .map(|(_, result)| Poll::Ready(result))
+                .ok_or(Error::Cancelled),
+            Err(error) => {
+                self.pending = None;
+                Err(error)
+            }
+        }
+    }
+}
+
 impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
     pub fn new(owner: T, request: Connect<'a, T::Time>) -> Self {
         Self {
@@ -194,6 +224,11 @@ impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
             unread: 0..0,
             eof: false,
         }
+    }
+
+    /// Check the application authority against the exact selected destination.
+    pub fn matches_destination(&self, destination: Destination<'_>) -> bool {
+        self.request.destination == destination
     }
 
     pub fn poll_open(&mut self) -> Result<Poll<()>, Error> {
@@ -315,6 +350,15 @@ impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
                     Err(Error::Transport)
                 }
             },
+        }
+    }
+
+    /// Fence the stream and retain a completed application result until
+    /// authenticated drain. This does not validate the application result.
+    pub fn retire_with<R>(mut self, result: R) -> RetiringStream<'a, T, R> {
+        self.cancel();
+        RetiringStream {
+            pending: Some((self, result)),
         }
     }
 

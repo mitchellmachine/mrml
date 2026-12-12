@@ -149,7 +149,7 @@ pub use https_credential::{
 };
 pub use https_pack::{FilePackOutput, HttpsPackError, PackOutput, V2PackResponseDecoder};
 pub use https_remote::{
-    HttpsDiscovery, HttpsRefAdvertisement, HttpsRemote, HttpsRemoteError, HttpsTransport,
+    HttpsDiscovery, HttpsRefAdvertisement, HttpsRemote, HttpsRemoteError, HttpsTransport, HttpsUploadSession,
     MAX_FETCH_HAVES_PER_REQUEST, MAX_FETCH_WANTS_PER_REQUEST, SmartGitService,
 };
 pub use hybrid_signing::{sign_ml_dsa_65_git_payload, verify_ml_dsa_65_git_payload};
