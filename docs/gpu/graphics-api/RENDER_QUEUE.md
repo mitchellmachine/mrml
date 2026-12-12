@@ -77,6 +77,15 @@ mrml build org.mrml.service.graphics --target native --release
 
 The Windows release suites passed 4 interface, 827 kernel and 38 Graphics tests. Arch passed 4, 828 and 38 respectively. Both Graphics suites leave three opt-in cases outside the default run, including this timing test. Both ordinary native images built. No signed guest run or physical test was performed for this change.
 
+### Historical hosted correctness
+
+A separate hosted correctness test ran 256 groups of eight draws in each mode.
+Scalar submission used 2,048 exchanges and ready submission used 256. Both
+produced identical final 4×2 RGBA8 pixels and performed 2,048 per-draw write
+authorization checks. After the first 32 groups, each mode performed 1,792
+authorization checks and 3,584 row writes. The test checked that each
+authorization preceded the two expected row writes for that draw.
+
 ### Ordinary two-guest acceptance
 
 Both ordinary package manifests at this revision classify their roles as `unsupported-blocker`. The missing integration is a verified supervisor that installs both release-admitted local peer endpoints and the live owner's target grants, authenticates complementary task delivery across the guests, activates both roles, and retires the pair on revocation. The existing signed two-guest handoff and the archived development supervisor fixture have different authority and evidence scopes. [Documented launcher dependency](GUEST_HANDOFF.md) · [Client manifest](../../../packages/apps/graphics-client/mrml.toml) · [Graphics manifest](../../../packages/services/graphics/mrml.toml)
