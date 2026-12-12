@@ -6,7 +6,13 @@ use std::{
 };
 
 fn run(exe: &Path, cwd: &Path, scope: &Path, args: &[&str]) -> Output {
-    Command::new(exe)
+    command(exe, cwd, scope, args).output().unwrap()
+}
+
+fn command(exe: &Path, cwd: &Path, scope: &Path, args: &[&str]) -> Command {
+    assert!(cwd.canonicalize().unwrap().starts_with(scope.canonicalize().unwrap()));
+    let mut command = Command::new(exe);
+    command
         .args(args)
         .current_dir(cwd)
         .env_clear()
@@ -22,9 +28,8 @@ fn run(exe: &Path, cwd: &Path, scope: &Path, args: &[&str]) -> Output {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", scope.join("missing-config"))
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .unwrap()
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    command
 }
 
 fn checked(result: Output) -> Vec<u8> {
@@ -36,8 +41,136 @@ fn checked(result: Output) -> Vec<u8> {
     result.stdout
 }
 
+fn staged_raw_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let primary = root.join("primary");
+    let linked = root.join("linked checkout");
+    let git = |cwd: &Path, args: &[&str]| checked(run(stock, cwd, root, args));
+    fs::create_dir(&primary).unwrap();
+    git(&primary, &["init", "-b", "main", &format!("--object-format={format}")]);
+    for (key, value) in [
+        ("user.name", "Fixture"), ("user.email", "fixture@example.invalid"),
+        ("core.autocrlf", "false"), ("core.quotePath", "true"),
+    ] {
+        git(&primary, &["config", "--local", "--no-includes", key, value]);
+    }
+    for (path, contents) in [
+        ("review/café old.txt", "rename content\n"), ("review/delete.txt", "old content\n"),
+        ("review/modify.txt", "before\n"), ("review/mode.txt", "same\n"),
+    ] {
+        let path = primary.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    git(&primary, &["add", "."]);
+    git(&primary, &["commit", "-m", "raw base"]);
+    git(&primary, &["worktree", "add", "--detach", linked.to_str().unwrap()]);
+    let marker = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = Path::new(marker.trim().strip_prefix("gitdir: ").unwrap());
+    let oid = |cwd: &Path, revision| {
+        let object = String::from_utf8(git(cwd, &["rev-parse", revision])).unwrap();
+        object.trim().to_owned()
+    };
+    let zero = "0".repeat(if format == "sha1" { 40 } else { 64 });
+    let deleted = oid(&primary, "HEAD:review/delete.txt");
+    let before_edit = oid(&primary, "HEAD:review/modify.txt");
+    let mode = oid(&primary, "HEAD:review/mode.txt");
+    let renamed = oid(&primary, "HEAD:review/café old.txt");
+    let mut comparisons = 0;
+    let mut refusals = 0;
+
+    for (cwd, index, content) in [
+        (&primary, primary.join(".git/index"), "primary staged\n"),
+        (&linked, admin.join("index"), "linked staged\n"),
+    ] {
+        let dir = cwd.join("review");
+        fs::rename(dir.join("café old.txt"), dir.join("déplacé new.txt")).unwrap();
+        fs::remove_file(dir.join("delete.txt")).unwrap();
+        fs::write(dir.join("add.txt"), content).unwrap();
+        fs::write(dir.join("modify.txt"), content).unwrap();
+        git(cwd, &["add", "-A"]);
+        git(cwd, &["update-index", "--chmod=+x", "--", "review/mode.txt", "review/déplacé new.txt"]);
+        fs::write(dir.join("modify.txt"), "unstaged change\n").unwrap();
+        let added = oid(cwd, ":review/add.txt");
+        let edited = oid(cwd, ":review/modify.txt");
+        let protected = [
+            primary.join(".git/index"), admin.join("index"), linked.join(".git"),
+            primary.join(".git/config"), primary.join(".git/HEAD"), admin.join("HEAD"),
+            primary.join(".git/refs/heads/main"), dir.join("modify.txt"),
+        ];
+        let snapshots = protected.clone().map(|path| fs::read(path).unwrap());
+        let mut compare = |at: &Path, args: &[&str], want: &[u8]| {
+            let oracle_index = root.join("temp/raw-oracle-index");
+            fs::copy(&index, &oracle_index).unwrap();
+            let expected = command(stock, at, root, args).env("GIT_INDEX_FILE", oracle_index).output().unwrap();
+            let result = run(native, at, root, args);
+            assert!(expected.status.success(), "{format} {args:?}: {expected:?}");
+            assert_eq!(expected.stdout, want, "{format} stock {args:?}");
+            assert_eq!(result.status, expected.status, "{format} {args:?}: {result:?}");
+            assert_eq!(result.stdout, expected.stdout, "{format} {args:?}");
+            assert_eq!(result.stderr, expected.stderr, "{format} {args:?}");
+            comparisons += 1;
+        };
+        let text = format!(
+            ":000000 100644 {zero} {added} A\treview/add.txt\n\
+             :100644 000000 {renamed} {zero} D\t\"review/caf\\303\\251 old.txt\"\n\
+             :100644 000000 {deleted} {zero} D\treview/delete.txt\n\
+             :000000 100755 {zero} {renamed} A\t\"review/d\\303\\251plac\\303\\251 new.txt\"\n\
+             :100644 100755 {mode} {mode} M\treview/mode.txt\n\
+             :100644 100644 {before_edit} {edited} M\treview/modify.txt\n");
+        compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames"], text.as_bytes());
+        let nul = format!(
+            ":000000 100644 {zero} {added} A\0review/add.txt\0\
+             :100644 000000 {renamed} {zero} D\0review/café old.txt\0\
+             :100644 000000 {deleted} {zero} D\0review/delete.txt\0\
+             :000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0\
+             :100644 100755 {mode} {mode} M\0review/mode.txt\0\
+             :100644 100644 {before_edit} {edited} M\0review/modify.txt\0");
+        compare(&dir, &["diff", "--raw", "--staged", "--no-abbrev", "--no-renames", "-z", "--", "."], nul.as_bytes());
+        let deletion = format!(":100644 000000 {renamed} {zero} D\0review/café old.txt\0");
+        let creation = format!(":000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0");
+        compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "café old.txt"], deletion.as_bytes());
+        compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "déplacé new.txt"], creation.as_bytes());
+        compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "review/café old.txt", "review/déplacé new.txt"],
+            format!("{deletion}{creation}").as_bytes());
+        compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--", "modify.txt"],
+            format!(":100644 100644 {before_edit} {edited} M\treview/modify.txt\n").as_bytes());
+        compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "unchanged.txt"], b"");
+
+        let mut refuse = |args: &[&str]| {
+            let result = run(native, &dir, root, args);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{format} {args:?}: {result:?}");
+            refusals += 1;
+        };
+        for args in [
+            &["diff", "--cached", "--raw"][..],
+            &["diff", "--raw", "--no-abbrev"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=50%"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--find-copies"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--abbrev=7"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--name-status"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--", ":(glob)*"][..],
+            &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--", "../review/modify.txt"][..],
+        ] {
+            refuse(args);
+        }
+        assert_eq!(protected.clone().map(|path| fs::read(path).unwrap()), snapshots);
+        let gitlink = format!("160000,{},review/submodule", oid(cwd, "HEAD"));
+        git(cwd, &["update-index", "--add", "--cacheinfo", &gitlink]);
+        let unsupported_index = fs::read(&index).unwrap();
+        refuse(&["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"]);
+        assert_eq!(fs::read(&index).unwrap(), unsupported_index);
+        let prior = if cwd == &primary { &snapshots[0] } else { &snapshots[1] };
+        fs::write(&index, prior).unwrap();
+        assert_eq!(protected.map(|path| fs::read(path).unwrap()), snapshots);
+        assert!(!index.with_extension("lock").exists());
+    }
+    println!("PASS {format}: {comparisons} exact staged raw comparisons and {refusals} empty-output refusals");
+}
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    let staged_raw = args.get(3).is_some_and(|arg| arg == "--staged-raw");
     let cached = args.get(3).is_some_and(|arg| arg == "--cached");
     let detail = args.get(3).is_some_and(|arg| arg == "--linked-detail");
     let cached_detail = args.get(3).is_some_and(|arg| arg == "--cached-detail");
@@ -45,7 +178,7 @@ fn main() {
     let path_detail = args.get(3).is_some_and(|arg| arg == "--path-detail");
     assert_eq!(
         args.len(),
-        if cached || detail || cached_detail || head_detail || path_detail {
+        if staged_raw || cached || detail || cached_detail || head_detail || path_detail {
             4
         } else {
             3
@@ -55,6 +188,12 @@ fn main() {
     assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
     fs::create_dir(root).unwrap();
     for format in ["sha1", "sha256"] {
+        if staged_raw {
+            let scope = root.join(format);
+            fs::create_dir_all(scope.join("temp")).unwrap();
+            staged_raw_fixture(stock, native, &scope, format);
+            continue;
+        }
         if path_detail {
             linked_path_detail_fixture(stock, native, root, format);
             continue;
