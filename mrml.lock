@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 362
+compile_edges = 363
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 294
+package_edges = 295
 system_release_edges = 3
 
 [[package]]
@@ -719,9 +719,9 @@ isolation_default = "in-process"
 isolation_minimum = "in-process"
 isolation_maximum = "in-process"
 isolation_supported = ["in-process"]
-compile_dependencies = []
+compile_dependencies = ["org.mrml.library.network-lease"]
 
-static_runtime = []
+static_runtime = ["org.mrml.library.network-lease"]
 boot_bound = []
 system_release_bound = []
 
