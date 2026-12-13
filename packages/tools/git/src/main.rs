@@ -569,6 +569,7 @@ fn help() {
         "[-C PATH] log [count]",
         "[-C PATH] diff [--staged] [path]...",
         "[-C PATH] diff --cached --raw --no-abbrev {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
+        "[-C PATH] diff --cached --name-status --no-renames [-z] [-- PATH...]",
         "[-C PATH] diff --cached --numstat -z --no-renames [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --find-renames=100% [-- PATH...]",
         "[-C PATH] diff --cached --summary {--no-renames|--find-renames=100%} [-- PATH...]",
@@ -2369,6 +2370,32 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }.map_err(|error| anyhow!("staged summary refused: {}", error))?;
             if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
                 return Err(anyhow!("incomplete staged summary output"));
+            }
+            Ok(())
+        }
+        "diff" if tail.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--name-status") => {
+            let end = tail.iter().position(|arg| arg == "--").unwrap_or(tail.len());
+            let (options, selection) = tail.split_at(end);
+            let mut staged = false;
+            let mut no_renames = false;
+            let mut nul = false;
+            for option in options {
+                match option.as_str() {
+                    "--cached" | "--staged" => staged = true,
+                    "--name-status" => {}
+                    "--no-renames" => no_renames = true,
+                    "-z" => nul = true,
+                    _ => return Err(anyhow!("unsupported staged name-status option: {}", option)),
+                }
+            }
+            if !staged || !no_renames {
+                return Err(anyhow!("expected diff --cached --name-status --no-renames"));
+            }
+            let output = Repository::staged_diff_name_status_at(
+                repository.unwrap_or("."), selection.get(1..).unwrap_or(&[]), nul,
+            ).map_err(|error| anyhow!("staged name-status refused: {}", error))?;
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete staged name-status output"));
             }
             Ok(())
         }

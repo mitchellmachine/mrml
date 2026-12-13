@@ -472,6 +472,7 @@ fn config_profile(config: &str) -> Result<(), RepositoryError> {
 
 #[derive(Clone, Copy)]
 enum StagedMetadataReport {
+    NameStatus { nul: bool },
     Numstat { nul: bool, exact_renames: bool },
     Summary { exact_renames: bool },
     StatSummary { width: usize, name_width: Option<usize>, row_count: Option<usize>, exact_renames: bool },
@@ -756,6 +757,12 @@ impl Repository {
         }
         Ok(output)
     }
+    pub fn staged_diff_name_status_at(
+        start: &str, paths: &[Text], nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::staged_diff_metadata_at(start, paths, StagedMetadataReport::NameStatus { nul })
+    }
+
     pub fn staged_diff_numstat_at(
         start: &str, paths: &[Text], nul: bool, exact_renames: bool,
     ) -> Result<Text, RepositoryError> {
@@ -899,7 +906,7 @@ impl Repository {
                 _ => None,
             };
             match report {
-                StagedMetadataReport::Summary { .. } => {
+                StagedMetadataReport::NameStatus { .. } | StagedMetadataReport::Summary { .. } => {
                     if let Some(old) = old {
                         repo.read_diff_blob(old, &mut read_budget)?;
                     }
@@ -908,7 +915,16 @@ impl Repository {
                     {
                         repo.read_diff_blob(new, &mut read_budget)?;
                     }
-                    if let Some((old, new)) = rename {
+                    if let StagedMetadataReport::NameStatus { nul } = report {
+                        let status = match (old, new) {
+                            (None, Some(_)) => "A",
+                            (Some(_), None) => "D",
+                            (Some(_), Some(_)) => "M",
+                            (None, None) => return Err(RepositoryError::UnsupportedLayout),
+                        };
+                        append_diff_status(&mut output, status, nul)?;
+                        append_listed_path(&mut output, path, nul, quote_high)?;
+                    } else if let Some((old, new)) = rename {
                         let display = staged_rename_display(&old.path, &new.path, quote_high)?;
                         append_staged_rename_summary(&mut output, &display, old.mode, new.mode)?;
                     } else {
