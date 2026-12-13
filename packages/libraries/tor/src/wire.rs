@@ -1,6 +1,7 @@
 //! Framing for Tor link versions 4 and 5.
 //! https://spec.torproject.org/tor-spec/relay-cells.html
 
+pub mod auth_challenge;
 pub mod certs;
 pub mod netinfo;
 pub mod versions;
@@ -9,6 +10,16 @@ const CELL_BODY_LEN: usize = 509;
 pub const RELAY_BODY_LEN: usize = CELL_BODY_LEN;
 pub const RELAY_HEADER_LEN: usize = 11;
 pub const MAX_RELAY_DATA: usize = RELAY_BODY_LEN - RELAY_HEADER_LEN;
+
+// Link versions 4 and 5 use a four-byte circuit ID. A channel-level
+// variable cell must have a zero ID and consume the entire supplied frame.
+fn channel_variable_body(cell: &[u8], command: u8) -> Option<&[u8]> {
+    let [0, 0, 0, 0, kind, hi, lo, body @ ..] = cell else {
+        return None;
+    };
+    let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+    (*kind == command && body.len() == len).then_some(body)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidRelayBody;

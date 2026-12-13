@@ -19,12 +19,7 @@ pub enum Error {
 /// Takes exactly one negotiated-width cell. The wire length and record count
 /// bound work to 65535 payload bytes and 255 records. Payloads remain borrowed.
 pub fn select(cell: &[u8]) -> Result<UnverifiedResponderCerts<'_>, Error> {
-    let [0, 0, 0, 0, 129, hi, lo, body @ ..] = cell else {
-        return Err(Error::Frame);
-    };
-    if body.len() != usize::from(u16::from_be_bytes([*hi, *lo])) {
-        return Err(Error::Frame);
-    }
+    let body = super::channel_variable_body(cell, 129).ok_or(Error::Frame)?;
     let (&count, mut rest) = body.split_first().ok_or(Error::Record)?;
     let mut seen = [false; 256];
     let mut identity_to_signing = None;
