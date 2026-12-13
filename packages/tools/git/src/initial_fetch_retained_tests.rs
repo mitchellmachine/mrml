@@ -1,13 +1,69 @@
 use super::*;
 use mrml_runtime::effective_user_id;
+#[cfg(test)]
 use mrml_runtime::{create_new_directory, process_id, remove_dir_all, temporary_directory};
 
 /// Bounded proof of retained readback for the known six-object fixture.
 #[derive(Debug, Eq, PartialEq)]
-struct InitialFetchReadbackEvidence {
-    head: ObjectId,
-    tree: ObjectId,
-    object_count: u8,
+pub struct InitialFetchReadbackEvidence {
+    pub head: ObjectId,
+    pub tree: ObjectId,
+    pub object_count: u8,
+}
+
+#[cfg(all(target_os = "linux", feature = "tor_readback_fixture"))]
+#[derive(Debug)]
+pub enum InitialFetchReadbackError {
+    InputMismatch,
+    Stage(RepositoryError),
+    WithdrawalUnconfirmed {
+        readback: Option<RepositoryError>,
+        withdrawal: RepositoryError,
+    },
+}
+
+/// Verifies and withdraws the known stock fixture under its original private parent.
+#[cfg(all(target_os = "linux", feature = "tor_readback_fixture"))]
+pub fn verify_initial_fetch_fixture(
+    parent: &DirectoryCapability,
+    plan: &InitialFetchMetadata<'_>,
+) -> Result<InitialFetchReadbackEvidence, InitialFetchReadbackError> {
+    const TIP: &str = "20108ae5eacb9a5fe378203f058a1128b4be24b3e23452fc19a8a15d72b8f023";
+    const TREE: &str = "dd049fed3989391c3186752b1f2bc4b2c1d8f2f5721f88e73934ffebe1ac0986";
+    let format = ObjectFormat::Sha256;
+    if plan.object_format() != format
+        || plan.objects().len() != 6
+        || Some(plan.head()) != ObjectId::parse_for(format, TIP)
+        || Some(plan.tree()) != ObjectId::parse_for(format, TREE)
+        || plan.head_record() != b"ref: refs/heads/main\n"
+        || plan.packed_refs() != mrml_runtime::mrml_format!("{TIP} refs/heads/main\n").as_bytes()
+    {
+        return Err(InitialFetchReadbackError::InputMismatch);
+    }
+
+    let stage = match assemble_fixture(parent, plan) {
+        Ok(stage) => stage,
+        Err(FixtureFailure::BeforeAssembly(error) | FixtureFailure::Removed(error)) => {
+            return Err(InitialFetchReadbackError::Stage(error));
+        }
+        Err(FixtureFailure::Retained { assembly, withdrawal, stage: _stage }) => {
+            return Err(InitialFetchReadbackError::WithdrawalUnconfirmed {
+                readback: Some(assembly),
+                withdrawal,
+            });
+        }
+    };
+    withdraw_fixture(parent, &stage, plan).map_err(|withdrawal| {
+        InitialFetchReadbackError::WithdrawalUnconfirmed {
+            readback: None,
+            withdrawal,
+        }
+    })?;
+    Ok(InitialFetchReadbackEvidence {
+        head: plan.head(),
+        tree: plan.tree(),
+        object_count: 6,
+    })
 }
 
 fn create_private_child(
@@ -76,7 +132,7 @@ enum FixtureFailure {
 fn assemble_fixture(
     parent: &DirectoryCapability,
     plan: &InitialFetchMetadata<'_>,
-) -> Result<(), FixtureFailure> {
+) -> Result<DirectoryCapability, FixtureFailure> {
     assemble_with_readback(parent, plan, |_, file, maximum| {
         read_open_file_bounded(file, maximum)
     })
@@ -86,7 +142,7 @@ fn assemble_with_readback(
     parent: &DirectoryCapability,
     plan: &InitialFetchMetadata<'_>,
     read_head: impl FnOnce(&DirectoryCapability, File, usize) -> Result<Vector<u8>, RepositoryError>,
-) -> Result<(), FixtureFailure> {
+) -> Result<DirectoryCapability, FixtureFailure> {
     if plan.object_format() != ObjectFormat::Sha256 || plan.objects().len() != 6 {
         return Err(FixtureFailure::BeforeAssembly(
             RepositoryError::UnsupportedLayout,
@@ -104,7 +160,7 @@ fn assemble_with_readback(
             }),
         };
     }
-    Ok(())
+    Ok(stage)
 }
 
 // Only the synthetic plan's known entries can be removed. An absent expected
@@ -306,5 +362,6 @@ fn failed_readback_reports_removed_or_returns_custody() {
     remove_dir_all(&path).unwrap();
 }
 
+#[cfg(test)]
 #[path = "initial_fetch_transfer_tests.rs"]
 mod transfer_tests;

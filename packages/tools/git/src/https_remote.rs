@@ -63,7 +63,7 @@ pub struct HttpsRefAdvertisement {
     pub refs: Vector<crate::RemoteRef>,
     pub default_branch: Option<Text>,
     pub unborn: bool,
-    #[cfg(test)]
+    #[cfg(any(test, all(target_os = "linux", feature = "tor_readback_fixture")))]
     pub(crate) born_head: Option<(crate::FullRefName, crate::ObjectId)>,
 }
 
@@ -1049,7 +1049,7 @@ pub(super) fn parse_ls_refs(
     let mut refs = Vector::new();
     let mut default_branch = None;
     let mut unborn = false;
-    #[cfg(test)]
+    #[cfg(any(test, all(target_os = "linux", feature = "tor_readback_fixture")))]
     let mut born_head = None;
     let mut previous: Option<Text> = None;
     for packet in &packets[..packets.len() - 1] {
@@ -1078,7 +1078,7 @@ pub(super) fn parse_ls_refs(
                 unborn = true;
             } else {
                 let _head_id = crate::ObjectId::parse_for(format, id).ok_or(HttpsRemoteError::Protocol)?;
-                #[cfg(test)]
+                #[cfg(any(test, all(target_os = "linux", feature = "tor_readback_fixture")))]
                 {
                     born_head = Some((_target_name, _head_id));
                 }
@@ -1124,7 +1124,7 @@ pub(super) fn parse_ls_refs(
         refs,
         default_branch,
         unborn,
-        #[cfg(test)]
+        #[cfg(any(test, all(target_os = "linux", feature = "tor_readback_fixture")))]
         born_head,
     })
 }

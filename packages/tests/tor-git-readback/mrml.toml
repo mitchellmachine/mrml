@@ -1,0 +1,61 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.test.tor-git-readback"
+kind = "test"
+name = "mrml-tor-git-readback"
+profile = "test"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_tor_git_readback"
+
+[rust]
+crate_name = "mrml_tor_git_readback"
+crate_type = "lib"
+source = "packages/tests/tor-git-readback/src/lib.rs"
+
+[[dependency]]
+alias = "mrml_git"
+compile_name = "mrml-git"
+package = "org.mrml.tool.git"
+scope = "compile"
+test_provider_profile = "tor_readback_fixture"
+
+[[dependency]]
+alias = "mrml_git_core"
+compile_name = "mrml-git-core"
+package = "org.mrml.library.git-core"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_http"
+compile_name = "mrml-http"
+package = "org.mrml.library.http"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_tls"
+compile_name = "mrml-tls"
+package = "org.mrml.library.tls"
+scope = "compile"
+test_provider_profile = "tor_readback_fixture"
+
+[[dependency]]
+alias = "mrml_tor"
+compile_name = "mrml-tor"
+package = "org.mrml.library.tor"
+scope = "compile"

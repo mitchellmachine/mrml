@@ -889,6 +889,11 @@ impl TlsServerStream {
 }
 
 impl<S: crate::client::TlsRecordStream> TlsServerStream<S> {
+    #[cfg(all(target_os = "linux", feature = "tor_readback_fixture"))]
+    pub fn accept_readback_fixture(stream: S, config: &TlsServerConfig) -> Result<Self, TlsError> {
+        Self::accept_stream(stream, config)
+    }
+
     pub(crate) fn accept_stream(mut stream: S, config: &TlsServerConfig) -> Result<Self, TlsError> {
         let first = record(&mut stream)?;
         if first[0] != 22 {

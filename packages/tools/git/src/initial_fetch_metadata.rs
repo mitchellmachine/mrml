@@ -342,3 +342,7 @@ mod tests {
 #[cfg(target_os = "linux")]
 #[path = "initial_fetch_retained_tests.rs"]
 mod retained_tests;
+#[cfg(all(target_os = "linux", feature = "tor_readback_fixture"))]
+pub use retained_tests::{
+    InitialFetchReadbackError, InitialFetchReadbackEvidence, verify_initial_fetch_fixture,
+};

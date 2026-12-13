@@ -36,6 +36,15 @@ name = "installed_metadata_fixture"
 targets = ["WINDOWS", "LINUX"]
 
 [[feature]]
+name = "tor_readback_fixture"
+
+[[feature_profile]]
+direct_test_consumer = "org.mrml.test.tor-git-readback"
+features = ["tor_readback_fixture"]
+name = "tor_readback_fixture"
+targets = ["LINUX"]
+
+[[feature]]
 name = "rsa_only"
 
 [[feature_profile]]

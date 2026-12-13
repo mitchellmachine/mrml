@@ -241,6 +241,11 @@ pub use repository::{
     Repository, RepositoryError, StatusUntracked, dual_commit_binding,
 };
 pub use repository::{CheckpointPlan, LocalClonePlan, PlannedCheckpointObject, mailbox, migration};
+#[cfg(all(target_os = "linux", feature = "tor_readback_fixture"))]
+pub use repository::{
+    InitialFetchMetadata, InitialFetchReadbackError, InitialFetchReadbackEvidence,
+    verify_initial_fetch_fixture,
+};
 #[cfg(target_os = "linux")]
 pub use repository_view::ImmutableUploadRepository;
 pub use repository_view::{

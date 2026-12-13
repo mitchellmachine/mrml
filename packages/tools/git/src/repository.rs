@@ -31,9 +31,14 @@ mod dual_commit;
 pub(crate) use dual_commit::NOTES;
 pub use dual_commit::{DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, dual_commit_binding};
 
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "linux", feature = "tor_readback_fixture")))]
 #[path = "initial_fetch_metadata.rs"]
 mod initial_fetch_metadata;
+#[cfg(all(target_os = "linux", feature = "tor_readback_fixture"))]
+pub use initial_fetch_metadata::{
+    InitialFetchMetadata, InitialFetchReadbackError, InitialFetchReadbackEvidence,
+    verify_initial_fetch_fixture,
+};
 
 use core::{cell::RefCell, fmt};
 #[cfg(target_os = "linux")]

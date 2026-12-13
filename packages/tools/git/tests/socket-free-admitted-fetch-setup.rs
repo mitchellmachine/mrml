@@ -36,15 +36,17 @@ fn main() -> ExitCode {
 
 fn run() -> io::Result<()> {
     let mut args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
-    let initial = args
-        .last()
-        .is_some_and(|arg| arg.as_os_str() == "--initial");
+    let joined = args.last().is_some_and(|arg| arg.as_os_str() == "--joined-readback");
+    if joined && !cfg!(target_os = "linux") {
+        return Err(io::Error::other("joined readback uses the Linux fixture"));
+    }
+    let initial = joined || args.last().is_some_and(|arg| arg.as_os_str() == "--initial");
     if initial {
         args.pop();
     }
     let Ok([git, openssl, fixture, parent]): Result<[PathBuf; 4], _> = args.try_into() else {
         return Err(io::Error::other(
-            "expected absolute paths to stock Git, OpenSSL 3.5+, the fixture binary, and a private scratch parent, with optional --initial",
+            "expected absolute paths to stock Git, OpenSSL 3.5+, the fixture binary, and a private scratch parent, with optional --initial or --joined-readback",
         ));
     };
     for tool in [&git, &openssl, &fixture] {
@@ -68,6 +70,12 @@ fn run() -> io::Result<()> {
     }
 
     let work = parent.join(format!("socket-free-git-{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&work)?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir(&work)?;
     let repo = work.join("stock");
     fs::create_dir(&repo)?;
@@ -91,14 +99,14 @@ fn run() -> io::Result<()> {
     fs::create_dir(&tls)?;
     let positive = (|| {
         generate_tls(&openssl, &tls)?;
-        run_fixture(&fixture, &transcript, &tls, positive_mode)
+        run_fixture(&fixture, &transcript, &tls, positive_mode, joined)
     })();
     remove_tls(&tls)?;
     positive?;
 
     let empty = work.join("empty-tls");
     fs::create_dir(&empty)?;
-    run_fixture(&fixture, &transcript, &empty, mismatch_mode)?;
+    run_fixture(&fixture, &transcript, &empty, mismatch_mode, joined)?;
     println!("Public stock Git transcript: {}", transcript.display());
     Ok(())
 }
@@ -483,13 +491,24 @@ fn remove_tls(tls: &Path) -> io::Result<()> {
     }
 }
 
-fn run_fixture(fixture: &Path, transcript: &Path, tls: &Path, mode: &str) -> io::Result<()> {
-    let status = Command::new(fixture)
-        .arg(transcript)
-        .arg(tls)
-        .arg(mode)
-        .stdin(Stdio::null())
-        .status()?;
+fn run_fixture(
+    fixture: &Path,
+    transcript: &Path,
+    tls: &Path,
+    mode: &str,
+    joined: bool,
+) -> io::Result<()> {
+    let mut command = Command::new(fixture);
+    if joined {
+        command
+            .args(["--exact", "joined_readback", "--ignored", "--nocapture"])
+            .env("MRML_TOR_READBACK_TRANSCRIPT", transcript)
+            .env("MRML_TOR_READBACK_TLS", tls)
+            .env("MRML_TOR_READBACK_CASE", mode);
+    } else {
+        command.arg(transcript).arg(tls).arg(mode);
+    }
+    let status = command.stdin(Stdio::null()).status()?;
     if status.success() {
         Ok(())
     } else {

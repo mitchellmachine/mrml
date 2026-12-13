@@ -59,6 +59,15 @@ features = ["gitd_intake_fixture"]
 name = "gitd_intake_fixture"
 targets = ["LINUX"]
 
+[[feature]]
+name = "tor_readback_fixture"
+
+[[feature_profile]]
+direct_test_consumer = "org.mrml.test.tor-git-readback"
+features = ["tor_readback_fixture"]
+name = "tor_readback_fixture"
+targets = ["LINUX"]
+
 [[dependency]]
 alias = "mrml_git_core"
 compile_name = "mrml-git-core"

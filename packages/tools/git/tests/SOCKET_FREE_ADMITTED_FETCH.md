@@ -67,3 +67,19 @@ SETUP STOCK_GIT OPENSSL FIXTURE PRIVATE_SCRATCH_PARENT --initial
 ```
 
 The setup captures a separate `initial-transcript` with a want and zero haves. Expect the default and IPv6-only streams to receive the full stock pack and inventory after owner drain, followed by the same-host DNS-policy refusal. The fixture parses the fetched tip commit and tree in memory, then checks the expected `fixture.txt` path, mode, and blob bytes against stock Git. This exercises initial fetch and read-only tree verification. A clone command would additionally need destination initialization, ref publication and checkout.
+
+## Joined Linux retained readback
+
+On Linux, build the dedicated test component through MRML:
+
+```text
+mrml test org.mrml.test.tor-git-readback --target linux --release
+```
+
+The joined case is ignored by the automatic test run because it needs local stock Git, OpenSSL, and an owner-only scratch parent. Build the same standalone setup program above. Pass the test executable emitted at `target/mrml-native/linux/release/mrml_tor_git_readback_tests` in place of `FIXTURE`, and append `--joined-readback`:
+
+```text
+SETUP STOCK_GIT OPENSSL JOINED_TEST_EXECUTABLE PRIVATE_SCRATCH_PARENT --joined-readback
+```
+
+The setup invokes the exact ignored case and cleans the disposable TLS files even if the test process fails. Only this test component can request the Linux Git readback and TLS record-stream provider profiles. These profiles leave the default artifacts and the standalone fixture recipe unchanged. The joined test verifies and withdraws the known six-object Git stage under the setup's private parent after the matching stream drain. A stale acknowledgement, refused drain or mismatched tree reaches no Git readback. The test retains the distinct same-host DNS-family refusal.

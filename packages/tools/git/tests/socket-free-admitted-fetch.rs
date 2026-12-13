@@ -1,4 +1,6 @@
 use mrml_git::{HttpsPackError, HttpsRemote, HttpsTransport, ObjectFormat, ObjectId, PackOutput};
+#[cfg(test)]
+use mrml_git::InitialFetchMetadata;
 use mrml_http::{
     HTTP2_CLIENT_PREFACE, Http2Frame, Http2FrameKind, Http2Server, TorH2Error, TorH2Policy,
     run_admitted_tor_h2,
@@ -12,7 +14,9 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::num::{NonZeroU16, NonZeroU64};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(test))]
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
@@ -50,13 +54,38 @@ impl TlsRecordStream for MemoryEnd {
 }
 
 #[derive(Clone, Copy)]
-enum DrainDecision { Accept, Abandon, Refuse }
+enum DrainDecision {
+    Accept,
+    #[cfg(not(test))]
+    Abandon,
+    Refuse,
+    #[cfg(test)]
+    Stale,
+}
 
 #[derive(Clone, Copy)]
 enum FetchCase {
+    #[cfg(not(test))]
     Full,
+    #[cfg(not(test))]
     Incremental,
     FullWithTree,
+    #[cfg(test)]
+    InitialMetadata,
+    #[cfg(test)]
+    InitialMetadataWithWrongTree,
+}
+
+impl FetchCase {
+    fn verifies_initial_tree(self) -> bool {
+        match self {
+            Self::FullWithTree => true,
+            #[cfg(test)]
+            Self::InitialMetadata | Self::InitialMetadataWithWrongTree => true,
+            #[cfg(not(test))]
+            Self::Full | Self::Incremental => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -64,8 +93,11 @@ enum H2Boundary {
     Match,
     DnsFamilyMatch,
     WrongDnsFamily,
+    #[cfg(not(test))]
     WrongPort,
+    #[cfg(not(test))]
     SendLimit,
+    #[cfg(not(test))]
     PendingLimit,
 }
 
@@ -82,7 +114,9 @@ struct Circuit<'a> {
     receive: Receiver<Vec<u8>>,
     pending: VecDeque<u8>,
     peer: Option<JoinHandle<u8>>,
-    drain_decision: Rc<Cell<Option<DrainDecision>>>,
+    drain_decision: Rc<Cell<Option<(DrainDecision, Isolation)>>>,
+    #[cfg(test)]
+    stale_drain_seen: Rc<Cell<bool>>,
     peer_joined: Rc<Cell<bool>>,
     connected: bool,
     stream: u16,
@@ -160,10 +194,16 @@ impl CircuitTransport for Circuit<'_> {
     fn poll_drain(&mut self) -> Result<Poll<()>, Error> {
         assert!(self.send.is_none());
         let peer = self.peer.as_ref().unwrap();
-        let Some(decision) = self.drain_decision.get() else {
+        let Some((decision, acknowledged_isolation)) = self.drain_decision.get() else {
             return Ok(Poll::Pending);
         };
         if !peer.is_finished() {
+            return Ok(Poll::Pending);
+        }
+        // A joined peer cannot release a current result on an older fixture operation's ACK.
+        if acknowledged_isolation != self.approved.isolation {
+            #[cfg(test)]
+            self.stale_drain_seen.set(true);
             return Ok(Poll::Pending);
         }
         assert_eq!(self.peer.take().unwrap().join().unwrap(), 3);
@@ -229,7 +269,11 @@ fn drain_peer(tls: &mut TlsServerStream<MemoryEnd>) {
 }
 
 fn serve(end: MemoryEnd, config: TlsServerConfig, transcript: &Path) -> u8 {
-    let mut tls = TlsServerStream::accept_stream(end, &config).unwrap();
+    #[cfg(not(test))]
+    let accepted = TlsServerStream::accept_stream(end, &config);
+    #[cfg(test)]
+    let accepted = TlsServerStream::accept_readback_fixture(end, &config);
+    let mut tls = accepted.unwrap();
     assert_eq!(tls.negotiated_protocol(), Some("h2"));
     let mut preface = [0; 24];
     tls_read_exact(&mut tls, &mut preface).unwrap();
@@ -296,6 +340,8 @@ impl Drop for FetchResult {
     }
 }
 
+type DrainedFetchObserver<'a> = dyn Fn(&FetchResult, ObjectId) + 'a;
+
 fn run(
     transcript: &Path,
     ca: &Path,
@@ -305,13 +351,29 @@ fn run(
     fetch_case: FetchCase,
     boundary: H2Boundary,
 ) {
+    run_observing_plan(transcript, ca, format, label, decision, fetch_case, boundary, None);
+}
+
+fn run_observing_plan(
+    transcript: &Path,
+    ca: &Path,
+    format: ObjectFormat,
+    label: u64,
+    decision: DrainDecision,
+    fetch_case: FetchCase,
+    boundary: H2Boundary,
+    observe: Option<&DrainedFetchObserver<'_>>,
+) {
     let tip = read(transcript, "tip.txt");
     let tip = ObjectId::parse_for(format, std::str::from_utf8(&tip).unwrap().trim_end()).unwrap();
+    #[cfg(not(test))]
     let have = matches!(fetch_case, FetchCase::Incremental).then(|| {
         let hex = read(transcript, "have.txt");
         ObjectId::parse_for(format, std::str::from_utf8(&hex).unwrap().trim_end()).unwrap()
     });
-    if matches!(fetch_case, FetchCase::FullWithTree) {
+    #[cfg(test)]
+    let have = None;
+    if fetch_case.verifies_initial_tree() {
         assert!(!transcript.join("have.txt").exists());
         assert!(
             !read(transcript, "fetch-request.pkt")
@@ -340,6 +402,13 @@ fn run(
     assert!(matches!(refused, Err(Error::Unavailable)));
     assert_eq!(attempts.get(), 1);
 
+    let (send_limit, pending_poll_limit) = match boundary {
+        #[cfg(not(test))]
+        H2Boundary::SendLimit => (0, 1024),
+        #[cfg(not(test))]
+        H2Boundary::PendingLimit => (LIMIT, 0),
+        _ => (LIMIT, 1024),
+    };
     let config = boundary.fetches().then(|| {
         let mut chain = std::fs::read(ca.join("server.pem")).unwrap();
         chain.extend_from_slice(&std::fs::read(ca.join("ca.pem")).unwrap());
@@ -349,6 +418,8 @@ fn run(
             .unwrap()
     });
     let drain_decision = Rc::new(Cell::new(None));
+    #[cfg(test)]
+    let stale_drain_seen = Rc::new(Cell::new(false));
     let peer_joined = Rc::new(Cell::new(false));
     let discarded = Rc::new(Cell::new(false));
     let mut stream = slot.connect(request, |approved| {
@@ -368,7 +439,7 @@ fn run(
                         Err(error) => panic!("bounded fixture peer did not retire: {error:?}"),
                     }
                 }
-                assert_eq!(received != 0, matches!(boundary, H2Boundary::PendingLimit));
+                assert_eq!(received != 0, pending_poll_limit == 0);
                 return 3;
             };
             serve(MemoryEnd { send: peer_send, receive: peer_receive, pending: VecDeque::new(), deadline },
@@ -376,7 +447,10 @@ fn run(
         });
         Ok(Circuit { approved, expected_begin, send: Some(send), receive, pending: VecDeque::new(),
             peer: Some(peer),
-            drain_decision: drain_decision.clone(), peer_joined: peer_joined.clone(),
+            drain_decision: drain_decision.clone(),
+            #[cfg(test)]
+            stale_drain_seen: stale_drain_seen.clone(),
+            peer_joined: peer_joined.clone(),
             connected: false, stream: 0 })
     }).unwrap();
     while stream.poll_open().unwrap().is_pending() {
@@ -384,6 +458,7 @@ fn run(
         thread::yield_now();
     }
     let authority = match boundary {
+        #[cfg(not(test))]
         H2Boundary::WrongPort => Destination::new(HOST, NonZeroU16::new(8443).unwrap()).unwrap(),
         H2Boundary::WrongDnsFamily => default
             .with_exit_address_family(ExitAddressFamily::Ipv6Allowed)
@@ -402,11 +477,11 @@ fn run(
             // Fixed trusted time for the retained disposable certificate.
             trusted_seconds: 1796644800,
             receive_limit: LIMIT,
-            send_limit: if matches!(boundary, H2Boundary::SendLimit) { 0 } else { LIMIT },
-            pending_poll_limit: if matches!(boundary, H2Boundary::PendingLimit) { 0 } else { 1024 },
+            send_limit,
+            pending_poll_limit,
         },
         || {
-            assert!(!matches!(boundary, H2Boundary::PendingLimit));
+            assert_ne!(pending_poll_limit, 0);
             thread::sleep(Duration::from_millis(1));
         },
         |channel| {
@@ -430,6 +505,7 @@ fn run(
     require_quarantine();
 
     assert_eq!(entered_http.get(), boundary.fetches());
+    #[cfg(not(test))]
     if matches!(decision, DrainDecision::Abandon) {
         drop(pending);
         require_quarantine();
@@ -439,8 +515,26 @@ fn run(
         return;
     }
 
-    drain_decision.set(Some(decision));
     let drain_deadline = Instant::now() + Duration::from_secs(2);
+    #[cfg(test)]
+    if matches!(decision, DrainDecision::Stale) {
+        let prior_isolation = Isolation(NonZeroU64::new(label - 1).unwrap());
+        drain_decision.set(Some((DrainDecision::Accept, prior_isolation)));
+        while !stale_drain_seen.get() {
+            assert!(pending.poll_complete().unwrap().is_pending());
+            assert!(Instant::now() < drain_deadline);
+            thread::yield_now();
+        }
+        assert!(!discarded.get());
+        require_quarantine();
+        drop(pending);
+        assert!(peer_joined.get());
+        assert!(discarded.get());
+        require_quarantine();
+        println!("stale owner acknowledgement kept initial metadata unavailable");
+        return;
+    }
+    drain_decision.set(Some((decision, isolation)));
     let completion_result = loop {
         match pending.poll_complete() {
             Ok(Poll::Pending) => {
@@ -457,6 +551,9 @@ fn run(
         require_quarantine();
         assert!(discarded.get());
         println!("owner-refused Git result discarded and slot quarantined");
+        if fetch_case.verifies_initial_tree() {
+            println!("initial metadata unavailable after owner drain failure");
+        }
         return;
     }
 
@@ -472,14 +569,17 @@ fn run(
             println!("different DNS exit family refused before TLS or HTTP bytes");
             return;
         }
+        #[cfg(not(test))]
         (H2Boundary::WrongPort, Err(TorH2Error::Authority)) => {
             println!("different HTTPS port refused before TLS or HTTP bytes");
             return;
         }
+        #[cfg(not(test))]
         (H2Boundary::SendLimit, Err(TorH2Error::Tls(TlsError::Io))) => {
             println!("TLS send budget exhausted before admitting any request bytes");
             return;
         }
+        #[cfg(not(test))]
         (H2Boundary::PendingLimit, Err(TorH2Error::Tls(TlsError::Io))) => {
             println!("pending-poll budget exhausted before entering HTTP");
             return;
@@ -496,11 +596,121 @@ fn run(
     assert_eq!(observed.as_bytes(), read(transcript, "refs.txt"));
     assert!(result.refs.refs.iter().any(|entry| entry.name.as_str().as_bytes() == head.trim_ascii_end() && entry.id == tip));
     verify_stock_objects(transcript, format, &result.objects);
-    if matches!(fetch_case, FetchCase::FullWithTree) {
+    if fetch_case.verifies_initial_tree() {
         verify_initial_tree(transcript, format, tip, &result.objects);
+    }
+    if let Some(observe) = observe {
+        observe(&result, tip);
     }
     println!("{format}: {} stock objects, {} byte-exact stock pack bytes; result and slot withheld until fixture owner drain",
         result.objects.len(), result.bytes);
+}
+
+#[cfg(test)]
+fn verify_initial_metadata(
+    transcript: &Path,
+    format: ObjectFormat,
+    tip: ObjectId,
+    result: &FetchResult,
+    wrong_tree: bool,
+    observe: impl FnOnce(&InitialFetchMetadata<'_>),
+) {
+    use mrml_git::RepositoryError;
+
+    let tree = read(transcript, "tip-tree.txt");
+    let tree = ObjectId::parse_for(format, std::str::from_utf8(tree.trim_ascii_end()).unwrap())
+        .unwrap();
+    assert_ne!(tip, tree);
+    let expected = if wrong_tree { tip } else { tree };
+    let plan = InitialFetchMetadata::prepare(&result.refs, &result.objects, expected);
+    if wrong_tree {
+        assert!(matches!(plan, Err(RepositoryError::InvalidReference)));
+        println!("drained stock fetch refused an independently mismatched tree");
+        return;
+    }
+
+    let plan = plan.unwrap();
+    assert_eq!(plan.object_format(), format);
+    assert_eq!(plan.head(), tip);
+    assert_eq!(plan.tree(), tree);
+    let head = read(transcript, "head.txt");
+    let head = std::str::from_utf8(head.trim_ascii_end()).unwrap();
+    assert_eq!(plan.head_record(), format!("ref: {head}\n").as_bytes());
+    // The stock fixture advertises exactly one branch, verified above from refs.txt.
+    assert_eq!(result.refs.refs.len(), 1);
+    assert_eq!(plan.packed_refs(), format!("{tip} {head}\n").as_bytes());
+    assert_eq!(
+        plan.config(),
+        b"[extensions]\n\tobjectformat = sha256\n[core]\n\trepositoryformatversion = 1\n\tbare = false\n",
+    );
+    let mut stock_objects: Vec<_> = result.objects.iter().collect();
+    stock_objects.sort_unstable_by_key(|object| object.id);
+    assert_eq!(plan.objects().len(), stock_objects.len());
+    assert!(plan.objects().iter().copied().zip(stock_objects).all(|(planned, stock)| {
+        std::ptr::eq(planned, stock)
+    }));
+    println!("owner-retired initial metadata matches stock HEAD, packed refs, tree and objects");
+    observe(&plan);
+}
+
+#[cfg(test)]
+fn readback_parent(transcript: &Path, tls: &Path) -> mrml_runtime::DirectoryCapability {
+    let work = transcript.parent().unwrap();
+    assert_eq!(tls.parent(), Some(work));
+    assert_eq!(transcript.file_name().unwrap(), "initial-transcript");
+    assert_eq!(tls.file_name().unwrap(), "tls");
+    assert!(work.file_name().unwrap().to_str().unwrap().starts_with("socket-free-git-"));
+    let parent = mrml_runtime::DirectoryCapability::open_root(work.to_str().unwrap()).unwrap();
+    let identity = parent.metadata().unwrap();
+    assert_eq!(Some(identity.uid), mrml_runtime::effective_user_id());
+    assert_eq!(identity.mode & 0o7777, 0o700);
+    parent
+}
+
+#[cfg(test)]
+fn verify_retained_readback(
+    parent: &mrml_runtime::DirectoryCapability,
+    plan: &InitialFetchMetadata<'_>,
+    result: &FetchResult,
+    boundary: H2Boundary,
+) {
+    use mrml_git::{InitialFetchReadbackError, RemoteRef, verify_initial_fetch_fixture};
+
+    if matches!(boundary, H2Boundary::Match) {
+        let mut other_refs = result.refs.clone();
+        other_refs.refs.push(RemoteRef {
+            name: "refs/heads/other".into(),
+            id: plan.head(),
+        });
+        let other = InitialFetchMetadata::prepare(&other_refs, &result.objects, plan.tree()).unwrap();
+        assert!(matches!(
+            verify_initial_fetch_fixture(parent, &other),
+            Err(InitialFetchReadbackError::InputMismatch)
+        ));
+        println!("a valid plan with an extra branch was refused before Git staging");
+    }
+
+    let evidence = match verify_initial_fetch_fixture(parent, plan) {
+        Ok(evidence) => evidence,
+        Err(InitialFetchReadbackError::WithdrawalUnconfirmed { .. }) => {
+            panic!("Git withdrawal unconfirmed; the private fixture parent is retained");
+        }
+        Err(_) => panic!("Git did not verify the fixture readback"),
+    };
+    assert_eq!(result.bytes, 507);
+    assert_eq!(evidence.head, plan.head());
+    assert_eq!(evidence.tree, plan.tree());
+    assert_eq!(usize::from(evidence.object_count), plan.objects().len());
+    assert_eq!(evidence.object_count, 6);
+    let policy = if matches!(boundary, H2Boundary::Match) {
+        "default"
+    } else {
+        "IPv6-only"
+    };
+    println!(
+        "{policy}: retained readback and withdrawal confirmed for HEAD {}, tree {}, 6 stock SHA-256 objects",
+        evidence.head, evidence.tree,
+    );
 }
 
 fn verify_initial_tree(
@@ -616,6 +826,7 @@ fn verify_stock_objects(transcript: &Path, format: ObjectFormat, objects: &[mrml
     }
 }
 
+#[cfg(not(test))]
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     match args.as_slice() {
@@ -658,4 +869,50 @@ fn main() {
         _ => panic!("expected transcript directory, fixture TLS directory and optional fixture mode"),
     }
     println!("Tor refused unavailable attempts without a second allocator or socket");
+}
+
+#[cfg(test)]
+pub(crate) fn run_joined_readback(transcript: &Path, ca: &Path, mode: &str) {
+    if mode == "--dns-family-initial-mismatch" {
+        run(
+            transcript, ca, ObjectFormat::Sha256, 16, DrainDecision::Accept,
+            FetchCase::FullWithTree, H2Boundary::WrongDnsFamily,
+        );
+        return;
+    }
+    assert_eq!(mode, "--dns-family-initial");
+    let parent = readback_parent(transcript, ca);
+    for (label, decision, fetch_case, boundary) in [
+        (17, DrainDecision::Accept, FetchCase::InitialMetadata, H2Boundary::Match),
+        (18, DrainDecision::Accept, FetchCase::InitialMetadata, H2Boundary::DnsFamilyMatch),
+        (19, DrainDecision::Stale, FetchCase::InitialMetadata, H2Boundary::Match),
+        (20, DrainDecision::Refuse, FetchCase::InitialMetadata, H2Boundary::Match),
+        (21, DrainDecision::Accept, FetchCase::InitialMetadataWithWrongTree, H2Boundary::Match),
+    ] {
+        let expects_readback = matches!(decision, DrainDecision::Accept)
+            && matches!(fetch_case, FetchCase::InitialMetadata);
+        let calls = Cell::new(0);
+        let observe = |result: &FetchResult, tip| {
+            verify_initial_metadata(
+                transcript,
+                ObjectFormat::Sha256,
+                tip,
+                result,
+                matches!(fetch_case, FetchCase::InitialMetadataWithWrongTree),
+                |plan| {
+                    assert!(expects_readback);
+                    calls.set(calls.get() + 1);
+                    verify_retained_readback(&parent, plan, result, boundary);
+                },
+            );
+        };
+        run_observing_plan(
+            transcript, ca, ObjectFormat::Sha256, label, decision, fetch_case, boundary,
+            Some(&observe),
+        );
+        assert_eq!(calls.get(), usize::from(expects_readback));
+        if !expects_readback {
+            println!("withheld or mismatched result never reached retained readback");
+        }
+    }
 }
