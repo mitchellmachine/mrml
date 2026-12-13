@@ -290,3 +290,105 @@ fn check_buffered_response_retirement(cancel: bool) {
     assert_eq!(request.claim(retry), Ok(false));
     assert_eq!(request.claim(retry), Err(ReadError::Denied));
 }
+
+#[cfg(test)]
+#[test]
+fn independent_buffered_releases_preserve_identity_and_result_in_reverse_order() {
+    use super::tests::CancelLink;
+    use core::{num::NonZeroU64, time::Duration};
+    use mrml_kernel::ObjectId;
+    use mrml_network_lease::{
+        StreamOperation,
+        guest::{self, Binding, Peer},
+    };
+    use mrml_runtime::Instant;
+
+    let started = Instant::now();
+    let queue = |number: u64, frame: &[u8]| {
+        let id = NonZeroU64::new(number).unwrap();
+        let binding = Binding {
+            circuit: id,
+            operation: StreamOperation {
+                provider_generation: id,
+                stream: id,
+                operation: id,
+                scratch: id,
+            },
+        };
+        let selected = Selection {
+            endpoint: ObjectId(1),
+            consumer: ObjectId(number + 1),
+            attempt: id,
+            circuit: binding.circuit,
+            operation: binding.operation,
+            started,
+            budget: Duration::from_secs(10),
+        };
+        let peer = Peer::from_task_token((8 << 32) + number).unwrap();
+        let lease = guest::acquire(
+            CancelLink {
+                binding,
+                exchanges: 0,
+            },
+            peer,
+            binding,
+            selected,
+        )
+        .unwrap();
+        let mut request = ReleaseRequest::new(selected);
+        assert_eq!(request.claim(selected), Ok(true));
+        assert!(response_body(frame).is_ok());
+        let mut buffered = Vector::new();
+        buffered.try_extend_from_slice(frame).unwrap();
+        (selected, binding, request, lease, buffered)
+    };
+
+    let first_frame = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nalpha";
+    let second_frame = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbeta";
+    let (first_selection, first_binding, mut first_request, mut first_lease, first_buffer) =
+        queue(1, first_frame);
+    let (second_selection, second_binding, mut second_request, mut second_lease, second_buffer) =
+        queue(2, second_frame);
+
+    {
+        let mut first = PendingRelease {
+            request: &mut first_request,
+            lease: &mut first_lease,
+            cancelled: &|| false,
+            received: Some(Ok(first_buffer)),
+            first: true,
+        };
+        let mut second = PendingRelease {
+            request: &mut second_request,
+            lease: &mut second_lease,
+            cancelled: &|| false,
+            received: Some(Ok(second_buffer)),
+            first: true,
+        };
+
+        assert!(second.poll_finish().is_pending());
+        let Poll::Ready(Ok(second_response)) = second.poll_finish() else {
+            panic!("the second exchange did not retire on its own acknowledgement");
+        };
+        assert_eq!(second_response.response(), second_frame);
+
+        // The second acknowledgement has no effect on the first exchange's drain.
+        assert!(first.poll_finish().is_pending());
+        let Poll::Ready(Ok(first_response)) = first.poll_finish() else {
+            panic!("the first exchange did not retire on its own acknowledgement");
+        };
+        assert_eq!(first_response.response(), first_frame);
+        assert_eq!(second_response.response(), second_frame);
+    }
+
+    assert_eq!(*first_lease.binding(), first_selection);
+    assert_eq!(*second_lease.binding(), second_selection);
+    assert_eq!(
+        first_lease.with_guest_stream(|stream| stream.binding()),
+        first_binding
+    );
+    assert_eq!(
+        second_lease.with_guest_stream(|stream| stream.binding()),
+        second_binding
+    );
+}
