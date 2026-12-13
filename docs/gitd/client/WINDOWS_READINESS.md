@@ -380,6 +380,28 @@ inconsistent metadata. Lock reasons are single-line printable ASCII.
 The command describes observed metadata and does not guarantee a future
 prune would be safe.
 
+For a script that needs the shared metadata path, run
+`mrml-git rev-parse --path-format=absolute --git-common-dir` from the primary
+or a registered linked checkout, including a directory inside either checkout.
+The command prints one absolute path followed by LF. In a linked checkout,
+`--absolute-git-dir` instead reports its private administrative directory.
+The common-directory query uses ordinary checkout discovery and refuses bare
+stores, path overrides, and unsupported registrations before printing a path.
+
+From the registered linked checkout, use both commands to record the shared
+metadata directory and inventory a literal ref selection:
+
+```text
+mrml-git rev-parse --path-format=absolute --git-common-dir
+mrml-git for-each-ref "--format=%(refname) %(objectname)" refs/heads/main
+```
+
+Run the second command from that same checkout so it uses the registered
+checkout's normal discovery. For an exact ref lookup, use the row whose
+first field equals the full refname. Preserve a successful empty result as
+an empty selection and handle a nonzero exit before consuming output. The
+two commands are separate observations of local metadata.
+
 ## Read-only checkpoint preparation
 
 The Rust `Repository::prepare_checkpoint` API builds prospective blob and

@@ -611,6 +611,7 @@ fn help() {
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
+        "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
         "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
@@ -3615,7 +3616,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             flag.as_str(),
             "--show-toplevel" | "--show-object-format" | "--show-object-format=storage"
                 | "--show-object-format=input" | "--show-object-format=output"
-        )) => {
+        )) || matches!(tail, [format, flag]
+            if format == "--path-format=absolute" && flag == "--git-common-dir") =>
+        {
             for key in [
                 "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES",
                 "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_OBJECT_DIRECTORY",
@@ -3627,9 +3630,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 }
             }
             let start = repository.unwrap_or(".");
-            if tail[0] == "--show-toplevel" {
-                let path = Repository::worktree_root_at(start)
-                    .map_err(|error| anyhow!("{}", error))?;
+            if tail[0] == "--show-toplevel" || tail.len() == 2 {
+                let path = if tail.len() == 2 {
+                    Repository::absolute_git_common_dir_at(start)
+                } else {
+                    Repository::worktree_root_at(start)
+                }.map_err(|error| anyhow!("{}", error))?;
                 #[cfg(windows)]
                 let path = path.replace("\\", "/");
                 println!("{}", path);

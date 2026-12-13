@@ -563,8 +563,16 @@ impl Repository {
     }
 
     fn discover_from_directory(
+        current: Text,
+        allow_linked_status: bool,
+    ) -> Result<Self, RepositoryError> {
+        Self::discover_from_directory_with_policy(current, allow_linked_status, false)
+    }
+
+    fn discover_from_directory_with_policy(
         mut current: Text,
         _allow_linked_status: bool,
+        stop_at_bare: bool,
     ) -> Result<Self, RepositoryError> {
         #[cfg(windows)]
         if _allow_linked_status {
@@ -600,6 +608,15 @@ impl Repository {
             fsck_remaining: core::cell::Cell::new(None),
                     });
                 }
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+            // Keep the explicit common-directory query inside the discovered
+            // repository when a bare store is nested inside another checkout.
+            if stop_at_bare
+                && path_is_file(&join_path(&current, "HEAD"))
+                && path_is_directory(&join_path(&current, "objects"))
+                && path_is_directory(&join_path(&current, "refs"))
+            {
                 return Err(RepositoryError::UnsupportedLayout);
             }
             let Some(parent) = parent_path(&current) else {
@@ -814,13 +831,26 @@ impl Repository {
 
     /// Reports the root of the selected ordinary checkout.
     pub fn worktree_root_at(start: &str) -> Result<Text, RepositoryError> {
+        Ok(Self::inspect_worktree_at(start, false)?.worktree)
+    }
+
+    /// Reports the shared metadata directory of an admitted ordinary checkout.
+    pub fn absolute_git_common_dir_at(start: &str) -> Result<Text, RepositoryError> {
+        let repo = Self::inspect_worktree_at(start, true)?;
+        if repo.git_dir.chars().any(char::is_control) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(repo.git_dir)
+    }
+
+    fn inspect_worktree_at(start: &str, stop_at_bare: bool) -> Result<Self, RepositoryError> {
         let directory = canonical_path(start)?;
         #[cfg(windows)]
         require_local_worktree_path(&directory)?;
         if !path_is_directory(&directory) {
             return Err(RepositoryError::NotRepository);
         }
-        let repo = Self::discover_from_directory(directory.clone(), true)?;
+        let repo = Self::discover_from_directory_with_policy(directory.clone(), true, stop_at_bare)?;
         let relative = directory.strip_prefix(repo.worktree.as_str())
             .ok_or(RepositoryError::UnsupportedLayout)?;
         if relative.split(['/', '\\']).any(|part| {
@@ -829,7 +859,7 @@ impl Repository {
             return Err(RepositoryError::UnsupportedLayout);
         }
         repo.check_worktree_inspection_config()?;
-        Ok(repo.worktree)
+        Ok(repo)
     }
 
     /// Reports the supported single object format of a discovered worktree.

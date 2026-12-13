@@ -54,7 +54,7 @@ fn staged_numstat_nul_fixture(stock: &Path, native: &Path, root: &Path, format: 
     fs::create_dir(primary.join("pick")).unwrap();
     fs::create_dir(primary.join("pick sibling")).unwrap();
     for (name, bytes) in [
-        ("pick/café change.txt", &b"old\ncommon\n"[..]),
+        ("pick/caf├⌐ change.txt", &b"old\ncommon\n"[..]),
         ("pick/old text.txt", &b"gone\n"[..]),
         ("pick/drop.bin", &b"old\0binary"[..]),
         ("pick/touch.bin", &b"before\0binary"[..]),
@@ -75,7 +75,7 @@ fn staged_numstat_nul_fixture(stock: &Path, native: &Path, root: &Path, format: 
     git(&primary, &["add", "--", "primary.txt"]);
 
     let nested = linked.join("pick");
-    fs::write(nested.join("café change.txt"), b"new\ncommon\n").unwrap();
+    fs::write(nested.join("caf├⌐ change.txt"), b"new\ncommon\n").unwrap();
     fs::write(nested.join("--new +.bin"), b"new\0binary").unwrap();
     fs::write(nested.join("new text.txt"), b"added\n").unwrap();
     fs::remove_file(nested.join("old text.txt")).unwrap();
@@ -112,10 +112,10 @@ fn staged_numstat_nul_fixture(stock: &Path, native: &Path, root: &Path, format: 
         comparisons += 1;
     };
     compare(&nested, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--",
-        "café change.txt", "--new +.bin", "new text.txt", "café change.txt"],
-        "-\t-\tpick/--new +.bin\x001\t1\tpick/café change.txt\x001\t0\tpick/new text.txt\0".as_bytes(), 0);
+        "caf├⌐ change.txt", "--new +.bin", "new text.txt", "caf├⌐ change.txt"],
+        "-\t-\tpick/--new +.bin\x001\t1\tpick/caf├⌐ change.txt\x001\t0\tpick/new text.txt\0".as_bytes(), 0);
     compare(&nested, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--", ".", "."],
-        "-\t-\tpick/--new +.bin\x001\t1\tpick/café change.txt\0-\t-\tpick/drop.bin\x001\t0\tpick/new text.txt\x000\t1\tpick/old text.txt\0-\t-\tpick/touch.bin\0".as_bytes(), 0);
+        "-\t-\tpick/--new +.bin\x001\t1\tpick/caf├⌐ change.txt\0-\t-\tpick/drop.bin\x001\t0\tpick/new text.txt\x000\t1\tpick/old text.txt\0-\t-\tpick/touch.bin\0".as_bytes(), 0);
     compare(&linked, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "pick sibling", "primary.txt"],
         b"1\t0\tpick sibling/neighbor.txt\0", 0);
     compare(&primary, &["diff", "--staged", "--numstat", "-z", "--no-renames", "--", "pick/", "primary.txt"],
@@ -182,7 +182,7 @@ fn staged_summary_fixture(
     fs::create_dir(primary.join("pick")).unwrap();
     fs::create_dir(primary.join("pick sibling")).unwrap();
     for (name, bytes) in [
-        ("pick/café change.txt", &b"old\ncommon\n"[..]),
+        ("pick/caf├⌐ change.txt", &b"old\ncommon\n"[..]),
         ("pick/old text.txt", &b"gone\n"[..]),
         ("pick/drop.bin", &b"old\0binary"[..]),
         ("pick sibling/neighbor.txt", &b"neighbor\n"[..]),
@@ -232,14 +232,14 @@ fn staged_summary_fixture(
             fs::write(linked.join(literal_quote), b"new quoted name\n").unwrap();
         }
     }
-    fs::write(nested.join("café change.txt"), b"new\ncommon\n").unwrap();
+    fs::write(nested.join("caf├⌐ change.txt"), b"new\ncommon\n").unwrap();
     fs::write(nested.join("--new +.bin"), b"new\0binary").unwrap();
     fs::write(nested.join("new text.txt"), b"added\n").unwrap();
     fs::remove_file(nested.join("old text.txt")).unwrap();
     fs::remove_file(nested.join("drop.bin")).unwrap();
     fs::write(linked.join("pick sibling/neighbor.txt"), b"neighbor\nlinked only\n").unwrap();
     git(&linked, &["add", "-A", "--", "pick", "pick sibling"]);
-    git(&linked, &["update-index", "--chmod=+x", "--", "pick/café change.txt"]);
+    git(&linked, &["update-index", "--chmod=+x", "--", "pick/caf├⌐ change.txt"]);
     git(&linked, &["update-index", "--chmod=-x", "--", "mode.txt"]);
     if stat_summary {
         git(&linked, &["update-index", "--chmod=+x", "--", "mode.bin"]);
@@ -327,7 +327,7 @@ fn staged_summary_fixture(
             compare(&linked, &args, None, 0);
         }
 
-        let escaped = ["mode.txt", "pick/café change.txt", wide, combining, composed];
+        let escaped = ["mode.txt", "pick/caf├⌐ change.txt", wide, combining, composed];
         let mut with_limits = prefix.to_vec();
         with_limits.extend(["--stat-width=120", "--stat-name-width=48", "--"]);
         with_limits.extend(escaped);
@@ -407,7 +407,7 @@ fn staged_summary_fixture(
             " create mode 100644 pick/new text.txt\n",
             " delete mode 100644 pick/old text.txt\n",
         );
-        let counts = "-\t-\tpick/--new +.bin\x001\t1\tpick/café change.txt\0-\t-\tpick/drop.bin\x001\t0\tpick/new text.txt\x000\t1\tpick/old text.txt\0";
+        let counts = "-\t-\tpick/--new +.bin\x001\t1\tpick/caf├⌐ change.txt\0-\t-\tpick/drop.bin\x001\t0\tpick/new text.txt\x000\t1\tpick/old text.txt\0";
         let mode = String::from_utf8(git(&linked, &["rev-parse", "HEAD:mode.txt"])).unwrap();
         let mode = mode.trim();
         let raw = format!(":100755 100644 {mode} {mode} M\0mode.txt\0");
@@ -460,8 +460,8 @@ fn staged_summary_fixture(
             Some("exceeds the native status limit"));
         compare(&linked, &["diff", "--cached", "--summary", "--no-renames", "--", "pick/z oversized.bin"],
             b" create mode 100644 pick/z oversized.bin\n", 0);
-        compare(&nested, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "café change.txt"],
-            "1\t1\tpick/café change.txt\0".as_bytes(), 0);
+        compare(&nested, &["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "caf├⌐ change.txt"],
+            "1\t1\tpick/caf├⌐ change.txt\0".as_bytes(), 0);
         fs::write(admin.join("index"), &before[6]).unwrap();
         fs::remove_file(oversized).unwrap();
         assert_eq!(snapshot(), before);
@@ -477,7 +477,7 @@ fn staged_summary_fixture(
     );
     compare(&linked, &["diff", "--cached", "--summary", "--no-renames",
         "--", "pick/", "pick/old text.txt", "pick/"], expected.as_bytes(), 0);
-    compare(&nested, &["diff", "--summary", "--staged", "--no-renames", "--", "café change.txt"],
+    compare(&nested, &["diff", "--summary", "--staged", "--no-renames", "--", "caf├⌐ change.txt"],
         b" mode change 100644 => 100755 \"pick/caf\\303\\251 change.txt\"\n", 0);
     compare(&linked, &["diff", "--cached", "--summary", "--no-renames", "--", "mode.txt"],
         b" mode change 100755 => 100644 mode.txt\n", 0);
@@ -769,23 +769,23 @@ fn staged_raw_unborn_fixture(stock: &Path, native: &Path, scope: &Path, format: 
     assert!(!index.exists() && !loose.exists() && !packed.exists());
     compare(&root, &[], b"");
     fs::write(root.join("readme.txt"), b"first change\n").unwrap();
-    fs::write(nested.join("café.bin"), b"\x00data").unwrap();
-    git(&["add", "--", "readme.txt", "review/café.bin"]);
+    fs::write(nested.join("caf├⌐.bin"), b"\x00data").unwrap();
+    git(&["add", "--", "readme.txt", "review/caf├⌐.bin"]);
     git(&["update-index", "--chmod=+x", "--", "readme.txt"]);
     let oid = |name| String::from_utf8(git(&["rev-parse", name])).unwrap().trim().to_owned();
     let first = oid(":readme.txt");
-    let second = oid(":review/café.bin");
+    let second = oid(":review/caf├⌐.bin");
     let zero = "0".repeat(if format == "sha1" { 40 } else { 64 });
     let text = format!(
         ":000000 100755 {zero} {first} A\treadme.txt\n\
          :000000 100644 {zero} {second} A\t\"review/caf\\303\\251.bin\"\n");
     let nul = format!(
         ":000000 100755 {zero} {first} A\0readme.txt\0\
-         :000000 100644 {zero} {second} A\0review/café.bin\0");
+         :000000 100644 {zero} {second} A\0review/caf├⌐.bin\0");
     compare(&root, &[], text.as_bytes());
     compare(&root, &["-z"], nul.as_bytes());
-    compare(&nested, &["-z", "--", "café.bin"],
-        format!(":000000 100644 {zero} {second} A\0review/café.bin\0").as_bytes());
+    compare(&nested, &["-z", "--", "caf├⌐.bin"],
+        format!(":000000 100644 {zero} {second} A\0review/caf├⌐.bin\0").as_bytes());
     compare(&nested, &["-z", "--", "caf"], b"");
 
     // An unrelated packed tag does not create the current branch.
@@ -807,7 +807,7 @@ fn staged_raw_unborn_fixture(stock: &Path, native: &Path, scope: &Path, format: 
     for at in 0..127 {
         expected.push_str(&format!(":000000 100644 {zero} {first} A\0review/batch/{at:04}.txt\0"));
     }
-    expected.push_str(&format!(":000000 100644 {zero} {second} A\0review/café.bin\0"));
+    expected.push_str(&format!(":000000 100644 {zero} {second} A\0review/caf├⌐.bin\0"));
     compare(&root, &["-z"], expected.as_bytes());
 
     // There are no possible renames among 129 additions, but the raw scan
@@ -890,7 +890,7 @@ fn staged_raw_fixture(
         git(&primary, &["config", "--local", "--no-includes", key, value]);
     }
     for (path, contents) in [
-        ("review/café old.txt", "rename content\n"), ("review/delete.txt", "old content\n"),
+        ("review/caf├⌐ old.txt", "rename content\n"), ("review/delete.txt", "old content\n"),
         ("review/modify.txt", "before\n"), ("review/mode.txt", "same\n"),
     ] {
         let path = primary.join(path);
@@ -910,7 +910,7 @@ fn staged_raw_fixture(
     let deleted = oid(&primary, "HEAD:review/delete.txt");
     let before_edit = oid(&primary, "HEAD:review/modify.txt");
     let mode = oid(&primary, "HEAD:review/mode.txt");
-    let renamed = oid(&primary, "HEAD:review/café old.txt");
+    let renamed = oid(&primary, "HEAD:review/caf├⌐ old.txt");
     let mut comparisons = 0;
     let mut refusals = 0;
 
@@ -919,12 +919,12 @@ fn staged_raw_fixture(
         (&linked, admin.join("index"), "linked staged\n"),
     ] {
         let dir = cwd.join("review");
-        fs::rename(dir.join("café old.txt"), dir.join("déplacé new.txt")).unwrap();
+        fs::rename(dir.join("caf├⌐ old.txt"), dir.join("d├⌐plac├⌐ new.txt")).unwrap();
         fs::remove_file(dir.join("delete.txt")).unwrap();
         fs::write(dir.join("add.txt"), content).unwrap();
         fs::write(dir.join("modify.txt"), content).unwrap();
         git(cwd, &["add", "-A"]);
-        git(cwd, &["update-index", "--chmod=+x", "--", "review/mode.txt", "review/déplacé new.txt"]);
+        git(cwd, &["update-index", "--chmod=+x", "--", "review/mode.txt", "review/d├⌐plac├⌐ new.txt"]);
         fs::write(dir.join("modify.txt"), "unstaged change\n").unwrap();
         let added = oid(cwd, ":review/add.txt");
         let edited = oid(cwd, ":review/modify.txt");
@@ -957,15 +957,15 @@ fn staged_raw_fixture(
             let nul = format!(
                 ":000000 100644 {zero} {added} A\0review/add.txt\0\
                  :100644 000000 {deleted} {zero} D\0review/delete.txt\0\
-                 :100644 100755 {renamed} {renamed} R100\0review/café old.txt\0review/déplacé new.txt\0\
+                 :100644 100755 {renamed} {renamed} R100\0review/caf├⌐ old.txt\0review/d├⌐plac├⌐ new.txt\0\
                  :100644 100755 {mode} {mode} M\0review/mode.txt\0\
                  :100644 100644 {before_edit} {edited} M\0review/modify.txt\0");
             compare(&dir, &["diff", "--raw", "--staged", "--no-abbrev", "--find-renames=100%", "-z", "--", "."], nul.as_bytes());
-            let deletion = format!(":100644 000000 {renamed} {zero} D\0review/café old.txt\0");
-            let creation = format!(":000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0");
-            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z", "--", "café old.txt"], deletion.as_bytes());
-            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z", "--", "déplacé new.txt"], creation.as_bytes());
-            compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "review/café old.txt", "review/déplacé new.txt"],
+            let deletion = format!(":100644 000000 {renamed} {zero} D\0review/caf├⌐ old.txt\0");
+            let creation = format!(":000000 100755 {zero} {renamed} A\0review/d├⌐plac├⌐ new.txt\0");
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z", "--", "caf├⌐ old.txt"], deletion.as_bytes());
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z", "--", "d├⌐plac├⌐ new.txt"], creation.as_bytes());
+            compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "review/caf├⌐ old.txt", "review/d├⌐plac├⌐ new.txt"],
                 format!("{deletion}{creation}").as_bytes());
             if integrated {
                 assert_eq!(protected.map(|path| fs::read(path).unwrap()), snapshots);
@@ -986,17 +986,17 @@ fn staged_raw_fixture(
             compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames"], text.as_bytes());
             let nul = format!(
                 ":000000 100644 {zero} {added} A\0review/add.txt\0\
-                 :100644 000000 {renamed} {zero} D\0review/café old.txt\0\
+                 :100644 000000 {renamed} {zero} D\0review/caf├⌐ old.txt\0\
                  :100644 000000 {deleted} {zero} D\0review/delete.txt\0\
-                 :000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0\
+                 :000000 100755 {zero} {renamed} A\0review/d├⌐plac├⌐ new.txt\0\
                  :100644 100755 {mode} {mode} M\0review/mode.txt\0\
                  :100644 100644 {before_edit} {edited} M\0review/modify.txt\0");
             compare(&dir, &["diff", "--raw", "--staged", "--no-abbrev", "--no-renames", "-z", "--", "."], nul.as_bytes());
-            let deletion = format!(":100644 000000 {renamed} {zero} D\0review/café old.txt\0");
-            let creation = format!(":000000 100755 {zero} {renamed} A\0review/déplacé new.txt\0");
-            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "café old.txt"], deletion.as_bytes());
-            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "déplacé new.txt"], creation.as_bytes());
-            compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "review/café old.txt", "review/déplacé new.txt"],
+            let deletion = format!(":100644 000000 {renamed} {zero} D\0review/caf├⌐ old.txt\0");
+            let creation = format!(":000000 100755 {zero} {renamed} A\0review/d├⌐plac├⌐ new.txt\0");
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "caf├⌐ old.txt"], deletion.as_bytes());
+            compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "d├⌐plac├⌐ new.txt"], creation.as_bytes());
+            compare(cwd, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--", "review/caf├⌐ old.txt", "review/d├⌐plac├⌐ new.txt"],
                 format!("{deletion}{creation}").as_bytes());
             compare(&dir, &["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--", "modify.txt"],
                 format!(":100644 100644 {before_edit} {edited} M\treview/modify.txt\n").as_bytes());
@@ -1032,7 +1032,7 @@ fn staged_raw_fixture(
         fs::write(&index, prior).unwrap();
         if exact {
             let second_destination = dir.join("competing.txt");
-            fs::copy(dir.join("déplacé new.txt"), &second_destination).unwrap();
+            fs::copy(dir.join("d├⌐plac├⌐ new.txt"), &second_destination).unwrap();
             git(cwd, &["add", "--", "review/competing.txt"]);
             let ambiguous_index = fs::read(&index).unwrap();
             let args = ["diff", "--cached", "--raw", "--no-abbrev", "--find-renames=100%", "-z"];
@@ -1639,6 +1639,8 @@ fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     ref_inventory_record::assert_matches(advertised, &packed_transcript);
     git(&["commit", "--allow-empty", "-qm", "Loose update over packed main"]);
     git(&["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    let common_args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    assert_eq!(compare(&linked, &common_args), checked(invoke(stock, &repo, &common_args)));
     let linked_transcript = compare(&linked, &caller);
     let main = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
     let mut linked_advertised = advertised;
@@ -1661,11 +1663,84 @@ fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     fs::write(repo.join(".git/refs/heads/dangling"), format!("{}\n", "1".repeat(first.trim_end().len()))).unwrap();
     refuse(&caller);
 
-    println!("{format}: 10 ref inventory and show-ref byte comparisons; 6 empty-output refusals; metadata unchanged");
+    println!("{format}: 11 ref inventory, recovery and show-ref byte comparisons; 6 empty-output refusals; metadata unchanged");
+}
+
+fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("main checkout");
+    let linked = scope.join("linked checkout");
+    let bare = scope.join("bare");
+    let outside = scope.join("outside");
+    for dir in [&primary, &bare, &outside] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let object_format = format!("--object-format={format}");
+    let git = |cwd: &Path, args: &[&str]| {
+        checked(command(stock, cwd, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    git(&primary, &["init", "-q", "-b", "main", &object_format]);
+    git(&primary, &["commit", "--allow-empty", "-qm", "Fixture"]);
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    git(&bare, &["init", "--bare", "-q", &object_format]);
+    let bare_nested = bare.join("nested");
+    fs::create_dir(&bare_nested).unwrap();
+    // Keep an unsupported fixture from discovering a checkout above the test root.
+    fs::write(outside.join(".git"), b"unsupported fixture layout\n").unwrap();
+    let nested = [&primary, &linked].map(|checkout| {
+        let directory = checkout.join("nested");
+        fs::create_dir(&directory).unwrap();
+        directory
+    });
+    let admin_bytes = git(&linked, &["rev-parse", "--absolute-git-dir"]);
+    let admin = Path::new(std::str::from_utf8(&admin_bytes).unwrap().trim_end());
+    let protected = [
+        primary.join(".git/config"), primary.join(".git/HEAD"),
+        admin.join("HEAD"), admin.join("index"), admin.join("commondir"), linked.join(".git"), bare.join("HEAD"), bare.join("config"), outside.join(".git"),
+    ];
+    let snapshot = || protected.each_ref().map(|path| fs::read(path).unwrap());
+    let before = snapshot();
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let primary_common = git(&primary, &args);
+    assert_ne!(primary_common, admin_bytes);
+    for cwd in [&primary, &linked, &nested[0], &nested[1]] {
+        let expected = git(cwd, &args);
+        assert_eq!(expected, primary_common);
+        assert_eq!(checked(command(native, cwd, &scope, &args).output().unwrap()), expected);
+    }
+    for (cwd, args) in [
+        (&bare, args.as_slice()),
+        (&bare_nested, args.as_slice()),
+        (&outside, args.as_slice()),
+        (&linked, &["rev-parse", "--git-common-dir"][..]),
+        (&linked, &["rev-parse", "--path-format=relative", "--git-common-dir"][..]),
+    ] {
+        let result = command(native, cwd, &scope, args).output().unwrap();
+        assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+    }
+    let overridden = command(native, &linked, &scope, &args)
+        .env("GIT_COMMON_DIR", primary.join(".git")).output().unwrap();
+    assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
+    assert_eq!(snapshot(), before);
+    println!("{format}: 4 absolute common-directory byte comparisons; 6 refusals; metadata unchanged");
 }
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--git-common-dir" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            git_common_dir_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--status-unmerged" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
