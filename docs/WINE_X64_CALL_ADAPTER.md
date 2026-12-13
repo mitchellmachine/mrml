@@ -61,6 +61,26 @@ The replay uses the exact first-party PE as data, checks the original
 25 console bytes and count at RSP + `0x3c`, and validates exit
 `0x00000025` and the full-width control `0x01020325`.
 
+## Synthetic WriteConsoleW
+
+The explicit screen-buffer fixture models a synchronous `WriteConsoleW`
+call using the same instance-scoped stdout grant. It takes little-endian
+UTF-16, counts code units in the low 32 bits of R8, requires a null fifth
+argument and a checked writable DWORD count slot, and returns TRUE in RAX
+on success. It appends UTF-8 to the bounded collector and reports the
+original UTF-16 count, including both units of each surrogate pair. An
+invalid surrogate, invalid or overlapping buffer, foreign handle, or
+insufficient UTF-8 budget refuses the entire write and preserves the
+count slot. A zero-length write produces no stdout event.
+
+The scope covers value-only text in a synthetic screen buffer. Redirected
+output, `WriteConsoleA`, cursor behavior, native rendering, and last-error
+semantics remain unsupported. The original PE profile still admits its
+original three imports. The explicit fixture entry is exercised by
+`--console-text` in the [data-only replay](WINE_X64_OFFLINE_REPLAY.md).
+[Microsoft WriteConsole](https://learn.microsoft.com/en-us/windows/console/writeconsole) ·
+[Microsoft UTF-16 surrogate guidance](https://learn.microsoft.com/en-us/windows/win32/intl/surrogates-and-supplementary-characters)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.

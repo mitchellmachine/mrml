@@ -56,7 +56,15 @@ The collector returns `Rejected` and exposes neither stdout nor a status.
 ~~~text
 rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_windows_compat=ARTIFACTS/libmrml_windows_compat.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib --extern mrml_windows_compat_result=ARTIFACTS/libmrml_windows_compat_result.rlib --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_crypto=ARTIFACTS/libmrml_crypto__core.rlib packages/doors/core/fixtures/replay_x64_calls.rs -o REPLAY
 REPLAY console.exe
+REPLAY console.exe --console-text
 ~~~
+
+The optional console-text replay still uses the exact original PE for
+its three admitted imports and checked launch description. A separate
+read-only window supplies synthetic little-endian UTF-16 for an explicit
+`WriteConsoleW` fixture call. The existing collector records seven UTF-8
+bytes, the call reports four UTF-16 code units, and the replay retains
+exit status `0x01020325`. The PE's bytes remain data-only.
 
 The synthetic check exercises the documented ABI subset. Runtime admission
 would need a real guest from the generic `ApplicationMicrovmFactory` for
