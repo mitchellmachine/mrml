@@ -1872,8 +1872,9 @@ mod bridge {
         use mrml_kernel::arch::x86_64::UserContext;
         use mrml_kernel::{
             Capability, Endpoint, FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection,
-            LauncherReceiptRoute, NetworkPacketDispatcher, ObjectId, PhysAddr, Priority,
-            ReceivedMessage, Rights, TASK_INBOX_MESSAGES, TaskId, TaskRuntime, TaskRuntimeError,
+            FixedPeerError, LauncherReceiptRoute, NetworkPacketDispatcher, ObjectId, PhysAddr,
+            Priority, ReceivedMessage, Rights, TASK_INBOX_MESSAGES, TaskId, TaskRuntime,
+            TaskRuntimeError,
         };
 
         type Runtime = TaskRuntime<3, 5>;
@@ -2016,15 +2017,15 @@ mod bridge {
             }
         }
 
-        struct PacketAdapter<'a> {
+        struct PacketAdapter<'a, 'binding> {
             runtime: &'a RefCell<Runtime>,
-            dispatcher: &'a RefCell<NetworkPacketDispatcher<'a>>,
+            dispatcher: &'a RefCell<NetworkPacketDispatcher<'binding>>,
             scope: InstalledRoutes,
             consumed: &'a RefCell<Option<ReceivedMessage>>,
             binding: Binding,
         }
 
-        impl InstalledPacketIo for PacketAdapter<'_> {
+        impl InstalledPacketIo for PacketAdapter<'_, '_> {
             fn authorizes(&self, network: Peer, peer: Peer) -> bool {
                 self.dispatcher.borrow().authorizes_network(
                     &self.runtime.borrow(),
@@ -2158,6 +2159,7 @@ mod bridge {
                 )
                 .unwrap();
 
+            let packet_route = pair.route_id();
             let scope = InstalledRoutes {
                 guest: Peer::from_task_token(network.token()).unwrap(),
                 launcher: Peer::from_task_token(launcher.token()).unwrap(),
@@ -2496,7 +2498,25 @@ mod bridge {
                 updater = replacement;
                 runtime.borrow_mut().start();
                 assert_eq!(runtime.borrow().current(), Some(launcher));
+            } else {
+                drop(active);
             }
+
+            // Launcher recovers the original route only after Network has
+            // returned its adapter and the receiver has retired the packet.
+            drop(dispatcher);
+            let mut packet_slot = Some(pair);
+            let [_, _] = runtime
+                .borrow()
+                .withdraw_fixed_peer(&mut packet_slot, packet_route)
+                .unwrap();
+            assert!(packet_slot.is_none());
+            assert!(matches!(
+                runtime
+                    .borrow()
+                    .withdraw_fixed_peer(&mut packet_slot, packet_route),
+                Err(FixedPeerError::StaleDelivery)
+            ));
         }
     }
 }
