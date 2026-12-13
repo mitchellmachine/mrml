@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 3b38db6bc94b648f7bfc62dd70c222739b9e2337 (committed 2026-12-13T19:54:01-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 9d11fa470ef0ad3edfe00c1030f4538b0cfae71f (committed 2026-12-13T20:03:32-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 231 | 217610 | 7915477 | 7915481 | 1583096–3957739 | 79.155–197.887 | Uncalibrated |
-| High | 627 | 492791 | 18664735 | 18664830 | 3732947–9332368 | 186.647–466.618 | Uncalibrated |
+| High | 628 | 492915 | 18668648 | 18668743 | 3733730–9334324 | 186.686–466.716 | Uncalibrated |
 | Medium | 211 | 107872 | 3843257 | 3843732 | 768652–1921629 | 38.433–96.081 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 166 | 50004 | 2033650 | 2033919 | 406730–1016825 | 20.336–50.841 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1241 | 869576 | 32498882 | 32499792 | 6499777–16249441 | 324.989–812.472 | Uncalibrated |
+| **Total** | 1242 | 869700 | 32502795 | 32503705 | 6500559–16251398 | 325.028–812.570 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -46,7 +46,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Signing and release authority | 94 | 53857 | 392132–980329 | 19.607–49.016 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164640 | 1374421–3436051 | 68.721–171.803 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 39934 | 282958–707394 | 14.148–35.370 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 177 | 109404 | 815173–2037933 | 40.759–101.897 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Network and repository inputs | 178 | 109528 | 815956–2039889 | 40.798–101.994 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 112 | 45399 | 316225–790563 | 15.811–39.528 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38025 | 288272–720678 | 14.414–36.034 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 157 | 95389 | 655901–1639751 | 32.795–81.988 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
@@ -180,6 +180,7 @@ None.
 - <code>packages/services/gitd/src/mirror_ingest.rs</code>
 - <code>packages/services/gitd/src/mirror_intake_limits.rs</code>
 - <code>packages/services/gitd/src/mirror_inventory_tests.rs</code>
+- <code>packages/services/gitd/src/mirror_observation.rs</code>
 - <code>packages/services/gitd/src/mirror_read.rs</code>
 - <code>packages/services/gitd/src/mirror_recovery_tests.rs</code>
 - <code>packages/services/gitd/src/mirror_smart_tests.rs</code>
