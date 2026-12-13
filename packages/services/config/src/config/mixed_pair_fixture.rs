@@ -58,7 +58,16 @@ fn graphics_fixture_records(
     provider: &VerifiedExecutable<'_>,
     service_max: RuntimeIsolationPlacement,
 ) -> GraphicsFixtureRecords {
-    let roles = [(APP, app.artifact()), (SERVICE, provider.artifact())];
+    fixture_pair_records(gen_id, [(APP, app), (SERVICE, provider)], service_max)
+}
+
+fn fixture_pair_records(
+    gen_id: u64,
+    images: [(&str, &VerifiedExecutable<'_>); 2],
+    service_max: RuntimeIsolationPlacement,
+) -> GraphicsFixtureRecords {
+    let [client, service] = images.map(|(id, _)| id);
+    let roles = images.map(|(id, image)| (id, image.artifact()));
     let records = roles.map(|(package_id, a)| SystemGenerationDigestRecord {
         package_id,
         version: a.version(),
@@ -70,9 +79,9 @@ fn graphics_fixture_records(
     let mut catalog = [0; 384];
     let len = encode_interface_catalog(
         gen_id,
-        &[ComponentInterfaceRequirement::exact(APP, RENDER, 1, FINGERPRINT).unwrap()],
+        &[ComponentInterfaceRequirement::exact(client, RENDER, 1, FINGERPRINT).unwrap()],
         &[ComponentInterfaceProvider::exact(
-            SERVICE,
+            service,
             RENDER,
             1,
             FINGERPRINT,
@@ -85,7 +94,7 @@ fn graphics_fixture_records(
     let catalog = &catalog[..len];
     let vm = RuntimeIsolationPlacement::Microvm;
     let runtime = roles.map(|(package_id, a)| {
-        let placement = if package_id == SERVICE {
+        let placement = if package_id == service {
             service_max
         } else {
             vm

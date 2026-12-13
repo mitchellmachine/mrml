@@ -99,7 +99,7 @@ impl<'a> ReservedServiceGuest<'a> {
 
     /// Close the entire native workload charge before registering its image.
     /// The staged image keeps the result inside the installed owner's loan.
-#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    #[cfg(test)]
     pub fn into_stopped_image(mut self) -> Result<StoppedServiceImage<'a>, MicrovmGuestRamError> {
         self.claim_image_pages()?;
         Ok(StoppedServiceImage {
@@ -175,6 +175,56 @@ impl<C> RecoveredStoppedWorkloads<C> {
 pub struct ServiceGuestPair<'a> {
     guests: [ReservedServiceGuest<'a>; 2],
     selection: InstalledPairSelection,
+    #[cfg(test)]
+    fixture_charges: FixtureGuestChargeOwner<'a>,
+    #[cfg(test)]
+    fixture_network_member: Option<usize>,
+}
+
+/// A borrow of this transaction's original withdrawal records. Equal object
+/// numbers from another RAM ledger or invocation do not identify this owner.
+#[cfg(test)]
+pub(crate) struct FixtureGuestChargeOwner<'a> {
+    records: &'a [Option<(MemoryObjectId, Capability)>; 2],
+    is_live: &'a dyn Fn(MemoryObjectId) -> bool,
+}
+
+#[cfg(test)]
+impl FixtureGuestChargeOwner<'_> {
+    pub(crate) fn retains(&self, object: MemoryObjectId) -> bool {
+        self.records.iter().flatten().any(|(id, _)| *id == object)
+            && (self.is_live)(object)
+    }
+}
+
+#[cfg(test)]
+impl ServiceGuestPair<'_> {
+    pub(crate) fn fixture_charge_owner(&self) -> &FixtureGuestChargeOwner<'_> {
+        &self.fixture_charges
+    }
+
+    /// Lend the original reservation in place. Refusal and return leave its
+    /// withdrawal with Config. The reference cannot escape this transaction.
+    pub(crate) fn retain_fixture_network_charge(
+        &self,
+        expected_owner: &FixtureGuestChargeOwner<'_>,
+        activation: &mrml_package_format::ActivatedSystemRelease,
+        domain: ObjectId,
+        image: &[u8; 64],
+        charge: MemoryObjectId,
+    ) -> Option<&ReservedServiceGuest<'_>> {
+        if !core::ptr::eq(self.fixture_charges.records, expected_owner.records)
+            || activation != &self.selection.activation
+        {
+            return None;
+        }
+        let index = self.fixture_network_member?;
+        let guest = &self.guests[index];
+        (self.selection.images[index] == (domain, *image)
+            && guest.ram() == charge
+            && self.fixture_charges.retains(charge))
+        .then_some(guest)
+    }
 }
 
 // Captured from the activation owner and the two verified images. Identities
@@ -480,13 +530,16 @@ impl<
 
 // Transfer the same cleanup records used by GuestCharges, only after both
 // image, RAM and CPU identities have been obtained from the issuing ledgers.
-#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+#[cfg(test)]
+pub(super) type WorkloadRegistrationId = (MemoryObjectId, MemoryObjectId, VcpuReservationId);
+
+#[cfg(test)]
 pub(super) struct WorkloadWithdrawal {
     objects: [Option<(MemoryObjectId, Capability)>; 2],
     slots: [Option<VcpuReservationId>; 2],
 }
 
-#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+#[cfg(test)]
 impl WorkloadWithdrawal {
     pub(super) fn reserve<'image, const P: usize, const O: usize, const M: usize, const C: usize,
         const B: usize, const V: usize, const CPU: usize>(
@@ -506,7 +559,7 @@ impl WorkloadWithdrawal {
     /// Identities from the issuer's retained withdrawal handles, in the same
     /// order as the staging allocations made before guest RAM was reserved.
     pub(super) fn registrations(&self, staging: [MemoryObjectId; 2])
-        -> [crate::stopped_fixture::StoppedRegistrationIds; 2]
+        -> [WorkloadRegistrationId; 2]
     {
         [0, 1].map(|i| (
             staging[i],
@@ -587,9 +640,20 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
             };
             let a = charges.reserve(0, a)?;
             let b = charges.reserve(1, b)?;
+            #[cfg(test)]
+            let is_live = |object| charges.pool.ledger.object_pool(object) == Ok(charges.pool.pool);
             Ok(bind(ServiceGuestPair {
                 guests: [a, b],
                 selection,
+                #[cfg(test)]
+                fixture_charges: FixtureGuestChargeOwner {
+                    records: &charges.objects,
+                    is_live: &is_live,
+                },
+                #[cfg(test)]
+                fixture_network_member: members
+                    .iter()
+                    .position(|member| member.package == "org.mrml.fixture.network"),
             }))
         })
         .map_err(ServiceGuestPairError::Admission)?

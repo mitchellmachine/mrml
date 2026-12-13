@@ -37,14 +37,14 @@ pub struct ReservedServiceImage<'a> {
 
 enum StagedBytes<'a> {
     Borrowed(&'a [u8]),
-    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    #[cfg(test)]
     Retained(EraseOnWithdrawal<'a>),
 }
 
-#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+#[cfg(test)]
 struct EraseOnWithdrawal<'a>(&'a mut [u8]);
 
-#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+#[cfg(test)]
 impl Drop for EraseOnWithdrawal<'_> {
     fn drop(&mut self) { self.0.fill(0); }
 }
@@ -62,7 +62,7 @@ impl ReservedServiceImage<'_> {
     pub const fn image(&self) -> &[u8] {
         match &self.image {
             StagedBytes::Borrowed(bytes) => bytes,
-            #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+            #[cfg(test)]
             StagedBytes::Retained(bytes) => bytes.0,
         }
     }
@@ -123,7 +123,7 @@ pub(super) struct PreparedImages<'a, 'p, const P: usize, const O: usize, const M
     split: usize,
 }
 
-#[cfg(all(test, feature = "stopped-replacement-fixture"))]
+#[cfg(test)]
 impl<'a, const P: usize, const O: usize, const M: usize, const C: usize>
     PreparedImages<'a, '_, P, O, M, C>
 {
@@ -155,7 +155,7 @@ impl<'p, const P: usize, const O: usize, const M: usize, const C: usize> Prepare
         }), self.reservation.pool)
     }
 
-    #[cfg(all(test, feature = "stopped-replacement-fixture"))]
+    #[cfg(test)]
     pub(super) fn pool(&mut self) -> &mut ServicePairPool<'p, P, O, M, C> {
         self.reservation.pool
     }

@@ -744,3 +744,485 @@ fn installed_service_pair_charges_both_images_and_unwinds_a_late_refusal() {
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
 include!("stopped_fixture_tests.rs");
+
+type NetworkFixtureConfig = RecoveredDeploymentTotalControlPlane<1, 5, 2, 1, 2>;
+type NetworkFixtureCapacity<'a> = ServicePairCapacity<'a, 1, 4, 1, 10, 1, 2, 1>;
+
+fn with_network_charge_fixture(
+    inspect: impl FnOnce(
+        &mut NetworkFixtureConfig,
+        &InstalledServiceImages<'_>,
+        [ServicePairMember<'_, '_>; 2],
+        &mut NetworkFixtureCapacity<'_>,
+        &mut [u8],
+    ),
+) {
+    use mrml_kernel::{CpuBudgetSpec, CpuBudgetTable};
+
+    let demo_image = hosted_recovery_probe::tests::signed_recovery_image_fixture;
+    let kind = ArtifactKind::ServiceImage;
+    let (peer_bytes, peer_pin) = demo_image(0xb1, kind);
+    let (network_bytes, network_pin) = demo_image(0xb2, kind);
+    let peer = SignedArtifact::decode(&peer_bytes)
+        .unwrap()
+        .verify_executable(&peer_pin, kind)
+        .unwrap();
+    let network = SignedArtifact::decode(&network_bytes)
+        .unwrap()
+        .verify_executable(&network_pin, kind)
+        .unwrap();
+    let images = [
+        ("org.mrml.fixture.app", &peer),
+        ("org.mrml.fixture.network", &network),
+    ];
+    let records = fixture_pair_records(33, images, RuntimeIsolationPlacement::Microvm);
+    let (release, key) = signed_fixture_release(&records);
+    let domains = [
+        hosted_recovery_probe::HOSTED_TOTAL_COMPONENT_DOMAIN,
+        hosted_recovery_probe::HOSTED_TOTAL_SECONDARY_DOMAIN,
+    ];
+    let vm = IsolationPlacement::Microvm;
+    let bounds = IsolationServiceBounds::new(vm, vm, vm, false, true).unwrap();
+    let members = [0, 1].map(|index| ServicePairMember {
+        binding: TotalServicePreparationBinding::new(
+            bounds,
+            IsolationServiceIdentity::new(
+                domains[index],
+                ObjectId(21 + index as u64),
+                1,
+                1,
+                TotalMicrovmClass::MicrovmEligible,
+            )
+            .unwrap(),
+        ),
+        package: images[index].0,
+        image: images[index].1,
+    });
+    let budgets = members.map(|member| ServiceDomainResources {
+        domain: member.binding.domain(),
+        vcpus: 1,
+        total_pages: 2 * member.stopped_image_pages_per_copy(),
+    });
+    let (boot, length) = hosted_total_handoff(8, Some([0x51; 16]), 14);
+    let handoff = BootHandoff::decode(&boot[..length], |_| {}).unwrap();
+    let mut peer_output = vec![0; peer_bytes.len()];
+    let mut network_output = vec![0; network_bytes.len()];
+    let reads = [
+        hosted_recovery_probe::HostedInstalledService {
+            signed_bytes: &peer_bytes,
+            root: &peer_pin,
+            output: &mut peer_output,
+        },
+        hosted_recovery_probe::HostedInstalledService {
+            signed_bytes: &network_bytes,
+            root: &network_pin,
+            output: &mut network_output,
+        },
+    ];
+    let (mut owner, files) = hosted_recovery_probe::tests::recover_pair_images::<5>(
+        &handoff,
+        &release,
+        &key,
+        reads,
+        Some(budgets),
+    )
+    .unwrap();
+    let mut scratch = vec![
+        0;
+        members
+            .iter()
+            .map(|m| m.image.image().image_size() as usize)
+            .sum()
+    ];
+    let mut memory = MemoryPoolTable::<1, 4, 1>::new(83).unwrap();
+    let mut caps = CapabilitySpace::<10>::new();
+    let rights = Rights::ALLOCATE
+        .union(Rights::CONTROL)
+        .union(Rights::INSPECT);
+    let (pool, allocate) = memory
+        .create_root(
+            budgets.iter().map(|b| b.total_pages).sum(),
+            1,
+            0,
+            rights,
+            &mut caps,
+        )
+        .unwrap();
+    let mut cpu = CpuBudgetTable::<1, 2>::new(84).unwrap();
+    let mut cpu_issuer = CapabilitySpace::<1>::new();
+    let (budget, capability) = cpu
+        .create_root(
+            CpuBudgetSpec::new(2, 1000, 1000, 1, 1).unwrap(),
+            &mut cpu_issuer,
+        )
+        .unwrap();
+    inspect(
+        &mut owner,
+        &files,
+        members,
+        &mut ServicePairCapacity {
+            memory: ServicePairPool {
+                ledger: &mut memory,
+                pool,
+                allocate,
+                capabilities: &mut caps,
+            },
+            cpu: ServiceGuestCpuBudget {
+                table: &mut cpu,
+                budget,
+                capability,
+            },
+            cpu_issuer: &cpu_issuer,
+        },
+        &mut scratch,
+    );
+    assert_eq!(
+        memory.usage(pool, allocate, &caps).unwrap().object_pages(),
+        0
+    );
+    assert_eq!(
+        cpu.usage(budget, capability, &cpu_issuer)
+            .unwrap()
+            .reserved_parallelism(),
+        0
+    );
+    assert!(scratch.iter().all(|byte| *byte == 0));
+    assert_eq!(owner.admission().running().count(), 0);
+}
+
+#[test]
+fn fixture_network_handoff_retains_only_its_original_charge() {
+    use mrml_package_format::{ActivatedSystemGeneration, ActivatedSystemRelease};
+
+    let with_pair = |inspect: &mut dyn FnMut(
+        ActivatedSystemRelease,
+        ServiceGuestPair<'_>,
+        [ServicePairMember<'_, '_>; 2],
+    )| {
+        with_network_charge_fixture(|owner, files, members, capacity, scratch| {
+            let mut reader = CapabilitySpace::<1>::new();
+            let read = reader
+                .insert(InstalledPairBudgetSetting::OBJECT, Rights::READ)
+                .unwrap();
+            let active = owner.installed_admission().release().active_release();
+            owner
+                .with_configured_service_pair(
+                    InstalledPairBudgetSetting(SettingId::new(5).unwrap()),
+                    &reader,
+                    read,
+                    capacity,
+                    files,
+                    members.map(|m| (m.binding, m.package)),
+                    scratch,
+                    |pair| inspect(active, pair, members),
+                )
+                .unwrap();
+        });
+    };
+
+    with_pair(&mut |active, pair, members| {
+        let owner = pair.fixture_charge_owner();
+        let [peer, network_charge] = pair.reservation_ids();
+        let digest = members[1].image.artifact().digest();
+        let domains = members.map(|member| member.binding.domain());
+        let generation = active.generation();
+        let stale = ActivatedSystemRelease::new(
+            ActivatedSystemGeneration::new(
+                generation.generation(),
+                *generation.generation_digest(),
+                *generation.interface_catalog_digest(),
+                generation.activation_sequence() + 1,
+                generation.source_object(),
+                generation.source_generation(),
+            )
+            .unwrap(),
+            active.release(),
+        );
+        assert!(
+            pair.retain_fixture_network_charge(owner, &stale, domains[1], digest, network_charge.1)
+                .is_none()
+        );
+        assert!(
+            pair.retain_fixture_network_charge(
+                owner,
+                &active,
+                domains[1],
+                &[0; 64],
+                network_charge.1
+            )
+            .is_none()
+        );
+        assert!(
+            pair.retain_fixture_network_charge(
+                owner,
+                &active,
+                domains[0],
+                digest,
+                network_charge.1
+            )
+            .is_none()
+        );
+        assert!(
+            pair.retain_fixture_network_charge(owner, &active, domains[1], digest, peer.1)
+                .is_none()
+        );
+
+        // The second Config/RAM owner issues the same numeric IDs under the
+        // same release. It still cannot stand in for the first live owner.
+        with_pair(&mut |other_active, other_pair, _| {
+            assert!(other_active == active);
+            assert_eq!(other_pair.reservation_ids(), pair.reservation_ids());
+            let other_owner = other_pair.fixture_charge_owner();
+            assert!(other_owner.retains(network_charge.1));
+            assert!(
+                pair.retain_fixture_network_charge(
+                    other_owner,
+                    &active,
+                    domains[1],
+                    digest,
+                    network_charge.1
+                )
+                .is_none()
+            );
+            assert!(other_owner.retains(network_charge.1));
+            assert!(owner.retains(network_charge.1));
+        });
+        let held = pair
+            .retain_fixture_network_charge(owner, &active, domains[1], digest, network_charge.1)
+            .unwrap();
+        assert_eq!(held.ram(), network_charge.1);
+        assert_eq!(held.image().object(), network_charge.0);
+        assert_eq!(held.image().digest(), digest);
+        assert_eq!(held.image().spec().domain(), domains[1]);
+        assert!(owner.retains(network_charge.1));
+        assert!(owner.retains(peer.1));
+    });
+}
+
+mod network_owning_fixture {
+    use super::*;
+    use crate::service_guest_pair::{WorkloadRegistrationId, WorkloadWithdrawal};
+    use crate::service_pair::PreparedImages;
+    use mrml_package_format::ActivatedSystemRelease;
+
+    type FixtureStaging<'a, 'p> = PreparedImages<'a, 'p, 1, 4, 1, 10>;
+
+    /// Owns the actual stopped pair because the staging guard also owns the
+    /// original two-domain admission. Only the selected Network member is lent.
+    struct NetworkFixtureReservation<'a, 'p> {
+        activation: ActivatedSystemRelease,
+        network: usize,
+        images: Option<[StoppedServiceImage<'a>; 2]>,
+        withdrawal: Option<WorkloadWithdrawal>,
+        staging: FixtureStaging<'a, 'p>,
+        cpu: &'a mut ServiceGuestCpuBudget<'p, 1, 2>,
+        issuer: &'p CapabilitySpace<1>,
+    }
+
+    impl NetworkFixtureReservation<'_, '_> {
+        fn image(&self) -> &StoppedServiceImage<'_> {
+            &self.images.as_ref().unwrap()[self.network]
+        }
+
+        fn registrations(&self) -> [WorkloadRegistrationId; 2] {
+            self.withdrawal.as_ref().unwrap().registrations(
+                self.images
+                    .as_ref()
+                    .unwrap()
+                    .each_ref()
+                    .map(|image| image.image().object()),
+            )
+        }
+
+        fn charges_are_live(&mut self) -> bool {
+            let registrations = self.registrations();
+            let pool = self.staging.pool();
+            registrations.iter().all(|&(stage, ram, vcpu)| {
+                pool.ledger.object_pool(stage) == Ok(pool.pool)
+                    && pool.ledger.object_pool(ram) == Ok(pool.pool)
+                    && self
+                        .cpu
+                        .table
+                        .inspect_vcpu_reservation(vcpu, self.cpu.capability, self.issuer)
+                        .is_ok()
+            })
+        }
+    }
+
+    impl Drop for NetworkFixtureReservation<'_, '_> {
+        fn drop(&mut self) {
+            drop(self.images.take());
+            if let Some(withdrawal) = self.withdrawal.take() {
+                withdrawal.withdraw(self.staging.pool(), self.cpu, self.issuer);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ConstructorOutcome {
+        Refused,
+        Stopped,
+    }
+
+    struct InertNetworkConstruction<'a, 'p> {
+        outcome: ConstructorOutcome,
+        original: NetworkFixtureReservation<'a, 'p>,
+    }
+
+    impl<'a, 'p> InertNetworkConstruction<'a, 'p> {
+        /// Return the original owner on refusal or cancellation. This consumes
+        /// the constructor result and does not execute withdrawal.
+        fn return_to_owner(self) -> NetworkFixtureReservation<'a, 'p> {
+            self.original
+        }
+    }
+
+    /// Test-only form of the Config handoff with an owner-bearing result. The
+    /// callback takes the reservation by move, under the original ledger borrows.
+    fn with_owned_network_fixture<'a, 'p>(
+        owner: &'a mut NetworkFixtureConfig,
+        capacity: &'a mut NetworkFixtureCapacity<'p>,
+        files: &InstalledServiceImages<'_>,
+        roles: [(TotalServicePreparationBinding, &str); 2],
+        scratch: &'a mut [u8],
+        construct: impl FnOnce(NetworkFixtureReservation<'a, 'p>) -> InertNetworkConstruction<'a, 'p>,
+    ) -> Result<InertNetworkConstruction<'a, 'p>, ServiceGuestPairError> {
+        // The artificial fixture already owns this Config READ. Keep the real
+        // committed setting, selected image and capacity checks on the entry.
+        let mut reader = CapabilitySpace::<1>::new();
+        let read = reader
+            .insert(InstalledPairBudgetSetting::OBJECT, Rights::READ)
+            .unwrap();
+        let activation = owner.installed_admission().release().active_release();
+        let domains = InstalledPairBudgetSetting(SettingId::new(5).unwrap())
+            .read(
+                owner.configuration().recovered().configuration(),
+                &reader,
+                read,
+                activation,
+            )
+            .map_err(ServiceGuestPairError::BudgetPolicy)?;
+        let request = ServicePairProvisionRequest {
+            activation,
+            policy: owner.policy(),
+            domains,
+        };
+        let members = request.check_images(owner, files, roles)?;
+        let network = members
+            .iter()
+            .position(|member| member.package == "org.mrml.fixture.network")
+            .ok_or(ServiceGuestPairError::RequestMismatch)?;
+
+        let cpu = &mut capacity.cpu;
+        let issuer = capacity.cpu_issuer;
+        issuer
+            .authorize(cpu.capability, Rights::ALLOCATE.union(Rights::CONTROL))
+            .map_err(|error| {
+                ServiceGuestPairError::Cpu(mrml_kernel::CpuResourceError::Capability(error))
+            })?;
+        let (mut staging, images) = owner
+            .prepare_pair_images(members, &mut capacity.memory, scratch)
+            .map_err(ServiceGuestPairError::Admission)?
+            .into_retained();
+        let (withdrawal, images) =
+            WorkloadWithdrawal::reserve(images, staging.pool(), cpu, issuer)?;
+        Ok(construct(NetworkFixtureReservation {
+            activation,
+            network,
+            images: Some(images),
+            withdrawal: Some(withdrawal),
+            staging,
+            cpu,
+            issuer,
+        }))
+    }
+
+    #[test]
+    fn owning_fixture_network_charge_survives_constructor_callback() {
+        with_network_charge_fixture(|owner, files, members, capacity, scratch| {
+            let activation = owner.installed_admission().release().active_release();
+            let network = members[1];
+            let mut previous = None;
+            for outcome in [ConstructorOutcome::Refused, ConstructorOutcome::Stopped] {
+                let mut handoff = None;
+                let mut result = with_owned_network_fixture(
+                    owner,
+                    capacity,
+                    files,
+                    members.map(|member| (member.binding, member.package)),
+                    scratch,
+                    |mut original| {
+                        assert!(original.charges_are_live());
+                        assert_eq!(original.activation, activation);
+                        assert_eq!(
+                            original.image().image().digest(),
+                            network.image.artifact().digest()
+                        );
+                        assert_eq!(
+                            original.image().image().spec().domain(),
+                            network.binding.domain()
+                        );
+                        handoff = Some(original.registrations());
+                        InertNetworkConstruction { outcome, original }
+                    },
+                )
+                .unwrap();
+
+                // After callback return both ledger charges are still live under
+                // their original owner, on success and on a refused construction.
+                assert_eq!(result.outcome, outcome);
+                assert!(result.original.charges_are_live());
+                let mut returned = result.return_to_owner();
+                let issued = handoff.unwrap();
+                assert_eq!(returned.registrations(), issued);
+                assert_eq!(returned.activation, activation);
+                assert_eq!(
+                    returned.image().image().digest(),
+                    network.image.artifact().digest()
+                );
+                assert!(returned.charges_are_live());
+
+                // Only the returned Config owner can release. Moving it here
+                // consumes the unique withdrawal, and a later reservation must
+                // leave every old identity invalid.
+                drop(returned);
+                for (stage, ram, vcpu) in issued {
+                    assert!(capacity.memory.ledger.object_pool(stage).is_err());
+                    assert!(capacity.memory.ledger.object_pool(ram).is_err());
+                    assert!(
+                        capacity
+                            .cpu
+                            .table
+                            .inspect_vcpu_reservation(
+                                vcpu,
+                                capacity.cpu.capability,
+                                capacity.cpu_issuer
+                            )
+                            .is_err()
+                    );
+                }
+                assert_eq!(
+                    capacity
+                        .memory
+                        .ledger
+                        .usage(
+                            capacity.memory.pool,
+                            capacity.memory.allocate,
+                            capacity.memory.capabilities
+                        )
+                        .unwrap()
+                        .object_pages(),
+                    0
+                );
+                if let Some(old) = previous.replace(issued) {
+                    assert!(
+                        issued
+                            .iter()
+                            .zip(old)
+                            .all(|(&(a, b, c), (x, y, z))| a != x && b != y && c != z)
+                    );
+                }
+            }
+        });
+    }
+}
