@@ -108,6 +108,63 @@ impl DirectoryCapability {
             .map(|file| file.map(|inner| File { inner, position: 0 })).map_err(|_| FileError::OpenFailed)
     }
 
+    /// Observes one exactly spelled regular child on the retained directory's filesystem.
+    /// Returns `Ok(None)` only when both the guarded open and completed scan see absence.
+    /// The returned handle stays valid independently of subsequent changes to the directory.
+    pub fn try_open_exact_regular_child(
+        &self,
+        name: &str,
+        max_entries: usize,
+    ) -> Result<Option<File>, FileError> {
+        validate_capability_child_name(name)?;
+        if name.len() > 255 {
+            return Err(FileError::InvalidPath);
+        }
+        if max_entries > MAX_COMPLETE_DIRECTORY_ENTRIES {
+            return Err(FileError::DirectoryFailed);
+        }
+        // Keep any opened inode alive during observation, so it cannot be recycled.
+        let file = self.try_open_regular(name)?;
+        let mut directory = self.inner.try_clone().ok_or(FileError::DirectoryFailed)?;
+        let mut name_buffer = [0u8; 256];
+        let mut remaining = max_entries;
+        let mut observed_inode = None;
+
+        while let Some((leaf, inode, is_directory, is_symlink)) = directory
+            .next_checked_with_inode(&mut name_buffer)
+            .map_err(|_| FileError::DirectoryFailed)?
+        {
+            if leaf == b"." || leaf == b".." {
+                continue;
+            }
+            remaining = remaining.checked_sub(1).ok_or(FileError::DirectoryFailed)?;
+            let leaf = core::str::from_utf8(leaf).map_err(|_| FileError::InvalidUtf8)?;
+            if !leaf.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if leaf != name || observed_inode.is_some() || inode == 0 || is_directory || is_symlink {
+                return Err(FileError::InvalidPath);
+            }
+            observed_inode = Some(inode);
+        }
+
+        let parent = self.metadata()?;
+        if parent.inode == 0 || parent.links == 0 {
+            return Err(FileError::MetadataFailed);
+        }
+        match (file, observed_inode) {
+            (None, None) => Ok(None),
+            (Some(file), Some(inode)) => {
+                let (identity, links) = file.regular_file_identity()?;
+                if identity != (parent.device, inode) || links != 1 {
+                    return Err(FileError::MetadataFailed);
+                }
+                Ok(Some(file))
+            }
+            _ => Err(FileError::OpenFailed),
+        }
+    }
+
     pub fn create_new_file(&self, name: &str, mode: u32) -> Result<File, FileError> {
         validate_capability_child_name(name)?;
         let encoded = encode_unix_path(name).ok_or(FileError::InvalidPath)?;
@@ -234,6 +291,22 @@ impl DirectoryCapability {
             }
         }
         Ok(entries)
+    }
+
+    /// Reads at most `max_entries` children, with no result on incomplete iteration.
+    pub fn read_directory_complete(&self, max_entries: usize) -> Result<Vector<DirectoryEntry>, FileError> {
+        let mut directory = self.inner.try_clone().ok_or(FileError::DirectoryFailed)?;
+        let mut name_buffer = [0u8; 256];
+        collect_complete_directory(max_entries, || {
+            let Some((name, is_directory, is_symlink)) = directory
+                .next_checked(&mut name_buffer)
+                .map_err(|_| FileError::DirectoryFailed)?
+            else {
+                return Ok(None);
+            };
+            let name = core::str::from_utf8(name).map_err(|_| FileError::InvalidUtf8)?;
+            Ok(Some(DirectoryEntry { name: name.into(), is_directory, is_symlink }))
+        })
     }
 
     pub fn sync(&self) -> Result<(), FileError> {
@@ -749,6 +822,65 @@ pub fn read_directory(path: &str) -> Result<Vector<DirectoryEntry>, FileError> {
     Ok(entries)
 }
 
+/// Reads an existing directory completely within the given entry budget.
+/// A missing directory, decoding error, or incomplete read returns an error.
+/// This is an enumeration result, not a spelling or file-identity check.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn read_directory_complete(path: &str, max_entries: usize) -> Result<Vector<DirectoryEntry>, FileError> {
+    #[cfg(target_os = "linux")]
+    {
+        DirectoryCapability::open_root(path)?.read_directory_complete(max_entries)
+    }
+    #[cfg(windows)]
+    {
+        if !path_is_absolute(path) {
+            return Err(FileError::InvalidPath);
+        }
+        let _pin = File::pin_directory(path)?;
+        let pattern = encode_windows_path(&join_path(path, "*")).ok_or(FileError::InvalidPath)?;
+        let mut directory =
+            mrml_windows::NativeDirectory::open(&pattern).ok_or(FileError::DirectoryFailed)?;
+        let mut wide_name = [0u16; 260];
+        collect_complete_directory(max_entries, || {
+            let Some((length, is_directory, is_symlink)) = directory
+                .next_checked(&mut wide_name)
+                .map_err(|_| FileError::DirectoryFailed)?
+            else {
+                return Ok(None);
+            };
+            let mut name = Text::new();
+            for character in core::char::decode_utf16(wide_name[..length].iter().copied()) {
+                name.push(character.map_err(|_| FileError::InvalidUtf8)?);
+            }
+            Ok(Some(DirectoryEntry { name, is_directory, is_symlink }))
+        })
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+const MAX_COMPLETE_DIRECTORY_ENTRIES: usize = 4096;
+
+#[cfg(any(windows, target_os = "linux"))]
+fn collect_complete_directory(
+    max_entries: usize,
+    mut next: impl FnMut() -> Result<Option<DirectoryEntry>, FileError>,
+) -> Result<Vector<DirectoryEntry>, FileError> {
+    if max_entries > MAX_COMPLETE_DIRECTORY_ENTRIES {
+        return Err(FileError::DirectoryFailed);
+    }
+    let mut entries = Vector::new();
+    while let Some(entry) = next()? {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        if entries.len() == max_entries {
+            return Err(FileError::DirectoryFailed);
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
 #[cfg(unix)]
 pub fn sync_directory(path: &str) -> Result<(), FileError> {
     let encoded = encode_unix_path(path).ok_or(FileError::InvalidPath)?;
@@ -1160,6 +1292,73 @@ mod tests {
             &crate::temporary_directory(),
             &crate::mrml_format!("{name}-{}", crate::process_id()),
         )
+    }
+
+    #[test]
+    fn complete_directory_distinguishes_empty_missing_and_budget() {
+        let root = test_path("mrml-complete-directory");
+        create_new_directory(&root).unwrap();
+        let missing = crate::join_path(&root, "missing");
+        assert!(matches!(read_directory_complete(&missing, 1), Err(FileError::OpenFailed)));
+        assert!(read_directory_complete(&root, 0).unwrap().is_empty());
+        assert!(matches!(read_directory_complete(&root, usize::MAX), Err(FileError::DirectoryFailed)));
+        let file = crate::join_path(&root, "ordinary.txt");
+        write_file(&file, b"ordinary").unwrap();
+        let entries = read_directory_complete(&root, 1).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "ordinary.txt");
+        assert!(!entries[0].is_directory && !entries[0].is_symlink);
+        assert!(matches!(read_directory_complete(&root, 0), Err(FileError::DirectoryFailed)));
+        remove_file(&file).unwrap();
+        remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_regular_child_requires_matching_name_and_completed_scan() {
+        let root = test_path("mrml-exact-child");
+        create_new_directory(&root).unwrap();
+        let path = crate::join_path(&root, "Ordinary.txt");
+        let sibling = crate::join_path(&root, "sibling.txt");
+        let folder = crate::join_path(&root, "folder");
+        write_file(&path, b"ordinary").unwrap();
+        write_file(&sibling, b"sibling").unwrap();
+        create_new_directory(&folder).unwrap();
+
+        let dir = DirectoryCapability::open_root(&root).unwrap();
+        let mut file = dir.try_open_exact_regular_child("Ordinary.txt", 3).unwrap().unwrap();
+        assert_eq!(file.regular_file_identity().unwrap().0, File::regular_path_identity(&path).unwrap().0);
+        let mut contents = [0; 8];
+        file.read_exact(&mut contents).unwrap();
+        assert_eq!(&contents, b"ordinary");
+        drop(file);
+        assert!(dir.try_open_exact_regular_child("missing.txt", 3).unwrap().is_none());
+        assert!(matches!(dir.try_open_exact_regular_child("ordinary.txt", 3), Err(FileError::InvalidPath)));
+        assert!(matches!(dir.try_open_exact_regular_child("Ordinary.txt", 2), Err(FileError::DirectoryFailed)));
+        assert!(matches!(dir.try_open_exact_regular_child("missing.txt", 2), Err(FileError::DirectoryFailed)));
+        assert!(matches!(dir.try_open_exact_regular_child("folder", 3), Err(FileError::OpenFailed)));
+
+        drop(dir);
+        remove_dir_all(&root).unwrap();
+
+        create_new_directory(&root).unwrap();
+        let removed = DirectoryCapability::open_root(&root).unwrap();
+        std::fs::remove_dir(root.as_str()).unwrap();
+        assert!(removed.try_open_exact_regular_child("missing.txt", 3).is_err());
+    }
+
+    #[test]
+    fn complete_directory_discards_entries_on_iteration_error() {
+        let mut outcomes = [
+            Ok(Some(DirectoryEntry {
+                name: Text::from("ordinary.txt"),
+                is_directory: false,
+                is_symlink: false,
+            })),
+            Err(FileError::DirectoryFailed),
+        ].into_iter();
+        let result = collect_complete_directory(2, || outcomes.next().unwrap());
+        assert!(matches!(result, Err(FileError::DirectoryFailed)));
     }
 
     #[cfg(windows)]

@@ -30,6 +30,8 @@ pub use channel::{
 };
 pub use env::{environment_variable, environment_variable_is_set};
 pub use file::sync_directory;
+#[cfg(any(windows, target_os = "linux"))]
+pub use file::read_directory_complete;
 #[cfg(target_os = "linux")]
 pub use file::{DirectoryCapability, DirectoryMetadata, FileMetadata};
 pub use file::{

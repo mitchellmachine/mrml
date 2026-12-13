@@ -1196,8 +1196,131 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     println!("{format}: 10 status byte comparisons and 6 empty-output refusals passed with unchanged metadata");
 }
 
+fn status_unmerged_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let repo = root.join(format);
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir_all(root.join("xdg/git")).unwrap();
+    let invoke = |exe: &Path, args: &[&str]| {
+        command(exe, &repo, root, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", root.join("xdg"))
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap()
+    };
+    let git = |args: &[&str]| checked(invoke(stock, args));
+    let write = |name, content: &str| fs::write(repo.join(name), content).unwrap();
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&["config", "--local", "core.filemode", "false"]);
+    write("a conflict.txt", "base content\n");
+    write("b delete.txt", "base delete\n");
+    write("z staged.txt", "base staged\n");
+    git(&["add", "--", "."]);
+    git(&["commit", "-qm", "Base"]);
+    git(&["switch", "-qc", "other"]);
+    write("a conflict.txt", "other content\n");
+    write("c add.txt", "other added\n");
+    git(&["rm", "-q", "--", "b delete.txt"]);
+    git(&["add", "--", "."]);
+    git(&["commit", "-qm", "Other"]);
+    git(&["switch", "-q", "main"]);
+    write("a conflict.txt", "main content\n");
+    write("b delete.txt", "main delete\n");
+    write("c add.txt", "main added\n");
+    git(&["add", "--", "."]);
+    git(&["commit", "-qm", "Main"]);
+    assert_eq!(invoke(stock, &["merge", "--no-edit", "other"]).status.code(), Some(1));
+
+    let oid = |spec: &str| String::from_utf8(git(&["rev-parse", spec])).unwrap().trim_end().to_owned();
+    let base_a = oid(":1:a conflict.txt");
+    let main_a = oid(":2:a conflict.txt");
+    let other_a = oid(":3:a conflict.txt");
+    let base_b = oid(":1:b delete.txt");
+    let main_b = oid(":2:b delete.txt");
+    let main_c = oid(":2:c add.txt");
+    let other_c = oid(":3:c add.txt");
+    let branch = oid("HEAD");
+    let zero = "0".repeat(branch.len());
+    let uu = format!("u UU N... 100644 100644 100644 100644 {base_a} {main_a} {other_a} a conflict.txt\0");
+    let ud = format!("u UD N... 100644 100644 000000 100644 {base_b} {main_b} {zero} b delete.txt\0");
+    let aa = format!("u AA N... 000000 100644 100644 100644 {zero} {main_c} {other_c} c add.txt\0");
+    let snapshot = || ["index", "HEAD", "refs/heads/main", "MERGE_HEAD", "config"]
+        .map(|name| fs::read(repo.join(".git").join(name)).unwrap());
+    let compare = |args: &[&str], expected: &[u8]| {
+        let before = snapshot();
+        for exe in [stock, native] {
+            let actual = invoke(exe, args);
+            assert!(actual.status.success() && actual.stderr.is_empty(), "{format}: {actual:?}");
+            assert_eq!(actual.stdout, expected, "{format}: {args:?}");
+            assert_eq!(snapshot(), before);
+        }
+    };
+    let refuse = |args: &[&str]| {
+        let before = snapshot();
+        let actual = invoke(native, args);
+        assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {actual:?}");
+        assert_eq!(snapshot(), before);
+    };
+    let bare_flags = ["status", "--porcelain=v2", "-z", "-uno"];
+    if !cfg!(target_os = "linux") {
+        refuse(&bare_flags);
+        refuse(&["status", "--porcelain=v2", "-z", "--no-renames"]);
+        refuse(&["status", "--porcelain=v2", "-z", "--find-renames=100%"]);
+        println!("{format}: three unsupported-platform conflict refusals with empty stdout");
+        return;
+    }
+    compare(&bare_flags, format!("{uu}{ud}{aa}").as_bytes());
+
+    write("z staged.txt", "changed staged\n");
+    git(&["add", "--", "z staged.txt"]);
+    let before = oid("HEAD:z staged.txt");
+    let after = oid(":z staged.txt");
+    let staged = format!("1 M. N... 100644 100644 100644 {before} {after} z staged.txt\0");
+    write("untracked.txt", "not in index\n");
+    let mixed = format!("{staged}{uu}{ud}{aa}? untracked.txt\0");
+    compare(&["status", "--porcelain=v2", "-z"], mixed.as_bytes());
+    fs::create_dir(repo.join("nested note")).unwrap();
+    write("nested note/note.txt", "untracked under a directory\n");
+    compare(
+        &["status", "--porcelain=v2", "-z", "--branch", "--no-renames", "--untracked-files=all"],
+        format!("# branch.oid {branch}\0# branch.head main\0{staged}{uu}{ud}{aa}? nested note/note.txt\0? untracked.txt\0").as_bytes(),
+    );
+
+    fs::remove_file(repo.join("b delete.txt")).unwrap();
+    let absent = format!("u UD N... 100644 100644 000000 000000 {base_b} {main_b} {zero} b delete.txt\0");
+    compare(&bare_flags, format!("{staged}{uu}{absent}{aa}").as_bytes());
+    fs::create_dir(repo.join("b delete.txt")).unwrap();
+    refuse(&bare_flags);
+    fs::remove_dir(repo.join("b delete.txt")).unwrap();
+    fs::rename(repo.join("a conflict.txt"), repo.join("A conflict.txt")).unwrap();
+    refuse(&bare_flags);
+    fs::rename(repo.join("A conflict.txt"), repo.join("a conflict.txt")).unwrap();
+    refuse(&["status", "--porcelain=v2", "-uno"]);
+    refuse(&["status", "--porcelain=v1", "-z", "-uno"]);
+    refuse(&["status", "--porcelain=v2", "-z", "-uno", "--find-renames=100%"]);
+    let merge_head = repo.join(".git/MERGE_HEAD");
+    let original = fs::read(&merge_head).unwrap();
+    fs::write(&merge_head, format!("{}\n{branch}\n", oid("other"))).unwrap();
+    refuse(&bare_flags);
+    fs::write(&merge_head, original).unwrap();
+    git(&["update-index", "--index-version", "4"]);
+    refuse(&bare_flags);
+    println!("{format}: four unmerged status byte comparisons and seven empty-output refusals passed");
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-unmerged" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_unmerged_fixture(stock, native, root, format);
+        }
+        return;
+    }
     let status_exact_rename = args.get(3).is_some_and(|arg| arg == "--status-exact-rename");
     let integrated = args.get(3).is_some_and(|arg| arg == "--staged-raw-unborn-exact");
     let staged_raw_exact = args.get(3).is_some_and(|arg| arg == "--staged-raw-exact");

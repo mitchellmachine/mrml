@@ -148,6 +148,84 @@ fn tracked_v2(
     )
 }
 
+#[cfg(target_os = "linux")]
+fn unmerged_v2(
+    format: ObjectFormat,
+    entries: &[IndexEntry],
+    worktree_mode: u32,
+) -> Result<Text, RepositoryError> {
+    let mut modes = [0; 3];
+    let mut ids = [ObjectId::zero(format); 3];
+    let mut mask = 0;
+    for entry in entries {
+        let slot = usize::from(entry.stage - 1);
+        modes[slot] = entry.mode;
+        ids[slot] = entry.id;
+        mask |= 1 << slot;
+    }
+    let xy = match mask {
+        1 => "DD",
+        2 => "AU",
+        3 => "UD",
+        4 => "UA",
+        5 => "DU",
+        6 => "AA",
+        7 => "UU",
+        _ => return Err(RepositoryError::UnsupportedLayout),
+    };
+    let [mode1, mode2, mode3] = modes;
+    let [id1, id2, id3] = ids.map(ObjectId::to_hex);
+    let path = &entries[0].path;
+    Ok(mrml_runtime::mrml_format!(
+        "u {xy} N... {mode1:06o} {mode2:06o} {mode3:06o} {worktree_mode:06o} {id1} {id2} {id3} {path}"
+    ))
+}
+
+fn unmerged_status_groups<'a>(
+    base: &Index,
+    index: &'a Index,
+    admitted: bool,
+) -> Result<Vector<&'a [IndexEntry]>, RepositoryError> {
+    const MAX_CONFLICTS: usize = 128;
+    let mut groups = Vector::new();
+    for entries in index.entries.chunk_by(|left, right| left.path == right.path) {
+        let first = &entries[0];
+        if first.stage == 0 {
+            if entries.len() != 1 { return Err(RepositoryError::UnsupportedLayout); }
+            continue;
+        }
+        // This profile covers root-level regular non-executable file conflicts.
+        // Attribute and ignore control files must stay outside conflict reporting.
+        let path = first.path.as_str();
+        if !admitted || path.contains('/') || path.eq_ignore_ascii_case(".gitattributes")
+            || path.eq_ignore_ascii_case(".gitignore")
+            || entries.iter().any(|entry| entry.mode != 0o100644 || entry.id == ObjectId::zero(index.format))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        if groups.len() == MAX_CONFLICTS { return Err(RepositoryError::TooManyFiles); }
+        groups.push(entries);
+    }
+    if !groups.is_empty() {
+        let mut folded = groups.iter().map(|entries| (entries[0].path.to_ascii_lowercase(), entries[0].path.as_str()))
+            .collect::<Vector<_>>();
+        folded.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        for entry in base.entries.iter().chain(index.entries.iter()) {
+            let path = entry.path.as_str();
+            let root = path.split('/').next().unwrap_or(path);
+            if let Ok(position) = folded.binary_search_by(|item| {
+                item.0.bytes().cmp(root.bytes().map(|byte| byte.to_ascii_lowercase()))
+            })
+                && path != folded[position].1
+            {
+                // Includes a case alias or a directory occupying a conflict path.
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+    }
+    Ok(groups)
+}
+
 fn short_status_file(root: &str, relative: &str, limit: usize) -> Result<Option<Vector<u8>>, RepositoryError> {
     validate_worktree_path(relative)?;
     #[cfg(windows)]
@@ -335,9 +413,12 @@ impl Repository {
         Self::status_rows_at(start, None, StatusOutput::ShortBranch)
     }
 
-    fn short_status_head(&self) -> Result<(Option<Text>, Option<ObjectId>), RepositoryError> {
+    fn short_status_head(&self, allow_merge: bool) -> Result<(Option<Text>, Option<ObjectId>), RepositoryError> {
         let admin = self.worktree_admin();
         for entry in read_directory(admin)? {
+            if allow_merge && entry.name == "MERGE_HEAD" {
+                continue;
+            }
             if ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "sequencer"]
                 .iter().any(|name| entry.name.eq_ignore_ascii_case(name)) {
                 return Err(RepositoryError::UnsupportedLayout);
@@ -563,7 +644,10 @@ impl Repository {
         let monitors_mode = repo.config_value("core","filemode")?.as_deref() != Some("false");
         #[cfg(windows)]
         if monitors_mode { return Err(RepositoryError::UnsupportedLayout); }
-        let branch = (short_branch || v2).then(|| repo.short_status_head()).transpose()?;
+        let conflict_profile = cfg!(target_os = "linux") && v2 && nul && !exact_renames;
+        let read_merge = || short_status_file(repo.worktree_admin(), "MERGE_HEAD", 128);
+        let merge_image = if conflict_profile { read_merge()? } else { None };
+        let branch = (short_branch || v2).then(|| repo.short_status_head(merge_image.is_some())).transpose()?;
         let head = if let Some((_, id)) = &branch {
             *id
         } else {
@@ -587,14 +671,29 @@ impl Repository {
             None if head.is_none() => Index::empty_with_format(repo.object_format),
             None => return Err(RepositoryError::UnsupportedLayout),
         };
-        if index.entries.windows(2).any(|pair| pair[0].path.as_bytes() >= pair[1].path.as_bytes()) {
+        if index.entries.windows(2).any(|pair| {
+            (&pair[0].path, pair[0].stage) >= (&pair[1].path, pair[1].stage)
+        }) {
             return Err(RepositoryError::UnsupportedLayout);
         }
         for entry in base.entries.iter().chain(index.entries.iter()) {
-            if entry.stage != 0 || !ordinary(&entry.path) || !matches!(entry.mode,0o100644|0o100755)
+            if !ordinary(&entry.path) || !matches!(entry.mode,0o100644|0o100755)
                 || entry.path.split('/' ).any(|s| (entry.path.as_str() != ".gitattributes" && s.eq_ignore_ascii_case(".gitattributes")) || s.eq_ignore_ascii_case(".gitmodules")) {
                 return Err(RepositoryError::UnsupportedLayout);
             }
+        }
+        let conflicts = unmerged_status_groups(&base, &index, merge_image.is_some())?;
+        #[cfg(target_os = "linux")]
+        let conflict_root = if conflicts.is_empty() { None } else {
+            Some(DirectoryCapability::open_root(&repo.worktree)?)
+        };
+        if let Some(image) = &merge_image {
+            if conflicts.is_empty() || head.is_none() { return Err(RepositoryError::UnsupportedLayout); }
+            let id = core::str::from_utf8(image).ok()
+                .and_then(|text| text.strip_suffix('\n'))
+                .and_then(|text| ObjectId::parse_for(repo.object_format, text))
+                .ok_or(RepositoryError::UnsupportedLayout)?;
+            repo.read_commit(id)?;
         }
         let attrs = repo.read_tracked_worktree_file(".gitattributes", 65536)?;
         if attrs.is_none() && index.entry(".gitattributes").is_some() { return Err(RepositoryError::UnsupportedLayout); }
@@ -611,6 +710,9 @@ impl Repository {
         for path in paths {
             if path == previous { continue; }
             previous = path;
+            if conflicts.binary_search_by(|entries| entries[0].path.as_str().cmp(path)).is_ok() {
+                continue;
+            }
             rows.push((base.entry(path), index.entry(path)));
         }
         if exact_renames {
@@ -720,6 +822,17 @@ impl Repository {
             }
         }
         if added && deleted && !no_renames { return Err(RepositoryError::UnsupportedLayout); }
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &conflict_root {
+            for entries in conflicts {
+                let worktree_mode = match root.try_open_exact_regular_child(&entries[0].path, 4096)? {
+                    None => 0,
+                    Some(file) if monitors_mode && file.metadata()?.mode & 0o100 != 0 => 0o100755,
+                    Some(_) => 0o100644,
+                };
+                append_v2(&mut out, unmerged_v2(repo.object_format, entries, worktree_mode)?, true)?;
+            }
+        }
         if untracked != StatusUntracked::No {
             let ignore = repo.read_tracked_worktree_file(".gitignore", 65536)?.unwrap_or_default();
             let rules = core::str::from_utf8(&ignore).map_err(|_| RepositoryError::UnsupportedLayout)?;
@@ -733,7 +846,19 @@ impl Repository {
             }
             let mut unknown = Vector::new();
             let mut budget = MAX_WORKTREE_ENTRIES;
-            repo.release_untracked("",0,&index,rules,untracked == StatusUntracked::All,&mut unknown,&mut budget)?;
+            let read_children = |prefix: &str, _remaining: usize| {
+                #[cfg(target_os = "linux")]
+                if let Some(root) = &conflict_root {
+                    let limit = _remaining.min(4096);
+                    return if prefix.is_empty() {
+                        root.read_directory_complete(limit)
+                    } else {
+                        root.open_directory(prefix.trim_end_matches('/'))?.read_directory_complete(limit)
+                    };
+                }
+                read_directory(&join_path(&repo.worktree, prefix))
+            };
+            repo.release_untracked("",0,&index,rules,untracked == StatusUntracked::All,&mut unknown,&mut budget,&read_children)?;
             unknown.sort_unstable_by(|a,b| a.as_bytes().cmp(b.as_bytes()));
             for path in unknown {
                 if v2 {
@@ -744,7 +869,7 @@ impl Repository {
             }
         }
         let head_changed = if short_branch || v2 {
-            Some(repo.short_status_head()?) != branch
+            Some(repo.short_status_head(merge_image.is_some())?) != branch
         } else {
             repo.head()? != head
         };
@@ -754,12 +879,21 @@ impl Repository {
         };
         if repo.read_tracked_worktree_file(".gitattributes",65536)? != attrs
             || head_changed || upstream_changed || read_index()? != image
+            || (conflict_profile && read_merge()? != merge_image)
             || status_config(&repo.git_dir)? != config
         {
             return Err(RepositoryError::UnsupportedLayout);
         }
         if untracked == StatusUntracked::No {
             repo.check_tracked_attribute_scope(&index)?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &conflict_root {
+            let retained = root.metadata()?;
+            let current = DirectoryCapability::open_root(&repo.worktree)?.metadata()?;
+            if retained.links == 0 || (retained.device, retained.inode) != (current.device, current.inode) {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
         }
         Ok(out)
     }
@@ -787,9 +921,11 @@ impl Repository {
     }
 
     fn release_untracked(&self, prefix: &str, depth: usize, index: &Index, rules: &str, all: bool,
-        out: &mut Vector<Text>, budget: &mut usize) -> Result<(), RepositoryError> {
+        out: &mut Vector<Text>, budget: &mut usize,
+        read_children: &impl Fn(&str, usize) -> Result<Vector<mrml_runtime::DirectoryEntry>, FileError>,
+    ) -> Result<(), RepositoryError> {
         if depth > MAX_DEPTH { return Err(RepositoryError::TooDeep); }
-        for entry in read_directory(&join_path(&self.worktree,prefix))? {
+        for entry in read_children(prefix, *budget)? {
             let name = entry.name.as_str();
             if depth == 0 && name == ".git" { continue; }
             *budget = budget.checked_sub(1).ok_or(RepositoryError::TooManyFiles)?;
@@ -798,7 +934,7 @@ impl Repository {
                 return Err(RepositoryError::UnsupportedLayout);
             }
             let path = mrml_runtime::mrml_format!("{prefix}{name}");
-            if index.entry(&path).is_some() { continue; }
+            if index.entries.binary_search_by(|entry| entry.path.cmp(&path)).is_ok() { continue; }
             let ignored = rules.lines().filter(|r| !r.is_empty() && !r.starts_with('#')).any(|r| {
                 let pattern = r.trim_end_matches('/');
                 let pattern = pattern.strip_prefix("**/").unwrap_or(pattern);
@@ -810,7 +946,7 @@ impl Repository {
             if entry.is_directory {
                 let dir = mrml_runtime::mrml_format!("{path}/");
                 let before = out.len();
-                self.release_untracked(&dir,depth+1,index,rules,all,out,budget)?;
+                self.release_untracked(&dir,depth+1,index,rules,all,out,budget,read_children)?;
                 if !all && out.len() > before && !index.entries.iter().any(|e| e.path.starts_with(dir.as_str())) {
                     out.truncate(before); out.push(dir);
                 }

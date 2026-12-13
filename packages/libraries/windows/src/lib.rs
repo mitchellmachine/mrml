@@ -853,11 +853,46 @@ impl NativeDirectory {
     }
 
     pub fn next(&mut self, name: &mut [u16; 260]) -> Option<(usize, bool, bool)> {
+        if self.advance(false).ok()? {
+            self.copy_entry(name)
+        } else {
+            None
+        }
+    }
+
+    /// Reads one entry, reserving `Ok(None)` for verified end-of-directory.
+    pub fn next_checked(&mut self, name: &mut [u16; 260]) -> Result<Option<(usize, bool, bool)>, u32> {
+        const ERROR_INVALID_DATA: u32 = 13;
+        if self.advance(true)? {
+            self.copy_entry(name).map(Some).ok_or(ERROR_INVALID_DATA)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn advance(&mut self, check_error: bool) -> Result<bool, u32> {
+        const ERROR_NO_MORE_FILES: u32 = 18;
         if self.first {
             self.first = false;
-        } else if unsafe { FindNextFileW(self.find, &mut self.data) } == 0 {
-            return None;
+            return Ok(true);
         }
+        // SAFETY: the search handle and its writable result record are live.
+        // Checked callers inspect the thread's error immediately after a failure.
+        unsafe {
+            if FindNextFileW(self.find, &mut self.data) != 0 {
+                return Ok(true);
+            }
+            if check_error {
+                let error = GetLastError();
+                if error != ERROR_NO_MORE_FILES {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn copy_entry(&self, name: &mut [u16; 260]) -> Option<(usize, bool, bool)> {
         let len = self.data.file_name.iter().position(|unit| *unit == 0)?;
         name[..len].copy_from_slice(&self.data.file_name[..len]);
         const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;

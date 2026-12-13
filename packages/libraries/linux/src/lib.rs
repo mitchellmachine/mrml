@@ -1885,7 +1885,48 @@ impl NativeDirectory {
     }
 
     pub fn next<'a>(&mut self, name: &'a mut [u8; 256]) -> Option<(&'a [u8], bool, bool)> {
-        let entry = unsafe { readdir(self.0).as_ref()? };
+        Self::copy_entry(self.read_entry(false).ok().flatten()?, name)
+    }
+
+    /// Reads one entry, reserving `Ok(None)` for verified end-of-directory.
+    pub fn next_checked<'a>(
+        &mut self,
+        name: &'a mut [u8; 256],
+    ) -> Result<Option<(&'a [u8], bool, bool)>, c_int> {
+        Ok(self.next_checked_with_inode(name)?
+            .map(|(name, _, is_directory, is_symlink)| (name, is_directory, is_symlink)))
+    }
+
+    /// Like `next_checked`, with the inode of the entry on the directory's filesystem.
+    pub fn next_checked_with_inode<'a>(
+        &mut self,
+        name: &'a mut [u8; 256],
+    ) -> Result<Option<(&'a [u8], u64, bool, bool)>, c_int> {
+        const EIO: c_int = 5;
+        let Some(entry) = self.read_entry(true)? else { return Ok(None) };
+        let (name, is_directory, is_symlink) = Self::copy_entry(entry, name).ok_or(EIO)?;
+        Ok(Some((name, entry.inode, is_directory, is_symlink)))
+    }
+
+    fn read_entry(&mut self, check_error: bool) -> Result<Option<&Dirent>, c_int> {
+        // SAFETY: the stream is live and exclusively borrowed, and errno is thread-local.
+        // Checked callers clear it before readdir and inspect it immediately after a null.
+        unsafe {
+            if check_error {
+                *__errno_location() = 0;
+            }
+            let entry = readdir(self.0).as_ref();
+            if check_error && entry.is_none() {
+                let error = *__errno_location();
+                if error != 0 {
+                    return Err(error);
+                }
+            }
+            Ok(entry)
+        }
+    }
+
+    fn copy_entry<'a>(entry: &Dirent, name: &'a mut [u8; 256]) -> Option<(&'a [u8], bool, bool)> {
         let len = entry.name.iter().position(|byte| *byte == 0)?;
         for (target, source) in name[..len].iter_mut().zip(&entry.name[..len]) {
             *target = *source as u8;
