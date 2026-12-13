@@ -103,6 +103,29 @@ impl GuestSpan {
     }
 }
 
+/// A checked borrow of the fixture's initial return and home slots.
+/// Zero in the return slot is an offline placeholder.
+#[derive(Debug, Eq, PartialEq)]
+pub struct InitialEntryStack<'a> {
+    window: Range<u64>,
+    prefix: Range<u64>,
+    bytes: &'a [u8; STACK_PREFIX],
+}
+
+impl InitialEntryStack<'_> {
+    pub fn window(&self) -> Range<u64> {
+        self.window.clone()
+    }
+
+    pub fn prefix(&self) -> Range<u64> {
+        self.prefix.clone()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
 /// Two disjoint, disposable byte slices supplied by the fixture caller.
 /// The writable window contains the active stack. An optional readonly
 /// window can supply input from the admitted image.
@@ -145,6 +168,27 @@ impl<'a> ConsoleGuestBytes<'a> {
         let rsp = end.checked_sub(STACK_PREFIX as u64)?;
         let span = self.call_stack(rsp, STACK_PREFIX)?;
         Some(span.start..span.end)
+    }
+
+    /// Checks just the bounded ABI prefix of a proposed initial stack.
+    /// The fixture starts with zero placeholders in the return and home slots.
+    pub fn initial_entry_stack(&self) -> Option<InitialEntryStack<'_>> {
+        let prefix = self.entry_stack_prefix()?;
+        let bytes: &[u8; STACK_PREFIX] = self
+            .read(GuestSpan {
+                start: prefix.start,
+                end: prefix.end,
+            })?
+            .try_into()
+            .ok()?;
+        if *bytes != [0; STACK_PREFIX] {
+            return None;
+        }
+        Some(InitialEntryStack {
+            window: self.writable_span.start..self.writable_span.end,
+            prefix,
+            bytes,
+        })
     }
 
     fn call_stack(&self, rsp: u64, len: usize) -> Option<GuestSpan> {

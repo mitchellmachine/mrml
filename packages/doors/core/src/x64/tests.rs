@@ -357,3 +357,22 @@ fn checks_entry_prefix_against_the_writable_window_after_alignment() {
     let memory = ConsoleGuestBytes::new(base, &mut short, Some((DATA_BASE, DATA))).unwrap();
     assert_eq!(memory.entry_stack_prefix(), None);
 }
+
+
+#[test]
+fn validates_only_the_initial_return_and_home_slots() {
+    let mut stack = [0xa5; 128];
+    stack[88..].fill(0);
+    let view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let initial = view.initial_entry_stack().unwrap();
+    assert_eq!(initial.window(), STACK_BASE..STACK_BASE + 128);
+    assert_eq!(initial.prefix(), STACK_BASE + 88..STACK_BASE + 128);
+    assert_eq!(initial.bytes(), &[0; STACK_PREFIX]);
+
+    for offset in [88, 96] {
+        stack[offset] = 1;
+        let view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+        assert_eq!(view.initial_entry_stack(), None);
+        stack[offset] = 0;
+    }
+}
