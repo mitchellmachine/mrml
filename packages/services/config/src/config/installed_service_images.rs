@@ -168,8 +168,7 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
     ) -> Result<R, RecoveredServicePairError<B::Error>> {
         let [first, second] = reads;
         let mut buffers = [ReadScratch(first.output), ReadScratch(second.output)];
-        self.check_pair_owner(session, request)?;
-        session.check_pair_handoff(handoff).map_err(RecoveredServicePairError::Read)?;
+        self.check_pair_owner(session, handoff, request)?;
         let principal = session.installed().principal;
         let grants = self.configuration().recovered().authorities();
         let [ping, pong] = grants.select_file_read_pair(principal, [
@@ -186,6 +185,7 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
 
     fn check_pair_owner<B: BlockServiceBackend, const D: usize, const N: usize, const E: usize, const O: usize>(
         &self, session: &RecoveredInstalledStableTotalSystemSelection<'_, B, D, N, E, O>,
+        handoff: &BootHandoff,
         request: &ServicePairProvisionRequest,
     ) -> Result<(), RecoveredServicePairError<B::Error>> {
         let admission = self.installed_admission();
@@ -199,6 +199,10 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
         {
             return Err(RecoveredServicePairError::OwnerMismatch);
         }
+        let recovery = handoff.recovery_state().ok_or(RecoveredServicePairError::OwnerMismatch)?;
+        self.configuration().recovered().validate_delivered_recovery(recovery)
+            .map_err(|_| RecoveredServicePairError::OwnerMismatch)?;
+        session.check_pair_handoff(handoff).map_err(RecoveredServicePairError::Read)?;
         Ok(())
     }
 
@@ -233,7 +237,7 @@ impl<const G: usize, const S: usize, const A: usize, const K: usize>
     ) -> Result<R, RecoveredServicePairError<B::Error>> {
         let installed = session.installed();
         let grants = self.configuration().recovered().authorities();
-        let checked = self.check_pair_owner(session, request).and_then(|()| {
+        let checked = self.check_pair_owner(session, handoff, request).and_then(|()| {
             self.check_pair_file_reads(installed, reads.each_ref().map(|r| (r.file.0, r.handle)))
                 .then_some(()).ok_or(RecoveredServicePairError::FileAuthority)
         });

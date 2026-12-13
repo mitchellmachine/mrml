@@ -2820,6 +2820,21 @@ pub(crate) mod tests {
             StorageRights::READ), Ok(object(9)));
         let mut a = [0xa5; 16];
         let mut b = [0xa5; 16];
+        let (stale_encoded, stale_len) = crate::tests::hosted_handoff_with_override(
+            7, Some(volume().bytes()), 14, None,
+        );
+        let stale = BootHandoff::decode(&stale_encoded[..stale_len], |_| {}).unwrap();
+        let result = owner.with_recovered_service_pair(&mut session, &stale, request, roles, [
+            InstalledServiceRead { file: (object(13), CONFIGURATION_GENERATION),
+                handle, root: &key, output: &mut a },
+            InstalledServiceRead { file: (object(14), CONFIGURATION_GENERATION),
+                handle, root: &other_key, output: &mut b },
+        ], |_| panic!("stale handoff reached service visitor"));
+        assert!(matches!(result, Err(RecoveredServicePairError::OwnerMismatch)));
+        assert_eq!((a, b), ([0; 16], [0; 16]));
+        assert_eq!(grants.len(), 1);
+        a.fill(0xa5);
+        b.fill(0xa5);
         let result = owner.with_recovered_service_pair(&mut session, &boot, request, roles, [
             InstalledServiceRead { file: (object(13), CONFIGURATION_GENERATION),
                 handle, root: &key, output: &mut a },
