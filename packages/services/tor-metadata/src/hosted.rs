@@ -1,8 +1,10 @@
 use super::{MAX_SYSTEM_RELEASE_BYTES, ReadError};
 
+pub(crate) const MAX_RESPONSE_HEAD_BYTES: usize = 8192;
+
 /// Parse an isolated header block without the terminating CRLF pair.
 pub fn body_length(head: &[u8]) -> Result<usize, ReadError> {
-    if head.len() > 8192 - 4 {
+    if head.len() > MAX_RESPONSE_HEAD_BYTES - 4 {
         return Err(ReadError::TooLarge);
     }
     let head = core::str::from_utf8(head).map_err(|_| ReadError::InvalidFrame)?;
@@ -48,19 +50,39 @@ pub fn body_length(head: &[u8]) -> Result<usize, ReadError> {
     }
 }
 
+/// Locate the declared body range once the complete header is present.
+/// A caller extending a previously checked prefix only needs to recheck the
+/// last three bytes of that prefix for a split header terminator.
+pub(crate) fn response_extent(
+    response: &[u8],
+    previously_checked: usize,
+) -> Result<Option<core::ops::Range<usize>>, ReadError> {
+    let prefix = &response[..response.len().min(MAX_RESPONSE_HEAD_BYTES)];
+    let start = previously_checked.min(prefix.len()).saturating_sub(3);
+    let Some(offset) = prefix[start..]
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+    else {
+        return if prefix.len() == MAX_RESPONSE_HEAD_BYTES {
+            Err(ReadError::TooLarge)
+        } else {
+            Ok(None)
+        };
+    };
+    let head_end = start + offset;
+    let length = body_length(&prefix[..head_end])?;
+    let body_start = head_end + 4;
+    Ok(Some(body_start..body_start + length))
+}
+
 /// Borrow the body from one complete, bounded response supplied by the
 /// transport owner. This framing check grants no release or route authority.
 pub fn response_body(response: &[u8]) -> Result<&[u8], ReadError> {
-    const MAX_HEAD: usize = 8192;
-    let prefix = &response[..response.len().min(MAX_HEAD)];
-    let head_end = prefix.windows(4).position(|bytes| bytes == b"\r\n\r\n")
-        .ok_or(if prefix.len() == MAX_HEAD { ReadError::TooLarge } else { ReadError::InvalidFrame })?;
-    let length = body_length(&prefix[..head_end])?;
-    let body = &response[head_end + 4..];
-    if body.len() != length {
+    let body = response_extent(response, 0)?.ok_or(ReadError::InvalidFrame)?;
+    if response.len() != body.end {
         return Err(ReadError::InvalidFrame);
     }
-    Ok(body)
+    Ok(&response[body])
 }
 
 #[cfg(test)]

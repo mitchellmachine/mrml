@@ -4,12 +4,14 @@ use super::{
     AdmittedStream, Capability, CapabilitySpace, GuestStream, InstalledLink, Poll, ReadError,
     Selection, TorMetadataService,
 };
+#[cfg(test)]
 use crate::intake::response::response_body;
+use crate::intake::response::{MAX_RESPONSE_HEAD_BYTES, response_extent};
 use mrml_package_format::MAX_SYSTEM_RELEASE_BYTES;
 use mrml_runtime::Vector;
 use mrml_tls::MetadataOriginPolicy;
 
-const MAX_FRAME: usize = 8192 + MAX_SYSTEM_RELEASE_BYTES;
+const MAX_FRAME: usize = MAX_RESPONSE_HEAD_BYTES + MAX_SYSTEM_RELEASE_BYTES;
 
 enum NextAttempt {
     First,
@@ -158,27 +160,107 @@ fn collect<L: InstalledLink>(
     let mut response = origin
         .request_installed(lease, may_transfer)
         .map_err(|_| ReadError::TlsRejected)?;
+    collect_response(
+        |chunk| {
+            response
+                .read_until_close(chunk)
+                .map_err(|_| ReadError::TlsRejected)
+        },
+        may_transfer,
+    )
+}
+
+/// The reader reports zero only after authenticated TLS close.
+fn collect_response(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, ReadError>,
+    may_transfer: &dyn Fn() -> bool,
+) -> Result<Vector<u8>, ReadError> {
     let mut bytes = Vector::new();
     let mut chunk = [0; 4096];
+    let mut frame_end = None;
     while may_transfer() {
-        let n = response
-            .read_until_close(&mut chunk)
-            .map_err(|_| ReadError::TlsRejected)?;
+        let n = read(&mut chunk)?;
         if !may_transfer() {
             break;
         }
         if n == 0 {
-            response_body(&bytes)?;
-            return Ok(bytes);
+            return if frame_end == Some(bytes.len()) {
+                Ok(bytes)
+            } else {
+                Err(ReadError::InvalidFrame)
+            };
         }
-        if n > MAX_FRAME - bytes.len() {
+
+        let checked = bytes.len();
+        if n > MAX_FRAME - checked {
             return Err(ReadError::TooLarge);
         }
+        if frame_end.is_some_and(|end| checked + n > end) {
+            return Err(ReadError::InvalidFrame);
+        }
+        let chunk = chunk.get(..n).ok_or(ReadError::InvalidFrame)?;
         bytes
-            .try_extend_from_slice(&chunk[..n])
+            .try_extend_from_slice(chunk)
             .map_err(|_| ReadError::Unavailable)?;
+        if frame_end.is_none() {
+            frame_end = response_extent(&bytes, checked)?.map(|body| body.end);
+            if frame_end.is_some_and(|end| bytes.len() > end) {
+                return Err(ReadError::InvalidFrame);
+            }
+        }
     }
     Err(ReadError::Unavailable)
+}
+
+#[cfg(test)]
+fn collect_fixture(parts: &[&[u8]]) -> (Result<Vector<u8>, ReadError>, usize) {
+    let mut reads = 0;
+    let result = collect_response(
+        |out| {
+            let part = parts.get(reads).ok_or(ReadError::TlsRejected)?;
+            reads += 1;
+            out[..part.len()].copy_from_slice(part);
+            Ok(part.len())
+        },
+        &|| true,
+    );
+    (result, reads)
+}
+
+#[cfg(test)]
+#[test]
+fn fragmented_release_requires_exact_length_and_authenticated_close() {
+    let (response, reads) = collect_fixture(&[
+        b"HTTP/1.1 200 OK\r\nContent-Len",
+        b"gth: 5\r\n\r",
+        b"\nal",
+        b"pha",
+        b"",
+    ]);
+    let expected = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nalpha";
+    assert_eq!(&response.unwrap()[..], expected);
+    assert_eq!(reads, 5);
+
+    let (missing_close, _) = collect_fixture(&[expected]);
+    assert!(matches!(missing_close, Err(ReadError::TlsRejected)));
+    let (short, _) = collect_fixture(&[&expected[..expected.len() - 1], b""]);
+    assert!(matches!(short, Err(ReadError::InvalidFrame)));
+}
+
+#[cfg(test)]
+#[test]
+fn release_collector_refuses_bytes_past_the_declared_length_without_another_read() {
+    let complete = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nalpha";
+    let (trailing, reads) = collect_fixture(&[complete, b"x", b""]);
+    assert!(matches!(trailing, Err(ReadError::InvalidFrame)));
+    assert_eq!(reads, 2);
+
+    let (same_chunk, reads) = collect_fixture(&[
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nalphax",
+        b"",
+    ]);
+    assert!(matches!(same_chunk, Err(ReadError::InvalidFrame)));
+    assert_eq!(reads, 1);
 }
 
 #[cfg(test)]
