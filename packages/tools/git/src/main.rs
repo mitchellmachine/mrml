@@ -2146,6 +2146,7 @@ enum InspectionStatus {
         nul: bool,
         v2: bool,
         branch: bool,
+        exact_renames: bool,
     },
 }
 
@@ -2154,6 +2155,7 @@ enum StatusUsage<'a> {
     InvalidUntrackedMode(&'a str),
     MissingPorcelain,
     BranchRequiresV2,
+    ExactRenamesRequireV2Nul,
 }
 
 impl core::fmt::Display for StatusUsage<'_> {
@@ -2163,6 +2165,7 @@ impl core::fmt::Display for StatusUsage<'_> {
             Self::InvalidUntrackedMode(mode) => write!(f, "invalid untracked files mode '{mode}'"),
             Self::MissingPorcelain => f.write_str("status options require --porcelain or -z"),
             Self::BranchRequiresV2 => f.write_str("--branch requires --porcelain=v2"),
+            Self::ExactRenamesRequireV2Nul => f.write_str("--find-renames=100% requires --porcelain=v2 -z"),
         }
     }
 }
@@ -2175,12 +2178,14 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
         return Ok(Some(InspectionStatus::Branch));
     }
     let (mut porcelain, mut nul, mut branch) = (None, false, None);
+    let mut exact_renames = false;
     let mut untracked_mode = None;
     for arg in args {
         let option = arg.as_str();
         match option {
             "--porcelain" | "--porcelain=v1" => porcelain = Some(false),
             "--porcelain=v2" => porcelain = Some(true),
+            "--find-renames=100%" => exact_renames = true,
             "--branch" | "-b" => branch = Some(true),
             "--no-branch" => branch = Some(false),
             "-z" => nul = true,
@@ -2202,7 +2207,10 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
     if !v2 && branch.is_some() {
         return Err(StatusUsage::BranchRequiresV2);
     }
-    Ok(Some(InspectionStatus::Porcelain { untracked, nul, v2, branch: branch.unwrap_or(false) }))
+    if exact_renames && (!v2 || !nul) {
+        return Err(StatusUsage::ExactRenamesRequireV2Nul);
+    }
+    Ok(Some(InspectionStatus::Porcelain { untracked, nul, v2, branch: branch.unwrap_or(false), exact_renames }))
 }
 
 fn fatal_status_usage(error: StatusUsage<'_>) -> mrml_error::Error {
@@ -2253,7 +2261,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 InspectionStatus::Branch => Repository::short_branch_status_at(start),
                 InspectionStatus::Porcelain { untracked, nul, v2: false, .. } =>
                     Repository::release_porcelain_with_options(start, untracked, nul),
-                InspectionStatus::Porcelain { untracked, nul, v2: true, branch } =>
+                InspectionStatus::Porcelain { untracked, v2: true, branch, exact_renames: true, .. } =>
+                    Repository::release_porcelain_v2_exact_renames_at(start, untracked, branch),
+                InspectionStatus::Porcelain { untracked, nul, v2: true, branch, exact_renames: false } =>
                     Repository::release_porcelain_v2_at(start, untracked, branch, nul),
             }.map_err(|error| {
                 if matches!(error, RepositoryError::InvalidStatusUntrackedMode) {

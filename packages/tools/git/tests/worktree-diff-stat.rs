@@ -1103,8 +1103,63 @@ fn staged_raw_fixture(
         println!("PASS {format}: the raw exact matcher accepts 128 pairs and refuses either side at 129");
     }    println!("PASS {format}: {comparisons} exact staged raw comparisons and {refusals} empty-output refusals");
 }
+fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let repo = root.join(format);
+    fs::create_dir(&repo).unwrap();
+    fs::create_dir_all(repo.join("xdg/git")).unwrap();
+    let invoke = |exe: &Path, args: &[&str]| {
+        command(exe, &repo, root, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", repo.join("xdg"))
+            .output().unwrap()
+    };
+    let git = |args: &[&str]| checked(invoke(stock, args));
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    fs::write(repo.join("from.txt"), b"rename contents\n").unwrap();
+    git(&["add", "--", "from.txt"]);
+    checked(command(stock, &repo, root, &["commit", "-qm", "Status rename fixture"])
+        .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output().unwrap());
+
+    let id = String::from_utf8(git(&["rev-parse", "HEAD:from.txt"])).unwrap();
+    let id = id.trim_end();
+    let usual = ["status", "--porcelain=v2", "-z", "-uno"];
+    let exact = ["status", "--porcelain=v2", "-z", "-uno", "--find-renames=100%"];
+    let snapshot = || ["index", "HEAD", "refs/heads/main", "config"]
+        .map(|name| fs::read(repo.join(".git").join(name)).unwrap());
+    let compare = |args: &[&str], expected: &[u8]| {
+        let before = snapshot();
+        for exe in [stock, native] {
+            let actual = invoke(exe, args);
+            assert!(actual.status.success() && actual.stderr.is_empty(), "{format}: {actual:?}");
+            assert_eq!(actual.stdout, expected, "{format}: {args:?}");
+            assert_eq!(snapshot(), before);
+        }
+    };
+    fs::write(repo.join("from.txt"), b"unstaged contents\n").unwrap();
+    compare(&usual, format!("1 .M N... 100644 100644 100644 {id} {id} from.txt\0").as_bytes());
+    fs::write(repo.join("from.txt"), b"rename contents\n").unwrap();
+
+    git(&["mv", "from.txt", "to space.txt"]);
+    compare(&exact, format!("2 R. N... 100644 100644 100644 {id} {id} R100 to space.txt\0from.txt\0").as_bytes());
+    fs::write(repo.join("to space.txt"), b"edited after staging\n").unwrap();
+    compare(&exact, format!("2 RM N... 100644 100644 100644 {id} {id} R100 to space.txt\0from.txt\0").as_bytes());
+
+    fs::write(repo.join("other.txt"), b"rename contents\n").unwrap();
+    git(&["add", "--", "other.txt"]);
+    let before = snapshot();
+    let refused = invoke(native, &exact);
+    assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {refused:?}");
+    assert_eq!(snapshot(), before);
+    println!("{format}: default status, exact R100/RM record order, and ambiguous-pair refusal passed");
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    let status_exact_rename = args.get(3).is_some_and(|arg| arg == "--status-exact-rename");
     let integrated = args.get(3).is_some_and(|arg| arg == "--staged-raw-unborn-exact");
     let staged_raw_exact = args.get(3).is_some_and(|arg| arg == "--staged-raw-exact");
     let staged_numstat_nul = args.get(3).is_some_and(|arg| arg == "--staged-numstat-nul");
@@ -1120,7 +1175,7 @@ fn main() {
     let path_detail = args.get(3).is_some_and(|arg| arg == "--path-detail");
     assert_eq!(
         args.len(),
-        if integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_raw || cached || detail || cached_detail || head_detail || path_detail {
+        if status_exact_rename || integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_raw || cached || detail || cached_detail || head_detail || path_detail {
             4
         } else {
             3
@@ -1130,10 +1185,12 @@ fn main() {
     assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
     fs::create_dir(root).unwrap();
     for format in ["sha1", "sha256"] {
-        if integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_raw {
+        if status_exact_rename || integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_raw {
             let scope = root.join(format);
             fs::create_dir_all(scope.join("temp")).unwrap();
-            if rename_report {
+            if status_exact_rename {
+                status_exact_rename_fixture(stock, native, &scope, format);
+            } else if rename_report {
                 staged_stat_rename_fixture(stock, native, &scope, format);
             } else if stat_summary || staged_summary || staged_integration {
                 staged_summary_fixture(stock, native, &scope, format, staged_integration, stat_summary);

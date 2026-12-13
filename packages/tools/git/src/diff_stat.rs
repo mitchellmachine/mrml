@@ -227,7 +227,7 @@ impl ListingSelection<'_> {
 
 type ComparedEntries<'a> = (Option<&'a IndexEntry>, Option<&'a IndexEntry>);
 
-fn pair_exact_renames(changes: &mut [ComparedEntries<'_>]) -> Result<(), RepositoryError> {
+pub(super) fn pair_exact_renames(changes: &mut [ComparedEntries<'_>]) -> Result<(), RepositoryError> {
     const MAX_CANDIDATES: usize = 128;
     let mut deletes = Vector::new();
     let mut adds = Vector::new();

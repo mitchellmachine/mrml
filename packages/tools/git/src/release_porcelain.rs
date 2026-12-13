@@ -109,7 +109,7 @@ fn record(out: &mut Text, x: char, y: char, path: &str, prefix: &str, nul: bool)
 enum StatusOutput {
     ShortBranch,
     V1 { nul: bool },
-    V2 { branch: bool, nul: bool },
+    V2 { branch: bool, nul: bool, exact_renames: bool },
 }
 
 fn append_v2(out: &mut Text, row: Text, nul: bool) -> Result<(), RepositoryError> {
@@ -134,10 +134,11 @@ fn tracked_v2(
         Some(entry) => (entry.mode, entry.id.to_hex()),
         None => (0, ObjectId::zero(format).to_hex()),
     };
+    let (kind, score) = if status.0 == 'R' { ("2", "R100 ") } else { ("1", "") };
     let (head_mode, head_id) = details(entries.0);
     let (index_mode, index_id) = details(entries.1);
     mrml_runtime::mrml_format!(
-        "1 {x}{y} N... {head_mode:06o} {index_mode:06o} {worktree_mode:06o} {head_id} {index_id} {path}"
+        "{kind} {x}{y} N... {head_mode:06o} {index_mode:06o} {worktree_mode:06o} {head_id} {index_id} {score}{path}"
     )
 }
 
@@ -305,7 +306,15 @@ impl Repository {
         branch: bool,
         nul: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul })
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul, exact_renames: false })
+    }
+
+    pub fn release_porcelain_v2_exact_renames_at(
+        start: &str,
+        untracked: Option<StatusUntracked>,
+        branch: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, exact_renames: true })
     }
 
     pub fn short_branch_status_at(start: &str) -> Result<Text, RepositoryError> {
@@ -422,6 +431,7 @@ impl Repository {
     ) -> Result<Text, RepositoryError> {
         let short_branch = matches!(output, StatusOutput::ShortBranch);
         let v2 = matches!(output, StatusOutput::V2 { .. });
+        let exact_renames = matches!(output, StatusOutput::V2 { exact_renames: true, .. });
         let print_branch = short_branch || matches!(output, StatusOutput::V2 { branch: true, .. });
         let nul = matches!(output, StatusOutput::V1 { nul: true } | StatusOutput::V2 { nul: true, .. });
         #[cfg(windows)]
@@ -578,9 +588,19 @@ impl Repository {
             repo.check_tracked_attribute_scope(&index)?;
         }
         let ignore_case = repo.config_value("core","ignorecase")?.as_deref() == Some("true");
-        let mut paths: Vector<Text> = base.entries.iter().chain(index.entries.iter()).map(|e| e.path.clone()).collect();
-        paths.sort_unstable_by(|a,b| a.as_bytes().cmp(b.as_bytes()));
+        let mut paths: Vector<&str> = base.entries.iter().chain(index.entries.iter())
+            .map(|entry| entry.path.as_str()).collect();
+        paths.sort_unstable();
         let mut previous = "";
+        let mut rows = Vector::new();
+        for path in paths {
+            if path == previous { continue; }
+            previous = path;
+            rows.push((base.entry(path), index.entry(path)));
+        }
+        if exact_renames {
+            super::diff_stat::pair_exact_renames(&mut rows)?;
+        }
         let mut tracking = None;
         let mut out = if let (StatusOutput::V2 { branch: true, .. }, Some((name, id))) = (&output, &branch) {
             let mut out = Text::new();
@@ -627,12 +647,11 @@ impl Repository {
         };
         let mut added = false;
         let mut deleted = false;
-        for path in &paths {
-            if path.as_str() == previous { continue; }
-            previous = path;
-            let h = base.entry(path);
-            let i = index.entry(path);
+        for (h, i) in rows {
+            let Some(entry) = i.or(h) else { continue };
+            let path = &entry.path;
             let x = match (h,i) {
+                (Some(a),Some(b)) if a.path != b.path => 'R',
                 (None,Some(_)) => { added = true; 'A' }
                 (Some(_),None) => { deleted = true; 'D' }
                 (Some(a),Some(b)) if a.id != b.id || a.mode != b.mode => 'M',
@@ -676,6 +695,10 @@ impl Repository {
             if x != ' ' || y != ' ' {
                 if v2 {
                     append_v2(&mut out, tracked_v2(repo.object_format, (x, y), (h, i), worktree_mode, path), nul)?;
+                    if x == 'R' {
+                        let source = h.ok_or(RepositoryError::UnsupportedLayout)?;
+                        append_v2(&mut out, source.path.clone(), true)?;
+                    }
                 } else {
                     record(&mut out, x, y, path, &prefix, nul)?;
                 }
