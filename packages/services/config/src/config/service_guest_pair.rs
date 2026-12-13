@@ -167,9 +167,8 @@ impl<C> RecoveredStoppedWorkloads<C> {
     pub fn try_prepare<T, E>(
         self,
         build: impl FnOnce(CompletedStoppedWorkloads<'_>) -> Result<T, E>,
-    ) -> Result<(T, C), (E, Self)> {
-        let (result, recovered) = prepare_with_owner(self, |held| build((held.lend)(&held.owner)))?;
-        Ok((result, recovered.owner))
+    ) -> Result<(T, Self), (E, Self)> {
+        prepare_with_owner(self, |held| build((held.lend)(&held.owner)))
     }
 }
 

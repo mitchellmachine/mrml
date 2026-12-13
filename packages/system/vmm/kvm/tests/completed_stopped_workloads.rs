@@ -43,8 +43,13 @@ impl mrml_config::FixtureWorkloadReceiver for SlotReceiver<'_> {
                 recovered,
             })?;
         // Recovery has consumed its one-use permit and reaped both workers.
-        let system = mrml_kvm::KvmSystem::open()
-            .map_err(|e| Backend(std::io::Error::other(format!("open KVM: {e:?}"))))?;
+        let system = match mrml_kvm::KvmSystem::open() {
+            Ok(system) => system,
+            Err(error) => return Err(BeforeRegistration {
+                error: std::io::Error::other(format!("open KVM: {error:?}")),
+                recovered: pair.return_unregistered(),
+            }),
+        };
         match system.with_recovered_workload_slots(pair, |[ping, pong]| {
             if ping.service().domain() == pong.service().domain()
                 || ping.staging_object() == pong.staging_object()
@@ -56,6 +61,11 @@ impl mrml_config::FixtureWorkloadReceiver for SlotReceiver<'_> {
             Ok(())
         }) {
             Ok(()) => { *self.0 = true; Ok(()) },
+            Err(mrml_kvm::StoppedWorkloadTransferError::BeforeRegistration { error, recovered }) =>
+                Err(BeforeRegistration {
+                    error: std::io::Error::other(format!("before registration: {error:?}")),
+                    recovered,
+                }),
             Err(mrml_kvm::StoppedWorkloadTransferError::Withdrawn(e)) =>
                 Err(Backend(std::io::Error::other(format!("withdrawn: {e:?}")))),
             Err(mrml_kvm::StoppedWorkloadTransferError::Retained(held)) => {
