@@ -116,14 +116,14 @@ calls use a capability-preserving transport. Windows and Linux host tools
 are outside the MRML OS execution policy; they do not authorize a native
 MRML OS placement.
 
-## Planned Wine compatibility
+## Planned Windows compatibility
 
-MRML is designing a gVisor-inspired Wine compatibility microVM for Windows
-applications. Wine and its application stay in a separately admitted legacy
-compatibility guest; Gigakernel supplies the isolation, and MRML services
-broker only explicitly granted resources. See the [Wine microVM design](WINE_MICROVM.md)
-for the proposed architecture and qualification gates. This does not change
-native application admission or establish Windows app support.
+MRML is designing a first-party Rust compatibility layer for Windows
+applications in a gVisor-inspired microVM. Gigakernel supplies the isolation
+and MRML services broker only explicitly granted resources. See the
+[Windows compatibility design](WINE_MICROVM.md) for the proposed architecture
+and qualification gates. There is no Wine, gVisor, Windows or Linux runtime
+dependency and no change to native application admission.
 
 ## WebAssembly and browser execution
 

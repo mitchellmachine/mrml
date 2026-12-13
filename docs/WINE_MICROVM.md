@@ -1,121 +1,119 @@
-# Wine compatibility on Gigakernel
+# First-party Windows compatibility on Gigakernel
 
-**Status: planned.** MRML is designing a Windows application compatibility
-profile using upstream Wine in a dedicated, gVisor-inspired microVM. No Wine
-runtime is integrated into MRML OS and no Windows application is qualified
-under this profile. Existing Wine runs in the build and compiler notes are
-hosted toolchain tests, not evidence for this design.
+**Status: planned.** MRML is designing a Wine-like compatibility layer in
+first-party Rust. It will implement selected Windows interfaces directly in a
+gVisor-inspired Gigakernel microVM. It will not run or incorporate Wine,
+gVisor, a Windows or Linux guest kernel, or Windows system DLLs. Existing
+hosted Wine toolchain tests are separate. This document describes the design,
+not an implemented runtime or a Windows application support claim.
 
-[Wine](https://www.winehq.org/about) translates Windows APIs to Unix operations.
-Gigakernel will not implement Win32, load Windows drivers, or introduce a Linux
-syscall ABI into its privileged core. Application binaries, Wine, its Unix-side
-libraries and its [wineserver](https://raw.githubusercontent.com/wine-mirror/wine/wine-11.0/server/wineserver.man.in)
-stay inside the admitted compatibility guest. The wine prefix stores app state;
-it is not an isolation boundary.
-
-## Proposed layers
+## Architecture
 
 ```text
-Windows app and its allowed helpers
-    -> upstream Wine and a private wineserver
-    -> Linux ABI inside the compatibility microVM
-       [development reference: minimal Linux guest]
-       [target: bounded MRML application kernel for the qualified ABI]
-    -> explicit, versioned MRML capability channels
-    -> separate file, display/input, and optional network brokers
+Untrusted x86-64 Windows application (PE32+) at guest user privilege
+    -> MRML-written Rust DLL entry points (Windows x64 ABI)
+    -> MRML Windows application kernel inside the microVM
+    -> explicitly granted MRML capability channels
+    -> separate services for console, files, display/input, and other resources
 
-Trusted Launcher + Gigakernel/VMM
-    -> admit and start the microVM
-    -> enforce memory, CPU, and capability boundaries
-    -> revoke and retire the microVM before reuse
+Trusted Launcher -> admits the image, profile, resources, and capabilities
+Gigakernel/VMM   -> isolates execution, controls mappings, and verifies teardown
 ```
 
-[gVisor](https://gvisor.dev/docs/) is the architectural reference: its Platform
-delivers Linux syscalls to a separate application kernel (Sentry); a separate
-Gofer mediates external filesystem access. MRML borrows the separation of the
-application kernel, isolation mechanism, and resource brokers. It does not
-import runsc, Sentry, or Gofer or claim gVisor-equivalent security. Linux
-operations are resolved inside the guest or translated into narrow MRML
-requests. The host does not receive raw guest syscalls.
+The analogy to [gVisor](https://gvisor.dev/docs/) is an application kernel
+between the program and real resources. MRML implements Windows userspace
+behavior instead of Linux syscalls. Neither Windows calls nor guest-provided
+handles, pointers, or paths are passed directly to a host OS. Gigakernel does
+not acquire a Win32 API or NT syscall implementation; the compatibility code
+stays in the microVM.
 
-- **Trusted Launcher and Gigakernel/VMM** apply
-  [Total MicroVM placement](ISOLATION_PLACEMENT.md), authenticate the selected
-  images, charge CPU and memory budgets, and bind the launch to the admitted
-  capability set. The profile gets no native fallback. A backend without the
-  required isolation or transport refuses the launch.
-- **Compatibility application kernel** is the target Linux-facing implementation,
-  isolated from the Gigakernel. It provides only the ABI needed by pinned Wine
-  builds and qualified apps: x86-64 process and thread lifecycle, virtual memory,
-  signals, clocks, futexes, file descriptors, and private local IPC. Enumerate
-  exact operations against a known reference guest rather than assuming Linux
-  parity. Unknown operations return the appropriate guest error or block
-  admission if the app requires them; none are forwarded to the host.
-- **Resource brokers** are separate MRML services. Each request is scoped to the
-  current launch incarnation, an explicit object and rights, and a bounded
-  operation. Backing stays under the ownership of the service that provides it.
-  No general host-file or host-network interface is exposed through Wine.
-  Capability projection follows [PARAVIRTUAL_DEVICES.md](PARAVIRTUAL_DEVICES.md)
-  and the [security model](SECURITY.md).
+1. **PE admission and loading.** Reuse the applicable first-party PE32+ and
+   application-launch mechanisms, not the trusted boot-image admission policy.
+   Inspect the image against a versioned compatibility profile before running
+   it. Validate section ranges, entry point, relocations and imports using
+   Microsoft's [PE/COFF format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
+   Accept only the supported architecture and documented feature subset;
+   reject unsupported required imports or image features before entry.
+   Map supported code and data with write/execute separation. An owner-selected
+   digest pins an app but gives it no authority.
+2. **Rust ABI shims.** Supply first-party PE DLL exports with the documented
+   [Windows x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention).
+   These entry points marshal only supported operations and return the
+   documented Win32 result or error. A DLL name is a compatibility name, not
+   permission to load the corresponding Windows system DLL. There is no
+   host DLL lookup, Windows syscall-number passthrough or Linux ABI fallback.
+3. **Guest application kernel.** Keep Windows process state, handle tables
+   and later synchronization, file, and registry semantics in a dedicated
+   Rust component. A Windows handle is a guest-local reference with a type,
+   generation and rights, not a host handle or a Gigakernel capability.
+   The application executes at guest user privilege. The application kernel
+   controls guest-facing state and cannot allocate host mappings or create
+   its own outside authority. One app trust domain per microVM, with named
+   helper processes only inside that same budget and boundary.
+4. **Capability brokers.** Only launch-authorized projections cross into
+   separate MRML services. Translate a guest operation into a bounded
+   versioned request naming the granted object and rights. Bind it to the
+   current launch incarnation and reject cross-guest or stale requests.
+   Follow [capability projection](PARAVIRTUAL_DEVICES.md) and the
+   [security model](SECURITY.md). A compatibility component failure does
+   not grant the app direct access to backing memory, devices, or host paths.
 
-The first lab reference is a pinned minimal x86-64 Linux guest using the same
-planned outer launch and projection boundaries. Its Linux kernel and libraries
-provide a control for Wine behavior. The target replaces that guest ABI with
-first-party MRML components only as each necessary behavior is verified.
-The reference is not a production fallback or proof that the target works.
-Linux ELF userspace artifacts in either guest do not change the PE32+ boot
-format of the Gigakernel and loader.
+Write the compatibility code in original Rust using public interface
+specifications and first-party behavioral tests. Refer to
+[MRML's interoperability process](REVERSE_ENGINEERING.md) where documentary
+evidence is insufficient. Do not port or embed Wine or gVisor code, Windows
+system DLLs, or Linux libraries. A Windows application selected for a later
+test is a workload input, not a trusted dependency or a basis for general
+compatibility claims.
 
-## Default policy and lifecycle
+## Gigakernel security requirements
 
-| Area | Initial contract |
-| --- | --- |
-| Scope | One application trust domain and one private wineserver, runtime socket directory, and writable prefix per microVM. Allowed helper processes stay in that domain and its budgets. No cross-guest registry, socket, shared memory, or prefix reuse. |
-| Launch | An owner-approved manifest pins the guest image, Wine build, application package, ABI profile, limits, and requested capabilities. Signature establishes provenance, not authority; a Windows executable remains untrusted after admission. |
-| Data | Immutable guest base. Writes go to bounded private scratch. Read-only inputs are explicit file grants; persistent prefixes and exports are separate authorizations. No host-root drive mapping, home-directory mount, host credential access, or arbitrary host path lookup. |
-| Devices | No network, display, input, clipboard, audio, raw disks or GPU access in the first headless profile. Grant each later feature separately. Direct device passthrough is out of scope. |
-| Runtime | Enforce memory permissions and ownership, including write/execute separation. Defer applications that need unsupported dynamic-code policies, direct device access, Windows kernel drivers, or privileged anti-cheat components. |
-| Stop or failure | Stop the vCPUs and close admission, withdraw grants, drain or cancel in-flight operations, verify removal of mappings and projected endpoints, and scrub disposable backing before reuse. Stale handles cannot enter the next incarnation. Keep failed cleanup resources quarantined until retirement is verified. |
+- **Placement and identity:** Use [Total MicroVM placement](ISOLATION_PLACEMENT.md).
+  Require matching signed launch inputs, exact capability projections, and
+  reserved RAM, CPU, time, and output budgets. No native fallback. Keep
+  guest memory and host mappings under the existing owners.
+- **Memory and execution:** Enforce isolated address spaces, guarded stacks,
+  and write/execute separation, including across aliases. Apply required ASLR
+  and control-flow policy only through supported and verified mechanisms;
+  refuse an admission profile whose required protections are unavailable.
+  A hosted unit test is not evidence that these protections hold on hardware.
+- **No ambient devices:** The first profile gets only bounded console output
+  and process exit. No files outside the sealed workload, network, display,
+  clipboard, audio, GPU, physical device access, host folders, or credentials.
+  Later files and settings are per-app; explicit read imports and write
+  exports are different grants. Accessibility and focused input are separate
+  from display and from each other. No passthrough as a compatibility shortcut.
+- **Revocation and reuse:** Stop execution, withdraw capabilities, drain or
+  cancel pending requests, and verify endpoint and mapping retirement. Hold
+  backing under its owner until it is safe to scrub and reuse. Restart with a
+  new incarnation; old Windows handles and broker requests must fail.
 
-A later desktop profile can submit bounded CPU-rendered surfaces to the trusted
-compositor and receive only input for its focused surface. It must not receive
-host display-server sockets or global input. Surface pixels are not semantic
-accessibility. Accessibility and assistive input require their own scoped
-bridge and validation. Likewise, later network access must be through explicit
-connection grants rather than an ambient interface, and audio/GPU access
-requires separate capability and lifecycle qualification.
+[Existing signed hosted probes](ISOLATION_PLACEMENT.md#hosted-application-microvm-aslr)
+cover parts of launch and teardown. They do not qualify these new Win32
+interfaces or the production compatibility boundary. Keep strict boot
+qualification on physical hardware. Disposable KVM/WHP tests use non-strict
+profiles and must not be treated as proof of strict policy.
 
 ## Implementation and acceptance order
 
-1. **Reference control.** Pin a separate Linux/Wine lab image and a first-party
-   x86-64 PE console fixture. Record the exact image and input digests, expected
-   output and exit status on the reference. No outside software is fetched by
-   the guest during the run.
-2. **First Gigakernel-controlled run.** Use one disposable, non-strict microVM
-   fixture with no network, display or direct device access. Prove the required
-   image and capabilities were admitted, then capture the console result and
-   authenticated retirement. Run two isolated instances to show neither sees
-   the other's registry, private files or local IPC. Check denial for
-   ungranted files and network, revocation, and a clean restart with stale
-   handles rejected. Missing launch or cleanup evidence blocks the milestone.
-3. **Narrow the ABI.** Match the reference with a first-party application-kernel
-   profile and preserve the same negative and lifecycle tests. Track each
-   required operation and the evidence it has. Hosted KVM/WHP results and
-   native Gigakernel ownership are separate evidence; never test strict boot
-   in a VM or treat a hosted result as production qualification.
-4. **Expand only after the headless profile passes.** Add the mediated CPU
-   display and focused-input path. Qualify GUI behavior, accessibility,
-   storage persistence and any additional authority independently. Treat
-   WoW64/32-bit support, networking, audio, accelerated graphics and broader
-   application compatibility as separate milestones.
-
-The [existing hosted application probes](ISOLATION_PLACEMENT.md#hosted-application-microvm-aslr)
-exercise parts of signed launch and teardown, and capability projection has
-partial implementation. They do not establish that the reference Linux guest,
-Wine, or a production Windows compatibility service can run on Gigakernel.
-Verified mapping ownership, retirement, and broker handoffs remain gates.
-
-Wine and any reference Linux distribution stay separately sourced and pinned,
-not vendored into MRML or covered by its CC0 dedication. Before distributing
-any guest bundle, review the [upstream Wine license](https://raw.githubusercontent.com/wine-mirror/wine/wine-11.0/LICENSE)
-and the obligations for each bundled component. This design adds no upstream
-binaries or dependency to the MRML build.
+1. **Minimal ABI fixture.** Build an original Rust, no-CRT x86-64 PE32+ console
+   fixture using only supported subset exports such as `GetStdHandle`,
+   `WriteFile` and `ExitProcess`. Check the documented semantics with a Windows
+   reference run and record the exact bytes, expected output and exit status.
+   The Windows reference is not part of the MRML runtime.
+2. **Headless compatibility guest.** Verify bounded import resolution to
+   first-party shims, then run the exact fixture in an admitted microVM.
+   Check its output and authenticated exit. Verify missing required imports
+   refuse at admission. Run two fixture instances to demonstrate separate
+   handle state, denied ungranted access, verified cleanup, and stale-handle
+   refusal after replacement. Gate on functional and isolation evidence,
+   not on output alone.
+3. **Expand by tested behavior.** Qualify private files, process/thread APIs,
+   timers, synchronization, error and exception semantics, and later
+   per-app registry state. Maintain a versioned supported API/PE-feature
+   table. Unsupported required behavior makes that application unavailable.
+4. **Add desktop capability separately.** Start with a bounded CPU-rendered
+   surface and focused input; qualify semantic accessibility independently
+   of pixels. Networking, audio, GPU acceleration and 32-bit/WoW64-style
+   support are later milestones. Windows kernel drivers, privileged
+   anti-cheat, and arbitrary native/JIT execution are not part of this plan.
