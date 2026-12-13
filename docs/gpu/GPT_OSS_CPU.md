@@ -46,6 +46,21 @@ reported without a CPU retry.
 
 See the [patent engineering record](../patents/REVIEW_LOG.md#2026-12-09---hosted-gpt-oss-interactive-chat).
 
+### Experimental INT8 experts on CUDA
+
+Use **--backend cuda-int8-experts** with the hosted GPT-OSS 20B MXFP4 model
+to try the packed expert path. It rearranges only that session's resident
+expert weights and uses groupwise signed 8-bit activations for expert
+projections plus the INT8 vocabulary head. Attention and routing retain
+their ordinary CUDA arithmetic. **--backend cuda-int8** also uses signed 8-bit
+activations for the dense projections and a tiled vocabulary projection.
+Expect different generated tokens from
+regular CUDA; matching throughput does not establish matching quality.
+
+This does not enable the mode by default, change files on disk, or fall
+back to another backend. To compare outputs, open a separate session
+with **--backend cuda**. The 120B hybrid path is not supported in this mode.
+
 ### Experimental FP32 paired prefill
 
 Use **--backend cuda-paired** with the hosted 20B model to reduce the

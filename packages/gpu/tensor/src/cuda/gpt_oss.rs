@@ -111,12 +111,50 @@ const G20_INT8: &str = "rust_gpt20_vocab_int8";
 const G20_INT8_ROWS: usize = 8;
 const _: () = assert!(G20_VOCAB.is_multiple_of(G20_INT8_ROWS));
 
+// The experimental PTX repacks 16 rows per block in place. Every matrix
+// occupies its original byte extent; different live spans must not alias.
+const G20_INT8_TILE_ROWS: usize = 16;
+const G20_EXPERT_REPACK: &str = "rust_gpt20_expert_repack";
+const G20_EXPERT_NORM_PACK: &str = "rust_gpt20_int8_expert_pack_norm";
+const G20_EXPERT_GATEUP: &str = "rust_gpt20_int8_expert_gateup";
+const G20_EXPERT_ACT_PACK: &str = "rust_gpt20_expert_act_pack";
+const G20_EXPERT_DOWN: &str = "rust_gpt20_int8_expert_down";
+const G20_REPACK_SHARED: u32 = (G20_INT8_TILE_ROWS * (G20_DIM / 32) * 17) as u32;
+const G20_REPACK_BLOCKS: usize = 3 * G20_EXPERTS * G20_DIM / G20_INT8_TILE_ROWS;
+
+fn disjoint_extents(extents: &mut [Range<usize>]) -> bool {
+    extents.sort_unstable_by_key(|extent| extent.start);
+    extents.iter().all(|extent| !extent.is_empty())
+        && extents.windows(2).all(|pair| pair[0].end <= pair[1].start)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Graph20Mode {
     Fp32,
     PairedPrefill,
     Int8Head,
+    Int8Experts,
+    Int8,
 }
+
+impl Graph20Mode {
+    fn int8_head(self) -> bool {
+        matches!(self, Self::Int8Head | Self::Int8Experts | Self::Int8)
+    }
+
+    fn int8_experts(self) -> bool {
+        matches!(self, Self::Int8Experts | Self::Int8)
+    }
+}
+
+const G20_DENSE_ROWS: usize = 8;
+const G20_DENSE_REPACK: &str = "rust_gpt20_dense_repack";
+const G20_DENSE_PACK: &str = "rust_gpt20_dense_pack";
+const G20_DENSE_QKV: &str = "rust_gpt20_dense_qkv";
+const G20_DENSE_OUT: &str = "rust_gpt20_dense_output";
+const G20_TILED_VOCAB: &str = "rust_gpt20_tiled_vocab_int8";
+const G20_DENSE_SHARED: u32 = (G20_Q / 32 * G20_DENSE_ROWS * 34) as u32;
+const G20_VOCAB_SHARED: u32 = (G20_DIM / 32 * G20_DENSE_ROWS * 34) as u32;
 
 struct Graph20 {
     // Graph handles must be destroyed before the allocations they reference.
@@ -176,33 +214,52 @@ impl Graph20 {
         }
     }
 
-    fn capture(&self, owner: &Projections, output: bool, int8_head: bool) -> Result<CudaGraphExec> {
+    fn capture(&self, owner: &Projections, output: bool, mode: Graph20Mode) -> Result<CudaGraphExec> {
+        let full_int8 = mode == Graph20Mode::Int8;
         owner.device.capture(|| {
             let stage =
                 |id, grid, shared, layer| self.stage(owner, G20_SYMBOLS[id], grid, shared, layer);
             for layer in 0..G20_LAYERS as u32 {
                 stage(0, G20_NORM_BLOCKS, 0, layer)?;
-                stage(1, (G20_Q + 2 * G20_KV).div_ceil(8), 0, layer)?;
+                if full_int8 {
+                    self.stage(owner, G20_DENSE_PACK, G20_DIM.div_ceil(G20_THREADS), 0, 0)?;
+                    self.stage(owner, G20_DENSE_QKV, (G20_Q + 2 * G20_KV) / G20_DENSE_ROWS, 0, layer)?;
+                } else {
+                    stage(1, (G20_Q + 2 * G20_KV).div_ceil(8), 0, layer)?;
+                }
                 stage(2, ((G20_Q + G20_KV) / 2).div_ceil(128), 0, layer)?;
                 stage(3, 64, (G20_CONTEXT * 4) as u32, layer)?;
-                stage(4, G20_DIM.div_ceil(8), 0, layer)?;
+                if full_int8 {
+                    self.stage(owner, G20_DENSE_PACK, G20_Q / G20_THREADS, 0, 1)?;
+                    self.stage(owner, G20_DENSE_OUT, G20_DIM / G20_DENSE_ROWS, 0, layer)?;
+                } else {
+                    stage(4, G20_DIM.div_ceil(8), 0, layer)?;
+                }
                 stage(0, G20_NORM_BLOCKS, 0, layer + G20_LAYERS as u32)?;
                 self.route(owner, layer)?;
-                stage(6, (8 * G20_DIM).div_ceil(4), 0, layer)?;
-                stage(
-                    8,
-                    (4 * G20_DIM).div_ceil(G20_THREADS),
-                    0,
-                    layer + G20_LAYERS as u32,
-                )?;
-                stage(7, (4 * G20_DIM).div_ceil(4), 0, layer)?;
+                if mode.int8_experts() {
+                    self.stage(owner, G20_EXPERT_NORM_PACK, G20_DIM.div_ceil(G20_THREADS), 0, layer)?;
+                    self.stage(owner, G20_EXPERT_GATEUP, (8 * G20_DIM).div_ceil(16), 0, layer)?;
+                    self.stage(owner, G20_EXPERT_ACT_PACK, (4 * G20_DIM).div_ceil(G20_THREADS), 0, layer)?;
+                    self.stage(owner, G20_EXPERT_DOWN, (4 * G20_DIM).div_ceil(16), 0, layer)?;
+                } else {
+                    stage(6, (8 * G20_DIM).div_ceil(4), 0, layer)?;
+                    stage(
+                        8,
+                        (4 * G20_DIM).div_ceil(G20_THREADS),
+                        0,
+                        layer + G20_LAYERS as u32,
+                    )?;
+                    stage(7, (4 * G20_DIM).div_ceil(4), 0, layer)?;
+                }
                 stage(8, G20_DIM.div_ceil(128), 0, layer)?;
             }
             if output {
                 stage(0, G20_NORM_BLOCKS, 0, 2 * G20_LAYERS as u32)?;
-                if int8_head {
+                if mode.int8_head() {
                     self.stage(owner, G20_PACK, 1, 0, 0)?;
-                    self.stage(owner, G20_INT8, G20_VOCAB / G20_INT8_ROWS, 0, 0)?;
+                    let vocab = if full_int8 { G20_TILED_VOCAB } else { G20_INT8 };
+                    self.stage(owner, vocab, G20_VOCAB / G20_INT8_ROWS, 0, 0)?;
                 } else {
                     stage(9, G20_VOCAB.div_ceil(8), 0, 0)?;
                 }
@@ -218,6 +275,7 @@ pub(crate) struct Projections {
     graph20: Option<Graph20>,
     device: CudaDevice,
     lost: bool,
+    weights_repacked: bool,
     weights: CudaBuffer<u8>,
     skipped: Range<usize>,
     selected: Option<Vector<ResidentSpan>>,
@@ -350,6 +408,7 @@ impl Projections {
             graph20: None,
             device,
             lost: false,
+            weights_repacked: false,
             weights: CudaBuffer::alloc_on(0, length)?,
             skipped: 0..0,
             selected: None,
@@ -364,14 +423,17 @@ impl Projections {
         rotations: &[f32],
         mode: Graph20Mode,
     ) -> Result<()> {
-        if self.graph20.is_some()
+        if self.lost
+            || self.weights_repacked
+            || self.graph20.is_some()
             || self.selected.is_some()
             || !graph20_layout_matches(extents, rotations)
         {
             bail!("unexpected resident GPT-OSS graph geometry");
         }
         let paired_enabled = mode == Graph20Mode::PairedPrefill;
-        let int8_head = mode == Graph20Mode::Int8Head;
+        let int8_experts = mode.int8_experts();
+        let full_int8 = mode == Graph20Mode::Int8;
         let extra = if paired_enabled { BP_WORDS } else { 0 };
         let bytes = (G20_WORDS + extra) * 4 + rotations.len() * 4 + extents.len() * 8;
         let (available, _) = CudaDevice::get_memory_info(0)?;
@@ -379,20 +441,41 @@ impl Projections {
             bail!("not enough CUDA headroom for resident GPT-OSS working memory");
         }
         let mut plans = Vector::new();
+        let mut write_spans = Vector::new();
         for range in extents {
             let start = self
                 .resolved_range(range.start, range.end)
                 .filter(|p| !range.is_empty() && p.is_multiple_of(4))
                 .ok_or_else(|| anyhow!("invalid resident GPT-OSS graph weight extent"))?;
             plans.push(start as u64);
+            if int8_experts {
+                let end = start.checked_add(range.len())
+                    .filter(|end| *end <= self.weights.len())
+                    .ok_or_else(|| anyhow!("invalid INT8 resident weight extent"))?;
+                write_spans.push(start..end);
+            }
+        }
+        if int8_experts {
+            if !disjoint_extents(&mut write_spans) {
+                bail!("INT8 repacking requires disjoint resident tensor extents");
+            }
+            for symbol in [G20_EXPERT_REPACK, G20_EXPERT_NORM_PACK, G20_EXPERT_GATEUP,
+                G20_EXPERT_ACT_PACK, G20_EXPERT_DOWN] {
+                rust_ptx_function(symbol)?;
+            }
         }
         for symbol in G20_SYMBOLS {
             rust_ptx_function(symbol)?;
         }
         rust_ptx_function(G20_ROUTER_SELECT)?;
-        if int8_head {
+        if mode.int8_head() {
             rust_ptx_function(G20_PACK)?;
-            rust_ptx_function(G20_INT8)?;
+            rust_ptx_function(if full_int8 { G20_TILED_VOCAB } else { G20_INT8 })?;
+        }
+        if full_int8 {
+            for symbol in [G20_DENSE_REPACK, G20_DENSE_PACK, G20_DENSE_QKV, G20_DENSE_OUT] {
+                rust_ptx_function(symbol)?;
+            }
         }
         let mut runner = Graph20 {
             prefill: None,
@@ -405,8 +488,48 @@ impl Projections {
             plans: CudaBuffer::from_host_on(0, &plans)?,
             rotary: CudaBuffer::from_host_on(0, rotations)?,
         };
-        runner.prefill = Some(runner.capture(self, false, false)?);
-        runner.decode = Some(runner.capture(self, true, int8_head)?);
+        if int8_experts {
+            runner.control.copy_from_host(&[0; 7])?;
+            // Never dispatch the ordinary row-layout kernels against these
+            // allocations after a repack is submitted, even if it fails.
+            self.weights_repacked = true;
+            let repack = (0..G20_LAYERS as u32).try_for_each(|layer| {
+                if full_int8 {
+                    runner.stage(
+                        self, G20_DENSE_REPACK, (G20_Q + 2 * G20_KV + G20_DIM) / G20_DENSE_ROWS,
+                        G20_DENSE_SHARED, layer,
+                    )?;
+                }
+                runner.stage(self, G20_EXPERT_REPACK, G20_REPACK_BLOCKS, G20_REPACK_SHARED, layer)
+            }).and_then(|()| {
+                if full_int8 {
+                    runner.stage(self, G20_DENSE_REPACK, G20_VOCAB / G20_DENSE_ROWS,
+                        G20_VOCAB_SHARED, G20_LAYERS as u32)?;
+                }
+                Ok(())
+            });
+            // Keep the graph allocations alive through the last submitted
+            // repack. A partially rearranged model cannot be used as FP32.
+            let drained = self.drain();
+            if repack.is_err() || drained.is_err() {
+                self.lost = true;
+            }
+            drained?;
+            repack?;
+            // Repacking changes the only resident weight copy. Fail closed
+            // until both graphs are installed, including on readback errors.
+            self.lost = true;
+            let mut flags = [0; 2];
+            runner.control.copy_prefix_to_host(&mut flags)?;
+            if flags[1] != 0 {
+                bail!("MXFP4 exponent rejected during INT8 expert repacking");
+            }
+        }
+        runner.prefill = Some(runner.capture(self, false, mode)?);
+        runner.decode = Some(runner.capture(self, true, mode)?);
+        if int8_experts {
+            self.lost = false;
+        }
         if paired_enabled {
             for symbol in [BP_NORM_GRID, BP_SCORES_GRID, BP_SELECT_GRID, BP_MIX_GRID, BP_KV_GRID, BP_ATTENTION_GRID, BP_OUTPUT_PAIR, BP_PLAN, BP_GATE, BP_DOWN, BP_ADVANCE, BP_REPORT, BP_QKV_SEED, BP_QKV_PAIR] {
                 rust_ptx_function(symbol)?;
@@ -530,6 +653,9 @@ impl Projections {
         };
         if self.lost {
             bail!("CUDA stream previously failed to drain; restart the session");
+        }
+        if self.weights_repacked {
+            bail!("repacked INT8 weights are reserved for their resident graph");
         }
         if jobs.is_empty() || input.len() > self.input.len() || out.len() > self.output.len() {
             bail!("invalid CUDA projection batch");
@@ -1061,6 +1187,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn int8_repack_requires_disjoint_nonempty_resident_extents() {
+        assert!(disjoint_extents(&mut [64..96, 0..32, 32..64]));
+        assert!(!disjoint_extents(&mut [0..32, 31..95]));
+        assert!(!disjoint_extents(&mut [0..32, 0..32]));
+        assert!(!disjoint_extents(&mut [32..32]));
+        let invalid = Range { start: 32, end: 16 };
+        assert!(!disjoint_extents(&mut [invalid]));
     }
 
     #[test]

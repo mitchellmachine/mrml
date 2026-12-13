@@ -1881,6 +1881,9 @@ const G20_CACHE: usize = G20_PICK + 2 * 512;
 const G20_PLANS: usize = 19;
 const G20_MX_ROW: usize = G20_DIM / 32 * 17;
 
+mod gpt_oss_int8;
+mod gpt_oss_int8_dense;
+
 #[inline(always)]
 unsafe fn g20_value(x: f32, ctrl: *mut u32) -> f32 {
     if !x.is_finite() {

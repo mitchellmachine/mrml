@@ -78,6 +78,8 @@ pub enum Backend {
     CudaPaired,
     /// Hosted 20B CUDA with approximate INT8 activations at the vocabulary head.
     CudaInt8Head,
+    CudaInt8Experts,
+    CudaInt8,
     Hybrid,
 }
 
@@ -88,6 +90,8 @@ impl Backend {
             Self::Cuda => "mrml-cuda",
             Self::CudaPaired => "mrml-cuda-paired",
             Self::CudaInt8Head => "mrml-cuda-int8-head",
+            Self::CudaInt8Experts => "mrml-cuda-int8-experts",
+            Self::CudaInt8 => "mrml-cuda-int8",
             Self::Hybrid => "mrml-hybrid",
         }
     }
@@ -225,7 +229,7 @@ impl GptOssEngine {
     fn prepare_backend(&mut self, backend: Backend) -> Result<()> {
         match backend {
             Backend::Cpu => Ok(()),
-            Backend::Cuda | Backend::CudaPaired | Backend::CudaInt8Head => {
+            Backend::Cuda | Backend::CudaPaired | Backend::CudaInt8Head | Backend::CudaInt8Experts | Backend::CudaInt8 => {
                 #[cfg(feature = "cuda")]
                 {
                     use crate::cuda::gpt_oss::Graph20Mode;
@@ -258,6 +262,8 @@ impl GptOssEngine {
                     let mode = match backend {
                         Backend::CudaPaired => Graph20Mode::PairedPrefill,
                         Backend::CudaInt8Head => Graph20Mode::Int8Head,
+                        Backend::CudaInt8Experts => Graph20Mode::Int8Experts,
+                        Backend::CudaInt8 => Graph20Mode::Int8,
                         _ => Graph20Mode::Fp32,
                     };
                     self.projections
