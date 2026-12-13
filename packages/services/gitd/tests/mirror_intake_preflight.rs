@@ -1,40 +1,9 @@
 //! Explicitly built development tool. Inputs are declarations, never paths.
 
-#[path = "../src/mirror_intake_limits.rs"]
-mod intake_limits;
+use std::process::ExitCode;
 
-use std::{fmt, process::ExitCode};
-
-use intake_limits::{MAX_PACK_BYTES, SHA1_STATIC_INDEX_EXPANDED_BYTES};
-use mrml_git::{FetchPackLimits, ObjectFormat};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bound {
-    Unused,
-    Unknown,
-    Upper(u64),
-}
-
-impl fmt::Display for Bound {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unused => out.write_str("unused"),
-            Self::Unknown => out.write_str("unknown"),
-            Self::Upper(value) => fmt::Display::fmt(value, out),
-        }
-    }
-}
-
-struct Declared {
-    format: ObjectFormat,
-    pack: u64,
-    decoded: u64,
-    objects: u64,
-    largest: u64,
-    decoder: Bound,
-    index: Bound,
-    scratch_capacity: Option<(u64, u64)>,
-}
+use mrml_git::ObjectFormat;
+use mrml_gitd_offline_preflight::{Bound, Declared, Outcome, assess};
 
 fn decimal(value: &str) -> Option<u64> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -82,51 +51,17 @@ fn parse(args: &[String]) -> Option<Declared> {
 }
 
 fn report(input: Declared) -> Option<ExitCode> {
-    let limits = FetchPackLimits::production(MAX_PACK_BYTES).expect("mirror pack cap");
-    let hash_bytes = input.format.hash_len() as u64;
-    if input.pack < 12 + hash_bytes || input.objects == 0 || input.largest > input.decoded {
-        return None;
-    }
-
-    // The publisher's scratch writer charges one type byte per object.
-    let scratch_bytes = input.decoded.checked_add(input.objects)?;
-    // The validator charges a full scan, a second pass excluding the trailer,
-    // and reconstructed data. Deltas and their resolution add work.
-    let decoder_floor = input.pack.checked_add(input.pack - hash_bytes)?.checked_add(input.decoded)?;
-    let decoder_checked = match input.decoder {
-        Bound::Upper(upper) if upper >= decoder_floor => upper,
-        Bound::Unknown => decoder_floor,
-        _ => return None,
-    };
-    let index_checked = match input.index {
-        Bound::Upper(upper) if upper >= input.decoded => upper,
-        Bound::Upper(_) => return None,
-        _ => 0,
-    };
-    let index_limit = SHA1_STATIC_INDEX_EXPANDED_BYTES as u64;
-    let checks = [
-        ("pack", input.pack, limits.max_pack_bytes),
-        ("decoded", input.decoded, limits.max_expanded_bytes),
-        ("objects", input.objects, u64::from(limits.max_objects)),
-        ("individual", input.largest, limits.max_individual_bytes),
-        ("logical-scratch", scratch_bytes, limits.max_expanded_bytes),
-        ("decoder", decoder_checked, limits.max_work_units),
-        ("static-index", index_checked, index_limit),
-    ];
-    let declared_scratch = input.scratch_capacity.map(|(bytes, slots)| {
-        [("scratch-bytes", scratch_bytes, bytes), ("scratch-slots", input.objects, slots)]
-    });
-    let over = checks
-        .into_iter()
-        .chain(declared_scratch.into_iter().flatten())
-        .find(|&(_, used, limit)| used > limit);
-
-    let result = if over.is_some() {
-        "over-limit"
-    } else if input.decoder == Bound::Unknown || input.index == Bound::Unknown {
-        "indeterminate"
-    } else {
-        "within-logical-limits"
+    let computed = assess(&input)?;
+    let limits = computed.limits;
+    let scratch_bytes = computed.scratch_bytes;
+    let decoder_floor = computed.decoder_floor;
+    let index_limit = computed.index_limit;
+    let (result, over, status) = match computed.outcome {
+        Outcome::Fit(_) => ("within-logical-limits", None, ExitCode::SUCCESS),
+        Outcome::Over(budget, required, limit) => {
+            ("over-limit", Some((budget, required, limit)), ExitCode::from(2))
+        }
+        Outcome::Indeterminate => ("indeterminate", None, ExitCode::from(3)),
     };
     let (declared_bytes, declared_slots) = match input.scratch_capacity {
         Some((bytes, slots)) => (Bound::Upper(bytes), Bound::Upper(slots)),
@@ -157,11 +92,10 @@ fn report(input: Declared) -> Option<ExitCode> {
     );
     if let Some((budget, required, limit)) = over {
         println!(" exceeded={budget} required={required} limit={limit}");
-        Some(ExitCode::from(2))
     } else {
         println!();
-        Some(if result == "indeterminate" { ExitCode::from(3) } else { ExitCode::SUCCESS })
     }
+    Some(status)
 }
 
 fn main() -> ExitCode {

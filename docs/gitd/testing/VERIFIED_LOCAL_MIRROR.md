@@ -96,16 +96,19 @@ of a fresh generation records them without changing the Git objects.
 
 ## Read-only intake preflight
 
-Build the developer-only `packages/services/gitd/tests/mirror_intake_preflight.rs`
-with the pinned native compiler after building `org.mrml.tool.git` with
-`mrml build org.mrml.tool.git --target linux --release` or the corresponding
+Build the developer-only `mirror_intake_preflight_model.rs` and
+`mirror_intake_preflight.rs` in `packages/services/gitd/tests` with the pinned
+native compiler. First build `org.mrml.tool.git` with
+`mrml build org.mrml.tool.git --target linux --release`, or the corresponding
 `windows` target. Pass `--edition 2024 -C panic=abort`,
 `-L dependency=GIT_RELEASE_DIR`, and
-`--extern mrml_git=GIT_RELEASE_DIR/libmrml_git.rlib` to `rustc`. Use the
-same native target and linker as the Git build. Keep the executable outside
-the Gitd release bundle.
+`--extern mrml_git=GIT_RELEASE_DIR/libmrml_git.rlib` to both compilations.
+Build the model as `--crate-type rlib --crate-name mrml_gitd_offline_preflight`
+and pass that library with `--extern mrml_gitd_offline_preflight=MODEL_RLIB`
+when building the CLI. Use the native target and linker from the Git build.
+Keep both artifacts outside the Gitd release bundle.
 
-Run it with:
+Run the CLI with:
 
     mirror-intake-preflight FORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT \
       DECODER_WORK_UPPER STATIC_INDEX_EXPANDED_UPPER [SCRATCH_BYTES SCRATCH_FILE_SLOTS]
@@ -127,14 +130,41 @@ budget, exit 3 means an applicable bound is unknown, and exit 64 means the
 declarations could not be evaluated. Every record reports `backing=unverified`.
 The command consumes no pack, configuration, repository path, or credentials.
 
-Logical scratch covers one kind byte per object plus its decoded payload. The
-publisher must separately account for filesystem rounding, inode and directory
-metadata, the staged pack and index, installed objects, retained generations,
-and recovery headroom. Storage admission still requires an authenticated owner
-receipt for enforceable bytes and inodes against the retained export directory
-identity, including its allocation unit and expiry. The publisher must bind
-that capacity to the planned generation and recheck selection and expiry before
-staging. No storage receipt is produced or consumed by this command.
+### Storage-owner handoff
+
+The model's `assess` produces a `LogicalFit` only when all applicable bounds
+are known and within logical limits. The administrative caller can turn that
+value into an `owner::OwnerRequest` for the exact export directory device,
+inode and UID, expected active generation, proposed generation, storage-owner
+UID, and SHA-256 of the exact Gitd snapshot statement. The statement already
+binds the repository, format, candidate generation, original pack, refs, and
+symbolic HEAD. Use Git Client's separately supplied ref inventory with the
+existing canonical Gitd refs and HEAD validation when that client handoff is
+available. The resource request consumes the statement digest and does not
+parse `refs.txt`, verify a signature, or assign storage authority.
+
+Logical scratch covers one kind byte per object plus its decoded payload.
+The request adds the staged pack and explicitly declared additional
+candidate-file payloads and slots, including installed objects, an applicable
+pack index, refs, proof files, and publisher bookkeeping. File payloads receive
+an allocation-unit allowance per file. Directory and filesystem metadata,
+retained generations and prior candidates, and rollback and recovery headroom
+are separate already-accounted bytes and inode allowances. Include files
+that coexist through staging, pointer replacement and recovery. The owner
+must verify those allowances against the actual backing and retention state.
+
+An `owner::ResourceRecord` is plain comparison input. `compare_record` checks
+the exact request, claimed owner, validity window, allocation unit, and both
+capacities. It returns the computed requirement. A match proves consistency
+of the supplied fields only. An enforceable lease still needs an authenticated
+storage-owner implementation of the held prototype's `ReservationOwner` and
+`HeldReservation` contract. Its receipt must bind the same request and observed
+export directory capability, reserve both bytes and inodes through an expiry
+in the owner's clock domain, and hold that capacity through promotion or
+cleanup. In a future integration, acquire the lease before the first write in
+`mirror_ingest::publish` and recheck the authenticated active selection and
+lease under the publisher lock before creating the candidate. Stop writes
+before expiry. Neither the comparison nor the CLI acquires or consumes a lease.
 
 ## Optional SHA-256 commit-signature policy
 
