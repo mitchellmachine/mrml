@@ -1400,3 +1400,127 @@ mod tests {
         verify_reverse_ordered_ref_delta_chain(50);
     }
 }
+
+#[cfg(test)]
+mod stock_index_oracle {
+    extern crate std;
+
+    use self::std::{env, format, fs, io::Read, path::Path, process::Command};
+    use super::*;
+    use crate::{PackObject, build_pack_index_v2, encode_pack_with_format};
+
+    fn stock_git(directory: &Path, args: &[&str]) {
+        let mut command = Command::new("git");
+        for (name, _) in env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        let result = command
+            .current_dir(directory)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", directory.join("no-global-config"))
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args)
+            .output()
+            .expect("the explicit pack-index oracle requires stock Git");
+        assert!(
+            result.status.success(),
+            "git {args:?} failed in {}: {}",
+            directory.display(),
+            std::string::String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "explicit local stock Git index-pack oracle"]
+    fn matches_stock_git_v2_index_for_both_formats() {
+        let root = env::temp_dir().join(format!("mrml-stock-index-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        std::eprintln!("pack-index fixture: {}", root.display());
+
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let directory = root.join(format.name());
+            fs::create_dir(&directory).unwrap();
+            let object = |kind, contents: &[u8]| PackObject {
+                id: hash_object(format, kind, contents),
+                kind,
+                contents: contents.iter().copied().collect(),
+            };
+            let original =
+                b"Pack index interoperability uses the same compressed bytes.\n".repeat(8);
+            let mut revised = original.clone();
+            revised.extend_from_slice(b"An ordinary second file.\n");
+            let first = object(ObjectKind::Blob, &original);
+            let second = object(ObjectKind::Blob, &revised);
+            let mut tree = b"100644 first.txt\0".to_vec();
+            tree.extend_from_slice(first.id.as_bytes());
+            tree.extend_from_slice(b"100644 second.txt\0");
+            tree.extend_from_slice(second.id.as_bytes());
+            let tree = object(ObjectKind::Tree, &tree);
+            let commit = format!(
+                "tree {}\nauthor Pack Test <pack@example.invalid> 1700000000 +0000\ncommitter Pack Test <pack@example.invalid> 1700000000 +0000\n\nFixture\n",
+                tree.id.to_hex().as_str()
+            );
+            let commit = object(ObjectKind::Commit, commit.as_bytes());
+            let pack = encode_pack_with_format(&[first, second, tree, commit], format).unwrap();
+            let pack_path = directory.join("fixture.pack");
+            fs::write(&pack_path, &pack[..]).unwrap();
+            let scratch = directory.join("scratch");
+            fs::create_dir(&scratch).unwrap();
+            let scratch = scratch.to_str().unwrap();
+            let mut scratch_remaining = 8192;
+            let validated = validate_pack_file_with_bases(
+                pack_path.to_str().unwrap(),
+                format,
+                4096,
+                4,
+                4096,
+                2048,
+                32768,
+                &mut |id, kind, bytes| {
+                    crate::arrival_pack::write_scratch_object(
+                        scratch, id, kind, bytes, &mut scratch_remaining,
+                    )
+                    .map_err(|_| PackError::TooLarge)
+                },
+                |id, limit| crate::arrival_pack::read_scratch_object(scratch, id, limit),
+            )
+            .unwrap();
+            assert_eq!(validated.entries.len(), 4);
+            assert_eq!(validated.accounting.delta_objects, 1);
+            let file_index =
+                build_pack_index_v2(format, &validated.entries, validated.checksum).unwrap();
+            let mut expanded_remaining = 4096;
+            let (_, entries) =
+                mrml_git_core::parse_pack_with_index_bounded(&pack, format, &mut expanded_remaining)
+                    .unwrap();
+            let core_index = build_pack_index_v2(format, &entries, validated.checksum).unwrap();
+            fs::write(directory.join("mrml-file.idx"), &file_index[..]).unwrap();
+            fs::write(directory.join("mrml-core.idx"), &core_index[..]).unwrap();
+
+            let object_format = format!("--object-format={}", format.name());
+            stock_git(&directory, &["init", "--bare", "--template=", &object_format, "."]);
+            stock_git(
+                &directory,
+                &["index-pack", "--strict", "--index-version=2", "-o", "stock.idx", "fixture.pack"],
+            );
+            assert_eq!(fs::read(pack_path).unwrap(), &pack[..]);
+            let mut index_file = fs::File::open(directory.join("stock.idx")).unwrap();
+            let expected_length = 8 + 256 * 4 + 4 * (format.hash_len() + 8) + 2 * format.hash_len();
+            assert_eq!(index_file.metadata().unwrap().len(), expected_length as u64);
+            let mut oracle = std::vec![0; expected_length];
+            index_file.read_exact(&mut oracle).unwrap();
+            assert_eq!(&file_index[..], oracle, "{} file-backed index", format.name());
+            assert_eq!(&core_index[..], oracle, "{} Git Core index", format.name());
+            let index_digest = ObjectFormat::Sha256.hash_bytes(&oracle).to_hex();
+            let pack_digest = ObjectFormat::Sha256.hash_bytes(&pack).to_hex();
+            std::eprintln!(
+                "{}: {} pack bytes {}, {} v2 index bytes {}",
+                format.name(), pack.len(), pack_digest.as_str(), oracle.len(), index_digest.as_str()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -549,3 +549,11 @@ kind = "native-link"
 line = 161
 path = "packages/tools/git/src/windows_primary_producer_tests.rs"
 reason = "Open existing scratch entries relative to the retained root only in the Windows primary producer fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:59d4e938975660c7"
+id = "external-command.stock-git.fixture-pack-index"
+kind = "external-command"
+line = 1413
+path = "packages/tools/git/src/pack_file.rs"
+reason = "Compare complete v2 indexes for tiny local packs using stock Git in an explicitly selected test."

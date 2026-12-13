@@ -102,7 +102,14 @@ returns `PackIndexEntry` values alongside fully authenticated objects. The
 same pass therefore supplies object IDs, offsets, CRCs, and the authenticated
 pack trailer needed by the first-party v2 index builder without a second
 untrusted parse. A SHA-256 two-object test builds and reparses the index and
-resolves both IDs. Independent `git index-pack` byte comparison remains open.
+resolves both IDs. The opt-in `matches_stock_git_v2_index_for_both_formats`
+host test generates a fresh four-object history in each format. It feeds the
+same first-party pack, including one OFS delta, to the retained file validator,
+the Git Core parser, and stock `git index-pack --strict --index-version=2`. It
+compares complete index bytes for SHA-1 and SHA-256. The oracle uses an
+isolated local repository and is not a runtime dependency. Select the oracle
+in the native `mrml_git_tests` binary with
+`--ignored --exact pack_file::stock_index_oracle::matches_stock_git_v2_index_for_both_formats`.
 
 Hosted Linux now has an isolated `ArrivalPackStore`. It exact-matches the
 transaction's reserved incoming byte/object counts, authenticates and expands
