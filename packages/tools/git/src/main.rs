@@ -1264,16 +1264,38 @@ fn repository_ssh_signing_key(repository: &Repository) -> Result<RsaPrivateKey> 
         .ok_or_else(|| anyhow!("development SSH signer is incomplete"))?;
     load_development_rsa_key(&path)
 }
-fn repository_ssh_verification_key(repository: &LocalCommitVerification<'_>) -> Result<mrml_ssh::AllowedSigningKey> {
+fn repository_ssh_allowed_signer_text(repository: &LocalCommitVerification<'_>) -> Result<Text> {
     require_experimental_ssh()?;
     let path = repository
         .config_value("gpg.ssh", "allowedSignersFile")
         .map_err(|error| anyhow!("{}", error))?
         .ok_or_else(|| anyhow!("signing verification requires an allowed signer file"))?;
     let path = join_path(repository.worktree(), &path);
-    let text = read_file_text_bounded(&path, 64 * 1024)
-        .map_err(|_| anyhow!("cannot read allowed signer"))?;
+    read_file_text_bounded(&path, 64 * 1024).map_err(|_| anyhow!("cannot read allowed signer"))
+}
+
+fn repository_ssh_verification_key(repository: &LocalCommitVerification<'_>) -> Result<mrml_ssh::AllowedSigningKey> {
+    let text = repository_ssh_allowed_signer_text(repository)?;
     mrml_ssh::AllowedSigningKey::parse(&text).map_err(|error| anyhow!("invalid allowed signer: {}", error))
+}
+
+// The ordinary commit query can opt into this key profile without extending
+// the shared signer parser used by signing, tags, and protected operations.
+fn configured_p521_commit_key(text: &str) -> Result<mrml_ssh::P521GitPublicKey> {
+    let line = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
+    if line.contains(['\r', '\n']) {
+        return Err(anyhow!("expected one unconditional P-521 signer line"));
+    }
+    let (principal, public_key) = line
+        .split_once(' ')
+        .ok_or_else(|| anyhow!("expected a literal principal and P-521 public key"))?;
+    if principal.is_empty()
+        || !principal.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"@._+-".contains(&byte))
+    {
+        return Err(anyhow!("invalid P-521 signer principal"));
+    }
+    mrml_ssh::P521GitPublicKey::parse(public_key)
+        .map_err(|error| anyhow!("invalid P-521 allowed signer: {}", error))
 }
 
 fn repository_signature_format(repository: &LocalCommitVerification<'_>) -> Result<GitSignatureFormat> {
@@ -1676,10 +1698,25 @@ fn verify_guide_commit(repository: &str, revision: &str) -> Result<()> {
     Ok(())
 }
 
-fn repository_verify_commit(repository: &LocalCommitVerification<'_>, id: mrml_git::ObjectId) -> Result<Text> {
+fn repository_verify_commit(
+    repository: &LocalCommitVerification<'_>, id: mrml_git::ObjectId, allow_p521: bool,
+) -> Result<Text> {
     match repository_signature_format(repository)? {
         GitSignatureFormat::Ssh => {
-            let key = repository_ssh_verification_key(repository)?;
+            let text = repository_ssh_allowed_signer_text(repository)?;
+            let legacy_key = mrml_ssh::AllowedSigningKey::parse(&text);
+            if allow_p521 && legacy_key.is_err()
+                && text.split_ascii_whitespace().any(|field| field == "ecdsa-sha2-nistp521")
+            {
+                let key = configured_p521_commit_key(&text)?;
+                repository
+                    .verify_commit_signature_with(id, GitSignatureFormat::Ssh, |payload, armor| {
+                        key.verify_git(payload, armor).map_err(|_| mrml_git::RepositoryError::Signing)
+                    })
+                    .map_err(|error| anyhow!("{}", error))?;
+                return Ok("SSH".into());
+            }
+            let key = legacy_key.map_err(|error| anyhow!("invalid allowed signer: {}", error))?;
             repository
                 .verify_commit_signature_with(id, GitSignatureFormat::Ssh, |payload, armor| {
                     key.verify_git(payload, armor).map_err(|_| mrml_git::RepositoryError::Signing)
@@ -3294,7 +3331,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let id = repo
                 .resolve_revision(&tail[1])
                 .map_err(|error| anyhow!("{}", error))?;
-            let format = repository_verify_commit(&repo.commit_verification(), id)?;
+            let format = repository_verify_commit(&repo.commit_verification(), id, false)?;
             println!(
                 "{} commit {}",
                 format!("valid {} signature", format).green().bold(),
@@ -3406,7 +3443,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let (id, format) = Repository::verify_selected_history_at(
                 repository.unwrap_or("."),
                 &tail[0],
-                |repo, id| repository_verify_commit(repo, id).map(|format| (id, format)),
+                |repo, id| repository_verify_commit(repo, id, true).map(|format| (id, format)),
             )
             .map_err(|error| anyhow!("{}", error))??;
             println!("valid {} signature for commit {}", format, id);

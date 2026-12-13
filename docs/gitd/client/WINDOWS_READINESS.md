@@ -28,11 +28,14 @@ version for each run. Keep fixture secrets out of command lines and logs.
 - Retain the historical Ed25519 and other signed fixture checks within their
   verified scope. Use disposable signed fixtures to check that a changed
   payload and an unauthorized signer are rejected.
-- Qualify configurable `verify-commit`, the intended Windows signer and
-  publication flow, and a reversible desktop trial separately. The current
-  configurable SSH allowed-signers parser supports RSA and a narrow Ed25519
-  form. The guide path does not qualify configurable P-521 verification,
-  Windows signing or publication, or desktop replacement.
+- Ordinary read-only `verify-commit` with experimental SSH enabled and
+  `gpg.format=ssh` supports one unconditional P-521 entry in the owner-trusted
+  repository-configured `gpg.ssh.allowedSignersFile`. Use one literal
+  principal, the `ecdsa-sha2-nistp521` key type, and the public key blob.
+  This profile does not admit signer options or multiple principals. The
+  existing RSA and Ed25519 profiles and the separate guide pin are unchanged.
+- Qualify the intended Windows signer and publication flow, and a reversible
+  desktop trial separately.
 - Against an isolated authenticated endpoint, clone, fetch and fast-forward
   push, then reject bad credentials and a stale push. Check both peers' refs
   and object integrity after disconnecting during transfer.
