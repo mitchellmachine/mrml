@@ -476,6 +476,14 @@ because transports own device/DMA state and filesystems parse hostile media.
 AHCI and FAT32 packages may be libraries, but runtime composition is a supervised
 exact-generation endpoint rather than DLL/SO path search. Compatible updates use
 cleanup-gated restart without reboot; names and manifests grant no authority.
+
+The optional generation-1 SDK provides separate Rust `ReadBinding` and
+`WriteBinding` call surfaces over the existing transport and wire codec.
+A binding takes an existing session handle. The runtime remains responsible
+for session validity, rights and revocation. Use
+`mrml interface generate-storage-sdk SCHEMA OUTPUT` with the block-provider
+`1.mri`. This command accepts the exact generation-1 schema fingerprint.
+
 The schema tool now accepts version 2 solely to express bounded, uniquely named
 multi-field response records while preserving version-1 output byte-for-byte.
 Filesystem generation 2 uses that record to return mount lifecycle and root-object

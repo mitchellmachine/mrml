@@ -71,6 +71,7 @@ pub(super) fn print_help() {
         "       mrml package qemu-boot IMAGE OVMF_CODE OVMF_VARS QEMU TRACE [--accelerator tcg|whpx|kvm] [--require-cet ibt|shadow-stack|both] [--timeout-seconds N] [--expect-hex HEX | --expect-rejection-hex HEX]"
     );
     println!("       mrml interface generate-rust SCHEMA OUTPUT");
+    println!("       mrml interface generate-storage-sdk SCHEMA OUTPUT");
     println!("       mrml audit module-paths [--output structured]");
     println!("  --all                 select every target-compatible component");
     println!("  --keep-going          attempt all selected components; fail if any fail");

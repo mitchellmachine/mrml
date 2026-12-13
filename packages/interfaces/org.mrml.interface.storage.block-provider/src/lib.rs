@@ -5,6 +5,9 @@ mod dependency_handoff;
 #[path = "../1.rs"]
 mod generated;
 
+#[path = "../1.sdk.rs"]
+pub mod sdk;
+
 pub use generated::*;
 pub use dependency_handoff::{
     BLOCK_PROVIDER_DEPENDENCY_HANDOFF_BYTES, BlockProviderDependencyHandoff,
@@ -1152,6 +1155,63 @@ mod tests {
         let reset = transport.reset(&encode_reset_request(session)).unwrap();
         assert_eq!(decode_reset_response(&reset), Ok(Ok(11)));
         assert_eq!(transport.into_service().seen, Some(endpoint));
+    }
+
+    #[test]
+    fn sdk_read_and_write_use_the_existing_block_provider_transport() {
+        let endpoint = OpaqueHandle::new(9, 16).unwrap();
+        let session = OpaqueHandle::new(6, 11).unwrap();
+        let provider = Endpoint { seen: None };
+        let mut transport = IsolatedBlockProviderTransport::new(endpoint, 512, provider).unwrap();
+
+        let mut output = [0; 512];
+        let mut read = sdk::ReadBinding::new(&mut transport, session);
+        assert_eq!(read.read_blocks(42, 1, &mut output), Ok(Ok(512)));
+        assert_eq!(output, [0x5a; 512]);
+        assert_eq!(
+            read.read_blocks(42, 0, &mut output),
+            Err(ProtocolError::InvalidRequest)
+        );
+
+        let mut write = sdk::WriteBinding::new(&mut transport, session);
+        assert_eq!(write.write_blocks(43, 1, &[0x3c; 512]), Ok(Ok(512)));
+        assert_eq!(transport.into_service().seen, Some(endpoint));
+    }
+
+    #[test]
+    fn sdk_preserves_provider_authority_and_lifetime_errors() {
+        struct Denied;
+        impl BlockProviderReadTransport for Denied {
+            fn read(
+                &mut self,
+                _: &[u8; READ_REQUEST_BYTES],
+                _: &mut [u8],
+            ) -> Result<[u8; READ_RESPONSE_BYTES], ProtocolError> {
+                Ok(encode_read_response(Err(ReadError::StaleObject)))
+            }
+        }
+        impl BlockProviderWriteTransport for Denied {
+            fn write(
+                &mut self,
+                _: &[u8; WRITE_REQUEST_BYTES],
+                _: &[u8],
+            ) -> Result<[u8; WRITE_RESPONSE_BYTES], ProtocolError> {
+                Ok(encode_write_response(Err(WriteError::PermissionDenied)))
+            }
+        }
+
+        let session = OpaqueHandle::new(6, 12).unwrap();
+        let mut transport = Denied;
+        let mut read = sdk::ReadBinding::new(&mut transport, session);
+        assert_eq!(
+            read.read_blocks(42, 1, &mut [0; 512]),
+            Ok(Err(ReadError::StaleObject))
+        );
+        let mut write = sdk::WriteBinding::new(&mut transport, session);
+        assert_eq!(
+            write.write_blocks(43, 1, &[0; 512]),
+            Ok(Err(WriteError::PermissionDenied))
+        );
     }
 
     #[test]

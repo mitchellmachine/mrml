@@ -255,3 +255,11 @@ kind = "external-command"
 line = 53
 path = "packages/tools/mrml/src/usb_dasharo.rs"
 reason = "Invoke the explicitly selected QEMU for the pinned Dasharo Q35 smoke probe with disposable firmware and snapshot media."
+
+[[build_input]]
+fingerprint = "fnv1a64:f8754d5a8cdadd26"
+id = "included-file.block-provider-sdk-v1-template"
+kind = "included-file"
+line = 272
+path = "packages/tools/mrml/src/schema.rs"
+reason = "Embed the repository-owned generation-1 block-provider SDK template for the exact-fingerprint generator."

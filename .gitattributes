@@ -9,3 +9,5 @@ packages/interfaces/org.mrml.interface.graphics.render/1.mri text eol=lf
 # Keep the exact public key bytes covered by the transition signature.
 /docs/keys/mrml-ssh-p521.pub text eol=lf
 /docs/keys/mrml-ssh-p521.pub.sig text eol=lf
+/packages/interfaces/org.mrml.interface.storage.block-provider/1.sdk.rs text eol=lf
+/packages/tools/mrml/src/storage_block_provider_sdk_v1_template.rs text eol=lf

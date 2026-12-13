@@ -5,8 +5,11 @@ use std::io::Write;
 use std::path::Path;
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
-    if args.len() != 3 || args[0] != "generate-rust" {
-        return Err("InterfaceUsageError { expected: generate-rust SCHEMA OUTPUT }".into());
+    if args.len() != 3 || !matches!(args[0].as_str(), "generate-rust" | "generate-storage-sdk") {
+        return Err(
+            "InterfaceUsageError { expected: generate-rust or generate-storage-sdk SCHEMA OUTPUT }"
+                .into(),
+        );
     }
     let input_path = Path::new(&args[1]);
     let bytes =
@@ -23,13 +26,18 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             })?;
     let schema = InterfaceSchema::parse(&bytes)
         .map_err(|error| format!("InterfaceSchemaError {{ detail: {error:?} }}"))?;
+    let generated = if args[0] == "generate-storage-sdk" {
+        schema.generate_storage_sdk()?.to_owned()
+    } else {
+        schema.generate_rust()
+    };
     let mut output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&args[2])
         .map_err(|error| format!("InterfaceOutputCreateError {{ detail: {error} }}"))?;
     output
-        .write_all(schema.generate_rust().as_bytes())
+        .write_all(generated.as_bytes())
         .map_err(|error| format!("InterfaceOutputWriteError {{ detail: {error} }}"))?;
     output
         .sync_all()
