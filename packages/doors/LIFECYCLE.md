@@ -51,6 +51,46 @@ before passing separately authenticated source metadata plus bounded record
 bytes to Doors. A raw VM exit or a sender value decoded from guest payload
 cannot supply that binding.
 
+## Factory handoff
+
+The [Doors launch plan](result/src/launch_plan.rs) carries
+`IsolationApplicationSpec`, an inspected address layout, proposed entry and
+stack permissions, and an optional stdout budget. The measured artifact
+and resource capabilities come from the host owner. The budget limits
+staged bytes.
+
+1. The [application launcher](../system/kernel/src/application_microvm.rs)
+   calls `ApplicationMicrovmFactory::prepare(spec)` before it returns an
+   `ApplicationMicrovmEndpoint`. In the current KVM and WHP paths, the
+   owner verifies the package with `task_package::application_image` and
+   constructs the measured [`ApplicationLaunch`](../system/kernel/src/handoff.rs).
+   `bind_verified_application_image` matches that artifact to the
+   `SystemGenerationView` used to derive the spec. The owner constructs
+   the native guest outside the factory adapter.
+   `AdmittedApplicationGuestFactory` consumes that already-built guest
+   only for the exact expected spec. The public factory seam needs a
+   Doors application owner that can supply equivalent measured input and
+   private backing through an application-only loader.
+2. The [projection owner](../system/kernel/src/microvm_projection.rs)
+   supplies `MicrovmGuestRam` with its capability and a
+   `VcpuReservationId` with the CPU budget capability to
+   `admit_microvm_projection`. The owner also supplies the transport
+   `MicrovmProjectionDescriptor` backed by a live `Capability` for the
+   exact object, generation, and authorized rights. The hosted probes
+   currently project an `InterfaceTransport` descriptor with `Rights::SIGNAL`
+   for their probe. Doors needs its own authenticated console/exit
+   binding and an owner-checked association with the installed mappings.
+3. After the route returns, KVM and WHP check the retained guest's staged
+   `ApplicationLaunch` using `MicrovmProjectionRequirements::matches_application`.
+   They consume `MicrovmProjectionPlan` with `activate_data_plane` and
+   retain the returned `ActiveMicrovmProjectionPlan` beside the exact
+   endpoint. Doors also needs confirmation of the final image and stack
+   access, entry, and transport association before the owner transfers
+   control. The same owner must later observe native cleanup and ledger
+   release for that endpoint and projection incarnation, in addition to
+   consuming the matching `RetiredApplicationMicrovm`. The retirement
+   check belongs with the backend owner that can observe those releases.
+
 ## Required shared handoff
 
 1. The generic supervisor owns the admission, active guest, and one
