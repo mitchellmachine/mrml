@@ -73,6 +73,30 @@ path = "packages/tools/mrml/src/main.rs"
 reason = "Invoke the explicitly selected graph-built experimental MRML compiler driver; compiler_command bounds its arguments and production mode remains unavailable."
 
 [[build_input]]
+fingerprint = "fnv1a64:d1a99ff11516511b"
+id = "external-command.hosted-network-refusal.rustc"
+kind = "external-command"
+line = 117
+path = "packages/tools/mrml/src/hosted_fixture.rs"
+reason = "Build the private KVM fixture library and the exact Config harness with the pinned compiler, only through the explicit host fixture command."
+
+[[build_input]]
+fingerprint = "fnv1a64:2354c3af3df5f266"
+id = "external-command.hosted-network-refusal.list-case"
+kind = "external-command"
+line = 55
+path = "packages/tools/mrml/src/hosted_fixture.rs"
+reason = "Check that the just-built host-only harness lists the one exact refusal case."
+
+[[build_input]]
+fingerprint = "fnv1a64:8f806cb8ff398213"
+id = "external-command.hosted-network-refusal.run-case"
+kind = "external-command"
+line = 67
+path = "packages/tools/mrml/src/hosted_fixture.rs"
+reason = "Run the exact Config owner-refusal case in the host-only harness."
+
+[[build_input]]
 fingerprint = "fnv1a64:ef78ccc80a786d32"
 id = "external-command.compile-declared-ptx.rustc"
 kind = "external-command"

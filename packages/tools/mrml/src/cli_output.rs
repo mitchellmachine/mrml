@@ -18,6 +18,7 @@ pub(super) fn print_help() {
     println!("       {}", arch_guest::USAGE);
     println!("       mrml manifest <check|fmt|lock> [--check]");
     println!("       mrml assurance <check|generate|inspect>");
+    println!("       mrml test --fixture hosted-network-refusal (Linux)");
     println!(
         "       mrml usb image OUTPUT.img | mrml usb list [--erase|-e] | mrml usb burn IMAGE.img | mrml usb autoburn [--image IMAGE.img] [--erase|-e]"
     );

@@ -17,6 +17,7 @@ pub mod component_launch;
 #[path = "../../../libraries/package-format/src/component_resolution.rs"]
 pub mod component_resolution;
 pub mod generation;
+mod hosted_fixture;
 mod input_audit;
 mod module_inputs;
 #[path = "../../../libraries/package-format/src/interface_catalog.rs"]
@@ -294,6 +295,13 @@ fn run() -> Result<(), String> {
     let workspace = load_workspace()?;
     match args[0].as_str() {
         "list" => list(&workspace, &args[1..]),
+        "test"
+            if args[1..]
+                .iter()
+                .any(|arg| arg == "--fixture" || arg.starts_with("--fixture=")) =>
+        {
+            hosted_fixture::run(&workspace, &args[1..])
+        }
         "build" | "test" => build_or_test(&workspace, &args),
         "compiler" => compiler_command(&workspace, &args[1..]),
         "cert" => cert_command(&args[1..]),
