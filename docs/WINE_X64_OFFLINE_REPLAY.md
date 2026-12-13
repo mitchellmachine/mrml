@@ -15,6 +15,14 @@ the preserved original PE from the [Windows fixture recipe](WINE_CONSOLE_CHECKPO
 The checker validates the PE digest and reads the payload through the
 checked layout. It uses a copied callee stack and synthetic retirement.
 
+The replay supplies two fixed, bounded UTF-16 command lines. Their quoted
+arguments select the ordinary exit code `0x00000025` or the wide exit code
+`0x01020325` inside the harness. Both include a synthetic `--stdout` request.
+Without a separate output grant the x64 adapter returns a null handle with
+`ConsoleNotGranted`. With an explicit grant the replay checks all 25 output
+bytes and the reported write count, then prints the validated bytes as hex
+alongside the exit code.
+
 ~~~text
 rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_windows_compat=ARTIFACTS/libmrml_windows_compat.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib --extern mrml_windows_compat_result=ARTIFACTS/libmrml_windows_compat_result.rlib --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_crypto=ARTIFACTS/libmrml_crypto__core.rlib packages/doors/core/fixtures/replay_x64_calls.rs -o REPLAY
 REPLAY console.exe

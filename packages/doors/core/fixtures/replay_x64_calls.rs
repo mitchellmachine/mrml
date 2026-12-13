@@ -12,8 +12,11 @@ use mrml_kernel::{
     IsolationMode, IsolationPlacement, ObjectId, PeFileInspection,
     PreparedMicrovmApplicationBackend, route_isolation_application,
 };
-use mrml_windows_compat::x64::{CallFrame, CallOutcome, ConsoleGuestBytes, ConsoleX64};
-use mrml_windows_compat::{ConsoleFixture, ConsoleImport, STD_OUTPUT_HANDLE};
+use mrml_windows_compat::command_line::MAX_COMMAND_LINE_UNITS;
+use mrml_windows_compat::x64::{
+    CallFrame, CallOutcome, CallRefusal, ConsoleGuestBytes, ConsoleX64, RefusalReason,
+};
+use mrml_windows_compat::{ConsoleFixture, ConsoleImport, FixtureError, STD_OUTPUT_HANDLE};
 use mrml_windows_compat_pe::{ConsolePePlan, MAX_CONSOLE_PE_BYTES};
 use mrml_windows_compat_result::{ApplicationResultCollector, ConsoleBudget};
 
@@ -26,11 +29,36 @@ const CALLEE_OFFSET: usize = 8;
 const FIFTH_OFFSET: usize = CALLEE_OFFSET + 0x28;
 const COUNT_OFFSET: usize = CALLEE_OFFSET + 0x3c;
 
+fn synthetic_exit_code(console: &ConsoleFixture<'_>) -> Result<u32, String> {
+    let mut args = console
+        .command_line()
+        .ok_or("missing synthetic startup arguments")?
+        .args();
+    let (Some(program), Some(selection), Some(request), None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        return Err("expected a program name, exit selection and stdout request".into());
+    };
+    if !program.iter().copied().eq("console.exe".encode_utf16())
+        || !request.iter().copied().eq("--stdout".encode_utf16())
+    {
+        return Err("unexpected synthetic program name or stdout request".into());
+    }
+    if selection.iter().copied().eq("ordinary exit".encode_utf16()) {
+        Ok(37)
+    } else if selection.iter().copied().eq("wide exit".encode_utf16()) {
+        Ok(0x0102_0325)
+    } else {
+        Err("unexpected synthetic exit selection".into())
+    }
+}
+
 fn replay(
     plan: &ConsolePePlan<'_>,
     digest: [u8; 64],
     payload: &[u8],
-    code: u32,
+    command_line: &[u16],
+    expected_exit: u32,
 ) -> Result<(), String> {
     let spec = IsolationApplicationSpec::new(
         ObjectId(1),
@@ -63,8 +91,9 @@ fn replay(
     }
 
     let mut console_bytes = [0; FIXTURE_STDOUT.len()];
-    let console = ConsoleFixture::new(Some(&mut console_bytes))
-        .map_err(|error| format!("fixture console allocation: {error:?}"))?;
+    let console = ConsoleFixture::with_command_line(Some(&mut console_bytes), command_line)
+        .map_err(|error| format!("fixture startup: {error:?}"))?;
+    let code = synthetic_exit_code(&console)?;
     let mut abi = ConsoleX64::new(console);
     let mut stack = [0xa5; 128];
     stack[FIFTH_OFFSET..FIFTH_OFFSET + 8].fill(0);
@@ -78,15 +107,24 @@ fn replay(
         r9: 0,
         rsp: STACK_BASE + CALLEE_OFFSET as u64,
     };
+    let get_stdout = CallFrame {
+        rcx: u64::from(STD_OUTPUT_HANDLE),
+        ..base
+    };
+    let denied = ConsoleFixture::with_command_line(None, command_line)
+        .map_err(|error| format!("ungranted fixture startup: {error:?}"))?;
+    if ConsoleX64::new(denied)
+        .dispatch(get.operation, get_stdout, &mut memory)
+        .err()
+        != Some(CallRefusal {
+            reason: RefusalReason::Fixture(FixtureError::ConsoleNotGranted),
+            rax: Some(0),
+        })
+    {
+        return Err("synthetic stdout request bypassed the separate grant".into());
+    }
     let handle = abi
-        .dispatch(
-            get.operation,
-            CallFrame {
-                rcx: u64::from(STD_OUTPUT_HANDLE),
-                ..base
-            },
-            &mut memory,
-        )
+        .dispatch(get.operation, get_stdout, &mut memory)
         .map_err(|error| format!("GetStdHandle: {error:?}"))?;
     let CallOutcome::Returned {
         rax: token,
@@ -153,14 +191,20 @@ fn replay(
         .validate_after_teardown(&retired)
         .map_err(|error| format!("fixture result: {error:?}"))?;
     if validated.stdout() != payload
-        || validated.guest_exit_code() != code
+        || validated.guest_exit_code() != expected_exit
         || written as usize != payload.len()
     {
         return Err("validated fixture output or exit differs".into());
     }
+    let stdout_hex: String = validated
+        .stdout()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     println!(
-        "guest_exit_code={code:#010x} stdout_bytes={} bytes_written={written}",
-        validated.stdout().len()
+        "guest_exit_code={:#010x} stdout_bytes={} bytes_written={written} stdout_hex={stdout_hex} ungranted_stdout=refused",
+        validated.guest_exit_code(),
+        validated.stdout().len(),
     );
     Ok(())
 }
@@ -193,6 +237,25 @@ fn main() -> Result<(), String> {
     if payload != FIXTURE_STDOUT {
         return Err("fixture payload differs from the Windows reference".into());
     }
-    replay(&plan, digest, payload, 37)?;
-    replay(&plan, digest, payload, 0x0102_0325)
+    for (line, expected_exit) in [
+        (r#"console.exe "ordinary exit" --stdout"#, 37),
+        (r#"console.exe "wide exit" --stdout"#, 0x0102_0325),
+    ] {
+        let mut command_line = [0; MAX_COMMAND_LINE_UNITS];
+        let length = line.encode_utf16().count();
+        if length >= command_line.len() {
+            return Err("synthetic command line exceeds the fixture limit".into());
+        }
+        for (unit, value) in command_line[..length].iter_mut().zip(line.encode_utf16()) {
+            *unit = value;
+        }
+        replay(
+            &plan,
+            digest,
+            payload,
+            &command_line[..=length],
+            expected_exit,
+        )?;
+    }
+    Ok(())
 }
