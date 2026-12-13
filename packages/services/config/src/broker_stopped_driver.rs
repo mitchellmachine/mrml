@@ -605,9 +605,11 @@ impl FixturePlacementOwner {
             Err(crate::FixtureWorkloadError::BeforeRegistration { error, recovered }) => {
                 // Drop the original pair under its original fixture lock.
                 drop(recovered);
-                Err(error)
+                Err(io::Error::new(error.kind(), std::format!("{}: {error}",
+                    crate::FixtureRegistrationObservation::RefusedBeforeRegistration.canonical())))
             }
-            Err(crate::FixtureWorkloadError::Backend(error)) => Err(error),
+            Err(crate::FixtureWorkloadError::Backend(error)) => Err(io::Error::new(error.kind(),
+                std::format!("{}: {error}", crate::FixtureRegistrationObservation::BackendCustodyUnresolved.canonical()))),
         }
     }
 

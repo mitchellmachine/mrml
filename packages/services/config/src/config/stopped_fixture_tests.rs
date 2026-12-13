@@ -451,6 +451,53 @@ pub enum FixtureWorkloadError<C> {
     Backend(std::io::Error),
 }
 
+/// Diagnostic only. A backend error does not establish whether withdrawal
+/// completed, so it must never be reported as a clean owner return.
+#[cfg(feature = "stopped-replacement-fixture")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixtureRegistrationObservation {
+    RefusedBeforeRegistration,
+    BackendCustodyUnresolved,
+}
+
+#[cfg(feature = "stopped-replacement-fixture")]
+impl FixtureRegistrationObservation {
+    pub const fn canonical(self) -> &'static str {
+        match self {
+            Self::RefusedBeforeRegistration => "fixture:refused-before-registration",
+            Self::BackendCustodyUnresolved => "fixture:backend-custody-unresolved",
+        }
+    }
+}
+
+#[cfg(feature = "stopped-replacement-fixture")]
+impl<C> FixtureWorkloadError<C> {
+    pub fn observation(&self) -> FixtureRegistrationObservation {
+        match self {
+            Self::BeforeRegistration { .. } => FixtureRegistrationObservation::RefusedBeforeRegistration,
+            Self::Backend(_) => FixtureRegistrationObservation::BackendCustodyUnresolved,
+        }
+    }
+}
+
+#[cfg(feature = "stopped-replacement-fixture")]
+#[test]
+fn fixture_registration_observation_is_canonical_and_does_not_claim_retirement() {
+    assert_eq!(FixtureRegistrationObservation::RefusedBeforeRegistration.canonical(),
+        "fixture:refused-before-registration");
+    let backend = FixtureWorkloadError::<()>::Backend(std::io::Error::other("unknown withdrawal"));
+    assert_eq!(backend.observation(), FixtureRegistrationObservation::BackendCustodyUnresolved);
+    assert_eq!(backend.observation().canonical(), "fixture:backend-custody-unresolved");
+}
+
+#[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
+#[test]
+fn original_owner_return_has_only_the_pre_registration_observation() {
+    let refused = <() as FixtureWorkloadReceiver>::receive((),
+        RecoveredStoppedWorkloads::new((), |_| panic!("no workload borrow"))).unwrap_err();
+    assert_eq!(refused.observation(), FixtureRegistrationObservation::RefusedBeforeRegistration);
+}
+
 #[cfg(feature = "stopped-replacement-fixture")]
 pub trait FixtureWorkloadReceiver {
     fn receive<C>(self, recovered: RecoveredStoppedWorkloads<C>) -> Result<(), FixtureWorkloadError<C>>;
@@ -475,13 +522,11 @@ enum ParentPlacement<R = ()> {
     #[cfg(target_os = "linux")]
     FileStartup { refuse: bool },
     PrepareWorkloads { constructor: fn(CompletedStoppedWorkloads<'_>, bool) -> Result<(), ()>, refuse: bool },
-    InspectPlan { refuse: bool },
+    InspectPlan { refuse: bool, #[cfg(not(target_os = "linux"))] _receiver: core::marker::PhantomData<R> },
     #[cfg(target_os = "linux")]
     Exchange(hosted_recovery_probe::broker_fixture::linux::driver::stopped::FixturePlacementOwner),
     #[cfg(target_os = "linux")]
     Register(hosted_recovery_probe::broker_fixture::linux::driver::stopped::FixturePlacementOwner, R),
-    #[cfg(not(target_os = "linux"))]
-    Unavailable(core::convert::Infallible, core::marker::PhantomData<R>),
 }
 
 // All roots and registrations are local to this fixture invocation. The
@@ -642,7 +687,7 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
                                     }
                                 }
                             }
-                            ParentPlacement::InspectPlan { refuse } => {
+                            ParentPlacement::InspectPlan { refuse, .. } => {
                                 // A local selection mismatch can return the unspent owner
                                 // because neither member has left its original custody.
                                 let (guard, error) = guard.into_plan(selected, [b, a], charges)
@@ -678,8 +723,6 @@ fn exercise_fixture_parent<R: FixtureWorkloadReceiver>(service: &std::path::Path
                             ParentPlacement::Exchange(owner) => owner.place(guard).unwrap(),
                             #[cfg(target_os = "linux")]
                             ParentPlacement::Register(owner, receiver) => owner.register(guard, receiver).unwrap(),
-                            #[cfg(not(target_os = "linux"))]
-                            ParentPlacement::Unavailable(never, _) => match never {},
                         }
                     }
                 }
@@ -761,7 +804,7 @@ fn fixture_parent_inspects_completed_pair_once_and_withdraws() {
     let dir = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
     for refuse in [false, true] {
         exercise_fixture_parent::<()>(&dir("MRML_STOPPED_PING_PONG_FIXTURE"), &dir("MRML_STOPPED_SIGNED_BOOT"),
-            ParentPlacement::InspectPlan { refuse });
+            ParentPlacement::InspectPlan { refuse, #[cfg(not(target_os = "linux"))] _receiver: core::marker::PhantomData });
     }
 }
 
