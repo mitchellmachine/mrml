@@ -249,18 +249,37 @@ fn p521_reader_keeps_last_good_while_verified_publication_is_paused() {
     let last_good_receipt = export.join("snapshot-1").join(MIRROR_FRONTIER_FILE);
     let receipt_bytes = fs::read(&last_good_receipt).unwrap();
 
+    // Prepare the public fixture inputs before the publisher watchdog starts.
+    // Ingest still authenticates those bytes and verifies the transition.
+    let input = root.join("merge");
+    let public_key = prepare_fixture_pack(2, &input);
     std::thread::scope(|scope| {
+        use std::sync::mpsc::RecvTimeoutError;
+
         let (verified, wait_for_verification) = std::sync::mpsc::channel();
         let (resume, wait_for_resume) = std::sync::mpsc::channel();
         let publisher = scope.spawn(move || {
-            try_promote_pack_with_verified_hook(root, 2, "merge", move || {
-                verified.send(()).unwrap();
-                wait_for_resume.recv().unwrap();
-            }).unwrap();
+            promote_prepared_fixture(&configuration(root), 2, &input, &public_key, move || {
+                verified.send(()).map_err(|_| "verified pause observer disconnected")?;
+                wait_for_resume.recv().map_err(|_| "publisher cancelled before resume")?;
+                Ok(())
+            }).map_err(|error| error.to_string())
         });
-        // With the publisher still alive and holding its lock, the checked
-        // candidate is complete but has no receipt or selected generation.
-        wait_for_verification.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        match wait_for_verification.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Disconnected) => match publisher.join() {
+                Ok(Err(error)) => panic!("publisher failed before the verified pause: {error}"),
+                Ok(Ok(())) => panic!("publisher exited without the verified pause"),
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
+            Err(RecvTimeoutError::Timeout) => {
+                drop(resume);
+                drop(wait_for_verification);
+                panic!("publisher did not reach the verified pause within 20s after fixture preparation");
+            }
+        }
+        // The verified publisher still holds the lock. The checked candidate
+        // has no receipt and is not yet selected.
         let candidate = export.join("candidate-2");
         assert!(candidate.join("verified.snapshot").is_file());
         assert!(!candidate.join(MIRROR_FRONTIER_FILE).exists());
@@ -270,8 +289,9 @@ fn p521_reader_keeps_last_good_while_verified_publication_is_paused() {
         reopened(root, &format!("checked mirror generation=1 tip={TIP_1}"));
         println!("PASS fresh mirror checks authenticated generation 1 while publisher was paused");
 
-        resume.send(()).unwrap();
-        publisher.join().unwrap();
+        resume.send(()).expect("verified publisher stopped before resume");
+        publisher.join().expect("publisher panicked after the verified pause")
+            .unwrap_or_else(|error| panic!("publisher failed after resume: {error}"));
     });
 
     assert!(!export.join("candidate-2").exists());
@@ -465,11 +485,17 @@ fn try_promote_pack_with_verified_hook(
     after_verification: impl FnOnce(),
 ) -> super::Result<()> {
     let config = configuration(root);
-    let (identity, export, format) = config.mirror.as_ref().unwrap();
     let input = root.join(input);
+    let public_key = prepare_fixture_pack(generation, &input);
+    promote_prepared_fixture(&config, generation, &input, &public_key, || {
+        after_verification();
+        Ok(())
+    })
+}
+
+fn prepare_fixture_pack(generation: u64, input: &Path) -> Vec<u8> {
     let pack = input.join("pack");
     let refs = input.join("refs");
-    let head = input.join("head");
     let now = mrml_runtime::unix_time_seconds().unwrap() - 1;
     let signer = synthetic_publisher();
     let signed = transcript(
@@ -482,13 +508,25 @@ fn try_promote_pack_with_verified_hook(
         &signer, signed.as_bytes(), DigestAlgorithm::Sha256, now, &[8; 16], &mut signature,
     ).unwrap();
     fs::write(&sig, &signature[..length]).unwrap();
+    publisher_public_key()
+}
+
+fn promote_prepared_fixture(
+    config: &GitdConfig,
+    generation: u64,
+    input: &Path,
+    public_key: &[u8],
+    after_verification: impl FnOnce() -> super::Result<()>,
+) -> super::Result<()> {
+    let (identity, export, format) = config.mirror.as_ref().unwrap();
     ingest(
-        export, identity.as_str(), *format, generation, &pack, &refs, &head,
-        &publisher_public_key(), &sig,
+        export, identity.as_str(), *format, generation,
+        &input.join("pack"), &input.join("refs"), &input.join("head"),
+        public_key, &input.join("signature"),
         |active, next, candidate, statement| {
-            let receipt = verify_mirror_commit_transition(&config, active, next, candidate, statement)?;
+            let receipt = verify_mirror_commit_transition(config, active, next, candidate, statement)?;
             assert!(receipt.is_some(), "fixture requires P-521 admission");
-            after_verification();
+            after_verification()?;
             Ok(receipt)
         },
     )
