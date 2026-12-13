@@ -474,6 +474,7 @@ fn config_profile(config: &str) -> Result<(), RepositoryError> {
 enum StagedMetadataReport {
     NameOnly { nul: bool, exact_renames: bool },
     NameStatus { nul: bool, exact_renames: bool },
+    Shortstat { exact_renames: bool },
     Numstat { nul: bool, exact_renames: bool },
     Summary { exact_renames: bool },
     StatSummary { width: usize, name_width: Option<usize>, row_count: Option<usize>, exact_renames: bool },
@@ -770,6 +771,12 @@ impl Repository {
         Self::staged_diff_metadata_at(start, paths, StagedMetadataReport::NameStatus { nul, exact_renames })
     }
 
+    pub fn staged_diff_shortstat_at(
+        start: &str, paths: &[Text], exact_renames: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::staged_diff_metadata_at(start, paths, StagedMetadataReport::Shortstat { exact_renames })
+    }
+
     pub fn staged_diff_numstat_at(
         start: &str, paths: &[Text], nul: bool, exact_renames: bool,
     ) -> Result<Text, RepositoryError> {
@@ -861,7 +868,8 @@ impl Repository {
         let mut output = Text::new();
         let mut edit_budget = MAX_EDIT_CELLS;
         let mut stat_rows = Vector::new();
-        let numeric = matches!(report, StagedMetadataReport::Numstat { .. } | StagedMetadataReport::StatSummary { .. });
+        let (mut files, mut insertions, mut deletions) = (0usize, 0usize, 0usize);
+        let numeric = matches!(report, StagedMetadataReport::Shortstat { .. } | StagedMetadataReport::Numstat { .. } | StagedMetadataReport::StatSummary { .. });
         let mut attribute_paths = Vector::new();
         if numeric {
             let root_attributes = ".gitattributes";
@@ -873,7 +881,8 @@ impl Repository {
             attribute_paths.push(Text::from(root_attributes));
         }
         let exact_renames = matches!(report,
-            StagedMetadataReport::Numstat { exact_renames: true, .. }
+            StagedMetadataReport::Shortstat { exact_renames: true }
+                | StagedMetadataReport::Numstat { exact_renames: true, .. }
                 | StagedMetadataReport::NameOnly { exact_renames: true, .. }
                 | StagedMetadataReport::NameStatus { exact_renames: true, .. }
                 | StagedMetadataReport::Summary { exact_renames: true }
@@ -957,7 +966,9 @@ impl Repository {
                         )?;
                     }
                 }
-                StagedMetadataReport::Numstat { .. } | StagedMetadataReport::StatSummary { .. } => {
+                StagedMetadataReport::Shortstat { .. }
+                | StagedMetadataReport::Numstat { .. }
+                | StagedMetadataReport::StatSummary { .. } => {
                     repo.check_stat_attribute_directories(&index, path, &mut attribute_paths)?;
                     if let Some((old, _)) = rename {
                         repo.check_stat_attribute_directories(&index, &old.path, &mut attribute_paths)?;
@@ -984,7 +995,17 @@ impl Repository {
                         )?);
                         continue;
                     }
-                    let counts = if crate::diff::git_numstat_binary(before, after)? {
+                    let binary = crate::diff::git_numstat_binary(before, after)?;
+                    if matches!(report, StagedMetadataReport::Shortstat { .. }) {
+                        files = files.checked_add(1).ok_or(RepositoryError::FileTooLarge)?;
+                        if !binary {
+                            let (inserted, deleted) = crate::diff::git_numstat_counts(before, after, &mut edit_budget)?;
+                            insertions = insertions.checked_add(inserted).ok_or(RepositoryError::FileTooLarge)?;
+                            deletions = deletions.checked_add(deleted).ok_or(RepositoryError::FileTooLarge)?;
+                        }
+                        continue;
+                    }
+                    let counts = if binary {
                         Text::from("-\t-")
                     } else {
                         let (inserted, deleted) = crate::diff::git_numstat_counts(before, after, &mut edit_budget)?;
@@ -1027,6 +1048,10 @@ impl Repository {
             || read_global()? != global
         {
             return Err(RepositoryError::UnsupportedLayout);
+        }
+        if matches!(report, StagedMetadataReport::Shortstat { .. }) {
+            return crate::diff::render_shortstat(files, insertions, deletions)
+                .ok_or(RepositoryError::FileTooLarge);
         }
         if let StagedMetadataReport::StatSummary { width, name_width, row_count, .. } = report {
             let mut stat = crate::diff::render_stat_with_limits(&stat_rows, Some(width), name_width, row_count)

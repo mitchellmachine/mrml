@@ -571,6 +571,7 @@ fn help() {
         "[-C PATH] diff --cached --raw --no-abbrev {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-status {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
+        "[-C PATH] diff --cached --shortstat {--no-renames|--find-renames=100%} [-- PATH...]",
         "[-C PATH] diff --cached --numstat -z --no-renames [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --find-renames=100% [-- PATH...]",
         "[-C PATH] diff --cached --summary {--no-renames|--find-renames=100%} [-- PATH...]",
@@ -2407,6 +2408,32 @@ fn dispatch(cli: &Cli) -> Result<()> {
             .map_err(|error| anyhow!("staged {} refused: {}", view, error))?;
             if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
                 return Err(anyhow!("incomplete staged {} output", view));
+            }
+            Ok(())
+        }
+        "diff" if tail.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--shortstat") => {
+            let end = tail.iter().position(|arg| arg == "--").unwrap_or(tail.len());
+            let (options, selection) = tail.split_at(end);
+            let mut staged = false;
+            let mut no_renames = false;
+            let mut exact_renames = false;
+            for option in options {
+                match option.as_str() {
+                    "--cached" | "--staged" => staged = true,
+                    "--shortstat" => {}
+                    "--no-renames" => no_renames = true,
+                    "--find-renames=100%" => exact_renames = true,
+                    _ => return Err(anyhow!("unsupported staged shortstat option: {}", option)),
+                }
+            }
+            if !staged || no_renames == exact_renames {
+                return Err(anyhow!("expected staged shortstat with exactly one explicit rename mode"));
+            }
+            let output = Repository::staged_diff_shortstat_at(
+                repository.unwrap_or("."), selection.get(1..).unwrap_or(&[]), exact_renames,
+            ).map_err(|error| anyhow!("staged shortstat refused: {}", error))?;
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete staged shortstat output"));
             }
             Ok(())
         }

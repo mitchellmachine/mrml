@@ -454,6 +454,14 @@ fn stat_filename_tail(path: &str, columns: usize) -> Option<&str> {
     Some(tail.find('/').map_or(tail, |at| &tail[at..]))
 }
 
+pub(crate) fn render_shortstat(files: usize, inserted: usize, deleted: usize) -> Option<Text> {
+    let mut out = DiffOutput { text: Text::new(), limit: MAX_DIFF_OUTPUT };
+    if files != 0 {
+        write_stat_summary(&mut out, files, inserted, deleted).ok()?;
+    }
+    Some(out.text)
+}
+
 fn write_stat_summary(
     out: &mut DiffOutput, files: usize, inserted_total: usize, deleted_total: usize,
 ) -> core::fmt::Result {
