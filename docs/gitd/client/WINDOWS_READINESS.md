@@ -20,10 +20,19 @@ version for each run. Keep fixture secrets out of command lines and logs.
 - In a disposable linked worktree with pending edits, stage and commit while
   snapshotting both HEADs, indexes and working files. Check shared refs and
   objects and prove that the other checkout keeps its HEAD, index and contents.
-- Verify the published commit by exact ID against the independently confirmed
-  Ed25519 fingerprint in docs/human/VERIFY_COMMITS.md. Create a disposable
-  Ed25519 commit using the intended Windows signer and check it independently.
-  Reject a changed payload and an unauthorized signer.
+- For an exact published MRML commit, follow the
+  [commit verification guide](../../human/VERIFY_COMMITS.md) to confirm the
+  P-521 fingerprint independently. The read-only
+  `verify-commit --mrml-guide-p521 FULL_COMMIT_ID` path checks that single
+  commit against the pinned MRML key.
+- Retain the historical Ed25519 and other signed fixture checks within their
+  verified scope. Use disposable signed fixtures to check that a changed
+  payload and an unauthorized signer are rejected.
+- Qualify configurable `verify-commit`, the intended Windows signer and
+  publication flow, and a reversible desktop trial separately. The current
+  configurable SSH allowed-signers parser supports RSA and a narrow Ed25519
+  form. The guide path does not qualify configurable P-521 verification,
+  Windows signing or publication, or desktop replacement.
 - Against an isolated authenticated endpoint, clone, fetch and fast-forward
   push, then reject bad credentials and a stale push. Check both peers' refs
   and object integrity after disconnecting during transfer.
