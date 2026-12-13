@@ -1,5 +1,5 @@
 use super::*;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
 const ONE: NonZeroU64 = NonZeroU64::MIN;
 const TWO: NonZeroU64 = NonZeroU64::new(2).unwrap();
@@ -25,6 +25,8 @@ struct Inert {
     read_pending: Cell<bool>,
     expire_on_read: Cell<bool>,
     bad_write_count: Cell<bool>,
+    write_step: Cell<Option<(Poll<usize>, u64)>>,
+    handed_off: RefCell<Vec<u8>>,
 }
 
 impl IsolatedDuplex<u64> for &Inert {
@@ -51,8 +53,17 @@ impl IsolatedDuplex<u64> for &Inert {
 
     fn poll_write(&mut self, deadline: u64, input: &[u8]) -> Result<Poll<usize>, TransportError> {
         assert_eq!(deadline, DEADLINE);
-        assert_eq!(input, &[13, 17]);
         self.writes.set(self.writes.get() + 1);
+        if let Some((progress, now)) = self.write_step.take() {
+            if let Poll::Ready(bytes) = progress {
+                self.handed_off
+                    .borrow_mut()
+                    .extend_from_slice(&input[..bytes]);
+            }
+            self.time.set(now);
+            return Ok(progress);
+        }
+        assert_eq!(input, &[13, 17]);
         Ok(Poll::Ready(if self.bad_write_count.get() { 3 } else { 2 }))
     }
 
@@ -260,6 +271,77 @@ fn the_original_deadline_fences_idle_and_active_leases() {
         assert_eq!(inert.fences.get(), 1);
         assert_eq!(inert.reads.get(), usize::from(phase == 2));
         assert_eq!(inert.writes.get(), 0);
+    }
+}
+
+#[test]
+fn pending_and_partial_writes_keep_the_original_deadline_and_drain() {
+    for late in [Poll::Pending, Poll::Ready(1)] {
+        let inert = Inert::default();
+        let mut key = OwnerKey::new(TWO);
+        let (mut provider, admission) =
+            Provider::bind(&mut key, UPDATER, DEADLINE, &inert, || inert.time.get());
+        let lease = provider.issue(Some(&admission), UPDATER, REQUEST).unwrap();
+        let input = [13, 17];
+
+        inert.write_step.set(Some((Poll::Pending, DEADLINE - 2)));
+        assert_eq!(
+            provider.poll_write(&lease, UPDATER, &input),
+            Ok(Poll::Pending)
+        );
+        assert!(inert.handed_off.borrow().is_empty());
+
+        inert.write_step.set(Some((Poll::Ready(1), DEADLINE - 1)));
+        assert_eq!(
+            provider.poll_write(&lease, UPDATER, &input),
+            Ok(Poll::Ready(1))
+        );
+        assert_eq!(inert.handed_off.borrow().as_slice(), &[13]);
+        assert!(provider.has_live_lease());
+        assert_eq!(inert.fences.get(), 0);
+
+        inert.write_step.set(Some((late, DEADLINE)));
+        assert_eq!(
+            provider.poll_write(&lease, UPDATER, &input[1..]),
+            Err(Error::Expired)
+        );
+        // An expired result cannot undo bytes already accepted by the transport.
+        let accepted = if late.is_pending() {
+            &input[..1]
+        } else {
+            &input[..]
+        };
+        assert_eq!(inert.handed_off.borrow().as_slice(), accepted);
+        assert!(!provider.has_live_lease());
+        assert_eq!(
+            provider.poll_write(&lease, UPDATER, &input[1..]),
+            Err(Error::Expired)
+        );
+        assert_eq!(
+            provider.issue(Some(&admission), UPDATER, REQUEST).err(),
+            Some(Error::Expired)
+        );
+        provider.revoke();
+        assert_eq!((inert.writes.get(), inert.fences.get()), (3, 1));
+
+        assert_eq!(provider.poll_drain(), Ok(Poll::Pending));
+        assert!(!provider.is_drained());
+        assert_eq!(provider.poll_drain(), Ok(Poll::Pending));
+        assert!(!provider.is_drained());
+        inert.ack.set(true);
+        assert_eq!(provider.poll_drain(), Ok(Poll::Ready(())));
+        assert!(provider.is_drained());
+        assert_eq!(provider.poll_drain(), Ok(Poll::Ready(())));
+        assert_eq!(
+            provider.issue(Some(&admission), UPDATER, REQUEST).err(),
+            Some(Error::Expired)
+        );
+        assert_eq!(inert.handed_off.borrow().as_slice(), accepted);
+        drop(provider);
+        assert_eq!(
+            (inert.writes.get(), inert.fences.get(), inert.drains.get()),
+            (3, 1, 3)
+        );
     }
 }
 
