@@ -2,9 +2,11 @@
 //! https://spec.torproject.org/tor-spec/relay-cells.html
 
 pub mod certs;
+pub mod netinfo;
 pub mod versions;
 
-pub const RELAY_BODY_LEN: usize = 509;
+const CELL_BODY_LEN: usize = 509;
+pub const RELAY_BODY_LEN: usize = CELL_BODY_LEN;
 pub const RELAY_HEADER_LEN: usize = 11;
 pub const MAX_RELAY_DATA: usize = RELAY_BODY_LEN - RELAY_HEADER_LEN;
 
