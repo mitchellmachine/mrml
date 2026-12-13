@@ -183,6 +183,114 @@ fn collect<L: InstalledLink>(
 
 #[cfg(test)]
 #[test]
+fn cancelling_one_buffered_release_does_not_interrupt_another() {
+    use super::tests::CancelLink;
+    use core::{cell::Cell, num::NonZeroU64, time::Duration};
+    use mrml_kernel::ObjectId;
+    use mrml_network_lease::{
+        StreamOperation,
+        guest::{self, Binding, Peer},
+    };
+    use mrml_runtime::Instant;
+
+    let generation = NonZeroU64::MIN;
+    let peer = Peer::from_task_token(8 << 32).unwrap();
+    let started = Instant::now();
+    let select = |number| {
+        let id = NonZeroU64::new(number).unwrap();
+        Selection {
+            endpoint: ObjectId(1),
+            consumer: ObjectId(2),
+            attempt: id,
+            circuit: id,
+            operation: StreamOperation {
+                provider_generation: generation,
+                stream: id,
+                operation: id,
+                scratch: generation,
+            },
+            started,
+            budget: Duration::from_secs(10),
+        }
+    };
+    let queue = |selected: Selection, frame: &[u8]| {
+        let binding = Binding {
+            operation: selected.operation,
+            circuit: selected.circuit,
+        };
+        let lease = guest::acquire(
+            CancelLink {
+                binding,
+                exchanges: 0,
+            },
+            peer,
+            binding,
+            selected,
+        )
+        .unwrap();
+        let mut request = ReleaseRequest::new(selected);
+        let first = request.claim(selected).unwrap();
+        let mut buffered = Vector::new();
+        buffered.try_extend_from_slice(frame).unwrap();
+        (request, lease, buffered, first)
+    };
+
+    let cancelled_frame = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndiscard";
+    let successful_frame = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nkeep";
+    assert_eq!(response_body(cancelled_frame), Ok(b"discard".as_slice()));
+    assert_eq!(response_body(successful_frame), Ok(b"keep".as_slice()));
+    let (mut cancelled_request, mut cancelled_lease, discard, cancelled_first) =
+        queue(select(1), cancelled_frame);
+    let (mut successful_request, mut successful_lease, keep, successful_first) =
+        queue(select(2), successful_frame);
+    let cancel = Cell::new(false);
+    let mut cancelled = PendingRelease {
+        request: &mut cancelled_request,
+        lease: &mut cancelled_lease,
+        cancelled: &|| cancel.get(),
+        received: Some(Ok(discard)),
+        first: cancelled_first,
+    };
+    let mut successful = PendingRelease {
+        request: &mut successful_request,
+        lease: &mut successful_lease,
+        cancelled: &|| false,
+        received: Some(Ok(keep)),
+        first: successful_first,
+    };
+
+    cancel.set(true);
+    assert!(cancelled.poll_finish().is_pending());
+    assert!(matches!(
+        cancelled.received.as_ref(),
+        Some(Err(ReadError::Unavailable))
+    ));
+    assert!(successful.poll_finish().is_pending());
+    let Poll::Ready(Ok(release)) = successful.poll_finish() else {
+        panic!("the uncancelled lease did not return its buffered response");
+    };
+    assert_eq!(release.response(), successful_frame);
+    assert!(matches!(
+        successful.poll_finish(),
+        Poll::Ready(Err(ReadError::Unavailable))
+    ));
+
+    let retry = select(3);
+    assert_eq!(cancelled.request.claim(retry), Err(ReadError::Denied));
+    assert!(matches!(
+        cancelled.poll_finish(),
+        Poll::Ready(Err(ReadError::Unavailable))
+    ));
+    assert!(matches!(
+        cancelled.poll_finish(),
+        Poll::Ready(Err(ReadError::Unavailable))
+    ));
+    assert_eq!(cancelled_request.claim(retry), Ok(false));
+    assert_eq!(successful_request.claim(retry), Err(ReadError::Denied));
+}
+
+#[cfg(test)]
+#[test]
 fn cancelled_response_is_discarded_and_retry_keeps_the_original_deadline() {
     check_buffered_response_retirement(true);
 }
