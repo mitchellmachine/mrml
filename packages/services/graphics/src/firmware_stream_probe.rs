@@ -1,8 +1,12 @@
 //! Signed KVM diagnostic transport. One stopped guest owns the fixed input window.
-use super::{input, validation};
+use super::{Sha256, input, validation};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use validation::MAX_CHUNK as WINDOW;
+#[path = "firmware_image_stream.rs"]
+mod image_stream;
+use image_stream::{ImageStream, MAX_CHUNK as WINDOW};
+use validation::matches_digest;
+
 // SAFETY: unique initialized data-only PE section. The monitor verifies its
 // size, contents, permissions and exact guest backing before its first copy.
 #[unsafe(link_section = ".fwinput")]
@@ -32,7 +36,7 @@ pub(super) fn receive() -> [u8; 4] {
         (1, 18_278_552, RUNTIME_HASH, *b"GSP!"),
         (2, 56_128_512, COMPANION_HASH, *b"UCD!"),
     ] {
-        let mut image = validation::ImageStream::new(size, pin);
+        let mut image = ImageStream::new(size, pin);
         for offset in (0..size).step_by(WINDOW) {
             let len = (size - offset).min(WINDOW);
             // Fixed order makes the expected role, offset and length independent
