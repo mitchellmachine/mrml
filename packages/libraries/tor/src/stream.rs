@@ -435,3 +435,125 @@ pub(crate) fn connected_body(body: &[u8]) -> bool {
     // Do not retain or use an exit's returned address or TTL.
     body.is_empty() || body.len() == 8 || (body.len() == 25 && body[..5] == [0, 0, 0, 0, 6])
 }
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+    use crate::ConsumerSlot;
+
+    const DEADLINE: u64 = 11;
+    const EMPTY_CONNECTED: &[u8] = &[4, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0];
+    const CONNECTED_IPV4: &[u8] = &[
+        4, 0, 0, 0, 7, 0, 0, 0, 0, 0, 8, // Relay header
+        192, 0, 2, 27, 0, 0, 1, 44, // IPv4 address and 300-second TTL
+    ];
+    const CONNECTED_IPV6: &[u8] = &[
+        4, 0, 0, 0, 7, 0, 0, 0, 0, 0, 25, // Relay header
+        0, 0, 0, 0, 6, // IPv6 marker and address type
+        0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, // 2001:db8:1::7
+        0, 0, 14, 16, // 3600-second TTL
+    ];
+
+    struct OpeningOwner<'a> {
+        admitted: Connect<'a, u64>,
+        begin: &'a [u8],
+        reply: &'a [u8],
+        sent: bool,
+    }
+
+    impl CircuitTransport for OpeningOwner<'_> {
+        type Time = u64;
+
+        fn authorizes(&self, request: &Connect<'_, Self::Time>) -> bool {
+            self.admitted == *request
+        }
+
+        fn now(&mut self) -> Result<Self::Time, Error> {
+            Ok(1)
+        }
+
+        fn fill_entropy(&mut self, output: &mut [u8]) -> Result<(), Error> {
+            output.copy_from_slice(&[0, 7]);
+            Ok(())
+        }
+
+        fn poll_send(
+            &mut self,
+            deadline: Self::Time,
+            message: RelayMessage<'_>,
+        ) -> Result<Poll<()>, Error> {
+            assert!(!self.sent);
+            assert_eq!(deadline, DEADLINE);
+            assert_eq!((message.command, message.stream), (1, 7));
+            assert_eq!(message.data, self.begin);
+            self.sent = true;
+            Ok(Poll::Ready(()))
+        }
+
+        fn poll_receive(
+            &mut self,
+            deadline: Self::Time,
+            body: &mut [u8; RELAY_BODY_LEN],
+        ) -> Result<Poll<()>, Error> {
+            assert!(self.sent);
+            assert_eq!(deadline, DEADLINE);
+            body.fill(0);
+            body[..self.reply.len()].copy_from_slice(self.reply);
+            Ok(Poll::Ready(()))
+        }
+
+        fn fence(&mut self) {}
+
+        fn poll_drain(&mut self) -> Result<Poll<()>, Error> {
+            unreachable!("opening fixture does not poll retirement")
+        }
+    }
+
+    fn check_open(host: &str, port: u16, begin: &[u8], reply: &[u8]) {
+        let port = NonZeroU16::new(port).unwrap();
+        let destination = Destination::new(host, port).unwrap();
+        let isolation = Isolation(NonZeroU64::MIN);
+        let request = Connect {
+            destination,
+            isolation,
+            deadline: DEADLINE,
+        };
+        let slot = ConsumerSlot::new(destination, isolation);
+        let mut stream = slot
+            .connect(request, |selected| {
+                assert!(selected == request);
+                Ok(OpeningOwner {
+                    admitted: selected,
+                    begin,
+                    reply,
+                    sent: false,
+                })
+            })
+            .unwrap();
+
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        assert!(stream.matches_destination(destination));
+        for alternative in ["192.0.2.27", "2001:db8:1::7"] {
+            assert!(!stream.matches_destination(Destination::new(alternative, port).unwrap()));
+        }
+    }
+
+    #[test]
+    fn relay_begin_serializes_dns_ipv4_and_bracketed_ipv6() {
+        for (host, port, wire) in [
+            ("Mixed.Example", 443, &b"mixed.example:443\0"[..]),
+            ("192.0.2.19", 65_535, &b"192.0.2.19:65535\0"[..]),
+            ("2001:DB8::42", 8443, &b"[2001:db8::42]:8443\0"[..]),
+        ] {
+            check_open(host, port, wire, EMPTY_CONNECTED);
+        }
+    }
+
+    #[test]
+    fn relay_connected_accepts_empty_ipv4_and_ipv6_without_rebinding() {
+        for reply in [EMPTY_CONNECTED, CONNECTED_IPV4, CONNECTED_IPV6] {
+            check_open("selected.example", 443, b"selected.example:443\0", reply);
+        }
+    }
+}
