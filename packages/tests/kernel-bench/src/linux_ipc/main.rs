@@ -1,4 +1,5 @@
 //! Standalone Linux process comparator for ordered records and rendered frames.
+mod inline_analysis;
 mod os;
 mod render;
 use std::fs::{self, File};
@@ -347,6 +348,13 @@ fn run(kind: &str, case: Case) {
 }
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "inline-analysis") {
+        if let Err(error) = inline_analysis::command(&args[1..]) {
+            eprintln!("inline-analysis: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let [role, kind, width, gap, cpu] = args.as_slice() {
         assert!(matches!(role.as_str(), "render" | "render-server"));
         render::run(

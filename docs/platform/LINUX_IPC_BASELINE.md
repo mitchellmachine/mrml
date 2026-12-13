@@ -48,3 +48,22 @@ taskset -c 3 "$exe"
 ```
 
 Each invocation prints per-client latency, per-process runtime in nanoseconds, voluntary/involuntary counts, and the aggregate rates. The fixture uses normal user permissions. Its Linux x86-64 FFI boundary is confined to the comparator binary. Descriptors are fresh and close-on-exec except the explicitly passed peer handles. Both parties check irreversible size seals and length before mapping. The mapping contains only aligned atomic integer words and is unmapped once per owner. The benchmark assumes cooperating peers.
+
+## Analyze archived one-shot observations
+
+The Linux benchmark binary also has an offline command for caller-supplied first-party one-shot pair archives. Use two UTF-8 CSV files on local storage. On Linux x86-64 the command opens each input with nonblocking mode and checks that the opened descriptor refers to a regular file before reading.
+
+```sh
+target/mrml-native/linux/release/mrml-linux-ipc-baseline inline-analysis samples.csv blocks.csv
+```
+
+Use these exact headers. Fields are unsigned decimal integers.
+
+```text
+repeat,sample,ping_cpu,pong_cpu,rtt_ns,pair_ns,ping_voluntary,ping_involuntary,pong_voluntary,pong_involuntary,ping_runtime_ns,pong_runtime_ns
+repeat,ping_cpu,pong_cpu,samples,wall_ns
+```
+
+The first header belongs in the sample file, which is limited to 1 MiB. The second belongs in the block file, which is limited to 64 KiB. Each block identifies one serial run at the stated CPU placement and declares its sample count and total elapsed wall time. Sort the samples in the same block order as the second file, with sample numbers starting at one within each block. Repeat numbers start at one for each placement and advance consecutively. Different placements may be interleaved. Each sample represents a fresh pair with one validated reply. Record RTT from immediately before request submission to reply validation, and the pair interval across setup through retirement. Block wall time includes the caller's harness overhead and must cover the sum of those serial pair intervals.
+
+The report pools nearest-rank RTT and pair p50/p99 by placement. Pairs/s uses completed pairs divided by total block wall time. Voluntary and involuntary switches sum the participant deltas supplied in the sample file. Switch rates divide that total by completed pairs or block wall time. The runtime columns preserve the input record shape. The command checks their numeric form and reports timing and switch summaries. Output is labeled `offline-analysis` and describes arithmetic and structural consistency of the supplied observations. Provenance and timing scope come from the collector.
