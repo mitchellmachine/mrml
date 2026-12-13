@@ -19,11 +19,17 @@ struct PrivatePage([u8; PAGE_SIZE as usize]);
 
 const _: () = assert!(core::mem::size_of::<PrivatePage>() == PAGE_SIZE as usize);
 
-impl Drop for PrivatePage {
-    fn drop(&mut self) {
+impl PrivatePage {
+    fn erase(&mut self) {
         // Infallible stores over the entire exclusively owned page, including
         // unused tail bytes, before the allocator can reuse its storage.
         mrml_crypto::erase_secret_bytes(&mut self.0);
+    }
+}
+
+impl Drop for PrivatePage {
+    fn drop(&mut self) {
+        self.erase();
     }
 }
 
@@ -85,6 +91,35 @@ impl RegisteredImage {
     }
 }
 
+/// Validated host input for one slot-zero image. The enclosing Config loan
+/// supplies custody. Checking the extent needs no VM or device handle.
+struct SlotZeroWorkload<'a> {
+    bytes: &'a [u8],
+    pages: u64,
+}
+
+impl<'a> SlotZeroWorkload<'a> {
+    fn validate(
+        bytes: &'a [u8],
+        pages: u64,
+        slot: &core::ops::Range<u64>,
+    ) -> Result<Self, KvmError> {
+        let extent = pages.checked_mul(PAGE_SIZE).ok_or(KvmError::MemoryOverflow)?;
+        if slot.start != PAGE_SIZE
+            || slot.start.checked_add(extent) != Some(slot.end)
+            || u64::try_from(bytes.len()) != Ok(extent)
+        {
+            return Err(KvmError::InvalidMapping);
+        }
+        Ok(Self { bytes, pages })
+    }
+
+    fn copy(self) -> Result<RegisteredImage, KvmError> {
+        let pages = usize::try_from(self.pages).map_err(|_| KvmError::MemoryOverflow)?;
+        RegisteredImage::copy_workload(self.bytes, pages)
+    }
+}
+
 /// Host-private slot-zero backing for two stopped VMs. The input is consumed
 /// exactly once. Its borrow prevents this owner from escaping Config withdrawal.
 pub struct PreparedStoppedWorkloads<'a> {
@@ -101,22 +136,13 @@ impl<'a> PreparedStoppedWorkloads<'a> {
     }
 
     fn prepare(custody: mrml_config::CompletedStoppedWorkloads<'a>) -> Result<Self, KvmError> {
-        let members = custody.members();
-        for (member, slot) in members.iter().zip(custody.slot_zero()) {
-            let bytes = member.pages().checked_mul(PAGE_SIZE).ok_or(KvmError::MemoryOverflow)?;
-            if slot.start != PAGE_SIZE || slot.start.checked_add(bytes) != Some(slot.end)
-                || u64::try_from(member.image().image().len()) != Ok(bytes) {
-                return Err(KvmError::InvalidMapping);
-            }
-        }
-        let copy = |member: &mrml_config::StoppedServiceImage<'_>| {
-            let pages = usize::try_from(member.pages()).map_err(|_| KvmError::MemoryOverflow)?;
-            RegisteredImage::copy_workload(member.image().image(), pages)
-        };
-        let [first, second] = members;
+        let [first, second] = custody.members();
+        let [first_slot, second_slot] = custody.slot_zero();
+        let first = SlotZeroWorkload::validate(first.image().image(), first.pages(), first_slot)?;
+        let second = SlotZeroWorkload::validate(second.image().image(), second.pages(), second_slot)?;
         // If the second allocation fails, the first image erases on drop
         // before the issuing owner can observe refusal or withdraw its charges.
-        let images = [copy(first)?, copy(second)?];
+        let images = [first.copy()?, second.copy()?];
         Ok(Self { images, custody })
     }
 

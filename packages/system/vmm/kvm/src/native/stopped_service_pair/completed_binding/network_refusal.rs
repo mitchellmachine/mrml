@@ -1,4 +1,4 @@
-use super::{KvmError, MemoryObjectId, PAGE_SIZE, RegisteredImage};
+use super::{KvmError, MemoryObjectId, PAGE_SIZE, RegisteredImage, SlotZeroWorkload};
 
 type Workload<'a> = (MemoryObjectId, u64, &'a [u8]);
 
@@ -10,7 +10,7 @@ struct PreparedCopy<C> {
 impl<C> PreparedCopy<C> {
     fn refuse(mut self) -> C {
         for page in self.image._pages.iter_mut() {
-            mrml_crypto::erase_secret_bytes(&mut page.0);
+            page.erase();
         }
         assert!(
             self.image
@@ -27,21 +27,14 @@ impl<C> PreparedCopy<C> {
 fn prepare<C>(
     original: C,
     requested: MemoryObjectId,
-    extent: usize,
+    slot: &core::ops::Range<u64>,
     select: &impl Fn(&C) -> Workload<'_>,
 ) -> Result<PreparedCopy<C>, (KvmError, C)> {
     let (selected, pages, bytes) = select(&original);
-    let Ok(pages) = usize::try_from(pages) else {
-        return Err((KvmError::InvalidMapping, original));
-    };
-    if selected != requested
-        || bytes.is_empty()
-        || bytes.len() != extent
-        || pages.checked_mul(PAGE_SIZE as usize) != Some(extent)
-    {
+    if selected != requested {
         return Err((KvmError::InvalidMapping, original));
     }
-    match RegisteredImage::copy_workload(bytes, pages) {
+    match SlotZeroWorkload::validate(bytes, pages, slot).and_then(SlotZeroWorkload::copy) {
         Ok(image) => Ok(PreparedCopy { image, original }),
         Err(error) => Err((error, original)),
     }
@@ -55,19 +48,36 @@ pub fn check_registered_image_refusal<C>(
     select: impl Fn(&C) -> Workload<'_>,
 ) -> C {
     let (selected, _, bytes) = select(&original);
-    let extent = bytes.len();
-    let Err((KvmError::InvalidMapping, original)) = prepare(original, peer, extent, &select) else {
+    let extent = u64::try_from(bytes.len()).expect("fixture extent must fit");
+    let end = PAGE_SIZE
+        .checked_add(extent)
+        .expect("fixture slot must fit");
+    let slot = PAGE_SIZE..end;
+    let Err((KvmError::InvalidMapping, original)) = prepare(original, peer, &slot, &select) else {
         panic!("accepted the peer staging object");
     };
-    let wrong_extent = extent
-        .checked_sub(PAGE_SIZE as usize)
-        .expect("the fixture workload must cover at least one page");
     let Err((KvmError::InvalidMapping, original)) =
-        prepare(original, selected, wrong_extent, &select)
+        prepare(original, selected, &(PAGE_SIZE..extent), &select)
     else {
         panic!("accepted a different extent");
     };
-    let Ok(prepared) = prepare(original, selected, extent, &select) else {
+    let Err((KvmError::InvalidMapping, original)) =
+        prepare(original, selected, &(0..extent), &select)
+    else {
+        panic!("accepted the same extent at a different slot-zero base");
+    };
+    let Err((KvmError::InvalidMapping, original)) =
+        prepare(original, selected, &slot, &|owner| {
+            let (object, pages, bytes) = select(owner);
+            let (_, short) = bytes
+                .split_last()
+                .expect("fixture workload must contain bytes");
+            (object, pages, short)
+        })
+    else {
+        panic!("accepted a staged image whose byte count only rounds to the slot extent");
+    };
+    let Ok(prepared) = prepare(original, selected, &slot, &select) else {
         panic!("refused the exact stopped Network reservation");
     };
 
@@ -78,7 +88,7 @@ pub fn check_registered_image_refusal<C>(
     let disjoint =
         staged.end.addr() <= copied.start.addr() || copied.end.addr() <= staged.start.addr();
     assert!(disjoint);
-    assert_eq!(core::mem::size_of_val(pages), extent);
+    assert_eq!(core::mem::size_of_val(pages), staging.len());
     assert!(
         pages
             .iter()
