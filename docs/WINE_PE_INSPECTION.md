@@ -1,0 +1,74 @@
+# MRML Doors offline console PE inspection
+
+The host-only [Doors PE library](../packages/doors/pe/mrml.toml) produces a
+read-only import plan for the first-party console fixture. It reuses
+Gigakernel's checked PE32+
+layout, entry and relocation validation, and resolves names through the
+existing compatibility library. The plan borrows the inspected bytes and
+describes typed operations and image-relative IAT slots. It grants no
+execution, mappings, or host resources.
+
+The standard `PeImage` entry points used by trusted boot and ordinary
+application loading still refuse imports. The separate
+`PeFileInspection` view gives the offline inspector checked, file-backed
+read-only data and cannot be converted into the type used for loading.
+The Doors profile requires a console executable, one unbound descriptor for
+`kernel32.dll`, an independent lookup table and IAT with equal initial
+entries, and exactly one each of `GetStdHandle`, `WriteFile` and
+`ExitProcess`. Metadata reads stay within logical, file-backed, read-only
+section ranges. The inspector rejects overlap between the IAT and consumed
+import metadata or other declared directory regions. Base relocations
+targeting any part of the IAT are refused. Ordinals, alternate libraries or
+symbols, duplicate operations, bound and delayed imports, TLS and CLR
+activation are outside the profile. The reference image's debug, exception
+and load-configuration directories are checked as file-backed metadata.
+Their runtime behavior remains unsupported. [PE/COFF import and image
+layout specifications](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+
+## Hosted qualification
+
+Use Oracle 6 at `725c06fe9f32c87125361fadd06faa19be82ee0a`. Run
+`mrml test org.mrml.library.windows-compat-pe --target windows --release` on
+Windows and the same command with `--target linux` on Debian 13 WSL ext4 as a
+non-root user. The focused tests cover the three-slot plan, ordinary loader
+refusal, alternate DLL and function names, the GUI subsystem, reads from
+writable sections, and base relocation records that overlap the address table.
+They use first-party synthetic images for inspection only. Run the hosted
+Gigakernel suite with `mrml test org.mrml.system.kernel --target PLATFORM --release`,
+where `PLATFORM` is `windows` or `linux`.
+
+Build the exact original executable as described in the
+[console fixture replay](WINE_CONSOLE_CHECKPOINT.md#replay-and-evidence).
+Confirm its SHA-256 is
+`ae0d30da4fbcaea943bf4e10e0e52ff2a44ba97228f55ffe4458857f1b0a1856`.
+The Rust replay helper reads the PE as data. After the package tests have
+built the libraries, pass `target/mrml-native/windows/release` or
+`target/mrml-native/linux/release` as `ARTIFACTS` below. Choose a fresh
+output path in the workspace. Windows executable output should use `.exe`.
+
+~~~text
+rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib packages/doors/pe/fixtures/inspect_console.rs -o INSPECTOR
+INSPECTOR target/doors/reference/console.exe
+~~~
+
+Both hosts reported an entry RVA of `0x1000`, an image size of `0xb000` and
+these IAT slots for the exact fixture. The same replay also checks that
+`PeImage::parse` and `PeImage::parse_with_limit` at both the kernel and
+service limits return `UnsupportedImports`.
+
+| Operation | IAT RVA |
+| --- | ---: |
+| GetStdHandle | `0x21d8` |
+| WriteFile | `0x21e0` |
+| ExitProcess | `0x21d0` |
+
+The public Wine and Microsoft references and the Windows execution receipt
+remain in the [first-party console checkpoint](WINE_CONSOLE_CHECKPOINT.md).
+The next mapping step needs application-only admission for the exact guest
+and image generation, checked guest address translations, and final RX code
+and R import-slot protections after staging. The plan carries image-relative
+slots and typed operations. Trusted boot continues to use the normal parser.
+Publication of an application result will require authenticated ingress
+from the exact application instance, confirmed guest teardown, and matching
+projection retirement. Native Gigakernel, KVM and WHPX still require the
+same compatibility guest and separate runtime evidence.

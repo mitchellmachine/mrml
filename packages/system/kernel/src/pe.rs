@@ -1,5 +1,8 @@
 use crate::{FrameAllocator, MemoryError, PAGE_SIZE, PhysAddr};
 
+mod file_inspection;
+pub use file_inspection::PeFileInspection;
+
 const DOS_MAGIC: u16 = 0x5a4d;
 const PE_SIGNATURE: u32 = 0x0000_4550;
 const MACHINE_X86_64: u16 = 0x8664;
@@ -189,6 +192,22 @@ impl<'a> PeImage<'a> {
     }
 
     pub fn parse_with_limit(encoded: &'a [u8], maximum_image_bytes: u32) -> Result<Self, PeError> {
+        Self::parse_structure(encoded, maximum_image_bytes, |_, _, _, imports| {
+            if imports != (0, 0) {
+                return Err(PeError::UnsupportedImports);
+            }
+            Ok(())
+        })
+        .map(|(image, ())| image)
+    }
+
+    // A private hook shares layout validation while the standard entry points
+    // continue to refuse imports before section and relocation processing.
+    fn parse_structure<T>(
+        encoded: &'a [u8],
+        maximum_image_bytes: u32,
+        inspect_headers: impl FnOnce(&'a [u8], u32, u16, (u32, u32)) -> Result<T, PeError>,
+    ) -> Result<(Self, T), PeError> {
         if maximum_image_bytes == 0 || maximum_image_bytes > MAX_PE_IMAGE_BYTES {
             return Err(PeError::InvalidImageSize);
         }
@@ -207,7 +226,8 @@ impl<'a> PeImage<'a> {
         if section_count == 0 || section_count > MAX_PE_SECTIONS {
             return Err(PeError::TooManySections);
         }
-        if u16::from_le_bytes(coff[22..24].try_into().unwrap()) & COFF_EXECUTABLE == 0 {
+        let coff_flags = u16::from_le_bytes(coff[22..24].try_into().unwrap());
+        if coff_flags & COFF_EXECUTABLE == 0 {
             return Err(PeError::InvalidCoffHeader);
         }
         let optional_size = u16::from_le_bytes(coff[20..22].try_into().unwrap()) as usize;
@@ -241,10 +261,8 @@ impl<'a> PeImage<'a> {
         let headers_size = u32::from_le_bytes(header[60..64].try_into().unwrap());
         let directory_count = u32::from_le_bytes(header[108..112].try_into().unwrap());
         let optional_header = &encoded[optional..section_table];
-        let (import_rva, import_size) = directory::<1>(optional_header, directory_count)?;
-        if import_rva != 0 || import_size != 0 {
-            return Err(PeError::UnsupportedImports);
-        }
+        let imports = directory::<1>(optional_header, directory_count)?;
+        let metadata = inspect_headers(optional_header, directory_count, coff_flags, imports)?;
         let (relocation_rva, relocation_size) = directory::<5>(optional_header, directory_count)?;
         if section_alignment < 4096
             || !section_alignment.is_power_of_two()
@@ -317,7 +335,7 @@ impl<'a> PeImage<'a> {
             return Err(PeError::EntryPointNotExecutable);
         }
         image.validate_relocations()?;
-        Ok(image)
+        Ok((image, metadata))
     }
 
     pub const fn image_base(&self) -> u64 {

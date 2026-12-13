@@ -1,0 +1,222 @@
+//! Bounded, instance-bound console and termination results for Windows compatibility.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use mrml_kernel::{
+    ApplicationMicrovmEndpoint, IsolationAdmissionTable, RetiredApplicationMicrovm,
+    RoutedIsolationApplication,
+};
+pub use mrml_windows_compat::GuestResultEvent;
+use mrml_windows_compat::MAX_CONSOLE_BYTES;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsoleBudget(usize);
+
+impl ConsoleBudget {
+    pub const fn new(bytes: usize) -> Option<Self> {
+        if bytes <= MAX_CONSOLE_BYTES {
+            Some(Self(bytes))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResultRefusal {
+    WrongInstance,
+    InactiveAdmission,
+    OutOfOrder,
+    EmptyOutput,
+    OutputLimit,
+    AfterTermination,
+    Rejected,
+    IngressOpen,
+    IngressClosed,
+    WrongRetirement,
+    MissingTermination,
+    Finished,
+}
+
+#[derive(Clone, Copy)]
+enum Records {
+    Receiving,
+    Terminated(u32),
+    Rejected,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Open(Records),
+    Closed(Records),
+    Finished,
+}
+
+/// Consumes the supervisor's unique route for one admitted application.
+/// The adapter keeps the authoritative admission table and submits records
+/// only through the capability bound to the actual source endpoint.
+pub struct ApplicationResultCollector {
+    route: RoutedIsolationApplication<ApplicationMicrovmEndpoint>,
+    phase: Phase,
+    budget: ConsoleBudget,
+    next_sequence: u32,
+    stdout: [u8; MAX_CONSOLE_BYTES],
+    stdout_len: usize,
+}
+
+impl ApplicationResultCollector {
+    pub fn new(
+        route: RoutedIsolationApplication<ApplicationMicrovmEndpoint>,
+        budget: ConsoleBudget,
+    ) -> Self {
+        Self {
+            route,
+            phase: Phase::Open(Records::Receiving),
+            budget,
+            next_sequence: 0,
+            stdout: [0; MAX_CONSOLE_BYTES],
+            stdout_len: 0,
+        }
+    }
+
+    pub const fn endpoint(&self) -> ApplicationMicrovmEndpoint {
+        *self.route.endpoint()
+    }
+
+    /// `source` must come from the adapter's authenticated route, never from
+    /// guest-supplied numbering. A refusal before validation discards the
+    /// entire candidate, including any previously staged bytes.
+    pub fn record<const N: usize>(
+        &mut self,
+        admission: &IsolationAdmissionTable<N>,
+        source: ApplicationMicrovmEndpoint,
+        sequence: u32,
+        event: GuestResultEvent<'_>,
+    ) -> Result<(), ResultRefusal> {
+        match self.phase {
+            Phase::Finished => return Err(ResultRefusal::Finished),
+            Phase::Closed(_) => return self.reject(ResultRefusal::IngressClosed),
+            Phase::Open(Records::Rejected) => return Err(ResultRefusal::Rejected),
+            Phase::Open(Records::Terminated(_)) => {
+                return self.reject(ResultRefusal::AfterTermination);
+            }
+            Phase::Open(Records::Receiving) => {}
+        }
+
+        if source != self.endpoint() {
+            return self.reject(ResultRefusal::WrongInstance);
+        }
+        if !self.route.is_live_in(admission) {
+            return self.reject(ResultRefusal::InactiveAdmission);
+        }
+        if sequence != self.next_sequence {
+            return self.reject(ResultRefusal::OutOfOrder);
+        }
+
+        match event {
+            GuestResultEvent::Stdout([]) => return self.reject(ResultRefusal::EmptyOutput),
+            GuestResultEvent::Stdout(bytes) => {
+                let Some(end) = self
+                    .stdout_len
+                    .checked_add(bytes.len())
+                    .filter(|end| *end <= self.budget.0)
+                else {
+                    return self.reject(ResultRefusal::OutputLimit);
+                };
+                self.stdout[self.stdout_len..end].copy_from_slice(bytes);
+                self.stdout_len = end;
+                // Every preceding record consumed at least one byte of the
+                // bounded console grant. A terminal record ends sequencing.
+                self.next_sequence += 1;
+            }
+            GuestResultEvent::Exit(status) => {
+                self.phase = Phase::Open(Records::Terminated(status));
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes the input route using the same admission table as the runner.
+    /// Do this even after record rejection, before destroying the guest.
+    pub fn close_ingress<const N: usize>(
+        &mut self,
+        admission: &mut IsolationAdmissionTable<N>,
+    ) -> Result<(), ResultRefusal> {
+        let records = match self.phase {
+            Phase::Open(records) => records,
+            Phase::Closed(_) => return Err(ResultRefusal::IngressClosed),
+            Phase::Finished => return Err(ResultRefusal::Finished),
+        };
+        if self.route.retire_in(admission).is_err() {
+            return self.reject(ResultRefusal::InactiveAdmission);
+        }
+        self.phase = Phase::Closed(records);
+        Ok(())
+    }
+
+    /// Validates the console record and guest status at most once, after
+    /// ingress closure and exact guest teardown. A live publisher still
+    /// needs the projection owner's retirement evidence for this endpoint.
+    pub fn validate_after_teardown(
+        &mut self,
+        retired: &RetiredApplicationMicrovm,
+    ) -> Result<ValidatedApplicationResult<'_>, ResultRefusal> {
+        let records = match self.phase {
+            Phase::Open(_) => return Err(ResultRefusal::IngressOpen),
+            Phase::Closed(records) => records,
+            Phase::Finished => return Err(ResultRefusal::Finished),
+        };
+        if retired.endpoint() != self.endpoint() {
+            return self.reject(ResultRefusal::WrongRetirement);
+        }
+
+        self.phase = Phase::Finished;
+        match records {
+            Records::Receiving => Err(ResultRefusal::MissingTermination),
+            Records::Rejected => Err(ResultRefusal::Rejected),
+            Records::Terminated(guest_exit_code) => Ok(ValidatedApplicationResult {
+                endpoint: self.endpoint(),
+                stdout: &self.stdout[..self.stdout_len],
+                guest_exit_code,
+            }),
+        }
+    }
+
+    fn reject<T>(&mut self, reason: ResultRefusal) -> Result<T, ResultRefusal> {
+        self.phase = match self.phase {
+            Phase::Open(_) => Phase::Open(Records::Rejected),
+            Phase::Closed(_) => Phase::Closed(Records::Rejected),
+            Phase::Finished => Phase::Finished,
+        };
+        self.stdout[..self.stdout_len].fill(0);
+        self.stdout_len = 0;
+        Err(reason)
+    }
+}
+
+/// Validated console bytes and the full unsigned Windows guest status.
+/// Live publication requires matching projection retirement.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ValidatedApplicationResult<'a> {
+    endpoint: ApplicationMicrovmEndpoint,
+    stdout: &'a [u8],
+    guest_exit_code: u32,
+}
+
+impl<'a> ValidatedApplicationResult<'a> {
+    pub const fn endpoint(&self) -> ApplicationMicrovmEndpoint {
+        self.endpoint
+    }
+
+    pub const fn stdout(&self) -> &'a [u8] {
+        self.stdout
+    }
+
+    pub const fn guest_exit_code(&self) -> u32 {
+        self.guest_exit_code
+    }
+}
+
+#[cfg(test)]
+mod tests;

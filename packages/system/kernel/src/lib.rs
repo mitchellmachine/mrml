@@ -269,7 +269,7 @@ pub use microvm_projection::{
 };
 pub use pe::{
     MAX_PE_IMAGE_BYTES, MAX_PE_RELOCATIONS, MAX_PE_SECTIONS, PeAllocatedRegion, PeAllocationError,
-    PeError, PeImage, PeLoadRegion, PeSection,
+    PeError, PeImage, PeFileInspection, PeLoadRegion, PeSection,
 };
 pub use platform::{Architecture, Hypervisor, IsolationClass, VmRole};
 pub use policy::{

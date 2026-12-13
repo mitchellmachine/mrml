@@ -1,0 +1,201 @@
+use super::*;
+use mrml_kernel::{MAX_KERNEL_IMAGE_BYTES, MAX_SERVICE_IMAGE_BYTES, PeImage};
+
+const PE: usize = 0x80;
+const OPTIONAL: usize = PE + 24;
+const SECTIONS: usize = OPTIONAL + 240;
+const TEXT_RAW: usize = 0x200;
+const DATA_RAW: usize = 0x400;
+const DATA_RVA: u32 = 0x2000;
+
+fn write_u16(bytes: &mut [u8], at: usize, value: u16) {
+    bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn section(
+    bytes: &mut [u8],
+    offset: usize,
+    name: &[u8],
+    address: u32,
+    raw_offset: usize,
+    flags: u32,
+) {
+    bytes[offset..offset + name.len()].copy_from_slice(name);
+    write_u32(bytes, offset + 8, 0x200);
+    write_u32(bytes, offset + 12, address);
+    write_u32(bytes, offset + 16, 0x200);
+    write_u32(bytes, offset + 20, raw_offset as u32);
+    write_u32(bytes, offset + 36, flags);
+}
+
+/// Builds independent, well-formed synthetic PE32+ inputs for offline checks.
+fn console_image(module: &[u8], names: [&[u8]; 3]) -> [u8; 0x600] {
+    let mut bytes = [0; 0x600];
+    bytes[..2].copy_from_slice(b"MZ");
+    write_u32(&mut bytes, 0x3c, PE as u32);
+    bytes[PE..PE + 4].copy_from_slice(b"PE\0\0");
+    write_u16(&mut bytes, PE + 4, 0x8664);
+    write_u16(&mut bytes, PE + 6, 2);
+    write_u16(&mut bytes, PE + 20, 240);
+    write_u16(&mut bytes, PE + 22, 0x22);
+    write_u16(&mut bytes, OPTIONAL, 0x20b);
+    write_u32(&mut bytes, OPTIONAL + 4, 0x200);
+    write_u32(&mut bytes, OPTIONAL + 8, 0x200);
+    write_u32(&mut bytes, OPTIONAL + 16, 0x1000);
+    write_u32(&mut bytes, OPTIONAL + 20, 0x1000);
+    write_u64(&mut bytes, OPTIONAL + 24, 0x1_4000_0000);
+    write_u32(&mut bytes, OPTIONAL + 32, 0x1000);
+    write_u32(&mut bytes, OPTIONAL + 36, 0x200);
+    write_u16(&mut bytes, OPTIONAL + 40, 6);
+    write_u16(&mut bytes, OPTIONAL + 48, 6);
+    write_u32(&mut bytes, OPTIONAL + 56, 0x3000);
+    write_u32(&mut bytes, OPTIONAL + 60, 0x200);
+    write_u16(&mut bytes, OPTIONAL + 68, 3);
+    write_u16(&mut bytes, OPTIONAL + 70, 0x100);
+    write_u64(&mut bytes, OPTIONAL + 72, 0x100000);
+    write_u64(&mut bytes, OPTIONAL + 80, 0x1000);
+    write_u64(&mut bytes, OPTIONAL + 88, 0x100000);
+    write_u64(&mut bytes, OPTIONAL + 96, 0x1000);
+    write_u32(&mut bytes, OPTIONAL + 108, 16);
+    write_u32(&mut bytes, OPTIONAL + 120, DATA_RVA);
+    write_u32(&mut bytes, OPTIONAL + 124, 40);
+    write_u32(&mut bytes, OPTIONAL + 208, DATA_RVA + 0x60);
+    write_u32(&mut bytes, OPTIONAL + 212, 32);
+
+    section(
+        &mut bytes,
+        SECTIONS,
+        b".text",
+        0x1000,
+        TEXT_RAW,
+        0x6000_0020,
+    );
+    section(
+        &mut bytes,
+        SECTIONS + 40,
+        b".rdata",
+        DATA_RVA,
+        DATA_RAW,
+        0x4000_0040,
+    );
+    bytes[TEXT_RAW..TEXT_RAW + 3].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+
+    write_u32(&mut bytes, DATA_RAW, DATA_RVA + 0x40);
+    write_u32(&mut bytes, DATA_RAW + 12, DATA_RVA + 0x80);
+    write_u32(&mut bytes, DATA_RAW + 16, DATA_RVA + 0x60);
+    bytes[DATA_RAW + 0x80..DATA_RAW + 0x80 + module.len()].copy_from_slice(module);
+    for (index, name) in names.into_iter().enumerate() {
+        let offset = 0xa0 + index * 0x20;
+        let rva = u64::from(DATA_RVA) + offset as u64;
+        write_u64(&mut bytes, DATA_RAW + 0x40 + index * 8, rva);
+        write_u64(&mut bytes, DATA_RAW + 0x60 + index * 8, rva);
+        bytes[DATA_RAW + offset + 2..DATA_RAW + offset + 2 + name.len()].copy_from_slice(name);
+    }
+    bytes
+}
+
+const SUPPORTED: [&[u8]; 3] = [b"ExitProcess", b"GetStdHandle", b"WriteFile"];
+
+#[test]
+fn inspects_exact_slots_without_admitting_the_image_to_the_loader() {
+    let bytes = console_image(b"Kernel32.DLL", SUPPORTED);
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    assert!(core::ptr::eq(plan.encoded(), bytes.as_slice()));
+    assert_eq!(plan.entry_rva(), 0x1000);
+    assert_eq!(plan.image_size(), 0x3000);
+    assert_eq!(
+        plan.bindings(),
+        &[
+            ConsoleImportBinding {
+                iat_rva: 0x2068,
+                operation: ConsoleImport::GetStdHandle
+            },
+            ConsoleImportBinding {
+                iat_rva: 0x2070,
+                operation: ConsoleImport::WriteFile
+            },
+            ConsoleImportBinding {
+                iat_rva: 0x2060,
+                operation: ConsoleImport::ExitProcess
+            },
+        ]
+    );
+    assert_eq!(
+        PeImage::parse(&bytes).err(),
+        Some(PeError::UnsupportedImports)
+    );
+    assert_eq!(
+        PeImage::parse_with_limit(&bytes, MAX_KERNEL_IMAGE_BYTES).err(),
+        Some(PeError::UnsupportedImports)
+    );
+    assert_eq!(
+        PeImage::parse_with_limit(&bytes, MAX_SERVICE_IMAGE_BYTES).err(),
+        Some(PeError::UnsupportedImports)
+    );
+}
+
+#[test]
+fn rejects_other_well_formed_named_imports() {
+    let alternate_function = console_image(
+        b"kernel32.dll",
+        [b"ExitProcess", b"GetStdHandle", b"ReadFile"],
+    );
+    let alternate_module = console_image(b"kernelbase.dll", SUPPORTED);
+    assert_eq!(
+        ConsolePePlan::from_bytes(&alternate_function).err(),
+        Some(ConsolePeError::UnsupportedImport),
+    );
+    assert_eq!(
+        ConsolePePlan::from_bytes(&alternate_module).err(),
+        Some(ConsolePeError::UnsupportedImport),
+    );
+}
+
+#[test]
+fn refuses_the_gui_subsystem_for_the_console_profile() {
+    let mut bytes = console_image(b"kernel32.dll", SUPPORTED);
+    write_u16(&mut bytes, OPTIONAL + 68, 2);
+    assert_eq!(
+        ConsolePePlan::from_bytes(&bytes).err(),
+        Some(ConsolePeError::ImportShape),
+    );
+}
+
+#[test]
+fn refuses_imports_in_an_otherwise_valid_read_write_section() {
+    let mut bytes = console_image(b"kernel32.dll", SUPPORTED);
+    write_u32(&mut bytes, SECTIONS + 40 + 36, 0xc000_0040);
+    assert_eq!(
+        ConsolePePlan::from_bytes(&bytes).err(),
+        Some(ConsolePeError::Layout(PeError::InvalidSection)),
+    );
+}
+
+#[test]
+fn keeps_relocation_writes_out_of_the_address_table() {
+    let mut bytes = console_image(b"kernel32.dll", SUPPORTED);
+    const RELOC_RAW: usize = DATA_RAW + 0x120;
+    const RELOC_DIRECTORY: usize = OPTIONAL + 112 + 5 * 8;
+    write_u32(&mut bytes, RELOC_DIRECTORY, DATA_RVA + 0x120);
+    write_u32(&mut bytes, RELOC_DIRECTORY + 4, 12);
+    write_u32(&mut bytes, RELOC_RAW, DATA_RVA);
+    write_u32(&mut bytes, RELOC_RAW + 4, 12);
+    write_u64(&mut bytes, DATA_RAW + 0x160, 0x1_4000_2000);
+    write_u16(&mut bytes, RELOC_RAW + 8, 0xa160);
+    assert!(ConsolePePlan::from_bytes(&bytes).is_ok());
+
+    // A relocation record targeting the zero IAT terminator is still refused.
+    write_u16(&mut bytes, RELOC_RAW + 8, 0xa078);
+    assert_eq!(
+        ConsolePePlan::from_bytes(&bytes).err(),
+        Some(ConsolePeError::ImportShape),
+    );
+}

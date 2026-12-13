@@ -1,0 +1,54 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.library.windows-compat-result"
+kind = "library"
+name = "mrml-windows-compat-result"
+profile = "library"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_windows_compat_result"
+
+[rust]
+crate_name = "mrml_windows_compat_result"
+crate_type = "lib"
+source = "packages/doors/result/src/lib.rs"
+
+[[dependency]]
+alias = "mrml_kernel"
+compile_name = "mrml-kernel"
+package = "org.mrml.system.kernel"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_windows_compat"
+compile_name = "mrml-windows-compat"
+package = "org.mrml.library.windows-compat"
+scope = "compile"
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]
+
+[[build_input]]
+fingerprint = "fnv1a64:13fc3720054dbfd9"
+id = "external-command.replay-result.wide-exit-control"
+kind = "external-command"
+line = 119
+path = "packages/doors/result/fixtures/replay_result.rs"
+reason = "Hosted test replay invokes its own executable with the fixed wide-exit control argument to observe native process status width."

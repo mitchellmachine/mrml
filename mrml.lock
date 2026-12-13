@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 369
+compile_edges = 373
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 301
+package_edges = 305
 system_release_edges = 3
 
 [[package]]
@@ -787,6 +787,32 @@ isolation_supported = ["in-process"]
 compile_dependencies = []
 
 static_runtime = []
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.library.windows-compat-pe"
+path = "packages/doors/pe"
+isolation_default = "in-process"
+isolation_minimum = "in-process"
+isolation_maximum = "in-process"
+isolation_supported = ["in-process"]
+compile_dependencies = ["org.mrml.library.windows-compat", "org.mrml.system.kernel"]
+
+static_runtime = ["org.mrml.library.windows-compat", "org.mrml.system.kernel"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.library.windows-compat-result"
+path = "packages/doors/result"
+isolation_default = "in-process"
+isolation_minimum = "in-process"
+isolation_maximum = "in-process"
+isolation_supported = ["in-process"]
+compile_dependencies = ["org.mrml.library.windows-compat", "org.mrml.system.kernel"]
+
+static_runtime = ["org.mrml.library.windows-compat", "org.mrml.system.kernel"]
 boot_bound = []
 system_release_bound = []
 
