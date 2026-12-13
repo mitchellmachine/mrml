@@ -472,7 +472,7 @@ fn config_profile(config: &str) -> Result<(), RepositoryError> {
 
 #[derive(Clone, Copy)]
 enum StagedMetadataReport {
-    NameStatus { nul: bool },
+    NameStatus { nul: bool, exact_renames: bool },
     Numstat { nul: bool, exact_renames: bool },
     Summary { exact_renames: bool },
     StatSummary { width: usize, name_width: Option<usize>, row_count: Option<usize>, exact_renames: bool },
@@ -758,9 +758,9 @@ impl Repository {
         Ok(output)
     }
     pub fn staged_diff_name_status_at(
-        start: &str, paths: &[Text], nul: bool,
+        start: &str, paths: &[Text], nul: bool, exact_renames: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::staged_diff_metadata_at(start, paths, StagedMetadataReport::NameStatus { nul })
+        Self::staged_diff_metadata_at(start, paths, StagedMetadataReport::NameStatus { nul, exact_renames })
     }
 
     pub fn staged_diff_numstat_at(
@@ -867,6 +867,7 @@ impl Repository {
         }
         let exact_renames = matches!(report,
             StagedMetadataReport::Numstat { exact_renames: true, .. }
+                | StagedMetadataReport::NameStatus { exact_renames: true, .. }
                 | StagedMetadataReport::Summary { exact_renames: true }
                 | StagedMetadataReport::StatSummary { exact_renames: true, .. }
         );
@@ -915,7 +916,16 @@ impl Repository {
                     {
                         repo.read_diff_blob(new, &mut read_budget)?;
                     }
-                    if let StagedMetadataReport::NameStatus { nul } = report {
+                    if let StagedMetadataReport::NameStatus { nul, .. } = report {
+                        if let Some((source, destination)) = rename {
+                            append_diff_status(&mut output, "R100", nul)?;
+                            append_bounded_path_field(
+                                &mut output, &source.path, Some(if nul { '\0' } else { '\t' }),
+                                quote_high, crate::diff::MAX_DIFF_OUTPUT,
+                            )?;
+                            append_listed_path(&mut output, &destination.path, nul, quote_high)?;
+                            continue;
+                        }
                         let status = match (old, new) {
                             (None, Some(_)) => "A",
                             (Some(_), None) => "D",
