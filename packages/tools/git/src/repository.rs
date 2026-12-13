@@ -8053,3 +8053,7 @@ mod tests {
         remove_dir_all(&path).unwrap();
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "windows_primary_producer_tests.rs"]
+mod windows_primary_producer_tests;

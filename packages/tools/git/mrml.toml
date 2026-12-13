@@ -533,3 +533,19 @@ kind = "external-command"
 line = 487
 path = "packages/tools/git/tests/socket-free-admitted-fetch-setup.rs"
 reason = "Invoke the explicitly supplied in-memory fixture executable against the generated stock transcript."
+
+[[build_input]]
+fingerprint = "fnv1a64:75d8d5a0ba5e6f33"
+id = "native-link.windows-primary-producer-fixture.kernel32"
+kind = "native-link"
+line = 36
+path = "packages/tools/git/src/windows_primary_producer_tests.rs"
+reason = "Query retained file identity and bounded directory records only in the Windows primary producer fixture."
+
+[[build_input]]
+fingerprint = "fnv1a64:afee178563724fdf"
+id = "native-link.windows-primary-producer-fixture.ntdll"
+kind = "native-link"
+line = 161
+path = "packages/tools/git/src/windows_primary_producer_tests.rs"
+reason = "Open existing scratch entries relative to the retained root only in the Windows primary producer fixture."

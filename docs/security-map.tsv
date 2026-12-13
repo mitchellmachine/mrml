@@ -6,6 +6,7 @@ folder	+	packages/libraries/crypto/src/hqc256_round4
 folder	+	packages/libraries/git-core/src
 folder	+	packages/libraries/git-core/src/deflate
 folder	-	packages/tools/git/src/deflate
+folder	+	packages/tools/git/src/windows_primary_producer_tests
 folder	+	packages/libraries/gitd-edge/src
 folder	+	packages/libraries/vmm-task-package/src
 folder	+	packages/compiler/core/src/linker
@@ -102,6 +103,8 @@ path	packages/libraries/network-lease	Network and repository inputs
 path	packages/libraries/tor	Network and repository inputs
 path	packages/services/network	Network and repository inputs
 path	packages/services/gitd	Network and repository inputs
+path	packages/tools/git/src/windows_primary_producer_tests.rs	Test fixtures
+path	packages/tools/git/src/windows_primary_producer_tests	Test fixtures
 path	packages/tools/git	Network and repository inputs
 path	packages/services/tor-metadata	Network and repository inputs
 path	packages/apps/server	Network and repository inputs

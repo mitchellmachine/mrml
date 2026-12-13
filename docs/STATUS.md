@@ -15,7 +15,7 @@
 | System-release edges | 3 |
 | Feature declarations | 136 |
 | Artifact declarations | 174 |
-| Exact build-input declarations | 273 |
+| Exact build-input declarations | 275 |
 | Declared integration tests | 11 |
 | Declared examples | 8 |
 | Declared benchmarks | 1 |
@@ -25,15 +25,15 @@
 
 | Measure | Current value |
 | --- | ---: |
-| Rust source files | 1217 |
-| Rust source lines | 862822 |
-| Static `#[test]` annotations | 6219 |
+| Rust source files | 1220 |
+| Rust source lines | 863467 |
+| Static `#[test]` annotations | 6221 |
 | Largest Rust source | `packages/compiler/core/src/codegen/tests.rs` (999752 bytes) |
-| Files containing admitted unsafe boundaries | 222 |
-| Unsafe blocks | 2896 |
+| Files containing admitted unsafe boundaries | 223 |
+| Unsafe blocks | 2902 |
 | Unsafe functions | 475 |
 | Unsafe implementations | 291 |
-| Unsafe extern blocks | 398 |
+| Unsafe extern blocks | 400 |
 | Unsafe traits | 68 |
 | Unsafe blocks without a preceding `SAFETY:` line comment | 2217 |
 | Unsafe attributes (manual review) | 208 |
