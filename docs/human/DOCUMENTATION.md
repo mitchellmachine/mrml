@@ -8,8 +8,7 @@ reading every technical document in order.
 
 - [Overview](OVERVIEW.md): purpose, scope, values, and current limitations.
 - [Getting started](GETTING_STARTED.md): clone, toolchain, build, and test steps.
-- [Verify commits](VERIFY_COMMITS.md): verify repository history with the
-  project SSH signing key (Ed25519).
+- [Verify commits](VERIFY_COMMITS.md): verify published GitHub main and the commit-signing key transition.
 
 ## Essential project documents
 
