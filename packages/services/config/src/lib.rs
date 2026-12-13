@@ -45,7 +45,7 @@ mod stopped_fixture;
 mod stopped_local_outcome;
 
 #[cfg(all(test, feature = "stopped-replacement-fixture"))]
-pub use tests::{check_completed_pair_constructor, FixtureWorkloadReceiver};
+pub use tests::{check_completed_pair_constructor, FixtureWorkloadError, FixtureWorkloadReceiver};
 #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]
 pub use tests::with_fixture_registration;
 #[cfg(all(test, target_os = "linux", feature = "stopped-replacement-fixture"))]

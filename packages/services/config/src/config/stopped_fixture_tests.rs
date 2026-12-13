@@ -442,14 +442,27 @@ fn check_signed_supervisor_pair(
 }
 
 #[cfg(feature = "stopped-replacement-fixture")]
+pub enum FixtureWorkloadError<C> {
+    BeforeRegistration {
+        error: std::io::Error,
+        recovered: RecoveredStoppedWorkloads<C>,
+    },
+    /// Backend custody has been resolved or remains with the cleanup owner.
+    Backend(std::io::Error),
+}
+
+#[cfg(feature = "stopped-replacement-fixture")]
 pub trait FixtureWorkloadReceiver {
-    fn receive<C>(self, recovered: RecoveredStoppedWorkloads<C>) -> std::io::Result<()>;
+    fn receive<C>(self, recovered: RecoveredStoppedWorkloads<C>) -> Result<(), FixtureWorkloadError<C>>;
 }
 
 #[cfg(feature = "stopped-replacement-fixture")]
 impl FixtureWorkloadReceiver for () {
-    fn receive<C>(self, _: RecoveredStoppedWorkloads<C>) -> std::io::Result<()> {
-        Err(std::io::Error::other("no registration receiver selected"))
+    fn receive<C>(self, recovered: RecoveredStoppedWorkloads<C>) -> Result<(), FixtureWorkloadError<C>> {
+        Err(FixtureWorkloadError::BeforeRegistration {
+            error: std::io::Error::other("no registration receiver selected"),
+            recovered,
+        })
     }
 }
 

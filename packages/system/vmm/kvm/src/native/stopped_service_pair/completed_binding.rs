@@ -77,8 +77,12 @@ pub struct PreparedWorkloadSlots<C> {
 }
 
 impl<C> PreparedWorkloadSlots<C> {
-    pub fn from_recovered(recovered: RecoveredStoppedWorkloads<C>) -> Result<Self, KvmError> {
-        let (parts, owner) = recovered.prepare(|custody| {
+    /// Prepare private copies without a KVM handle. A refusal carries the
+    /// original handoff after all scratch has been disposed of.
+    pub fn from_recovered(
+        recovered: RecoveredStoppedWorkloads<C>,
+    ) -> Result<Self, (KvmError, RecoveredStoppedWorkloads<C>)> {
+        let ((images, bindings), owner) = recovered.try_prepare(|custody| {
             let prepared = PreparedStoppedWorkloads::prepare(custody)?;
             let bindings = prepared.custody.members().each_ref().map(|member| {
                 let image = member.image();
@@ -88,8 +92,7 @@ impl<C> PreparedWorkloadSlots<C> {
                 }
             });
             Ok((prepared.images, bindings))
-        });
-        let (images, bindings) = parts?;
+        })?;
         Ok(Self { images, bindings, owner })
     }
 }

@@ -36,10 +36,21 @@ pub fn check_slot_zero_pair_refusal() {
             assert_eq!(page.0, expected);
         }
     };
+    let invalid_slot = PAGE_SIZE..slot.end - 1;
+    let preflight = copy_slot_zero_pair(
+        [
+            SlotZeroWorkload::validate(&sources[0], PAGES as u64, &slot),
+            SlotZeroWorkload::validate(&sources[1], PAGES as u64, &invalid_slot),
+        ],
+        |_| panic!("preflight refusal allocated scratch"),
+        |_| panic!("preflight refusal had scratch to erase"),
+    );
+    assert!(matches!(preflight, Err(KvmError::InvalidMapping)));
+
     for refuse in [None, Some(1), Some(2)] {
         let inputs = sources
             .each_ref()
-            .map(|bytes| SlotZeroWorkload::validate(bytes, PAGES as u64, &slot).unwrap());
+            .map(|bytes| SlotZeroWorkload::validate(bytes, PAGES as u64, &slot));
         let mut attempts = 0;
         let mut copies = 0;
         let mut scrubs = 0;

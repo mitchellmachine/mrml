@@ -146,10 +146,12 @@ impl<'a> SlotZeroWorkload<'a> {
 }
 
 fn copy_slot_zero_pair<'a>(
-    [first, second]: [SlotZeroWorkload<'a>; 2],
+    [first, second]: [Result<SlotZeroWorkload<'a>, KvmError>; 2],
     mut copy: impl FnMut(SlotZeroWorkload<'a>) -> Result<RegisteredImage, KvmError>,
     #[cfg(feature = "hosted-network-refusal-fixture")] inspect_scrub: impl FnOnce(&RegisteredImage),
 ) -> Result<[RegisteredImage; 2], KvmError> {
+    // Reject either invalid extent before allocating either private copy.
+    let [first, second] = [first?, second?];
     let mut first = copy(first)?;
     match copy(second) {
         Ok(second) => Ok([first, second]),
@@ -183,10 +185,11 @@ impl<'a> PreparedStoppedWorkloads<'a> {
     fn prepare(custody: mrml_config::CompletedStoppedWorkloads<'a>) -> Result<Self, KvmError> {
         let [first, second] = custody.members();
         let [first_slot, second_slot] = custody.slot_zero();
-        let first = SlotZeroWorkload::validate(first.image().image(), first.pages(), first_slot)?;
-        let second = SlotZeroWorkload::validate(second.image().image(), second.pages(), second_slot)?;
         let images = copy_slot_zero_pair(
-            [first, second],
+            [
+                SlotZeroWorkload::validate(first.image().image(), first.pages(), first_slot),
+                SlotZeroWorkload::validate(second.image().image(), second.pages(), second_slot),
+            ],
             SlotZeroWorkload::copy,
             #[cfg(feature = "hosted-network-refusal-fixture")]
             |_| {},

@@ -161,11 +161,69 @@ impl<C> RecoveredStoppedWorkloads<C> {
         Self { owner, lend }
     }
 
-    /// Consume this handoff. The recipient must retain the returned owner
-    /// (including its independent supervisor leases) throughout registration.
-    pub fn prepare<T>(self, build: impl FnOnce(CompletedStoppedWorkloads<'_>) -> T) -> (T, C) {
-        let result = build((self.lend)(&self.owner));
-        (result, self.owner)
+    /// Lend the completed workloads for fallible, private preparation before
+    /// registration. A clean refusal returns this same unopened handoff.
+    /// Success moves its owner, including the supervisor leases, to the backend.
+    pub fn try_prepare<T, E>(
+        self,
+        build: impl FnOnce(CompletedStoppedWorkloads<'_>) -> Result<T, E>,
+    ) -> Result<(T, C), (E, Self)> {
+        let (result, recovered) = prepare_with_owner(self, |held| build((held.lend)(&held.owner)))?;
+        Ok((result, recovered.owner))
+    }
+}
+
+fn prepare_with_owner<O, T, E>(
+    owner: O,
+    build: impl FnOnce(&O) -> Result<T, E>,
+) -> Result<(T, O), (E, O)> {
+    match build(&owner) {
+        Ok(result) => Ok((result, owner)),
+        Err(error) => Err((error, owner)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_preparation_preserves_the_original_owner() {
+    use core::cell::Cell;
+
+    struct Owner<'a> {
+        marker: &'a u32,
+        drops: &'a Cell<usize>,
+    }
+
+    impl Drop for Owner<'_> {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    for accept in [true, false] {
+        let marker = 17;
+        let drops = Cell::new(0);
+        let owner = Owner { marker: &marker, drops: &drops };
+        let result = prepare_with_owner(owner, |held| {
+            assert!(core::ptr::eq(held.marker, &marker));
+            assert_eq!(held.drops.get(), 0);
+            if accept { Ok(*held.marker) } else { Err("preparation refused") }
+        });
+        let held = match result {
+            Ok((value, held)) => {
+                assert!(accept);
+                assert_eq!(value, marker);
+                held
+            }
+            Err((error, held)) => {
+                assert!(!accept);
+                assert_eq!(error, "preparation refused");
+                held
+            }
+        };
+        assert!(core::ptr::eq(held.marker, &marker));
+        assert_eq!(drops.get(), 0);
+        drop(held);
+        assert_eq!(drops.get(), 1);
     }
 }
 

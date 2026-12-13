@@ -600,7 +600,15 @@ impl FixturePlacementOwner {
     ) -> io::Result<()> {
         let (recovered, _) = self.recover_for_registration(guard, Self::transaction()?)
             .map_err(retirement_error)??;
-        receiver.receive(recovered)
+        match receiver.receive(recovered) {
+            Ok(()) => Ok(()),
+            Err(crate::FixtureWorkloadError::BeforeRegistration { error, recovered }) => {
+                // Drop the original pair under its original fixture lock.
+                drop(recovered);
+                Err(error)
+            }
+            Err(crate::FixtureWorkloadError::Backend(error)) => Err(error),
+        }
     }
 
     pub(crate) fn place<C: crate::stopped_fixture::StoppedCustody>(self, guard: C) -> io::Result<()> {

@@ -1,5 +1,5 @@
 #[cfg(feature = "stopped-replacement-fixture")]
-pub use mixed_images::{check_completed_pair_constructor, FixtureWorkloadReceiver};
+pub use mixed_images::{check_completed_pair_constructor, FixtureWorkloadError, FixtureWorkloadReceiver};
 #[cfg(all(target_os = "linux", feature = "stopped-replacement-fixture"))]
 pub use mixed_images::with_fixture_registration;
 

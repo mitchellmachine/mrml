@@ -31,12 +31,20 @@ mod hosted_recovery_probe {
 struct SlotReceiver<'a>(&'a mut bool);
 
 impl mrml_config::FixtureWorkloadReceiver for SlotReceiver<'_> {
-    fn receive<C>(self, owner: mrml_config::RecoveredStoppedWorkloads<C>) -> std::io::Result<()> {
+    fn receive<C>(
+        self,
+        owner: mrml_config::RecoveredStoppedWorkloads<C>,
+    ) -> Result<(), mrml_config::FixtureWorkloadError<C>> {
+        use mrml_config::FixtureWorkloadError::{Backend, BeforeRegistration};
+
         let pair = mrml_kvm::PreparedWorkloadSlots::from_recovered(owner)
-            .map_err(|e| std::io::Error::other(format!("prepare: {e:?}")))?;
+            .map_err(|(error, recovered)| BeforeRegistration {
+                error: std::io::Error::other(format!("prepare: {error:?}")),
+                recovered,
+            })?;
         // Recovery has consumed its one-use permit and reaped both workers.
         let system = mrml_kvm::KvmSystem::open()
-            .map_err(|e| std::io::Error::other(format!("open KVM: {e:?}")))?;
+            .map_err(|e| Backend(std::io::Error::other(format!("open KVM: {e:?}"))))?;
         match system.with_recovered_workload_slots(pair, |[ping, pong]| {
             if ping.service().domain() == pong.service().domain()
                 || ping.staging_object() == pong.staging_object()
@@ -49,11 +57,13 @@ impl mrml_config::FixtureWorkloadReceiver for SlotReceiver<'_> {
         }) {
             Ok(()) => { *self.0 = true; Ok(()) },
             Err(mrml_kvm::StoppedWorkloadTransferError::Withdrawn(e)) =>
-                Err(std::io::Error::other(format!("withdrawn: {e:?}"))),
+                Err(Backend(std::io::Error::other(format!("withdrawn: {e:?}")))),
             Err(mrml_kvm::StoppedWorkloadTransferError::Retained(held)) => {
                 let cause = (held.operation_error, held.cleanup_error);
                 let withdrawn = held.retry_withdrawal().is_ok();
-                Err(std::io::Error::other(format!("registration failed {cause:?}, withdrawn: {withdrawn}")))
+                Err(Backend(std::io::Error::other(format!(
+                    "registration failed {cause:?}, withdrawn: {withdrawn}"
+                ))))
             }
         }
     }
