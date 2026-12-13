@@ -301,3 +301,132 @@ fn stale_collector_cannot_use_a_replacement_admission_slot() {
     );
     assert!(replacement.is_live_in(&original.admission));
 }
+
+
+fn launch_layout() -> mrml_windows_compat::launch_layout::ApplicationLaunchLayout {
+    mrml_windows_compat::launch_layout::ApplicationLaunchLayout {
+        image: 0x1000..0x4000,
+        entry: 0x1000,
+        stack: 0x8000..0x8100,
+        entry_stack: 0x80d8..0x8100,
+    }
+}
+
+fn launch_spec(generation: u64) -> IsolationApplicationSpec {
+    IsolationApplicationSpec::new(
+        ObjectId(1),
+        ObjectId(2),
+        generation,
+        [4; 64],
+        5,
+        6,
+        IsolationPlacement::Microvm,
+    )
+    .unwrap()
+}
+
+#[test]
+fn launch_plan_preserves_layout_and_refuses_widened_permissions() {
+    use crate::launch_plan::{ApplicationLaunchPlan as Plan, LaunchPlanError};
+    use mrml_kernel::Rights;
+
+    let spec = launch_spec(3);
+    let budget = ConsoleBudget::new(25);
+    let plan = Plan::new(
+        spec,
+        launch_layout(),
+        Plan::ENTRY_PERMISSIONS,
+        Plan::STACK_PERMISSIONS,
+        budget,
+    )
+    .unwrap();
+    assert_eq!(plan.layout(), &launch_layout());
+    assert_eq!(plan.stdout_budget(), budget);
+    assert_eq!(plan.spec(), spec);
+
+    for (entry, stack) in [
+        (
+            Plan::ENTRY_PERMISSIONS.union(Rights::WRITE),
+            Plan::STACK_PERMISSIONS,
+        ),
+        (
+            Plan::ENTRY_PERMISSIONS,
+            Plan::STACK_PERMISSIONS.union(Rights::EXECUTE),
+        ),
+        (
+            Plan::ENTRY_PERMISSIONS,
+            Plan::STACK_PERMISSIONS.union(Rights::MAP),
+        ),
+        (Rights::READ, Plan::STACK_PERMISSIONS),
+    ] {
+        assert_eq!(
+            Plan::new(spec, launch_layout(), entry, stack, None),
+            Err(LaunchPlanError::Permissions),
+        );
+    }
+
+    let mut layout = launch_layout();
+    layout.image.end = layout.stack.start + 1;
+    assert_eq!(
+        Plan::new(
+            spec,
+            layout,
+            Plan::ENTRY_PERMISSIONS,
+            Plan::STACK_PERMISSIONS,
+            None,
+        ),
+        Err(LaunchPlanError::Layout),
+    );
+}
+
+#[test]
+fn launch_plan_checks_the_exact_supplied_route_and_generation() {
+    use crate::launch_plan::{ApplicationLaunchPlan as Plan, LaunchPlanError};
+
+    let spec = launch_spec(3);
+    let plan = Plan::new(
+        spec,
+        launch_layout(),
+        Plan::ENTRY_PERMISSIONS,
+        Plan::STACK_PERMISSIONS,
+        None,
+    )
+    .unwrap();
+    assert_eq!(plan.stdout_budget(), None);
+
+    let mut admission = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 5, 6).unwrap();
+    let mut backend = Backend::new(AdmittedApplicationGuestFactory::new(plan.spec(), ()));
+    let route = route_isolation_application(&mut admission, &mut backend, spec).unwrap();
+    let endpoint = *route.endpoint();
+    assert_eq!(plan.check_route(&admission, &route, endpoint), Ok(()));
+
+    let mut sibling_admission =
+        IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 5, 6).unwrap();
+    let mut sibling_backend = Backend::new(AdmittedApplicationGuestFactory::new(spec, ()));
+    let sibling =
+        route_isolation_application(&mut sibling_admission, &mut sibling_backend, spec).unwrap();
+    assert_eq!(
+        plan.check_route(&admission, &route, *sibling.endpoint()),
+        Err(LaunchPlanError::Endpoint)
+    );
+
+    let changed = Plan::new(
+        launch_spec(4),
+        launch_layout(),
+        Plan::ENTRY_PERMISSIONS,
+        Plan::STACK_PERMISSIONS,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        changed.check_route(&admission, &route, endpoint),
+        Err(LaunchPlanError::Application)
+    );
+
+    route.retire_in(&mut admission).unwrap();
+    assert_eq!(
+        plan.check_route(&admission, &route, endpoint),
+        Err(LaunchPlanError::InactiveRoute)
+    );
+    backend.retire_guest(&endpoint).unwrap();
+}

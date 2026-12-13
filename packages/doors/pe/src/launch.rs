@@ -1,6 +1,6 @@
 //! Checked, data-only address description for the initial Windows console fixture.
 
-use core::ops::Range;
+pub use mrml_windows_compat::launch_layout::ApplicationLaunchLayout as ConsoleLaunchImage;
 use mrml_windows_compat::x64::InitialEntryStack;
 
 use super::{ConsolePageIntent, ConsolePeError, ConsolePePlan, ConsoleSectionIntent};
@@ -18,14 +18,6 @@ pub enum ConsoleLaunchError {
     StackOverlapsImage,
 }
 
-/// A description of proposed addresses for one offline inspection.
-#[derive(Debug, Eq, PartialEq)]
-pub struct ConsoleLaunchImage {
-    pub image: Range<u64>,
-    pub entry: u64,
-    pub stack: Range<u64>,
-    pub entry_stack: Range<u64>,
-}
 
 impl ConsolePePlan<'_> {
     /// Checks the proposed entry and stack against the inspected file and
@@ -65,14 +57,15 @@ impl ConsolePePlan<'_> {
         if stack.end > LOW_ADDRESS_LIMIT || proposed_rsp != entry_stack.start {
             return Err(ConsoleLaunchError::StackAddress);
         }
-        if image_base < stack.end && stack.start < image_end {
-            return Err(ConsoleLaunchError::StackOverlapsImage);
-        }
-        Ok(ConsoleLaunchImage {
+        let layout = ConsoleLaunchImage {
             image: image_base..image_end,
             entry,
             stack,
             entry_stack,
-        })
+        };
+        if layout.image_overlaps_stack() {
+            return Err(ConsoleLaunchError::StackOverlapsImage);
+        }
+        Ok(layout)
     }
 }

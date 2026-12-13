@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod command_line;
 pub mod console_bytes;
+pub mod launch_layout;
 pub mod x64;
 
 pub use console_bytes::MAX_CONSOLE_BYTES;

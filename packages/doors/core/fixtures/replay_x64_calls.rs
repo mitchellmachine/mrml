@@ -18,6 +18,7 @@ use mrml_windows_compat::x64::{
 };
 use mrml_windows_compat::{ConsoleFixture, ConsoleImport, FixtureError, STD_OUTPUT_HANDLE};
 use mrml_windows_compat_pe::{ConsolePePlan, MAX_CONSOLE_PE_BYTES};
+use mrml_windows_compat_result::launch_plan::ApplicationLaunchPlan;
 use mrml_windows_compat_result::{ApplicationResultCollector, ConsoleBudget};
 
 const ORIGINAL_DIGEST: &str = "15740ff6bed8744973b4e1d8004f12a83bbcf3e16dce71ab8f5ba93055e6591827d4cec2d49e610e554c0ee4dde48fa5affd58df3b075110c1c807615992d281";
@@ -72,15 +73,7 @@ fn replay(
         IsolationPlacement::Microvm,
     )
     .map_err(|error| format!("fixture spec: {error:?}"))?;
-    let mut admission = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 5, 6)
-        .map_err(|error| format!("fixture admission table: {error:?}"))?;
-    let mut backend =
-        PreparedMicrovmApplicationBackend::new(AdmittedApplicationGuestFactory::new(spec, ()));
-    let route = route_isolation_application(&mut admission, &mut backend, spec)
-        .map_err(|error| format!("synthetic route: {error:?}"))?;
-    let budget = ConsoleBudget::new(payload.len()).ok_or("fixture budget exceeds the limit")?;
-    let mut collector = ApplicationResultCollector::new(route, budget);
-    let endpoint = collector.endpoint();
+
     let [get, write, exit] = plan.bindings();
     if [get.operation, write.operation, exit.operation]
         != [
@@ -115,6 +108,30 @@ fn replay(
         launch.entry_stack.start,
         initial.bytes().len(),
     );
+
+    let budget = ConsoleBudget::new(payload.len()).ok_or("fixture budget exceeds the limit")?;
+    let prepared = ApplicationLaunchPlan::new(
+        spec,
+        launch,
+        ApplicationLaunchPlan::ENTRY_PERMISSIONS,
+        ApplicationLaunchPlan::STACK_PERMISSIONS,
+        Some(budget),
+    )
+    .map_err(|error| format!("fixture planning inputs: {error:?}"))?;
+    let mut admission = IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 5, 6)
+        .map_err(|error| format!("fixture admission table: {error:?}"))?;
+    let mut backend = PreparedMicrovmApplicationBackend::new(AdmittedApplicationGuestFactory::new(
+        prepared.spec(),
+        (),
+    ));
+    let route = route_isolation_application(&mut admission, &mut backend, prepared.spec())
+        .map_err(|error| format!("synthetic route: {error:?}"))?;
+    let endpoint = *route.endpoint();
+    prepared
+        .check_route(&admission, &route, endpoint)
+        .map_err(|error| format!("fixture route validation: {error:?}"))?;
+    let budget = prepared.stdout_budget().ok_or("missing planned stdout budget")?;
+    let mut collector = ApplicationResultCollector::new(route, budget);
 
     let mut console_bytes = [0; FIXTURE_STDOUT.len()];
     let console = ConsoleFixture::with_command_line(Some(&mut console_bytes), command_line)

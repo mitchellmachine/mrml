@@ -28,6 +28,15 @@ The original PE replay reports entry `0x140001000`, initial RSP
 `0x70000058`, and a 40-byte initial prefix. The later import calls use the
 existing synthetic callee frames. The fixture remains data throughout.
 
+The replay passes the checked ranges to the ABI-neutral Doors launch plan
+with the exact application specification, RX entry intent, RW stack
+intent, and a bounded stdout budget. The budget limits result staging.
+The fixture still gets its stdout grant separately. After the synthetic
+factory returns, the plan compares the complete supplied endpoint with
+the supervisor's live retained route and application specification.
+This check does not create the association between a real prepared guest
+and its endpoint.
+
 The replay supplies two fixed, bounded UTF-16 command lines. Their quoted
 arguments select the ordinary exit code `0x00000025` or the wide exit code
 `0x01020325` inside the harness. Both include a synthetic `--stdout` request.
@@ -44,8 +53,13 @@ REPLAY console.exe
 The synthetic check exercises the documented ABI subset. Runtime admission
 would need a real guest from the generic `ApplicationMicrovmFactory` for
 the exact `IsolationApplicationSpec` and its `ApplicationMicrovmEndpoint`.
-The backend resource owner must associate the installed mappings and
-prepared stack with the matching `ActiveMicrovmProjectionPlan` before
-transferring control. Publication also requires authenticated ingress and
-owner-confirmed retirement of that same projection.
+The hosted owners already compare the retained endpoint's specification
+and the staged `ApplicationLaunch` artifact measurement and generation
+through `MicrovmProjectionRequirements::matches_application`. The real
+factory still needs the measured image, owner-admitted RAM and vCPU
+reservation, and the exact console transport descriptor with its
+capability. The backend resource owner must associate the installed
+mappings and prepared stack with the matching `ActiveMicrovmProjectionPlan`
+before transferring control. Publication also requires authenticated
+ingress and owner-confirmed retirement of that same projection.
 [Owner and handoff details](../packages/doors/LIFECYCLE.md)

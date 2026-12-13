@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod launch_plan;
+
 use mrml_kernel::{
     ApplicationMicrovmEndpoint, IsolationAdmissionTable, RetiredApplicationMicrovm,
     RoutedIsolationApplication,
