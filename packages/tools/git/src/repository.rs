@@ -2350,17 +2350,14 @@ impl Repository {
         self.physical_ref_roots(false)
     }
 
-    pub fn show_ref_listing(
-        start: &str,
+    fn sorted_ref_listing(
+        &self,
         include_head: bool,
-        dereference: bool,
-        abbreviation: Option<usize>,
         mut select: impl FnMut(&str) -> bool,
-    ) -> Result<Vector<(Text, Text, Option<Text>)>, RepositoryError> {
-        let repo = Self::discover_layout(start, true)?;
-        let mut refs = repo.physical_ref_records(true)?;
-        if repo.linked_admin.is_some() {
-            let admin = repo.worktree_admin();
+    ) -> Result<Vector<(Text, ObjectId)>, RepositoryError> {
+        let mut refs = self.physical_ref_records(true)?;
+        if self.linked_admin.is_some() {
+            let admin = self.worktree_admin();
             let admin_entries = read_directory(admin)?;
             if let Some(private) = admin_entries.iter().find(|entry| entry.name == "refs") {
                 if private.is_symlink || !private.is_directory
@@ -2375,14 +2372,23 @@ impl Repository {
                 return Err(RepositoryError::UnsupportedLayout);
             }
         }
-        let head = if include_head { repo.head_record(repo.worktree_admin(), &refs)? } else { None };
-        if let Some(id) = head {
+        if include_head && let Some(id) = self.head_record(self.worktree_admin(), &refs)? {
             refs.push(("HEAD".into(), id));
         }
         refs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let refs: Vector<_> = refs.into_iter()
-            .filter(|(name, _)| name == "HEAD" || select(name))
-            .collect();
+        Ok(refs.into_iter()
+            .filter(|(name, _)| name == "HEAD" || select(name)).collect())
+    }
+
+    pub fn show_ref_listing(
+        start: &str,
+        include_head: bool,
+        dereference: bool,
+        abbreviation: Option<usize>,
+        select: impl FnMut(&str) -> bool,
+    ) -> Result<Vector<(Text, Text, Option<Text>)>, RepositoryError> {
+        let repo = Self::discover_layout(start, true)?;
+        let refs = repo.sorted_ref_listing(include_head, select)?;
         let prefixes = if refs.is_empty() { None } else { repo.ref_display_prefixes(abbreviation)? };
         refs.into_iter().map(|(name, id)| {
             let peeled = repo.inspect_ref_object(id, dereference)?;
@@ -2390,6 +2396,52 @@ impl Repository {
             let peeled = peeled.map(|id| Self::render_ref_id(id, prefixes.as_ref())).transpose()?;
             Ok((name, id, peeled))
         }).collect()
+    }
+
+    /// Emit the fixed refname/objectname inventory used by local fixture tooling.
+    pub fn ref_inventory_at(start: &str, patterns: &[Text]) -> Result<Text, RepositoryError> {
+        if patterns.len() > 64 || patterns.iter().any(|pattern| pattern.len() > 4096) {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        for pattern in patterns {
+            let prefix = pattern.strip_suffix('/').unwrap_or(pattern);
+            if prefix != "refs" {
+                validate_reference(prefix)?;
+            }
+        }
+        let selected = |name: &str| {
+            patterns.is_empty() || patterns.iter().any(|pattern| {
+                name.strip_prefix(pattern.as_str()).is_some_and(|suffix| {
+                    pattern.ends_with('/') || suffix.is_empty() || suffix.starts_with('/')
+                })
+            })
+        };
+        let repo = Self::discover_layout(start, true)?;
+        repo.fsck_remaining.set(Some(64 * 1024 * 1024));
+        let refs = repo.sorted_ref_listing(false, selected)?;
+        if refs.len() > 1024 {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        let mut verified = Vector::new();
+        let mut output = Text::new();
+        for (name, id) in &refs {
+            let hex = id.to_hex();
+            if output.len() + name.len() + hex.len() + 2 > 1024 * 1024 {
+                return Err(RepositoryError::FileTooLarge);
+            }
+            if !verified.contains(id) {
+                repo.read_object(*id)?;
+                verified.push(*id);
+            }
+            output.push_str(name);
+            output.push(' ');
+            output.push_str(&hex);
+            output.push('\n');
+        }
+        if repo.sorted_ref_listing(false, selected)? != refs {
+            return Err(RepositoryError::CheckpointChanged);
+        }
+        Ok(output)
     }
 
     fn ref_display_prefixes(

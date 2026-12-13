@@ -350,6 +350,21 @@ It uses default presentation and refuses customized log or abbreviation
 settings, shallow history, replacement refs and unsupported object layouts.
 It does not modify refs, indexes or working files.
 
+## Exporting a local ref inventory
+
+The offline fetch fixture consumes the fixed inventory form
+`mrml-git for-each-ref "--format=%(refname) %(objectname)" refs/heads/ refs/tags/`.
+It emits one ref name, one space and one full SHA-1 or SHA-256 object ID per
+line, sorted by ref name. The optional selectors match literal ref paths or
+namespace prefixes. Overlapping selectors emit each ref once. An empty
+selection succeeds with empty output.
+
+This read-only profile uses the existing ref and object checks for ordinary
+primary and registered linked checkouts. It accepts up to 64 selectors,
+1,024 selected refs, 1 MiB of output and 64 MiB of decoded object data.
+Unsupported formats, glob patterns, and invalid selected objects fail before
+output. It does not peel annotated tags or verify signatures or ancestry.
+
 ## Listing Windows worktrees during recovery
 
 Run `mrml-git worktree list --porcelain` from the primary checkout or a

@@ -22,6 +22,9 @@ use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[path = "ref-inventory-record.rs"]
+mod ref_inventory_record;
+
 const HOST: &str = "git-fixture.invalid";
 const LIMIT: usize = 64 * 1024;
 const URL: &str = "https://git-fixture.invalid/fixture/source.git";
@@ -592,8 +595,10 @@ fn run_observing_plan(
     assert!(!result.refs.unborn);
     let head = read(transcript, "head.txt");
     assert_eq!(result.refs.default_branch.as_ref().unwrap().as_str().as_bytes(), head.trim_ascii_end());
-    let observed = result.refs.refs.iter().map(|entry| format!("{} {}\n", entry.name, entry.id)).collect::<String>();
-    assert_eq!(observed.as_bytes(), read(transcript, "refs.txt"));
+    ref_inventory_record::assert_matches(
+        result.refs.refs.iter().map(|entry| (entry.name.as_str(), entry.id)),
+        &read(transcript, "refs.txt"),
+    );
     assert!(result.refs.refs.iter().any(|entry| entry.name.as_str().as_bytes() == head.trim_ascii_end() && entry.id == tip));
     verify_stock_objects(transcript, format, &result.objects);
     if fetch_case.verifies_initial_tree() {

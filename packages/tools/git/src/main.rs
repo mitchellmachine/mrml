@@ -612,6 +612,7 @@ fn help() {
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
+        "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
@@ -3792,6 +3793,20 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "show-ref" if is_show_ref_verification(tail) => show_ref_verify(repository, tail),
         "show-ref" => show_ref_listing(repository, tail),
+        "for-each-ref" => {
+            let [format, patterns @ ..] = tail else {
+                return Err(anyhow!("for-each-ref requires the refname/objectname format"));
+            };
+            if format != "--format=%(refname) %(objectname)" {
+                return Err(anyhow!("for-each-ref requires the refname/objectname format"));
+            }
+            let output = Repository::ref_inventory_at(repository.unwrap_or("."), patterns)
+                .map_err(|error| anyhow!("{}", error))?;
+            if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+                return Err(anyhow!("incomplete ref inventory output"));
+            }
+            Ok(())
+        }
         "fsck" if matches!(tail, [mode] if mode == "--ref-graph") || matches!(tail, [mode, scope] if mode == "--ref-graph" && scope == "--current-worktree") => {
             for key in ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_DIR", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_INDEX_FILE"] {
                 if mrml_runtime::environment_variable(key).is_some() {

@@ -5,6 +5,9 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "ref-inventory-record.rs"]
+mod ref_inventory_record;
+
 fn run(exe: &Path, cwd: &Path, scope: &Path, args: &[&str]) -> Output {
     command(exe, cwd, scope, args).output().unwrap()
 }
@@ -1550,6 +1553,117 @@ fn status_unmerged_fixture(stock: &Path, native: &Path, root: &Path, format: &st
     println!("{format}: four unmerged status byte comparisons and seven empty-output refusals passed");
 }
 
+fn ref_inventory_snapshot(root: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    fn visit(path: &Path, output: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>) {
+        let kind = fs::symlink_metadata(path).unwrap().file_type();
+        assert!(!kind.is_symlink());
+        if kind.is_dir() {
+            output.push((path.into(), None));
+            for entry in fs::read_dir(path).unwrap() {
+                visit(&entry.unwrap().path(), output);
+            }
+        } else {
+            assert!(kind.is_file());
+            output.push((path.into(), Some(fs::read(path).unwrap())));
+        }
+    }
+    let mut output = Vec::new();
+    visit(root, &mut output);
+    output.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    output
+}
+
+fn ref_inventory_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let repo = scope.join("repo");
+    let linked = scope.join("linked fixture");
+    fs::create_dir_all(&repo).unwrap();
+    const FORMAT: &str = "--format=%(refname) %(objectname)";
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        command(exe, cwd, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap()
+    };
+    let git = |args: &[&str]| checked(invoke(stock, &repo, args));
+    let compare = |cwd: &Path, args: &[&str]| {
+        let before = ref_inventory_snapshot(&scope);
+        let expected = checked(invoke(stock, cwd, args));
+        let actual = checked(invoke(native, cwd, args));
+        assert_eq!(actual, expected, "{format}: {args:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before, "{format}: changed during {args:?}");
+        actual
+    };
+    let refuse = |args: &[&str]| {
+        let before = ref_inventory_snapshot(&scope);
+        let actual = invoke(native, &repo, args);
+        assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before, "{format}: changed during refusal");
+    };
+
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    let empty = compare(&repo, &["for-each-ref", FORMAT]);
+    ref_inventory_record::assert_matches(std::iter::empty::<(&str, &str)>(), &empty);
+    fs::write(repo.join("tracked"), b"fixture\n").unwrap();
+    git(&["add", "--", "tracked"]);
+    git(&["commit", "-qm", "Initial"]);
+    let first = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
+    git(&["branch", "topic/one"]);
+    git(&["branch", "topic-extra"]);
+    git(&["tag", "-a", "-m", "Annotated fixture", "release"]);
+    git(&["update-ref", "refs/remotes/fixture/main", "HEAD"]);
+    git(&["symbolic-ref", "refs/remotes/fixture/HEAD", "refs/remotes/fixture/main"]);
+    let caller = ["for-each-ref", FORMAT, "refs/heads/", "refs/tags/"];
+    let tag = String::from_utf8(git(&["rev-parse", "refs/tags/release"])).unwrap();
+    let advertised = [
+        ("refs/heads/main", first.trim_end()),
+        ("refs/heads/topic-extra", first.trim_end()),
+        ("refs/heads/topic/one", first.trim_end()),
+        ("refs/tags/release", tag.trim_end()),
+    ];
+    let transcript = compare(&repo, &caller);
+    ref_inventory_record::assert_matches(advertised, &transcript);
+    let nested = compare(&repo, &["for-each-ref", FORMAT, "refs/heads/topic", "refs/heads/topic/one"]);
+    ref_inventory_record::assert_matches([advertised[2]], &nested);
+    for prefix in ["refs/heads/topic-extra/", "refs/heads/absent"] {
+        let empty = compare(&repo, &["for-each-ref", FORMAT, prefix]);
+        ref_inventory_record::assert_matches(std::iter::empty::<(&str, &str)>(), &empty);
+    }
+    compare(&repo, &["for-each-ref", FORMAT]);
+
+    git(&["pack-refs", "--all", "--prune"]);
+    let packed_transcript = compare(&repo, &caller);
+    ref_inventory_record::assert_matches(advertised, &packed_transcript);
+    git(&["commit", "--allow-empty", "-qm", "Loose update over packed main"]);
+    git(&["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    let linked_transcript = compare(&linked, &caller);
+    let main = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
+    let mut linked_advertised = advertised;
+    linked_advertised[0].1 = main.trim_end();
+    ref_inventory_record::assert_matches(linked_advertised, &linked_transcript);
+    compare(&linked, &["for-each-ref", FORMAT]);
+    compare(&linked, &["show-ref", "--head", "--dereference"]);
+
+    for args in [
+        &["for-each-ref"][..],
+        &["for-each-ref", "--format=%(objectname) %(refname)"][..],
+        &["for-each-ref", FORMAT, "--sort=-refname"][..],
+        &["for-each-ref", FORMAT, "refs/heads/*"][..],
+    ] {
+        refuse(args);
+    }
+    let too_many = ["for-each-ref", FORMAT].into_iter()
+        .chain(std::iter::repeat_n("refs/heads/", 65)).collect::<Vec<_>>();
+    refuse(&too_many);
+    fs::write(repo.join(".git/refs/heads/dangling"), format!("{}\n", "1".repeat(first.trim_end().len()))).unwrap();
+    refuse(&caller);
+
+    println!("{format}: 10 ref inventory and show-ref byte comparisons; 6 empty-output refusals; metadata unchanged");
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [stock, native, root, mode] = args.as_slice() && mode == "--status-unmerged" {
@@ -1576,6 +1690,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             status_show_stash_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--ref-inventory" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            ref_inventory_fixture(stock, native, root, format);
         }
         return;
     }
