@@ -46,6 +46,9 @@ pub enum RefusalReason {
     InvalidBytesWritten,
     OverlappingOutput,
     OverlappedIo,
+    NotConsoleScreenBuffer,
+    ReservedConsoleParameter,
+    InvalidUtf16,
     Fixture(FixtureError),
 }
 
@@ -63,6 +66,10 @@ impl CallRefusal {
             reason,
             rax: Some(0),
         }
+    }
+
+    const fn fixture_write_failed(error: FixtureError) -> Self {
+        Self::write_failed(RefusalReason::Fixture(error))
     }
 
     const fn invalid_stack() -> Self {
@@ -205,11 +212,18 @@ impl<'a> ConsoleGuestBytes<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WriteFormat {
+    Bytes,
+    Utf16,
+}
+
 /// Guest-local ABI state for one disposable fixture instance. The raw HANDLE
 /// token can select only the typed handle already issued to this instance.
 pub struct ConsoleX64<'a> {
     console: ConsoleFixture<'a>,
     stdout: Option<StdoutHandle>,
+    screen_buffer: bool,
 }
 
 impl<'a> ConsoleX64<'a> {
@@ -217,6 +231,15 @@ impl<'a> ConsoleX64<'a> {
         Self {
             console,
             stdout: None,
+            screen_buffer: false,
+        }
+    }
+
+    /// Models a synthetic screen buffer using the supplied fixture stdout grant.
+    pub const fn with_screen_buffer(console: ConsoleFixture<'a>) -> Self {
+        Self {
+            screen_buffer: true,
+            ..Self::new(console)
         }
     }
 
@@ -228,12 +251,7 @@ impl<'a> ConsoleX64<'a> {
         frame: CallFrame,
         memory: &mut ConsoleGuestBytes<'_>,
     ) -> Result<CallOutcome<'_>, CallRefusal> {
-        self.console
-            .require_running()
-            .map_err(|error| CallRefusal {
-                reason: RefusalReason::Fixture(error),
-                rax: None,
-            })?;
+        self.require_running()?;
 
         let stack_len = if operation == ConsoleImport::WriteFile {
             STACK_WITH_FIFTH
@@ -245,7 +263,9 @@ impl<'a> ConsoleX64<'a> {
             .ok_or_else(CallRefusal::invalid_stack)?;
         match operation {
             ConsoleImport::GetStdHandle => self.get_std_handle(frame.rcx as u32),
-            ConsoleImport::WriteFile => self.write_file(frame, memory, stack),
+            ConsoleImport::WriteFile => {
+                self.synchronous_write(frame, memory, stack, WriteFormat::Bytes)
+            }
             ConsoleImport::ExitProcess => {
                 let code = frame.rcx as u32;
                 self.console
@@ -257,6 +277,32 @@ impl<'a> ConsoleX64<'a> {
                 Ok(CallOutcome::Terminated(code))
             }
         }
+    }
+
+    /// Exercises the synchronous WriteConsoleW ABI on a synthetic screen buffer.
+    /// The PE import resolver still admits only its original profile.
+    pub fn write_console_w(
+        &mut self,
+        frame: CallFrame,
+        memory: &mut ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'_>, CallRefusal> {
+        self.require_running()?;
+        let stack = memory
+            .call_stack(frame.rsp, STACK_WITH_FIFTH)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        if !self.screen_buffer {
+            return Err(CallRefusal::write_failed(
+                RefusalReason::NotConsoleScreenBuffer,
+            ));
+        }
+        self.synchronous_write(frame, memory, stack, WriteFormat::Utf16)
+    }
+
+    fn require_running(&self) -> Result<(), CallRefusal> {
+        self.console.require_running().map_err(|error| CallRefusal {
+            reason: RefusalReason::Fixture(error),
+            rax: None,
+        })
     }
 
     fn get_std_handle(&mut self, selector: u32) -> Result<CallOutcome<'_>, CallRefusal> {
@@ -278,11 +324,12 @@ impl<'a> ConsoleX64<'a> {
         })
     }
 
-    fn write_file(
+    fn synchronous_write(
         &mut self,
         frame: CallFrame,
         memory: &mut ConsoleGuestBytes<'_>,
         stack: GuestSpan,
+        format: WriteFormat,
     ) -> Result<CallOutcome<'_>, CallRefusal> {
         let handle = self
             .stdout
@@ -295,7 +342,10 @@ impl<'a> ConsoleX64<'a> {
             .and_then(|bytes| bytes.last_chunk::<8>())
             .ok_or_else(CallRefusal::invalid_stack)?;
         if u64::from_le_bytes(*fifth) != 0 {
-            return Err(CallRefusal::write_failed(RefusalReason::OverlappedIo));
+            return Err(CallRefusal::write_failed(match format {
+                WriteFormat::Bytes => RefusalReason::OverlappedIo,
+                WriteFormat::Utf16 => RefusalReason::ReservedConsoleParameter,
+            }));
         }
 
         let count = frame.r8 as u32 as usize;
@@ -314,10 +364,14 @@ impl<'a> ConsoleX64<'a> {
             return Err(CallRefusal::write_failed(RefusalReason::OverlappingOutput));
         }
 
-        let source = if count == 0 {
+        let input_bytes = match format {
+            WriteFormat::Bytes => count,
+            WriteFormat::Utf16 => count * size_of::<u16>(),
+        };
+        let source = if input_bytes == 0 {
             &[]
         } else {
-            let input = GuestSpan::new(frame.rdx, count)
+            let input = GuestSpan::new(frame.rdx, input_bytes)
                 .ok_or_else(|| CallRefusal::write_failed(RefusalReason::InvalidInput))?;
             if out_span.overlaps(input) {
                 return Err(CallRefusal::write_failed(RefusalReason::OverlappingOutput));
@@ -328,16 +382,53 @@ impl<'a> ConsoleX64<'a> {
         };
 
         let start = self.console.output().len();
-        let written = self
-            .console
-            .write_file(handle, source)
-            .map_err(|error| CallRefusal::write_failed(RefusalReason::Fixture(error)))?;
+        let written = match format {
+            WriteFormat::Bytes => self
+                .console
+                .write_file(handle, source)
+                .map_err(CallRefusal::fixture_write_failed)?,
+            WriteFormat::Utf16 => self.append_console_text(handle, source)?,
+        };
 
-        // Both spans and all admission checks were resolved before touching
-        // either buffer. The fixture writes all requested bytes or none.
-        memory.writable[out].copy_from_slice(&(written as u32).to_le_bytes());
+        // The count reports bytes for WriteFile and UTF-16 units for
+        // WriteConsoleW. The event carries only the emitted transport bytes.
+        let reported = match format {
+            WriteFormat::Bytes => written,
+            WriteFormat::Utf16 => count,
+        };
+        memory.writable[out].copy_from_slice(&(reported as u32).to_le_bytes());
         let stdout = (written != 0).then(|| &self.console.output()[start..start + written]);
         Ok(CallOutcome::Returned { rax: 1, stdout })
+    }
+
+    fn append_console_text(
+        &mut self,
+        handle: StdoutHandle,
+        utf16: &[u8],
+    ) -> Result<usize, CallRefusal> {
+        let mut text = [0; MAX_CONSOLE_BYTES];
+        let mut scratch = [0; 4];
+        let mut written = 0;
+        let units = utf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes);
+        for decoded in char::decode_utf16(units) {
+            let scalar = decoded
+                .map_err(|_| CallRefusal::write_failed(RefusalReason::InvalidUtf16))?;
+            let encoded = scalar.encode_utf8(&mut scratch).as_bytes();
+            let end = written + encoded.len();
+            let Some(destination) = text.get_mut(written..end) else {
+                return Err(CallRefusal::fixture_write_failed(FixtureError::OutputLimit));
+            };
+            destination.copy_from_slice(encoded);
+            written = end;
+        }
+        self.console
+            .write_file(handle, &text[..written])
+            .map_err(CallRefusal::fixture_write_failed)
     }
 }
 

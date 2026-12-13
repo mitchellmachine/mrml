@@ -376,3 +376,96 @@ fn validates_only_the_initial_return_and_home_slots() {
         stack[offset] = 0;
     }
 }
+
+
+const UTF16_TEXT: &[u8] = &[0x41, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde];
+
+#[test]
+fn write_console_w_stages_utf8_and_reports_utf16_units() {
+    let mut output = [0; 7];
+    let mut abi = ConsoleX64::with_screen_buffer(ConsoleFixture::new(Some(&mut output)).unwrap());
+    let mut stack = [0xa5; 128];
+    stack[FIFTH_SLOT..FIFTH_SLOT + 8].fill(0);
+    let handle = stdout(&mut abi, &mut stack);
+    let mut memory = ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, UTF16_TEXT)))
+        .unwrap();
+    let call = CallFrame {
+        r8: 0xf000_0000_0000_0004,
+        ..write_frame(handle)
+    };
+    let result = abi.write_console_w(call, &mut memory).unwrap();
+    assert_eq!(
+        result,
+        CallOutcome::Returned {
+            rax: 1,
+            stdout: Some("Aé😃".as_bytes()),
+        }
+    );
+    assert_eq!(memory.writable[COUNT_SLOT..COUNT_SLOT + 4], 4_u32.to_le_bytes());
+
+    let empty = CallFrame {
+        rdx: 0,
+        r8: 0,
+        ..call
+    };
+    assert_eq!(
+        abi.write_console_w(empty, &mut memory).unwrap(),
+        CallOutcome::Returned { rax: 1, stdout: None },
+    );
+    assert_eq!(memory.writable[COUNT_SLOT..COUNT_SLOT + 4], [0; 4]);
+}
+
+#[test]
+fn write_console_w_refusals_preserve_the_count_and_stdout() {
+    let mut output = [0; 6];
+    let mut abi = ConsoleX64::with_screen_buffer(ConsoleFixture::new(Some(&mut output)).unwrap());
+    let mut stack = [0xa5; 128];
+    stack[FIFTH_SLOT..FIFTH_SLOT + 8].fill(0);
+    let handle = stdout(&mut abi, &mut stack);
+    let call = CallFrame {
+        r8: 4,
+        ..write_frame(handle)
+    };
+    for (frame, reserved, expected) in [
+        (call, 0, RefusalReason::Fixture(FixtureError::OutputLimit)),
+        (call, 1, RefusalReason::ReservedConsoleParameter),
+        (
+            CallFrame { rdx: DATA_BASE + 4, r8: 1, ..call },
+            0,
+            RefusalReason::InvalidUtf16,
+        ),
+        (
+            CallFrame { r9: call.rsp, ..call },
+            0,
+            RefusalReason::OverlappingOutput,
+        ),
+        (
+            CallFrame { rdx: DATA_BASE + 6, ..call },
+            0,
+            RefusalReason::InvalidInput,
+        ),
+    ] {
+        stack[FIFTH_SLOT] = reserved;
+        let before = stack;
+        let mut memory =
+            ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, UTF16_TEXT))).unwrap();
+        assert_eq!(
+            abi.write_console_w(frame, &mut memory),
+            Err(CallRefusal::write_failed(expected)),
+        );
+        assert_eq!(stack, before);
+        assert!(abi.console.output().is_empty());
+    }
+
+    let mut redirected = ConsoleX64::new(ConsoleFixture::new(Some(&mut output)).unwrap());
+    stack[FIFTH_SLOT] = 0;
+    let handle = stdout(&mut redirected, &mut stack);
+    let before = stack;
+    let mut memory = ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, UTF16_TEXT)))
+        .unwrap();
+    assert_eq!(
+        redirected.write_console_w(CallFrame { rcx: handle, ..call }, &mut memory),
+        Err(CallRefusal::write_failed(RefusalReason::NotConsoleScreenBuffer)),
+    );
+    assert_eq!(stack, before);
+}
