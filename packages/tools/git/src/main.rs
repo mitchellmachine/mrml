@@ -584,7 +584,7 @@ fn help() {
         "[-C PATH] branch [new-name]",
         #[cfg(windows)]
         "[-C PATH] status --porcelain=v1 [-z] [--untracked-files=no|normal|all]",
-        "[-C PATH] status --porcelain=v2 [--branch] [-z] [--untracked-files=no|normal|all]",
+        "[-C PATH] status --porcelain=v2 [--branch [--show-stash]] [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 -z [--no-renames|--find-renames=100%] [--branch] [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 --branch --no-ahead-behind [--find-renames=100%] [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] worktree list --porcelain",
@@ -2151,6 +2151,7 @@ enum InspectionStatus {
         exact_renames: bool,
         no_renames: bool,
         no_ahead_behind: bool,
+        show_stash: bool,
     },
 }
 
@@ -2162,6 +2163,7 @@ enum StatusUsage<'a> {
     ExactRenamesRequireV2Nul,
     NoRenamesRequiresV2Nul,
     NoAheadBehindRequiresBranchV2,
+    StashRequiresOrdinaryBranchV2,
 }
 
 impl core::fmt::Display for StatusUsage<'_> {
@@ -2175,6 +2177,8 @@ impl core::fmt::Display for StatusUsage<'_> {
             Self::NoRenamesRequiresV2Nul => f.write_str("--no-renames requires --porcelain=v2 -z"),
             Self::NoAheadBehindRequiresBranchV2 =>
                 f.write_str("--no-ahead-behind requires --porcelain=v2 --branch and does not support standalone --no-renames"),
+            Self::StashRequiresOrdinaryBranchV2 =>
+                f.write_str("stash options require ordinary --porcelain=v2 --branch"),
         }
     }
 }
@@ -2190,6 +2194,7 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
     let mut exact_renames = false;
     let mut no_renames = false;
     let mut no_ahead_behind = false;
+    let mut show_stash = None;
     let mut untracked_mode = None;
     for arg in args {
         let option = arg.as_str();
@@ -2199,6 +2204,8 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
             "--find-renames=100%" => exact_renames = true,
             "--no-renames" => no_renames = true,
             "--no-ahead-behind" => no_ahead_behind = true,
+            "--show-stash" => show_stash = Some(true),
+            "--no-show-stash" => show_stash = Some(false),
             "--branch" | "-b" => branch = Some(true),
             "--no-branch" => branch = Some(false),
             "-z" => nul = true,
@@ -2229,8 +2236,12 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
     if no_ahead_behind && (!v2 || branch != Some(true) || (no_renames && !exact_renames)) {
         return Err(StatusUsage::NoAheadBehindRequiresBranchV2);
     }
+    if show_stash.is_some() && (!v2 || branch != Some(true) || exact_renames || no_renames || no_ahead_behind) {
+        return Err(StatusUsage::StashRequiresOrdinaryBranchV2);
+    }
     Ok(Some(InspectionStatus::Porcelain {
         untracked, nul, v2, branch: branch.unwrap_or(false), exact_renames, no_renames, no_ahead_behind,
+        show_stash: show_stash.unwrap_or(false),
     }))
 }
 
@@ -2288,8 +2299,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     Repository::release_porcelain_v2_exact_renames_at(start, untracked, branch),
                 InspectionStatus::Porcelain { untracked, v2: true, branch, no_renames: true, .. } =>
                     Repository::release_porcelain_v2_no_renames_at(start, untracked, branch),
-                InspectionStatus::Porcelain { untracked, nul, v2: true, branch, .. } =>
-                    Repository::release_porcelain_v2_at(start, untracked, branch, nul),
+                InspectionStatus::Porcelain { untracked, nul, v2: true, branch, show_stash, .. } =>
+                    Repository::release_porcelain_v2_at(start, untracked, branch, nul, show_stash),
             }.map_err(|error| {
                 if matches!(error, RepositoryError::InvalidStatusUntrackedMode) {
                     let _ = mrml_runtime::write_stderr(format_args!("fatal: {error}\n"));

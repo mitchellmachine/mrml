@@ -87,6 +87,10 @@ Add `--branch` for branch and supported upstream headers and `-z` for
 NUL-terminated records. In the porcelain v2 branch profile,
 `--no-ahead-behind` compares verified tips without walking their histories.
 Equal tips report `+0 -0` and different tips report `+? -?`.
+In ordinary porcelain v2 branch status, `--show-stash` adds a `# stash N`
+header for a nonempty, contiguous stash reflog whose final entry matches the
+verified stash tip. The reader uses the existing repository paths, up to 64 KiB
+and 256 entries. With an absent or empty reflog, status omits the header.
 The existing repository, index, path, and
 configuration checks apply. For exact staged renames, explicitly use
 `status --porcelain=v2 -z --find-renames=100%`. This profile pairs identical

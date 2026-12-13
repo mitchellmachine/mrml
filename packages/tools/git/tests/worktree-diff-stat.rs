@@ -1329,6 +1329,87 @@ fn status_no_ahead_behind_fixture(stock: &Path, native: &Path, root: &Path, form
     println!("{format}: 9 branch byte comparisons and 3 empty-output refusals with unchanged metadata");
 }
 
+fn status_show_stash_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let repo = scope.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(scope.join("xdg/git")).unwrap();
+    let invoke = |exe: &Path, args: &[&str]| {
+        command(exe, &repo, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", scope.join("xdg"))
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap()
+    };
+    let git = |args: &[&str]| checked(invoke(stock, args));
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    fs::write(repo.join("file.txt"), b"baseline\n").unwrap();
+    git(&["add", "--", "file.txt"]);
+    git(&["commit", "-qm", "Stash count fixture"]);
+
+    let log = repo.join(".git/logs/refs/stash");
+    let snapshot = || ["file.txt", ".git/index", ".git/HEAD", ".git/config",
+        ".git/refs/heads/main", ".git/refs/stash", ".git/logs/refs/stash"]
+        .map(|name| match fs::read(repo.join(name)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("{error}"),
+        });
+    let compare = |args: &[&str], header: Option<&str>| {
+        let before = snapshot();
+        let expected = checked(invoke(stock, args));
+        let actual = invoke(native, args);
+        assert!(actual.status.success() && actual.stderr.is_empty(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, expected, "{format}: {args:?}");
+        assert_eq!(snapshot(), before);
+        let separator = if args.contains(&"-z") { '\0' } else { '\n' };
+        let output = std::str::from_utf8(&actual.stdout).unwrap();
+        assert_eq!(output.split(separator).find(|line| line.starts_with("# stash ")), header);
+    };
+    let refuse = |args: &[&str]| {
+        let before = snapshot();
+        let actual = invoke(native, args);
+        assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(snapshot(), before);
+    };
+
+    let text = ["status", "--porcelain=v2", "--branch", "--show-stash", "-uno"];
+    let nul = ["status", "--porcelain=v2", "--branch", "--show-stash", "-uno", "-z"];
+    let ordinary = ["status", "--porcelain=v2", "--branch", "-uno"];
+    compare(&text, None);
+    fs::write(repo.join("file.txt"), b"first saved edit\n").unwrap();
+    git(&["stash", "push", "-qm", "first"]);
+    compare(&text, Some("# stash 1"));
+    fs::write(repo.join("file.txt"), b"second saved edit\n").unwrap();
+    git(&["stash", "push", "-qm", "second"]);
+    fs::write(repo.join("file.txt"), b"visible unstashed edit\n").unwrap();
+    compare(&text, Some("# stash 2"));
+    compare(&nul, Some("# stash 2"));
+    compare(&ordinary, None);
+    compare(&["status", "--porcelain=v2", "--branch", "--show-stash", "--no-show-stash", "-uno"], None);
+
+    let valid = fs::read(&log).unwrap();
+    fs::rename(&log, scope.join("saved-stash-log")).unwrap();
+    compare(&text, None);
+    fs::write(&log, b"").unwrap();
+    compare(&nul, None);
+    fs::write(&log, &valid[..valid.len() - 1]).unwrap();
+    refuse(&text);
+    compare(&ordinary, None);
+    let first = valid.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    fs::write(&log, &valid[..first]).unwrap();
+    refuse(&nul);
+    fs::write(&log, vec![b' '; 64 * 1024 + 1]).unwrap();
+    refuse(&text);
+    refuse(&["status", "--porcelain=v2", "--show-stash", "-uno"]);
+    refuse(&["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--show-stash", "-uno"]);
+
+    println!("{format}: 9 stash status byte comparisons and 5 empty-output refusals passed with unchanged metadata");
+}
+
 fn status_unmerged_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let repo = root.join(format);
     fs::create_dir(&repo).unwrap();
@@ -1460,6 +1541,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             status_no_ahead_behind_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-show-stash" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_show_stash_fixture(stock, native, root, format);
         }
         return;
     }

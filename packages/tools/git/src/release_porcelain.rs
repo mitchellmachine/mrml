@@ -109,7 +109,7 @@ fn record(out: &mut Text, x: char, y: char, path: &str, prefix: &str, nul: bool)
 enum StatusOutput {
     ShortBranch,
     V1 { nul: bool },
-    V2 { branch: bool, nul: bool, renames: StatusRenames, no_ahead_behind: bool },
+    V2 { branch: bool, nul: bool, renames: StatusRenames, no_ahead_behind: bool, show_stash: bool },
 }
 
 enum StatusRenames {
@@ -262,6 +262,23 @@ fn short_status_file(root: &str, relative: &str, limit: usize) -> Result<Option<
     }
 }
 
+fn ordinary_stash_actor(actor: &str) -> bool {
+    let mut suffix = actor.rsplitn(3, ' ');
+    let (Some(zone), Some(timestamp), Some(identity)) = (suffix.next(), suffix.next(), suffix.next()) else {
+        return false;
+    };
+    let [b'+' | b'-', hours @ .., minute_tens, minute_ones] = zone.as_bytes() else { return false };
+    let Some((name, email)) = identity.strip_suffix('>').and_then(|id| id.rsplit_once(" <")) else {
+        return false;
+    };
+    hours.len() == 2 && hours.iter().all(u8::is_ascii_digit) && hours <= b"23".as_slice()
+        && (b'0'..=b'5').contains(minute_tens) && minute_ones.is_ascii_digit()
+        && !timestamp.is_empty() && timestamp.bytes().all(|byte| byte.is_ascii_digit())
+        && timestamp.parse::<u64>().is_ok()
+        && !name.is_empty() && !email.is_empty()
+        && [name, email].into_iter().all(|field| !field.contains(['<', '>']) && !field.chars().any(char::is_control))
+}
+
 fn tracking_value<'a>(
     config: &'a str,
     section: &str,
@@ -389,8 +406,9 @@ impl Repository {
         untracked: Option<StatusUntracked>,
         branch: bool,
         nul: bool,
+        show_stash: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul, renames: StatusRenames::Conservative, no_ahead_behind: false })
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul, renames: StatusRenames::Conservative, no_ahead_behind: false, show_stash })
     }
 
     pub fn release_porcelain_v2_exact_renames_at(
@@ -398,7 +416,7 @@ impl Repository {
         untracked: Option<StatusUntracked>,
         branch: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Exact, no_ahead_behind: false })
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Exact, no_ahead_behind: false, show_stash: false })
     }
 
     pub fn release_porcelain_v2_no_renames_at(
@@ -406,7 +424,7 @@ impl Repository {
         untracked: Option<StatusUntracked>,
         branch: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Disabled, no_ahead_behind: false })
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Disabled, no_ahead_behind: false, show_stash: false })
     }
 
     pub fn release_porcelain_v2_without_ahead_behind_at(
@@ -417,7 +435,7 @@ impl Repository {
     ) -> Result<Text, RepositoryError> {
         let renames = if exact_renames { StatusRenames::Exact } else { StatusRenames::Conservative };
         Self::status_rows_at(start, untracked, StatusOutput::V2 {
-            branch: true, nul, renames, no_ahead_behind: true,
+            branch: true, nul, renames, no_ahead_behind: true, show_stash: false,
         })
     }
 
@@ -472,6 +490,45 @@ impl Repository {
             },
         };
         Ok(id)
+    }
+
+    fn status_stash_snapshot(&self) -> Result<(Option<ObjectId>, Option<Vector<u8>>), RepositoryError> {
+        let log = short_status_file(&self.git_dir, "logs/refs/stash", 64 * 1024)?;
+        let tip = if log.as_ref().is_some_and(|bytes| !bytes.is_empty()) {
+            Some(self.short_status_ref("refs/stash")?.ok_or(RepositoryError::InvalidReference)?)
+        } else {
+            None
+        };
+        Ok((tip, log))
+    }
+
+    fn status_stash_count(&self, tip: ObjectId, log: &[u8]) -> Result<usize, RepositoryError> {
+        let format = self.object_format;
+        let records = core::str::from_utf8(log).ok().and_then(|text| text.strip_suffix('\n'))
+            .ok_or(RepositoryError::InvalidReference)?;
+        let mut expected_old = ObjectId::zero(format);
+        let mut count = 0;
+        for record in records.split('\n') {
+            if count == 256 { return Err(RepositoryError::TooManyFiles); }
+            let (ids_and_actor, message) = record.split_once('\t').ok_or(RepositoryError::InvalidReference)?;
+            let mut fields = ids_and_actor.splitn(3, ' ');
+            let old = fields.next().and_then(|hex| ObjectId::parse_for(format, hex))
+                .ok_or(RepositoryError::InvalidReference)?;
+            let new = fields.next().and_then(|hex| ObjectId::parse_for(format, hex))
+                .ok_or(RepositoryError::InvalidReference)?;
+            let actor = fields.next().ok_or(RepositoryError::InvalidReference)?;
+            if old != expected_old || new.is_zero() || !ordinary_stash_actor(actor)
+                || message.is_empty() || message.chars().any(char::is_control)
+            {
+                return Err(RepositoryError::InvalidReference);
+            }
+            expected_old = new;
+            count += 1;
+        }
+        if expected_old != tip { return Err(RepositoryError::InvalidReference); }
+        // Older IDs describe reflog transitions. Only the live ref is resolved.
+        self.read_commit(tip)?;
+        Ok(count)
     }
 
     fn short_tracking_ref(&self, config: &str, branch: &str) -> Result<Option<(Text, Text)>, RepositoryError> {
@@ -661,7 +718,8 @@ impl Repository {
         let monitors_mode = repo.config_value("core","filemode")?.as_deref() != Some("false");
         #[cfg(windows)]
         if monitors_mode { return Err(RepositoryError::UnsupportedLayout); }
-        let conflict_profile = cfg!(target_os = "linux") && v2 && nul && !exact_renames;
+        let show_stash = matches!(output, StatusOutput::V2 { show_stash: true, .. });
+        let conflict_profile = cfg!(target_os = "linux") && v2 && nul && !exact_renames && !show_stash;
         let read_merge = || short_status_file(repo.worktree_admin(), "MERGE_HEAD", 128);
         let merge_image = if conflict_profile { read_merge()? } else { None };
         let branch = (short_branch || v2).then(|| repo.short_status_head(merge_image.is_some())).transpose()?;
@@ -791,6 +849,11 @@ impl Repository {
         } else {
             Text::new()
         };
+        let stash = show_stash.then(|| repo.status_stash_snapshot()).transpose()?;
+        if let Some((Some(tip), Some(log))) = &stash {
+            let count = repo.status_stash_count(*tip, log)?;
+            append_v2(&mut out, mrml_runtime::mrml_format!("# stash {count}"), nul)?;
+        }
         let mut added = false;
         let mut deleted = false;
         for (h, i) in rows {
@@ -915,6 +978,7 @@ impl Repository {
         if repo.read_tracked_worktree_file(".gitattributes",65536)? != attrs
             || head_changed || upstream_changed || read_index()? != image
             || (conflict_profile && read_merge()? != merge_image)
+            || (show_stash && Some(repo.status_stash_snapshot()?) != stash)
             || status_config(&repo.git_dir)? != config
         {
             return Err(RepositoryError::UnsupportedLayout);
