@@ -612,6 +612,7 @@ fn help() {
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
         "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
+        "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
         "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
@@ -3614,7 +3615,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "rev-parse" if matches!(tail, [flag] if matches!(
             flag.as_str(),
-            "--show-toplevel" | "--show-object-format" | "--show-object-format=storage"
+            "--show-prefix" | "--show-cdup" | "--is-inside-work-tree"
+                | "--show-toplevel" | "--show-object-format" | "--show-object-format=storage"
                 | "--show-object-format=input" | "--show-object-format=output"
         )) || matches!(tail, [format, flag]
             if format == "--path-format=absolute" && flag == "--git-common-dir") =>
@@ -3639,6 +3641,20 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 #[cfg(windows)]
                 let path = path.replace("\\", "/");
                 println!("{}", path);
+            } else if matches!(tail[0].as_str(), "--show-prefix" | "--show-cdup" | "--is-inside-work-tree") {
+                let prefix = Repository::worktree_prefix_at(start)
+                    .map_err(|error| anyhow!("{}", error))?;
+                match tail[0].as_str() {
+                    "--show-prefix" => println!("{}", prefix),
+                    "--show-cdup" => {
+                        let mut up = Text::new();
+                        for _ in prefix.bytes().filter(|&byte| byte == b'/') {
+                            up.push_str("../");
+                        }
+                        println!("{}", up);
+                    }
+                    _ => println!("true"),
+                }
             } else {
                 let format = Repository::worktree_object_format_at(start)
                     .map_err(|error| anyhow!("{}", error))?;

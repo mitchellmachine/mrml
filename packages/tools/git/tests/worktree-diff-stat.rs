@@ -1730,6 +1730,81 @@ fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     println!("{format}: 4 absolute common-directory byte comparisons; 6 refusals; metadata unchanged");
 }
 
+fn worktree_location_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("primary checkout");
+    let linked = scope.join("linked checkout");
+    let bare = scope.join("bare");
+    for dir in [&primary, &bare] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let object_format = format!("--object-format={format}");
+    let git = |cwd: &Path, args: &[&str]| {
+        checked(command(stock, cwd, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    git(&primary, &["init", "-q", "-b", "main", &object_format]);
+    fs::write(primary.join("tracked"), b"fixture\n").unwrap();
+    git(&primary, &["add", "--", "tracked"]);
+    git(&primary, &["commit", "-qm", "Fixture"]);
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+    git(&bare, &["init", "--bare", "-q", &object_format]);
+    let bare_nested = bare.join("nested");
+    fs::create_dir(&bare_nested).unwrap();
+
+    let admin_bytes = git(&linked, &["rev-parse", "--absolute-git-dir"]);
+    let admin = Path::new(std::str::from_utf8(&admin_bytes).unwrap().trim_end());
+    let primary_git = primary.join(".git");
+    let protected = [
+        primary_git.join("HEAD"), primary_git.join("config"), primary_git.join("index"),
+        primary_git.join("refs/heads/main"), admin.join("HEAD"), admin.join("index"),
+        admin.join("commondir"), admin.join("gitdir"), linked.join(".git"), bare.join("HEAD"),
+        bare.join("config"),
+    ];
+    let snapshot = || protected.each_ref().map(|path| fs::read(path).unwrap());
+    let before = snapshot();
+    let flags = ["--show-prefix", "--show-cdup", "--is-inside-work-tree"];
+    for checkout in [&primary, &linked] {
+        let one = checkout.join("nested space");
+        let two = one.join("café");
+        fs::create_dir_all(&two).unwrap();
+        for cwd in [checkout, &one, &two] {
+            for flag in flags {
+                let args = ["rev-parse", flag];
+                assert_eq!(
+                    checked(run(native, cwd, &scope, &args)),
+                    git(cwd, &args),
+                    "{format} {flag} at {}", cwd.display(),
+                );
+            }
+        }
+    }
+    let explicit = linked.join("nested space/café");
+    for flag in flags {
+        let args = ["-C", explicit.to_str().unwrap(), "rev-parse", flag];
+        assert_eq!(checked(run(native, &primary, &scope, &args)), git(&primary, &args));
+    }
+
+    for cwd in [&bare, &bare_nested, &primary_git] {
+        for flag in flags {
+            let result = run(native, cwd, &scope, &["rev-parse", flag]);
+            assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+        }
+    }
+    for flag in flags {
+        let override_result = command(native, &linked, &scope, &["rev-parse", flag])
+            .env("GIT_COMMON_DIR", &primary_git).output().unwrap();
+        assert!(!override_result.status.success() && override_result.stdout.is_empty());
+    }
+    assert_eq!(snapshot(), before);
+    println!("{format}: 21 worktree-location byte comparisons; 12 empty-output refusals; metadata unchanged");
+}
+
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let [stock, native, root, mode] = args.as_slice() && mode == "--git-common-dir" {
@@ -1741,6 +1816,16 @@ fn main() {
         }
         return;
     }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--rev-parse-location" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            worktree_location_fixture(stock, native, root, format);
+        }
+        return;
+    }
+
     if let [stock, native, root, mode] = args.as_slice() && mode == "--status-unmerged" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

@@ -610,8 +610,8 @@ impl Repository {
                 }
                 return Err(RepositoryError::UnsupportedLayout);
             }
-            // Keep the explicit common-directory query inside the discovered
-            // repository when a bare store is nested inside another checkout.
+            // The ordinary-worktree query stops at a bare store instead of
+            // discovering a different repository above it.
             if stop_at_bare
                 && path_is_file(&join_path(&current, "HEAD"))
                 && path_is_directory(&join_path(&current, "objects"))
@@ -831,19 +831,39 @@ impl Repository {
 
     /// Reports the root of the selected ordinary checkout.
     pub fn worktree_root_at(start: &str) -> Result<Text, RepositoryError> {
-        Ok(Self::inspect_worktree_at(start, false)?.worktree)
+        Ok(Self::inspect_worktree_at(start, false)?.0.worktree)
     }
 
     /// Reports the shared metadata directory of an admitted ordinary checkout.
     pub fn absolute_git_common_dir_at(start: &str) -> Result<Text, RepositoryError> {
-        let repo = Self::inspect_worktree_at(start, true)?;
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
         if repo.git_dir.chars().any(char::is_control) {
             return Err(RepositoryError::UnsupportedLayout);
         }
         Ok(repo.git_dir)
     }
 
-    fn inspect_worktree_at(start: &str, stop_at_bare: bool) -> Result<Self, RepositoryError> {
+    /// Returns Git's slash-terminated prefix within an admitted worktree.
+    pub fn worktree_prefix_at(start: &str) -> Result<Text, RepositoryError> {
+        let (repo, directory) = Self::inspect_worktree_at(start, true)?;
+        if directory == repo.worktree {
+            return Ok(Text::new());
+        }
+        let separator = |ch| ch == '/' || (cfg!(windows) && ch == '\\');
+        let root = repo.worktree.as_str().trim_end_matches(separator);
+        let relative = directory.strip_prefix(root)
+            .and_then(|suffix| suffix.strip_prefix(separator))
+            .filter(|suffix| !suffix.is_empty() && !suffix.chars().any(char::is_control))
+            .ok_or(RepositoryError::UnsupportedLayout)?;
+        #[cfg(windows)]
+        let mut prefix = Text::from(relative).replace("\\", "/");
+        #[cfg(not(windows))]
+        let mut prefix = Text::from(relative);
+        prefix.push('/');
+        Ok(prefix)
+    }
+
+    fn inspect_worktree_at(start: &str, stop_at_bare: bool) -> Result<(Self, Text), RepositoryError> {
         let directory = canonical_path(start)?;
         #[cfg(windows)]
         require_local_worktree_path(&directory)?;
@@ -859,7 +879,7 @@ impl Repository {
             return Err(RepositoryError::UnsupportedLayout);
         }
         repo.check_worktree_inspection_config()?;
-        Ok(repo)
+        Ok((repo, directory))
     }
 
     /// Reports the supported single object format of a discovered worktree.

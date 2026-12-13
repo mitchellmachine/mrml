@@ -402,6 +402,22 @@ first field equals the full refname. Preserve a successful empty result as
 an empty selection and handle a nonzero exit before consuming output. The
 two commands are separate observations of local metadata.
 
+## Reporting a location within a worktree
+
+Run one query at a time with `mrml-git rev-parse --show-prefix`,
+`mrml-git rev-parse --show-cdup`, or
+`mrml-git rev-parse --is-inside-work-tree`. Each command writes one
+LF-terminated line from the root or an ordinary nested directory of a
+primary or registered linked checkout. The prefix uses forward slashes
+and includes a trailing slash below the checkout root. The upward path
+contains one `../` per directory level. Both path queries emit an empty
+line at the root. The worktree check emits `true` after admission.
+
+The profile refuses bare stores, private Git metadata directories,
+unsupported registrations and repository environment overrides before
+printing a line. Stock Git's `false` result outside an ordinary worktree
+and multi-query invocations are outside this profile.
+
 ## Read-only checkpoint preparation
 
 The Rust `Repository::prepare_checkpoint` API builds prospective blob and
