@@ -757,19 +757,36 @@ fn with_network_charge_fixture(
         &mut [u8],
     ),
 ) {
+    let (bytes, pin) = hosted_recovery_probe::tests::signed_recovery_image_fixture(
+        0xb2,
+        ArtifactKind::ServiceImage,
+    );
+    with_network_charge_fixture_image(&bytes, &pin, inspect);
+}
+
+fn with_network_charge_fixture_image(
+    network_bytes: &[u8],
+    network_pin: &TrustRoot,
+    inspect: impl FnOnce(
+        &mut NetworkFixtureConfig,
+        &InstalledServiceImages<'_>,
+        [ServicePairMember<'_, '_>; 2],
+        &mut NetworkFixtureCapacity<'_>,
+        &mut [u8],
+    ),
+) {
     use mrml_kernel::{CpuBudgetSpec, CpuBudgetTable};
 
     let demo_image = hosted_recovery_probe::tests::signed_recovery_image_fixture;
     let kind = ArtifactKind::ServiceImage;
     let (peer_bytes, peer_pin) = demo_image(0xb1, kind);
-    let (network_bytes, network_pin) = demo_image(0xb2, kind);
     let peer = SignedArtifact::decode(&peer_bytes)
         .unwrap()
         .verify_executable(&peer_pin, kind)
         .unwrap();
-    let network = SignedArtifact::decode(&network_bytes)
+    let network = SignedArtifact::decode(network_bytes)
         .unwrap()
-        .verify_executable(&network_pin, kind)
+        .verify_executable(network_pin, kind)
         .unwrap();
     let images = [
         ("org.mrml.fixture.app", &peer),
@@ -814,8 +831,8 @@ fn with_network_charge_fixture(
             output: &mut peer_output,
         },
         hosted_recovery_probe::HostedInstalledService {
-            signed_bytes: &network_bytes,
-            root: &network_pin,
+            signed_bytes: network_bytes,
+            root: network_pin,
             output: &mut network_output,
         },
     ];
@@ -1079,14 +1096,14 @@ mod network_owning_fixture {
 
     /// Test-only form of the Config handoff with an owner-bearing result. The
     /// callback takes the reservation by move, under the original ledger borrows.
-    fn with_owned_network_fixture<'a, 'p>(
+    fn with_owned_network_fixture<'a, 'p, T>(
         owner: &'a mut NetworkFixtureConfig,
         capacity: &'a mut NetworkFixtureCapacity<'p>,
         files: &InstalledServiceImages<'_>,
         roles: [(TotalServicePreparationBinding, &str); 2],
         scratch: &'a mut [u8],
-        construct: impl FnOnce(NetworkFixtureReservation<'a, 'p>) -> InertNetworkConstruction<'a, 'p>,
-    ) -> Result<InertNetworkConstruction<'a, 'p>, ServiceGuestPairError> {
+        construct: impl FnOnce(NetworkFixtureReservation<'a, 'p>) -> T,
+    ) -> Result<T, ServiceGuestPairError> {
         // The artificial fixture already owns this Config READ. Keep the real
         // committed setting, selected image and capacity checks on the entry.
         let mut reader = CapabilitySpace::<1>::new();
@@ -1224,5 +1241,258 @@ mod network_owning_fixture {
                 }
             }
         });
+    }
+
+    use mrml_kernel::{
+        Endpoint, FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError,
+        FixedPeerReceipt, LauncherReceiptRoute, PhysAddr, Priority, ReceivedMessage, TaskId,
+        TaskRuntime, arch::x86_64::UserContext,
+    };
+
+    const FIXTURE_CONTROL: ObjectId = ObjectId(0x7a1);
+    const FIXTURE_REPLY: ObjectId = ObjectId(0x7a2);
+    const COMPLETION: &[u8] = b"offline fixture completion";
+
+    struct FixtureEndpointOwner<'a, 'p> {
+        runtime: TaskRuntime<2, 3>,
+        binding: Option<FixedPeerBinding>,
+        retained: Option<(FixedPeerDelivery, ReceivedMessage)>,
+        launcher: TaskId,
+        network: TaskId,
+        original: NetworkFixtureReservation<'a, 'p>,
+    }
+
+    impl<'a, 'p> FixtureEndpointOwner<'a, 'p> {
+        fn construct(original: NetworkFixtureReservation<'a, 'p>) -> Self {
+            let context = |root, entry| {
+                UserContext::new(PhysAddr::new(root).unwrap(), entry, 0x70_0000).unwrap()
+            };
+            let mut runtime = TaskRuntime::new(1000, 1).unwrap();
+            let launcher = runtime
+                .create(Priority::NORMAL, context(0x20_0000, 0x40_0000))
+                .unwrap();
+            let network = runtime
+                .create_for_construction(
+                    Priority::NORMAL,
+                    context(0x30_0000, original.image().image().entry()),
+                )
+                .unwrap();
+            runtime.validate_unique_page_table_root(network).unwrap();
+            let [forward, reverse] =
+                [(launcher, FIXTURE_CONTROL), (network, FIXTURE_REPLY)].map(|(sender, object)| {
+                    let control = runtime
+                        .capabilities_mut(launcher)
+                        .unwrap()
+                        .insert(object, Rights::CONTROL)
+                        .unwrap();
+                    let signal = runtime
+                        .capabilities_mut(sender)
+                        .unwrap()
+                        .insert(object, Rights::SIGNAL)
+                        .unwrap();
+                    FixedPeerDirection::new(sender, Endpoint::new(object), signal, control)
+                });
+            let binding = runtime
+                .install_fixed_peer(launcher, forward, reverse)
+                .unwrap();
+            Self {
+                runtime,
+                binding: Some(binding),
+                retained: None,
+                launcher,
+                network,
+                original,
+            }
+        }
+
+        fn confirm(
+            &mut self,
+            activation: ActivatedSystemRelease,
+            network: TaskId,
+            endpoints: [ObjectId; 2],
+            delivery: FixedPeerDelivery,
+        ) -> Result<FixedPeerReceipt, FixedPeerError> {
+            if activation != self.original.activation
+                || self.runtime.construction_pending(network) != Ok(true)
+                || self.runtime.construction_quarantined(network) != Ok(false)
+            {
+                return Err(FixedPeerError::Unauthorized);
+            }
+            let [control, reply] = endpoints;
+            let mut reader = LauncherReceiptRoute::from_startup(
+                &self.runtime,
+                self.binding.as_mut().ok_or(FixedPeerError::Unauthorized)?,
+                self.launcher,
+                network,
+                control,
+                reply,
+                COMPLETION,
+            )?;
+            let (held, envelope) = self
+                .retained
+                .as_ref()
+                .ok_or(FixedPeerError::StaleDelivery)?;
+            if *held != delivery {
+                return Err(FixedPeerError::StaleDelivery);
+            }
+            let receipt = reader.confirm(&self.runtime, delivery, envelope)?;
+            self.retained = None;
+            Ok(receipt)
+        }
+    }
+
+    #[test]
+    fn stopped_network_endpoint_receipt_keeps_config_charge() {
+        use mrml_package_format::ActivatedSystemGeneration;
+
+        // This artificial PE uses a user-range image base so the saved
+        // context is constructed from the same verified fixture entry.
+        let mut payload = hosted_recovery_probe::tests::recovery_service_image_fixture(0xb3);
+        payload[0xb0..0xb8].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        let (bytes, pin) = hosted_recovery_probe::tests::signed_recovery_payload_fixture(
+            0xb3,
+            ArtifactKind::ServiceImage,
+            &payload,
+        );
+        with_network_charge_fixture_image(
+            &bytes,
+            &pin,
+            |owner, files, members, capacity, scratch| {
+                let selected = owner.installed_admission().release().active_release();
+                let mut fixture = with_owned_network_fixture(
+                    owner,
+                    capacity,
+                    files,
+                    members.map(|member| (member.binding, member.package)),
+                    scratch,
+                    FixtureEndpointOwner::construct,
+                )
+                .unwrap();
+                let original = fixture.original.registrations();
+                assert_eq!(fixture.original.activation, selected);
+                assert_eq!(fixture.runtime.current(), None);
+                assert_eq!(
+                    fixture.runtime.construction_pending(fixture.network),
+                    Ok(true)
+                );
+                assert_eq!(
+                    fixture
+                        .runtime
+                        .context(fixture.network)
+                        .unwrap()
+                        .instruction_pointer(),
+                    fixture.original.image().image().entry()
+                );
+
+                // Only the artificial Launcher is selected by the in-memory
+                // scheduler. The fixture injects both envelopes from the trusted
+                // owner entry, with Network remaining construction-blocked.
+                fixture.runtime.start();
+                assert_eq!(fixture.runtime.current(), Some(fixture.launcher));
+                let binding = fixture.binding.as_mut().unwrap();
+                let route = binding.route_id();
+                let forward = fixture
+                    .runtime
+                    .deliver_fixed_peer(binding, fixture.launcher, b"offline fixture request", 0)
+                    .unwrap();
+                let reverse = fixture
+                    .runtime
+                    .deliver_fixed_peer(binding, fixture.network, COMPLETION, 0)
+                    .unwrap();
+                fixture
+                    .runtime
+                    .receive_fixed_peer_retained(
+                        binding,
+                        reverse,
+                        COMPLETION.len(),
+                        &mut fixture.retained,
+                    )
+                    .unwrap();
+
+                let generation = selected.generation();
+                let other_activation = ActivatedSystemRelease::new(
+                    ActivatedSystemGeneration::new(
+                        generation.generation(),
+                        *generation.generation_digest(),
+                        *generation.interface_catalog_digest(),
+                        generation.activation_sequence() + 1,
+                        generation.source_object(),
+                        generation.source_generation(),
+                    )
+                    .unwrap(),
+                    selected.release(),
+                );
+                let network = fixture.network;
+                let stale = TaskId::from_token(network.token() + (1 << 32));
+                let exact = [FIXTURE_CONTROL, FIXTURE_REPLY];
+                for (activation, sender, endpoints) in [
+                    (other_activation, network, exact),
+                    (selected, stale, exact),
+                    (selected, network, [FIXTURE_REPLY, FIXTURE_CONTROL]),
+                ] {
+                    assert_eq!(
+                        fixture.confirm(activation, sender, endpoints, reverse),
+                        Err(FixedPeerError::Unauthorized)
+                    );
+                    assert_eq!(fixture.retained.as_ref().unwrap().0, reverse);
+                    assert!(fixture.original.charges_are_live());
+                }
+                assert_eq!(
+                    fixture.confirm(selected, network, exact, forward),
+                    Err(FixedPeerError::StaleDelivery)
+                );
+                assert_eq!(
+                    fixture
+                        .confirm(selected, network, exact, reverse)
+                        .unwrap()
+                        .delivery(),
+                    reverse
+                );
+                assert!(fixture.retained.is_none());
+                assert_eq!(
+                    fixture.confirm(selected, network, exact, reverse),
+                    Err(FixedPeerError::StaleDelivery)
+                );
+                assert_eq!(fixture.original.registrations(), original);
+                assert!(fixture.original.charges_are_live());
+                assert!(matches!(
+                    fixture
+                        .runtime
+                        .withdraw_fixed_peer(&mut fixture.binding, route),
+                    Err(FixedPeerError::Pending)
+                ));
+
+                // Trusted fixture cleanup can drain the blocked inbox by exact
+                // envelope. It does not acknowledge a delivery as a running guest.
+                let envelope = fixture
+                    .runtime
+                    .receive_ipc_envelope_bounded(network, 32, 0)
+                    .unwrap();
+                assert_eq!(envelope.endpoint(), FIXTURE_CONTROL);
+                fixture
+                    .runtime
+                    .retire_fixed_peer(
+                        fixture.binding.as_mut().unwrap(),
+                        network,
+                        forward,
+                        &envelope,
+                    )
+                    .unwrap();
+                fixture
+                    .runtime
+                    .withdraw_fixed_peer(&mut fixture.binding, route)
+                    .unwrap();
+                assert!(fixture.binding.is_none());
+                assert_eq!(fixture.runtime.construction_pending(network), Ok(true));
+                assert_eq!(fixture.runtime.current(), Some(fixture.launcher));
+                assert!(fixture.original.charges_are_live());
+                drop(fixture);
+
+                for (stage, ram, _) in original {
+                    assert!(capacity.memory.ledger.object_pool(stage).is_err());
+                    assert!(capacity.memory.ledger.object_pool(ram).is_err());
+                }
+            },
+        );
     }
 }
