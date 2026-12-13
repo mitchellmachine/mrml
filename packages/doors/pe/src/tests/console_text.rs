@@ -2,11 +2,12 @@
 
 use super::*;
 use mrml_windows_compat::x64::{CallFrame, CallOutcome, ConsoleGuestBytes, ConsoleX64};
-use mrml_windows_compat::{ConsoleFixture, GuestResultEvent, STD_OUTPUT_HANDLE};
+use mrml_windows_compat::{ConsoleFixture, ConsoleOutputCodePage, GuestResultEvent, STD_OUTPUT_HANDLE};
 
 const MODULE: &[u8] = b"kernel32.dll";
 const CONSOLE_TEXT: &[u8] = b"WriteConsoleW";
 const CONSOLE_MODE: &[u8] = b"GetConsoleMode";
+const CONSOLE_OUTPUT_CP: &[u8] = b"GetConsoleOutputCP";
 const IAT: u32 = DATA_RVA + 0x60;
 const TEXT_RVA: u32 = DATA_RVA + 0x140;
 const UTF16_TEXT: &[u8] = &[0x41, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde];
@@ -16,16 +17,18 @@ const INPUT_ADDRESS: u64 = 0x7100_0000;
 const COUNT_OFFSET: usize = 64;
 
 #[derive(Clone, Copy)]
-enum ScreenOperation {
+enum SyntheticConsoleCall {
     Text,
     Mode,
+    OutputCodePage,
 }
 
-impl ScreenOperation {
+impl SyntheticConsoleCall {
     const fn name(self) -> &'static [u8] {
         match self {
             Self::Text => CONSOLE_TEXT,
             Self::Mode => CONSOLE_MODE,
+            Self::OutputCodePage => CONSOLE_OUTPUT_CP,
         }
     }
 }
@@ -33,20 +36,20 @@ impl ScreenOperation {
 #[derive(Clone, Copy)]
 enum FixtureImport {
     Standard(ConsoleImport),
-    Screen(ScreenOperation),
+    Synthetic(SyntheticConsoleCall),
 }
 
-fn bind_screen_fixture(
+fn bind_console_fixture(
     image: &PeFileInspection<'_>,
-    operation: ScreenOperation,
+    operation: SyntheticConsoleCall,
 ) -> Result<[(u32, FixtureImport); IMPORT_COUNT], ConsolePeError> {
     let mut bindings = [None; IMPORT_COUNT];
-    inspect_named_imports::<{ CONSOLE_MODE.len() }>(image, |module, name, slot| {
+    inspect_named_imports::<{ CONSOLE_OUTPUT_CP.len() }>(image, |module, name, slot| {
         let (index, import) = match resolve_named_import(module, name) {
             Some(import @ ConsoleImport::GetStdHandle) => (0, FixtureImport::Standard(import)),
             Some(import @ ConsoleImport::ExitProcess) => (2, FixtureImport::Standard(import)),
             None if module.eq_ignore_ascii_case(MODULE) && name == operation.name() => {
-                (1, FixtureImport::Screen(operation))
+                (1, FixtureImport::Synthetic(operation))
             }
             _ => return Err(ConsolePeError::UnsupportedImport),
         };
@@ -71,8 +74,11 @@ fn dispatch_slot<'a>(
     let (_, call) = bindings.iter().find(|(rva, _)| *rva == slot).unwrap();
     match call {
         FixtureImport::Standard(import) => abi.dispatch(*import, frame, memory),
-        FixtureImport::Screen(ScreenOperation::Text) => abi.write_console_w(frame, memory),
-        FixtureImport::Screen(ScreenOperation::Mode) => abi.get_console_mode(frame, memory),
+        FixtureImport::Synthetic(SyntheticConsoleCall::Text) => abi.write_console_w(frame, memory),
+        FixtureImport::Synthetic(SyntheticConsoleCall::Mode) => abi.get_console_mode(frame, memory),
+        FixtureImport::Synthetic(SyntheticConsoleCall::OutputCodePage) => {
+            abi.get_console_output_cp(frame, memory)
+        }
     }
     .unwrap()
 }
@@ -100,7 +106,7 @@ fn fixture_selects_write_console_w_from_the_checked_iat_slot() {
         );
 
         let image = PeFileInspection::parse(&encoded, MAX_CONSOLE_PE_BYTES).unwrap();
-        let bindings = bind_screen_fixture(&image, ScreenOperation::Text).unwrap();
+        let bindings = bind_console_fixture(&image, SyntheticConsoleCall::Text).unwrap();
         assert_eq!(bindings.map(|(rva, _)| rva), slots);
         let [get, write, exit] = slots;
         let input = image.read_only_data(TEXT_RVA, UTF16_TEXT.len() as u32).unwrap();
@@ -161,7 +167,7 @@ fn fixture_import_policy_refuses_other_console_names() {
         let encoded = console_image(module, [b"ExitProcess", b"GetStdHandle", name]);
         let image = PeFileInspection::parse(&encoded, MAX_CONSOLE_PE_BYTES).unwrap();
         assert!(matches!(
-            bind_screen_fixture(&image, ScreenOperation::Text),
+            bind_console_fixture(&image, SyntheticConsoleCall::Text),
             Err(ConsolePeError::UnsupportedImport)
         ));
     }
@@ -176,7 +182,7 @@ fn fixture_queries_output_mode_only_through_its_explicit_import() {
         Some(ConsolePeError::UnsupportedImport),
     );
     let image = PeFileInspection::parse(&bytes, MAX_CONSOLE_PE_BYTES).unwrap();
-    let bindings = bind_screen_fixture(&image, ScreenOperation::Mode).unwrap();
+    let bindings = bind_console_fixture(&image, SyntheticConsoleCall::Mode).unwrap();
     assert_eq!(bindings.map(|(rva, _)| rva), [IAT + 16, IAT + 8, IAT]);
 
     const MODE_OFFSET: usize = 64;
@@ -207,7 +213,47 @@ fn fixture_queries_output_mode_only_through_its_explicit_import() {
     let setter = console_image(MODULE, [b"ExitProcess", b"SetConsoleMode", b"GetStdHandle"]);
     let image = PeFileInspection::parse(&setter, MAX_CONSOLE_PE_BYTES).unwrap();
     assert!(matches!(
-        bind_screen_fixture(&image, ScreenOperation::Mode),
+        bind_console_fixture(&image, SyntheticConsoleCall::Mode),
+        Err(ConsolePeError::UnsupportedImport)
+    ));
+}
+
+#[test]
+fn fixture_selects_the_session_output_code_page_from_its_checked_slot() {
+    let mut bytes = console_image(MODULE, [CONSOLE_OUTPUT_CP, b"ExitProcess", b"GetStdHandle"]);
+    bytes[TEXT_RAW..TEXT_RAW + 0x200].fill(0);
+    assert_eq!(
+        ConsolePePlan::from_bytes(&bytes).err(),
+        Some(ConsolePeError::UnsupportedImport),
+    );
+    let image = PeFileInspection::parse(&bytes, MAX_CONSOLE_PE_BYTES).unwrap();
+    let bindings = bind_console_fixture(&image, SyntheticConsoleCall::OutputCodePage).unwrap();
+    assert_eq!(bindings.map(|(rva, _)| rva), [IAT + 16, IAT, IAT + 8]);
+
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let mut abi = ConsoleX64::new(
+        ConsoleFixture::new(None)
+            .unwrap()
+            .with_output_code_page(ConsoleOutputCodePage::Utf8),
+    );
+    let frame = CallFrame {
+        rcx: 0,
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        rsp: STACK_BASE + 8,
+    };
+    let page = dispatch_slot(&bindings, IAT, &mut abi, frame, &mut view);
+    assert_eq!(page, CallOutcome::Returned { rax: 65001, stdout: None });
+    assert_eq!(page.event(), None);
+    assert_eq!(stack, before);
+
+    let setter = console_image(MODULE, [b"SetConsoleOutputCP", b"ExitProcess", b"GetStdHandle"]);
+    let image = PeFileInspection::parse(&setter, MAX_CONSOLE_PE_BYTES).unwrap();
+    assert!(matches!(
+        bind_console_fixture(&image, SyntheticConsoleCall::OutputCodePage),
         Err(ConsolePeError::UnsupportedImport)
     ));
 }

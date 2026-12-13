@@ -51,6 +51,7 @@ pub enum RefusalReason {
     OverlappedIo,
     NotConsoleScreenBuffer,
     ConsoleModeNotGranted,
+    ConsoleOutputCodePageNotGranted,
     InvalidModeOutput,
     ReservedConsoleParameter,
     InvalidUtf16,
@@ -365,6 +366,27 @@ impl<'a> ConsoleX64<'a> {
         let (_, output) = memory.output_dword(frame.rdx, stack, RefusalReason::InvalidModeOutput)?;
         memory.writable[output].copy_from_slice(&FIXTURE_OUTPUT_MODE.to_le_bytes());
         Ok(CallOutcome::Returned { rax: 1, stdout: None })
+    }
+
+    /// Returns the synthetic session's granted output code page in EAX.
+    /// The call has no arguments or guest-memory outputs.
+    pub fn get_console_output_cp(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.require_running()?;
+        memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        let page = self.console.output_code_page.ok_or(CallRefusal {
+            reason: RefusalReason::ConsoleOutputCodePageNotGranted,
+            rax: Some(0),
+        })?;
+        Ok(CallOutcome::Returned {
+            rax: u64::from(page as u32),
+            stdout: None,
+        })
     }
 
     fn stdout_handle(&self, token: u64) -> Result<StdoutHandle, CallRefusal> {

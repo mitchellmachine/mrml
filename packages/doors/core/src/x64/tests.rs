@@ -1,4 +1,4 @@
-use super::super::STD_OUTPUT_HANDLE;
+use super::super::{ConsoleOutputCodePage, STD_OUTPUT_HANDLE};
 use super::*;
 
 const STACK_BASE: u64 = 0x7000;
@@ -542,4 +542,80 @@ fn get_console_mode_refuses_missing_rights_and_invalid_destinations_atomically()
         assert_eq!(stack, before);
         assert!(readable.console.output().is_empty());
     }
+}
+
+#[test]
+fn output_code_page_is_session_metadata_without_a_stdout_handle() {
+    let mut abi = ConsoleX64::new(
+        ConsoleFixture::new(None)
+            .unwrap()
+            .with_output_code_page(ConsoleOutputCodePage::Utf8),
+    );
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let query = CallFrame {
+        rcx: u64::MAX,
+        rdx: u64::MAX,
+        r8: u64::MAX,
+        r9: u64::MAX,
+        ..frame()
+    };
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let result = abi.get_console_output_cp(query, &view).unwrap();
+    assert_eq!(result, CallOutcome::Returned { rax: 65001, stdout: None });
+    assert_eq!(result.event(), None);
+    assert_eq!(
+        abi.dispatch(
+            ConsoleImport::GetStdHandle,
+            CallFrame { rcx: u64::from(STD_OUTPUT_HANDLE), ..frame() },
+            &mut view,
+        ),
+        Err(CallRefusal::fixture_write_failed(FixtureError::ConsoleNotGranted)),
+    );
+    assert_eq!(
+        abi.get_console_output_cp(CallFrame { rsp: ENTRY_RSP + 1, ..query }, &view),
+        Err(CallRefusal::invalid_stack()),
+    );
+    assert_eq!(stack, before);
+    assert!(abi.console.output().is_empty());
+}
+
+#[test]
+fn output_code_page_requires_its_own_grant_and_a_running_session() {
+    let missing = Err(CallRefusal {
+        reason: RefusalReason::ConsoleOutputCodePageNotGranted,
+        rax: Some(0),
+    });
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let detached = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    assert_eq!(detached.get_console_output_cp(frame(), &view), missing);
+
+    let mut output = [0; 8];
+    let mut mode_only =
+        ConsoleX64::with_readable_screen_buffer(ConsoleFixture::new(Some(&mut output)).unwrap());
+    let token = stdout(&mut mode_only, &mut stack);
+    let view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    assert_eq!(
+        mode_only.get_console_output_cp(CallFrame { rcx: token, ..frame() }, &view),
+        missing,
+    );
+
+    let mut attached = ConsoleX64::new(
+        ConsoleFixture::new(None)
+            .unwrap()
+            .with_output_code_page(ConsoleOutputCodePage::Utf8),
+    );
+    call(&mut attached, ConsoleImport::ExitProcess, frame(), &mut stack).unwrap();
+    let view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    assert_eq!(
+        attached.get_console_output_cp(frame(), &view),
+        Err(CallRefusal {
+            reason: RefusalReason::Fixture(FixtureError::Exited),
+            rax: None,
+        }),
+    );
+    assert_eq!(stack, before);
+    assert_eq!(output, [0; 8]);
 }

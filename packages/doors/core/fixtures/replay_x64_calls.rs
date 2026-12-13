@@ -16,7 +16,9 @@ use mrml_windows_compat::command_line::MAX_COMMAND_LINE_UNITS;
 use mrml_windows_compat::x64::{
     CallFrame, CallOutcome, CallRefusal, ConsoleGuestBytes, ConsoleX64, RefusalReason,
 };
-use mrml_windows_compat::{ConsoleFixture, ConsoleImport, FixtureError, STD_OUTPUT_HANDLE};
+use mrml_windows_compat::{
+    ConsoleFixture, ConsoleImport, ConsoleOutputCodePage, FixtureError, STD_OUTPUT_HANDLE,
+};
 use mrml_windows_compat_pe::{ConsolePePlan, MAX_CONSOLE_PE_BYTES};
 use mrml_windows_compat_result::launch_plan::ApplicationLaunchPlan;
 use mrml_windows_compat_result::{ApplicationResultCollector, ConsoleBudget, ResultRefusal};
@@ -159,7 +161,9 @@ fn replay(
     let code = synthetic_exit_code(&console)?;
     let mut abi = match sample {
         WriteSample::FixtureBytes(_) => ConsoleX64::new(console),
-        WriteSample::ConsoleText => ConsoleX64::with_readable_screen_buffer(console),
+        WriteSample::ConsoleText => ConsoleX64::with_readable_screen_buffer(
+            console.with_output_code_page(ConsoleOutputCodePage::Utf8),
+        ),
     };
 
     let base = CallFrame {
@@ -175,7 +179,24 @@ fn replay(
     };
     let denied = ConsoleFixture::with_command_line(None, command_line)
         .map_err(|error| format!("ungranted fixture startup: {error:?}"))?;
-    if ConsoleX64::new(denied)
+    let mut detached = ConsoleX64::new(denied);
+    if detached.get_console_output_cp(base, &memory)
+        != Err(CallRefusal {
+            reason: RefusalReason::ConsoleOutputCodePageNotGranted,
+            rax: Some(0),
+        })
+    {
+        return Err("detached fixture returned a console output code page".into());
+    }
+    if matches!(sample, WriteSample::ConsoleText)
+        && abi
+            .get_console_output_cp(base, &memory)
+            .map_err(|error| format!("GetConsoleOutputCP: {error:?}"))?
+            != (CallOutcome::Returned { rax: 65001, stdout: None })
+    {
+        return Err("fixture output code page differs".into());
+    }
+    if detached
         .dispatch(get.operation, get_stdout, &mut memory)
         .err()
         != Some(CallRefusal {

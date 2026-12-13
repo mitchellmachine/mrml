@@ -98,6 +98,27 @@ and mode-setting are outside the model. A test-only IAT replay selects
 the query, and the default PE resolver continues to refuse the import.
 [Microsoft GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode)
 
+## Synthetic GetConsoleOutputCP
+
+Win32's `GetConsoleOutputCP(void)` returns the output code page of the
+calling process's console as a `UINT`, with zero indicating failure.
+Windows uses that page for console character conversion. The system ANSI
+code page comes from `GetACP`, and the Unicode `WriteConsoleW` path takes
+UTF-16 directly.
+
+The offline fixture can supply read-only output-code-page metadata at
+session startup. The explicit UTF-8 profile reports `CP_UTF8` (65001) in EAX.
+The query reads no argument registers, writes no guest memory, and emits
+no result event. A session without this grant returns zero. Stdout and
+screen-buffer mode use independent grants. The fixture has no host
+locale lookup, code-page setter, or last-error store. Its `WriteConsoleW`
+transport still encodes UTF-16 to UTF-8 independently of this query.
+The default PE resolver refuses the import.
+
+[Microsoft GetConsoleOutputCP](https://learn.microsoft.com/en-us/windows/console/getconsoleoutputcp) ·
+[Microsoft GetACP](https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getacp) ·
+[Microsoft console code pages](https://learn.microsoft.com/en-us/windows/console/console-code-pages)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.

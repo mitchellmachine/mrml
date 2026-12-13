@@ -65,11 +65,19 @@ pub enum FixtureStartError {
 // no host authority and are never sent across a capability boundary.
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Output-code-page metadata supplied to a synthetic console session.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub enum ConsoleOutputCodePage {
+    Utf8 = 65001,
+}
+
 /// A disposable instance using an optional caller-granted output buffer.
 /// The owner's buffer length and the fixture ceiling both limit total output.
 pub struct ConsoleFixture<'a> {
     instance_id: u64,
     command_line: Option<ConsoleCommandLine>,
+    output_code_page: Option<ConsoleOutputCodePage>,
     output: Option<&'a mut [u8]>,
     written: usize,
     exit_status: Option<u32>,
@@ -91,6 +99,13 @@ impl<'a> ConsoleFixture<'a> {
         Self::start(output, Some(command_line)).map_err(FixtureStartError::Fixture)
     }
 
+    /// Supplies read-only output-code-page metadata to this fixture session.
+    /// The caller supplies any stdout buffer grant independently.
+    pub fn with_output_code_page(mut self, code_page: ConsoleOutputCodePage) -> Self {
+        self.output_code_page = Some(code_page);
+        self
+    }
+
     /// The immutable synthetic startup input, if it was supplied.
     pub fn command_line(&self) -> Option<&ConsoleCommandLine> {
         self.command_line.as_ref()
@@ -106,6 +121,7 @@ impl<'a> ConsoleFixture<'a> {
         Ok(Self {
             instance_id,
             command_line,
+            output_code_page: None,
             output,
             written: 0,
             exit_status: None,
