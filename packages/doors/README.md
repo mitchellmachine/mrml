@@ -39,7 +39,10 @@ token, and quotes and backslashes in later arguments. The fixture profile
 refuses an empty program token, leading separators, and unclosed quotes.
 [Microsoft C startup parsing rules](https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments?view=msvc-170)
 
-Synthetic text is supplied by the caller. The console fixture keeps its
-three named imports. Process command-line retrieval, Shell parsing and
+`ConsoleFixture::with_command_line` validates the caller's synthetic input
+before creating a fixture and retains the parsed arguments for Rust callers.
+The caller supplies any stdout grant separately. Fixtures created without
+startup input still have no command-line value. The console fixture keeps
+its three named imports. Process command-line retrieval, Shell parsing and
 guest startup integration remain outside this checkpoint.
 [GetCommandLineW](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinew) · [CommandLineToArgvW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw)

@@ -29,8 +29,31 @@ fn resolves_only_the_three_named_fixture_imports() {
 #[test]
 fn reproduces_the_synthetic_console_run() {
     let expected = b"MRML PE console fixture\r\n";
+    let text = "console.exe \"sample Ω\" \"\"";
+    let mut input = [0; 32];
+    for (slot, unit) in input.iter_mut().zip(text.encode_utf16()) {
+        *slot = unit;
+    }
     let mut buffer = [0; 64];
-    let mut fixture = ConsoleFixture::new(Some(&mut buffer)).unwrap();
+    let mut fixture = ConsoleFixture::with_command_line(
+        Some(&mut buffer),
+        &input[..=text.encode_utf16().count()],
+    )
+    .unwrap();
+    input.fill(0);
+    {
+        let mut args = fixture.command_line().unwrap().args();
+        for expected in ["console.exe", "sample Ω", ""] {
+            assert!(
+                args.next()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .eq(expected.encode_utf16())
+            );
+        }
+        assert_eq!(args.next(), None);
+    }
     let stdout = fixture.get_std_handle(STD_OUTPUT_HANDLE).unwrap();
     assert_eq!(fixture.get_std_handle(STD_OUTPUT_HANDLE), Ok(stdout));
     assert_eq!(fixture.exit_status(), None);
@@ -49,9 +72,32 @@ fn reproduces_the_synthetic_console_run() {
 }
 
 #[test]
+fn invalid_startup_input_preserves_output_and_valid_input_grants_no_console() {
+    let mut output = [b'!'; 4];
+    assert_eq!(
+        ConsoleFixture::with_command_line(Some(&mut output), &[0x61, 0, 0x62, 0]).err(),
+        Some(FixtureStartError::CommandLine(
+            CommandLineError::EmbeddedNul
+        ))
+    );
+    assert_eq!(output, [b'!'; 4]);
+
+    let fixture = ConsoleFixture::with_command_line(None, &[0x61, 0]).unwrap();
+    assert_eq!(
+        fixture.command_line().unwrap().args().next(),
+        Some(&[0x61][..])
+    );
+    assert_eq!(
+        fixture.get_std_handle(STD_OUTPUT_HANDLE),
+        Err(FixtureError::ConsoleNotGranted)
+    );
+}
+
+#[test]
 fn refuses_ungranted_console_and_unsupported_selectors() {
     let mut buffer = [0; 1];
     let owner = ConsoleFixture::new(Some(&mut buffer)).unwrap();
+    assert!(owner.command_line().is_none());
     for selector in [(-10_i32) as u32, (-12_i32) as u32, 0] {
         assert_eq!(
             owner.get_std_handle(selector),

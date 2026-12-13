@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use command_line::{CommandLineError, ConsoleCommandLine};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod command_line;
@@ -52,6 +53,13 @@ pub enum FixtureError {
     Exited,
 }
 
+/// Errors at the synthetic startup boundary, before any console operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixtureStartError {
+    CommandLine(CommandLineError),
+    Fixture(FixtureError),
+}
+
 // IDs distinguish lifetimes inside this guest-local fixture model. They carry
 // no host authority and are never sent across a capability boundary.
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -60,6 +68,7 @@ static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// The owner's buffer length and the fixture ceiling both limit total output.
 pub struct ConsoleFixture<'a> {
     instance_id: u64,
+    command_line: Option<ConsoleCommandLine>,
     output: Option<&'a mut [u8]>,
     written: usize,
     exit_status: Option<u32>,
@@ -67,11 +76,35 @@ pub struct ConsoleFixture<'a> {
 
 impl<'a> ConsoleFixture<'a> {
     pub fn new(output: Option<&'a mut [u8]>) -> Result<Self, FixtureError> {
+        Self::start(output, None)
+    }
+
+    /// Validates and retains synthetic startup arguments before creating an instance.
+    /// The caller supplies any output grant separately.
+    pub fn with_command_line(
+        output: Option<&'a mut [u8]>,
+        terminated: &[u16],
+    ) -> Result<Self, FixtureStartError> {
+        let command_line =
+            ConsoleCommandLine::parse(terminated).map_err(FixtureStartError::CommandLine)?;
+        Self::start(output, Some(command_line)).map_err(FixtureStartError::Fixture)
+    }
+
+    /// The immutable synthetic startup input, if it was supplied.
+    pub fn command_line(&self) -> Option<&ConsoleCommandLine> {
+        self.command_line.as_ref()
+    }
+
+    fn start(
+        output: Option<&'a mut [u8]>,
+        command_line: Option<ConsoleCommandLine>,
+    ) -> Result<Self, FixtureError> {
         let instance_id = NEXT_INSTANCE_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| FixtureError::InstanceIdsExhausted)?;
         Ok(Self {
             instance_id,
+            command_line,
             output,
             written: 0,
             exit_status: None,
