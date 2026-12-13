@@ -15,7 +15,9 @@ use mrml_gitd::mirror_status as active_generation;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_REFS_BYTES: u64 = 1024 * 1024;
-const MAX_PACK_BYTES: u64 = 16 * 1024 * 1024;
+#[path = "mirror_intake_limits.rs"]
+mod intake_limits;
+use intake_limits::{MAX_PACK_BYTES, SHA1_STATIC_INDEX_EXPANDED_BYTES};
 
 pub fn ingest(
     root: &Path,
@@ -198,7 +200,7 @@ fn publish(
     {
         // Stock Git can skip fetching the loose empty tree. Make the first
         // missing commit use the static pack fallback, which carries the tree.
-        let mut expanded = 16 * 1024 * 1024;
+        let mut expanded = SHA1_STATIC_INDEX_EXPANDED_BYTES;
         let (_, entries) = parse_pack_with_index_bounded(pack_bytes, format, &mut expanded)?;
         let checksum =
             ObjectId::from_bytes(format, &pack_bytes[pack_bytes.len() - format.hash_len()..])

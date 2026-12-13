@@ -93,6 +93,49 @@ using the existing reader and status command. An older snapshot without these
 sidecars cannot complete the offline proof check. The next verified ingest
 of a fresh generation records them without changing the Git objects.
 
+
+## Read-only intake preflight
+
+Build the developer-only `packages/services/gitd/tests/mirror_intake_preflight.rs`
+with the pinned native compiler after building `org.mrml.tool.git` with
+`mrml build org.mrml.tool.git --target linux --release` or the corresponding
+`windows` target. Pass `--edition 2024 -C panic=abort`,
+`-L dependency=GIT_RELEASE_DIR`, and
+`--extern mrml_git=GIT_RELEASE_DIR/libmrml_git.rlib` to `rustc`. Use the
+same native target and linker as the Git build. Keep the executable outside
+the Gitd release bundle.
+
+Run it with:
+
+    mirror-intake-preflight FORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT \
+      DECODER_WORK_UPPER STATIC_INDEX_EXPANDED_UPPER [SCRATCH_BYTES SCRATCH_FILE_SLOTS]
+
+Use `sha1` or `sha256` and decimal byte and object counts. Use `unknown` when
+the decoder work upper bound is unavailable. It must include delta processing.
+For SHA-1 packs carrying the empty tree, supply a separate static-index charge
+upper bound that includes inflated delta programs and reconstructed objects.
+Use `unused` when the second parser is known to be unnecessary, including
+SHA-256. Use `unknown` if the SHA-1 requirement or its bound is unresolved.
+
+The command takes declarations as arguments and prints one
+`mirror-intake-preflight-v1` record before any repository or storage operation.
+It reports required logical scratch bytes and object-file slots, decoder work
+floor and upper bound, and the static-index charge alongside their limits.
+Optional capacity numbers compare declared scratch space with those needs.
+Exit 0 means within the logical limits. Exit 2 reports the first exceeded
+budget, exit 3 means an applicable bound is unknown, and exit 64 means the
+declarations could not be evaluated. Every record reports `backing=unverified`.
+The command consumes no pack, configuration, repository path, or credentials.
+
+Logical scratch covers one kind byte per object plus its decoded payload. The
+publisher must separately account for filesystem rounding, inode and directory
+metadata, the staged pack and index, installed objects, retained generations,
+and recovery headroom. Storage admission still requires an authenticated owner
+receipt for enforceable bytes and inodes against the retained export directory
+identity, including its allocation unit and expiry. The publisher must bind
+that capacity to the planned generation and recheck selection and expiry before
+staging. No storage receipt is produced or consumed by this command.
+
 ## Optional SHA-256 commit-signature policy
 
 ### Staged onboarding
