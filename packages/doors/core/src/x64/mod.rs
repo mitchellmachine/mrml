@@ -136,6 +136,22 @@ impl<'a> ConsoleGuestBytes<'a> {
         })
     }
 
+    /// Describes the return slot and four home slots for initial fixture entry.
+    /// The upper bound is aligned down to a 16-byte caller stack boundary.
+    /// The returned guest range covers only the ABI prefix. The caller owns
+    /// runtime stack capacity, return-slot contents and transfer of control.
+    pub fn entry_stack_prefix(&self) -> Option<Range<u64>> {
+        let end = self.writable_span.end & !15;
+        let rsp = end.checked_sub(STACK_PREFIX as u64)?;
+        let span = self.call_stack(rsp, STACK_PREFIX)?;
+        Some(span.start..span.end)
+    }
+
+    fn call_stack(&self, rsp: u64, len: usize) -> Option<GuestSpan> {
+        GuestSpan::new(rsp, len)
+            .filter(|span| span.start % 16 == 8 && self.writable_span.offsets(*span).is_some())
+    }
+
     fn read(&self, requested: GuestSpan) -> Option<&[u8]> {
         if let Some(offsets) = self.writable_span.offsets(requested) {
             return self.writable.get(offsets);
@@ -180,8 +196,8 @@ impl<'a> ConsoleX64<'a> {
         } else {
             STACK_PREFIX
         };
-        let stack = GuestSpan::new(frame.rsp, stack_len)
-            .filter(|span| span.start % 16 == 8 && memory.writable_span.offsets(*span).is_some())
+        let stack = memory
+            .call_stack(frame.rsp, stack_len)
             .ok_or_else(CallRefusal::invalid_stack)?;
         match operation {
             ConsoleImport::GetStdHandle => self.get_std_handle(frame.rcx as u32),

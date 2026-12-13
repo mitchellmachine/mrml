@@ -316,3 +316,44 @@ fn exit_is_terminal_and_uses_all_bits_of_ecx_without_a_return_value() {
         assert_eq!(stack, before);
     }
 }
+
+
+#[test]
+fn describes_an_aligned_entry_prefix_without_writing_to_the_stack() {
+    let mut stack = [0xa5; 127];
+    let original = stack;
+    let mut memory = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let prefix = memory.entry_stack_prefix().unwrap();
+    assert_eq!(prefix, 0x7048..0x7070);
+
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let result = abi.dispatch(
+        ConsoleImport::GetStdHandle,
+        CallFrame {
+            rcx: u64::from(STD_OUTPUT_HANDLE),
+            rsp: prefix.start,
+            ..frame()
+        },
+        &mut memory,
+    );
+    assert_eq!(
+        result,
+        Err(CallRefusal {
+            reason: RefusalReason::Fixture(FixtureError::ConsoleNotGranted),
+            rax: Some(0),
+        })
+    );
+    assert_eq!(stack, original);
+}
+
+#[test]
+fn checks_entry_prefix_against_the_writable_window_after_alignment() {
+    let mut exact = [0; STACK_PREFIX];
+    let mut short = [0; STACK_PREFIX - 1];
+    let base = STACK_BASE + 8;
+    let memory = ConsoleGuestBytes::new(base, &mut exact, None).unwrap();
+    assert_eq!(memory.entry_stack_prefix(), Some(base..0x7030));
+
+    let memory = ConsoleGuestBytes::new(base, &mut short, Some((DATA_BASE, DATA))).unwrap();
+    assert_eq!(memory.entry_stack_prefix(), None);
+}

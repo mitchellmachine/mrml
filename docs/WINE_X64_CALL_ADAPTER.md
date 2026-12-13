@@ -61,6 +61,18 @@ The replay uses the exact first-party PE as data, checks the original
 25 console bytes and count at RSP + `0x3c`, and validates exit
 `0x00000025` and the full-width control `0x01020325`.
 
+## Initial fixture stack
+
+The first-party no-CRT entry uses the Windows x64 calling convention.
+On a disposable writable window, the inspector rounds the upper bound
+down to a 16-byte caller boundary and checks a 40-byte prefix ending there.
+Its start is the proposed entry RSP. It covers the return slot followed by
+four home slots and shares the same bounds and alignment check as import
+dispatch. The result describes only those slots. A future guest owner must
+provide adequate stack capacity for the entry body and its nested calls,
+establish the return-slot policy, and transfer control separately.
+[Microsoft x64 stack usage](https://learn.microsoft.com/en-us/cpp/build/stack-usage?view=msvc-170)
+
 ## Runtime prerequisites
 
 The shared guest needs first-party ABI landing stubs, application-only
