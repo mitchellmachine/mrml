@@ -339,6 +339,48 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_current_slot_never_selects_valid_prior_generation() {
+        let old = state(13);
+        let current = state(14);
+        let mut journal = AuthenticatedRecoveryJournal::new(Backend::new(old));
+        journal.compare_and_store(&old, &current).unwrap();
+        let mut backend = journal.into_backend();
+        assert_eq!(backend.counter, 1);
+        assert_eq!(
+            decode_slot::<BackendError>(0, &backend.slots[0]).unwrap().1,
+            old
+        );
+
+        backend.slots[1][JOURNAL_DIGEST_OFFSET] ^= 1;
+        let prior = backend.slots[0];
+        let damaged_current = backend.slots[1];
+        let mut journal = AuthenticatedRecoveryJournal::new(backend);
+        let mut output = state(99);
+        assert_eq!(
+            journal.load_authenticated(&mut output),
+            Err(RecoveryJournalError::MalformedSlot)
+        );
+        assert_eq!(output, state(99));
+        assert_eq!(
+            journal.compare_and_store(&old, &state(15)),
+            Err(RecoveryJournalError::MalformedSlot)
+        );
+        let backend = journal.into_backend();
+        assert_eq!(backend.counter, 1);
+        assert_eq!(backend.slots, [prior, damaged_current]);
+
+        // An invalid older slot cannot override a complete current one.
+        let mut backend = Backend::new(old);
+        let mut journal = AuthenticatedRecoveryJournal::new(backend);
+        journal.compare_and_store(&old, &current).unwrap();
+        backend = journal.into_backend();
+        backend.slots[0][JOURNAL_DIGEST_OFFSET] ^= 1;
+        let journal = AuthenticatedRecoveryJournal::new(backend);
+        journal.load_authenticated(&mut output).unwrap();
+        assert_eq!(output, current);
+    }
+
+    #[test]
     fn rejects_stale_corrupt_and_conflicting_slots() {
         let old = state(8);
         let mut backend = Backend::new(old);
