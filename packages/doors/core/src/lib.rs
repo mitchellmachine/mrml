@@ -7,11 +7,11 @@ use command_line::{CommandLineError, ConsoleCommandLine};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod command_line;
+pub mod console_bytes;
 pub mod x64;
 
+pub use console_bytes::MAX_CONSOLE_BYTES;
 pub const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
-pub const MAX_CONSOLE_BYTES: usize = 4096;
-
 /// Value-only events staged for the Doors application result collector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuestResultEvent<'a> {
@@ -136,13 +136,8 @@ impl<'a> ConsoleFixture<'a> {
             .output
             .as_deref_mut()
             .ok_or(FixtureError::ConsoleNotGranted)?;
-        let end = self
-            .written
-            .checked_add(bytes.len())
-            .filter(|end| *end <= output.len().min(MAX_CONSOLE_BYTES))
+        self.written = console_bytes::append(output, self.written, MAX_CONSOLE_BYTES, bytes)
             .ok_or(FixtureError::OutputLimit)?;
-        output[self.written..end].copy_from_slice(bytes);
-        self.written = end;
         Ok(bytes.len())
     }
 

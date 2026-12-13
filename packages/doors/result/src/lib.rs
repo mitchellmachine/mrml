@@ -8,7 +8,7 @@ use mrml_kernel::{
     RoutedIsolationApplication,
 };
 pub use mrml_windows_compat::GuestResultEvent;
-use mrml_windows_compat::MAX_CONSOLE_BYTES;
+use mrml_windows_compat::console_bytes::{self, MAX_CONSOLE_BYTES};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConsoleBudget(usize);
@@ -117,14 +117,11 @@ impl ApplicationResultCollector {
         match event {
             GuestResultEvent::Stdout([]) => return self.reject(ResultRefusal::EmptyOutput),
             GuestResultEvent::Stdout(bytes) => {
-                let Some(end) = self
-                    .stdout_len
-                    .checked_add(bytes.len())
-                    .filter(|end| *end <= self.budget.0)
+                let Some(end) =
+                    console_bytes::append(&mut self.stdout, self.stdout_len, self.budget.0, bytes)
                 else {
                     return self.reject(ResultRefusal::OutputLimit);
                 };
-                self.stdout[self.stdout_len..end].copy_from_slice(bytes);
                 self.stdout_len = end;
                 // Every preceding record consumed at least one byte of the
                 // bounded console grant. A terminal record ends sequencing.
