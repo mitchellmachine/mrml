@@ -87,9 +87,12 @@ Add `--branch` for branch and supported upstream headers and `-z` for
 NUL-terminated records. The existing repository, index, path, and
 configuration checks apply. For exact staged renames, explicitly use
 `status --porcelain=v2 -z --find-renames=100%`. This profile pairs identical
-blobs within the existing bounds. Ambiguous pairs, remaining mixed staged
-adds and deletes, similarity options, unmerged indexes, and submodules are
-refused before output.
+blobs within the existing bounds. Use `status --porcelain=v2 -z --no-renames`
+to report independent staged additions and deletions. If both flags are
+supplied, the explicit exact-rename mode takes precedence in either order.
+Default and exact-rename status still refuse remaining mixed staged additions
+and deletions. Ambiguous exact pairs, repository rename settings, similarity
+options, unmerged indexes, and submodules are refused before output.
 
 Run packages/tools/git/tests/windows/signing-session.ps1 -LinkedWorktree -Format sha1 and repeat with sha256. The fixture records the primary index, HEAD, pending files and an unrelated branch before staging. It also checks stale staged content, duplicate branch ownership, filename case aliases and competing locks. Coverage is limited to attached, exactly spelled loose branches, ordinary files and index v2/v3 with supported flags and cache-tree metadata. This operation does not append reflogs. Desktop Handoff, abrupt power loss and general-purpose signer enrollment need separate tests.
 

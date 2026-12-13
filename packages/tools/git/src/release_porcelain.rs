@@ -109,7 +109,13 @@ fn record(out: &mut Text, x: char, y: char, path: &str, prefix: &str, nul: bool)
 enum StatusOutput {
     ShortBranch,
     V1 { nul: bool },
-    V2 { branch: bool, nul: bool, exact_renames: bool },
+    V2 { branch: bool, nul: bool, renames: StatusRenames },
+}
+
+enum StatusRenames {
+    Conservative,
+    Exact,
+    Disabled,
 }
 
 fn append_v2(out: &mut Text, row: Text, nul: bool) -> Result<(), RepositoryError> {
@@ -306,7 +312,7 @@ impl Repository {
         branch: bool,
         nul: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul, exact_renames: false })
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul, renames: StatusRenames::Conservative })
     }
 
     pub fn release_porcelain_v2_exact_renames_at(
@@ -314,7 +320,15 @@ impl Repository {
         untracked: Option<StatusUntracked>,
         branch: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, exact_renames: true })
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Exact })
+    }
+
+    pub fn release_porcelain_v2_no_renames_at(
+        start: &str,
+        untracked: Option<StatusUntracked>,
+        branch: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Disabled })
     }
 
     pub fn short_branch_status_at(start: &str) -> Result<Text, RepositoryError> {
@@ -431,7 +445,8 @@ impl Repository {
     ) -> Result<Text, RepositoryError> {
         let short_branch = matches!(output, StatusOutput::ShortBranch);
         let v2 = matches!(output, StatusOutput::V2 { .. });
-        let exact_renames = matches!(output, StatusOutput::V2 { exact_renames: true, .. });
+        let exact_renames = matches!(output, StatusOutput::V2 { renames: StatusRenames::Exact, .. });
+        let no_renames = matches!(output, StatusOutput::V2 { renames: StatusRenames::Disabled, .. });
         let print_branch = short_branch || matches!(output, StatusOutput::V2 { branch: true, .. });
         let nul = matches!(output, StatusOutput::V1 { nul: true } | StatusOutput::V2 { nul: true, .. });
         #[cfg(windows)]
@@ -704,7 +719,7 @@ impl Repository {
                 }
             }
         }
-        if added && deleted { return Err(RepositoryError::UnsupportedLayout); }
+        if added && deleted && !no_renames { return Err(RepositoryError::UnsupportedLayout); }
         if untracked != StatusUntracked::No {
             let ignore = repo.read_tracked_worktree_file(".gitignore", 65536)?.unwrap_or_default();
             let rules = core::str::from_utf8(&ignore).map_err(|_| RepositoryError::UnsupportedLayout)?;

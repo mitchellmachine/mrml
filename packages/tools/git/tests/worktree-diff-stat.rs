@@ -1143,18 +1143,57 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     compare(&usual, format!("1 .M N... 100644 100644 100644 {id} {id} from.txt\0").as_bytes());
     fs::write(repo.join("from.txt"), b"rename contents\n").unwrap();
 
+    let refuse = |args: &[&str]| {
+        let before = snapshot();
+        let refused = invoke(native, args);
+        assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {args:?}: {refused:?}");
+        assert_eq!(snapshot(), before);
+    };
+
     git(&["mv", "from.txt", "to space.txt"]);
-    compare(&exact, format!("2 R. N... 100644 100644 100644 {id} {id} R100 to space.txt\0from.txt\0").as_bytes());
+    let renamed = format!("2 R. N... 100644 100644 100644 {id} {id} R100 to space.txt\0from.txt\0");
+    compare(&exact, renamed.as_bytes());
+    let no_renames = ["status", "--porcelain=v2", "-z", "-uno", "--no-renames"];
+    let zero = "0".repeat(id.len());
+    let deleted = format!("1 D. N... 100644 000000 000000 {id} {zero} from.txt\0");
+    let added = |status| format!("1 A{status} N... 000000 100644 100644 {zero} {id} to space.txt\0");
+    let separate = format!("{deleted}{}", added('.'));
+    compare(&no_renames, separate.as_bytes());
+    for flags in [["--no-renames", "--find-renames=100%"], ["--find-renames=100%", "--no-renames"]] {
+        let [first, second] = flags;
+        compare(&["status", "--porcelain=v2", "-z", "-uno", first, second], renamed.as_bytes());
+    }
+    refuse(&usual);
+
     fs::write(repo.join("to space.txt"), b"edited after staging\n").unwrap();
     compare(&exact, format!("2 RM N... 100644 100644 100644 {id} {id} R100 to space.txt\0from.txt\0").as_bytes());
+    let edited = format!("{deleted}{}", added('M'));
+    compare(&no_renames, edited.as_bytes());
 
     fs::write(repo.join("other.txt"), b"rename contents\n").unwrap();
     git(&["add", "--", "other.txt"]);
-    let before = snapshot();
-    let refused = invoke(native, &exact);
-    assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {refused:?}");
-    assert_eq!(snapshot(), before);
-    println!("{format}: default status, exact R100/RM record order, and ambiguous-pair refusal passed");
+    refuse(&exact);
+    let other = format!("1 A. N... 000000 100644 100644 {zero} {id} other.txt\0");
+    compare(&no_renames, format!("{deleted}{other}{}", added('M')).as_bytes());
+
+    fs::write(repo.join("other.txt"), b"independent addition\n").unwrap();
+    git(&["add", "--", "other.txt"]);
+    let other_id = String::from_utf8(git(&["rev-parse", ":other.txt"])).unwrap();
+    let other = format!("1 A. N... 000000 100644 100644 {zero} {} other.txt\0", other_id.trim_end());
+    compare(&no_renames, format!("{deleted}{other}{}", added('M')).as_bytes());
+
+    for args in [
+        &["status", "--porcelain=v1", "-z", "--no-renames"][..],
+        &["status", "--porcelain=v2", "--no-renames"][..],
+        &["status", "--porcelain=v2", "-z", "--no-renames", "--find-renames=50%"][..],
+    ] {
+        refuse(args);
+    }
+    git(&["config", "--local", "status.showUntrackedFiles", "no"]);
+    compare(&["status", "--porcelain=v2", "-z", "--no-renames"], format!("{deleted}{other}{}", added('M')).as_bytes());
+    git(&["config", "--local", "status.renames", "false"]);
+    refuse(&no_renames);
+    println!("{format}: 10 status byte comparisons and 6 empty-output refusals passed with unchanged metadata");
 }
 
 fn main() {
