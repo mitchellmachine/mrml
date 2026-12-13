@@ -63,6 +63,8 @@ pub struct HttpsRefAdvertisement {
     pub refs: Vector<crate::RemoteRef>,
     pub default_branch: Option<Text>,
     pub unborn: bool,
+    #[cfg(test)]
+    pub(crate) born_head: Option<(crate::FullRefName, crate::ObjectId)>,
 }
 
 impl HttpsRemote {
@@ -1028,7 +1030,7 @@ fn validate_service_response(
     Ok(())
 }
 
-fn parse_ls_refs(
+pub(super) fn parse_ls_refs(
     format: crate::ObjectFormat,
     body: &[u8],
     dual: bool,
@@ -1047,6 +1049,8 @@ fn parse_ls_refs(
     let mut refs = Vector::new();
     let mut default_branch = None;
     let mut unborn = false;
+    #[cfg(test)]
+    let mut born_head = None;
     let mut previous: Option<Text> = None;
     for packet in &packets[..packets.len() - 1] {
         if refs.len() >= MAX_LS_REFS {
@@ -1069,11 +1073,15 @@ fn parse_ls_refs(
             let target = symref
                 .strip_prefix("symref-target:")
                 .ok_or(HttpsRemoteError::Protocol)?;
-            crate::FullRefName::parse(target).map_err(|_| HttpsRemoteError::Protocol)?;
+            let _target_name = crate::FullRefName::parse(target).map_err(|_| HttpsRemoteError::Protocol)?;
             if id == "unborn" {
                 unborn = true;
             } else {
-                crate::ObjectId::parse_for(format, id).ok_or(HttpsRemoteError::Protocol)?;
+                let _head_id = crate::ObjectId::parse_for(format, id).ok_or(HttpsRemoteError::Protocol)?;
+                #[cfg(test)]
+                {
+                    born_head = Some((_target_name, _head_id));
+                }
             }
             default_branch = Some(target.into());
             continue;
@@ -1116,6 +1124,8 @@ fn parse_ls_refs(
         refs,
         default_branch,
         unborn,
+        #[cfg(test)]
+        born_head,
     })
 }
 

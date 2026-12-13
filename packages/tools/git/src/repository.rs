@@ -31,6 +31,10 @@ mod dual_commit;
 pub(crate) use dual_commit::NOTES;
 pub use dual_commit::{DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, dual_commit_binding};
 
+#[cfg(test)]
+#[path = "initial_fetch_metadata.rs"]
+mod initial_fetch_metadata;
+
 use core::{cell::RefCell, fmt};
 #[cfg(target_os = "linux")]
 use mrml_runtime::{DirectoryCapability, Shared};
@@ -624,12 +628,7 @@ impl Repository {
         create_dir_all(&join_path(&git_dir, "refs/heads"))?;
         create_dir_all(&join_path(&git_dir, "refs/tags"))?;
         write_file(&join_path(&git_dir, "HEAD"), b"ref: refs/heads/main\n")?;
-        let config = match object_format {
-            ObjectFormat::Sha1 => "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
-            ObjectFormat::Sha256 => {
-                "[extensions]\n\tobjectformat = sha256\n[core]\n\trepositoryformatversion = 1\n\tbare = false\n"
-            }
-        };
+        let config = initial_repository_config(object_format);
         write_file(&join_path(&git_dir, "config"), config.as_bytes())?;
         write_file(
             &join_path(&git_dir, "description"),
@@ -1536,8 +1535,8 @@ impl Repository {
             frontier.work.graph_payload_bytes = frontier.work.graph_payload_bytes
                 .checked_add(contents.len() as u64).ok_or(RepositoryError::FileTooLarge)?;
             frontier.mark_loaded(slot, kind)?;
-            self.visit_object_links(
-                &Object { kind, contents }, true, MAX_WORKTREE_ENTRIES,
+            Self::visit_object_links(
+                self.object_format, kind, &contents, true, MAX_WORKTREE_ENTRIES,
                 |id, kind| frontier.queue(id, kind),
             )?;
         }
@@ -1838,44 +1837,72 @@ impl Repository {
 
     fn validate_object_links<F>(
         &self,
-        mut pending: Vector<(ObjectId, Option<ObjectKind>)>,
+        pending: Vector<(ObjectId, Option<ObjectKind>)>,
         candidate: &mut F,
         check_tree_order: bool,
     ) -> Result<(), RepositoryError>
     where
         F: FnMut(ObjectId) -> Result<Option<Object>, RepositoryError>,
     {
+        Self::walk_object_links(
+            self.object_format,
+            pending,
+            |id| {
+                let object = candidate(id)?.map_or_else(|| self.read_object(id), Ok)?;
+                Ok((object.kind, object.contents))
+            },
+            check_tree_order,
+            MAX_WORKTREE_ENTRIES,
+        )
+        .map(|_| ())
+    }
+
+    fn walk_object_links<T: AsRef<[u8]>>(
+        format: ObjectFormat,
+        mut pending: Vector<(ObjectId, Option<ObjectKind>)>,
+        mut load: impl FnMut(ObjectId) -> Result<(ObjectKind, T), RepositoryError>,
+        check_tree_order: bool,
+        max_entries: usize,
+    ) -> Result<usize, RepositoryError> {
         let mut seen = Vector::new();
         while let Some((id, expected_kind)) = pending.pop() {
-            let object = candidate(id)?.map_or_else(|| self.read_object(id), Ok)?;
-            if expected_kind.is_some_and(|kind| object.kind != kind) {
+            let (kind, contents) = load(id)?;
+            if expected_kind.is_some_and(|expected| kind != expected) {
                 return Err(RepositoryError::InvalidReference);
             }
             if seen.contains(&id) {
                 continue;
             }
-            if seen.len() >= MAX_WORKTREE_ENTRIES || pending.len() > MAX_WORKTREE_ENTRIES {
+            if seen.len() >= max_entries || pending.len() > max_entries {
                 return Err(RepositoryError::TooManyFiles);
             }
-            self.visit_object_links(&object, check_tree_order, MAX_WORKTREE_ENTRIES - seen.len(), |id, kind| {
-                pending.push((id, kind));
-                Ok(())
-            })?;
+            Self::visit_object_links(
+                format,
+                kind,
+                contents.as_ref(),
+                check_tree_order,
+                max_entries - seen.len(),
+                |id, kind| {
+                    pending.push((id, kind));
+                    Ok(())
+                },
+            )?;
             seen.push(id);
         }
-        Ok(())
+        Ok(seen.len())
     }
 
     fn visit_object_links(
-        &self,
-        object: &Object,
+        format: ObjectFormat,
+        kind: ObjectKind,
+        contents: &[u8],
         check_tree_order: bool,
         max_children: usize,
         mut link: impl FnMut(ObjectId, Option<ObjectKind>) -> Result<(), RepositoryError>,
     ) -> Result<(), RepositoryError> {
-        match object.kind {
+        match kind {
             ObjectKind::Commit => {
-                let commit = Commit::parse_with_format(&object.contents, self.object_format)?;
+                let commit = Commit::parse_with_format(contents, format)?;
                 if commit.parents.len() > max_children {
                     return Err(RepositoryError::TooManyFiles);
                 }
@@ -1885,7 +1912,7 @@ impl Repository {
                 }
             }
             ObjectKind::Tree => {
-                let mut entries = parse_tree_with_format(&object.contents, self.object_format)?;
+                let mut entries = parse_tree_with_format(contents, format)?;
                 if entries.len() > max_children {
                     return Err(RepositoryError::TooManyFiles);
                 }
@@ -1904,10 +1931,10 @@ impl Repository {
             }
             ObjectKind::Tag => {
                 let invalid = RepositoryError::InvalidReference;
-                let text = core::str::from_utf8(&object.contents).map_err(|_| invalid)?;
+                let text = core::str::from_utf8(contents).map_err(|_| invalid)?;
                 let mut lines = text.lines();
                 let target = lines.next().and_then(|line| line.strip_prefix("object "))
-                    .and_then(|hex| ObjectId::parse_for(self.object_format, hex)).ok_or(invalid)?;
+                    .and_then(|hex| ObjectId::parse_for(format, hex)).ok_or(invalid)?;
                 let kind = match lines.next().and_then(|line| line.strip_prefix("type ")) {
                     Some("commit") => ObjectKind::Commit,
                     Some("tree") => ObjectKind::Tree,
@@ -5834,6 +5861,15 @@ fn validate_local_inspection_ref(reference: &str) -> Result<(), RepositoryError>
         return Err(RepositoryError::InvalidReference);
     }
     validate_reference(reference)
+}
+
+fn initial_repository_config(object_format: ObjectFormat) -> &'static str {
+    match object_format {
+        ObjectFormat::Sha1 => "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        ObjectFormat::Sha256 => {
+            "[extensions]\n\tobjectformat = sha256\n[core]\n\trepositoryformatversion = 1\n\tbare = false\n"
+        }
+    }
 }
 
 fn validate_reference(reference: &str) -> Result<(), RepositoryError> {
