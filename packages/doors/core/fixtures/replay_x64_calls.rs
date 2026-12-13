@@ -23,10 +23,12 @@ use mrml_windows_compat_result::{ApplicationResultCollector, ConsoleBudget};
 const ORIGINAL_DIGEST: &str = "15740ff6bed8744973b4e1d8004f12a83bbcf3e16dce71ab8f5ba93055e6591827d4cec2d49e610e554c0ee4dde48fa5affd58df3b075110c1c807615992d281";
 const FIXTURE_STDOUT: &[u8] = b"MRML PE console fixture\r\n";
 const IMAGE_DATA_RVA: u32 = 0x2000;
-const IMAGE_DATA_ADDRESS: u64 = 0x0001_4000_2000;
+const IMAGE_BASE: u64 = 0x0001_4000_0000;
+const IMAGE_ENTRY: u64 = IMAGE_BASE + 0x1000;
+const IMAGE_DATA_ADDRESS: u64 = IMAGE_BASE + IMAGE_DATA_RVA as u64;
 const STACK_BASE: u64 = 0x7000_0000;
+const INITIAL_RSP: u64 = STACK_BASE + 88;
 const CALLEE_OFFSET: usize = 8;
-const FIFTH_OFFSET: usize = CALLEE_OFFSET + 0x28;
 const COUNT_OFFSET: usize = CALLEE_OFFSET + 0x3c;
 
 fn synthetic_exit_code(console: &ConsoleFixture<'_>) -> Result<u32, String> {
@@ -90,16 +92,36 @@ fn replay(
         return Err("unexpected fixture imports".into());
     }
 
+    let mut stack = [0; 128];
+    let mut memory =
+        ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((IMAGE_DATA_ADDRESS, payload)))
+            .ok_or("invalid fixture windows")?;
+    let initial = memory
+        .initial_entry_stack()
+        .ok_or("invalid initial stack bytes")?;
+    let launch = plan
+        .describe_launch(IMAGE_BASE, IMAGE_ENTRY, INITIAL_RSP, &initial)
+        .map_err(|error| format!("fixture launch description: {error:?}"))?;
+    if launch.image != (IMAGE_BASE..IMAGE_BASE + 0xb000)
+        || launch.stack != (STACK_BASE..STACK_BASE + 128)
+        || launch.entry_stack != (INITIAL_RSP..STACK_BASE + 128)
+        || initial.bytes() != [0; 40]
+    {
+        return Err("unexpected initial layout for the original fixture".into());
+    }
+    println!(
+        "entry={:#x} initial_rsp={:#x} initial_prefix_bytes={}",
+        launch.entry,
+        launch.entry_stack.start,
+        initial.bytes().len(),
+    );
+
     let mut console_bytes = [0; FIXTURE_STDOUT.len()];
     let console = ConsoleFixture::with_command_line(Some(&mut console_bytes), command_line)
         .map_err(|error| format!("fixture startup: {error:?}"))?;
     let code = synthetic_exit_code(&console)?;
     let mut abi = ConsoleX64::new(console);
-    let mut stack = [0xa5; 128];
-    stack[FIFTH_OFFSET..FIFTH_OFFSET + 8].fill(0);
-    let mut memory =
-        ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((IMAGE_DATA_ADDRESS, payload)))
-            .ok_or("invalid fixture windows")?;
+
     let base = CallFrame {
         rcx: 0,
         rdx: 0,

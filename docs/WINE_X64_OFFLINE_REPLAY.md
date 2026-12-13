@@ -15,6 +15,19 @@ the preserved original PE from the [Windows fixture recipe](WINE_CONSOLE_CHECKPO
 The checker validates the PE digest and reads the payload through the
 checked layout. It uses a copied callee stack and synthetic retirement.
 
+The launch description checks the original fixture's file-backed RX entry
+byte and the declared intent of its page at the proposed image base. The
+fixture uses a 64 KiB aligned image base and proposed guest addresses
+below `0x8000_0000_0000`. The entry must equal the image base plus the
+checked entry RVA. The stack window must be disjoint from the whole image
+extent. The proposed RSP must start the existing aligned 40-byte prefix,
+whose return and home slots contain zero placeholders in this replay.
+These bounded bytes carry no Windows command-line text or exit status.
+
+The original PE replay reports entry `0x140001000`, initial RSP
+`0x70000058`, and a 40-byte initial prefix. The later import calls use the
+existing synthetic callee frames. The fixture remains data throughout.
+
 The replay supplies two fixed, bounded UTF-16 command lines. Their quoted
 arguments select the ordinary exit code `0x00000025` or the wide exit code
 `0x01020325` inside the harness. Both include a synthetic `--stdout` request.
@@ -28,5 +41,11 @@ rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ART
 REPLAY console.exe
 ~~~
 
-The synthetic check exercises the documented ABI subset. Runtime
-publication requires authentic guest and matching projection retirement.
+The synthetic check exercises the documented ABI subset. Runtime admission
+would need a real guest from the generic `ApplicationMicrovmFactory` for
+the exact `IsolationApplicationSpec` and its `ApplicationMicrovmEndpoint`.
+The backend resource owner must associate the installed mappings and
+prepared stack with the matching `ActiveMicrovmProjectionPlan` before
+transferring control. Publication also requires authenticated ingress and
+owner-confirmed retirement of that same projection.
+[Owner and handoff details](../packages/doors/LIFECYCLE.md)

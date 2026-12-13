@@ -369,3 +369,88 @@ fn keeps_relocation_writes_out_of_the_address_table() {
         Some(ConsolePeError::ImportShape),
     );
 }
+
+
+#[test]
+fn describes_exact_entry_and_disjoint_initial_stack() {
+    use mrml_windows_compat::x64::ConsoleGuestBytes;
+
+    let bytes = console_image(b"kernel32.dll", SUPPORTED);
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    let image_base = 0x1_4000_0000;
+    let image_end = image_base + 0x3000;
+    let mut scratch = [0; 128];
+    let view = ConsoleGuestBytes::new(image_end, &mut scratch, None).unwrap();
+    let stack = view.initial_entry_stack().unwrap();
+    assert_eq!(
+        plan.describe_launch(image_base, image_base + 0x1000, image_end + 88, &stack),
+        Ok(ConsoleLaunchImage {
+            image: image_base..image_end,
+            entry: image_base + 0x1000,
+            stack: image_end..image_end + 128,
+            entry_stack: image_end + 88..image_end + 128,
+        })
+    );
+}
+
+#[test]
+fn refuses_inexact_entry_and_stack_addresses() {
+    use mrml_windows_compat::x64::ConsoleGuestBytes;
+
+    let bytes = console_image(b"kernel32.dll", SUPPORTED);
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    let image = 0x1_4000_0000;
+    let stack_base = 0x7000_0000;
+    let mut scratch = [0; 128];
+    let view = ConsoleGuestBytes::new(stack_base, &mut scratch, None).unwrap();
+    let stack = view.initial_entry_stack().unwrap();
+    for (base, entry, rsp, error) in [
+        (
+            image + 0x1000,
+            image + 0x2000,
+            stack_base + 88,
+            ConsoleLaunchError::ImageRange,
+        ),
+        (
+            1 << 47,
+            (1 << 47) + 0x1000,
+            stack_base + 88,
+            ConsoleLaunchError::ImageRange,
+        ),
+        (
+            u64::MAX & !0xffff,
+            0,
+            stack_base + 88,
+            ConsoleLaunchError::ImageRange,
+        ),
+        (
+            image,
+            image + 0x1001,
+            stack_base + 88,
+            ConsoleLaunchError::EntryAddress,
+        ),
+        (
+            image,
+            image + 0x1000,
+            stack_base + 80,
+            ConsoleLaunchError::StackAddress,
+        ),
+    ] {
+        assert_eq!(plan.describe_launch(base, entry, rsp, &stack), Err(error));
+    }
+
+    let view = ConsoleGuestBytes::new(image + 0x2000, &mut scratch, None).unwrap();
+    let stack = view.initial_entry_stack().unwrap();
+    assert_eq!(
+        plan.describe_launch(image, image + 0x1000, image + 0x2000 + 88, &stack),
+        Err(ConsoleLaunchError::StackOverlapsImage)
+    );
+
+    let base_above_limit = 1 << 47;
+    let view = ConsoleGuestBytes::new(base_above_limit, &mut scratch, None).unwrap();
+    let stack = view.initial_entry_stack().unwrap();
+    assert_eq!(
+        plan.describe_launch(image, image + 0x1000, base_above_limit + 88, &stack),
+        Err(ConsoleLaunchError::StackAddress)
+    );
+}
