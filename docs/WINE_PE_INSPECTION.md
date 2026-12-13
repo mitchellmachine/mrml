@@ -25,6 +25,25 @@ and load-configuration directories are checked as file-backed metadata.
 Their runtime behavior remains unsupported. [PE/COFF import and image
 layout specifications](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
 
+## Checked page references
+
+`ConsolePePlan::page_references` describes the page containing the checked
+file-backed entry byte and the pages containing each exact eight-byte IAT
+slot. Each slot retains its symbolic operation. The reference includes the
+full file-backed IAT extent, including its terminator. It uses checked
+4 KiB page boundaries within the bounded `SizeOfImage` and keeps RX and R
+section intent explicit for the cited bytes. The table can span pages, so
+slots are checked individually.
+
+The inspection view exposes entry and image size, directory records and
+read-only file bytes. The remaining offline layout needs inspection-only
+access to checked header coverage and to each section's RVA, logical
+virtual length, file offset and length, and permission flags. The logical
+length and file length are both needed to distinguish raw padding from
+virtual zero-fill. Whole-image holes require the complete checked set of
+header and section extents. The page references leave bytes outside their
+cited spans unclassified.
+
 ## Hosted qualification
 
 Use Oracle 6 at `725c06fe9f32c87125361fadd06faa19be82ee0a`. Run
@@ -33,7 +52,9 @@ Windows and the same command with `--target linux` on Debian 13 WSL ext4 as a
 non-root user. The focused tests cover the three-slot plan, ordinary loader
 refusal, alternate DLL and function names, the GUI subsystem, reads from
 writable sections, and base relocation records that overlap the address table.
-They use first-party synthetic images for inspection only. Run the hosted
+The page-reference cases cover split-page IAT slots and refusal of empty,
+overflowing or out-of-image page spans. They use first-party synthetic
+images for inspection only. Run the hosted
 Gigakernel suite with `mrml test org.mrml.system.kernel --target PLATFORM --release`,
 where `PLATFORM` is `windows` or `linux`.
 
@@ -49,6 +70,7 @@ output path in the workspace. Windows executable output should use `.exe`.
 ~~~text
 rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib packages/doors/pe/fixtures/inspect_console.rs -o INSPECTOR
 INSPECTOR target/doors/reference/console.exe
+INSPECTOR --page-references target/doors/reference/console.exe
 ~~~
 
 Both hosts reported an entry RVA of `0x1000`, an image size of `0xb000` and
@@ -61,6 +83,11 @@ service limits return `UnsupportedImports`.
 | GetStdHandle | `0x21d8` |
 | WriteFile | `0x21e0` |
 | ExitProcess | `0x21d0` |
+
+The second replay also reports the RX entry page at `0x1000`, the complete
+file-backed IAT span `[0x21d0, 0x21f0)`, and each slot on the R page at
+`0x2000`. These references describe immutable fixture data and section
+intent. Actual mapping and runtime evidence remain pending.
 
 The public Wine and Microsoft references and the Windows execution receipt
 remain in the [first-party console checkpoint](WINE_CONSOLE_CHECKPOINT.md).

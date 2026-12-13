@@ -6,6 +6,11 @@
 use mrml_kernel::{PeError, PeFileInspection};
 use mrml_windows_compat::{ConsoleImport, resolve_named_import};
 
+mod page_references;
+pub use page_references::{
+    ConsoleImportPage, ConsolePageSpan, ConsolePePageReferences, ConsoleSectionIntent,
+};
+
 pub const MAX_CONSOLE_PE_BYTES: u32 = 1024 * 1024;
 const WINDOWS_CONSOLE: u16 = 3;
 const DIRECTORY_COUNT: usize = 16;
@@ -40,6 +45,7 @@ pub struct ConsolePePlan<'a> {
     encoded: &'a [u8],
     entry_rva: u32,
     image_size: u32,
+    iat_rva: u32,
     bindings: [ConsoleImportBinding; IMPORT_COUNT],
 }
 
@@ -120,6 +126,7 @@ impl<'a> ConsolePePlan<'a> {
             encoded,
             entry_rva: image.entry_rva(),
             image_size: image.image_size(),
+            iat_rva: iat,
             bindings: [stdout, write, exit],
         })
     }

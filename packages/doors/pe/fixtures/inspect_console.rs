@@ -9,10 +9,18 @@ use std::io::Read;
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
-    let path = args
-        .next()
-        .filter(|_| args.next().is_none())
-        .ok_or("expected the path of the first-party console fixture")?;
+    const USAGE: &str =
+        "expected [--page-references] followed by the first-party console fixture path";
+    let first = args.next().ok_or(USAGE)?;
+    let include_pages = first == "--page-references";
+    let path = if include_pages {
+        args.next().ok_or(USAGE)?
+    } else {
+        first
+    };
+    if args.next().is_some() {
+        return Err(USAGE.into());
+    }
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|file| {
@@ -48,6 +56,32 @@ fn main() -> Result<(), String> {
             ));
         }
         println!("{name}=UnsupportedImports");
+    }
+    if include_pages {
+        let references = plan
+            .page_references()
+            .map_err(|error| format!("page reference refused: {error:?}"))?;
+        println!(
+            "entry_page_rva={:#x} backed_rva={:#x}..{:#x} intent={:?}",
+            references.entry.page_rva,
+            references.entry.file_backed_rva.start,
+            references.entry.file_backed_rva.end,
+            references.entry.section_intent,
+        );
+        println!(
+            "backed_iat_rva={:#x}..{:#x}",
+            references.file_backed_iat.start, references.file_backed_iat.end
+        );
+        for page in references.imports {
+            println!(
+                "{:?} slot_page_rva={:#x} backed_rva={:#x}..{:#x} intent={:?}",
+                page.binding.operation,
+                page.span.page_rva,
+                page.span.file_backed_rva.start,
+                page.span.file_backed_rva.end,
+                page.span.section_intent,
+            );
+        }
     }
     Ok(())
 }

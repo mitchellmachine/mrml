@@ -105,6 +105,61 @@ fn console_image(module: &[u8], names: [&[u8]; 3]) -> [u8; 0x600] {
 const SUPPORTED: [&[u8]; 3] = [b"ExitProcess", b"GetStdHandle", b"WriteFile"];
 
 #[test]
+fn associates_the_entry_and_symbolic_slots_with_checked_file_backed_pages() {
+    let bytes = console_image(b"Kernel32.DLL", SUPPORTED);
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    let pages = plan.page_references().unwrap();
+    assert_eq!(
+        pages.entry,
+        ConsolePageSpan {
+            page_rva: 0x1000,
+            file_backed_rva: 0x1000..0x1001,
+            section_intent: ConsoleSectionIntent::ReadExecute,
+        }
+    );
+    assert_eq!(pages.file_backed_iat, 0x2060..0x2080);
+    for (import, binding) in pages.imports.into_iter().zip(plan.bindings()) {
+        assert_eq!(import.binding, *binding);
+        assert_eq!(
+            import.span,
+            ConsolePageSpan {
+                page_rva: DATA_RVA,
+                file_backed_rva: binding.iat_rva..binding.iat_rva + 8,
+                section_intent: ConsoleSectionIntent::ReadOnly,
+            }
+        );
+    }
+}
+
+#[test]
+fn associates_slots_on_both_pages_of_a_file_backed_address_table() {
+    let original = console_image(b"kernel32.dll", SUPPORTED);
+    let mut bytes = [0; 0x1600];
+    bytes[..original.len()].copy_from_slice(&original);
+    write_u32(&mut bytes, OPTIONAL + 56, 0x4000);
+    write_u32(&mut bytes, SECTIONS + 40 + 8, 0x1200);
+    write_u32(&mut bytes, SECTIONS + 40 + 16, 0x1200);
+    write_u32(&mut bytes, DATA_RAW + 16, 0x2ff0);
+    write_u32(&mut bytes, OPTIONAL + 208, 0x2ff0);
+    bytes[0x13f0..0x1410].copy_from_slice(&original[DATA_RAW + 0x60..DATA_RAW + 0x80]);
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    let pages = plan.page_references().unwrap();
+    assert_eq!(pages.file_backed_iat, 0x2ff0..0x3010);
+    assert_eq!(
+        pages.imports.map(|page| (
+            page.binding.operation,
+            page.span.page_rva,
+            page.span.file_backed_rva
+        )),
+        [
+            (ConsoleImport::GetStdHandle, 0x2000, 0x2ff8..0x3000),
+            (ConsoleImport::WriteFile, 0x3000, 0x3000..0x3008),
+            (ConsoleImport::ExitProcess, 0x2000, 0x2ff0..0x2ff8),
+        ],
+    );
+}
+
+#[test]
 fn inspects_exact_slots_without_admitting_the_image_to_the_loader() {
     let bytes = console_image(b"Kernel32.DLL", SUPPORTED);
     let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
