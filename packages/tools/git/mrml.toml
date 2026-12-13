@@ -500,3 +500,27 @@ kind = "external-command"
 line = 9
 path = "packages/tools/git/tests/linked-checkpoint-kind.rs"
 reason = "Invoke the explicit native and stock Git binaries for an isolated local checkpoint object type comparison."
+
+[[build_input]]
+fingerprint = "fnv1a64:bf52fd332dc6104c"
+id = "external-command.socket-free-h2-setup.stock-git"
+kind = "external-command"
+line = 113
+path = "packages/tools/git/tests/socket-free-admitted-fetch-setup.rs"
+reason = "Capture the stock upload-pack transcript in a new offline SHA-256 fixture repository."
+
+[[build_input]]
+fingerprint = "fnv1a64:eaca8f194e2dc179"
+id = "external-command.socket-free-h2-setup.openssl"
+kind = "external-command"
+line = 346
+path = "packages/tools/git/tests/socket-free-admitted-fetch-setup.rs"
+reason = "Create and check disposable TLS credentials inside the explicitly private socket-free fixture workspace."
+
+[[build_input]]
+fingerprint = "fnv1a64:9e9f582ef7d86fec"
+id = "external-command.socket-free-h2-setup.runner"
+kind = "external-command"
+line = 487
+path = "packages/tools/git/tests/socket-free-admitted-fetch-setup.rs"
+reason = "Invoke the explicitly supplied in-memory fixture executable against the generated stock transcript."

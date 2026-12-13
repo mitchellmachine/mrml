@@ -129,6 +129,7 @@ impl<C: CircuitTransport> CircuitTransport for OwnedCircuit<'_, C> {
 pub(super) mod tests {
     use super::*;
     use crate::admission::{OwnerAdmission, ScopedCircuitTransport, stream_request};
+    use core::num::NonZeroU64;
     use mrml_network_lease::circuit::{CircuitRoute, CircuitScope};
 
     enum Reply {
@@ -138,7 +139,7 @@ pub(super) mod tests {
     }
 
     struct FixtureOwner<'a> {
-        owner_scope: Option<(CircuitScope<'static, u64>, &'a Cell<bool>)>,
+        owner_scope: Option<(CircuitScope<'static, u64>, &'a Cell<Option<NonZeroU64>>)>,
         request: Connect<'static, u64>,
         now: &'a Cell<u64>,
         connected: bool,
@@ -151,8 +152,10 @@ pub(super) mod tests {
 
     impl ScopedCircuitTransport for FixtureOwner<'_> {
         fn authorizes_scope(&self, scope: &CircuitScope<'_, u64>) -> bool {
-            self.owner_scope
-                .is_some_and(|(expected, current)| current.get() && expected == *scope)
+            self.owner_scope.is_some_and(|(expected, current)| {
+                expected == *scope
+                    && current.get() == Some(scope.binding.operation.provider_generation)
+            })
         }
     }
 
@@ -168,6 +171,9 @@ pub(super) mod tests {
         }
 
         fn fill_entropy(&mut self, output: &mut [u8]) -> Result<(), Error> {
+            if let Some((scope, _)) = self.owner_scope {
+                assert!(self.authorizes_scope(&scope), "entropy requested under a stale owner");
+            }
             output.copy_from_slice(&[0, 1]);
             Ok(())
         }
@@ -548,7 +554,7 @@ pub(super) mod tests {
         let request = stream_request(scope).unwrap();
         let slot = ConsumerSlot::new(request.destination, request.isolation);
         let now = Cell::new(2);
-        let current = Cell::new(true);
+        let current = Cell::new(Some(scope.binding.operation.provider_generation));
         let fence_calls = Cell::new(0);
         let drain_calls = Cell::new(0);
         let unrelated_fence = Cell::new(0);
@@ -633,6 +639,68 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn owner_epoch_lost_after_claim_refuses_open_and_holds_the_slot_until_drain() {
+        let scope = fixture_scope();
+        let request = stream_request(scope).unwrap();
+        let generation = scope.binding.operation.provider_generation;
+        let successor_generation = NonZeroU64::new(generation.get() + 1).unwrap();
+        let mut successor_scope = scope;
+        successor_scope.binding.operation.provider_generation = successor_generation;
+        successor_scope.binding.circuit = successor_generation;
+
+        for unavailable_generation in [None, Some(successor_generation)] {
+            let slot = ConsumerSlot::new(request.destination, request.isolation);
+            let current = Cell::new(Some(generation));
+            let now = Cell::new(2);
+            let fence_calls = Cell::new(0);
+            let drain_calls = Cell::new(0);
+            let successor_fence = Cell::new(0);
+            let successor_drain = Cell::new(0);
+            let drain_error = Cell::new(false);
+            let owner = |scope, fence, drain| FixtureOwner {
+                owner_scope: Some((scope, &current)),
+                request: stream_request(scope).unwrap(),
+                now: &now,
+                connected: false,
+                fenced: false,
+                reply: Reply::Pending,
+                fence_calls: fence,
+                drain_error: &drain_error,
+                drain_calls: drain,
+            };
+            let mut proof = OwnerAdmission::fixture(scope, 2, owner(scope, &fence_calls, &drain_calls));
+            let mut stream = slot.connect_owner(scope, Some(&mut proof)).unwrap();
+
+            current.set(unavailable_generation);
+            assert_eq!(stream.poll_open(), Err(Error::Unauthorized));
+            assert_eq!(stream.poll_open(), Err(Error::Cancelled));
+            assert_eq!((fence_calls.get(), drain_calls.get()), (1, 0));
+            assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+
+            current.set(Some(successor_generation));
+            let mut successor = OwnerAdmission::fixture(
+                successor_scope,
+                2,
+                owner(successor_scope, &successor_fence, &successor_drain),
+            );
+            assert!(matches!(
+                slot.connect_owner(successor_scope, Some(&mut successor)),
+                Err(Error::Unavailable)
+            ));
+            assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+            assert_eq!((fence_calls.get(), drain_calls.get()), (1, 2));
+            assert_eq!((successor_fence.get(), successor_drain.get()), (0, 0));
+            assert!(matches!(
+                slot.connect_owner(scope, Some(&mut proof)),
+                Err(Error::Unavailable)
+            ));
+            let mut replacement = slot.connect_owner(successor_scope, Some(&mut successor)).unwrap();
+            assert_eq!(replacement.poll_retire(), Ok(Poll::Pending));
+            assert_eq!(replacement.poll_retire(), Ok(Poll::Ready(())));
+        }
+    }
+
+    #[test]
     fn owner_proof_refuses_revocation_and_expiry_without_reactivation() {
         let scope = fixture_scope();
         for (active, original_time, same_circuit, error) in [
@@ -644,7 +712,8 @@ pub(super) mod tests {
             let request = stream_request(scope).unwrap();
             let slot = ConsumerSlot::new(request.destination, request.isolation);
             let now = Cell::new(original_time);
-            let current = Cell::new(active);
+            let generation = scope.binding.operation.provider_generation;
+            let current = Cell::new(active.then_some(generation));
             let fence_calls = Cell::new(0);
             let drain_calls = Cell::new(0);
             let drain_error = Cell::new(false);
@@ -670,7 +739,7 @@ pub(super) mod tests {
             assert!(
                 matches!(slot.connect_owner(scope, Some(&mut proof)), Err(actual) if actual == error)
             );
-            current.set(true);
+            current.set(Some(generation));
             now.set(2);
             assert!(
                 matches!(slot.connect_owner(scope, Some(&mut proof)), Err(actual) if actual == error)

@@ -5,7 +5,9 @@ use mrml_http::{
 };
 use mrml_tls::{TlsError, TlsRecordStream, TlsServerConfig, TlsServerStream};
 use mrml_tor::wire::{RELAY_BODY_LEN, RelayMessage};
-use mrml_tor::{CircuitTransport, Connect, ConsumerSlot, Destination, Error, Isolation};
+use mrml_tor::{
+    CircuitTransport, Connect, ConsumerSlot, Destination, Error, ExitAddressFamily, Isolation,
+};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -51,10 +53,31 @@ impl TlsRecordStream for MemoryEnd {
 enum DrainDecision { Accept, Abandon, Refuse }
 
 #[derive(Clone, Copy)]
-enum H2Boundary { Match, WrongPort, SendLimit, PendingLimit }
+enum FetchCase {
+    Full,
+    Incremental,
+    FullWithTree,
+}
+
+#[derive(Clone, Copy)]
+enum H2Boundary {
+    Match,
+    DnsFamilyMatch,
+    WrongDnsFamily,
+    WrongPort,
+    SendLimit,
+    PendingLimit,
+}
+
+impl H2Boundary {
+    fn fetches(self) -> bool {
+        matches!(self, Self::Match | Self::DnsFamilyMatch)
+    }
+}
 
 struct Circuit<'a> {
     approved: Connect<'a, Instant>,
+    expected_begin: &'static [u8],
     send: Option<SyncSender<Vec<u8>>>,
     receive: Receiver<Vec<u8>>,
     pending: VecDeque<u8>,
@@ -90,7 +113,7 @@ impl CircuitTransport for Circuit<'_> {
         match message.command {
             1 => {
                 assert_eq!(self.stream, 0);
-                assert_eq!(message.data, b"git-fixture.invalid:443\0");
+                assert_eq!(message.data, self.expected_begin);
                 self.stream = message.stream;
             }
             2 => {
@@ -279,18 +302,33 @@ fn run(
     format: ObjectFormat,
     label: u64,
     decision: DrainDecision,
-    incremental: bool,
+    fetch_case: FetchCase,
     boundary: H2Boundary,
 ) {
     let tip = read(transcript, "tip.txt");
     let tip = ObjectId::parse_for(format, std::str::from_utf8(&tip).unwrap().trim_end()).unwrap();
-    let have = incremental.then(|| {
+    let have = matches!(fetch_case, FetchCase::Incremental).then(|| {
         let hex = read(transcript, "have.txt");
         ObjectId::parse_for(format, std::str::from_utf8(&hex).unwrap().trim_end()).unwrap()
     });
+    if matches!(fetch_case, FetchCase::FullWithTree) {
+        assert!(!transcript.join("have.txt").exists());
+        assert!(
+            !read(transcript, "fetch-request.pkt")
+                .windows(5)
+                .any(|part| part == b"have ")
+        );
+    }
     let deadline = Instant::now() + Duration::from_secs(15);
     let remote = HttpsRemote::parse(URL, HttpsTransport::Http2).unwrap();
-    let destination = Destination::new(&remote.host, NonZeroU16::new(remote.port).unwrap()).unwrap();
+    let default = Destination::new(&remote.host, NonZeroU16::new(remote.port).unwrap()).unwrap();
+    let (destination, expected_begin): (_, &[u8]) = match boundary {
+        H2Boundary::DnsFamilyMatch | H2Boundary::WrongDnsFamily => (
+            default.with_exit_address_family(ExitAddressFamily::Ipv6Only).unwrap(),
+            b"git-fixture.invalid:443\0\x00\x00\x00\x03",
+        ),
+        _ => (default, b"git-fixture.invalid:443\0"),
+    };
     let isolation = Isolation(NonZeroU64::new(label).unwrap());
     let slot = ConsumerSlot::new(destination, isolation);
     let request = Connect { destination, isolation, deadline };
@@ -302,10 +340,14 @@ fn run(
     assert!(matches!(refused, Err(Error::Unavailable)));
     assert_eq!(attempts.get(), 1);
 
-    let mut chain = std::fs::read(ca.join("server.pem")).unwrap();
-    chain.extend_from_slice(&std::fs::read(ca.join("ca.pem")).unwrap());
-    let config = TlsServerConfig::from_pem(&chain, &std::fs::read(ca.join("server.key")).unwrap()).unwrap()
-        .with_protocols(&["h2"]).unwrap();
+    let config = boundary.fetches().then(|| {
+        let mut chain = std::fs::read(ca.join("server.pem")).unwrap();
+        chain.extend_from_slice(&std::fs::read(ca.join("ca.pem")).unwrap());
+        TlsServerConfig::from_pem(&chain, &std::fs::read(ca.join("server.key")).unwrap())
+            .unwrap()
+            .with_protocols(&["h2"])
+            .unwrap()
+    });
     let drain_decision = Rc::new(Cell::new(None));
     let peer_joined = Rc::new(Cell::new(false));
     let discarded = Rc::new(Cell::new(false));
@@ -314,7 +356,7 @@ fn run(
         let (peer_send, receive) = sync_channel(64);
         let transcript = transcript.to_owned();
         let peer = thread::spawn(move || {
-            if !matches!(boundary, H2Boundary::Match) {
+            let Some(config) = config else {
                 let mut received = 0;
                 loop {
                     match peer_receive.recv_timeout(Duration::from_secs(2)) {
@@ -328,11 +370,11 @@ fn run(
                 }
                 assert_eq!(received != 0, matches!(boundary, H2Boundary::PendingLimit));
                 return 3;
-            }
+            };
             serve(MemoryEnd { send: peer_send, receive: peer_receive, pending: VecDeque::new(), deadline },
                 config, &transcript)
         });
-        Ok(Circuit { approved, send: Some(send), receive, pending: VecDeque::new(),
+        Ok(Circuit { approved, expected_begin, send: Some(send), receive, pending: VecDeque::new(),
             peer: Some(peer),
             drain_decision: drain_decision.clone(), peer_joined: peer_joined.clone(),
             connected: false, stream: 0 })
@@ -341,18 +383,22 @@ fn run(
         assert!(Instant::now() < deadline);
         thread::yield_now();
     }
-    let authority = if matches!(boundary, H2Boundary::WrongPort) {
-        Destination::new(HOST, NonZeroU16::new(8443).unwrap()).unwrap()
-    } else {
-        destination
+    let authority = match boundary {
+        H2Boundary::WrongPort => Destination::new(HOST, NonZeroU16::new(8443).unwrap()).unwrap(),
+        H2Boundary::WrongDnsFamily => default
+            .with_exit_address_family(ExitAddressFamily::Ipv6Allowed)
+            .unwrap(),
+        _ => destination,
     };
-    let root = std::fs::read(ca.join("ca.der")).unwrap();
+    let root = (!matches!(boundary, H2Boundary::WrongDnsFamily))
+        .then(|| std::fs::read(ca.join("ca.der")).unwrap());
+    let root = root.as_deref();
     let entered_http = Cell::new(false);
     let mut pending = run_admitted_tor_h2(
         stream,
         TorH2Policy {
             authority,
-            roots: &[&root],
+            roots: root.as_slice(),
             // Fixed trusted time for the retained disposable certificate.
             trusted_seconds: 1796644800,
             receive_limit: LIMIT,
@@ -383,7 +429,7 @@ fn run(
     };
     require_quarantine();
 
-    assert_eq!(entered_http.get(), matches!(boundary, H2Boundary::Match));
+    assert_eq!(entered_http.get(), boundary.fetches());
     if matches!(decision, DrainDecision::Abandon) {
         drop(pending);
         require_quarantine();
@@ -421,7 +467,11 @@ fn run(
     let available = slot.connect::<Circuit<'_>>(request, |_| Err(Error::Transport));
     assert!(matches!(available, Err(Error::Transport)));
     let result = match (boundary, result) {
-        (H2Boundary::Match, Ok(result)) => result,
+        (H2Boundary::Match | H2Boundary::DnsFamilyMatch, Ok(result)) => result,
+        (H2Boundary::WrongDnsFamily, Err(TorH2Error::Authority)) => {
+            println!("different DNS exit family refused before TLS or HTTP bytes");
+            return;
+        }
         (H2Boundary::WrongPort, Err(TorH2Error::Authority)) => {
             println!("different HTTPS port refused before TLS or HTTP bytes");
             return;
@@ -446,8 +496,46 @@ fn run(
     assert_eq!(observed.as_bytes(), read(transcript, "refs.txt"));
     assert!(result.refs.refs.iter().any(|entry| entry.name.as_str().as_bytes() == head.trim_ascii_end() && entry.id == tip));
     verify_stock_objects(transcript, format, &result.objects);
+    if matches!(fetch_case, FetchCase::FullWithTree) {
+        verify_initial_tree(transcript, format, tip, &result.objects);
+    }
     println!("{format}: {} stock objects, {} byte-exact stock pack bytes; result and slot withheld until fixture owner drain",
         result.objects.len(), result.bytes);
+}
+
+fn verify_initial_tree(
+    transcript: &Path,
+    format: ObjectFormat,
+    tip: ObjectId,
+    objects: &[mrml_git::PackObject],
+) {
+    use mrml_git::{Commit, ObjectKind, parse_tree_with_format};
+
+    let lookup = |id| objects.iter().find(|object| object.id == id).unwrap();
+    let tip = lookup(tip);
+    assert_eq!(tip.kind, ObjectKind::Commit);
+    let commit = Commit::parse_with_format(&tip.contents, format).unwrap();
+    let expected_tree = read(transcript, "tip-tree.txt");
+    assert_eq!(
+        commit.tree.to_string().as_bytes(),
+        expected_tree.trim_ascii_end()
+    );
+
+    let tree = lookup(commit.tree);
+    assert_eq!(tree.kind, ObjectKind::Tree);
+    let entries = parse_tree_with_format(&tree.contents, format).unwrap();
+    let [file] = &entries[..] else {
+        panic!("expected the one-file stock tip tree");
+    };
+    assert_eq!(file.name.as_str(), "fixture.txt");
+    assert_eq!(file.mode, 0o100644);
+    let blob = lookup(file.id);
+    assert_eq!(blob.kind, ObjectKind::Blob);
+    assert_eq!(&blob.contents[..], read(transcript, "tip-file.bin"));
+    println!(
+        "No-have fetch reconstructs stock tip tree {} in memory",
+        commit.tree
+    );
 }
 
 struct PackCapture(Vec<u8>);
@@ -532,15 +620,15 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     match args.as_slice() {
         [transcripts, ca] => {
-            run(&transcripts.join("sha256"), ca, ObjectFormat::Sha256, 1, DrainDecision::Accept, false, H2Boundary::Match);
-            run(&transcripts.join("sha1"), ca, ObjectFormat::Sha1, 2, DrainDecision::Accept, false, H2Boundary::Match);
+            run(&transcripts.join("sha256"), ca, ObjectFormat::Sha256, 1, DrainDecision::Accept, FetchCase::Full, H2Boundary::Match);
+            run(&transcripts.join("sha1"), ca, ObjectFormat::Sha1, 2, DrainDecision::Accept, FetchCase::Full, H2Boundary::Match);
         }
         [transcript, ca, mode] if mode.as_os_str() == "--incremental" => {
-            run(transcript, ca, ObjectFormat::Sha256, 3, DrainDecision::Accept, true, H2Boundary::Match);
+            run(transcript, ca, ObjectFormat::Sha256, 3, DrainDecision::Accept, FetchCase::Incremental, H2Boundary::Match);
         }
         [transcript, ca, mode] if mode.as_os_str() == "--retirement" => {
             for (label, decision) in [(4, DrainDecision::Accept), (5, DrainDecision::Abandon), (6, DrainDecision::Refuse)] {
-                run(transcript, ca, ObjectFormat::Sha256, label, decision, true, H2Boundary::Match);
+                run(transcript, ca, ObjectFormat::Sha256, label, decision, FetchCase::Incremental, H2Boundary::Match);
             }
         }
         [transcript, ca, mode] if mode.as_os_str() == "--bounded-h2" => {
@@ -550,10 +638,24 @@ fn main() {
                 (9, H2Boundary::SendLimit),
                 (10, H2Boundary::PendingLimit),
             ] {
-                run(transcript, ca, ObjectFormat::Sha256, label, DrainDecision::Accept, true, boundary);
+                run(transcript, ca, ObjectFormat::Sha256, label, DrainDecision::Accept, FetchCase::Incremental, boundary);
             }
         }
-        _ => panic!("expected transcript directory, fixture TLS directory and optional --incremental, --retirement or --bounded-h2"),
+        [transcript, ca, mode] if mode.as_os_str() == "--dns-family" => {
+            run(transcript, ca, ObjectFormat::Sha256, 11, DrainDecision::Accept, FetchCase::Incremental, H2Boundary::Match);
+            run(transcript, ca, ObjectFormat::Sha256, 12, DrainDecision::Accept, FetchCase::Incremental, H2Boundary::DnsFamilyMatch);
+        }
+        [transcript, ca, mode] if mode.as_os_str() == "--dns-family-mismatch" => {
+            run(transcript, ca, ObjectFormat::Sha256, 13, DrainDecision::Accept, FetchCase::Incremental, H2Boundary::WrongDnsFamily);
+        }
+        [transcript, ca, mode] if mode.as_os_str() == "--dns-family-initial" => {
+            run(transcript, ca, ObjectFormat::Sha256, 14, DrainDecision::Accept, FetchCase::FullWithTree, H2Boundary::Match);
+            run(transcript, ca, ObjectFormat::Sha256, 15, DrainDecision::Accept, FetchCase::FullWithTree, H2Boundary::DnsFamilyMatch);
+        }
+        [transcript, ca, mode] if mode.as_os_str() == "--dns-family-initial-mismatch" => {
+            run(transcript, ca, ObjectFormat::Sha256, 16, DrainDecision::Accept, FetchCase::FullWithTree, H2Boundary::WrongDnsFamily);
+        }
+        _ => panic!("expected transcript directory, fixture TLS directory and optional fixture mode"),
     }
     println!("Tor refused unavailable attempts without a second allocator or socket");
 }
