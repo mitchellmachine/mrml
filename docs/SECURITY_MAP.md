@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 00109fea995b956da0c2b3265e4370b88188c5ca (committed 2026-12-13T09:42:22-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 4b26e9c5091fa2f848e11107b27c455a1173af22 (committed 2026-12-13T10:06:09-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -28,27 +28,27 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Critical | 229 | 217093 | 7897104 | 7897108 | 1579421–3948552 | 78.971–197.428 | Uncalibrated |
-| High | 599 | 483905 | 18340178 | 18340261 | 3668036–9170089 | 183.402–458.504 | Uncalibrated |
+| Critical | 230 | 217194 | 7900552 | 7900556 | 1580111–3950276 | 79.006–197.514 | Uncalibrated |
+| High | 600 | 484023 | 18344836 | 18344919 | 3668968–9172418 | 183.448–458.621 | Uncalibrated |
 | Medium | 211 | 107872 | 3843257 | 3843732 | 768652–1921629 | 38.433–96.081 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 147 | 45202 | 1856981 | 1857078 | 371397–928491 | 18.570–46.425 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1192 | 855371 | 31979283 | 31980009 | 6395857–15989642 | 319.793–799.482 | Uncalibrated |
+| **Total** | 1194 | 855590 | 31987389 | 31988115 | 6397478–15993695 | 319.874–799.685 | Uncalibrated |
 
 ## Trust boundaries
 
 | Impact | Area | Rust files | Physical LOC | One-read tokens | Purchased credits | Pro 500 weekly pp | Impact rationale |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | Critical | Boot trust and recovery | 29 | 32714 | 246619–616547 | 12.331–30.827 | Uncalibrated | Early privileged boot, owner trust, recovery and authenticated artifact admission |
-| Critical | Hypervisor and platform execution | 35 | 36269 | 273229–683072 | 13.661–34.154 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
+| Critical | Hypervisor and platform execution | 36 | 36370 | 273919–684796 | 13.696–34.240 | Uncalibrated | Host and guest isolation, virtual device admission and protected execution |
 | Critical | Kernel privilege and isolation | 71 | 94253 | 667442–1668605 | 33.372–83.430 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 94 | 53857 | 392132–980329 | 19.607–49.016 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164259 | 1371167–3427917 | 68.558–171.396 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 39929 | 282913–707283 | 14.146–35.364 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 166 | 105098 | 782166–1955415 | 39.108–97.771 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 96 | 41529 | 290250–725623 | 14.513–36.281 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
-| High | Session and user input | 65 | 37743 | 285985–714961 | 14.299–35.748 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
+| High | Session and user input | 66 | 37861 | 286916–717290 | 14.346–35.864 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 157 | 95347 | 655557–1638892 | 32.778–81.945 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 67 | 13621 | 92694–231735 | 4.635–11.587 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
@@ -147,6 +147,7 @@ None.
 - <code>packages/services/certificate/src/rsa_provider/hosted.rs</code>
 - <code>packages/services/certificate/src/rsa_signer.rs</code>
 - <code>packages/services/certificate/src/rsa_signer/tests.rs</code>
+- <code>packages/services/config/src/config/network_host_copy_fixture.rs</code>
 - <code>packages/services/gitd/src/identity/rsa_fixture.rs</code>
 - <code>packages/services/gitd/src/mirror_commit_policy.rs</code>
 - <code>packages/services/gitd/src/mirror_ingest.rs</code>
@@ -155,6 +156,7 @@ None.
 - <code>packages/services/gitd/src/mirror_smart_tests.rs</code>
 - <code>packages/services/graphics/src/firmware_image_stream.rs</code>
 - <code>packages/services/tor-metadata/src/installed.rs</code>
+- <code>packages/system/vmm/kvm/src/native/stopped_service_pair/completed_binding/network_refusal.rs</code>
 - <code>packages/tests/gitd-offline-intake/src/lib.rs</code>
 - <code>packages/tests/gitd-offline-intake/src/reopen.rs</code>
 - <code>packages/tests/kernel-bench/src/linux_ipc/inline_analysis.rs</code>
