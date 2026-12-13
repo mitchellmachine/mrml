@@ -5,7 +5,7 @@ mod abi;
 mod native;
 
 #[cfg(all(target_os = "linux", feature = "hosted-network-refusal-fixture"))]
-pub use native::check_registered_image_refusal;
+pub use native::{check_registered_image_refusal, check_slot_zero_pair_refusal};
 
 pub use abi::{
     KVM_API_VERSION, KVM_MEMORY_REGION_BYTES, KvmError, KvmMemoryRegion, MAX_KVM_MEMORY_SLOTS,

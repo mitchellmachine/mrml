@@ -8,7 +8,7 @@ use slot_pair::SlotPair;
 #[cfg(feature = "hosted-network-refusal-fixture")]
 mod network_refusal;
 #[cfg(feature = "hosted-network-refusal-fixture")]
-pub use network_refusal::check_registered_image_refusal;
+pub use network_refusal::{check_registered_image_refusal, check_slot_zero_pair_refusal};
 
 struct EmptyStoppedVm {
     // Drop the vCPU descriptor before the VM. Neither descriptor is lent.

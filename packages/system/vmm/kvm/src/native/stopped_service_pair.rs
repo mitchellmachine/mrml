@@ -66,10 +66,22 @@ pub(super) struct RegisteredImage {
 
 impl RegisteredImage {
     fn copy_workload(bytes: &[u8], page_count: usize) -> Result<Self, KvmError> {
+        Self::copy_workload_with(bytes, page_count, Self::allocate_pages)
+    }
+
+    fn allocate_pages(page_count: usize) -> Result<Vector<PrivatePage>, KvmError> {
+        Vector::with_capacity(page_count).map_err(|_| KvmError::MemoryOverflow)
+    }
+
+    fn copy_workload_with(
+        bytes: &[u8],
+        page_count: usize,
+        allocate: impl FnOnce(usize) -> Result<Vector<PrivatePage>, KvmError>,
+    ) -> Result<Self, KvmError> {
         if bytes.is_empty() || bytes.len().div_ceil(PAGE_SIZE as usize) != page_count {
             return Err(KvmError::InvalidMapping);
         }
-        let mut pages = Vector::with_capacity(page_count).map_err(|_| KvmError::MemoryOverflow)?;
+        let mut pages = allocate(page_count)?;
         pages.try_resize(page_count, PrivatePage([0; PAGE_SIZE as usize]))
             .map_err(|_| KvmError::MemoryOverflow)?;
         for (page, source) in pages.iter_mut().zip(bytes.chunks(PAGE_SIZE as usize)) {
@@ -84,6 +96,12 @@ impl RegisteredImage {
             .ok_or(KvmError::MemoryOverflow)?;
         let region = KvmMemoryRegion::new(0, PAGE_SIZE, bytes, pages.as_ptr() as u64, true)?;
         Ok(Self { region, _pages: pages })
+    }
+
+    fn erase(&mut self) {
+        for page in self._pages.iter_mut() {
+            page.erase();
+        }
     }
 
     pub(super) fn conflicts(&self, candidate: KvmMemoryRegion) -> bool {
@@ -115,8 +133,35 @@ impl<'a> SlotZeroWorkload<'a> {
     }
 
     fn copy(self) -> Result<RegisteredImage, KvmError> {
+        self.copy_with(RegisteredImage::allocate_pages)
+    }
+
+    fn copy_with(
+        self,
+        allocate: impl FnOnce(usize) -> Result<Vector<PrivatePage>, KvmError>,
+    ) -> Result<RegisteredImage, KvmError> {
         let pages = usize::try_from(self.pages).map_err(|_| KvmError::MemoryOverflow)?;
-        RegisteredImage::copy_workload(self.bytes, pages)
+        RegisteredImage::copy_workload_with(self.bytes, pages, allocate)
+    }
+}
+
+fn copy_slot_zero_pair<'a>(
+    [first, second]: [SlotZeroWorkload<'a>; 2],
+    mut copy: impl FnMut(SlotZeroWorkload<'a>) -> Result<RegisteredImage, KvmError>,
+    #[cfg(feature = "hosted-network-refusal-fixture")] inspect_scrub: impl FnOnce(&RegisteredImage),
+) -> Result<[RegisteredImage; 2], KvmError> {
+    let mut first = copy(first)?;
+    match copy(second) {
+        Ok(second) => Ok([first, second]),
+        Err(error) => {
+            // The first copy is still private. Erase it before unwinding
+            // preparation and returning to the Config owner.
+            first.erase();
+            #[cfg(feature = "hosted-network-refusal-fixture")]
+            inspect_scrub(&first);
+            drop(first);
+            Err(error)
+        }
     }
 }
 
@@ -140,9 +185,12 @@ impl<'a> PreparedStoppedWorkloads<'a> {
         let [first_slot, second_slot] = custody.slot_zero();
         let first = SlotZeroWorkload::validate(first.image().image(), first.pages(), first_slot)?;
         let second = SlotZeroWorkload::validate(second.image().image(), second.pages(), second_slot)?;
-        // If the second allocation fails, the first image erases on drop
-        // before the issuing owner can observe refusal or withdraw its charges.
-        let images = [first.copy()?, second.copy()?];
+        let images = copy_slot_zero_pair(
+            [first, second],
+            SlotZeroWorkload::copy,
+            #[cfg(feature = "hosted-network-refusal-fixture")]
+            |_| {},
+        )?;
         Ok(Self { images, custody })
     }
 
@@ -254,7 +302,7 @@ pub enum StoppedServicePairError {
 
 mod completed_binding;
 #[cfg(feature = "hosted-network-refusal-fixture")]
-pub use completed_binding::check_registered_image_refusal;
+pub use completed_binding::{check_registered_image_refusal, check_slot_zero_pair_refusal};
 pub use completed_binding::{PreparedWorkloadSlots, RetainedWorkloadSlots, StoppedWorkloadTransferError};
 
 impl KvmSystem {

@@ -1,4 +1,9 @@
 #[test]
+fn slot_zero_pair_second_allocation_refusal_scrubs_first_copy() {
+    mrml_kvm::check_slot_zero_pair_refusal();
+}
+
+#[test]
 fn network_host_copy_refusal_returns_original_config_charge() {
     use mrml_crypto::{Shake256, erase_secret_bytes};
     use mrml_kernel::{SIGNED_ARTIFACT_HEADER_BYTES, artifact_statement};

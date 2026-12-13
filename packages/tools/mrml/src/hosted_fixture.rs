@@ -9,14 +9,21 @@ use std::{
     process::Command,
 };
 
-const CASE: &str = "tests::mixed_images::network_owning_fixture::network_host_copy_refusal_returns_original_config_charge";
+const NETWORK_CASE: &str = "tests::mixed_images::network_owning_fixture::network_host_copy_refusal_returns_original_config_charge";
+const PAIR_CASE: &str = "tests::mixed_images::network_owning_fixture::slot_zero_pair_second_allocation_refusal_scrubs_first_copy";
 
 pub(super) fn run(workspace: &Workspace, args: &[String]) -> Result<(), String> {
-    if args != ["--fixture", "hosted-network-refusal"] {
-        return Err(
-            "FixtureUsageError { expected: mrml test --fixture hosted-network-refusal }".into(),
-        );
-    }
+    let (fixture, case) = match args {
+        [flag, name] if flag == "--fixture" && name == "hosted-network-refusal" => {
+            ("hosted-network-refusal", NETWORK_CASE)
+        }
+        [flag, name] if flag == "--fixture" && name == "hosted-slot-zero-pair-refusal" => {
+            ("hosted-slot-zero-pair-refusal", PAIR_CASE)
+        }
+        _ => return Err(
+            "FixtureUsageError { expected: mrml test --fixture <hosted-network-refusal|hosted-slot-zero-pair-refusal> }".into(),
+        ),
+    };
     if host_family()? != "LINUX" {
         return Err("HostedNetworkRefusalFixtureRequiresLinux".into());
     }
@@ -33,7 +40,7 @@ pub(super) fn run(workspace: &Workspace, args: &[String]) -> Result<(), String> 
         sanitizer: None,
     };
     let output_dir = native_output_dir(workspace, target, compile_target, mode.release)?
-        .join("hosted-network-refusal");
+        .join(fixture);
     ensure_artifact_directory(&output_dir)?;
 
     let mut built = BTreeMap::new();
@@ -53,10 +60,10 @@ pub(super) fn run(workspace: &Workspace, args: &[String]) -> Result<(), String> 
     )?;
 
     let listed = Command::new(&harness)
-        .args(["--list", "--exact", CASE])
+        .args(["--list", "--exact", case])
         .output()
         .map_err(|error| error.to_string())?;
-    let expected = format!("{CASE}: test");
+    let expected = format!("{case}: test");
     if !listed.status.success()
         || !String::from_utf8_lossy(&listed.stdout)
             .lines()
@@ -65,7 +72,7 @@ pub(super) fn run(workspace: &Workspace, args: &[String]) -> Result<(), String> 
         return Err("HostedNetworkRefusalFixtureCaseMissing".into());
     }
     let status = Command::new(harness)
-        .args(["--exact", CASE])
+        .args(["--exact", case])
         .status()
         .map_err(|error| error.to_string())?;
     if !status.success() {

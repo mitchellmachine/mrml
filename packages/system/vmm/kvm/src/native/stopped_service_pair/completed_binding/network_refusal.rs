@@ -1,4 +1,6 @@
-use super::{KvmError, MemoryObjectId, PAGE_SIZE, RegisteredImage, SlotZeroWorkload};
+use super::{
+    KvmError, MemoryObjectId, PAGE_SIZE, RegisteredImage, SlotZeroWorkload, copy_slot_zero_pair,
+};
 
 type Workload<'a> = (MemoryObjectId, u64, &'a [u8]);
 
@@ -9,9 +11,7 @@ struct PreparedCopy<C> {
 
 impl<C> PreparedCopy<C> {
     fn refuse(mut self) -> C {
-        for page in self.image._pages.iter_mut() {
-            page.erase();
-        }
+        self.image.erase();
         assert!(
             self.image
                 ._pages
@@ -21,6 +21,64 @@ impl<C> PreparedCopy<C> {
         let Self { image, original } = self;
         drop(image);
         original
+    }
+}
+
+/// Run the allocation and rollback used by paired preparation with synthetic
+/// bytes and a deterministic budget for private scratch.
+pub fn check_slot_zero_pair_refusal() {
+    const PAGES: usize = 3;
+    let sources = [[0x39; PAGES * PAGE_SIZE as usize], [0xc5; PAGES * PAGE_SIZE as usize]];
+    let slot = PAGE_SIZE..(1 + PAGES as u64) * PAGE_SIZE;
+    let check_copy = |image: &RegisteredImage, source: &[u8]| {
+        assert_eq!(image._pages.len(), PAGES);
+        for (page, expected) in image._pages.iter().zip(source.chunks_exact(PAGE_SIZE as usize)) {
+            assert_eq!(page.0, expected);
+        }
+    };
+    for refuse in [None, Some(1), Some(2)] {
+        let inputs = sources
+            .each_ref()
+            .map(|bytes| SlotZeroWorkload::validate(bytes, PAGES as u64, &slot).unwrap());
+        let mut attempts = 0;
+        let mut copies = 0;
+        let mut scrubs = 0;
+        let result = copy_slot_zero_pair(
+            inputs,
+            |workload| {
+                let image = workload.copy_with(|pages| {
+                    assert_eq!(pages, PAGES);
+                    attempts += 1;
+                    if refuse == Some(attempts) {
+                        return Err(KvmError::MemoryOverflow);
+                    }
+                    RegisteredImage::allocate_pages(pages)
+                })?;
+                check_copy(&image, &sources[copies]);
+                copies += 1;
+                Ok(image)
+            },
+            |image| {
+                assert_eq!(image._pages.len(), PAGES);
+                for page in image._pages.iter() {
+                    assert!(page.0.iter().all(|&byte| byte == 0));
+                }
+                scrubs += 1;
+            },
+        );
+        if let Some(attempt) = refuse {
+            assert!(matches!(result, Err(KvmError::MemoryOverflow)));
+            assert_eq!(attempts, attempt);
+            assert_eq!(copies, attempt - 1);
+            assert_eq!(scrubs, attempt - 1);
+        } else {
+            let [first, second] = result.unwrap();
+            check_copy(&first, &sources[0]);
+            check_copy(&second, &sources[1]);
+            assert_eq!(attempts, 2);
+            assert_eq!(copies, 2);
+            assert_eq!(scrubs, 0);
+        }
     }
 }
 
