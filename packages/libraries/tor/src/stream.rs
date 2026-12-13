@@ -1,7 +1,7 @@
 use crate::wire::{MAX_RELAY_DATA, RELAY_BODY_LEN, RELAY_HEADER_LEN, RelayMessage};
 use core::{
     fmt::Write,
-    net::Ipv6Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     num::{NonZeroU16, NonZeroU64},
     ops::Range,
     task::Poll,
@@ -29,12 +29,42 @@ pub enum Error {
     EmptyBuffer,
 }
 
+/// Address families the circuit exit may use when resolving a DNS destination.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExitAddressFamily {
+    /// Use the Tor default, sending no flags.
+    #[default]
+    Default,
+    /// Allow IPv6 and leave IPv4 preferred.
+    Ipv6Allowed,
+    /// Prefer IPv6 when both families are available.
+    Ipv6Preferred,
+    /// Allow IPv6 and exclude IPv4.
+    Ipv6Only,
+}
+
+impl ExitAddressFamily {
+    fn begin_flags(self) -> u32 {
+        const IPV6_OK: u32 = 1 << 0;
+        const IPV4_NOT_OK: u32 = 1 << 1;
+        const IPV6_PREFERRED: u32 = 1 << 2;
+
+        match self {
+            Self::Default => 0,
+            Self::Ipv6Allowed => IPV6_OK,
+            Self::Ipv6Preferred => IPV6_OK | IPV6_PREFERRED,
+            Self::Ipv6Only => IPV6_OK | IPV4_NOT_OK,
+        }
+    }
+}
+
 /// An exit destination. Hostnames are passed to Tor without local resolution.
 /// Onion destinations require a separate rendezvous path.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Destination<'a> {
     host: &'a str,
     port: NonZeroU16,
+    exit_address_family: ExitAddressFamily,
 }
 
 impl<'a> Destination<'a> {
@@ -52,7 +82,11 @@ impl<'a> Destination<'a> {
         {
             return Err(Error::Destination);
         }
-        Ok(Self { host, port })
+        Ok(Self {
+            host,
+            port,
+            exit_address_family: ExitAddressFamily::Default,
+        })
     }
 
     pub fn host(self) -> &'a str {
@@ -60,6 +94,23 @@ impl<'a> Destination<'a> {
     }
     pub fn port(self) -> NonZeroU16 {
         self.port
+    }
+
+    /// Select the exit's DNS address-family policy. The selection is part of
+    /// the exact destination compared by the consumer slot and circuit owner.
+    /// Non-default policies on IP literals return [Error::Destination].
+    pub fn with_exit_address_family(mut self, policy: ExitAddressFamily) -> Result<Self, Error> {
+        if policy != ExitAddressFamily::Default
+            && (self.host.contains(':') || self.host.parse::<Ipv4Addr>().is_ok())
+        {
+            return Err(Error::Destination);
+        }
+        self.exit_address_family = policy;
+        Ok(self)
+    }
+
+    pub fn exit_address_family(self) -> ExitAddressFamily {
+        self.exit_address_family
     }
 
     fn encode(self, buffer: &mut [u8; MAX_RELAY_DATA]) -> Result<usize, Error> {
@@ -82,7 +133,17 @@ impl<'a> Destination<'a> {
         .map_err(|_| Error::Destination)?;
         let len = MAX_RELAY_DATA - start.len();
         buffer[..len].make_ascii_lowercase();
-        Ok(len)
+        let flags = self.exit_address_family.begin_flags();
+        if flags == 0 {
+            return Ok(len);
+        }
+        let flags = flags.to_be_bytes();
+        let end = len + flags.len();
+        buffer
+            .get_mut(len..end)
+            .ok_or(Error::Destination)?
+            .copy_from_slice(&flags);
+        Ok(end)
     }
 }
 
@@ -509,9 +570,7 @@ mod opening_tests {
         }
     }
 
-    fn check_open(host: &str, port: u16, begin: &[u8], reply: &[u8]) {
-        let port = NonZeroU16::new(port).unwrap();
-        let destination = Destination::new(host, port).unwrap();
+    fn check_open(destination: Destination<'_>, begin: &[u8], reply: &[u8]) {
         let isolation = Isolation(NonZeroU64::MIN);
         let request = Connect {
             destination,
@@ -535,7 +594,11 @@ mod opening_tests {
         assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
         assert!(stream.matches_destination(destination));
         for alternative in ["192.0.2.27", "2001:db8:1::7"] {
-            assert!(!stream.matches_destination(Destination::new(alternative, port).unwrap()));
+            assert!(
+                !stream.matches_destination(
+                    Destination::new(alternative, destination.port()).unwrap()
+                )
+            );
         }
     }
 
@@ -546,14 +609,104 @@ mod opening_tests {
             ("192.0.2.19", 65_535, &b"192.0.2.19:65535\0"[..]),
             ("2001:DB8::42", 8443, &b"[2001:db8::42]:8443\0"[..]),
         ] {
-            check_open(host, port, wire, EMPTY_CONNECTED);
+            let destination = Destination::new(host, NonZeroU16::new(port).unwrap()).unwrap();
+            check_open(destination, wire, EMPTY_CONNECTED);
         }
     }
 
     #[test]
     fn relay_connected_accepts_empty_ipv4_and_ipv6_without_rebinding() {
+        let destination =
+            Destination::new("selected.example", NonZeroU16::new(443).unwrap()).unwrap();
         for reply in [EMPTY_CONNECTED, CONNECTED_IPV4, CONNECTED_IPV6] {
-            check_open("selected.example", 443, b"selected.example:443\0", reply);
+            check_open(destination, b"selected.example:443\0", reply);
         }
+    }
+
+    #[test]
+    fn relay_begin_encodes_opt_in_dns_flags_after_the_terminator() {
+        let destination = Destination::new("Mixed.Example", NonZeroU16::new(443).unwrap()).unwrap();
+        for (policy, wire) in [
+            (
+                ExitAddressFamily::Ipv6Allowed,
+                b"mixed.example:443\0\x00\x00\x00\x01",
+            ),
+            (
+                ExitAddressFamily::Ipv6Preferred,
+                b"mixed.example:443\0\x00\x00\x00\x05",
+            ),
+            (
+                ExitAddressFamily::Ipv6Only,
+                b"mixed.example:443\0\x00\x00\x00\x03",
+            ),
+        ] {
+            check_open(
+                destination.with_exit_address_family(policy).unwrap(),
+                wire,
+                EMPTY_CONNECTED,
+            );
+        }
+    }
+
+    #[test]
+    fn ip_literals_refuse_non_default_dns_policy_and_omit_default_flags() {
+        for (host, port, wire) in [
+            ("192.0.2.19", 443, &b"192.0.2.19:443\0"[..]),
+            ("2001:DB8::42", 8443, &b"[2001:db8::42]:8443\0"[..]),
+        ] {
+            let literal = Destination::new(host, NonZeroU16::new(port).unwrap()).unwrap();
+            for policy in [
+                ExitAddressFamily::Ipv6Allowed,
+                ExitAddressFamily::Ipv6Preferred,
+                ExitAddressFamily::Ipv6Only,
+            ] {
+                assert!(matches!(
+                    literal.with_exit_address_family(policy),
+                    Err(Error::Destination)
+                ));
+            }
+            let selected = literal
+                .with_exit_address_family(ExitAddressFamily::Default)
+                .unwrap();
+            assert_eq!(selected.exit_address_family(), ExitAddressFamily::Default);
+            check_open(selected, wire, EMPTY_CONNECTED);
+        }
+    }
+
+    #[test]
+    fn a_different_dns_policy_requires_both_slot_and_owner_authorization() {
+        let destination =
+            Destination::new("selected.example", NonZeroU16::new(443).unwrap()).unwrap();
+        let isolation = Isolation(NonZeroU64::MIN);
+        let request = Connect {
+            destination: destination
+                .with_exit_address_family(ExitAddressFamily::Ipv6Only)
+                .unwrap(),
+            isolation,
+            deadline: DEADLINE,
+        };
+        let slot = ConsumerSlot::new(destination, isolation);
+        assert!(matches!(
+            slot.connect::<OpeningOwner<'_>>(request, |_| panic!(
+                "different policy allocated a circuit"
+            )),
+            Err(Error::Unauthorized)
+        ));
+
+        let slot = ConsumerSlot::new(request.destination, isolation);
+        let mut stream = slot
+            .connect(request, |selected| {
+                Ok(OpeningOwner {
+                    admitted: Connect {
+                        destination,
+                        ..selected
+                    },
+                    begin: &[],
+                    reply: EMPTY_CONNECTED,
+                    sent: false,
+                })
+            })
+            .unwrap();
+        assert_eq!(stream.poll_open(), Err(Error::Unauthorized));
     }
 }

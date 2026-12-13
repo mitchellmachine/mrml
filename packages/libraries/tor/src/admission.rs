@@ -7,8 +7,8 @@
 
 use crate::wire::{RELAY_BODY_LEN, RelayMessage};
 use crate::{
-    CircuitTransport, Connect, ConsumerSlot, Destination, Error, Isolation, OutboundStream,
-    OwnedCircuit,
+    CircuitTransport, Connect, ConsumerSlot, Destination, Error, ExitAddressFamily, Isolation,
+    OutboundStream, OwnedCircuit,
 };
 use core::task::Poll;
 use mrml_network_lease::circuit::CircuitScope;
@@ -54,6 +54,10 @@ impl<'a, C: ScopedCircuitTransport> OwnerAdmission<'a, C> {
     }
 
     fn claim(&mut self, request: &Connect<'_, C::Time>) -> Result<OwnerCircuit<'a, C>, Error> {
+        // CircuitScope carries host and port. Its authorization is default-only.
+        if request.destination.exit_address_family() != ExitAddressFamily::Default {
+            return Err(Error::Unauthorized);
+        }
         if let Some(error) = self.closed {
             return Err(error);
         }
@@ -98,7 +102,8 @@ impl<C: ScopedCircuitTransport> CircuitTransport for OwnerCircuit<'_, C> {
     type Time = C::Time;
 
     fn authorizes(&self, request: &Connect<'_, Self::Time>) -> bool {
-        request.destination.host() == self.scope.host
+        request.destination.exit_address_family() == ExitAddressFamily::Default
+            && request.destination.host() == self.scope.host
             && request.destination.port() == self.scope.port
             && request.isolation.0 == self.scope.isolation
             && request.deadline == self.scope.deadline
@@ -148,6 +153,7 @@ impl<C: ScopedCircuitTransport> CircuitTransport for OwnerCircuit<'_, C> {
 
 impl ConsumerSlot<'_> {
     /// Claim the owner's exact circuit once. An absent proof is unavailable.
+    /// The current owner scope authorizes the default DNS address-family policy.
     /// This path has no allocator or alternate transport. A refused claim
     /// keeps the original handle in issuer custody.
     pub fn connect_owner<'s, 'r, C: ScopedCircuitTransport>(
@@ -162,5 +168,83 @@ impl ConsumerSlot<'_> {
         self.connect(stream_request(proof.scope)?, |request| {
             proof.claim(&request)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consumer::tests::fixture_scope;
+
+    struct FixtureCircuit(CircuitScope<'static, u64>);
+
+    impl ScopedCircuitTransport for FixtureCircuit {
+        fn authorizes_scope(&self, scope: &CircuitScope<'_, u64>) -> bool {
+            self.0 == *scope
+        }
+    }
+
+    impl CircuitTransport for FixtureCircuit {
+        type Time = u64;
+
+        fn authorizes(&self, _: &Connect<'_, u64>) -> bool {
+            // Exercise the scoped adapter even if the underlying transport
+            // independently accepts both DNS address-family policies.
+            true
+        }
+
+        fn now(&mut self) -> Result<u64, Error> {
+            Ok(2)
+        }
+
+        fn fill_entropy(&mut self, _: &mut [u8]) -> Result<(), Error> {
+            unreachable!()
+        }
+
+        fn poll_send(&mut self, _: u64, _: RelayMessage<'_>) -> Result<Poll<()>, Error> {
+            unreachable!()
+        }
+
+        fn poll_receive(
+            &mut self,
+            _: u64,
+            _: &mut [u8; RELAY_BODY_LEN],
+        ) -> Result<Poll<()>, Error> {
+            unreachable!()
+        }
+
+        fn fence(&mut self) {
+            unreachable!()
+        }
+
+        fn poll_drain(&mut self) -> Result<Poll<()>, Error> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn default_owner_scope_refuses_dns_opt_in_without_consuming_proof() {
+        let scope = fixture_scope();
+        let default = stream_request(scope).unwrap();
+        let opt_in = Connect {
+            destination: default
+                .destination
+                .with_exit_address_family(ExitAddressFamily::Ipv6Only)
+                .unwrap(),
+            ..default
+        };
+        let slot = ConsumerSlot::new(opt_in.destination, opt_in.isolation);
+        let mut proof = OwnerAdmission::fixture(scope, 2, FixtureCircuit(scope));
+
+        assert!(matches!(
+            slot.connect_owner(scope, Some(&mut proof)),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(proof.claim(&opt_in), Err(Error::Unauthorized)));
+
+        let circuit = proof.claim(&default).unwrap();
+        assert!(circuit.authorizes(&default));
+        assert!(!circuit.authorizes(&opt_in));
+        assert!(matches!(proof.claim(&default), Err(Error::Unavailable)));
     }
 }

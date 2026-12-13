@@ -126,7 +126,7 @@ impl<C: CircuitTransport> CircuitTransport for OwnedCircuit<'_, C> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::admission::{OwnerAdmission, ScopedCircuitTransport, stream_request};
     use mrml_network_lease::circuit::{CircuitRoute, CircuitScope};
@@ -507,7 +507,7 @@ mod tests {
         }
     }
 
-    fn fixture_scope() -> CircuitScope<'static, u64> {
+    pub(crate) fn fixture_scope() -> CircuitScope<'static, u64> {
         use core::num::{NonZeroU16, NonZeroU64};
         use mrml_network_lease::{
             StreamOperation,

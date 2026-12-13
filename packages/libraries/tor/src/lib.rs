@@ -18,6 +18,12 @@
 //! the connection is unavailable. The Network update lease remains specific to
 //! the updater.
 //!
+//! Build the destination with [Destination::with_exit_address_family] to opt
+//! into a DNS address-family policy. Use that same destination for the slot
+//! and the circuit owner's request. The exit resolves the hostname.
+//! [ConsumerSlot::connect_owner] accepts only the default policy with the
+//! current scoped owner contract.
+//!
 //! See `examples/echo_exchange.rs` for a Tor-only consumer that handles
 //! partial writes, short reads, and pending operations. The localhost fixture
 //! builds and drives that module with a bounded scratch buffer.
@@ -33,5 +39,6 @@ pub mod wire;
 pub use admission::{OwnerAdmission, OwnerCircuit, ScopedCircuitTransport};
 pub use consumer::{ConsumerSlot, OwnedCircuit};
 pub use stream::{
-    CircuitTransport, Connect, Destination, Error, Isolation, OutboundStream, RetiringStream,
+    CircuitTransport, Connect, Destination, Error, ExitAddressFamily, Isolation, OutboundStream,
+    RetiringStream,
 };
