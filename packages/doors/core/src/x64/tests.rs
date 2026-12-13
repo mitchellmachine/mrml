@@ -1,0 +1,318 @@
+use super::super::STD_OUTPUT_HANDLE;
+use super::*;
+
+const STACK_BASE: u64 = 0x7000;
+const ENTRY_RSP: u64 = STACK_BASE + 8;
+const FIFTH_SLOT: usize = 48;
+const COUNT_SLOT: usize = 69;
+const DATA_BASE: u64 = 0x1_4000_2000;
+const DATA: &[u8] = b"abcde";
+
+fn call<'a>(
+    console: &'a mut ConsoleX64<'_>,
+    operation: ConsoleImport,
+    frame: CallFrame,
+    stack: &mut [u8],
+) -> Result<CallOutcome<'a>, CallRefusal> {
+    let mut memory = ConsoleGuestBytes::new(STACK_BASE, stack, Some((DATA_BASE, DATA))).unwrap();
+    console.dispatch(operation, frame, &mut memory)
+}
+
+fn frame() -> CallFrame {
+    CallFrame {
+        rcx: 0,
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        rsp: ENTRY_RSP,
+    }
+}
+
+fn stdout(abi: &mut ConsoleX64<'_>, stack: &mut [u8]) -> u64 {
+    let outcome = call(
+        abi,
+        ConsoleImport::GetStdHandle,
+        CallFrame {
+            rcx: 0xabcd_9876_0000_0000 | u64::from(STD_OUTPUT_HANDLE),
+            ..frame()
+        },
+        stack,
+    )
+    .unwrap();
+    let CallOutcome::Returned { rax, stdout: None } = outcome else {
+        panic!("expected handle")
+    };
+    assert_ne!(rax, 0);
+    assert_ne!(rax, u64::MAX);
+    rax
+}
+
+fn write_frame(handle: u64) -> CallFrame {
+    CallFrame {
+        rcx: handle,
+        rdx: DATA_BASE,
+        r8: DATA.len() as u64,
+        r9: STACK_BASE + COUNT_SLOT as u64,
+        ..frame()
+    }
+}
+
+#[test]
+fn synchronous_write_zero_extends_bool_and_writes_the_little_endian_count() {
+    let mut console = [0; 8];
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(Some(&mut console)).unwrap());
+    let mut stack = [0xa5; 128];
+    stack[FIFTH_SLOT..FIFTH_SLOT + 8].fill(0);
+    let issued = stdout(&mut abi, &mut stack);
+    assert_eq!(stdout(&mut abi, &mut stack), issued);
+    let mut write = write_frame(issued);
+    write.r8 |= 0x8877_6655_0000_0000;
+    let original = stack;
+    let outcome = call(&mut abi, ConsoleImport::WriteFile, write, &mut stack).unwrap();
+    assert_eq!(
+        outcome,
+        CallOutcome::Returned {
+            rax: 1,
+            stdout: Some(DATA)
+        }
+    );
+    assert_eq!(outcome.event(), Some(GuestResultEvent::Stdout(DATA)));
+    assert_eq!(&stack[COUNT_SLOT..COUNT_SLOT + 4], &5u32.to_le_bytes());
+    assert_eq!(&stack[..COUNT_SLOT], &original[..COUNT_SLOT]);
+    assert_eq!(&stack[COUNT_SLOT + 4..], &original[COUNT_SLOT + 4..]);
+    assert_eq!(abi.console.output(), DATA);
+}
+
+#[test]
+fn zero_byte_write_commits_the_count_without_publishing_an_empty_event() {
+    let mut console = [0; 1];
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(Some(&mut console)).unwrap());
+    let mut stack = [0xa5; 128];
+    stack[FIFTH_SLOT..FIFTH_SLOT + 8].fill(0);
+    let token = stdout(&mut abi, &mut stack);
+    let write = CallFrame {
+        rdx: 0,
+        r8: 0,
+        ..write_frame(token)
+    };
+    let result = call(&mut abi, ConsoleImport::WriteFile, write, &mut stack).unwrap();
+    assert_eq!(
+        result,
+        CallOutcome::Returned {
+            rax: 1,
+            stdout: None
+        }
+    );
+    assert_eq!(result.event(), None);
+    assert_eq!(&stack[COUNT_SLOT..COUNT_SLOT + 4], &[0; 4]);
+    assert!(abi.console.output().is_empty());
+}
+
+#[test]
+fn output_handle_return_distinguishes_unsupported_selector_and_absent_grant() {
+    let mut stack = [0; 128];
+    let mut absent = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    assert_eq!(
+        call(
+            &mut absent,
+            ConsoleImport::GetStdHandle,
+            CallFrame { rcx: 0, ..frame() },
+            &mut stack
+        ),
+        Err(CallRefusal {
+            reason: RefusalReason::Fixture(FixtureError::UnsupportedSelector),
+            rax: Some(u64::MAX)
+        }),
+    );
+    assert_eq!(
+        call(
+            &mut absent,
+            ConsoleImport::GetStdHandle,
+            CallFrame {
+                rcx: u64::from(STD_OUTPUT_HANDLE),
+                ..frame()
+            },
+            &mut stack
+        ),
+        Err(CallRefusal {
+            reason: RefusalReason::Fixture(FixtureError::ConsoleNotGranted),
+            rax: Some(0)
+        }),
+    );
+}
+
+#[test]
+fn a_foreign_handle_without_local_issuance_cannot_write() {
+    let mut a_bytes = [0; 8];
+    let mut b_bytes = [0; 8];
+    let mut a = ConsoleX64::new(ConsoleFixture::new(Some(&mut a_bytes)).unwrap());
+    let mut b = ConsoleX64::new(ConsoleFixture::new(Some(&mut b_bytes)).unwrap());
+    let mut stack = [0; 128];
+    let foreign = stdout(&mut b, &mut stack);
+    for local_issued in [false, true] {
+        if local_issued {
+            assert_ne!(stdout(&mut a, &mut stack), foreign);
+        }
+        let before = stack;
+        assert_eq!(
+            call(
+                &mut a,
+                ConsoleImport::WriteFile,
+                write_frame(foreign),
+                &mut stack
+            ),
+            Err(CallRefusal::write_failed(RefusalReason::Fixture(
+                FixtureError::InvalidHandle
+            ))),
+        );
+        assert_eq!(stack, before);
+        assert!(a.console.output().is_empty());
+    }
+}
+
+#[test]
+fn rejected_writes_leave_the_count_and_existing_console_prefix_untouched() {
+    let mut console = [0; 5];
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(Some(&mut console)).unwrap());
+    let mut stack = [0xa5; 128];
+    stack[FIFTH_SLOT..FIFTH_SLOT + 8].fill(0);
+    let handle = stdout(&mut abi, &mut stack);
+    let base = write_frame(handle);
+    let prefix = CallFrame { r8: 2, ..base };
+    let event = call(&mut abi, ConsoleImport::WriteFile, prefix, &mut stack)
+        .unwrap()
+        .event();
+    assert_eq!(event, Some(GuestResultEvent::Stdout(b"ab")));
+    for (write, reason) in [
+        (
+            CallFrame {
+                rdx: DATA_BASE + 4,
+                ..base
+            },
+            RefusalReason::InvalidInput,
+        ),
+        (
+            CallFrame {
+                rdx: u64::MAX - 1,
+                ..base
+            },
+            RefusalReason::InvalidInput,
+        ),
+        (
+            CallFrame { r9: 0, ..base },
+            RefusalReason::InvalidBytesWritten,
+        ),
+        (
+            CallFrame {
+                r9: STACK_BASE + 126,
+                ..base
+            },
+            RefusalReason::InvalidBytesWritten,
+        ),
+        (
+            CallFrame {
+                r9: DATA_BASE,
+                ..base
+            },
+            RefusalReason::InvalidBytesWritten,
+        ),
+        (
+            CallFrame {
+                rdx: base.r9 - 1,
+                ..base
+            },
+            RefusalReason::OverlappingOutput,
+        ),
+        (
+            CallFrame {
+                r9: ENTRY_RSP,
+                ..base
+            },
+            RefusalReason::OverlappingOutput,
+        ),
+        (
+            CallFrame {
+                r9: ENTRY_RSP + 42,
+                ..base
+            },
+            RefusalReason::OverlappingOutput,
+        ),
+        (base, RefusalReason::Fixture(FixtureError::OutputLimit)),
+        (
+            CallFrame {
+                r8: (MAX_CONSOLE_BYTES + 1) as u64,
+                ..base
+            },
+            RefusalReason::Fixture(FixtureError::OutputLimit),
+        ),
+    ] {
+        let before = stack;
+        assert_eq!(
+            call(&mut abi, ConsoleImport::WriteFile, write, &mut stack),
+            Err(CallRefusal::write_failed(reason)),
+        );
+        assert_eq!(stack, before);
+        assert_eq!(abi.console.output(), b"ab");
+    }
+
+    stack[FIFTH_SLOT..FIFTH_SLOT + 8].copy_from_slice(&0x100u64.to_le_bytes());
+    let before = stack;
+    assert_eq!(
+        call(&mut abi, ConsoleImport::WriteFile, base, &mut stack),
+        Err(CallRefusal::write_failed(RefusalReason::OverlappedIo)),
+    );
+    assert_eq!(stack, before);
+    assert_eq!(abi.console.output(), b"ab");
+}
+
+#[test]
+fn memory_view_and_callee_stack_bounds_fail_closed() {
+    let mut stack = [0; 128];
+    assert!(ConsoleGuestBytes::new(0, &mut stack, None).is_none());
+    assert!(ConsoleGuestBytes::new(u64::MAX - 110, &mut stack, None).is_none());
+    assert!(
+        ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((STACK_BASE + 127, DATA))).is_none()
+    );
+
+    let mut out = [0; 8];
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(Some(&mut out)).unwrap());
+    let token = stdout(&mut abi, &mut stack);
+    for rsp in [ENTRY_RSP + 1, STACK_BASE + 88, u64::MAX - 7] {
+        let bad = CallFrame {
+            rsp,
+            ..write_frame(token)
+        };
+        let before = stack;
+        assert_eq!(
+            call(&mut abi, ConsoleImport::WriteFile, bad, &mut stack),
+            Err(CallRefusal::invalid_stack())
+        );
+        assert_eq!(stack, before);
+        assert!(abi.console.output().is_empty());
+    }
+}
+
+#[test]
+fn exit_is_terminal_and_uses_all_bits_of_ecx_without_a_return_value() {
+    for code in [0x0102_0325, u32::MAX] {
+        let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+        let mut stack = [0xa5; 128];
+        let before = stack;
+        let exit = CallFrame {
+            rcx: 0x5a5a_aaaa_0000_0000 | u64::from(code),
+            ..frame()
+        };
+        let outcome = call(&mut abi, ConsoleImport::ExitProcess, exit, &mut stack).unwrap();
+        assert_eq!(outcome, CallOutcome::Terminated(code));
+        assert_eq!(outcome.event(), Some(GuestResultEvent::Exit(code)));
+        assert_eq!(abi.console.exit_status(), Some(code));
+        assert_eq!(
+            call(&mut abi, ConsoleImport::ExitProcess, exit, &mut stack),
+            Err(CallRefusal {
+                reason: RefusalReason::Fixture(FixtureError::Exited),
+                rax: None
+            }),
+        );
+        assert_eq!(stack, before);
+    }
+}

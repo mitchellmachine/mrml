@@ -24,6 +24,7 @@ folder	+	packages/services/gitd/src/identity
 folder	+	packages/tests/tls-rsa-cutover/src
 folder	+	packages/tests/gitd-offline-intake/src
 folder	+	packages/doors/core/src
+folder	+	packages/doors/core/src/x64
 folder	+	packages/doors/core/fixtures
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery

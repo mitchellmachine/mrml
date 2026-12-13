@@ -1,0 +1,81 @@
+# MRML Doors Windows x64 console call adapter
+
+The portable [Doors x64 adapter](../packages/doors/core/src/x64/mod.rs) connects the three admitted `ConsoleImport`
+operations to one guest-local `ConsoleFixture`. An accepted nonempty write
+or termination produces a value-only `GuestResultEvent` for the
+result collector. The adapter operates on the captured callee frame and
+disposable byte views. Guest addresses select checked offsets only.
+
+## ABI and fixture behavior
+
+The fixture uses RCX, RDX, R8 and R9 for the first four integer or pointer
+arguments. At callee entry, RSP is 8 modulo 16. The return slot and the four
+home slots occupy 40 bytes, so WriteFile reads its fifth 64-bit argument
+at RSP + 40. DWORD and UINT inputs use the low 32 bits. Integer and HANDLE
+returns use RAX. ExitProcess produces a terminal outcome with a full
+unsigned 32-bit value. The adapter does not execute a guest return or read
+a return address as a target. [Microsoft x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170)
+
+| Import | Accepted behavior | Refusal within the fixture profile |
+| --- | --- | --- |
+| GetStdHandle | STD_OUTPUT_HANDLE returns an opaque 64-bit token issued by the current fixture. | Unsupported selectors return INVALID_HANDLE_VALUE. An absent stdout grant returns NULL. |
+| WriteFile | The current stdout handle, a checked input span, a writable DWORD output slot and a null OVERLAPPED pointer describe a synchronous write. TRUE is returned in RAX and the exact count is stored little-endian. A zero-length write stores zero and consumes no console record. | Invalid handle or data span, an absent or overlapping count slot, a non-null OVERLAPPED argument or an exceeded output grant returns FALSE. The prior count and console prefix remain intact and no event is produced. |
+| ExitProcess | The low 32 bits of RCX become the guest result, with no return to the application. | A call after termination produces no further result. |
+
+Malformed callee stack frames have a structured refusal with no return
+register value. The writable stack window must cover every inspected
+stack slot. The input may be wholly inside that window or inside a
+separate read-only image window. The count slot cannot overlap the input
+or the active return, home or fifth-argument slots. Zero bytes require no
+input dereference. File handles, asynchronous I/O and last-error
+interfaces remain outside this profile. On refusal the unchanged count is
+a fixture guarantee. The native WriteFile documentation describes setting
+a supplied count to zero before processing. [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle),
+[WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile),
+[ExitProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess)
+
+Wine 11.0 is a behavioral reference at the previously pinned
+`db11d0fe6a169c457e23d007e20404643d067aa8`. All adapter logic and synthetic
+test frames are first-party Rust. [First checkpoint source provenance](WINE_CONSOLE_CHECKPOINT.md#public-interface-references)
+
+## Hosted qualification
+
+Use Oracle 6 r2 at `725c06fe9f32c87125361fadd06faa19be82ee0a` and run
+`mrml test org.mrml.library.windows-compat --target windows --release`.
+Use `--target linux` for non-root Debian 13 WSL ext4 and
+`mrml build org.mrml.library.windows-compat --target native --release`
+for the freestanding compile.
+
+`ConsoleGuestBytes` holds disposable slices. Its private span checks are
+limited to one writable fixture window and one optional disjoint read-only
+input window. [Gigakernel guest mappings](../packages/system/kernel/src/vm.rs)
+and backend memory ownership stay with their existing owners.
+
+The separate offline integration replay requires the Doors PE package
+for `ConsolePePlan::bindings` and the shared `PeFileInspection` view for
+the original payload at RVA `0x2000`. It uses the Doors result collector
+for ordered records and `validate_after_teardown`. The result package
+re-exports the common `GuestResultEvent` from the Doors core in that
+integration. The adapter and its focused tests build with the core alone.
+The replay uses the exact first-party PE as data, checks the original
+25 console bytes and count at RSP + `0x3c`, and validates exit
+`0x00000025` and the full-width control `0x01020325`.
+
+## Runtime prerequisites
+
+The shared guest needs first-party ABI landing stubs, application-only
+mapping with final RX and R protections, and private staging for the
+guest-address views. The broker needs authenticated ingress for the
+exact console and exit projection. Before live publication, the generic
+[application lifecycle](../packages/system/kernel/src/application_microvm.rs)
+and [projection owner](../packages/system/kernel/src/microvm_projection.rs)
+must attest teardown and retirement for the same launch.
+
+The existing [KVM](../packages/tools/vmm/kvm-run/src/main.rs) and
+[WHP](../packages/tools/vmm/whp-run/src/main.rs) projection owners check
+the endpoint and finish capability, RAM and vCPU retirement after guest
+destruction. They return `Result<()>` today. The lifecycle owner that
+completes those operations is the place to issue the matching typed
+projection-retirement receipt. The native Gigakernel path still needs its
+Doors application factory and ingress wired to the same lifecycle.
+Guest execution remains unverified on Gigakernel, KVM, and WHPX.

@@ -5,8 +5,17 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+pub mod x64;
+
 pub const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
 pub const MAX_CONSOLE_BYTES: usize = 4096;
+
+/// Value-only events staged for the Doors application result collector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuestResultEvent<'a> {
+    Stdout(&'a [u8]),
+    Exit(u32),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsoleImport {
