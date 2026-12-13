@@ -1,8 +1,18 @@
 use core::ops::Range;
 
-use super::{PeError, PeImage, overlaps, split_u32_pair, walk_relocations};
+use super::{PeError, PeImage, PeSection, overlaps, split_u32_pair, walk_relocations};
 
 const COFF_DLL: u16 = 0x2000;
+
+/// Checked section metadata from a file inspection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeFileSection {
+    /// The RVA, raw file extent, and declared access flags. Its virtual size
+    /// is the larger of the declared logical size and raw size.
+    pub section: PeSection,
+    /// The declared VirtualSize, before accounting for raw alignment padding.
+    pub logical_size: u32,
+}
 
 /// An inert view of a checked PE32+ file, including its directory records.
 /// It exposes neither a loadable image nor any mapping or relocation writes.
@@ -61,6 +71,26 @@ impl<'a> PeFileInspection<'a> {
         self.image.image_size()
     }
 
+    /// The checked file-backed header extent starts at file offset and RVA zero.
+    pub const fn headers_size(&self) -> u32 {
+        self.image.headers_size()
+    }
+
+    pub const fn section_count(&self) -> usize {
+        self.image.section_count()
+    }
+
+    /// Reads metadata for one section already checked by the PE parser.
+    pub fn section(&self, index: usize) -> Result<PeFileSection, PeError> {
+        let section = self.image.section(index)?;
+        let record = &self.image.sections[index];
+        let logical_size = u32::from_le_bytes(record[8..12].try_into().unwrap());
+        Ok(PeFileSection {
+            section,
+            logical_size,
+        })
+    }
+
     pub fn read_only_data(&self, rva: u32, size: u32) -> Result<&'a [u8], PeError> {
         self.read_only_tail(rva)?
             .get(..size as usize)
@@ -70,13 +100,15 @@ impl<'a> PeFileInspection<'a> {
     /// Returns the readable, file-backed logical tail of one R-only section.
     /// Alignment padding, virtual zero-fill and executable data are excluded.
     pub fn read_only_tail(&self, rva: u32) -> Result<&'a [u8], PeError> {
-        for (index, record) in self.image.sections.iter().enumerate() {
-            let section = self.image.section(index)?;
+        for index in 0..self.section_count() {
+            let PeFileSection {
+                section,
+                logical_size,
+            } = self.section(index)?;
             if !section.readable() || section.writable() || section.executable() {
                 continue;
             }
-            let logical_bytes = u32::from_le_bytes(record[8..12].try_into().unwrap());
-            let backed_bytes = logical_bytes.min(section.file_size());
+            let backed_bytes = logical_size.min(section.file_size());
             if let Some(offset) = rva.checked_sub(section.virtual_address())
                 && offset < backed_bytes
             {
@@ -105,5 +137,29 @@ impl<'a> PeFileInspection<'a> {
             Ok(())
         })?;
         Ok(overlap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::valid_pe;
+    use super::*;
+
+    #[test]
+    fn exposes_checked_headers_and_distinct_logical_and_raw_section_sizes() {
+        let bytes = valid_pe();
+        let inspected = PeFileInspection::parse(&bytes, 0x2000).unwrap();
+        assert_eq!(inspected.headers_size(), 0x200);
+        assert_eq!(inspected.section_count(), 1);
+        let checked = inspected.section(0).unwrap();
+        assert_eq!(checked.logical_size, 0x20);
+        assert_eq!(checked.section.virtual_address(), 0x1000);
+        assert_eq!(checked.section.virtual_size(), 0x200);
+        assert_eq!(checked.section.file_offset(), 0x200);
+        assert_eq!(checked.section.file_size(), 0x200);
+        assert!(checked.section.readable());
+        assert!(!checked.section.writable());
+        assert!(checked.section.executable());
+        assert_eq!(inspected.section(1), Err(PeError::InvalidSection));
     }
 }

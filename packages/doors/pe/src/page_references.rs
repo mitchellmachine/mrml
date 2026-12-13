@@ -15,6 +15,7 @@ const PAGE_BYTES: u32 = PAGE_SIZE as u32;
 pub enum ConsoleSectionIntent {
     ReadOnly,
     ReadExecute,
+    ReadWrite,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -42,26 +43,27 @@ pub struct ConsolePePageReferences {
 
 impl ConsolePePlan<'_> {
     pub fn page_references(&self) -> Result<ConsolePePageReferences, ConsolePeError> {
-        if self.image_size == 0
-            || self.image_size > MAX_CONSOLE_PE_BYTES
-            || !self.image_size.is_multiple_of(PAGE_BYTES)
+        let image_size = self.image_size();
+        if image_size == 0
+            || image_size > MAX_CONSOLE_PE_BYTES
+            || !image_size.is_multiple_of(PAGE_BYTES)
         {
             return Err(PeError::InvalidImageSize.into());
         }
         // The checked inspection requires a logical, file-backed RX entry
         // byte. The import plan validated the full read-only IAT extent.
         let entry = span(
-            self.entry_rva,
+            self.entry_rva(),
             1,
-            self.image_size,
+            image_size,
             ConsoleSectionIntent::ReadExecute,
         )?;
-        let file_backed_iat = bounded_span(self.iat_rva, TABLE_BYTES, self.image_size)?;
+        let file_backed_iat = bounded_span(self.iat_rva, TABLE_BYTES, image_size)?;
         let import_page = |binding: ConsoleImportBinding| -> Result<_, PeError> {
             let span = span(
                 binding.iat_rva,
                 THUNK_BYTES,
-                self.image_size,
+                image_size,
                 ConsoleSectionIntent::ReadOnly,
             )?;
             if span.file_backed_rva.start < file_backed_iat.start

@@ -35,14 +35,21 @@ full file-backed IAT extent, including its terminator. It uses checked
 section intent explicit for the cited bytes. The table can span pages, so
 slots are checked individually.
 
-The inspection view exposes entry and image size, directory records and
-read-only file bytes. The remaining offline layout needs inspection-only
-access to checked header coverage and to each section's RVA, logical
-virtual length, file offset and length, and permission flags. The logical
-length and file length are both needed to distinguish raw padding from
-virtual zero-fill. Whole-image holes require the complete checked set of
-header and section extents. The page references leave bytes outside their
-cited spans unclassified.
+## Offline image layout
+
+`PeFileInspection` reports the declared file-backed header coverage and the
+checked section records. Each record retains the logical virtual size, raw
+file extent and access flags. `ConsolePePlan::layout` uses those records to
+describe image-relative logical ranges, file-backed prefixes and zero-fill
+tails. Raw file padding beyond the logical range stays visible in the raw
+file extent and contributes no logical coverage.
+
+The page summary reports uniform intent only when the covered extents agree.
+It reports conflicting intent when they differ and leaves a page unclassified
+when no declared header or logical section touches it. Bytes between covered
+extents remain unclassified even within a page with uniform intent. The
+layout grants no mapping or execution authority and specifies no final page
+permissions.
 
 ## Hosted qualification
 
@@ -54,7 +61,9 @@ refusal, alternate DLL and function names, the GUI subsystem, reads from
 writable sections, and base relocation records that overlap the address table.
 The page-reference cases cover split-page IAT slots and refusal of empty,
 overflowing or out-of-image page spans. They use first-party synthetic
-images for inspection only. Run the hosted
+images for inspection only. The layout tests cover raw padding, virtual
+zero-fill, a section with no file backing, a whole-page hole and the
+conflicting-intent rule. Run the hosted
 Gigakernel suite with `mrml test org.mrml.system.kernel --target PLATFORM --release`,
 where `PLATFORM` is `windows` or `linux`.
 
@@ -71,6 +80,7 @@ output path in the workspace. Windows executable output should use `.exe`.
 rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib packages/doors/pe/fixtures/inspect_console.rs -o INSPECTOR
 INSPECTOR target/doors/reference/console.exe
 INSPECTOR --page-references target/doors/reference/console.exe
+INSPECTOR --layout target/doors/reference/console.exe
 ~~~
 
 Both hosts reported an entry RVA of `0x1000`, an image size of `0xb000` and
@@ -88,6 +98,9 @@ The second replay also reports the RX entry page at `0x1000`, the complete
 file-backed IAT span `[0x21d0, 0x21f0)`, and each slot on the R page at
 `0x2000`. These references describe immutable fixture data and section
 intent. Actual mapping and runtime evidence remain pending.
+
+The layout replay reports checked header coverage, section extents and the
+observed access intent of each image-relative page.
 
 The public Wine and Microsoft references and the Windows execution receipt
 remain in the [first-party console checkpoint](WINE_CONSOLE_CHECKPOINT.md).

@@ -1,7 +1,7 @@
 use crate::{FrameAllocator, MemoryError, PAGE_SIZE, PhysAddr};
 
 mod file_inspection;
-pub use file_inspection::PeFileInspection;
+pub use file_inspection::{PeFileInspection, PeFileSection};
 
 const DOS_MAGIC: u16 = 0x5a4d;
 const PE_SIGNATURE: u32 = 0x0000_4550;

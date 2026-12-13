@@ -105,6 +105,73 @@ fn console_image(module: &[u8], names: [&[u8]; 3]) -> [u8; 0x600] {
 const SUPPORTED: [&[u8]; 3] = [b"ExitProcess", b"GetStdHandle", b"WriteFile"];
 
 #[test]
+fn describes_file_backing_zero_fill_and_unclassified_pages_separately() {
+    let mut bytes = console_image(b"kernel32.dll", SUPPORTED);
+    write_u16(&mut bytes, PE + 6, 3);
+    write_u32(&mut bytes, OPTIONAL + 56, 0x6000);
+    write_u32(&mut bytes, SECTIONS + 8, 0x40);
+    write_u32(&mut bytes, SECTIONS + 40 + 8, 0x1300);
+    section(&mut bytes, SECTIONS + 80, b".bss", 0x4000, 0, 0xc000_0080);
+    write_u32(&mut bytes, SECTIONS + 80 + 16, 0);
+
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    let layout = plan.layout();
+    assert_eq!(layout.header_file_backed_rva(), 0..0x200);
+    let mut sections = layout.sections();
+    assert_eq!(sections.len(), 3);
+    assert_eq!(
+        sections.next().unwrap().unwrap(),
+        ConsoleSectionLayout {
+            logical_rva: 0x1000..0x1040,
+            raw_file: 0x200..0x400,
+            file_backed_rva: 0x1000..0x1040,
+            zero_fill_rva: 0x1040..0x1040,
+            intent: ConsoleSectionIntent::ReadExecute,
+        }
+    );
+    assert_eq!(
+        sections.next().unwrap().unwrap(),
+        ConsoleSectionLayout {
+            logical_rva: 0x2000..0x3300,
+            raw_file: 0x400..0x600,
+            file_backed_rva: 0x2000..0x2200,
+            zero_fill_rva: 0x2200..0x3300,
+            intent: ConsoleSectionIntent::ReadOnly,
+        }
+    );
+    assert_eq!(
+        sections.next().unwrap().unwrap(),
+        ConsoleSectionLayout {
+            logical_rva: 0x4000..0x4200,
+            raw_file: 0..0,
+            file_backed_rva: 0x4000..0x4000,
+            zero_fill_rva: 0x4000..0x4200,
+            intent: ConsoleSectionIntent::ReadWrite,
+        }
+    );
+    assert!(sections.next().is_none());
+    assert_eq!(
+        layout.page_intent(0),
+        Ok(ConsolePageIntent::Uniform(ConsoleSectionIntent::ReadOnly))
+    );
+    assert_eq!(
+        layout.page_intent(0x3000),
+        Ok(ConsolePageIntent::Uniform(ConsoleSectionIntent::ReadOnly))
+    );
+    assert_eq!(
+        layout.page_intent(0x4000),
+        Ok(ConsolePageIntent::Uniform(ConsoleSectionIntent::ReadWrite))
+    );
+    assert_eq!(
+        layout.page_intent(0x5000),
+        Ok(ConsolePageIntent::Unclassified)
+    );
+    assert_eq!(layout.page_intent(0x5001), Err(PeError::InvalidSection));
+    assert_eq!(layout.page_intent(0x6000), Err(PeError::InvalidSection));
+    assert_eq!(layout.page_intent(u32::MAX), Err(PeError::InvalidSection));
+}
+
+#[test]
 fn associates_the_entry_and_symbolic_slots_with_checked_file_backed_pages() {
     let bytes = console_image(b"Kernel32.DLL", SUPPORTED);
     let plan = ConsolePePlan::from_bytes(&bytes).unwrap();

@@ -6,7 +6,9 @@
 use mrml_kernel::{PeError, PeFileInspection};
 use mrml_windows_compat::{ConsoleImport, resolve_named_import};
 
+mod layout;
 mod page_references;
+pub use layout::{ConsolePageIntent, ConsolePeLayout, ConsoleSectionLayout};
 pub use page_references::{
     ConsoleImportPage, ConsolePageSpan, ConsolePePageReferences, ConsoleSectionIntent,
 };
@@ -43,8 +45,7 @@ pub struct ConsoleImportBinding {
 /// pointer or proof that it is authorized to map or execute the image.
 pub struct ConsolePePlan<'a> {
     encoded: &'a [u8],
-    entry_rva: u32,
-    image_size: u32,
+    image: PeFileInspection<'a>,
     iat_rva: u32,
     bindings: [ConsoleImportBinding; IMPORT_COUNT],
 }
@@ -124,8 +125,7 @@ impl<'a> ConsolePePlan<'a> {
 
         Ok(Self {
             encoded,
-            entry_rva: image.entry_rva(),
-            image_size: image.image_size(),
+            image,
             iat_rva: iat,
             bindings: [stdout, write, exit],
         })
@@ -136,11 +136,11 @@ impl<'a> ConsolePePlan<'a> {
     }
 
     pub const fn entry_rva(&self) -> u32 {
-        self.entry_rva
+        self.image.entry_rva()
     }
 
     pub const fn image_size(&self) -> u32 {
-        self.image_size
+        self.image.image_size()
     }
 
     pub const fn bindings(&self) -> &[ConsoleImportBinding; IMPORT_COUNT] {

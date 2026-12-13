@@ -2,18 +2,20 @@
 
 #![forbid(unsafe_code)]
 
-use mrml_kernel::{MAX_KERNEL_IMAGE_BYTES, MAX_SERVICE_IMAGE_BYTES, PeError, PeImage};
+use mrml_kernel::{MAX_KERNEL_IMAGE_BYTES, MAX_SERVICE_IMAGE_BYTES, PAGE_SIZE, PeError, PeImage};
 use mrml_windows_compat_pe::{ConsolePePlan, MAX_CONSOLE_PE_BYTES};
 use std::fs::File;
 use std::io::Read;
+use std::ops::Range;
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     const USAGE: &str =
-        "expected [--page-references] followed by the first-party console fixture path";
+        "expected [--page-references|--layout] followed by the first-party console fixture path";
     let first = args.next().ok_or(USAGE)?;
     let include_pages = first == "--page-references";
-    let path = if include_pages {
+    let include_layout = first == "--layout";
+    let path = if include_pages || include_layout {
         args.next().ok_or(USAGE)?
     } else {
         first
@@ -82,6 +84,36 @@ fn main() -> Result<(), String> {
                 page.span.section_intent,
             );
         }
+    }
+    if include_layout {
+        print_layout(&plan)?;
+    }
+    Ok(())
+}
+
+fn print_layout(plan: &ConsolePePlan<'_>) -> Result<(), String> {
+    let display = |range: Range<u32>| format!("{:#x}..{:#x}", range.start, range.end);
+    let layout = plan.layout();
+    println!(
+        "header_file_backed_rva={}",
+        display(layout.header_file_backed_rva())
+    );
+    for (index, section) in layout.sections().enumerate() {
+        let section = section.map_err(|error| format!("section inspection refused: {error:?}"))?;
+        println!(
+            "section={index} logical_rva={} raw_file={} backed_rva={} zero_fill_rva={} intent={:?}",
+            display(section.logical_rva),
+            display(section.raw_file),
+            display(section.file_backed_rva),
+            display(section.zero_fill_rva),
+            section.intent,
+        );
+    }
+    for page_rva in (0..plan.image_size()).step_by(PAGE_SIZE as usize) {
+        let intent = layout
+            .page_intent(page_rva)
+            .map_err(|error| format!("page intent refused: {error:?}"))?;
+        println!("page_rva={page_rva:#x} intent={intent:?}");
     }
     Ok(())
 }
