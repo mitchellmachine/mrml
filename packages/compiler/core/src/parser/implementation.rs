@@ -10562,19 +10562,37 @@ impl<'source> Parser<'source> {
         Ok(module)
     }
 
+    fn with_source_features(mut self, features: SourceFeatures<'source>) -> Self {
+        self.configuration_features = Some(features);
+        self
+    }
+
     /// Parses a module for source inspection with an explicit target and feature set.
     ///
     /// Feature names match raw or unescaped string operands exactly. The returned
     /// module borrows the set so later enum variant lookups use the same configuration.
     /// The feature set applies to configuration attributes during module parsing.
     pub fn parse_module_with_features<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
-        mut self,
+        self,
         target: crate::TargetLayout,
         features: SourceFeatures<'source>,
     ) -> Result<Module<'source, MAX_ITEMS, MAX_PARAMETERS>, ParseError> {
-        self.configuration_target = Some(target);
-        self.configuration_features = Some(features);
-        self.parse_module()
+        self.with_target_layout(target)
+            .with_source_features(features)
+            .parse_module()
+    }
+
+    /// Reports the number of enabled items without returning the module arena.
+    pub fn inspect_module_item_count<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        self,
+        target: crate::TargetLayout,
+        features: SourceFeatures<'source>,
+    ) -> Result<usize, ParseError> {
+        let mut module = Module::<MAX_ITEMS, MAX_PARAMETERS>::empty();
+        self.with_target_layout(target)
+            .with_source_features(features)
+            .parse_empty_module_into(&mut module)?;
+        Ok(module.item_count())
     }
 
     // Keep the large module out of the parser's return value on the compile path.

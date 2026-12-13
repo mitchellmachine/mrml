@@ -663,7 +663,10 @@ layout and a caller-owned `SourceFeatures` set of up to 64 enabled names.
 Configuration attributes match `feature = "name"` against that set, including
 an explicitly empty set. Feature predicates remain outside the artifact
 frontend, as do enabled module and external crate loading and test artifact
-compilation.
+compilation. Use `mrml-rustc --inspect-source INPUT --target-os linux|windows
+--features [NAME ...]` to parse a bounded source file and report the active
+item count. A bare `--features` explicitly selects an empty set. Inspection
+uses configuration attributes and produces no compiled artifact.
 Scalar module initializers and module-resolved array lengths accept
 unqualified `cfg!` with one supported predicate and an optional trailing
 comma. It produces a Boolean with the same target configuration as the

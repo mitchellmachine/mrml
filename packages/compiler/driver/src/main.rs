@@ -21,7 +21,8 @@ use mrml_rustc::{
     MAX_LINK_INPUTS,
     MAX_LINK_RELOCATIONS, MAX_PE_READONLY_RELOCATIONS, MAX_PE_RUNTIME_FUNCTIONS, ObjectFormat,
     PeDataKind, PeImageRelativeTarget, PeReadonlyAbsoluteRelocation, PeRuntimeFunction,
-    PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, TargetLayout,
+    PeWritableData, PeWritableRelocation, PeWritableRelocationTarget, Parser, SourceFeatures,
+    TargetLayout,
     compile_hosted_source_function_with_imports, decode_unix_archive,
     decode_x86_64_coff_readonly_absolute_relocations_with_section_identities_from_inventory,
     decode_x86_64_coff_runtime_functions_with_section_identities,
@@ -287,6 +288,9 @@ static WINDOWS_STACK_RESERVE: [u8; 16] = *b"/STACK:33554432 ";
 #[cfg_attr(test, allow(dead_code))]
 fn application_main() -> Result<()> {
     let arguments = mrml_runtime::command_arguments();
+    if arguments.get(1).is_some_and(|mode| mode == "--inspect-source") {
+        return inspect_source(&arguments[2..]);
+    }
     if arguments.len() >= 7
         && arguments[1] == "--link-coff"
         && arguments[arguments.len() - 4] == "--entry"
@@ -468,6 +472,78 @@ fn application_main() -> Result<()> {
             write_linked_elf(&[object.bytes()], &[0], &[0], symbol, output)?;
         }
     }
+    Ok(())
+}
+
+const SOURCE_INSPECTION_USAGE: &str =
+    "expected --inspect-source INPUT --target-os linux|windows --features [NAME ...]";
+
+struct SourceInspection<'a> {
+    input: &'a str,
+    target: TargetLayout,
+    features: SourceFeatures<'a>,
+}
+
+fn parse_source_inspection<'a>(
+    arguments: &'a [Text],
+    names: &'a mut [&'a str; SourceFeatures::MAX_NAMES],
+) -> Result<SourceInspection<'a>> {
+    let [input, target_flag, os, feature_flag, enabled @ ..] = arguments else {
+        return Err(anyhow!("{}", SOURCE_INSPECTION_USAGE));
+    };
+    if target_flag != "--target-os" || feature_flag != "--features" {
+        return Err(anyhow!("{}", SOURCE_INSPECTION_USAGE));
+    }
+    let os = match os.as_str() {
+        "linux" => HostedTargetOs::Linux,
+        "windows" => HostedTargetOs::Windows,
+        _ => return Err(anyhow!("source inspection target OS must be linux or windows")),
+    };
+    let max_names = names.len();
+    let names = names.get_mut(..enabled.len()).ok_or_else(|| {
+        anyhow!("source inspection allows at most {} feature names", max_names)
+    })?;
+    for (name, argument) in names.iter_mut().zip(enabled) {
+        let argument = argument.as_str();
+        if argument.is_empty() || argument.starts_with('-') {
+            return Err(anyhow!("expected a feature name after --features"));
+        }
+        *name = argument;
+    }
+    let features = SourceFeatures::new(names)
+        .ok_or_else(|| anyhow!("source inspection allows at most {} feature names", max_names))?;
+    Ok(SourceInspection {
+        input: input.as_str(),
+        target: TargetLayout::hosted_x86_64(os),
+        features,
+    })
+}
+
+fn inspect_source_item_count<const ITEMS: usize, const PARAMETERS: usize>(
+    request: SourceInspection<'_>,
+    source: &str,
+) -> Result<usize> {
+    Parser::new(source)
+        .inspect_module_item_count::<ITEMS, PARAMETERS>(request.target, request.features)
+        .map_err(|error| {
+            format_compile_error(
+                request.input,
+                source,
+                CompileError {
+                    kind: CompileErrorKind::Parse(error.kind),
+                    span: Some(error.span),
+                },
+            )
+        })
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn inspect_source(arguments: &[Text]) -> Result<()> {
+    let mut names = [""; SourceFeatures::MAX_NAMES];
+    let request = parse_source_inspection(arguments, &mut names)?;
+    let source = mrml_runtime::read_file_text_bounded(request.input, MAX_SOURCE_BYTES)?;
+    let count = inspect_source_item_count::<MAX_ITEMS, MAX_PARAMETERS>(request, &source)?;
+    println!("parsed {} active source items", count);
     Ok(())
 }
 
@@ -3404,6 +3480,51 @@ mod tests {
         object[18..20].copy_from_slice(&4u16.to_le_bytes());
         object[20..].copy_from_slice(payload);
         object
+    }
+
+    #[test]
+    fn source_inspection_supplies_only_explicit_target_and_features() {
+        let source = "#[cfg(all(unix, feature = \"trace\"))] fn tracing() {} fn always() {}";
+        for (os, feature, expected) in [
+            ("linux", Some("trace"), 2),
+            ("windows", Some("trace"), 1),
+            ("linux", None, 1),
+        ] {
+            let mut arguments = std::vec![
+                Text::from("input.rs"),
+                Text::from("--target-os"),
+                Text::from(os),
+                Text::from("--features"),
+            ];
+            arguments.extend(feature.map(Text::from));
+            let mut names = [""; SourceFeatures::MAX_NAMES];
+            let request = parse_source_inspection(&arguments, &mut names).unwrap();
+            assert_eq!(inspect_source_item_count::<2, 0>(request, source).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn source_inspection_rejects_missing_and_invalid_feature_arguments() {
+        let prefix = ["input.rs", "--target-os", "linux"];
+        for suffix in [&[][..], &["--features", "--emit"][..], &["--features", ""][..]] {
+            let arguments: std::vec::Vec<_> =
+                prefix.into_iter().chain(suffix.iter().copied()).map(Text::from).collect();
+            let mut names = [""; SourceFeatures::MAX_NAMES];
+            assert!(parse_source_inspection(&arguments, &mut names).is_err());
+        }
+
+        let mut arguments: std::vec::Vec<_> = prefix.into_iter().map(Text::from).collect();
+        arguments.push(Text::from("--features"));
+        arguments.extend((0..SourceFeatures::MAX_NAMES).map(|_| Text::from("trace")));
+        let mut names = [""; SourceFeatures::MAX_NAMES];
+        assert!(parse_source_inspection(&arguments, &mut names).is_ok());
+
+        arguments.push(Text::from("extra"));
+        let mut names = [""; SourceFeatures::MAX_NAMES];
+        let Err(error) = parse_source_inspection(&arguments, &mut names) else {
+            panic!("expected excess feature names to be rejected");
+        };
+        assert_eq!(error.as_str(), "source inspection allows at most 64 feature names");
     }
 
     #[test]
