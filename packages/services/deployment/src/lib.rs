@@ -190,7 +190,6 @@ pub struct PreparedActivation {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ValidatedActivation {
-    slot: usize,
     active: ActivatedSystemGeneration,
     active_release: Option<ActivatedSystemRelease>,
     next_activation_sequence: u64,
@@ -317,7 +316,6 @@ impl<const CANDIDATES: usize> DeploymentService<CANDIDATES> {
         prepared: PreparedActivation,
     ) -> Result<ValidatedActivation, DeploymentError> {
         self.authorize(capabilities, control, Rights::CONTROL)?;
-        let slot_index = prepared.candidate.slot as usize;
         let active = self.preview_activation(prepared)?;
         let active_release = self.preview_release(prepared)?;
         let next_activation_sequence = self
@@ -325,7 +323,6 @@ impl<const CANDIDATES: usize> DeploymentService<CANDIDATES> {
             .checked_add(1)
             .ok_or(DeploymentError::GenerationExhausted)?;
         Ok(ValidatedActivation {
-            slot: slot_index,
             active,
             active_release,
             next_activation_sequence,
@@ -337,7 +334,15 @@ impl<const CANDIDATES: usize> DeploymentService<CANDIDATES> {
         validated: ValidatedActivation,
     ) -> ActivatedSystemGeneration {
         self.next_activation_sequence = validated.next_activation_sequence;
-        self.candidates[validated.slot] = None;
+        // The new generation floor applies to candidates staged before this commit too.
+        for slot in &mut self.candidates {
+            if slot
+                .as_ref()
+                .is_some_and(|slot| slot.candidate.generation <= validated.active.generation())
+            {
+                *slot = None;
+            }
+        }
         self.active = Some(validated.active);
         self.active_release = validated.active_release;
         validated.active
@@ -2771,6 +2776,38 @@ mod tests {
             service.commit_activation(&capabilities, control, prepared),
             Err(DeploymentError::StaleActivation)
         );
+    }
+
+    #[test]
+    fn publication_expires_superseded_candidates_and_preserves_later_staging() {
+        let (caps, control, inspect) = authority();
+        let mut service = DeploymentService::<3>::new(ObjectId(0x4445_504c_4f59)).unwrap();
+        let older = service.stage(&caps, control, candidate(7, 7)).unwrap();
+        let selected = service.stage(&caps, control, candidate(8, 8)).unwrap();
+        let later = service.stage(&caps, control, candidate(9, 9)).unwrap();
+        let selected = service
+            .prepare_activation(&caps, control, selected, None)
+            .unwrap();
+        assert_eq!(
+            service.commit_activation(&caps, inspect, selected),
+            Err(DeploymentError::Unauthorized)
+        );
+        assert!(service.slot(older).is_ok());
+        let active = service.commit_activation(&caps, control, selected).unwrap();
+        let current = Some((active.generation(), active.activation_sequence()));
+        let replacement = service.stage(&caps, control, candidate(10, 10)).unwrap();
+        assert_eq!(replacement.slot, older.slot);
+        assert_eq!(
+            service.prepare_activation(&caps, control, older, current),
+            Err(DeploymentError::InvalidCandidate)
+        );
+        assert_eq!(service.active(&caps, inspect), Ok(Some(active)));
+        service
+            .prepare_activation(&caps, control, later, current)
+            .unwrap();
+        service
+            .prepare_activation(&caps, control, replacement, current)
+            .unwrap();
     }
 
     #[test]
