@@ -4,6 +4,7 @@
 pub mod auth_challenge;
 pub mod certs;
 pub mod netinfo;
+pub mod padding_negotiate;
 pub mod versions;
 
 const CELL_BODY_LEN: usize = 509;
