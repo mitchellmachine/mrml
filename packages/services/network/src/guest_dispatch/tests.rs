@@ -1591,6 +1591,133 @@ mod bridge {
 
 
     #[test]
+    fn hosted_startup_refuses_recycled_reply_token_before_consuming_offer() {
+        use crate::guest_dispatch::startup::{
+            BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, Startup, StartupError,
+        };
+        use mrml_kernel::arch::x86_64::UserContext;
+        use mrml_kernel::{Capability, ObjectId, PhysAddr, Priority, Rights, TaskId, TaskRuntime};
+
+        struct Bootstrap<'a> {
+            runtime: &'a TaskRuntime<3, 2>,
+            launcher_control: Capability,
+            updater_control: Capability,
+        }
+
+        impl BootstrapIo for Bootstrap<'_> {
+            fn authorizes(&self, routes: &InstalledRoutes) -> bool {
+                let control = ObjectId(routes.control_object.get());
+                [
+                    (routes.launcher, self.launcher_control, control),
+                    (routes.updater, self.updater_control, control),
+                    (
+                        routes.guest,
+                        Capability::from_token(routes.reply_token.get()),
+                        ObjectId(routes.reply_object.get()),
+                    ),
+                ]
+                .into_iter()
+                .all(|(peer, handle, object)| {
+                    self.runtime
+                        .authorize_capability_exact(
+                            TaskId::from_token(peer.task_token()),
+                            handle,
+                            Rights::SIGNAL,
+                            object,
+                        )
+                        .is_ok()
+                })
+            }
+
+            fn receive_control(
+                &mut self,
+                _: &InstalledRoutes,
+                _: &mut [u8],
+            ) -> Option<ControlReceipt> {
+                panic!("startup admission must not receive")
+            }
+
+            fn reply(&mut self, _: &InstalledRoutes, _: &[u8]) -> bool {
+                panic!("startup admission must not reply")
+            }
+        }
+
+        let context =
+            |root| UserContext::new(PhysAddr::new(root).unwrap(), 0x40_0000, 0x70_0000).unwrap();
+        let mut runtime = TaskRuntime::<3, 2>::new(1000, 1).unwrap();
+        let launcher = runtime
+            .create(Priority::NORMAL, context(0x20_0000))
+            .unwrap();
+        let network = runtime
+            .create_for_construction(Priority::NORMAL, context(0x30_0000))
+            .unwrap();
+        let updater = runtime
+            .create(Priority::NORMAL, context(0x40_0000))
+            .unwrap();
+        let control = ObjectId(17);
+        let reply_object = ObjectId(18);
+        let mut signal = |task, object| {
+            runtime
+                .capabilities_mut(task)
+                .unwrap()
+                .insert(object, Rights::SIGNAL)
+                .unwrap()
+        };
+        let launcher_control = signal(launcher, control);
+        let updater_control = signal(updater, control);
+        let stale_reply = signal(network, reply_object);
+        runtime.revoke_capability(network, stale_reply).unwrap();
+        let current_reply = runtime
+            .capabilities_mut(network)
+            .unwrap()
+            .insert(reply_object, Rights::SIGNAL)
+            .unwrap();
+        assert_eq!(stale_reply.token() as u32, current_reply.token() as u32);
+        assert_ne!(stale_reply, current_reply);
+        assert_eq!(runtime.construction_pending(network), Ok(true));
+
+        let peer = |task: TaskId| Peer::from_task_token(task.token()).unwrap();
+        for (reply_token, accepts) in [(stale_reply, false), (current_reply, true)] {
+            let scope = InstalledRoutes {
+                guest: peer(network),
+                launcher: peer(launcher),
+                updater: peer(updater),
+                control_object: NonZeroU64::new(control.0).unwrap(),
+                reply_object: NonZeroU64::new(reply_object.0).unwrap(),
+                reply_token: NonZeroU64::new(reply_token.token()).unwrap(),
+            };
+            let inert = Inert::default();
+            let mut key = OwnerKey::new(ID);
+            let identity = Dispatcher::from_launch(updater.token()).unwrap().updater;
+            let (provider, admission) = Provider::bind(&mut key, identity, 10, &inert, || 2);
+            let selection = Selected::new(provider, admission)
+                .with_binding(BINDING)
+                .unwrap();
+            let bootstrap = Bootstrap {
+                runtime: &runtime,
+                launcher_control,
+                updater_control,
+            };
+            let mut offer = Some(LaunchHandoff::from_installed(scope, Some(selection), bootstrap));
+
+            let startup = Startup::take_handoff(scope.guest, &mut offer);
+            if accepts {
+                assert!(startup.is_ok());
+                assert!(offer.is_none());
+            } else {
+                assert!(matches!(&startup, Err(StartupError::InvalidRoutes)));
+                assert!(offer.is_some());
+            }
+            assert_eq!((inert.calls.get(), inert.fences.get()), (0, 0));
+            drop(startup);
+            drop(offer);
+            assert_eq!((inert.calls.get(), inert.fences.get()), (0, 1));
+        }
+        assert_eq!(runtime.current(), None);
+        assert_eq!(runtime.construction_pending(network), Ok(true));
+    }
+
+    #[test]
     fn hosted_kernel_inbox_retires_and_restarts_with_fresh_authority() {
         use core::cell::RefCell;
 
