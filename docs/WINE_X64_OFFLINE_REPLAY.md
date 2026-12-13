@@ -43,7 +43,15 @@ arguments select the ordinary exit code `0x00000025` or the wide exit code
 Without a separate output grant the x64 adapter returns a null handle with
 `ConsoleNotGranted`. With an explicit grant the replay checks all 25 output
 bytes and the reported write count, then prints the validated bytes as hex
-alongside the exit code.
+alongside the exit code. It also checks that the result belongs to the
+same endpoint supplied to the launch plan's route check.
+
+A third control keeps the original 25-byte write and stdout grant but
+supplies a 24-byte budget through the launch plan. The fixture-local call
+still reports 25 bytes written. The collector refuses the record with
+`OutputLimit`, while the supervisor still holds the original endpoint.
+The supervisor then closes ingress and retires its synthetic guest.
+The collector returns `Rejected` and exposes neither stdout nor a status.
 
 ~~~text
 rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ARTIFACTS --extern mrml_windows_compat=ARTIFACTS/libmrml_windows_compat.rlib --extern mrml_windows_compat_pe=ARTIFACTS/libmrml_windows_compat_pe.rlib --extern mrml_windows_compat_result=ARTIFACTS/libmrml_windows_compat_result.rlib --extern mrml_kernel=ARTIFACTS/libmrml_kernel.rlib --extern mrml_crypto=ARTIFACTS/libmrml_crypto__core.rlib packages/doors/core/fixtures/replay_x64_calls.rs -o REPLAY

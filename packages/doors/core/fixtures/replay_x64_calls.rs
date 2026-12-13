@@ -19,7 +19,7 @@ use mrml_windows_compat::x64::{
 use mrml_windows_compat::{ConsoleFixture, ConsoleImport, FixtureError, STD_OUTPUT_HANDLE};
 use mrml_windows_compat_pe::{ConsolePePlan, MAX_CONSOLE_PE_BYTES};
 use mrml_windows_compat_result::launch_plan::ApplicationLaunchPlan;
-use mrml_windows_compat_result::{ApplicationResultCollector, ConsoleBudget};
+use mrml_windows_compat_result::{ApplicationResultCollector, ConsoleBudget, ResultRefusal};
 
 const ORIGINAL_DIGEST: &str = "15740ff6bed8744973b4e1d8004f12a83bbcf3e16dce71ab8f5ba93055e6591827d4cec2d49e610e554c0ee4dde48fa5affd58df3b075110c1c807615992d281";
 const FIXTURE_STDOUT: &[u8] = b"MRML PE console fixture\r\n";
@@ -61,7 +61,8 @@ fn replay(
     digest: [u8; 64],
     payload: &[u8],
     command_line: &[u16],
-    expected_exit: u32,
+    console_limit: usize,
+    expected_exit: Option<u32>,
 ) -> Result<(), String> {
     let spec = IsolationApplicationSpec::new(
         ObjectId(1),
@@ -109,7 +110,7 @@ fn replay(
         initial.bytes().len(),
     );
 
-    let budget = ConsoleBudget::new(payload.len()).ok_or("fixture budget exceeds the limit")?;
+    let budget = ConsoleBudget::new(console_limit).ok_or("fixture budget exceeds the limit")?;
     let prepared = ApplicationLaunchPlan::new(
         spec,
         launch,
@@ -188,50 +189,59 @@ fn replay(
     if !matches!(result, CallOutcome::Returned { rax: 1, .. }) {
         return Err("WriteFile did not return TRUE".into());
     }
-    collector
-        .record(
-            &admission,
-            endpoint,
-            0,
-            result.event().ok_or("missing console event")?,
-        )
-        .map_err(|error| format!("console result: {error:?}"))?;
-
-    let terminal = abi
-        .dispatch(
-            exit.operation,
-            CallFrame {
-                rcx: u64::from(code),
-                ..base
-            },
-            &mut memory,
-        )
-        .map_err(|error| format!("ExitProcess: {error:?}"))?;
-    collector
-        .record(
-            &admission,
-            endpoint,
-            1,
-            terminal.event().ok_or("missing terminal event")?,
-        )
-        .map_err(|error| format!("terminal result: {error:?}"))?;
+    let event = result.event().ok_or("missing console event")?;
+    let staged = collector.record(&admission, endpoint, 0, event);
+    if expected_exit.is_some() {
+        staged.map_err(|error| format!("console result: {error:?}"))?;
+        let terminal = abi
+            .dispatch(
+                exit.operation,
+                CallFrame {
+                    rcx: u64::from(code),
+                    ..base
+                },
+                &mut memory,
+            )
+            .map_err(|error| format!("ExitProcess: {error:?}"))?;
+        collector
+            .record(
+                &admission,
+                endpoint,
+                1,
+                terminal.event().ok_or("missing terminal event")?,
+            )
+            .map_err(|error| format!("terminal result: {error:?}"))?;
+    } else if staged != Err(ResultRefusal::OutputLimit) {
+        return Err(format!("expected the planned console limit to refuse the write: {staged:?}"));
+    }
     let written = u32::from_le_bytes(
         stack[COUNT_OFFSET..COUNT_OFFSET + 4]
             .try_into()
             .map_err(|_| "invalid fixture count slot")?,
     );
+    if written as usize != payload.len() || backend.active() != Some(endpoint) {
+        return Err("fixture write count or retained guest differs".into());
+    }
     collector
         .close_ingress(&mut admission)
         .map_err(|error| format!("fixture close: {error:?}"))?;
     let retired = backend
         .retire_guest(&endpoint)
         .map_err(|error| format!("synthetic fixture teardown: {error:?}"))?;
-    let validated = collector
-        .validate_after_teardown(&retired)
-        .map_err(|error| format!("fixture result: {error:?}"))?;
-    if validated.stdout() != payload
+    let validated = collector.validate_after_teardown(&retired);
+    let Some(expected_exit) = expected_exit else {
+        if validated != Err(ResultRefusal::Rejected) {
+            return Err("over-limit replay produced a usable result".into());
+        }
+        println!(
+            "console_limit={console_limit} attempted_stdout_bytes={written} result=output_limit"
+        );
+        return Ok(());
+    };
+    let validated = validated.map_err(|error| format!("fixture result: {error:?}"))?;
+    if validated.endpoint() != endpoint
+        || validated.stdout() != payload
         || validated.guest_exit_code() != expected_exit
-        || written as usize != payload.len()
     {
         return Err("validated fixture output or exit differs".into());
     }
@@ -276,9 +286,12 @@ fn main() -> Result<(), String> {
     if payload != FIXTURE_STDOUT {
         return Err("fixture payload differs from the Windows reference".into());
     }
-    for (line, expected_exit) in [
-        (r#"console.exe "ordinary exit" --stdout"#, 37),
-        (r#"console.exe "wide exit" --stdout"#, 0x0102_0325),
+    let ordinary = r#"console.exe "ordinary exit" --stdout"#;
+    let wide = r#"console.exe "wide exit" --stdout"#;
+    for (line, console_limit, expected_exit) in [
+        (ordinary, payload.len(), Some(37)),
+        (wide, payload.len(), Some(0x0102_0325)),
+        (ordinary, payload.len() - 1, None),
     ] {
         let mut command_line = [0; MAX_COMMAND_LINE_UNITS];
         let length = line.encode_utf16().count();
@@ -293,6 +306,7 @@ fn main() -> Result<(), String> {
             digest,
             payload,
             &command_line[..=length],
+            console_limit,
             expected_exit,
         )?;
     }
