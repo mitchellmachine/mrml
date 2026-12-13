@@ -1849,6 +1849,15 @@ mod bridge {
 
     #[test]
     fn hosted_kernel_inbox_retires_and_restarts_with_fresh_authority() {
+        exercise_hosted_kernel_startup(false);
+    }
+
+    #[test]
+    fn hosted_startup_refuses_packet_port_if_ready_reply_is_not_delivered() {
+        exercise_hosted_kernel_startup(true);
+    }
+
+    fn exercise_hosted_kernel_startup(fill_reply_inbox: bool) {
         use core::cell::RefCell;
 
         use crate::guest_dispatch::driver::Progress;
@@ -1864,7 +1873,7 @@ mod bridge {
         use mrml_kernel::{
             Capability, Endpoint, FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection,
             LauncherReceiptRoute, NetworkPacketDispatcher, ObjectId, PhysAddr, Priority,
-            ReceivedMessage, Rights, TaskId, TaskRuntime,
+            ReceivedMessage, Rights, TASK_INBOX_MESSAGES, TaskId, TaskRuntime, TaskRuntimeError,
         };
 
         type Runtime = TaskRuntime<3, 5>;
@@ -2255,6 +2264,57 @@ mod bridge {
                 expect_reply(1, Status::Refused, BINDING);
             }
             let acquire = frame_for(ACQUIRE_BOUND, 1, 0, binding);
+            if fill_reply_inbox {
+                // Reuse the installed reply capability. Only the real kernel
+                // inbox capacity prevents delivery of the acquire response.
+                let filler = [0xa5];
+                let mut endpoint = Endpoint::new(reply_object);
+                for _ in 0..TASK_INBOX_MESSAGES {
+                    runtime
+                        .borrow_mut()
+                        .deliver_ipc(network, updater, &mut endpoint, reply, &filler, &[])
+                        .unwrap();
+                }
+                assert!(matches!(
+                    runtime
+                        .borrow_mut()
+                        .deliver_ipc(network, updater, &mut endpoint, reply, &filler, &[]),
+                    Err(TaskRuntimeError::InboxFull)
+                ));
+                post(updater, updater_control, &acquire);
+                assert_eq!(
+                    service.serve_once(),
+                    Err(ProjectionError::Dispatch(DispatchError::ReplyUncertain))
+                );
+                assert_eq!(
+                    service.take_packet_port(binding, &mut adapter).err(),
+                    Some(PacketStartupError::Lease(LeaseReadinessError::Unavailable))
+                );
+                assert!(adapter.is_some());
+
+                for _ in 0..TASK_INBOX_MESSAGES {
+                    let queued = runtime
+                        .borrow_mut()
+                        .receive_ipc_envelope_bounded(updater, FRAME_BYTES, 0)
+                        .unwrap();
+                    assert_eq!((queued.sender(), queued.endpoint()), (network, reply_object));
+                    assert_eq!(queued.message().payload(), &filler);
+                }
+                assert!(matches!(
+                    runtime.borrow().peek_ipc_shape(updater),
+                    Err(TaskRuntimeError::InboxEmpty)
+                ));
+                post(
+                    updater,
+                    updater_control,
+                    &frame_for(ACQUIRE_BOUND, 2, 0, binding),
+                );
+                assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
+                expect_reply(2, Status::Retired, binding);
+                assert!(adapter.is_some());
+                assert_eq!((inert.calls.get(), inert.fences.get()), (0, 1));
+                return;
+            }
             // The same live updater can signal the packet endpoint, but that
             // endpoint cannot carry a control request into Startup.
             runtime
