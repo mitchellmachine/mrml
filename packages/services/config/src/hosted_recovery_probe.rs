@@ -2020,21 +2020,27 @@ pub(crate) mod tests {
     pub(crate) fn signed_recovery_payload_fixture(
         marker: u8, kind: ArtifactKind, image: &[u8],
     ) -> (std::vec::Vec<u8>, TrustRoot) {
+        let private = std::vec![marker; mrml_crypto::LAMPORT_PRIVATE_KEY_BYTES];
+        signed_recovery_payload_with_fixture_key(kind, image, &private)
+    }
+
+    pub(crate) fn signed_recovery_payload_with_fixture_key(
+        kind: ArtifactKind, image: &[u8], private: &[u8],
+    ) -> (std::vec::Vec<u8>, TrustRoot) {
         use mrml_crypto::{
-            LAMPORT_PRIVATE_KEY_BYTES, LAMPORT_PUBLIC_KEY_BYTES, LAMPORT_SIGNATURE_BYTES,
+            LAMPORT_PUBLIC_KEY_BYTES, LAMPORT_SIGNATURE_BYTES,
             lamport_public_key, lamport_sign,
         };
         use mrml_kernel::{SIGNED_ARTIFACT_HEADER_BYTES, artifact_statement};
 
-        let private = std::vec![marker; LAMPORT_PRIVATE_KEY_BYTES];
         let mut public = std::vec![0; LAMPORT_PUBLIC_KEY_BYTES];
         let mut signature = std::vec![0; LAMPORT_SIGNATURE_BYTES];
-        lamport_public_key(&private, &mut public).unwrap();
+        lamport_public_key(private, &mut public).unwrap();
         let root = TrustRoot::new(kind, Sha3_512::digest(&public), 1);
         let digest = Sha3_512::digest(image);
         let statement =
             artifact_statement(kind, 1, image.len() as u64, digest);
-        lamport_sign(&private, &statement, &mut signature).unwrap();
+        lamport_sign(private, &statement, &mut signature).unwrap();
         let mut signed = std::vec![0; SIGNED_ARTIFACT_OVERHEAD_BYTES + image.len()];
         signed[..16].copy_from_slice(b"MRML-SIGNED-v1\0\0");
         signed[16] = kind as u8;

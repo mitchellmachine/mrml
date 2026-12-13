@@ -227,6 +227,8 @@ pub enum StoppedServicePairError {
 }
 
 mod completed_binding;
+#[cfg(feature = "hosted-network-refusal-fixture")]
+pub use completed_binding::check_registered_image_refusal;
 pub use completed_binding::{PreparedWorkloadSlots, RetainedWorkloadSlots, StoppedWorkloadTransferError};
 
 impl KvmSystem {

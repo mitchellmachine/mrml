@@ -22,6 +22,13 @@ crate_name = "mrml_kvm"
 crate_type = "lib"
 source = "packages/system/vmm/kvm/src/lib.rs"
 
+[[feature]]
+name = "hosted-network-refusal-fixture"
+
+[[feature_set]]
+features = []
+targets = ["LINUX"]
+
 [[dependency]]
 alias = "mrml_crypto"
 compile_name = "mrml-crypto"

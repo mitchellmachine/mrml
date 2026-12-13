@@ -158,6 +158,7 @@ fn signed_fixture_release(records: &GraphicsFixtureRecords) -> (std::vec::Vec<u8
         &mut release,
     )
     .unwrap();
+    mrml_crypto::erase_secret_bytes(&mut key);
     release.truncate(len);
     let key_id = parse_system_release(&release).unwrap().key_id();
     (release, key_id)

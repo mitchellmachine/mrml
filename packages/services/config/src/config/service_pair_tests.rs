@@ -775,25 +775,43 @@ fn with_network_charge_fixture_image(
         &mut [u8],
     ),
 ) {
+    let kind = ArtifactKind::ServiceImage;
+    let (peer_bytes, peer_pin) =
+        hosted_recovery_probe::tests::signed_recovery_image_fixture(0xb1, kind);
+    with_network_charge_fixture_members(
+        [(&peer_bytes, &peer_pin), (network_bytes, network_pin)],
+        |images| signed_fixture_release(&fixture_pair_records(
+            33, images, RuntimeIsolationPlacement::Microvm,
+        )),
+        inspect,
+    );
+}
+
+fn with_network_charge_fixture_members(
+    envelopes: [(&[u8], &TrustRoot); 2],
+    seal: impl FnOnce([(&str, &VerifiedExecutable<'_>); 2]) -> (std::vec::Vec<u8>, [u8; 64]),
+    inspect: impl FnOnce(
+        &mut NetworkFixtureConfig,
+        &InstalledServiceImages<'_>,
+        [ServicePairMember<'_, '_>; 2],
+        &mut NetworkFixtureCapacity<'_>,
+        &mut [u8],
+    ),
+) {
     use mrml_kernel::{CpuBudgetSpec, CpuBudgetTable};
 
-    let demo_image = hosted_recovery_probe::tests::signed_recovery_image_fixture;
     let kind = ArtifactKind::ServiceImage;
-    let (peer_bytes, peer_pin) = demo_image(0xb1, kind);
-    let peer = SignedArtifact::decode(&peer_bytes)
-        .unwrap()
-        .verify_executable(&peer_pin, kind)
-        .unwrap();
-    let network = SignedArtifact::decode(network_bytes)
-        .unwrap()
-        .verify_executable(network_pin, kind)
-        .unwrap();
+    let [peer, network] = envelopes.map(|(envelope, pin)| {
+        SignedArtifact::decode(envelope)
+            .unwrap()
+            .verify_executable(pin, kind)
+            .unwrap()
+    });
     let images = [
         ("org.mrml.fixture.app", &peer),
         ("org.mrml.fixture.network", &network),
     ];
-    let records = fixture_pair_records(33, images, RuntimeIsolationPlacement::Microvm);
-    let (release, key) = signed_fixture_release(&records);
+    let (release, key) = seal(images);
     let domains = [
         hosted_recovery_probe::HOSTED_TOTAL_COMPONENT_DOMAIN,
         hosted_recovery_probe::HOSTED_TOTAL_SECONDARY_DOMAIN,
@@ -822,17 +840,17 @@ fn with_network_charge_fixture_image(
     });
     let (boot, length) = hosted_total_handoff(8, Some([0x51; 16]), 14);
     let handoff = BootHandoff::decode(&boot[..length], |_| {}).unwrap();
-    let mut peer_output = vec![0; peer_bytes.len()];
-    let mut network_output = vec![0; network_bytes.len()];
+    let mut peer_output = vec![0; envelopes[0].0.len()];
+    let mut network_output = vec![0; envelopes[1].0.len()];
     let reads = [
         hosted_recovery_probe::HostedInstalledService {
-            signed_bytes: &peer_bytes,
-            root: &peer_pin,
+            signed_bytes: envelopes[0].0,
+            root: envelopes[0].1,
             output: &mut peer_output,
         },
         hosted_recovery_probe::HostedInstalledService {
-            signed_bytes: network_bytes,
-            root: network_pin,
+            signed_bytes: envelopes[1].0,
+            root: envelopes[1].1,
             output: &mut network_output,
         },
     ];
@@ -1153,6 +1171,9 @@ mod network_owning_fixture {
             issuer,
         }))
     }
+
+    #[cfg(all(target_os = "linux", feature = "hosted-network-refusal-fixture"))]
+    include!("network_host_copy_fixture.rs");
 
     #[test]
     fn owning_fixture_network_charge_survives_constructor_callback() {

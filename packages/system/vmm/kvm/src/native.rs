@@ -465,6 +465,8 @@ pub struct KvmSystem {
 
 mod private_image;
 mod stopped_service_pair;
+#[cfg(feature = "hosted-network-refusal-fixture")]
+pub use stopped_service_pair::check_registered_image_refusal;
 pub use stopped_service_pair::{PreparedStoppedWorkloads, PreparedWorkloadSlots, RetainedWorkloadSlots, StoppedWorkloadTransferError, StoppedKvmService, StoppedServiceBinding, StoppedServicePairError};
 pub use private_image::PrivateKvmImage;
 

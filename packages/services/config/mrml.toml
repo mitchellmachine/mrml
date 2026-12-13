@@ -127,6 +127,9 @@ reason = "The fixture parent compares both role images and release inputs with t
 [[feature]]
 name = "stopped-replacement-fixture"
 
+[[feature]]
+name = "hosted-network-refusal-fixture"
+
 [[feature_set]]
 features = []
 targets = ["WINDOWS", "LINUX", "MRML_NATIVE"]
