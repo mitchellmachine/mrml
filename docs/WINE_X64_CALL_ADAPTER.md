@@ -81,6 +81,23 @@ original three imports. The explicit fixture entry is exercised by
 [Microsoft WriteConsole](https://learn.microsoft.com/en-us/windows/console/writeconsole) ·
 [Microsoft UTF-16 surrogate guidance](https://learn.microsoft.com/en-us/windows/win32/intl/surrogates-and-supplementary-characters)
 
+## Synthetic GetConsoleMode
+
+The explicit readable screen-buffer fixture answers a mode query for its
+issued stdout handle. The caller still supplies the stdout grant. RCX holds
+that handle, RDX points to one writable guest DWORD, and a successful
+query returns TRUE in RAX. The fixture reports `ENABLE_PROCESSED_OUTPUT`
+(`0x0001`) and `ENABLE_WRAP_AT_EOL_OUTPUT` (`0x0002`), encoded as the
+little-endian value `0x00000003`. The query uses two arguments, writes
+no count, and emits no console event. It leaves the destination untouched
+on refusal. Plain streams, write-only screen fixtures, and unissued or
+foreign handles cannot query the mode.
+
+These are fixed mode flags for the hosted fixture. Cursor behavior, stdin,
+and mode-setting are outside the model. A test-only IAT replay selects
+the query, and the default PE resolver continues to refuse the import.
+[Microsoft GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.

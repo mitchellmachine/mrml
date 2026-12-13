@@ -469,3 +469,77 @@ fn write_console_w_refusals_preserve_the_count_and_stdout() {
     );
     assert_eq!(stack, before);
 }
+
+
+#[test]
+fn get_console_mode_writes_only_the_granted_screen_modes() {
+    let mut console = [0; 8];
+    let mut abi =
+        ConsoleX64::with_readable_screen_buffer(ConsoleFixture::new(Some(&mut console)).unwrap());
+    let mut stack = [0xa5; 128];
+    let token = stdout(&mut abi, &mut stack);
+    let mut expected = stack;
+    expected[COUNT_SLOT..COUNT_SLOT + 4].copy_from_slice(&[3, 0, 0, 0]);
+    let query = CallFrame {
+        rcx: token,
+        rdx: STACK_BASE + COUNT_SLOT as u64,
+        r8: u64::MAX,
+        r9: u64::MAX,
+        ..frame()
+    };
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let answer = abi.get_console_mode(query, &mut view).unwrap();
+    assert_eq!(answer, CallOutcome::Returned { rax: 1, stdout: None });
+    assert_eq!(answer.event(), None);
+    assert_eq!(stack, expected);
+    assert!(abi.console.output().is_empty());
+}
+
+#[test]
+fn get_console_mode_refuses_missing_rights_and_invalid_destinations_atomically() {
+    let mut stack = [0xa5; 128];
+    let query = CallFrame {
+        rdx: STACK_BASE + COUNT_SLOT as u64,
+        ..frame()
+    };
+    let ungranted = ConsoleX64::with_readable_screen_buffer(ConsoleFixture::new(None).unwrap());
+    let before = stack;
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    assert_eq!(
+        ungranted.get_console_mode(query, &mut view),
+        Err(CallRefusal::fixture_write_failed(FixtureError::InvalidHandle)),
+    );
+    assert_eq!(stack, before);
+
+    let mut write_output = [0; 8];
+    let mut write_only =
+        ConsoleX64::with_screen_buffer(ConsoleFixture::new(Some(&mut write_output)).unwrap());
+    let write_token = stdout(&mut write_only, &mut stack);
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    assert_eq!(
+        write_only.get_console_mode(CallFrame { rcx: write_token, ..query }, &mut view),
+        Err(CallRefusal::write_failed(RefusalReason::ConsoleModeNotGranted)),
+    );
+    assert_eq!(stack, before);
+
+    let mut read_output = [0; 8];
+    let mut readable =
+        ConsoleX64::with_readable_screen_buffer(ConsoleFixture::new(Some(&mut read_output)).unwrap());
+    let read_token = stdout(&mut readable, &mut stack);
+    for (token, address, reason) in [
+        (write_token, query.rdx, RefusalReason::Fixture(FixtureError::InvalidHandle)),
+        (read_token, 0, RefusalReason::InvalidModeOutput),
+        (read_token, DATA_BASE, RefusalReason::InvalidModeOutput),
+        (read_token, STACK_BASE + 125, RefusalReason::InvalidModeOutput),
+        (read_token, ENTRY_RSP, RefusalReason::OverlappingOutput),
+    ] {
+        let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, DATA))).unwrap();
+        let frame = CallFrame { rcx: token, rdx: address, ..query };
+        assert_eq!(
+            readable.get_console_mode(frame, &mut view),
+            Err(CallRefusal::write_failed(reason)),
+        );
+        assert_eq!(stack, before);
+        assert!(readable.console.output().is_empty());
+    }
+}

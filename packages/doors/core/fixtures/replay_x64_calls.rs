@@ -31,6 +31,7 @@ const STACK_BASE: u64 = 0x7000_0000;
 const INITIAL_RSP: u64 = STACK_BASE + 88;
 const CALLEE_OFFSET: usize = 8;
 const COUNT_OFFSET: usize = CALLEE_OFFSET + 0x3c;
+const MODE_OFFSET: usize = COUNT_OFFSET + 4;
 const TEXT_DATA_ADDRESS: u64 = 0x7100_0000;
 const CONSOLE_TEXT_UTF16: &[u8] = &[0x41, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde];
 const CONSOLE_TEXT_UTF8: &[u8] = "Aé😃".as_bytes();
@@ -158,7 +159,7 @@ fn replay(
     let code = synthetic_exit_code(&console)?;
     let mut abi = match sample {
         WriteSample::FixtureBytes(_) => ConsoleX64::new(console),
-        WriteSample::ConsoleText => ConsoleX64::with_screen_buffer(console),
+        WriteSample::ConsoleText => ConsoleX64::with_readable_screen_buffer(console),
     };
 
     let base = CallFrame {
@@ -194,6 +195,19 @@ fn replay(
     else {
         return Err("GetStdHandle did not produce only the fixture token".into());
     };
+    if matches!(sample, WriteSample::ConsoleText) {
+        let query = CallFrame {
+            rcx: token,
+            rdx: STACK_BASE + MODE_OFFSET as u64,
+            ..base
+        };
+        let mode = abi
+            .get_console_mode(query, &mut memory)
+            .map_err(|error| format!("GetConsoleMode: {error:?}"))?;
+        if mode != (CallOutcome::Returned { rax: 1, stdout: None }) {
+            return Err("fixture mode query returned unexpected output".into());
+        }
+    }
     let write_frame = CallFrame {
         rcx: token,
         rdx: data_address,
@@ -239,6 +253,11 @@ fn replay(
             .try_into()
             .map_err(|_| "invalid fixture count slot")?,
     );
+    if matches!(sample, WriteSample::ConsoleText)
+        && stack[MODE_OFFSET..MODE_OFFSET + 4] != [3, 0, 0, 0]
+    {
+        return Err("fixture screen buffer mode differs".into());
+    }
     if written as usize != count || backend.active() != Some(endpoint) {
         return Err("fixture write count or retained guest differs".into());
     }

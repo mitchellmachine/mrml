@@ -9,6 +9,9 @@ use super::{
 const STACK_PREFIX: usize = 8 + 32;
 const STACK_WITH_FIFTH: usize = STACK_PREFIX + 8;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
+const ENABLE_WRAP_AT_EOL_OUTPUT: u32 = 0x0002;
+const FIXTURE_OUTPUT_MODE: u32 = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CallFrame {
@@ -47,6 +50,8 @@ pub enum RefusalReason {
     OverlappingOutput,
     OverlappedIo,
     NotConsoleScreenBuffer,
+    ConsoleModeNotGranted,
+    InvalidModeOutput,
     ReservedConsoleParameter,
     InvalidUtf16,
     Fixture(FixtureError),
@@ -203,6 +208,24 @@ impl<'a> ConsoleGuestBytes<'a> {
             .filter(|span| span.start % 16 == 8 && self.writable_span.offsets(*span).is_some())
     }
 
+    fn output_dword(
+        &self,
+        address: u64,
+        stack: GuestSpan,
+        invalid: RefusalReason,
+    ) -> Result<(GuestSpan, Range<usize>), CallRefusal> {
+        let span = GuestSpan::new(address, size_of::<u32>())
+            .ok_or_else(|| CallRefusal::write_failed(invalid))?;
+        let offsets = self
+            .writable_span
+            .offsets(span)
+            .ok_or_else(|| CallRefusal::write_failed(invalid))?;
+        if span.overlaps(stack) {
+            return Err(CallRefusal::write_failed(RefusalReason::OverlappingOutput));
+        }
+        Ok((span, offsets))
+    }
+
     fn read(&self, requested: GuestSpan) -> Option<&[u8]> {
         if let Some(offsets) = self.writable_span.offsets(requested) {
             return self.writable.get(offsets);
@@ -218,12 +241,19 @@ enum WriteFormat {
     Utf16,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConsoleOutput {
+    Stream,
+    ScreenBuffer,
+    ReadableScreenBuffer,
+}
+
 /// Guest-local ABI state for one disposable fixture instance. The raw HANDLE
 /// token can select only the typed handle already issued to this instance.
 pub struct ConsoleX64<'a> {
     console: ConsoleFixture<'a>,
     stdout: Option<StdoutHandle>,
-    screen_buffer: bool,
+    output: ConsoleOutput,
 }
 
 impl<'a> ConsoleX64<'a> {
@@ -231,14 +261,23 @@ impl<'a> ConsoleX64<'a> {
         Self {
             console,
             stdout: None,
-            screen_buffer: false,
+            output: ConsoleOutput::Stream,
         }
     }
 
     /// Models a synthetic screen buffer using the supplied fixture stdout grant.
     pub const fn with_screen_buffer(console: ConsoleFixture<'a>) -> Self {
         Self {
-            screen_buffer: true,
+            output: ConsoleOutput::ScreenBuffer,
+            ..Self::new(console)
+        }
+    }
+
+    /// Opts the synthetic screen-buffer fixture into read-only mode queries.
+    /// The wrapped fixture must still receive a separate stdout grant.
+    pub const fn with_readable_screen_buffer(console: ConsoleFixture<'a>) -> Self {
+        Self {
+            output: ConsoleOutput::ReadableScreenBuffer,
             ..Self::new(console)
         }
     }
@@ -290,12 +329,48 @@ impl<'a> ConsoleX64<'a> {
         let stack = memory
             .call_stack(frame.rsp, STACK_WITH_FIFTH)
             .ok_or_else(CallRefusal::invalid_stack)?;
-        if !self.screen_buffer {
+        if self.output == ConsoleOutput::Stream {
             return Err(CallRefusal::write_failed(
                 RefusalReason::NotConsoleScreenBuffer,
             ));
         }
         self.synchronous_write(frame, memory, stack, WriteFormat::Utf16)
+    }
+
+    /// Queries the synthetic screen buffer's fixed output flags via an issued
+    /// stdout handle. Only the guest's checked DWORD destination is written.
+    pub fn get_console_mode(
+        &self,
+        frame: CallFrame,
+        memory: &mut ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.require_running()?;
+        let stack = memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        self.stdout_handle(frame.rcx)?;
+        match self.output {
+            ConsoleOutput::Stream => {
+                return Err(CallRefusal::write_failed(
+                    RefusalReason::NotConsoleScreenBuffer,
+                ));
+            }
+            ConsoleOutput::ScreenBuffer => {
+                return Err(CallRefusal::write_failed(
+                    RefusalReason::ConsoleModeNotGranted,
+                ));
+            }
+            ConsoleOutput::ReadableScreenBuffer => {}
+        }
+        let (_, output) = memory.output_dword(frame.rdx, stack, RefusalReason::InvalidModeOutput)?;
+        memory.writable[output].copy_from_slice(&FIXTURE_OUTPUT_MODE.to_le_bytes());
+        Ok(CallOutcome::Returned { rax: 1, stdout: None })
+    }
+
+    fn stdout_handle(&self, token: u64) -> Result<StdoutHandle, CallRefusal> {
+        self.stdout
+            .filter(|handle| handle.0 == token)
+            .ok_or_else(|| CallRefusal::fixture_write_failed(FixtureError::InvalidHandle))
     }
 
     fn require_running(&self) -> Result<(), CallRefusal> {
@@ -331,12 +406,7 @@ impl<'a> ConsoleX64<'a> {
         stack: GuestSpan,
         format: WriteFormat,
     ) -> Result<CallOutcome<'_>, CallRefusal> {
-        let handle = self
-            .stdout
-            .filter(|handle| handle.0 == frame.rcx)
-            .ok_or_else(|| {
-                CallRefusal::write_failed(RefusalReason::Fixture(FixtureError::InvalidHandle))
-            })?;
+        let handle = self.stdout_handle(frame.rcx)?;
         let fifth = memory
             .read(stack)
             .and_then(|bytes| bytes.last_chunk::<8>())
@@ -354,15 +424,8 @@ impl<'a> ConsoleX64<'a> {
                 FixtureError::OutputLimit,
             )));
         }
-        let out_span = GuestSpan::new(frame.r9, size_of::<u32>())
-            .ok_or_else(|| CallRefusal::write_failed(RefusalReason::InvalidBytesWritten))?;
-        let out = memory
-            .writable_span
-            .offsets(out_span)
-            .ok_or_else(|| CallRefusal::write_failed(RefusalReason::InvalidBytesWritten))?;
-        if out_span.overlaps(stack) {
-            return Err(CallRefusal::write_failed(RefusalReason::OverlappingOutput));
-        }
+        let (out_span, out) =
+            memory.output_dword(frame.r9, stack, RefusalReason::InvalidBytesWritten)?;
 
         let input_bytes = match format {
             WriteFormat::Bytes => count,
