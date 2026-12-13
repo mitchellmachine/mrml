@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision ac9329337932084e72eb34425de354bc86167444 (committed 2026-12-13T11:55:52-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 0389a94badfc6471cd87ae12c3d62163f49dede1 (committed 2026-12-13T12:04:45-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -76,6 +76,9 @@ None.
 ## Rust paths added since the classification baseline
 
 - <code>packages/compiler/core/src/linker/archive.rs</code>
+- <code>packages/doors/core/fixtures/console.rs</code>
+- <code>packages/doors/core/src/lib.rs</code>
+- <code>packages/doors/core/src/tests.rs</code>
 - <code>packages/gpu/tensor/cuda_ptx/gpt_oss_int8.rs</code>
 - <code>packages/gpu/tensor/cuda_ptx/gpt_oss_int8_dense.rs</code>
 - <code>packages/gpu/tensor/src/cuda/gpt_oss.rs</code>
@@ -131,9 +134,6 @@ None.
 - <code>packages/libraries/tor/src/wire/certs.rs</code>
 - <code>packages/libraries/tor/src/wire/versions.rs</code>
 - <code>packages/libraries/vmm-task-package/src/lib.rs</code>
-- <code>packages/libraries/windows-compat/fixtures/console.rs</code>
-- <code>packages/libraries/windows-compat/src/lib.rs</code>
-- <code>packages/libraries/windows-compat/src/tests.rs</code>
 - <code>packages/libraries/windows/src/ipv6.rs</code>
 - <code>packages/libraries/zstd-core/src/bits.rs</code>
 - <code>packages/libraries/zstd-core/src/fse.rs</code>
