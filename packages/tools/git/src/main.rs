@@ -611,6 +611,7 @@ fn help() {
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
+        "[-C PATH] symbolic-ref [--short] [-q] HEAD",
         "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
@@ -2259,6 +2260,20 @@ fn fatal_status_usage(error: StatusUsage<'_>) -> mrml_error::Error {
     anyhow!("{}", error)
 }
 
+fn check_worktree_query_environment() -> Result<()> {
+    for key in [
+        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        if mrml_runtime::environment_variable(key).is_some() {
+            return Err(anyhow!("unsupported Git repository environment override"));
+        }
+    }
+    Ok(())
+}
+
 fn dispatch(cli: &Cli) -> Result<()> {
     let repository = cli.repository.as_deref();
     let tail: &[Text] = &cli.arguments;
@@ -2786,6 +2801,29 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 .map_err(|error| anyhow!("worktree list refused: {}", error))?;
             if !mrml_runtime::write_stdout_bytes(rows.as_bytes()) {
                 return Err(anyhow!("incomplete worktree list output"));
+            }
+            Ok(())
+        }
+        "symbolic-ref" => {
+            let (short, quiet) = match tail {
+                [head] if head == "HEAD" => (false, false),
+                [flag, head] if flag == "--short" && head == "HEAD" => (true, false),
+                [flag, head] if matches!(flag.as_str(), "-q" | "--quiet") && head == "HEAD" => (false, true),
+                [first, second, head] if head == "HEAD"
+                    && ((first == "--short" && matches!(second.as_str(), "-q" | "--quiet"))
+                        || (second == "--short" && matches!(first.as_str(), "-q" | "--quiet"))) => (true, true),
+                _ => return Err(anyhow!("symbolic-ref supports only a read-only HEAD query")),
+            };
+            check_worktree_query_environment()?;
+            match Repository::symbolic_head_at(repository.unwrap_or("."), short)
+                .map_err(|error| anyhow!("{}", error))?
+            {
+                Some(target) => println!("{}", target),
+                None if quiet => mrml_runtime::exit_process(1),
+                None => {
+                    let _ = mrml_runtime::write_stderr(format_args!("fatal: ref HEAD is not a symbolic ref\n"));
+                    mrml_runtime::exit_process(128);
+                }
             }
             Ok(())
         }
@@ -3621,16 +3659,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
         )) || matches!(tail, [format, flag]
             if format == "--path-format=absolute" && flag == "--git-common-dir") =>
         {
-            for key in [
-                "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES",
-                "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_COUNT",
-                "GIT_CONFIG_PARAMETERS",
-            ] {
-                if mrml_runtime::environment_variable(key).is_some() {
-                    return Err(anyhow!("unsupported Git repository environment override"));
-                }
-            }
+            check_worktree_query_environment()?;
             let start = repository.unwrap_or(".");
             if tail[0] == "--show-toplevel" || tail.len() == 2 {
                 let path = if tail.len() == 2 {

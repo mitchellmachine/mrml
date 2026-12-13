@@ -418,6 +418,23 @@ unsupported registrations and repository environment overrides before
 printing a line. Stock Git's `false` result outside an ordinary worktree
 and multi-query invocations are outside this profile.
 
+## Querying a symbolic HEAD
+
+From an ordinary primary or registered linked checkout, use `mrml-git
+symbolic-ref HEAD` for the full local branch ref, including an unborn
+branch. `--short` reports the branch name when it is unambiguous.
+`-q` or `--quiet` makes a detached HEAD return status 1
+with empty stdout and stderr. Without quiet mode, a detached HEAD
+returns status 128 and a diagnostic. An unborn linked checkout must
+satisfy the existing registration and index checks.
+
+Shortening conservatively refuses competing ref names and names that
+match existing administrative entries. The profile also refuses recursive symbolic refs,
+non-HEAD operands, ref changes, bare repositories, direct Git metadata
+paths and repository environment overrides. `rev-parse --abbrev-ref
+HEAD` remains outside this profile. Stock Git uses different
+detached and unborn output for that revision query.
+
 ## Read-only checkpoint preparation
 
 The Rust `Repository::prepare_checkpoint` API builds prospective blob and

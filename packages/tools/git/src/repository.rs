@@ -1118,10 +1118,53 @@ impl Repository {
         }).transpose()
     }
 
+    /// Resolve the ordinary local-branch spelling of an admitted worktree HEAD.
+    pub fn symbolic_head_at(start: &str, short: bool) -> Result<Option<Text>, RepositoryError> {
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        let head = read_open_file_bounded(File::open_regular(&join_path(repo.worktree_admin(), "HEAD"))?, 4096)?;
+        let head = core::str::from_utf8(&head).map_err(|_| RepositoryError::InvalidHead)?;
+        let Some(target) = repo.parse_symbolic_head(head.trim_end_matches(['\r', '\n']))? else {
+            return Ok(None);
+        };
+        let branch = target.strip_prefix("refs/heads/").ok_or(RepositoryError::UnsupportedLayout)?;
+        // Use the bounded inventory so branch aliases and other layouts that
+        // require recursive resolution cannot look like ordinary direct refs.
+        let refs = repo.physical_ref_records(true)?;
+        if !short {
+            return Ok(Some(target));
+        }
+
+        // Stock Git can lengthen the short spelling when another namespace
+        // resolves it. Admit the ordinary unique spelling only.
+        let alternatives = [
+            mrml_runtime::mrml_format!("refs/{branch}"),
+            mrml_runtime::mrml_format!("refs/tags/{branch}"),
+            mrml_runtime::mrml_format!("refs/remotes/{branch}"),
+            mrml_runtime::mrml_format!("refs/remotes/{branch}/HEAD"),
+        ];
+        let same = |left: &str, right: &str| {
+            left == right || (cfg!(windows) && left.eq_ignore_ascii_case(right))
+        };
+        let first_component = branch.split('/').next().ok_or(RepositoryError::InvalidHead)?;
+        if refs.iter().any(|(name, _)| {
+            (name != &target && same(name, &target))
+                || alternatives.iter().any(|alternative| same(name, alternative))
+        }) || read_directory(repo.worktree_admin())?.iter().any(|entry| same(&entry.name, first_component))
+            || (repo.linked_admin.is_some()
+                && read_directory(&repo.git_dir)?.iter().any(|entry| same(&entry.name, first_component)))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        Ok(Some(branch.into()))
+    }
+
     /// Immediate symbolic target of the private worktree HEAD, or None when detached.
     fn symbolic_head(&self) -> Result<Option<Text>, RepositoryError> {
         let head = read_file_text_bounded(&join_path(self.worktree_admin(), "HEAD"), 4096)?;
-        let head = head.trim();
+        self.parse_symbolic_head(head.trim())
+    }
+
+    fn parse_symbolic_head(&self, head: &str) -> Result<Option<Text>, RepositoryError> {
         if let Some(reference) = head.strip_prefix("ref: ") {
             validate_reference(reference)?;
             return Ok(Some(reference.into()));

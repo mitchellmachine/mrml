@@ -1805,8 +1805,107 @@ fn worktree_location_fixture(stock: &Path, native: &Path, root: &Path, format: &
 }
 
 
+
+fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("primary checkout");
+    let linked = scope.join("linked checkout");
+    let unborn = scope.join("linked unborn");
+    let bare = scope.join("bare");
+    for directory in [&primary, &bare] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let object_format = format!("--object-format={format}");
+    let invoke = |exe: &Path, cwd: &Path, args: &[&str]| {
+        command(exe, cwd, &scope, args)
+            .env("TEMP", &scope)
+            .env("TMP", &scope)
+            .env("TMPDIR", &scope)
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap()
+    };
+    let git = |cwd: &Path, args: &[&str]| checked(invoke(stock, cwd, args));
+    let compare = |cwd: &Path, args: &[&str]| {
+        let before = ref_inventory_snapshot(&scope);
+        let expected = invoke(stock, cwd, args);
+        let actual = invoke(native, cwd, args);
+        assert_eq!(actual.status.code(), expected.status.code(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, expected.stdout, "{format}: {args:?}");
+        assert_eq!(actual.stderr, expected.stderr, "{format}: {args:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+    };
+    let forms: &[&[&str]] = &[
+        &["symbolic-ref", "HEAD"], &["symbolic-ref", "--short", "HEAD"],
+        &["symbolic-ref", "-q", "HEAD"], &["symbolic-ref", "--quiet", "HEAD"],
+        &["symbolic-ref", "--short", "-q", "HEAD"], &["symbolic-ref", "-q", "--short", "HEAD"],
+    ];
+    let compare_all = |cwd: &Path| {
+        for args in forms {
+            compare(cwd, args);
+        }
+    };
+    git(&primary, &["init", "-q", "-b", "topic/main", &object_format]);
+    compare_all(&primary);
+    fs::write(primary.join("tracked"), b"fixture\n").unwrap();
+    git(&primary, &["add", "--", "tracked"]);
+    git(&primary, &["commit", "-qm", "Fixture"]);
+    compare_all(&primary);
+    git(&primary, &["worktree", "add", "-q", "-b", "topic/linked", linked.to_str().unwrap()]);
+    let nested = linked.join("nested");
+    fs::create_dir(&nested).unwrap();
+    compare_all(&nested);
+    git(&primary, &["worktree", "add", "-q", "--orphan", "-b", "topic/unborn", unborn.to_str().unwrap()]);
+    fs::write(unborn.join("uncommitted"), b"fixture\n").unwrap();
+    git(&unborn, &["add", "--", "uncommitted"]);
+    compare_all(&unborn);
+    git(&primary, &["pack-refs", "--all", "--prune"]);
+    compare_all(&linked);
+    git(&linked, &["checkout", "-q", "--detach", "HEAD"]);
+    compare_all(&linked);
+    git(&primary, &["tag", "topic/main"]);
+    compare(&primary, forms[0]);
+
+    git(&bare, &["init", "--bare", "-q", &object_format]);
+    let admin = primary.join(".git");
+    let before = ref_inventory_snapshot(&scope);
+    for (cwd, args) in [
+        (&bare, forms[0]),
+        (&admin, forms[0]),
+        (&primary, forms[4]),
+        (&primary, &["symbolic-ref", "HEAD", "refs/heads/other"][..]),
+        (&primary, &["symbolic-ref", "--delete", "HEAD"][..]),
+        (&primary, &["symbolic-ref", "refs/heads/topic/main"][..]),
+        (&primary, &["rev-parse", "--abbrev-ref", "HEAD"][..]),
+    ] {
+        let result = invoke(native, cwd, args);
+        assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
+    }
+    let overridden = command(native, &linked, &scope, forms[4])
+        .env("GIT_DIR", &admin).output().unwrap();
+    assert!(!overridden.status.success() && overridden.stdout.is_empty());
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    git(&primary, &["checkout", "-q", "--detach", "HEAD"]);
+    compare_all(&primary);
+    println!("{format}: 43 symbolic HEAD stdout/stderr/status comparisons; 8 refusals; metadata unchanged");
+}
+
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--symbolic-head" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            symbolic_head_fixture(stock, native, root, format);
+        }
+        return;
+    }
+
     if let [stock, native, root, mode] = args.as_slice() && mode == "--git-common-dir" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
