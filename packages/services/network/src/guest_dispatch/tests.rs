@@ -878,13 +878,15 @@ mod bridge {
 
         use mrml_kernel::arch::x86_64::UserContext;
         use mrml_kernel::{
-            Endpoint, FixedPeerBinding, FixedPeerDirection, LauncherReceiptRoute, ObjectId, PhysAddr, Priority, Rights,
+            Endpoint, FixedPeerBinding, FixedPeerDelivery, FixedPeerDirection, FixedPeerError,
+            LauncherReceiptRoute, ObjectId, PhysAddr, Priority, ReceivedMessage, Rights,
             TaskId, TaskRuntime,
         };
 
         struct CompletionRoute {
             runtime: TaskRuntime<2, 3>,
             binding: FixedPeerBinding,
+            previous: Option<ReceivedMessage>,
             launcher: TaskId,
             network: TaskId,
             scope: InstalledRoutes,
@@ -933,12 +935,70 @@ mod bridge {
                     Self {
                         runtime,
                         binding,
+                        previous: None,
                         launcher,
                         network,
                         scope,
                     },
                     scope,
                 )
+            }
+
+            fn payload(completion: ReleaseCompletion) -> [u8; Binding::BYTES + 40] {
+                let mut payload = [0; Binding::BYTES + 40];
+                payload[..Binding::BYTES].copy_from_slice(&completion.binding.encode());
+                for (field, bytes) in [
+                    completion.network.task_token(),
+                    completion.launcher.task_token(),
+                    completion.updater.task_token(),
+                    completion.control_object.get(),
+                    completion.reply_object.get(),
+                ]
+                .into_iter()
+                .zip(payload[Binding::BYTES..].chunks_exact_mut(8))
+                {
+                    bytes.copy_from_slice(&field.to_le_bytes());
+                }
+                payload
+            }
+
+            fn queue(
+                &mut self,
+                completion: ReleaseCompletion,
+            ) -> Result<FixedPeerDelivery, FixedPeerError> {
+                self.runtime.deliver_fixed_peer(
+                    &mut self.binding,
+                    self.network,
+                    &Self::payload(completion),
+                    0,
+                )
+            }
+
+            fn consume(&mut self) -> ReceivedMessage {
+                self.runtime
+                    .receive_ipc_envelope_bounded(self.launcher, Binding::BYTES + 40, 0)
+                    .unwrap()
+            }
+
+            fn confirm(
+                &mut self,
+                expected: ReleaseCompletion,
+                delivery: FixedPeerDelivery,
+                envelope: &ReceivedMessage,
+            ) -> Result<ReleaseCompletion, FixedPeerError> {
+                let payload = Self::payload(expected);
+                let mut registrar = LauncherReceiptRoute::from_startup(
+                    &self.runtime,
+                    &mut self.binding,
+                    self.launcher,
+                    self.network,
+                    ObjectId(self.scope.control_object.get()),
+                    ObjectId(self.scope.reply_object.get()),
+                    &payload,
+                )?;
+                let receipt = registrar.confirm(&self.runtime, delivery, envelope)?;
+                assert_eq!(receipt.delivery(), delivery);
+                Ok(expected)
             }
 
             fn receive(
@@ -955,41 +1015,24 @@ mod bridge {
                 {
                     return None;
                 }
-                let binding = completion.binding.encode();
-                let mut payload = [0; Binding::BYTES + 5 * 8];
-                payload[..Binding::BYTES].copy_from_slice(&binding);
-                for (field, bytes) in [
-                    completion.network.task_token(),
-                    completion.launcher.task_token(),
-                    completion.updater.task_token(),
-                    completion.control_object.get(),
-                    completion.reply_object.get(),
-                ]
-                .into_iter()
-                .zip(payload[Binding::BYTES..].chunks_exact_mut(8))
-                {
-                    bytes.copy_from_slice(&field.to_le_bytes());
-                }
-                let delivery = self
-                    .runtime
-                    .deliver_fixed_peer(&mut self.binding, self.network, &payload, 0)
-                    .ok()?;
-                let envelope = self
-                    .runtime
-                    .receive_ipc_envelope_bounded(self.launcher, payload.len(), 0)
-                    .ok()?;
+                let payload = Self::payload(expected);
                 let control = ObjectId(self.scope.control_object.get());
                 let reply = ObjectId(self.scope.reply_object.get());
                 assert!(LauncherReceiptRoute::from_startup(
-                    &self.runtime, &mut self.binding, self.launcher, self.network,
-                    reply, control, &payload,
-                ).is_err());
-                let mut registrar = LauncherReceiptRoute::from_startup(
-                    &self.runtime, &mut self.binding, self.launcher, self.network,
-                    control, reply, &payload,
-                ).ok()?;
-                let receipt = registrar.confirm(&self.runtime, delivery, &envelope).ok()?;
-                (receipt.delivery() == delivery).then_some(completion)
+                    &self.runtime,
+                    &mut self.binding,
+                    self.launcher,
+                    self.network,
+                    reply,
+                    control,
+                    &payload,
+                )
+                .is_err());
+                let delivery = self.queue(completion).ok()?;
+                let envelope = self.consume();
+                let result = self.confirm(expected, delivery, &envelope).ok()?;
+                self.previous = Some(envelope);
+                Some(result)
             }
         }
 
@@ -1096,6 +1139,19 @@ mod bridge {
                 Provider::bind(&mut next_key, updater, 10, &next, now),
                 successor,
             );
+            let fresh_inert = Inert::default();
+            let fresh_binding = Binding {
+                operation: StreamOperation {
+                    provider_generation: z(successor.operation.provider_generation.get() + 1),
+                    ..successor.operation
+                },
+                ..successor
+            };
+            let mut fresh_key = OwnerKey::new(fresh_binding.operation.provider_generation);
+            let fresh_offer = select(
+                Provider::bind(&mut fresh_key, updater, 10, &fresh_inert, now),
+                fresh_binding,
+            );
             let install = Control::Install.encode(BINDING);
             let abandon = Control::Abandon.encode(BINDING);
             let release = Control::Release.encode(BINDING);
@@ -1118,6 +1174,7 @@ mod bridge {
                 reply_object: scope.reply_object,
             };
             let mut reservation = [0xa5; 16];
+            let mut next_reservation = [0x5a; 16];
             let launcher_release = core::cell::RefCell::new(LauncherRelease {
                 expected,
                 held: Some((scope, &mut reservation)),
@@ -1137,6 +1194,11 @@ mod bridge {
             let mut replacement = Some(LaunchHandoff::from_installed(
                 scope,
                 Some(next_offer),
+                Script(&new_event, &published, &receipt, &launcher_release),
+            ));
+            let mut fresh = Some(LaunchHandoff::from_installed(
+                scope,
+                Some(fresh_offer),
                 Script(&new_event, &published, &receipt, &launcher_release),
             ));
             let mut service = Startup::take_handoff(scope.guest, &mut offer).unwrap();
@@ -1241,6 +1303,74 @@ mod bridge {
             assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Drained)));
             *new_event.borrow_mut() = Delivery::new(scope.launcher.task_token(), &next_release);
             assert_eq!(service.serve_once(), Ok(Step::Released));
+            let next_completion = ReleaseCompletion {
+                binding: successor,
+                ..expected
+            };
+            *launcher_release.borrow_mut() = LauncherRelease {
+                expected: next_completion,
+                held: Some((scope, &mut next_reservation)),
+            };
+            assert!(!service.poll_release_completion());
+            assert_eq!(published.get(), Some(next_completion));
+
+            let wrong_reply = ObjectId(scope.reply_object.get() + 1);
+            let wrong_signal = completion_route
+                .runtime
+                .capabilities_mut(completion_route.network)
+                .unwrap()
+                .insert(wrong_reply, Rights::SIGNAL)
+                .unwrap();
+            completion_route
+                .runtime
+                .deliver_ipc(
+                    completion_route.network,
+                    completion_route.launcher,
+                    &mut Endpoint::new(wrong_reply),
+                    wrong_signal,
+                    &CompletionRoute::payload(next_completion),
+                    &[],
+                )
+                .unwrap();
+            let wrong_envelope = completion_route.consume();
+            assert_eq!(wrong_envelope.sender(), completion_route.network);
+            assert_eq!(wrong_envelope.endpoint(), wrong_reply);
+            let previous_envelope = completion_route.previous.take().unwrap();
+            assert_eq!(previous_envelope.endpoint().0, scope.reply_object.get());
+            assert_eq!(
+                previous_envelope.message().payload(),
+                CompletionRoute::payload(expected)
+            );
+
+            let current = completion_route.queue(next_completion).unwrap();
+            for unrelated in [&previous_envelope, &wrong_envelope] {
+                let refusal = completion_route.confirm(next_completion, current, unrelated);
+                assert_eq!(refusal, Err(FixedPeerError::StaleDelivery));
+                receipt.set(refusal.ok());
+                assert!(!service.poll_release_completion());
+                assert!(launcher_release.borrow().held.is_some());
+                assert_eq!(
+                    completion_route.queue(next_completion),
+                    Err(FixedPeerError::Pending)
+                );
+                assert_eq!(
+                    service.replace_handoff(&mut fresh),
+                    Err(StartupError::HandoffOccupied)
+                );
+                assert!(fresh.is_some());
+            }
+
+            let matching = completion_route.consume();
+            receipt.set(completion_route.confirm(next_completion, current, &matching).ok());
+            assert!(service.poll_release_completion());
+            assert!(launcher_release.borrow().held.is_none());
+            assert_eq!(
+                completion_route.confirm(next_completion, current, &matching),
+                Err(FixedPeerError::StaleDelivery)
+            );
+            assert!(service.poll_release_completion());
+            service.replace_handoff(&mut fresh).unwrap();
+            assert!(fresh.is_none());
             assert_eq!(
                 (old.calls.get(), old.fences.get(), next.fences.get()),
                 (0, 1, 1)
