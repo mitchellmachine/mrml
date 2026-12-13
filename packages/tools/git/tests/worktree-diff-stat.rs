@@ -1806,7 +1806,7 @@ fn worktree_location_fixture(stock: &Path, native: &Path, root: &Path, format: &
 
 
 
-fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str, abbrev: bool) {
     let scope = root.join(format);
     let primary = scope.join("primary checkout");
     let linked = scope.join("linked checkout");
@@ -1838,11 +1838,24 @@ fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
         assert_eq!(actual.stderr, expected.stderr, "{format}: {args:?}");
         assert_eq!(ref_inventory_snapshot(&scope), before);
     };
-    let forms: &[&[&str]] = &[
-        &["symbolic-ref", "HEAD"], &["symbolic-ref", "--short", "HEAD"],
-        &["symbolic-ref", "-q", "HEAD"], &["symbolic-ref", "--quiet", "HEAD"],
-        &["symbolic-ref", "--short", "-q", "HEAD"], &["symbolic-ref", "-q", "--short", "HEAD"],
-    ];
+    let forms: &[&[&str]] = if abbrev {
+        &[
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            &["rev-parse", "--abbrev-ref=strict", "HEAD"],
+            &["rev-parse", "--abbrev-ref=loose", "HEAD"],
+            &["rev-parse", "--verify", "--abbrev-ref", "HEAD"],
+            &["rev-parse", "--verify", "--quiet", "--abbrev-ref", "HEAD"],
+            &["rev-parse", "--abbrev-ref=loose", "-q", "--verify", "HEAD"],
+            &["rev-parse", "--quiet", "--abbrev-ref", "HEAD"],
+            &["rev-parse", "--abbrev-ref=strict", "--verify", "HEAD"],
+        ]
+    } else {
+        &[
+            &["symbolic-ref", "HEAD"], &["symbolic-ref", "--short", "HEAD"],
+            &["symbolic-ref", "-q", "HEAD"], &["symbolic-ref", "--quiet", "HEAD"],
+            &["symbolic-ref", "--short", "-q", "HEAD"], &["symbolic-ref", "-q", "--short", "HEAD"],
+        ]
+    };
     let compare_all = |cwd: &Path| {
         for args in forms {
             compare(cwd, args);
@@ -1867,20 +1880,32 @@ fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     git(&linked, &["checkout", "-q", "--detach", "HEAD"]);
     compare_all(&linked);
     git(&primary, &["tag", "topic/main"]);
-    compare(&primary, forms[0]);
+    if !abbrev {
+        compare(&primary, forms[0]);
+    }
 
     git(&bare, &["init", "--bare", "-q", &object_format]);
     let admin = primary.join(".git");
     let before = ref_inventory_snapshot(&scope);
-    for (cwd, args) in [
-        (&bare, forms[0]),
-        (&admin, forms[0]),
-        (&primary, forms[4]),
-        (&primary, &["symbolic-ref", "HEAD", "refs/heads/other"][..]),
-        (&primary, &["symbolic-ref", "--delete", "HEAD"][..]),
-        (&primary, &["symbolic-ref", "refs/heads/topic/main"][..]),
-        (&primary, &["rev-parse", "--abbrev-ref", "HEAD"][..]),
-    ] {
+    let refusals: &[(&Path, &[&str])] = if abbrev {
+        &[
+            (&bare, forms[0]), (&admin, forms[0]), (&primary, forms[0]),
+            (&primary, &["rev-parse", "--abbrev-ref", "topic/main"]),
+            (&primary, &["rev-parse", "--abbrev-ref", "HEAD~1"]),
+            (&primary, &["rev-parse", "--abbrev-ref", "--end-of-options", "HEAD"]),
+            (&primary, &["rev-parse", "--abbrev-ref=other", "HEAD"]),
+            (&primary, &["rev-parse", "--abbrev-ref", "--abbrev-ref=loose", "HEAD"]),
+        ]
+    } else {
+        &[
+            (&bare, forms[0]), (&admin, forms[0]), (&primary, forms[4]),
+            (&primary, &["symbolic-ref", "HEAD", "refs/heads/other"]),
+            (&primary, &["symbolic-ref", "--delete", "HEAD"]),
+            (&primary, &["symbolic-ref", "refs/heads/topic/main"]),
+            (&primary, &["symbolic-ref", "HEAD", "HEAD"]),
+        ]
+    };
+    for &(cwd, args) in refusals {
         let result = invoke(native, cwd, args);
         assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
     }
@@ -1890,18 +1915,30 @@ fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str)
     assert_eq!(ref_inventory_snapshot(&scope), before);
     git(&primary, &["checkout", "-q", "--detach", "HEAD"]);
     compare_all(&primary);
-    println!("{format}: 43 symbolic HEAD stdout/stderr/status comparisons; 8 refusals; metadata unchanged");
+    if abbrev {
+        fs::write(unborn.join("HEAD"), b"ordinary worktree path\n").unwrap();
+        let before = ref_inventory_snapshot(&scope);
+        let result = invoke(native, &unborn, forms[0]);
+        assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 56 abbreviated HEAD stdout/stderr/status comparisons; 10 refusals; metadata unchanged");
+    } else {
+        println!("{format}: 43 symbolic HEAD stdout/stderr/status comparisons; 8 refusals; metadata unchanged");
+    }
 }
 
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--symbolic-head" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && (mode == "--symbolic-head" || mode == "--abbreviated-head")
+    {
+        let abbrev = mode == "--abbreviated-head";
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            symbolic_head_fixture(stock, native, root, format);
+            symbolic_head_fixture(stock, native, root, format, abbrev);
         }
         return;
     }

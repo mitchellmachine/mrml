@@ -1121,19 +1121,62 @@ impl Repository {
     /// Resolve the ordinary local-branch spelling of an admitted worktree HEAD.
     pub fn symbolic_head_at(start: &str, short: bool) -> Result<Option<Text>, RepositoryError> {
         let (repo, _) = Self::inspect_worktree_at(start, true)?;
-        let head = read_open_file_bounded(File::open_regular(&join_path(repo.worktree_admin(), "HEAD"))?, 4096)?;
-        let head = core::str::from_utf8(&head).map_err(|_| RepositoryError::InvalidHead)?;
-        let Some(target) = repo.parse_symbolic_head(head.trim_end_matches(['\r', '\n']))? else {
+        let head = repo.read_query_head()?;
+        let Some(target) = repo.parse_symbolic_head(&head)? else {
             return Ok(None);
         };
-        let branch = target.strip_prefix("refs/heads/").ok_or(RepositoryError::UnsupportedLayout)?;
+        if !target.starts_with("refs/heads/") {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
         // Use the bounded inventory so branch aliases and other layouts that
         // require recursive resolution cannot look like ordinary direct refs.
         let refs = repo.physical_ref_records(true)?;
-        if !short {
-            return Ok(Some(target));
+        if short {
+            return repo.short_local_head(&target, &refs).map(Some);
         }
+        Ok(Some(target))
+    }
 
+    /// Abbreviate an admitted HEAD revision, or return None for an unborn branch.
+    pub fn abbreviated_head_at(start: &str) -> Result<Option<Text>, RepositoryError> {
+        let (repo, directory) = Self::inspect_worktree_at(start, true)?;
+        let head = repo.read_query_head()?;
+        let target = repo.parse_symbolic_head(&head)?;
+        let refs = repo.physical_ref_records(true)?;
+        if refs.iter().any(|(name, _)| {
+            ["refs/HEAD", "refs/tags/HEAD", "refs/heads/HEAD", "refs/remotes/HEAD", "refs/remotes/HEAD/HEAD"]
+                .iter().any(|candidate| same_query_ref(name, candidate))
+        }) {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        if let Some(target) = target {
+            let short = repo.short_local_head(&target, &refs)?;
+            let Some((_, id)) = refs.iter().find(|(name, _)| name == &target) else {
+                // Without --verify stock Git can treat the unborn operand as
+                // a path. This profile is only for the HEAD revision.
+                if read_directory(&directory)?.iter().any(|entry| same_query_ref(&entry.name, "HEAD")) {
+                    return Err(RepositoryError::UnsupportedLayout);
+                }
+                return Ok(None);
+            };
+            repo.read_commit(*id)?;
+            Ok(Some(short))
+        } else {
+            let id = ObjectId::parse_for(repo.object_format, &head).ok_or(RepositoryError::InvalidHead)?;
+            repo.read_commit(id)?;
+            Ok(Some("HEAD".into()))
+        }
+    }
+
+    fn read_query_head(&self) -> Result<Text, RepositoryError> {
+        let file = File::open_regular(&join_path(self.worktree_admin(), "HEAD"))?;
+        let bytes = read_open_file_bounded(file, 4096)?;
+        let value = core::str::from_utf8(&bytes).map_err(|_| RepositoryError::InvalidHead)?;
+        Ok(value.trim_end_matches(['\r', '\n']).into())
+    }
+
+    fn short_local_head(&self, target: &str, refs: &[(Text, ObjectId)]) -> Result<Text, RepositoryError> {
+        let branch = target.strip_prefix("refs/heads/").ok_or(RepositoryError::UnsupportedLayout)?;
         // Stock Git can lengthen the short spelling when another namespace
         // resolves it. Admit the ordinary unique spelling only.
         let alternatives = [
@@ -1142,20 +1185,17 @@ impl Repository {
             mrml_runtime::mrml_format!("refs/remotes/{branch}"),
             mrml_runtime::mrml_format!("refs/remotes/{branch}/HEAD"),
         ];
-        let same = |left: &str, right: &str| {
-            left == right || (cfg!(windows) && left.eq_ignore_ascii_case(right))
-        };
         let first_component = branch.split('/').next().ok_or(RepositoryError::InvalidHead)?;
         if refs.iter().any(|(name, _)| {
-            (name != &target && same(name, &target))
-                || alternatives.iter().any(|alternative| same(name, alternative))
-        }) || read_directory(repo.worktree_admin())?.iter().any(|entry| same(&entry.name, first_component))
-            || (repo.linked_admin.is_some()
-                && read_directory(&repo.git_dir)?.iter().any(|entry| same(&entry.name, first_component)))
+            (name.as_str() != target && same_query_ref(name, target))
+                || alternatives.iter().any(|alternative| same_query_ref(name, alternative))
+        }) || read_directory(self.worktree_admin())?.iter().any(|entry| same_query_ref(&entry.name, first_component))
+            || (self.linked_admin.is_some()
+                && read_directory(&self.git_dir)?.iter().any(|entry| same_query_ref(&entry.name, first_component)))
         {
             return Err(RepositoryError::UnsupportedLayout);
         }
-        Ok(Some(branch.into()))
+        Ok(branch.into())
     }
 
     /// Immediate symbolic target of the private worktree HEAD, or None when detached.
@@ -6020,6 +6060,10 @@ fn initial_repository_config(object_format: ObjectFormat) -> &'static str {
             "[extensions]\n\tobjectformat = sha256\n[core]\n\trepositoryformatversion = 1\n\tbare = false\n"
         }
     }
+}
+
+fn same_query_ref(left: &str, right: &str) -> bool {
+    left == right || (cfg!(windows) && left.eq_ignore_ascii_case(right))
 }
 
 fn validate_reference(reference: &str) -> Result<(), RepositoryError> {

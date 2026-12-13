@@ -612,6 +612,7 @@ fn help() {
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
         "[-C PATH] symbolic-ref [--short] [-q] HEAD",
+        "[-C PATH] rev-parse [--verify] [--quiet|-q] --abbrev-ref[=strict|loose] HEAD",
         "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
@@ -2260,6 +2261,44 @@ fn fatal_status_usage(error: StatusUsage<'_>) -> mrml_error::Error {
     anyhow!("{}", error)
 }
 
+fn rev_parse_abbreviated_head(repository: Option<&str>, args: &[Text]) -> Result<()> {
+    let Some((operand, options)) = args.split_last() else {
+        return Err(anyhow!("--abbrev-ref requires the HEAD operand"));
+    };
+    let mut abbreviated = false;
+    let mut verify = false;
+    let mut quiet = false;
+    for option in options {
+        match option.as_str() {
+            "--abbrev-ref" | "--abbrev-ref=strict" | "--abbrev-ref=loose" if !abbreviated => abbreviated = true,
+            "--verify" if !verify => verify = true,
+            "--quiet" | "-q" if !quiet => quiet = true,
+            _ => return Err(anyhow!("unsupported rev-parse --abbrev-ref option")),
+        }
+    }
+    if operand != "HEAD" || !abbreviated {
+        return Err(anyhow!("--abbrev-ref requires the HEAD operand"));
+    }
+    check_worktree_query_environment()?;
+    match Repository::abbreviated_head_at(repository.unwrap_or("."))
+        .map_err(|error| anyhow!("{}", error))?
+    {
+        Some(name) => println!("{}", name),
+        None if verify => rev_parse_short_missing(quiet),
+        None => {
+            // Git echoes the unresolved operand before reporting this error.
+            println!("HEAD");
+            let _ = mrml_runtime::write_stderr(format_args!(
+                "fatal: ambiguous argument 'HEAD': unknown revision or path not in the working tree.\n\
+                 Use '--' to separate paths from revisions, like this:\n\
+                 'git <command> [<revision>...] -- [<file>...]'\n"
+            ));
+            mrml_runtime::exit_process(128);
+        }
+    }
+    Ok(())
+}
+
 fn check_worktree_query_environment() -> Result<()> {
     for key in [
         "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES",
@@ -3690,6 +3729,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 println!("{}", format);
             }
             Ok(())
+        }
+        "rev-parse" if tail.iter().any(|arg| arg == "--abbrev-ref" || arg.starts_with("--abbrev-ref=")) => {
+            rev_parse_abbreviated_head(repository, tail)
         }
         "rev-parse" if is_rev_parse_short(tail) => rev_parse_short(repository, tail),
         "rev-parse" if matches!(tail, [head] if head == "HEAD")

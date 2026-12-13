@@ -431,9 +431,25 @@ satisfy the existing registration and index checks.
 Shortening conservatively refuses competing ref names and names that
 match existing administrative entries. The profile also refuses recursive symbolic refs,
 non-HEAD operands, ref changes, bare repositories, direct Git metadata
-paths and repository environment overrides. `rev-parse --abbrev-ref
-HEAD` remains outside this profile. Stock Git uses different
-detached and unborn output for that revision query.
+paths and repository environment overrides.
+
+## Abbreviating the HEAD revision
+
+`mrml-git rev-parse --abbrev-ref HEAD` prints the unambiguous
+local branch name for a verified attached HEAD and `HEAD` for a
+verified detached commit. `--abbrev-ref=strict` and
+`--abbrev-ref=loose` accept the same unambiguous names. The HEAD
+operand must come last.
+
+On an unborn branch the default query prints `HEAD`, reports the
+missing revision on stderr, and exits 128. `--verify` keeps stdout
+empty and exits 128 with a diagnostic. With `--verify`, `-q`
+or `--quiet` makes that failure silent with exit 1. Quiet mode
+without `--verify` leaves the default behavior in place.
+
+This profile refuses ambiguous names, unsupported repository layouts,
+recursive aliases, an unborn operand that could be a worktree path, and
+arguments other than the HEAD revision or the options above.
 
 ## Read-only checkpoint preparation
 
