@@ -582,3 +582,101 @@ fn independent_buffered_releases_preserve_identity_and_result_in_reverse_order()
         second_binding
     );
 }
+
+#[cfg(test)]
+#[test]
+fn fragmented_collection_releases_only_after_close_and_owner_drain() {
+    use super::tests::CancelLink;
+    use core::{num::NonZeroU64, time::Duration};
+    use mrml_kernel::ObjectId;
+    use mrml_network_lease::{
+        StreamOperation,
+        guest::{self, Binding, Peer},
+    };
+    use mrml_runtime::Instant;
+
+    let complete = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nalpha";
+    let split = [
+        b"HTTP/1.1 200 OK\r\nContent-Len".as_slice(),
+        b"gth: 5\r\n\r",
+        b"\nal",
+        b"pha",
+        b"",
+    ];
+    let short = [&complete[..complete.len() - 1], b""];
+    let without_close = [complete.as_slice()];
+    let cases = [
+        (&split[..], None),
+        (&short[..], Some(ReadError::InvalidFrame)),
+        (&without_close[..], Some(ReadError::TlsRejected)),
+    ];
+
+    for (parts, expected_error) in cases {
+        let id = NonZeroU64::MIN;
+        let binding = Binding {
+            circuit: id,
+            operation: StreamOperation {
+                provider_generation: id,
+                stream: id,
+                operation: id,
+                scratch: id,
+            },
+        };
+        let selected = Selection {
+            endpoint: ObjectId(1),
+            consumer: ObjectId(2),
+            attempt: id,
+            circuit: binding.circuit,
+            operation: binding.operation,
+            started: Instant::now(),
+            budget: Duration::from_secs(10),
+        };
+        let peer = Peer::from_task_token(8 << 32).unwrap();
+        let mut lease = guest::acquire(
+            CancelLink {
+                binding,
+                exchanges: 0,
+            },
+            peer,
+            binding,
+            selected,
+        )
+        .unwrap();
+        let mut request = ReleaseRequest::new(selected);
+        let first = request.claim(selected).unwrap();
+
+        // The plain reader supplies the same close indication the TLS reader
+        // exposes. Retirement is driven separately by the exact guest lease.
+        let (received, _) = collect_fixture(parts);
+        lease.with_guest_stream(GuestStream::fence);
+        let mut pending = PendingRelease {
+            request: &mut request,
+            lease: &mut lease,
+            cancelled: &|| false,
+            received: Some(received),
+            first,
+        };
+
+        assert!(pending.poll_finish().is_pending());
+        let mut scratch = [0xa5; 8];
+        assert_eq!(
+            pending
+                .lease
+                .with_guest_stream(|stream| stream.poll_read(&mut scratch)),
+            Err(guest::Error::Retired)
+        );
+        assert_eq!(scratch, [0xa5; 8]);
+        match (pending.poll_finish(), expected_error) {
+            (Poll::Ready(Ok(retired)), None) => {
+                assert_eq!(retired.response(), complete);
+                assert_eq!(response_body(retired.response()).unwrap(), b"alpha");
+            }
+            (Poll::Ready(Err(actual)), Some(expected)) => assert_eq!(actual, expected),
+            _ => panic!("return outcome differed after the exact drain acknowledgement"),
+        }
+        assert!(matches!(
+            pending.poll_finish(),
+            Poll::Ready(Err(ReadError::Unavailable))
+        ));
+    }
+}
