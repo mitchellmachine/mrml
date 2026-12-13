@@ -1,11 +1,13 @@
 # First-party Windows compatibility on Gigakernel
 
-**Status: planned.** MRML is designing a Wine-like compatibility layer in
-first-party Rust. It will implement selected Windows interfaces directly in a
-gVisor-inspired Gigakernel microVM. It will not run or incorporate Wine,
-gVisor, a Windows or Linux guest kernel, or Windows system DLLs. Existing
-hosted Wine toolchain tests are separate. This document describes the design,
-not an implemented runtime or a Windows application support claim.
+**Status: compatibility guest planned.** The first hosted checkpoint has an
+original Rust PE32+ console fixture and a guest-local console and exit model.
+See the [checkpoint evidence and backend prerequisites](WINE_CONSOLE_CHECKPOINT.md).
+
+MRML is designing a Wine-like compatibility layer in first-party Rust. It will
+implement selected Windows interfaces directly in a gVisor-inspired Gigakernel
+microVM. It will not run or incorporate Wine, gVisor, a Windows or Linux guest
+kernel, or Windows system DLLs. Existing hosted Wine toolchain tests are separate.
 
 ## Architecture
 

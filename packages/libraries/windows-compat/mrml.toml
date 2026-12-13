@@ -1,0 +1,34 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.library.windows-compat"
+kind = "library"
+name = "mrml-windows-compat"
+profile = "library"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_windows_compat"
+
+[rust]
+crate_name = "mrml_windows_compat"
+crate_type = "lib"
+source = "packages/libraries/windows-compat/src/lib.rs"
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]
