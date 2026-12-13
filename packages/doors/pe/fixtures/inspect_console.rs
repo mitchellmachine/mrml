@@ -10,12 +10,21 @@ use std::ops::Range;
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
-    const USAGE: &str =
-        "expected [--page-references|--layout] followed by the first-party console fixture path";
+    const USAGE: &str = "expected [--page-references|--layout|--page-coverage 0xRVA] and the first-party console fixture path";
     let first = args.next().ok_or(USAGE)?;
     let include_pages = first == "--page-references";
     let include_layout = first == "--layout";
-    let path = if include_pages || include_layout {
+    let coverage_rva = if first == "--page-coverage" {
+        let value = args.next().ok_or(USAGE)?;
+        let hex = value
+            .to_str()
+            .and_then(|value| value.strip_prefix("0x"))
+            .ok_or(USAGE)?;
+        Some(u32::from_str_radix(hex, 16).map_err(|_| USAGE)?)
+    } else {
+        None
+    };
+    let path = if include_pages || include_layout || coverage_rva.is_some() {
         args.next().ok_or(USAGE)?
     } else {
         first
@@ -32,6 +41,19 @@ fn main() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let plan = ConsolePePlan::from_bytes(&bytes)
         .map_err(|error| format!("fixture inspection refused: {error:?}"))?;
+    if let Some(page_rva) = coverage_rva {
+        let layout = plan.layout();
+        let spans = layout
+            .page_coverage(page_rva)
+            .map_err(|error| format!("page coverage refused: {error:?}"))?;
+        for span in spans {
+            println!(
+                "page_rva={page_rva:#x} rva={:#x}..{:#x} coverage={:?}",
+                span.rva.start, span.rva.end, span.kind,
+            );
+        }
+        return Ok(());
+    }
     println!(
         "entry_rva={:#x} image_size={:#x}",
         plan.entry_rva(),

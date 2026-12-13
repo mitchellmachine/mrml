@@ -51,6 +51,13 @@ extents remain unclassified even within a page with uniform intent. The
 layout grants no mapping or execution authority and specifies no final page
 permissions.
 
+`ConsolePeLayout::page_coverage` partitions one aligned, image-relative
+4 KiB page into ascending, half-open RVA spans. Each span describes
+file-backed bytes, declared zero-fill or an unclassified hole. Raw padding
+has no logical coverage. The query refuses an out-of-image or unaligned page
+and refuses overlapping coverage before returning any spans. Access intent
+is available separately through `page_intent`.
+
 ## Hosted qualification
 
 Use Oracle 6 at `725c06fe9f32c87125361fadd06faa19be82ee0a`. Run
@@ -81,6 +88,7 @@ rustc --edition 2024 -D warnings -C panic=abort -C opt-level=2 -L dependency=ART
 INSPECTOR target/doors/reference/console.exe
 INSPECTOR --page-references target/doors/reference/console.exe
 INSPECTOR --layout target/doors/reference/console.exe
+INSPECTOR --page-coverage 0x2000 target/doors/reference/console.exe
 ~~~
 
 Both hosts reported an entry RVA of `0x1000`, an image size of `0xb000` and

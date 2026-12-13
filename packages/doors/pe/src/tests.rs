@@ -105,6 +105,54 @@ fn console_image(module: &[u8], names: [&[u8]; 3]) -> [u8; 0x600] {
 const SUPPORTED: [&[u8]; 3] = [b"ExitProcess", b"GetStdHandle", b"WriteFile"];
 
 #[test]
+fn partitions_checked_coverage_into_exact_page_local_rva_spans() {
+    use ConsoleCoverageKind::{FileBacked, Unclassified, ZeroFill};
+
+    let mut bytes = console_image(b"kernel32.dll", SUPPORTED);
+    write_u32(&mut bytes, OPTIONAL + 56, 0x5000);
+    write_u32(&mut bytes, SECTIONS + 8, 0x40);
+    write_u32(&mut bytes, SECTIONS + 40 + 8, 0x1300);
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    let layout = plan.layout();
+    for (page, expected) in [
+        (
+            0,
+            &[(0..0x200, FileBacked), (0x200..0x1000, Unclassified)][..],
+        ),
+        (
+            0x1000,
+            &[(0x1000..0x1040, FileBacked), (0x1040..0x2000, Unclassified)][..],
+        ),
+        (
+            0x2000,
+            &[(0x2000..0x2200, FileBacked), (0x2200..0x3000, ZeroFill)][..],
+        ),
+        (
+            0x3000,
+            &[(0x3000..0x3300, ZeroFill), (0x3300..0x4000, Unclassified)][..],
+        ),
+        (0x4000, &[(0x4000..0x5000, Unclassified)][..]),
+    ] {
+        let spans = layout
+            .page_coverage(page)
+            .unwrap()
+            .map(|span| (span.rva, span.kind));
+        assert!(
+            spans.eq(expected.iter().cloned()),
+            "unexpected spans at {page:#x}"
+        );
+    }
+    assert!(matches!(
+        layout.page_coverage(1),
+        Err(PeError::InvalidSection)
+    ));
+    assert!(matches!(
+        layout.page_coverage(0x5000),
+        Err(PeError::InvalidSection)
+    ));
+}
+
+#[test]
 fn describes_file_backing_zero_fill_and_unclassified_pages_separately() {
     let mut bytes = console_image(b"kernel32.dll", SUPPORTED);
     write_u16(&mut bytes, PE + 6, 3);

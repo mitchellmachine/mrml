@@ -8,7 +8,10 @@ use mrml_windows_compat::{ConsoleImport, resolve_named_import};
 
 mod layout;
 mod page_references;
-pub use layout::{ConsolePageIntent, ConsolePeLayout, ConsoleSectionLayout};
+pub use layout::{
+    ConsoleCoverageKind, ConsolePageCoverageSpan, ConsolePageIntent, ConsolePeLayout,
+    ConsoleSectionLayout,
+};
 pub use page_references::{
     ConsoleImportPage, ConsolePageSpan, ConsolePePageReferences, ConsoleSectionIntent,
 };
