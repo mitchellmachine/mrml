@@ -33,6 +33,7 @@ pub use file::sync_directory;
 #[cfg(target_os = "linux")]
 pub use file::{DirectoryCapability, DirectoryMetadata, FileMetadata};
 pub use file::{
+    FileAllocationError,
     DirectoryEntry, File, FileError, MappedFile, canonical_path, create_dir_all,
     create_new_directory, join_path, parent_path, path_exists, path_is_absolute, path_is_directory,
     path_is_file, read_directory, read_file, read_file_bounded, read_file_text,

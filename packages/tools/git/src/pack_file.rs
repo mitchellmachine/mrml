@@ -18,12 +18,23 @@ pub(crate) struct PackFileScan {
     pub(crate) checksum: ObjectId,
 }
 
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PackFileAccounting {
+    pub(crate) charged_work: u64,
+    pub(crate) delta_objects: u64,
+    pub(crate) delta_instructions: u64,
+    pub(crate) largest_delta_program: u64,
+    pub(crate) deepest_delta: u8,
+}
 pub(crate) struct ValidatedDirectPack {
     pub(crate) objects: mrml_runtime::Vector<(ObjectId, ObjectKind)>,
     pub(crate) entries: mrml_runtime::Vector<PackIndexEntry>,
     pub(crate) expanded_bytes: u64,
     pub(crate) largest_object: u64,
     pub(crate) checksum: ObjectId,
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    pub(crate) accounting: PackFileAccounting,
 }
 
 #[derive(Clone)]
@@ -50,8 +61,8 @@ struct ResolvedObject {
     crc32: u32,
 }
 
-struct FileCursor {
-    file: File,
+struct FileCursor<'a> {
+    file: &'a mut File,
     position: u64,
     data_end: u64,
     work_remaining: u64,
@@ -61,7 +72,7 @@ struct FileCursor {
     buffer_len: usize,
 }
 
-impl FileCursor {
+impl FileCursor<'_> {
     fn read_protocol_byte(&mut self) -> Result<u8, PackError> {
         self.read_byte().map_err(|_| PackError::Truncated)
     }
@@ -75,7 +86,7 @@ impl FileCursor {
     }
 }
 
-impl InflateByteReader for FileCursor {
+impl InflateByteReader for FileCursor<'_> {
     fn read_byte(&mut self) -> Result<u8, mrml_git_core::InflateError> {
         if self.position >= self.data_end || self.work_remaining == 0 {
             return Err(mrml_git_core::InflateError::Truncated);
@@ -128,12 +139,12 @@ pub(crate) fn scan_pack_file(
     max_objects: u32,
     max_work_units: u64,
 ) -> Result<PackFileScan, PackError> {
-    let file = File::open_regular(path).map_err(|_| PackError::Truncated)?;
-    scan_open_pack_file(file, format, max_pack_bytes, max_objects, max_work_units)
+    let mut file = File::open_regular(path).map_err(|_| PackError::Truncated)?;
+    scan_open_pack_file(&mut file, format, max_pack_bytes, max_objects, max_work_units)
 }
 
 fn scan_open_pack_file(
-    mut file: File,
+    file: &mut File,
     format: ObjectFormat,
     max_pack_bytes: u64,
     max_objects: u32,
@@ -296,29 +307,123 @@ where
     O: FnMut() -> Result<File, PackError>,
 {
     let scan = scan_open_pack_file(
-        open_pack()?,
+        &mut open_pack()?,
         format,
         max_pack_bytes,
         max_objects,
         max_work_units,
     )?;
-    let second_pass = scan
-        .bytes
-        .checked_sub(format.hash_len() as u64)
-        .ok_or(PackError::Truncated)?;
-    let minimum_work = scan
-        .bytes
-        .checked_add(second_pass)
-        .ok_or(PackError::TooLarge)?;
+    let data_end = checked_replay_end(&scan, format, max_work_units)?;
+    let mut replay_file = open_pack()?;
+    replay_pack(
+        &mut replay_file,
+        scan,
+        data_end,
+        format,
+        max_expanded_bytes,
+        max_individual_bytes,
+        max_work_units,
+        sink,
+        |id, limit, _| load_base(id, limit),
+        |_, offset, data_end, max_output, work_remaining| {
+            let mut delta_file = open_pack()?;
+            inflate_at(&mut delta_file, offset, data_end, max_output, work_remaining)
+        },
+    )
+}
+
+/// Scans and decodes the same retained regular file, including delta rereads.
+/// Private staging and publisher authentication are caller responsibilities.
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+pub(crate) fn validate_open_pack_file_with_bases<F, B>(
+    file: &mut File,
+    format: ObjectFormat,
+    max_pack_bytes: u64,
+    max_objects: u32,
+    max_expanded_bytes: u64,
+    max_individual_bytes: u64,
+    max_work_units: u64,
+    sink: &mut F,
+    mut load_base: B,
+) -> Result<ValidatedDirectPack, PackError>
+where
+    F: FnMut(ObjectId, ObjectKind, &[u8]) -> Result<(), PackError>,
+    B: FnMut(ObjectId, u64) -> Result<Option<(ObjectKind, mrml_runtime::Vector<u8>)>, PackError>,
+{
+    validate_open_pack_file_with_metered_bases(
+        file, format, max_pack_bytes, max_objects, max_expanded_bytes,
+        max_individual_bytes, max_work_units, sink, |id, limit, _| load_base(id, limit),
+    )
+}
+
+/// A staged base loader can charge its actual extra reads and hashing to the
+/// same remaining decoder allowance before accessing scratch.
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+pub(crate) fn validate_open_pack_file_with_metered_bases<F, B>(
+    file: &mut File,
+    format: ObjectFormat,
+    max_pack_bytes: u64,
+    max_objects: u32,
+    max_expanded_bytes: u64,
+    max_individual_bytes: u64,
+    max_work_units: u64,
+    sink: &mut F,
+    load_base: B,
+) -> Result<ValidatedDirectPack, PackError>
+where
+    F: FnMut(ObjectId, ObjectKind, &[u8]) -> Result<(), PackError>,
+    B: FnMut(ObjectId, u64, &mut u64) -> Result<Option<(ObjectKind, mrml_runtime::Vector<u8>)>, PackError>,
+{
+    file.seek(0).map_err(|_| PackError::Truncated)?;
+    let scan = scan_open_pack_file(
+        file,
+        format,
+        max_pack_bytes,
+        max_objects,
+        max_work_units,
+    )?;
+    let data_end = checked_replay_end(&scan, format, max_work_units)?;
+    replay_pack(
+        file, scan, data_end, format, max_expanded_bytes, max_individual_bytes, max_work_units,
+        sink, load_base, inflate_at,
+    )
+}
+
+fn checked_replay_end(
+    scan: &PackFileScan,
+    format: ObjectFormat,
+    max_work_units: u64,
+) -> Result<u64, PackError> {
+    let data_end = scan.bytes.checked_sub(format.hash_len() as u64).ok_or(PackError::Truncated)?;
+    let minimum_work = scan.bytes.checked_add(data_end).ok_or(PackError::TooLarge)?;
     if minimum_work > max_work_units {
         return Err(PackError::TooLarge);
     }
-    let mut file = open_pack()?;
+    Ok(data_end)
+}
+
+fn replay_pack<F, B, D>(
+    file: &mut File,
+    scan: PackFileScan,
+    data_end: u64,
+    format: ObjectFormat,
+    max_expanded_bytes: u64,
+    max_individual_bytes: u64,
+    max_work_units: u64,
+    sink: &mut F,
+    mut load_base: B,
+    mut inflate_delta: D,
+) -> Result<ValidatedDirectPack, PackError>
+where
+    F: FnMut(ObjectId, ObjectKind, &[u8]) -> Result<(), PackError>,
+    B: FnMut(ObjectId, u64, &mut u64) -> Result<Option<(ObjectKind, mrml_runtime::Vector<u8>)>, PackError>,
+    D: FnMut(&mut File, u64, u64, u64, &mut u64) -> Result<mrml_runtime::Vector<u8>, PackError>,
+{
     file.seek(12).map_err(|_| PackError::Truncated)?;
     let mut cursor = FileCursor {
         file,
         position: 12,
-        data_end: scan.bytes - format.hash_len() as u64,
+        data_end,
         work_remaining: max_work_units - scan.bytes - 12,
         crc: None,
         buffer: [0; PACK_FILE_READ_BUFFER_BYTES],
@@ -479,6 +584,8 @@ where
     waiting_offsets.sort_unstable_by_key(|entry| entry.0);
     let mut pending: Vector<Option<PendingDelta>> = pending.into_iter().map(Some).collect();
     let mut resolved_delta_count = 0usize;
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    let mut accounting = PackFileAccounting::default();
 
     while let Some(index) = ready.pop() {
         let Some(delta) = pending[index].clone() else {
@@ -494,13 +601,13 @@ where
         };
         let (base_meta, base_contents) = if let Some(object) = known {
             let contents =
-                load_base(object.id, max_individual_bytes)?.ok_or(PackError::MissingBase)?;
+                load_base(object.id, max_individual_bytes, &mut work_remaining)?.ok_or(PackError::MissingBase)?;
             if contents.0 != object.kind {
                 return Err(PackError::ObjectId);
             }
             (object, contents.1)
         } else if let DeltaBase::Id(id) = delta.base {
-            let Some((kind, contents)) = load_base(id, max_individual_bytes)? else {
+            let Some((kind, contents)) = load_base(id, max_individual_bytes, &mut work_remaining)? else {
                 continue;
             };
             if hash_object(format, kind, &contents) != id {
@@ -523,8 +630,8 @@ where
         if depth > MAX_DELTA_DEPTH {
             return Err(PackError::Delta);
         }
-        let program = inflate_at(
-            &mut open_pack,
+        let program = inflate_delta(
+            cursor.file,
             delta.payload_offset,
             cursor.data_end,
             max_individual_bytes,
@@ -533,12 +640,19 @@ where
         if program.len() as u64 != delta.declared_size {
             return Err(PackError::TooLarge);
         }
-        let contents = apply_delta_bounded(
+        let (contents, _instructions) = apply_delta_bounded(
             &base_contents,
             &program,
             max_individual_bytes,
             &mut work_remaining,
         )?;
+        #[cfg(any(test, feature = "gitd_intake_fixture"))]
+        {
+            accounting.delta_instructions = accounting.delta_instructions
+                .checked_add(_instructions).ok_or(PackError::TooLarge)?;
+            accounting.largest_delta_program = accounting.largest_delta_program.max(delta.declared_size);
+            accounting.deepest_delta = accounting.deepest_delta.max(depth);
+        }
         let size = contents.len() as u64;
         expanded_bytes = charge_expanded(expanded_bytes, size, max_expanded_bytes)?;
         largest_object = largest_object.max(size);
@@ -584,12 +698,19 @@ where
             offset,
         });
     }
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    {
+        accounting.charged_work = max_work_units.checked_sub(work_remaining).ok_or(PackError::TooLarge)?;
+        accounting.delta_objects = u64::try_from(resolved_delta_count).map_err(|_| PackError::TooLarge)?;
+    }
     Ok(ValidatedDirectPack {
         objects,
         entries,
         expanded_bytes,
         largest_object,
         checksum: scan.checksum,
+        #[cfg(any(test, feature = "gitd_intake_fixture"))]
+        accounting,
     })
 }
 
@@ -628,17 +749,13 @@ fn hash_object(format: ObjectFormat, kind: ObjectKind, contents: &[u8]) -> Objec
     hash.finalize()
 }
 
-fn inflate_at<O>(
-    open_pack: &mut O,
+fn inflate_at(
+    file: &mut File,
     offset: u64,
     data_end: u64,
     max_output: u64,
     work_remaining: &mut u64,
-) -> Result<mrml_runtime::Vector<u8>, PackError>
-where
-    O: FnMut() -> Result<File, PackError>,
-{
-    let file = open_pack()?;
+) -> Result<mrml_runtime::Vector<u8>, PackError> {
     let mut cursor = FileCursor {
         file,
         position: offset,
@@ -683,7 +800,7 @@ fn apply_delta_bounded(
     delta: &[u8],
     max_output: u64,
     work_remaining: &mut u64,
-) -> Result<mrml_runtime::Vector<u8>, PackError> {
+) -> Result<(mrml_runtime::Vector<u8>, u64), PackError> {
     let mut cursor = 0usize;
     if delta_varint(delta, &mut cursor)? != base.len() as u64 {
         return Err(PackError::Delta);
@@ -741,7 +858,7 @@ fn apply_delta_bounded(
     if output.len() as u64 != result_size {
         return Err(PackError::Delta);
     }
-    Ok(output)
+    Ok((output, instructions))
 }
 
 fn append_delta_output(
@@ -890,6 +1007,115 @@ mod tests {
     }
 
     #[test]
+    fn staged_pack_index_matches_legacy_in_both_formats() {
+        struct OwnedStage(mrml_runtime::Text);
+        impl Drop for OwnedStage {
+            fn drop(&mut self) {
+                let _ = mrml_runtime::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = join_path(
+            &mrml_runtime::temporary_directory(),
+            &mrml_runtime::mrml_format!("mrml-staged-index-{}", mrml_runtime::process_id()),
+        );
+        mrml_runtime::create_new_directory(&root).unwrap();
+        let stage = OwnedStage(root);
+        let blob = b"streamed scan";
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let tree = hash_object(format, ObjectKind::Tree, b"");
+            if format == ObjectFormat::Sha1 {
+                assert_eq!(tree.to_hex().as_str(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+            }
+            let blob_id = ObjectId::blob_with_format(format, blob);
+            let pack = encode_pack_with_format(
+                &[
+                    PackObject { id: tree, kind: ObjectKind::Tree, contents: Vector::new() },
+                    PackObject { id: blob_id, kind: ObjectKind::Blob, contents: Vector::from(*blob) },
+                ],
+                format,
+            )
+            .unwrap();
+            let path = join_path(&stage.0, format.name());
+            let mut writer = File::create_new(&path).unwrap();
+            writer.write_all(&pack).unwrap();
+            writer.sync().unwrap();
+            drop(writer);
+
+            // The fixture pins the whole staged file independently of its Git
+            // trailer. Publisher signature and ref admission belong to Gitd.
+            let expected = ObjectFormat::Sha256.hash_bytes(&pack);
+            let raw = pack.len() as u64;
+            let expanded = blob.len() as u64;
+            let work = raw * 2 + expanded;
+            let validate = |case, raw_limit, object_limit, expanded_limit, work_limit| {
+                let scratch = join_path(&stage.0, case);
+                mrml_runtime::create_new_directory(&scratch).unwrap();
+                let mut scratch_bytes = expanded + 2;
+                let result = validate_pack_file_with_bases_from_opener(
+                    || {
+                        let mut file = File::open_regular(&path).map_err(|_| PackError::Truncated)?;
+                        if file.len().map_err(|_| PackError::Truncated)? != raw {
+                            return Err(PackError::Checksum);
+                        }
+                        let mut hash = GitObjectHasher::new(ObjectFormat::Sha256);
+                        let mut remaining = raw;
+                        let mut buffer = [0u8; 64];
+                        while remaining != 0 {
+                            let amount = remaining.min(buffer.len() as u64) as usize;
+                            file.read_exact(&mut buffer[..amount])
+                                .map_err(|_| PackError::Truncated)?;
+                            hash.update(&buffer[..amount]);
+                            remaining -= amount as u64;
+                        }
+                        if hash.finalize() != expected {
+                            return Err(PackError::Checksum);
+                        }
+                        file.seek(0).map_err(|_| PackError::Truncated)?;
+                        Ok(file)
+                    },
+                    format,
+                    raw_limit,
+                    object_limit,
+                    expanded_limit,
+                    expanded,
+                    work_limit,
+                    &mut |id, kind, bytes| {
+                        crate::arrival_pack::write_scratch_object(&scratch, id, kind, bytes, &mut scratch_bytes)
+                            .map_err(|_| PackError::TooLarge)
+                    },
+                    |id, limit| crate::arrival_pack::read_scratch_object(&scratch, id, limit),
+                );
+                mrml_runtime::remove_dir_all(&scratch).unwrap();
+                assert!(!mrml_runtime::path_exists(&scratch));
+                result
+            };
+
+            let validated = validate("success", raw, 2, expanded, work).unwrap();
+            assert_eq!(validated.expanded_bytes, expanded);
+            assert!(validated.entries.iter().any(|entry| entry.id == tree));
+            let index = crate::build_pack_index_v2(format, &validated.entries, validated.checksum).unwrap();
+
+            // Only the regression oracle decodes the in-memory fixture.
+            let mut legacy_limit = 16 * 1024 * 1024;
+            let (_, legacy_entries) =
+                mrml_git_core::parse_pack_with_index_bounded(&pack, format, &mut legacy_limit).unwrap();
+            let trailer = ObjectId::from_bytes(format, &pack[pack.len() - format.hash_len()..]).unwrap();
+            let legacy_index = crate::build_pack_index_v2(format, &legacy_entries, trailer).unwrap();
+            assert_eq!(index, legacy_index);
+
+            for (case, raw_limit, count, total, work_limit, error) in [
+                ("raw", raw - 1, 2, expanded, work, PackError::TooLarge),
+                ("count", raw, 1, expanded, work, PackError::TooManyObjects),
+                ("expanded", raw, 2, expanded - 1, work, PackError::TooLarge),
+                ("work", raw, 2, expanded, raw, PackError::TooLarge),
+            ] {
+                assert_eq!(validate(case, raw_limit, count, total, work_limit).err(), Some(error));
+            }
+        }
+    }
+
+    #[test]
     fn file_validator_resolves_ofs_and_forward_ref_deltas() {
         let root = join_path(
             &mrml_runtime::temporary_directory(),
@@ -903,6 +1129,16 @@ mod tests {
         let base_id = ObjectId::blob_with_format(format, base);
         let delta = [6, 7, 0x90, 3, 4, b'X', b'Y', b'Z', b'!'];
 
+        let expected_accounting = |pack_len: usize| PackFileAccounting {
+            // Two encoded passes, both initial inflates, one delta reread,
+            // initial queue and pop, two instructions and reconstructed output.
+            charged_work: (2 * pack_len - format.hash_len() + base.len() + delta.len()
+                + stored(&delta).len() + 2 + 2 + result.len()) as u64,
+            delta_objects: 1,
+            delta_instructions: 2,
+            largest_delta_program: delta.len() as u64,
+            deepest_delta: 1,
+        };
         // Forward REF delta first, followed by its direct base.
         let mut pack = Vector::from(*b"PACK");
         pack.extend(2u32.to_be_bytes());
@@ -916,8 +1152,12 @@ mod tests {
         let path = join_path(&root, "ref.pack");
         mrml_runtime::write_file(&path, &pack).unwrap();
         let stored_objects = RefCell::new(Vector::<(ObjectId, ObjectKind, Vector<u8>)>::new());
-        let validated = validate_pack_file_with_bases(
-            &path,
+        let opens = core::cell::Cell::new(0);
+        let validated = validate_pack_file_with_bases_from_opener(
+            || {
+                opens.set(opens.get() + 1);
+                File::open_regular(&path).map_err(|_| PackError::Truncated)
+            },
             format,
             pack.len() as u64,
             2,
@@ -925,6 +1165,7 @@ mod tests {
             64,
             4096,
             &mut |id, kind, bytes| {
+                assert_eq!(opens.get(), if id == base_id { 2 } else { 3 });
                 let mut copied = Vector::new();
                 copied
                     .try_extend_from_slice(bytes)
@@ -933,6 +1174,7 @@ mod tests {
                 Ok(())
             },
             |id, _| {
+                assert_eq!(opens.get(), 2);
                 Ok(stored_objects
                     .borrow()
                     .iter()
@@ -941,7 +1183,9 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(opens.get(), 3);
         assert_eq!(validated.objects.len(), 2);
+        assert_eq!(validated.accounting, expected_accounting(pack.len()));
         assert!(validated.objects.iter().any(|(id, _)| *id == base_id));
         assert!(
             validated
@@ -967,8 +1211,7 @@ mod tests {
         let path = join_path(&root, "ofs.pack");
         mrml_runtime::write_file(&path, &pack).unwrap();
         let stored_objects = RefCell::new(Vector::<(ObjectId, ObjectKind, Vector<u8>)>::new());
-        assert!(
-            validate_pack_file_with_bases(
+        let validated = validate_pack_file_with_bases(
                 &path,
                 format,
                 pack.len() as u64,
@@ -990,8 +1233,8 @@ mod tests {
                     .find(|e| e.0 == id)
                     .map(|e| (e.1, e.2.clone()))),
             )
-            .is_ok()
-        );
+            .unwrap();
+        assert_eq!(validated.accounting, expected_accounting(pack.len()));
         mrml_runtime::remove_dir_all(&root).unwrap();
     }
 

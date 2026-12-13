@@ -22,6 +22,7 @@ folder	+	packages/services/certificate/src/rsa_signer
 folder	+	packages/services/certificate/src/renewal_executor/tests
 folder	+	packages/services/gitd/src/identity
 folder	+	packages/tests/tls-rsa-cutover/src
+folder	+	packages/tests/gitd-offline-intake/src
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
 path	packages/system/bootloader	Boot trust and recovery

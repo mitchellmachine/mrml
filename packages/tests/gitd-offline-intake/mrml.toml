@@ -1,0 +1,72 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.test.gitd-offline-intake"
+kind = "test"
+name = "mrml-gitd-offline-intake"
+profile = "test"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_gitd_offline_intake"
+
+[rust]
+crate_name = "mrml_gitd_offline_intake"
+crate_type = "lib"
+source = "packages/tests/gitd-offline-intake/src/lib.rs"
+
+[[host_test]]
+targets = ["LINUX"]
+
+[[dependency]]
+alias = "mrml_git"
+compile_name = "mrml-git"
+package = "org.mrml.tool.git"
+scope = "compile"
+test_provider_profile = "gitd_intake_fixture"
+
+[[dependency]]
+alias = "mrml_git_core"
+compile_name = "mrml-git-core"
+package = "org.mrml.library.git-core"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_gitd"
+compile_name = "mrml-gitd"
+package = "org.mrml.service.gitd"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_runtime"
+compile_name = "mrml-runtime"
+package = "org.mrml.library.runtime"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_openpgp"
+compile_name = "mrml-openpgp"
+package = "org.mrml.library.openpgp"
+scope = "compile"
+
+[[dependency]]
+alias = "mrml_crypto"
+compile_name = "mrml-crypto"
+package = "org.mrml.library.crypto"
+provider_profile = "core"
+scope = "compile"
+
+[[build_input]]
+fingerprint = "fnv1a64:f196da08c3706159"
+id = "external-command.offline-reopen-current-fixture"
+kind = "external-command"
+line = 141
+path = "packages/tests/gitd-offline-intake/src/reopen.rs"
+reason = "Run the same offline test executable once to reopen private fixture data in a fresh process."

@@ -4,10 +4,10 @@ version = 2
 toolchain = "nightly-2026-11-26"
 
 [graphs]
-compile_edges = 363
+compile_edges = 369
 build_tool_edges = 0
 runtime_interface_edges = 6
-package_edges = 295
+package_edges = 301
 system_release_edges = 3
 
 [[package]]
@@ -1177,6 +1177,19 @@ isolation_supported = ["native-process"]
 compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.library.tls", "org.mrml.service.certificate", "org.mrml.service.gitd", "org.mrml.tool.git"]
 
 static_runtime = ["org.mrml.library.crypto", "org.mrml.library.runtime", "org.mrml.library.tls", "org.mrml.service.certificate", "org.mrml.service.gitd", "org.mrml.tool.git"]
+boot_bound = []
+system_release_bound = []
+
+[[package]]
+id = "org.mrml.test.gitd-offline-intake"
+path = "packages/tests/gitd-offline-intake"
+isolation_default = "native-process"
+isolation_minimum = "native-process"
+isolation_maximum = "native-process"
+isolation_supported = ["native-process"]
+compile_dependencies = ["org.mrml.library.crypto", "org.mrml.library.git-core", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.service.gitd", "org.mrml.tool.git"]
+
+static_runtime = ["org.mrml.library.crypto", "org.mrml.library.git-core", "org.mrml.library.openpgp", "org.mrml.library.runtime", "org.mrml.service.gitd", "org.mrml.tool.git"]
 boot_bound = []
 system_release_bound = []
 

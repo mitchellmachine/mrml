@@ -33,6 +33,8 @@ mod index;
 mod local_repack;
 mod openpgp_provider;
 mod pack_file;
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+mod scratch_extents;
 mod pack_set;
 mod pending_protected_push;
 mod protected_push;
@@ -231,6 +233,8 @@ pub use remote::{
     fetch_https, fetch_https_authenticated, fetch_mirror_objects, fetch_ssh, inspect_ssh,
     publish_dual_https, push_https_authenticated, push_https_protected_authenticated, push_ssh,
 };
+#[cfg(feature = "gitd_intake_fixture")]
+pub use repository::{CheckedFilePackImport, FixtureGraphLimits, FixtureGraphWork};
 pub use repository::{
     BlameLine, DUAL_COMMIT_DOMAIN, DUAL_NOTE_HEADER, FetchPackLimits, GitSignatureFormat,
     LocalCommitVerification, MergeOutcome, NativeChange, NativeChangeKind, RebaseOutcome,

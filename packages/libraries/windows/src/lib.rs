@@ -1859,6 +1859,13 @@ impl NativeFile {
             && left.file_index_low == right.file_index_low
     }
 
+    pub fn regular_file_identity(&self) -> Option<(u64, u64, u64)> {
+        let info = Self::disk_information(self.0)?;
+        let index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+        (info.attributes & 0x410 == 0 && index != 0 && info.volume_serial_number != 0)
+            .then_some((u64::from(info.volume_serial_number), index, u64::from(info.number_of_links)))
+    }
+
     pub fn has_single_link(&self) -> bool {
         Self::disk_information(self.0).is_some_and(|info| info.number_of_links == 1)
     }
@@ -1941,7 +1948,14 @@ impl NativeFile {
     }
 
     pub fn create_new_write(path: &[u16]) -> Option<Self> {
-        const GENERIC_WRITE: u32 = 0x4000_0000;
+        Self::create_new_access(path, 0x4000_0000)
+    }
+
+    pub fn create_new_read_write(path: &[u16]) -> Option<Self> {
+        Self::create_new_access(path, 0xc000_0000)
+    }
+
+    fn create_new_access(path: &[u16], access: u32) -> Option<Self> {
         const FILE_SHARE_READ: u32 = 1;
         const CREATE_NEW: u32 = 1;
         const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -1949,7 +1963,7 @@ impl NativeFile {
         let handle = unsafe {
             CreateFileW(
                 path.as_ptr(),
-                GENERIC_WRITE,
+                access,
                 FILE_SHARE_READ,
                 core::ptr::null(),
                 CREATE_NEW,
@@ -1971,6 +1985,10 @@ impl NativeFile {
         Self::open_pinned(path, false)
     }
 
+    pub fn open_regular_identity(path: &[u16]) -> Option<Self> {
+        Self::try_open_pinned_access(path, false, 0, 3).ok().flatten()
+    }
+
     pub fn open_pinned_directory(path: &[u16]) -> Option<Self> {
         Self::open_pinned(path, true)
     }
@@ -1980,16 +1998,20 @@ impl NativeFile {
     }
 
     pub fn try_open_pinned(path: &[u16], directory: bool) -> Result<Option<Self>, ()> {
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const FILE_SHARE_READ: u32 = 1;
+        Self::try_open_pinned_access(path, directory, 0x8000_0000, if directory { 3 } else { 1 })
+    }
+
+    fn try_open_pinned_access(
+        path: &[u16], directory: bool, access: u32, share: u32,
+    ) -> Result<Option<Self>, ()> {
         const OPEN_EXISTING: u32 = 3;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         if path.last().copied() != Some(0) { return Err(()); }
         let handle = unsafe {
             let handle = CreateFileW(
                 path.as_ptr(),
-                GENERIC_READ,
-                if directory { FILE_SHARE_READ | 2 } else { FILE_SHARE_READ },
+                access,
+                share,
                 core::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT | if directory { 0x0200_0000 } else { 0 },

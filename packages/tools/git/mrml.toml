@@ -46,6 +46,19 @@ crate_name = "mrml_git"
 crate_type = "lib"
 source = "packages/tools/git/src/lib.rs"
 
+[[feature_set]]
+features = []
+targets = ["LINUX", "WINDOWS"]
+
+[[feature]]
+name = "gitd_intake_fixture"
+
+[[feature_profile]]
+direct_test_consumer = "org.mrml.test.gitd-offline-intake"
+features = ["gitd_intake_fixture"]
+name = "gitd_intake_fixture"
+targets = ["LINUX"]
+
 [[dependency]]
 alias = "mrml_git_core"
 compile_name = "mrml-git-core"

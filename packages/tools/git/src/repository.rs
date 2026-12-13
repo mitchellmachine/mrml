@@ -1,3 +1,6 @@
+#[cfg(feature = "gitd_intake_fixture")]
+extern crate std;
+
 #[path = "checkpoint_plan.rs"]
 mod checkpoint_plan;
 pub use checkpoint_plan::{CheckpointPlan, PlannedCheckpointObject};
@@ -72,6 +75,159 @@ impl FetchPackLimits {
     }
 }
 
+
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+#[derive(Clone, Copy)]
+enum FixtureGraphState {
+    Unseen,
+    Queued(Option<ObjectKind>),
+    Loaded(ObjectKind),
+}
+
+#[cfg(feature = "gitd_intake_fixture")]
+#[derive(Clone, Copy)]
+pub struct FixtureGraphLimits {
+    pub objects: usize,
+    pub frontier: usize,
+    /// Graph read allowance. Fixed-file reads include kind byte and rehash work.
+    pub bytes: u64,
+}
+
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+#[derive(Debug, Default)]
+pub struct FixtureGraphWork {
+    pub objects: usize,
+    pub peak_frontier: usize,
+    pub links_examined: usize,
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub pack_work_units: u64,
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub delta_objects: u64,
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub delta_instructions: u64,
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub largest_delta_program: u64,
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub deepest_delta: u8,
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub decoded_scratch_bytes: u64,
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub graph_payload_bytes: u64,
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub graph_read_work_units: u64,
+}
+
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+struct FixtureGraphFrontier<'a> {
+    entries: &'a [crate::PackIndexEntry],
+    states: Vector<FixtureGraphState>,
+    pending: Vector<usize>,
+    object_limit: usize,
+    frontier_limit: usize,
+    work: FixtureGraphWork,
+}
+
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+impl<'a> FixtureGraphFrontier<'a> {
+    fn new(
+        entries: &'a [crate::PackIndexEntry],
+        object_limit: usize,
+        frontier_limit: usize,
+    ) -> Result<Self, RepositoryError> {
+        if !(1..=MAX_WORKTREE_ENTRIES).contains(&object_limit)
+            || !(1..=MAX_WORKTREE_ENTRIES).contains(&frontier_limit)
+        {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        let mut states = Vector::new();
+        states.try_resize(entries.len(), FixtureGraphState::Unseen)
+            .map_err(|_| RepositoryError::TooManyFiles)?;
+        Ok(Self {
+            entries, states, pending: Vector::new(), object_limit, frontier_limit,
+            work: FixtureGraphWork::default(),
+        })
+    }
+
+    fn queue(&mut self, id: ObjectId, expected: Option<ObjectKind>) -> Result<(), RepositoryError> {
+        self.work.links_examined = self.work.links_examined.checked_add(1)
+            .ok_or(RepositoryError::TooManyFiles)?;
+        let index = self.entries.binary_search_by(|entry| entry.id.as_bytes().cmp(id.as_bytes()))
+            .map_err(|_| RepositoryError::ReferenceMissing)?;
+        if self.entries[index].id != id {
+            return Err(RepositoryError::ReferenceMissing);
+        }
+        match self.states[index] {
+            FixtureGraphState::Loaded(kind) if expected.is_some_and(|wanted| wanted != kind) => {
+                Err(RepositoryError::InvalidReference)
+            }
+            FixtureGraphState::Loaded(_) => Ok(()),
+            FixtureGraphState::Queued(queued) => {
+                if let (Some(a), Some(b)) = (queued, expected) {
+                    if a != b {
+                        return Err(RepositoryError::InvalidReference);
+                    }
+                }
+                self.states[index] = FixtureGraphState::Queued(queued.or(expected));
+                Ok(())
+            }
+            FixtureGraphState::Unseen => {
+                if self.work.objects >= self.object_limit || self.pending.len() >= self.frontier_limit {
+                    return Err(RepositoryError::TooManyFiles);
+                }
+                self.pending.try_push(index).map_err(|_| RepositoryError::TooManyFiles)?;
+                self.states[index] = FixtureGraphState::Queued(expected);
+                self.work.objects += 1;
+                self.work.peak_frontier = self.work.peak_frontier.max(self.pending.len());
+                Ok(())
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<(usize, ObjectId)> {
+        let index = self.pending.pop()?;
+        Some((index, self.entries[index].id))
+    }
+
+    fn mark_loaded(&mut self, index: usize, kind: ObjectKind) -> Result<(), RepositoryError> {
+        let FixtureGraphState::Queued(expected) = self.states[index] else {
+            return Err(RepositoryError::InvalidReference);
+        };
+        if expected.is_some_and(|wanted| wanted != kind) {
+            return Err(RepositoryError::InvalidReference);
+        }
+        self.states[index] = FixtureGraphState::Loaded(kind);
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+struct FilePackImport {
+    installed: Vector<ObjectId>,
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    entries: Vector<crate::PackIndexEntry>,
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    checksum: ObjectId,
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    pack: File,
+}
+
+/// Structural import result for an already privately staged pack. Its handle
+/// identifies the exact file read by validation. Publisher proof is separate.
+#[cfg(any(test, feature = "gitd_intake_fixture"))]
+pub struct CheckedFilePackImport {
+    objects: Vector<ObjectId>,
+    format: ObjectFormat,
+    checksum: ObjectId,
+    index: Vector<u8>,
+    pack: File,
+}
+
+#[cfg(feature = "gitd_intake_fixture")]
+impl CheckedFilePackImport {
+    pub fn into_parts(self) -> (ObjectFormat, ObjectId, Vector<ObjectId>, Vector<u8>, File) {
+        (self.format, self.checksum, self.objects, self.index, self.pack)
+    }
+}
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PACK_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_FSCK_EXPANSION: usize = 512 * 1024 * 1024;
@@ -302,6 +458,8 @@ pub enum RepositoryError {
     CurrentBranch,
     Object(ObjectError),
     Pack(PackError),
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    ScratchAllocation(mrml_runtime::FileAllocationError),
     WorktreeDirty,
     NoChanges,
     MergeRequired,
@@ -1260,6 +1418,285 @@ impl Repository {
         }
     }
 
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    fn import_staged_pack_with_index(
+        &self,
+        pack: File,
+        scratch_directory: &str,
+        tips: &[ObjectId],
+        limits: FetchPackLimits,
+        cleanup: impl FnOnce(&str) -> Result<(), FileError>,
+    ) -> Result<CheckedFilePackImport, RepositoryError> {
+        let imported = self.import_file_pack(|| Ok(pack), scratch_directory, tips, limits, cleanup)?;
+        let index = crate::build_pack_index_v2(self.object_format, &imported.entries, imported.checksum)
+            .map_err(|_| PackError::ObjectId)?;
+        Ok(CheckedFilePackImport {
+            objects: imported.installed,
+            format: self.object_format,
+            checksum: imported.checksum,
+            index,
+            pack: imported.pack,
+        })
+    }
+
+    /// Available only to the restricted offline intake fixture.
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub fn import_fixture_pack_with_index(
+        &self,
+        pack: File,
+        scratch: &str,
+        tips: &[ObjectId],
+        limits: FetchPackLimits,
+    ) -> Result<CheckedFilePackImport, RepositoryError> {
+        self.import_staged_pack_with_index(pack, scratch, tips, limits, mrml_runtime::remove_dir_all)
+    }
+    /// Validate the signed inventory's roots against only the decoded scratch
+    /// objects of this file. This restricted fixture path installs no objects.
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub fn validate_fixture_pack_graph(
+        &self,
+        pack: File,
+        scratch: &str,
+        refs: &[(crate::FullRefName, ObjectId)],
+        limits: FetchPackLimits,
+        graph: FixtureGraphLimits,
+    ) -> Result<(CheckedFilePackImport, FixtureGraphWork), RepositoryError> {
+        Self::check_fixture_roots(refs)?;
+        self.with_file_pack_scratch(
+            || Ok(pack), scratch, limits, mrml_runtime::remove_dir_all, false,
+            |pack, validated| {
+                self.finish_fixture_pack_graph(pack, validated, refs, limits, graph, |id, limit, work| {
+                    let object = crate::arrival_pack::read_scratch_object(scratch, id, limit)?;
+                    if let Some((_, body)) = &object {
+                        *work = work.checked_sub(body.len() as u64).ok_or(PackError::TooLarge)?;
+                    }
+                    Ok(object)
+                })
+            },
+        )
+    }
+
+    /// Fixture-only variant requiring filesystem allocation in private scratch.
+    /// The caller retains responsibility for removing its scratch files.
+    #[cfg(feature = "gitd_intake_fixture")]
+    pub fn validate_fixture_pack_graph_with_extents(
+        &self,
+        mut pack: File,
+        scratch: &[(&std::path::Path, u64)],
+        protected: &[&File],
+        refs: &[(crate::FullRefName, ObjectId)],
+        limits: FetchPackLimits,
+        graph: FixtureGraphLimits,
+    ) -> Result<(CheckedFilePackImport, FixtureGraphWork), RepositoryError> {
+        Self::check_fixture_roots(refs)?;
+        Self::check_file_pack_limits(limits)?;
+        let mut scratch = crate::scratch_extents::ScratchExtents::create_allocated(
+            scratch, &pack, protected, self.object_format, limits,
+        )?;
+        let validated = scratch.validate_pack(&mut pack, limits)?;
+        let result = self.finish_fixture_pack_graph(pack, validated, refs, limits, graph, |id, limit, work| {
+            scratch.read(id, limit, work)
+        })?;
+        scratch.check_members()?;
+        Ok(result)
+    }
+
+    #[cfg(feature = "gitd_intake_fixture")]
+    fn check_fixture_roots(refs: &[(crate::FullRefName, ObjectId)]) -> Result<(), RepositoryError> {
+        if refs.is_empty() || refs.len() > MAX_WORKTREE_ENTRIES {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "gitd_intake_fixture")]
+    fn finish_fixture_pack_graph(
+        &self,
+        pack: File,
+        validated: crate::pack_file::ValidatedDirectPack,
+        refs: &[(crate::FullRefName, ObjectId)],
+        limits: FetchPackLimits,
+        graph: FixtureGraphLimits,
+        mut load: impl FnMut(ObjectId, u64, &mut u64) -> Result<Option<(ObjectKind, Vector<u8>)>, PackError>,
+    ) -> Result<(CheckedFilePackImport, FixtureGraphWork), RepositoryError> {
+        let index = crate::build_pack_index_v2(
+            self.object_format, &validated.entries, validated.checksum,
+        ).map_err(|_| PackError::ObjectId)?;
+        let parsed = crate::parse_pack_index_v2(self.object_format, &index, limits.max_objects)
+            .map_err(|_| PackError::ObjectId)?;
+        let mut frontier = FixtureGraphFrontier::new(parsed.entries(), graph.objects, graph.frontier)?;
+        for (name, id) in refs {
+            let kind = name.as_str().starts_with("refs/heads/").then_some(ObjectKind::Commit);
+            frontier.queue(*id, kind)?;
+        }
+        let mut remaining = graph.bytes;
+        while let Some((slot, id)) = frontier.pop() {
+            let (kind, contents) = load(id, limits.max_individual_bytes.min(remaining), &mut remaining)?
+                .ok_or(RepositoryError::ReferenceMissing)?;
+            frontier.work.graph_payload_bytes = frontier.work.graph_payload_bytes
+                .checked_add(contents.len() as u64).ok_or(RepositoryError::FileTooLarge)?;
+            frontier.mark_loaded(slot, kind)?;
+            self.visit_object_links(
+                &Object { kind, contents }, true, MAX_WORKTREE_ENTRIES,
+                |id, kind| frontier.queue(id, kind),
+            )?;
+        }
+        frontier.work.pack_work_units = validated.accounting.charged_work;
+        frontier.work.delta_objects = validated.accounting.delta_objects;
+        frontier.work.delta_instructions = validated.accounting.delta_instructions;
+        frontier.work.largest_delta_program = validated.accounting.largest_delta_program;
+        frontier.work.deepest_delta = validated.accounting.deepest_delta;
+        // The exclusive raw scratch writer stores exactly one kind
+        // byte before the payload of each checked object.
+        let count = u64::try_from(validated.objects.len())
+            .map_err(|_| RepositoryError::TooManyFiles)?;
+        frontier.work.decoded_scratch_bytes = validated.expanded_bytes.checked_add(count)
+            .ok_or(RepositoryError::FileTooLarge)?;
+        frontier.work.graph_read_work_units = graph.bytes.checked_sub(remaining)
+            .ok_or(RepositoryError::FileTooLarge)?;
+        Ok((CheckedFilePackImport {
+            objects: validated.objects.into_iter().map(|(id, _)| id).collect(),
+            format: self.object_format,
+            checksum: validated.checksum,
+            index,
+            pack,
+        }, frontier.work))
+    }
+
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    fn import_file_pack(
+        &self,
+        open_pack: impl FnOnce() -> Result<File, PackError>,
+        scratch_directory: &str,
+        tips: &[ObjectId],
+        limits: FetchPackLimits,
+        cleanup: impl FnOnce(&str) -> Result<(), FileError>,
+    ) -> Result<FilePackImport, RepositoryError> {
+        if tips.is_empty() {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        self.with_file_pack_scratch(open_pack, scratch_directory, limits, cleanup, true, |_pack, validated| {
+        if validated.objects.is_empty()
+            || tips.iter().any(|tip| {
+                tip.format() != self.object_format
+                    || (!validated.objects.iter().any(|(id, _)| id == tip)
+                        && self.read_object(*tip).is_err())
+            })
+        {
+            return Err(RepositoryError::InvalidReference);
+        }
+        self.validate_commit_tips_with_loader(tips, |id| {
+            if let Some((kind, contents)) = crate::arrival_pack::read_scratch_object(
+                scratch_directory,
+                id,
+                limits.max_individual_bytes,
+            )? {
+                return Ok(Some(Object { kind, contents }));
+            }
+            Ok(None)
+        })?;
+        let mut installed = Vector::new();
+        for (id, expected_kind) in validated.objects {
+            let (kind, contents) = crate::arrival_pack::read_scratch_object(
+                scratch_directory,
+                id,
+                limits.max_individual_bytes,
+            )?
+            .ok_or(RepositoryError::InvalidReference)?;
+            if kind != expected_kind || self.write_object(kind, &contents)? != id {
+                return Err(RepositoryError::InvalidReference);
+            }
+            installed.push(id);
+        }
+        Ok(FilePackImport {
+            installed,
+            #[cfg(any(test, feature = "gitd_intake_fixture"))]
+            entries: validated.entries,
+            #[cfg(any(test, feature = "gitd_intake_fixture"))]
+            checksum: validated.checksum,
+            #[cfg(any(test, feature = "gitd_intake_fixture"))]
+            pack: _pack,
+        })
+        })
+    }
+
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    fn check_file_pack_limits(limits: FetchPackLimits) -> Result<(), RepositoryError> {
+        if limits.max_pack_bytes == 0
+            || limits.max_pack_bytes > MAX_PACK_BYTES as u64
+            || limits.max_objects == 0
+            || limits.max_objects > 1_000_000
+            || limits.max_expanded_bytes == 0
+            || limits.max_individual_bytes == 0
+            || limits.max_individual_bytes > MAX_WORKTREE_FILE as u64
+            || limits.max_work_units < limits.max_pack_bytes
+        {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "gitd_intake_fixture"))]
+    fn with_file_pack_scratch<T>(
+        &self,
+        open_pack: impl FnOnce() -> Result<File, PackError>,
+        scratch_directory: &str,
+        limits: FetchPackLimits,
+        cleanup: impl FnOnce(&str) -> Result<(), FileError>,
+        allow_repository_bases: bool,
+        finish: impl FnOnce(File, crate::pack_file::ValidatedDirectPack) -> Result<T, RepositoryError>,
+    ) -> Result<T, RepositoryError> {
+        Self::check_file_pack_limits(limits)?;
+        if path_exists(scratch_directory) {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        mrml_runtime::create_new_directory(scratch_directory)?;
+        let mut scratch_bytes = limits.max_expanded_bytes;
+        let result = (|| {
+        let mut pack = open_pack()?;
+        let validated = crate::pack_file::validate_open_pack_file_with_bases(
+            &mut pack,
+            self.object_format,
+            limits.max_pack_bytes,
+            limits.max_objects,
+            limits.max_expanded_bytes,
+            limits.max_individual_bytes,
+            limits.max_work_units,
+            &mut |id, kind, contents| {
+                crate::arrival_pack::write_scratch_object(scratch_directory, id, kind, contents, &mut scratch_bytes)
+                    .map_err(|_| PackError::TooLarge)
+            },
+            |id, limit| {
+                if let Some(object) =
+                    crate::arrival_pack::read_scratch_object(scratch_directory, id, limit)?
+                {
+                    return Ok(Some(object));
+                }
+                if !allow_repository_bases {
+                    return Ok(None);
+                }
+                match self.read_object(id) {
+                    Ok(object) if object.contents.len() as u64 <= limit => {
+                        Ok(Some((object.kind, object.contents)))
+                    }
+                    Ok(_) => Err(PackError::TooLarge),
+                    Err(RepositoryError::ReferenceMissing) => Ok(None),
+                    Err(_) => Err(PackError::MissingBase),
+                }
+            },
+        )?;
+        finish(pack, validated)
+        })();
+        let cleanup = cleanup(scratch_directory);
+        match result {
+            Ok(installed) => {
+                cleanup?;
+                Ok(installed)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn install_parsed_pack(
         &self,
         objects: Vector<PackObject>,
@@ -1420,56 +1857,67 @@ impl Repository {
             if seen.len() >= MAX_WORKTREE_ENTRIES || pending.len() > MAX_WORKTREE_ENTRIES {
                 return Err(RepositoryError::TooManyFiles);
             }
-            match object.kind {
-                ObjectKind::Commit => {
-                    let commit = Commit::parse_with_format(&object.contents, self.object_format)?;
-                    if commit.parents.len() > MAX_WORKTREE_ENTRIES - seen.len() {
-                        return Err(RepositoryError::TooManyFiles);
-                    }
-                    pending.push((commit.tree, Some(ObjectKind::Tree)));
-                    pending.extend(
-                        commit
-                            .parents
-                            .iter()
-                            .map(|parent| (*parent, Some(ObjectKind::Commit))),
-                    );
-                }
-                ObjectKind::Tree => {
-                    let mut entries = parse_tree_with_format(&object.contents, self.object_format)?;
-                    if entries.len() > MAX_WORKTREE_ENTRIES - seen.len() {
-                        return Err(RepositoryError::TooManyFiles);
-                    }
-                    if check_tree_order {
-                        validate_local_tree_order(&mut entries)?;
-                    }
-                    for entry in entries {
-                        let kind = match entry.mode {
-                            0o40000 => ObjectKind::Tree,
-                            0o100644 | 0o100755 | 0o120000 => ObjectKind::Blob,
-                            0o160000 => return Err(RepositoryError::UnsupportedFileType),
-                            _ => return Err(RepositoryError::InvalidReference),
-                        };
-                        pending.push((entry.id, Some(kind)));
-                    }
-                }
-                ObjectKind::Tag => {
-                    let invalid = RepositoryError::InvalidReference;
-                    let text = core::str::from_utf8(&object.contents).map_err(|_| invalid)?;
-                    let mut lines = text.lines();
-                    let target = lines.next().and_then(|line| line.strip_prefix("object "))
-                        .and_then(|hex| ObjectId::parse_for(self.object_format, hex)).ok_or(invalid)?;
-                    let kind = match lines.next().and_then(|line| line.strip_prefix("type ")) {
-                        Some("commit") => ObjectKind::Commit,
-                        Some("tree") => ObjectKind::Tree,
-                        Some("blob") => ObjectKind::Blob,
-                        Some("tag") => ObjectKind::Tag,
-                        _ => return Err(invalid),
-                    };
-                    pending.push((target, Some(kind)));
-                }
-                ObjectKind::Blob => {}
-            }
+            self.visit_object_links(&object, check_tree_order, MAX_WORKTREE_ENTRIES - seen.len(), |id, kind| {
+                pending.push((id, kind));
+                Ok(())
+            })?;
             seen.push(id);
+        }
+        Ok(())
+    }
+
+    fn visit_object_links(
+        &self,
+        object: &Object,
+        check_tree_order: bool,
+        max_children: usize,
+        mut link: impl FnMut(ObjectId, Option<ObjectKind>) -> Result<(), RepositoryError>,
+    ) -> Result<(), RepositoryError> {
+        match object.kind {
+            ObjectKind::Commit => {
+                let commit = Commit::parse_with_format(&object.contents, self.object_format)?;
+                if commit.parents.len() > max_children {
+                    return Err(RepositoryError::TooManyFiles);
+                }
+                link(commit.tree, Some(ObjectKind::Tree))?;
+                for parent in commit.parents {
+                    link(parent, Some(ObjectKind::Commit))?;
+                }
+            }
+            ObjectKind::Tree => {
+                let mut entries = parse_tree_with_format(&object.contents, self.object_format)?;
+                if entries.len() > max_children {
+                    return Err(RepositoryError::TooManyFiles);
+                }
+                if check_tree_order {
+                    validate_local_tree_order(&mut entries)?;
+                }
+                for entry in entries {
+                    let kind = match entry.mode {
+                        0o40000 => ObjectKind::Tree,
+                        0o100644 | 0o100755 | 0o120000 => ObjectKind::Blob,
+                        0o160000 => return Err(RepositoryError::UnsupportedFileType),
+                        _ => return Err(RepositoryError::InvalidReference),
+                    };
+                    link(entry.id, Some(kind))?;
+                }
+            }
+            ObjectKind::Tag => {
+                let invalid = RepositoryError::InvalidReference;
+                let text = core::str::from_utf8(&object.contents).map_err(|_| invalid)?;
+                let mut lines = text.lines();
+                let target = lines.next().and_then(|line| line.strip_prefix("object "))
+                    .and_then(|hex| ObjectId::parse_for(self.object_format, hex)).ok_or(invalid)?;
+                let kind = match lines.next().and_then(|line| line.strip_prefix("type ")) {
+                    Some("commit") => ObjectKind::Commit,
+                    Some("tree") => ObjectKind::Tree,
+                    Some("blob") => ObjectKind::Blob,
+                    Some("tag") => ObjectKind::Tag,
+                    _ => return Err(invalid),
+                };
+                link(target, Some(kind))?;
+            }
+            ObjectKind::Blob => {}
         }
         Ok(())
     }
@@ -5798,6 +6246,8 @@ impl fmt::Display for RepositoryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::File(error) => write!(formatter, "{error}"),
+            #[cfg(any(test, feature = "gitd_intake_fixture"))]
+            Self::ScratchAllocation(error) => write!(formatter, "scratch filesystem allocation: {error:?}"),
             Self::Index(error) => write!(formatter, "{error}"),
             Self::Object(error) => write!(formatter, "{error}"),
             Self::Pack(error) => write!(formatter, "{error}"),
@@ -6203,6 +6653,127 @@ mod tests {
         remove_dir_all(&rejected_path).unwrap();
     }
 
+
+    #[test]
+    fn fixture_frontier_deduplicates_before_reservation_and_preserves_type_constraints() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let mut entries = [b"first".as_slice(), b"second".as_slice()].map(|bytes| {
+                crate::PackIndexEntry { id: format.hash_bytes(bytes), crc32: 0, offset: 12 }
+            });
+            entries.sort_unstable_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
+            let [first, second] = entries.map(|entry| entry.id);
+
+            let mut frontier = FixtureGraphFrontier::new(&entries, 2, 1).unwrap();
+            frontier.queue(first, None).unwrap();
+            for _ in 0..32 {
+                frontier.queue(first, Some(ObjectKind::Commit)).unwrap();
+            }
+            assert_eq!(frontier.pending.len(), 1);
+            assert_eq!(frontier.work.objects, 1);
+            assert_eq!(frontier.queue(first, Some(ObjectKind::Tree)), Err(RepositoryError::InvalidReference));
+            assert_eq!(frontier.queue(second, None), Err(RepositoryError::TooManyFiles));
+
+            let (slot, id) = frontier.pop().unwrap();
+            assert_eq!(id, first);
+            assert_eq!(frontier.mark_loaded(slot, ObjectKind::Tree), Err(RepositoryError::InvalidReference));
+            frontier.mark_loaded(slot, ObjectKind::Commit).unwrap();
+            assert_eq!(frontier.queue(first, Some(ObjectKind::Tree)), Err(RepositoryError::InvalidReference));
+            frontier.queue(first, Some(ObjectKind::Commit)).unwrap();
+            assert!(frontier.pending.is_empty());
+
+            frontier.queue(second, None).unwrap();
+            assert_eq!(frontier.work.objects, 2);
+            assert_eq!(frontier.work.peak_frontier, 1);
+            assert_eq!(frontier.states.len(), entries.len());
+        }
+    }
+
+    #[test]
+    fn checked_file_import_returns_index_only_after_validation_and_cleanup() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let stage = root(&mrml_runtime::mrml_format!("checked-file-import-{}", format.name()));
+            mrml_runtime::create_new_directory(&stage).unwrap();
+            let source = Repository::init_with_format(&join_path(&stage, "source"), format).unwrap();
+            let tree = source.write_object(ObjectKind::Tree, b"").unwrap();
+            let commit_bytes = mrml_runtime::mrml_format!(
+                "tree {}\nauthor MRML <mrml@example.invalid> 1 +0000\ncommitter MRML <mrml@example.invalid> 1 +0000\n\nretained\n",
+                tree
+            );
+            let commit = source.write_object(ObjectKind::Commit, commit_bytes.as_bytes()).unwrap();
+            let expected_pack = source.pack_reachable(commit).unwrap();
+            let raw = expected_pack.len() as u64;
+            let pack_path = join_path(&stage, "input.pack");
+            let mut writer = File::create_new(&pack_path).unwrap();
+            writer.write_all(&expected_pack).unwrap();
+            writer.sync().unwrap();
+            drop(writer);
+
+            let destination =
+                Repository::init_with_format(&join_path(&stage, "destination"), format).unwrap();
+            let scratch = join_path(&stage, "scratch");
+            let limits = FetchPackLimits::production(raw).unwrap();
+            for rejected in [
+                FetchPackLimits { max_pack_bytes: raw - 1, ..limits },
+                FetchPackLimits { max_objects: 1, ..limits },
+                FetchPackLimits { max_expanded_bytes: 1, ..limits },
+                FetchPackLimits { max_individual_bytes: 1, ..limits },
+                FetchPackLimits { max_work_units: raw, ..limits },
+            ] {
+                let result = destination.import_staged_pack_with_index(
+                    File::open_regular(&pack_path).unwrap(),
+                    &scratch,
+                    &[commit],
+                    rejected,
+                    mrml_runtime::remove_dir_all,
+                );
+                assert!(result.is_err());
+                assert!(!path_exists(&scratch));
+                assert_eq!(destination.read_object(commit), Err(RepositoryError::ReferenceMissing));
+            }
+
+            let failed_cleanup = destination.import_staged_pack_with_index(
+                File::open_regular(&pack_path).unwrap(),
+                &scratch,
+                &[commit],
+                limits,
+                |path| {
+                    mrml_runtime::remove_dir_all(path)?;
+                    Err(FileError::RemoveFailed)
+                },
+            );
+            assert_eq!(failed_cleanup.err(), Some(RepositoryError::File(FileError::RemoveFailed)));
+            assert!(!path_exists(&scratch));
+
+            let mut checked = destination.import_staged_pack_with_index(
+                File::open_regular(&pack_path).unwrap(),
+                &scratch,
+                &[commit],
+                limits,
+                mrml_runtime::remove_dir_all,
+            ).unwrap();
+            assert!(!path_exists(&scratch));
+            assert_eq!(checked.format, format);
+            let trailer_offset = expected_pack.len() - format.hash_len();
+            assert_eq!(checked.checksum, format.hash_bytes(&expected_pack[..trailer_offset]));
+            let index = crate::parse_pack_index_v2(format, &checked.index, 2).unwrap();
+            assert_eq!(index.pack_checksum(), checked.checksum);
+            assert_eq!(index.entries().len(), 2);
+            assert!(index.find(commit).is_some());
+            assert!(index.find(tree).is_some());
+            assert_eq!(checked.objects.len(), 2);
+            assert!(checked.objects.contains(&commit));
+            assert!(checked.objects.contains(&tree));
+
+            let mut retained_bytes = Vector::new();
+            retained_bytes.resize(expected_pack.len(), 0);
+            checked.pack.seek(0).unwrap();
+            checked.pack.read_exact(&mut retained_bytes).unwrap();
+            assert_eq!(retained_bytes, expected_pack);
+            assert_eq!(destination.read_commit(commit).unwrap().message, "retained\n");
+            drop(checked);
+            remove_dir_all(&stage).unwrap();
+        }
+    }
     #[test]
     fn object_write_rereads_exact_bytes_before_returning_identity() {
         let path = root("object-write-reread");

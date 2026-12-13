@@ -108,6 +108,8 @@ unsafe extern "C" {
     fn lseek(file: c_int, offset: isize, whence: c_int) -> isize;
     fn close(file: c_int) -> c_int;
     fn fsync(file: c_int) -> c_int;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn fallocate(file: c_int, mode: c_int, offset: i64, length: i64) -> c_int;
     fn flock(file: c_int, operation: c_int) -> c_int;
     fn fstat(file: c_int, status: *mut Stat) -> c_int;
     fn fchown(file: c_int, owner: u32, group: u32) -> c_int;
@@ -1299,7 +1301,33 @@ impl NativeFile {
     }
 
     pub fn create_new_write(path: &CStr) -> Option<Self> {
-        const O_WRONLY: c_int = 1;
+        Self::create_new_access(path, 1)
+    }
+
+    /// Allocate an exact prefix through Linux fallocate(2), without a
+    /// userspace zero-fill fallback. A successful call covers [0, length).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn allocate_prefix(&self, length: i64) -> Result<(), c_int> {
+        const EINVAL: c_int = 22;
+        if length <= 0 || !self.is_regular() {
+            return Err(EINVAL);
+        }
+        // SAFETY: self owns a live regular descriptor and length is a positive off_t.
+        // Mode zero requests ordinary allocation including any extension.
+        unsafe {
+            if fallocate(self.0, 0, 0, length) == 0 {
+                Ok(())
+            } else {
+                Err(*__errno_location())
+            }
+        }
+    }
+
+    pub fn create_new_read_write(path: &CStr) -> Option<Self> {
+        Self::create_new_access(path, 2)
+    }
+
+    fn create_new_access(path: &CStr, access: c_int) -> Option<Self> {
         const O_CREAT: c_int = 64;
         const O_EXCL: c_int = 128;
         const O_NOFOLLOW: c_int = 0x2_0000;
@@ -1307,7 +1335,7 @@ impl NativeFile {
         let file = unsafe {
             open(
                 path.as_ptr(),
-                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                access | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                 0o666,
             )
         };

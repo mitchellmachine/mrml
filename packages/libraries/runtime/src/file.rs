@@ -17,6 +17,14 @@ pub enum FileError {
     RenameFailed,
 }
 
+/// Outcome of requesting real filesystem allocation on a retained file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileAllocationError {
+    InvalidRange,
+    Unsupported,
+    Failed,
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirectoryMetadata {
@@ -912,6 +920,80 @@ impl File {
             let inner =
                 mrml_linux::NativeFile::create_new_write(path).ok_or(FileError::OpenFailed)?;
             Ok(Self { inner, position: 0 })
+        }
+    }
+
+    pub fn create_new_read_write(path: &str) -> Result<Self, FileError> {
+        #[cfg(windows)]
+        {
+            let encoded = encode_windows_path(path).ok_or(FileError::InvalidPath)?;
+            let inner = mrml_windows::NativeFile::create_new_read_write(&encoded)
+                .ok_or(FileError::OpenFailed)?;
+            Ok(Self { inner, position: 0 })
+        }
+        #[cfg(unix)]
+        {
+            let encoded = encode_unix_path(path).ok_or(FileError::InvalidPath)?;
+            let path = core::ffi::CStr::from_bytes_with_nul(&encoded)
+                .map_err(|_| FileError::InvalidPath)?;
+            let inner =
+                mrml_linux::NativeFile::create_new_read_write(path).ok_or(FileError::OpenFailed)?;
+            Ok(Self { inner, position: 0 })
+        }
+    }
+
+    /// Allocate the filesystem range [0, length) on this descriptor. This
+    /// does not establish backing-device capacity or sync the filesystem.
+    pub fn allocate_prefix(&self, length: u64) -> Result<(), FileAllocationError> {
+        let length = i64::try_from(length).map_err(|_| FileAllocationError::InvalidRange)?;
+        if length == 0 {
+            return Err(FileAllocationError::InvalidRange);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            const ENOSYS: i32 = 38;
+            const EOPNOTSUPP: i32 = 95;
+            self.inner.allocate_prefix(length).map_err(|error| match error {
+                ENOSYS | EOPNOTSUPP => FileAllocationError::Unsupported,
+                _ => FileAllocationError::Failed,
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            Err(FileAllocationError::Unsupported)
+        }
+    }
+
+    /// Identity of a retained regular descriptor, plus its current link count.
+    pub fn regular_file_identity(&self) -> Result<((u64, u64), u64), FileError> {
+        #[cfg(windows)]
+        {
+            let (device, index, links) = self.inner.regular_file_identity()
+                .ok_or(FileError::MetadataFailed)?;
+            Ok(((device, index), links))
+        }
+        #[cfg(unix)]
+        {
+            let meta = self.metadata()?;
+            if meta.mode & 0o170000 != 0o100000 || meta.inode == 0 {
+                return Err(FileError::MetadataFailed);
+            }
+            Ok(((meta.device, meta.inode), meta.links))
+        }
+    }
+
+    /// Resolve a name for a non-mutating comparison with a retained file.
+    pub fn regular_path_identity(path: &str) -> Result<((u64, u64), u64), FileError> {
+        #[cfg(windows)]
+        {
+            let encoded = encode_windows_path(path).ok_or(FileError::InvalidPath)?;
+            let inner = mrml_windows::NativeFile::open_regular_identity(&encoded)
+                .ok_or(FileError::OpenFailed)?;
+            Self { inner, position: 0 }.regular_file_identity()
+        }
+        #[cfg(unix)]
+        {
+            Self::open_regular(path)?.regular_file_identity()
         }
     }
 

@@ -324,6 +324,17 @@ fn open_smart_snapshot(
     )?)
 }
 
+/// Checks the retained ref inventory against an already authenticated snapshot statement.
+pub fn check_snapshot_ref_inventory(
+    repository: &str,
+    directory: &DirectoryCapability,
+    generation: u64,
+    format: ObjectFormat,
+    statement: &str,
+) -> Result<(mrml_git::FullRefName, Vector<(mrml_git::FullRefName, ObjectId)>)> {
+    let identity = RepositoryIdentity::parse(repository).map_err(|_| "invalid snapshot repository identity")?;
+    checked_snapshot_refs(&identity, directory, generation, format, statement)
+}
 pub(crate) fn checked_snapshot_refs(
     repository: &RepositoryIdentity,
     directory: &DirectoryCapability,
@@ -375,6 +386,65 @@ pub(crate) fn checked_snapshot_refs(
     Ok((default_branch, refs))
 }
 
+/// Parses the canonical source inventory carried by a snapshot statement.
+pub fn parse_snapshot_inventory(
+    format: ObjectFormat,
+    refs: &str,
+    head: &str,
+) -> Result<(mrml_git::FullRefName, Vec<(mrml_git::FullRefName, ObjectId)>)> {
+    let head = head.strip_suffix('\n').ok_or("missing HEAD line ending")?;
+    let head = mrml_git::FullRefName::parse(head).map_err(|_| "invalid symbolic HEAD")?;
+    if !head.as_str().starts_with("refs/heads/") {
+        return Err("HEAD must name a branch".into());
+    }
+    if refs.len() > 1024 * 1024 || !refs.ends_with('\n') || refs.contains('\r') {
+        return Err("mirror refs must have bounded canonical LF rows".into());
+    }
+    let mut inventory = Vec::new();
+    let mut previous = "";
+    for line in refs.lines() {
+        let (name, hex) = line.split_once(' ').ok_or("invalid ref row")?;
+        let reference = mrml_git::FullRefName::parse(name).map_err(|_| "invalid ref name")?;
+        if name <= previous || name.starts_with("refs/replace/") {
+            return Err("refs must be sorted, distinct and exclude replacements".into());
+        }
+        previous = name;
+        let id = ObjectId::parse_for(format, hex)
+            .filter(|id| !id.is_zero())
+            .ok_or("invalid mirror ref object ID")?;
+        if id.to_hex().as_str() != hex {
+            return Err("noncanonical mirror ref object ID".into());
+        }
+        inventory.push((reference, id));
+    }
+    if !inventory.iter().any(|(reference, _)| *reference == head) {
+        return Err("invalid snapshot branch inventory".into());
+    }
+    Ok((head, inventory))
+}
+/// Builds the canonical snapshot statement over an already computed pack digest.
+pub fn snapshot_statement_for_digest(
+    repository: &str,
+    format: ObjectFormat,
+    generation: u64,
+    pack_digest: [u8; 32],
+    refs: &str,
+    head: &str,
+) -> String {
+    let hex = |digest: [u8; 32]| -> String {
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    let header = match format {
+        ObjectFormat::Sha1 => "MRML Gitd SHA-1 snapshot v1",
+        ObjectFormat::Sha256 => "MRML Gitd SHA-256 snapshot v1",
+    };
+    format!(
+        "{header}\nrepository={repository}\ngeneration={generation}\npack-sha256={}\nrefs-sha256={}\nhead-sha256={}\n",
+        hex(pack_digest),
+        hex(mrml_crypto::Sha256::digest(refs.as_bytes())),
+        hex(mrml_crypto::Sha256::digest(head.as_bytes())),
+    )
+}
 pub fn verify_snapshot_statement(statement: &[u8], public_key: &[u8], signature: &[u8]) -> Result<()> {
     use mrml_openpgp::{
         DigestAlgorithmSet, MAX_OPENPGP_PUBLIC_KEY_BYTES, MAX_OPENPGP_SIGNATURE_BYTES,
