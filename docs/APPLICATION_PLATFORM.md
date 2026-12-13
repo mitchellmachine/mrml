@@ -116,6 +116,15 @@ calls use a capability-preserving transport. Windows and Linux host tools
 are outside the MRML OS execution policy; they do not authorize a native
 MRML OS placement.
 
+## Planned Wine compatibility
+
+MRML is designing a gVisor-inspired Wine compatibility microVM for Windows
+applications. Wine and its application stay in a separately admitted legacy
+compatibility guest; Gigakernel supplies the isolation, and MRML services
+broker only explicitly granted resources. See the [Wine microVM design](WINE_MICROVM.md)
+for the proposed architecture and qualification gates. This does not change
+native application admission or establish Windows app support.
+
 ## WebAssembly and browser execution
 
 The normative browser semantic tree, accessibility parity, JavaScript/Wasm

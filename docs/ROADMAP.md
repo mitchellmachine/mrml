@@ -38,6 +38,12 @@ write target separate and expendable. See the
 
 The online update-metadata lane can advance independently while the installed launcher is being qualified. Keep native online updates unavailable until the [Tor transport and release verification gates](network/UPDATE_METADATA_PRIVACY.md#required-evidence) pass; preserve offline recovery.
 
+Wine compatibility is planned behind the application launch, ownership,
+and broker gates. The first target is one headless x86-64 Windows console
+fixture in a disposable compatibility microVM. The
+[Wine microVM design](WINE_MICROVM.md) records the implementation order and
+acceptance checks. This work does not change the current native bring-up gate.
+
 ## Earlier storage and supervisor gates
 
 The hosted signed FAT32 guest qualification gate **PASSES** on Windows WHP
