@@ -10,6 +10,9 @@ pub mod padding_negotiate;
 pub mod padding_negotiate_frame;
 pub mod versions;
 
+#[cfg(test)]
+mod link_replay;
+
 const CELL_BODY_LEN: usize = 509;
 pub const RELAY_BODY_LEN: usize = CELL_BODY_LEN;
 pub const RELAY_HEADER_LEN: usize = 11;
