@@ -61,6 +61,7 @@ pub enum ProjectionError {
     InvalidControl,
     InvalidSelection,
     StaleNotification,
+    PacketRetirementPending,
     Driver(DriverError),
     Dispatch(DispatchError),
 }
@@ -118,6 +119,14 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> Projection<'a, T, D,
     /// Consume one kernel-delivered receipt through the same updater decoder
     /// as the one-shot entry. Control frames are admitted by exact sender.
     pub fn serve_once(&mut self, io: &mut impl GuestIo) -> Result<Step<T>, ProjectionError> {
+        self.serve_with_packet_custody(io, false)
+    }
+
+    pub(super) fn serve_with_packet_custody(
+        &mut self,
+        io: &mut impl GuestIo,
+        packet_pending: bool,
+    ) -> Result<Step<T>, ProjectionError> {
         let mut buffer = [0; FRAME_BYTES];
         let received = io.receive(&mut buffer).ok_or(ProjectionError::Receive)?;
         if received.sender != self.launcher.task_token() {
@@ -163,6 +172,9 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> Projection<'a, T, D,
                         .map(Step::Owner)
                         .map_err(ProjectionError::Driver),
                     Control::Release => {
+                        if packet_pending {
+                            return Err(ProjectionError::PacketRetirementPending);
+                        }
                         self.driver
                             .release(&handle)
                             .map_err(ProjectionError::Driver)?;

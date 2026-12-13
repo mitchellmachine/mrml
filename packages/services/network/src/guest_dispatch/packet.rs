@@ -40,6 +40,7 @@ pub trait InstalledPacketIo {
 
 pub struct PacketPort<I> {
     io: I,
+    pending: Option<Delivery>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,12 +57,31 @@ impl<I: InstalledPacketIo> PacketPort<I> {
         if network == peer || !offer.as_ref()?.authorizes(network, peer) {
             return None;
         }
-        Some(Self { io: offer.take()? })
+        Some(Self {
+            io: offer.take()?,
+            pending: None,
+        })
+    }
+
+    pub(super) fn has_pending_delivery(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn into_io(self) -> I {
+        self.io
     }
 
     /// Called by the native request boundary for the already installed route.
     /// The compact operation frame carries neither a route nor a recipient.
     pub fn dispatch(&mut self, frame: &[u8]) -> Result<PacketReply, DispatchError> {
+        self.dispatch_while(frame, || true)
+    }
+
+    pub(super) fn dispatch_while(
+        &mut self,
+        frame: &[u8],
+        may_send: impl FnOnce() -> bool,
+    ) -> Result<PacketReply, DispatchError> {
         let ([version, opcode], rest) = frame
             .split_first_chunk::<2>()
             .ok_or(DispatchError::InvalidFrame)?;
@@ -78,10 +98,11 @@ impl<I: InstalledPacketIo> PacketPort<I> {
                 {
                     return Err(DispatchError::InvalidFrame);
                 }
-                Ok(self
-                    .io
-                    .send(bytes, header_length)
-                    .map_or(PacketReply::Refused, PacketReply::Sent))
+                if self.pending.is_some() || !may_send() {
+                    return Ok(PacketReply::Refused);
+                }
+                self.pending = self.io.send(bytes, header_length);
+                Ok(self.pending.map_or(PacketReply::Refused, PacketReply::Sent))
             }
             RETIRE => {
                 let [generation, sequence] = rest.as_chunks::<8>().0 else {
@@ -97,11 +118,11 @@ impl<I: InstalledPacketIo> PacketPort<I> {
                     generation: decode(generation)?,
                     sequence: decode(sequence)?,
                 };
-                Ok(if self.io.retire(delivery) {
-                    PacketReply::Retired
-                } else {
-                    PacketReply::Refused
-                })
+                if self.pending != Some(delivery) || !self.io.retire(delivery) {
+                    return Ok(PacketReply::Refused);
+                }
+                self.pending = None;
+                Ok(PacketReply::Retired)
             }
             _ => Err(DispatchError::InvalidFrame),
         }

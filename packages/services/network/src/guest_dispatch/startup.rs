@@ -1,6 +1,6 @@
 //! Startup links trusted launch custody to the Network projection.
 
-use super::packet::{InstalledPacketIo, PacketPort};
+use super::packet::{InstalledPacketIo, PacketPort, PacketReply};
 use super::projection::{LeaseReadinessError, Projection, ProjectionError, Step};
 use super::{DispatchError, Dispatcher, GuestIo, Receipt, Selected};
 use crate::guest_update::IsolatedDuplex;
@@ -241,10 +241,24 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo>
         Ok(())
     }
 
-    /// The verified startup owner supplies the exact updater lease correlation
-    /// and a separately authorized packet adapter. Once admitted, the port
-    /// retains its own receipt retirement even if the stream drains first.
-    pub fn take_packet_port<P: InstalledPacketIo>(
+    /// Join the stream lifecycle and the exact packet adapter from startup.
+    /// A refusal returns the startup and leaves the adapter in the offer.
+    pub fn with_packet_port<P: InstalledPacketIo>(
+        mut self,
+        expected: Binding,
+        installed: &mut Option<P>,
+    ) -> Result<PacketStartup<'a, T, D, C, I, P>, (Self, PacketStartupError)> {
+        match self.take_packet_port(expected, installed) {
+            Ok(packet) => Ok(PacketStartup {
+                startup: self,
+                packet,
+                binding: expected,
+            }),
+            Err(error) => Err((self, error)),
+        }
+    }
+
+    pub(super) fn take_packet_port<P: InstalledPacketIo>(
         &mut self,
         expected: Binding,
         installed: &mut Option<P>,
@@ -273,6 +287,46 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo>
 
     pub fn serve_once(&mut self) -> Result<Step<T>, ProjectionError> {
         self.projection.serve_once(&mut self.route)
+    }
+}
+
+/// Owns the stream and its packet adapter until both can be released.
+pub struct PacketStartup<'a, T, D: IsolatedDuplex<T>, C, I, P> {
+    startup: Startup<'a, T, D, C, I>,
+    packet: PacketPort<P>,
+    binding: Binding,
+}
+
+impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo, P: InstalledPacketIo>
+    PacketStartup<'a, T, D, C, I, P>
+{
+    /// New sends require a live stream and startup route. An outstanding
+    /// delivery still retires through the exact packet adapter.
+    pub fn dispatch_packet(&mut self, frame: &[u8]) -> Result<PacketReply, DispatchError> {
+        let startup = &self.startup;
+        self.packet.dispatch_while(frame, || {
+            startup.projection.check_live_binding(self.binding).is_ok()
+                && startup.route.io.authorizes(&startup.route.scope)
+        })
+    }
+
+    pub fn serve_once(&mut self) -> Result<Step<T>, ProjectionError> {
+        self.startup
+            .projection
+            .serve_with_packet_custody(&mut self.startup.route, self.packet.has_pending_delivery())
+    }
+
+    pub fn poll_release_completion(&mut self) -> bool {
+        self.startup.poll_release_completion()
+    }
+
+    /// Return the exact adapter after packet retirement and authenticated
+    /// stream release. The caller still owns any kernel route withdrawal.
+    pub fn into_retired_io(self) -> Result<P, Self> {
+        if !self.startup.release_confirmed || self.packet.has_pending_delivery() {
+            return Err(self);
+        }
+        Ok(self.packet.into_io())
     }
 }
 

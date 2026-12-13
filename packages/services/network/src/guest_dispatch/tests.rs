@@ -2337,12 +2337,24 @@ mod bridge {
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(1, Status::Ready, binding);
 
-            let mut port = service.take_packet_port(binding, &mut adapter).unwrap();
+            let resume = |task| {
+                for _ in 0..3 {
+                    if runtime.borrow().current() == Some(task) {
+                        return;
+                    }
+                    runtime.borrow_mut().yield_current().unwrap();
+                }
+                assert_eq!(runtime.borrow().current(), Some(task));
+            };
+            let mut service = service
+                .with_packet_port(binding, &mut adapter)
+                .ok()
+                .unwrap();
             let send = [WIRE_VERSION, 1, 1, b'h', data];
-            let PacketReply::Sent(delivery) = port.dispatch(&send).unwrap() else {
+            let PacketReply::Sent(delivery) = service.dispatch_packet(&send).unwrap() else {
                 panic!("authenticated packet was refused");
             };
-            assert_eq!(port.dispatch(&send), Ok(PacketReply::Refused));
+            assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
             let retire_frame = |sequence: u64| {
                 let mut frame = [0; 18];
                 frame[..2].copy_from_slice(&[WIRE_VERSION, 2]);
@@ -2351,10 +2363,9 @@ mod bridge {
                 frame
             };
             let exact = retire_frame(delivery.sequence.get());
-            assert_eq!(port.dispatch(&exact), Ok(PacketReply::Refused));
-            runtime.borrow_mut().yield_current().unwrap();
-            assert_eq!(runtime.borrow().current(), Some(updater));
-            assert_eq!(port.dispatch(&exact), Ok(PacketReply::Refused));
+            assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+            resume(updater);
+            assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
             let envelope = runtime
                 .borrow_mut()
                 .receive_ipc_envelope_bounded(updater, 2, 0)
@@ -2368,19 +2379,18 @@ mod bridge {
             consumed.replace(Some(envelope));
             if let Some((old_generation, old_frame)) = old_retire {
                 assert_ne!(old_generation, delivery.generation);
-                assert_eq!(port.dispatch(&old_frame), Ok(PacketReply::Refused));
+                assert_eq!(
+                    service.dispatch_packet(&old_frame),
+                    Ok(PacketReply::Refused)
+                );
             }
             assert_eq!(
-                port.dispatch(&retire_frame(delivery.sequence.get() + 1)),
+                service.dispatch_packet(&retire_frame(delivery.sequence.get() + 1)),
                 Ok(PacketReply::Refused)
             );
-            assert_eq!(port.dispatch(&exact), Ok(PacketReply::Retired));
-            assert_eq!(port.dispatch(&exact), Ok(PacketReply::Refused));
 
             post(updater, updater_control, &frame_for(RETIRE, 2, 0, binding));
-            runtime.borrow_mut().yield_current().unwrap();
-            runtime.borrow_mut().yield_current().unwrap();
-            assert_eq!(runtime.borrow().current(), Some(network));
+            resume(network);
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(2, Status::Pending, binding);
             post(
@@ -2390,9 +2400,7 @@ mod bridge {
             );
             assert_eq!(
                 service.serve_once(),
-                Err(crate::guest_dispatch::projection::ProjectionError::Driver(
-                    crate::guest_dispatch::driver::DriverError::DrainPending,
-                ))
+                Err(ProjectionError::PacketRetirementPending)
             );
             inert.ack.set(true);
             post(launcher, launcher_control, &Control::Drain.encode(binding));
@@ -2405,16 +2413,37 @@ mod bridge {
                 launcher_control,
                 &Control::Release.encode(binding),
             );
+            assert_eq!(
+                service.serve_once(),
+                Err(ProjectionError::PacketRetirementPending)
+            );
+            assert!(!service.poll_release_completion());
+            let Err(mut service) = service.into_retired_io() else {
+                panic!("a pending packet released its adapter");
+            };
+            resume(updater);
+            assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Retired));
+            assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+            resume(network);
+            assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
+
+            post(
+                launcher,
+                launcher_control,
+                &Control::Release.encode(binding),
+            );
             assert_eq!(service.serve_once(), Ok(Step::Released));
             assert!(!service.poll_release_completion());
             assert!(!service.poll_release_completion());
-            runtime.borrow_mut().yield_current().unwrap();
-            runtime.borrow_mut().yield_current().unwrap();
-            assert_eq!(runtime.borrow().current(), Some(launcher));
+            let Err(mut service) = service.into_retired_io() else {
+                panic!("an unconfirmed release returned its adapter");
+            };
+            resume(launcher);
             assert!(service.poll_release_completion());
             assert!(service.poll_release_completion());
             assert_eq!(inert.fences.get(), 1);
-            drop(service);
+            let returned = service.into_retired_io().ok().unwrap();
+            assert!(returned.authorizes(scope.guest, scope.updater));
 
             for (task, handle) in [
                 (launcher, packet_control),
@@ -2430,17 +2459,12 @@ mod bridge {
                     .revoke_capability(task, handle)
                     .unwrap();
             }
-            assert!(!packet_offer().authorizes(scope.guest, scope.updater));
-            runtime.borrow_mut().yield_current().unwrap();
-            assert_eq!(runtime.borrow().current(), Some(network));
-            assert_eq!(port.dispatch(&send), Ok(PacketReply::Refused));
-            drop(port);
+            assert!(!returned.authorizes(scope.guest, scope.updater));
+            resume(network);
 
             // Park the surviving hosted tasks so the normal idle dispatch
             // can retire the updater without entering a guest context.
-            runtime.borrow_mut().yield_current().unwrap();
-            runtime.borrow_mut().yield_current().unwrap();
-            assert_eq!(runtime.borrow().current(), Some(launcher));
+            resume(launcher);
             let Err(launcher_wait) = runtime.borrow_mut().receive_or_block_current().unwrap()
             else {
                 panic!("hosted inbox was not empty");
