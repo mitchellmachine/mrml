@@ -623,3 +623,7 @@ pub fn mirror_status(root: &Path, repository: &str, format: ObjectFormat) -> Res
 #[cfg(test)]
 #[path = "mirror_smart_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mirror_inventory_tests.rs"]
+mod inventory_tests;

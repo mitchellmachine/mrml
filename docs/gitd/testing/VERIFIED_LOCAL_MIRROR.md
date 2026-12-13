@@ -80,6 +80,17 @@ expectation outcome requires a successfully authenticated selection. Failure
 records contain only the result code. The probe checks the selection
 without changing the active pointer or its admission receipt.
 
+The in-memory ref-scope fixture checks the local inventory boundary in both
+object formats. It feeds sorted literal `REFNAME FULL_OBJECT_ID` rows and a
+separate LF-terminated symbolic HEAD into Gitd's existing parser, then checks
+the complete statement against an independently calculated digest. A narrower
+report, a tag target substituted for its tag object, and a different valid
+HEAD may each parse successfully while describing different statement bytes.
+The caller still needs the authorized complete inventory for the intended
+snapshot and its existing publisher signature. Empty input or a filter that
+drops HEAD cannot describe an admissible mirror. A ref report supplies no
+evidence about storage ownership or capacity.
+
 Mirror ingestion takes local signed snapshot artifacts. A scoped HTTPS
 credential authenticates to a Git server. Network authorization and snapshot
 provenance are independent. Keep any future Tor-scoped acquisition outside
