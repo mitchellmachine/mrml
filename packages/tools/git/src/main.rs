@@ -586,7 +586,7 @@ fn help() {
         "[-C PATH] status --porcelain=v1 [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 [--branch [--show-stash]] [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 -z [--no-renames|--find-renames=100%] [--branch] [--untracked-files=no|normal|all]",
-        "[-C PATH] status --porcelain=v2 --branch --no-ahead-behind [--find-renames=100%] [-z] [--untracked-files=no|normal|all]",
+        "[-C PATH] status --porcelain=v2 --branch --no-ahead-behind [--find-renames=100%|--show-stash] [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] worktree list --porcelain",
         "[-C PATH] branch-delete <name>",
         "[-C PATH] switch <name>",
@@ -2236,7 +2236,10 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
     if no_ahead_behind && (!v2 || branch != Some(true) || (no_renames && !exact_renames)) {
         return Err(StatusUsage::NoAheadBehindRequiresBranchV2);
     }
-    if show_stash.is_some() && (!v2 || branch != Some(true) || exact_renames || no_renames || no_ahead_behind) {
+    if show_stash.is_some()
+        && (!v2 || branch != Some(true) || exact_renames || no_renames
+            || (no_ahead_behind && show_stash == Some(false)))
+    {
         return Err(StatusUsage::StashRequiresOrdinaryBranchV2);
     }
     Ok(Some(InspectionStatus::Porcelain {
@@ -2293,8 +2296,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 InspectionStatus::Branch => Repository::short_branch_status_at(start),
                 InspectionStatus::Porcelain { untracked, nul, v2: false, .. } =>
                     Repository::release_porcelain_with_options(start, untracked, nul),
-                InspectionStatus::Porcelain { untracked, nul, exact_renames, no_ahead_behind: true, .. } =>
-                    Repository::release_porcelain_v2_without_ahead_behind_at(start, untracked, nul, exact_renames),
+                InspectionStatus::Porcelain { untracked, nul, exact_renames, show_stash, no_ahead_behind: true, .. } =>
+                    Repository::release_porcelain_v2_without_ahead_behind_at(start, untracked, nul, exact_renames, show_stash),
                 InspectionStatus::Porcelain { untracked, v2: true, branch, exact_renames: true, .. } =>
                     Repository::release_porcelain_v2_exact_renames_at(start, untracked, branch),
                 InspectionStatus::Porcelain { untracked, v2: true, branch, no_renames: true, .. } =>

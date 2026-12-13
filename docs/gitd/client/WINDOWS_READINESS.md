@@ -91,6 +91,8 @@ In ordinary porcelain v2 branch status, `--show-stash` adds a `# stash N`
 header for a nonempty, contiguous stash reflog whose final entry matches the
 verified stash tip. The reader uses the existing repository paths, up to 64 KiB
 and 256 entries. With an absent or empty reflog, status omits the header.
+`--show-stash` can be combined with `--no-ahead-behind` in this profile, with
+text or NUL-terminated records.
 The existing repository, index, path, and
 configuration checks apply. For exact staged renames, explicitly use
 `status --porcelain=v2 -z --find-renames=100%`. This profile pairs identical

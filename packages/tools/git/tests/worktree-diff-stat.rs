@@ -1352,7 +1352,8 @@ fn status_show_stash_fixture(stock: &Path, native: &Path, root: &Path, format: &
 
     let log = repo.join(".git/logs/refs/stash");
     let snapshot = || ["file.txt", ".git/index", ".git/HEAD", ".git/config",
-        ".git/refs/heads/main", ".git/refs/stash", ".git/logs/refs/stash"]
+        ".git/refs/heads/main", ".git/refs/remotes/fixture/main", ".git/refs/stash",
+        ".git/logs/refs/stash"]
         .map(|name| match fs::read(repo.join(name)) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1368,6 +1369,7 @@ fn status_show_stash_fixture(stock: &Path, native: &Path, root: &Path, format: &
         let separator = if args.contains(&"-z") { '\0' } else { '\n' };
         let output = std::str::from_utf8(&actual.stdout).unwrap();
         assert_eq!(output.split(separator).find(|line| line.starts_with("# stash ")), header);
+        actual.stdout
     };
     let refuse = |args: &[&str]| {
         let before = snapshot();
@@ -1379,7 +1381,16 @@ fn status_show_stash_fixture(stock: &Path, native: &Path, root: &Path, format: &
     let text = ["status", "--porcelain=v2", "--branch", "--show-stash", "-uno"];
     let nul = ["status", "--porcelain=v2", "--branch", "--show-stash", "-uno", "-z"];
     let ordinary = ["status", "--porcelain=v2", "--branch", "-uno"];
+    let combined = ["status", "--porcelain=v2", "--branch", "--show-stash", "--no-ahead-behind", "-uno"];
+    let combined_nul = ["status", "--porcelain=v2", "--branch", "--show-stash", "--no-ahead-behind", "-uno", "-z"];
+    let compare_combined = |args: &[&str], header: Option<&str>, ahead_behind: Option<&str>| {
+        let output = compare(args, header);
+        let separator = if args.contains(&"-z") { '\0' } else { '\n' };
+        let text = std::str::from_utf8(&output).unwrap();
+        assert_eq!(text.split(separator).find(|line| line.starts_with("# branch.ab ")), ahead_behind);
+    };
     compare(&text, None);
+    compare_combined(&combined, None, None);
     fs::write(repo.join("file.txt"), b"first saved edit\n").unwrap();
     git(&["stash", "push", "-qm", "first"]);
     compare(&text, Some("# stash 1"));
@@ -1391,6 +1402,18 @@ fn status_show_stash_fixture(stock: &Path, native: &Path, root: &Path, format: &
     compare(&ordinary, None);
     compare(&["status", "--porcelain=v2", "--branch", "--show-stash", "--no-show-stash", "-uno"], None);
 
+    compare_combined(&combined, Some("# stash 2"), None);
+    compare_combined(&combined_nul, Some("# stash 2"), None);
+    git(&["config", "--local", "remote.fixture.fetch", "+refs/heads/*:refs/remotes/fixture/*"]);
+    git(&["config", "--local", "branch.main.remote", "fixture"]);
+    git(&["config", "--local", "branch.main.merge", "refs/heads/main"]);
+    git(&["update-ref", "refs/remotes/fixture/main", "HEAD"]);
+    compare_combined(&combined, Some("# stash 2"), Some("# branch.ab +0 -0"));
+    compare_combined(&combined_nul, Some("# stash 2"), Some("# branch.ab +0 -0"));
+    git(&["commit", "--allow-empty", "-qm", "Advance local tip"]);
+    compare_combined(&combined, Some("# stash 2"), Some("# branch.ab +? -?"));
+    compare_combined(&combined_nul, Some("# stash 2"), Some("# branch.ab +? -?"));
+
     let valid = fs::read(&log).unwrap();
     fs::rename(&log, scope.join("saved-stash-log")).unwrap();
     compare(&text, None);
@@ -1398,16 +1421,19 @@ fn status_show_stash_fixture(stock: &Path, native: &Path, root: &Path, format: &
     compare(&nul, None);
     fs::write(&log, &valid[..valid.len() - 1]).unwrap();
     refuse(&text);
+    refuse(&combined);
     compare(&ordinary, None);
     let first = valid.iter().position(|byte| *byte == b'\n').unwrap() + 1;
     fs::write(&log, &valid[..first]).unwrap();
     refuse(&nul);
+    refuse(&combined_nul);
     fs::write(&log, vec![b' '; 64 * 1024 + 1]).unwrap();
     refuse(&text);
     refuse(&["status", "--porcelain=v2", "--show-stash", "-uno"]);
-    refuse(&["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--show-stash", "-uno"]);
+    refuse(&["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-show-stash", "-uno"]);
+    refuse(&["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--show-stash", "-z", "--find-renames=100%", "-uno"]);
 
-    println!("{format}: 9 stash status byte comparisons and 5 empty-output refusals passed with unchanged metadata");
+    println!("{format}: 16 stash status byte comparisons and 8 empty-output refusals passed with unchanged metadata");
 }
 
 fn status_unmerged_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {

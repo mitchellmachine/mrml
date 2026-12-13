@@ -432,10 +432,11 @@ impl Repository {
         untracked: Option<StatusUntracked>,
         nul: bool,
         exact_renames: bool,
+        show_stash: bool,
     ) -> Result<Text, RepositoryError> {
         let renames = if exact_renames { StatusRenames::Exact } else { StatusRenames::Conservative };
         Self::status_rows_at(start, untracked, StatusOutput::V2 {
-            branch: true, nul, renames, no_ahead_behind: true, show_stash: false,
+            branch: true, nul, renames, no_ahead_behind: true, show_stash,
         })
     }
 
