@@ -31,6 +31,7 @@ folder	+	packages/doors/pe/fixtures
 folder	+	packages/doors/result/src
 folder	+	packages/doors/result/fixtures
 folder	+	packages/system/kernel/src/pe
+folder	+	packages/system/kernel/src/microvm_projection/tests
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
 path	packages/system/bootloader	Boot trust and recovery
@@ -161,6 +162,7 @@ path	packages/libraries/error	Local command and utility logic
 area	Test fixtures	Very Low	Standalone development testing, probes, benchmarks and samples outside live authority
 path	packages/tools/mrml/src/tests.rs	Test fixtures
 path	packages/tests	Test fixtures
+path	packages/system/kernel/src/microvm_projection/tests	Test fixtures
 path	packages/doors/core/fixtures	Test fixtures
 path	packages/doors/pe/fixtures	Test fixtures
 path	packages/doors/result/fixtures	Test fixtures

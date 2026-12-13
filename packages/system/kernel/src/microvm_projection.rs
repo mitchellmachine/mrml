@@ -479,6 +479,8 @@ const fn first_projection_kind(mask: u16) -> MicrovmProjectionKind {
 
 #[cfg(test)]
 mod tests {
+    mod retirement_reference;
+
     use super::*;
     use crate::{
         CpuBudgetId, CpuBudgetSpec, MemoryPoolId, MemoryResourceError, reserve_microvm_guest_ram,
