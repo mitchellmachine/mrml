@@ -1,6 +1,6 @@
 # Doors application ingress and retirement
 
-Inventory of signed main `27f91e9c805fb45955bdc3ed557df585c8f21902`.
+Inventory of signed main `06fbd0f6d773903b738ed204bc46eb341d3a864a`.
 Live Doors output requires both authenticated ingress and retirement of
 the same application guest and its complete console/exit projection.
 
@@ -8,11 +8,25 @@ the same application guest and its complete console/exit projection.
 
 | Owner | Evidence available on this revision |
 | --- | --- |
-| [Generic application lifecycle](../system/kernel/src/application_microvm.rs) | `PreparedMicrovmApplicationBackend::retire_guest` compares the complete `ApplicationMicrovmEndpoint` and returns `RetiredApplicationMicrovm` after the factory's destroy operation succeeds and the retained guest is dropped. The receipt covers that guest. |
-| [Generic projection plan](../system/kernel/src/microvm_projection.rs) | `ActiveMicrovmProjectionPlan::retire` requires the caller to have confirmed destruction of the guest and its live mappings and queues. It returns RAM, vCPU reservation and descriptors for the owner to retire. `MicrovmProjectionIdentity` identifies the domain, system and policy generations. The identity itself carries no retirement evidence. |
-| [KVM projection owner](../tools/vmm/kvm-run/src/main.rs) and [WHP projection owner](../tools/vmm/whp-run/src/main.rs) | Their application owners retain the live route and projection. They retire admission, obtain the typed guest receipt, and pass it to `KvmApplicationProjection::finish` or `WhpApplicationProjection::finish`. Each checks the retained endpoint, then revokes the projected leaves and releases RAM and vCPUs. Each consumes the guest receipt and returns `Result<()>`. |
-| [Native Gigakernel VMX](../system/kernel/src/arch/x86_64/vmx.rs) | VMX/EPT supplies execution and memory mechanisms. A Doors application factory and the endpoint-bound result ingress and projection teardown still need a native owner. |
+| [Generic application lifecycle](../system/kernel/src/application_microvm.rs) | `PreparedMicrovmApplicationBackend::retire_guest` checks the complete `ApplicationMicrovmEndpoint` and issues `RetiredApplicationMicrovm` after factory destruction succeeds and the retained guest drops. Both hosted runners use `AdmittedApplicationGuestFactory`. Its `destroy` returns `Ok(())` and leaves native cleanup to the backend destructors. |
+| [Generic projection plan](../system/kernel/src/microvm_projection.rs) | `ActiveMicrovmProjectionPlan::retire` takes confirmed guest, mapping and queue destruction as a caller precondition. It returns RAM, the vCPU reservation and descriptors for release. `MicrovmProjectionIdentity` records domain, system and policy generations. An exact launch also needs the endpoint's launch generation and the projection owner's retained incarnation. |
+| [KVM guest and projection owners](../tools/vmm/kvm-run/src/main.rs) | `KvmGuestOwner::finish` retires admission and passes the guest receipt into `KvmApplicationProjection::finish`. Projection finish checks the retained launch, takes the active plan, revokes leaves and releases RAM and vCPUs. The caller receives `Result<()>`. Checked native completion still needs worker return, exclusive resource custody and observed release. [KVM teardown reference](../system/vmm/kvm/CHECKED_TEARDOWN.md) |
+| [WHP guest and projection owners](../tools/vmm/whp-run/src/main.rs) | `WhpGuestOwner::finish` retires admission and passes the guest receipt into `WhpApplicationProjection::finish`. Projection finish checks the retained launch and releases the ledger entries, returning `Result<()>`. Checked native completion still needs worker return, exact installed GPA range accounting and observed partition and backing release. [WHPX teardown reference](../system/vmm/whp/CHECKED_TEARDOWN.md) |
+| [Native Gigakernel VMX](../system/kernel/src/arch/x86_64/vmx.rs) | `NativeVmx` and `VmxController` supply VMX mechanisms. The native path still needs a Doors application owner bound to `ApplicationMicrovmEndpoint` that can confirm release of the exact launch's VMX/EPT resources and console/exit projection. |
 | [Shared-page owner](../system/kernel/src/component_memory.rs) | `MicrovmPeerPageRetirement` identifies the exact ledger object and mapping pair. Its consumers can use it for that shared page. The application projection also owns other resources. |
+
+## Publication boundary
+
+The [Doors collector](result/src/lib.rs) can validate bounded stdout and the
+full unsigned Windows exit status after admission closure and a matching
+guest receipt. Its `ValidatedApplicationResult` is an offline result. Live
+publication remains incomplete until the projection owner confirms both
+native cleanup and ledger release for the same endpoint and incarnation.
+The guest receipt records the backend-held guest's retirement. A runner's
+`Ok(())` reports success of its ledger cleanup path. The
+[kernel retirement reference](../system/kernel/src/microvm_projection/tests/retirement_reference.rs)
+exercises incomplete cleanup and mismatched receipts with an in-memory
+ledger. Its completion type is private to that test.
 
 ## Ingress contract
 
