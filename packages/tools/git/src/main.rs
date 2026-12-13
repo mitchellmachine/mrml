@@ -586,7 +586,7 @@ fn help() {
         "[-C PATH] status --porcelain=v1 [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 [--branch] [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] status --porcelain=v2 -z [--no-renames|--find-renames=100%] [--branch] [--untracked-files=no|normal|all]",
-        "[-C PATH] status --porcelain=v2 --branch --no-ahead-behind [-z] [--untracked-files=no|normal|all]",
+        "[-C PATH] status --porcelain=v2 --branch --no-ahead-behind [--find-renames=100%] [-z] [--untracked-files=no|normal|all]",
         "[-C PATH] worktree list --porcelain",
         "[-C PATH] branch-delete <name>",
         "[-C PATH] switch <name>",
@@ -2174,7 +2174,7 @@ impl core::fmt::Display for StatusUsage<'_> {
             Self::ExactRenamesRequireV2Nul => f.write_str("--find-renames=100% requires --porcelain=v2 -z"),
             Self::NoRenamesRequiresV2Nul => f.write_str("--no-renames requires --porcelain=v2 -z"),
             Self::NoAheadBehindRequiresBranchV2 =>
-                f.write_str("--no-ahead-behind requires --porcelain=v2 --branch without rename options"),
+                f.write_str("--no-ahead-behind requires --porcelain=v2 --branch and does not support standalone --no-renames"),
         }
     }
 }
@@ -2220,13 +2220,13 @@ fn inspection_status(args: &[Text]) -> core::result::Result<Option<InspectionSta
     if !v2 && branch.is_some() {
         return Err(StatusUsage::BranchRequiresV2);
     }
-    if exact_renames && (!v2 || !nul) {
+    if exact_renames && (!v2 || (!nul && !no_ahead_behind)) {
         return Err(StatusUsage::ExactRenamesRequireV2Nul);
     }
-    if no_renames && (!v2 || !nul) {
+    if no_renames && (!v2 || (!nul && !(no_ahead_behind && exact_renames))) {
         return Err(StatusUsage::NoRenamesRequiresV2Nul);
     }
-    if no_ahead_behind && (!v2 || branch != Some(true) || exact_renames || no_renames) {
+    if no_ahead_behind && (!v2 || branch != Some(true) || (no_renames && !exact_renames)) {
         return Err(StatusUsage::NoAheadBehindRequiresBranchV2);
     }
     Ok(Some(InspectionStatus::Porcelain {
@@ -2282,12 +2282,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 InspectionStatus::Branch => Repository::short_branch_status_at(start),
                 InspectionStatus::Porcelain { untracked, nul, v2: false, .. } =>
                     Repository::release_porcelain_with_options(start, untracked, nul),
+                InspectionStatus::Porcelain { untracked, nul, exact_renames, no_ahead_behind: true, .. } =>
+                    Repository::release_porcelain_v2_without_ahead_behind_at(start, untracked, nul, exact_renames),
                 InspectionStatus::Porcelain { untracked, v2: true, branch, exact_renames: true, .. } =>
                     Repository::release_porcelain_v2_exact_renames_at(start, untracked, branch),
                 InspectionStatus::Porcelain { untracked, v2: true, branch, no_renames: true, .. } =>
                     Repository::release_porcelain_v2_no_renames_at(start, untracked, branch),
-                InspectionStatus::Porcelain { untracked, nul, no_ahead_behind: true, .. } =>
-                    Repository::release_porcelain_v2_without_ahead_behind_at(start, untracked, nul),
                 InspectionStatus::Porcelain { untracked, nul, v2: true, branch, .. } =>
                     Repository::release_porcelain_v2_at(start, untracked, branch, nul),
             }.map_err(|error| {

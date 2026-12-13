@@ -1125,11 +1125,22 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
         .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
         .output().unwrap());
 
+    checked(command(stock, &repo, root, &["commit", "-qm", "Advance fixture tip", "--allow-empty"])
+        .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output().unwrap());
+    git(&["config", "--local", "remote.fixture.fetch", "+refs/heads/*:refs/remotes/fixture/*"]);
+    git(&["config", "--local", "branch.main.remote", "fixture"]);
+    git(&["config", "--local", "branch.main.merge", "refs/heads/main"]);
+    git(&["update-ref", "refs/remotes/fixture/main", "HEAD"]);
+    let tip = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
     let id = String::from_utf8(git(&["rev-parse", "HEAD:from.txt"])).unwrap();
     let id = id.trim_end();
     let usual = ["status", "--porcelain=v2", "-z", "-uno"];
     let exact = ["status", "--porcelain=v2", "-z", "-uno", "--find-renames=100%"];
-    let snapshot = || ["index", "HEAD", "refs/heads/main", "config"]
+    let snapshot = || ["index", "HEAD", "refs/heads/main", "refs/remotes/fixture/main", "config"]
         .map(|name| fs::read(repo.join(".git").join(name)).unwrap());
     let compare = |args: &[&str], expected: &[u8]| {
         let before = snapshot();
@@ -1154,6 +1165,28 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     git(&["mv", "from.txt", "to space.txt"]);
     let renamed = format!("2 R. N... 100644 100644 100644 {id} {id} R100 to space.txt\0from.txt\0");
     compare(&exact, renamed.as_bytes());
+    let combined = ["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-uno", "--find-renames=100%"];
+    let combined_nul = ["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-uno", "--find-renames=100%", "-z"];
+    let compare_combined = |args: &[&str], ab: &str, rows: &str| {
+        let headers = format!("# branch.oid {}\0# branch.head main\0# branch.upstream fixture/main\0# branch.ab {ab}\0", tip.trim_end());
+        let mut expected = format!("{headers}{rows}");
+        if !args.contains(&"-z") {
+            expected = expected.replace("to space.txt\0from.txt\0", "to space.txt\tfrom.txt\0")
+                .replace('\0', "\n");
+        }
+        compare(args, expected.as_bytes());
+    };
+    compare_combined(&combined, "+0 -0", &renamed);
+    compare_combined(&combined_nul, "+0 -0", &renamed);
+    git(&["update-ref", "refs/remotes/fixture/main", "HEAD^"]);
+    compare_combined(&combined, "+? -?", &renamed);
+    compare_combined(&combined_nul, "+? -?", &renamed);
+    let mut text_both = combined.to_vec();
+    text_both.insert(5, "--no-renames");
+    let mut nul_both = combined_nul.to_vec();
+    nul_both.push("--no-renames");
+    compare_combined(&text_both, "+? -?", &renamed);
+    compare_combined(&nul_both, "+? -?", &renamed);
     let no_renames = ["status", "--porcelain=v2", "-z", "-uno", "--no-renames"];
     let zero = "0".repeat(id.len());
     let deleted = format!("1 D. N... 100644 000000 000000 {id} {zero} from.txt\0");
@@ -1167,13 +1200,18 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     refuse(&usual);
 
     fs::write(repo.join("to space.txt"), b"edited after staging\n").unwrap();
-    compare(&exact, format!("2 RM N... 100644 100644 100644 {id} {id} R100 to space.txt\0from.txt\0").as_bytes());
+    let edited_rename = renamed.replacen("2 R.", "2 RM", 1);
+    compare(&exact, edited_rename.as_bytes());
+    compare_combined(&combined, "+? -?", &edited_rename);
+    compare_combined(&combined_nul, "+? -?", &edited_rename);
     let edited = format!("{deleted}{}", added('M'));
     compare(&no_renames, edited.as_bytes());
 
     fs::write(repo.join("other.txt"), b"rename contents\n").unwrap();
     git(&["add", "--", "other.txt"]);
     refuse(&exact);
+    refuse(&combined);
+    refuse(&combined_nul);
     let other = format!("1 A. N... 000000 100644 100644 {zero} {id} other.txt\0");
     compare(&no_renames, format!("{deleted}{other}{}", added('M')).as_bytes());
 
@@ -1204,7 +1242,10 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     );
     fs::write(repo.join("to space.txt"), b"rename contents\n").unwrap();
     git(&["rm", "-q", "--", "z-removed.txt"]);
-    compare(&exact, format!("{other}{renamed}{removed}").as_bytes());
+    let mixed = format!("{other}{renamed}{removed}");
+    compare(&exact, mixed.as_bytes());
+    compare_combined(&combined, "+? -?", &mixed);
+    compare_combined(&combined_nul, "+? -?", &mixed);
     compare(&no_renames, format!("{deleted}{other}{}{removed}", added('.')).as_bytes());
     refuse(&usual);
 
@@ -1214,7 +1255,9 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     compare(&no_renames, unmatched.as_bytes());
     refuse(&usual);
 
-    println!("{format}: 14 status byte comparisons and 9 empty-output refusals passed with unchanged metadata");
+    refuse(&["status", "--porcelain=v2", "--find-renames=100%"]);
+    refuse(&["status", "--porcelain=v2", "--no-ahead-behind", "--find-renames=100%"]);
+    println!("{format}: 24 status byte comparisons and 13 empty-output refusals passed with unchanged metadata");
 }
 
 fn status_no_ahead_behind_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {

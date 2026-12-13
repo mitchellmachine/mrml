@@ -413,9 +413,11 @@ impl Repository {
         start: &str,
         untracked: Option<StatusUntracked>,
         nul: bool,
+        exact_renames: bool,
     ) -> Result<Text, RepositoryError> {
+        let renames = if exact_renames { StatusRenames::Exact } else { StatusRenames::Conservative };
         Self::status_rows_at(start, untracked, StatusOutput::V2 {
-            branch: true, nul, renames: StatusRenames::Conservative, no_ahead_behind: true,
+            branch: true, nul, renames, no_ahead_behind: true,
         })
     }
 
@@ -838,8 +840,14 @@ impl Repository {
             }
             if x != ' ' || y != ' ' {
                 if v2 {
-                    append_v2(&mut out, tracked_v2(repo.object_format, (x, y), (h, i), worktree_mode, path), nul)?;
-                    if x == 'R' {
+                    let mut row = tracked_v2(repo.object_format, (x, y), (h, i), worktree_mode, path);
+                    if x == 'R' && !nul {
+                        let source = h.ok_or(RepositoryError::UnsupportedLayout)?;
+                        row.push('\t');
+                        row.push_str(&source.path);
+                    }
+                    append_v2(&mut out, row, nul)?;
+                    if x == 'R' && nul {
                         let source = h.ok_or(RepositoryError::UnsupportedLayout)?;
                         append_v2(&mut out, source.path.clone(), true)?;
                     }

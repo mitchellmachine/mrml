@@ -84,13 +84,15 @@ the default for porcelain and `status --short --branch`. An explicit
 porcelain option takes precedence. Use `--porcelain=v2` for ordinary
 tracked and untracked records with full object IDs and file modes.
 Add `--branch` for branch and supported upstream headers and `-z` for
-NUL-terminated records. In the plain porcelain v2 branch profile,
+NUL-terminated records. In the porcelain v2 branch profile,
 `--no-ahead-behind` compares verified tips without walking their histories.
 Equal tips report `+0 -0` and different tips report `+? -?`.
 The existing repository, index, path, and
 configuration checks apply. For exact staged renames, explicitly use
 `status --porcelain=v2 -z --find-renames=100%`. This profile pairs identical
-blobs within the existing bounds. Use `status --porcelain=v2 -z --no-renames`
+blobs within the existing bounds. With `--branch --no-ahead-behind`, the
+explicit exact-rename mode also supports text output, with destination and
+source paths separated by a tab. Use `status --porcelain=v2 -z --no-renames`
 to report independent staged additions and deletions. If both flags are
 supplied, the explicit exact-rename mode takes precedence in either order.
 Exact-rename status reports unmatched staged additions and deletions as
