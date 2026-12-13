@@ -821,7 +821,7 @@ impl Repository {
                 }
             }
         }
-        if added && deleted && !no_renames { return Err(RepositoryError::UnsupportedLayout); }
+        if added && deleted && !no_renames && !exact_renames { return Err(RepositoryError::UnsupportedLayout); }
         #[cfg(target_os = "linux")]
         if let Some(root) = &conflict_root {
             for entries in conflicts {

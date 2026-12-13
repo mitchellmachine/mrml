@@ -1116,7 +1116,8 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     let git = |args: &[&str]| checked(invoke(stock, args));
     git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
     fs::write(repo.join("from.txt"), b"rename contents\n").unwrap();
-    git(&["add", "--", "from.txt"]);
+    fs::write(repo.join("z-removed.txt"), b"independent deletion\n").unwrap();
+    git(&["add", "--", "from.txt", "z-removed.txt"]);
     checked(command(stock, &repo, root, &["commit", "-qm", "Status rename fixture"])
         .env("GIT_AUTHOR_NAME", "Disposable Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
@@ -1193,7 +1194,27 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     compare(&["status", "--porcelain=v2", "-z", "--no-renames"], format!("{deleted}{other}{}", added('M')).as_bytes());
     git(&["config", "--local", "status.renames", "false"]);
     refuse(&no_renames);
-    println!("{format}: 10 status byte comparisons and 6 empty-output refusals passed with unchanged metadata");
+    refuse(&exact);
+    git(&["config", "--local", "--unset", "status.renames"]);
+
+    let removed_id = String::from_utf8(git(&["rev-parse", "HEAD:z-removed.txt"])).unwrap();
+    let removed = format!(
+        "1 D. N... 100644 000000 000000 {} {zero} z-removed.txt\0",
+        removed_id.trim_end(),
+    );
+    fs::write(repo.join("to space.txt"), b"rename contents\n").unwrap();
+    git(&["rm", "-q", "--", "z-removed.txt"]);
+    compare(&exact, format!("{other}{renamed}{removed}").as_bytes());
+    compare(&no_renames, format!("{deleted}{other}{}{removed}", added('.')).as_bytes());
+    refuse(&usual);
+
+    git(&["mv", "to space.txt", "from.txt"]);
+    let unmatched = format!("{other}{removed}");
+    compare(&exact, unmatched.as_bytes());
+    compare(&no_renames, unmatched.as_bytes());
+    refuse(&usual);
+
+    println!("{format}: 14 status byte comparisons and 9 empty-output refusals passed with unchanged metadata");
 }
 
 fn status_unmerged_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {

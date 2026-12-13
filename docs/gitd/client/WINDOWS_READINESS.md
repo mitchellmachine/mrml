@@ -90,8 +90,9 @@ configuration checks apply. For exact staged renames, explicitly use
 blobs within the existing bounds. Use `status --porcelain=v2 -z --no-renames`
 to report independent staged additions and deletions. If both flags are
 supplied, the explicit exact-rename mode takes precedence in either order.
-Default and exact-rename status still refuse remaining mixed staged additions
-and deletions. On Linux, porcelain v2 with NUL output reports ordinary
+Exact-rename status reports unmatched staged additions and deletions as
+independent records. Default status still refuses mixed staged additions and
+deletions. On Linux, porcelain v2 with NUL output reports ordinary
 unresolved root-level non-executable files as `u` records after the ordinary
 tracked rows during a single-head merge. An absent stage has a zero mode
 and object ID. The worktree lookup verifies the exact child or its absence.
