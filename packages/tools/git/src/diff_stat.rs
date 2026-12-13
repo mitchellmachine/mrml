@@ -472,6 +472,7 @@ fn config_profile(config: &str) -> Result<(), RepositoryError> {
 
 #[derive(Clone, Copy)]
 enum StagedMetadataReport {
+    NameOnly { nul: bool, exact_renames: bool },
     NameStatus { nul: bool, exact_renames: bool },
     Numstat { nul: bool, exact_renames: bool },
     Summary { exact_renames: bool },
@@ -757,6 +758,12 @@ impl Repository {
         }
         Ok(output)
     }
+    pub fn staged_diff_name_only_at(
+        start: &str, paths: &[Text], nul: bool, exact_renames: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::staged_diff_metadata_at(start, paths, StagedMetadataReport::NameOnly { nul, exact_renames })
+    }
+
     pub fn staged_diff_name_status_at(
         start: &str, paths: &[Text], nul: bool, exact_renames: bool,
     ) -> Result<Text, RepositoryError> {
@@ -867,6 +874,7 @@ impl Repository {
         }
         let exact_renames = matches!(report,
             StagedMetadataReport::Numstat { exact_renames: true, .. }
+                | StagedMetadataReport::NameOnly { exact_renames: true, .. }
                 | StagedMetadataReport::NameStatus { exact_renames: true, .. }
                 | StagedMetadataReport::Summary { exact_renames: true }
                 | StagedMetadataReport::StatSummary { exact_renames: true, .. }
@@ -907,7 +915,9 @@ impl Repository {
                 _ => None,
             };
             match report {
-                StagedMetadataReport::NameStatus { .. } | StagedMetadataReport::Summary { .. } => {
+                StagedMetadataReport::NameOnly { .. }
+                | StagedMetadataReport::NameStatus { .. }
+                | StagedMetadataReport::Summary { .. } => {
                     if let Some(old) = old {
                         repo.read_diff_blob(old, &mut read_budget)?;
                     }
@@ -915,6 +925,10 @@ impl Repository {
                         && old.is_none_or(|old| old.id != new.id)
                     {
                         repo.read_diff_blob(new, &mut read_budget)?;
+                    }
+                    if let StagedMetadataReport::NameOnly { nul, .. } = report {
+                        append_listed_path(&mut output, path, nul, quote_high)?;
+                        continue;
                     }
                     if let StagedMetadataReport::NameStatus { nul, .. } = report {
                         if let Some((source, destination)) = rename {

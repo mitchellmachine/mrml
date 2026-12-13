@@ -569,6 +569,7 @@ fn help() {
         "[-C PATH] log [count]",
         "[-C PATH] diff [--staged] [path]...",
         "[-C PATH] diff --cached --raw --no-abbrev {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
+        "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-status {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --numstat -z --no-renames [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --find-renames=100% [-- PATH...]",
@@ -2373,9 +2374,11 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        "diff" if tail.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--name-status") => {
+        "diff" if tail.iter().take_while(|arg| *arg != "--").any(|arg| matches!(arg.as_str(), "--name-only" | "--name-status")) => {
             let end = tail.iter().position(|arg| arg == "--").unwrap_or(tail.len());
             let (options, selection) = tail.split_at(end);
+            let name_only = options.iter().any(|arg| arg == "--name-only");
+            let view = if name_only { "name-only" } else { "name-status" };
             let mut staged = false;
             let mut no_renames = false;
             let mut exact_renames = false;
@@ -2383,21 +2386,27 @@ fn dispatch(cli: &Cli) -> Result<()> {
             for option in options {
                 match option.as_str() {
                     "--cached" | "--staged" => staged = true,
-                    "--name-status" => {}
+                    "--name-only" if name_only => {}
+                    "--name-status" if !name_only => {}
                     "--no-renames" => no_renames = true,
                     "--find-renames=100%" => exact_renames = true,
                     "-z" => nul = true,
-                    _ => return Err(anyhow!("unsupported staged name-status option: {}", option)),
+                    _ => return Err(anyhow!("unsupported staged {} option: {}", view, option)),
                 }
             }
             if !staged || no_renames == exact_renames {
-                return Err(anyhow!("expected staged name-status with exactly one explicit rename mode"));
+                return Err(anyhow!("expected staged {} with exactly one explicit rename mode", view));
             }
-            let output = Repository::staged_diff_name_status_at(
-                repository.unwrap_or("."), selection.get(1..).unwrap_or(&[]), nul, exact_renames,
-            ).map_err(|error| anyhow!("staged name-status refused: {}", error))?;
+            let start = repository.unwrap_or(".");
+            let paths = selection.get(1..).unwrap_or(&[]);
+            let output = if name_only {
+                Repository::staged_diff_name_only_at(start, paths, nul, exact_renames)
+            } else {
+                Repository::staged_diff_name_status_at(start, paths, nul, exact_renames)
+            }
+            .map_err(|error| anyhow!("staged {} refused: {}", view, error))?;
             if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
-                return Err(anyhow!("incomplete staged name-status output"));
+                return Err(anyhow!("incomplete staged {} output", view));
             }
             Ok(())
         }
