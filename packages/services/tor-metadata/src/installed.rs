@@ -184,6 +184,17 @@ fn collect<L: InstalledLink>(
 #[cfg(test)]
 #[test]
 fn cancelled_response_is_discarded_and_retry_keeps_the_original_deadline() {
+    check_buffered_response_retirement(true);
+}
+
+#[cfg(test)]
+#[test]
+fn successful_buffered_release_is_returned_once_after_retirement() {
+    check_buffered_response_retirement(false);
+}
+
+#[cfg(test)]
+fn check_buffered_response_retirement(cancel: bool) {
     use super::tests::CancelLink;
     use core::{cell::Cell, num::NonZeroU64, time::Duration};
     use mrml_kernel::ObjectId;
@@ -228,10 +239,10 @@ fn cancelled_response_is_discarded_and_retry_keeps_the_original_deadline() {
     .unwrap();
     let first = request.claim(original).unwrap();
     let cancelled = Cell::new(false);
+    let frame = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nfixture";
+    assert_eq!(response_body(frame), Ok(b"fixture".as_slice()));
     let mut buffered = Vector::new();
-    buffered
-        .try_extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nfixture")
-        .unwrap();
+    buffered.try_extend_from_slice(frame).unwrap();
     let mut exchange = PendingRelease {
         request: &mut request,
         lease: &mut lease,
@@ -240,11 +251,16 @@ fn cancelled_response_is_discarded_and_retry_keeps_the_original_deadline() {
         first,
     };
     assert!(exchange.poll_finish().is_pending());
-    cancelled.set(true);
-    assert!(matches!(
-        exchange.poll_finish(),
-        Poll::Ready(Err(ReadError::Unavailable))
-    ));
+    cancelled.set(cancel);
+    let retired = exchange.poll_finish();
+    if cancel {
+        assert!(matches!(retired, Poll::Ready(Err(ReadError::Unavailable))));
+    } else {
+        let Poll::Ready(Ok(release)) = retired else {
+            panic!("the bound lease acknowledged retirement without returning the buffered response");
+        };
+        assert_eq!(release.response(), frame);
+    }
     assert!(matches!(
         exchange.poll_finish(),
         Poll::Ready(Err(ReadError::Unavailable))
@@ -260,6 +276,10 @@ fn cancelled_response_is_discarded_and_retry_keeps_the_original_deadline() {
         },
         ..original
     };
+    if !cancel {
+        assert_eq!(request.claim(retry), Err(ReadError::Denied));
+        return;
+    }
     assert_eq!(
         request.claim(Selection {
             budget: Duration::from_secs(11),
