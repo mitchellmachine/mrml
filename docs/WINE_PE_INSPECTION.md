@@ -25,6 +25,18 @@ and load-configuration directories are checked as file-backed metadata.
 Their runtime behavior remains unsupported. [PE/COFF import and image
 layout specifications](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
 
+## Test-only console-text import
+
+A hosted PE unit test substitutes the named `kernel32.dll!WriteConsoleW`
+entry for `WriteFile` in its in-memory fixture and checks that the default
+inspector refuses that image. The test module reuses the private checked
+import walk, classifies only the three names needed by the screen-buffer
+fixture, and selects the synthetic call by the checked IAT slot in two
+import orders. The UTF-16 input comes from the fixture's file-backed
+read-only section. The entry page contains zero bytes and the test calls
+the Rust fixture directly. The replay checks four code units written,
+seven UTF-8 stdout bytes, and exit `0x01020325`.
+
 ## Checked page references
 
 `ConsolePePlan::page_references` describes the page containing the checked

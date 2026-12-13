@@ -456,14 +456,4 @@ fn refuses_inexact_entry_and_stack_addresses() {
 }
 
 
-#[test]
-fn synthetic_console_text_does_not_extend_the_pe_import_whitelist() {
-    let bytes = console_image(
-        b"kernel32.dll",
-        [b"ExitProcess", b"GetStdHandle", b"WriteConsoleW"],
-    );
-    assert_eq!(
-        ConsolePePlan::from_bytes(&bytes).err(),
-        Some(ConsolePeError::UnsupportedImport),
-    );
-}
+mod console_text;

@@ -30,6 +30,7 @@ folder	+	packages/doors/core/src
 folder	+	packages/doors/core/src/x64
 folder	+	packages/doors/core/fixtures
 folder	+	packages/doors/pe/src
+folder	+	packages/doors/pe/src/tests
 folder	+	packages/doors/pe/fixtures
 folder	+	packages/doors/result/src
 folder	+	packages/doors/result/fixtures
@@ -174,6 +175,7 @@ path	packages/system/vmm/kvm/src/native/tests	Test fixtures
 path	packages/system/vmm/whp/src/native/tests	Test fixtures
 path	packages/doors/core/fixtures	Test fixtures
 path	packages/doors/pe/fixtures	Test fixtures
+path	packages/doors/pe/src/tests	Test fixtures
 path	packages/doors/result/fixtures	Test fixtures
 path	packages/services/certificate/src/rsa_signer/tests.rs	Test fixtures
 path	packages/services/certificate/src/renewal_executor/tests	Test fixtures

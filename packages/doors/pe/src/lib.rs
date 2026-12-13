@@ -58,55 +58,8 @@ pub struct ConsolePePlan<'a> {
 impl<'a> ConsolePePlan<'a> {
     pub fn from_bytes(encoded: &'a [u8]) -> Result<Self, ConsolePeError> {
         let image = PeFileInspection::parse(encoded, MAX_CONSOLE_PE_BYTES)?;
-        let [(imports, imports_size), (iat, iat_size)] = console_directories(&image)?;
-        if imports_size != 2 * DESCRIPTOR_BYTES
-            || iat_size != TABLE_BYTES
-            || !imports.is_multiple_of(4)
-            || !iat.is_multiple_of(THUNK_BYTES)
-        {
-            return Err(ConsolePeError::ImportShape);
-        }
-
-        let descriptors = image.read_only_data(imports, imports_size)?;
-        let [
-            lookup,
-            timestamp,
-            forwarder,
-            module_name,
-            first_thunk,
-            terminator @ ..,
-        ] = descriptors.as_chunks::<4>().0
-        else {
-            return Err(ConsolePeError::ImportShape);
-        };
-        let lookup = u32::from_le_bytes(*lookup);
-        if *timestamp != [0; 4]
-            || *forwarder != [0; 4]
-            || u32::from_le_bytes(*first_thunk) != iat
-            || terminator.iter().any(|word| *word != [0; 4])
-            || !lookup.is_multiple_of(THUNK_BYTES)
-        {
-            return Err(ConsolePeError::ImportShape);
-        }
-        let lookup_data = image.read_only_data(lookup, TABLE_BYTES)?;
-        require_disjoint(lookup, TABLE_BYTES, iat)?;
-        let address_data = image.read_only_data(iat, TABLE_BYTES)?;
-        let (thunks, remainder) = lookup_data.as_chunks::<8>();
-        if !remainder.is_empty() || thunks[IMPORT_COUNT] != [0; 8] || lookup_data != address_data {
-            return Err(ConsolePeError::ImportShape);
-        }
-
-        let module_rva = u32::from_le_bytes(*module_name);
-        let module = read_name(&image, module_rva, 0, iat)?;
         let mut bindings = [None; IMPORT_COUNT];
-        for (slot, thunk) in thunks[..IMPORT_COUNT].iter().enumerate() {
-            // The high bit marks ordinal imports. Named entries are 32-bit
-            // RVAs, with an aligned 16-bit hint before the ASCII name.
-            let name = u32::try_from(u64::from_le_bytes(*thunk))
-                .ok()
-                .filter(|rva| *rva != 0 && rva.is_multiple_of(2))
-                .ok_or(ConsolePeError::UnsupportedImport)?;
-            let name = read_name(&image, name, 2, iat)?;
+        let iat_rva = inspect_named_imports::<NAME_LIMIT>(&image, |module, name, iat_rva| {
             let operation =
                 resolve_named_import(module, name).ok_or(ConsolePeError::UnsupportedImport)?;
             let index = match operation {
@@ -115,15 +68,13 @@ impl<'a> ConsolePePlan<'a> {
                 ConsoleImport::ExitProcess => 2,
             };
             if bindings[index]
-                .replace(ConsoleImportBinding {
-                    iat_rva: iat + slot as u32 * THUNK_BYTES,
-                    operation,
-                })
+                .replace(ConsoleImportBinding { iat_rva, operation })
                 .is_some()
             {
                 return Err(ConsolePeError::UnsupportedImport);
             }
-        }
+            Ok(())
+        })?;
         let [Some(stdout), Some(write), Some(exit)] = bindings else {
             return Err(ConsolePeError::UnsupportedImport);
         };
@@ -131,7 +82,7 @@ impl<'a> ConsolePePlan<'a> {
         Ok(Self {
             encoded,
             image,
-            iat_rva: iat,
+            iat_rva,
             bindings: [stdout, write, exit],
         })
     }
@@ -151,6 +102,63 @@ impl<'a> ConsolePePlan<'a> {
     pub const fn bindings(&self) -> &[ConsoleImportBinding; IMPORT_COUNT] {
         &self.bindings
     }
+}
+
+fn inspect_named_imports<'a, const LIMIT: usize>(
+    image: &PeFileInspection<'a>,
+    mut visit: impl FnMut(&'a [u8], &'a [u8], u32) -> Result<(), ConsolePeError>,
+) -> Result<u32, ConsolePeError> {
+    let [(imports, imports_size), (iat, iat_size)] = console_directories(image)?;
+    if imports_size != 2 * DESCRIPTOR_BYTES
+        || iat_size != TABLE_BYTES
+        || !imports.is_multiple_of(4)
+        || !iat.is_multiple_of(THUNK_BYTES)
+    {
+        return Err(ConsolePeError::ImportShape);
+    }
+
+    let descriptors = image.read_only_data(imports, imports_size)?;
+    let [
+        lookup,
+        timestamp,
+        forwarder,
+        module_name,
+        first_thunk,
+        terminator @ ..,
+    ] = descriptors.as_chunks::<4>().0
+    else {
+        return Err(ConsolePeError::ImportShape);
+    };
+    let lookup = u32::from_le_bytes(*lookup);
+    if *timestamp != [0; 4]
+        || *forwarder != [0; 4]
+        || u32::from_le_bytes(*first_thunk) != iat
+        || terminator.iter().any(|word| *word != [0; 4])
+        || !lookup.is_multiple_of(THUNK_BYTES)
+    {
+        return Err(ConsolePeError::ImportShape);
+    }
+    let lookup_data = image.read_only_data(lookup, TABLE_BYTES)?;
+    require_disjoint(lookup, TABLE_BYTES, iat)?;
+    let address_data = image.read_only_data(iat, TABLE_BYTES)?;
+    let (thunks, remainder) = lookup_data.as_chunks::<8>();
+    if !remainder.is_empty() || thunks[IMPORT_COUNT] != [0; 8] || lookup_data != address_data {
+        return Err(ConsolePeError::ImportShape);
+    }
+
+    let module_rva = u32::from_le_bytes(*module_name);
+    let module = read_name::<NAME_LIMIT>(image, module_rva, 0, iat)?;
+    for (slot, thunk) in thunks[..IMPORT_COUNT].iter().enumerate() {
+        // The high bit marks ordinal imports. Named entries are 32-bit
+        // RVAs, with an aligned 16-bit hint before the ASCII name.
+        let name = u32::try_from(u64::from_le_bytes(*thunk))
+            .ok()
+            .filter(|rva| *rva != 0 && rva.is_multiple_of(2))
+            .ok_or(ConsolePeError::UnsupportedImport)?;
+        let name = read_name::<LIMIT>(image, name, 2, iat)?;
+        visit(module, name, iat + slot as u32 * THUNK_BYTES)?;
+    }
+    Ok(iat)
 }
 
 fn console_directories(image: &PeFileInspection<'_>) -> Result<[(u32, u32); 2], ConsolePeError> {
@@ -196,7 +204,7 @@ fn console_directories(image: &PeFileInspection<'_>) -> Result<[(u32, u32); 2], 
     Ok([imports, iat])
 }
 
-fn read_name<'a>(
+fn read_name<'a, const LIMIT: usize>(
     image: &PeFileInspection<'a>,
     rva: u32,
     prefix: usize,
@@ -206,7 +214,7 @@ fn read_name<'a>(
     let name = tail.get(prefix..).ok_or(ConsolePeError::ImportShape)?;
     let len = name
         .iter()
-        .take(NAME_LIMIT + 1)
+        .take(LIMIT + 1)
         .position(|byte| *byte == 0)
         .ok_or(ConsolePeError::UnsupportedImport)?;
     require_disjoint(rva, (prefix + len + 1) as u32, iat)?;
