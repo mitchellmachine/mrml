@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision f348b94982b3045f649adcb1c55c934b2baad9b0 (committed 2026-12-13T01:18:33-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision cda3b154aa231ef50a80afcd94e40da36a089605 (committed 2026-12-13T01:49:20-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -30,11 +30,11 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 229 | 217093 | 7897104 | 7897108 | 1579421–3948552 | 78.971–197.428 | Uncalibrated |
 | High | 599 | 482740 | 18292223 | 18292306 | 3658445–9146112 | 182.922–457.306 | Uncalibrated |
-| Medium | 211 | 107747 | 3838659 | 3839134 | 767732–1919330 | 38.387–95.966 | Uncalibrated |
+| Medium | 211 | 107872 | 3843257 | 3843732 | 768652–1921629 | 38.433–96.081 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 147 | 45202 | 1856981 | 1857078 | 371397–928491 | 18.570–46.425 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1192 | 854081 | 31926730 | 31927456 | 6385346–15963365 | 319.267–798.168 | Uncalibrated |
+| **Total** | 1192 | 854206 | 31931328 | 31932054 | 6386266–15965664 | 319.313–798.283 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -50,7 +50,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Runtime and host adapters | 96 | 41529 | 290250–725623 | 14.513–36.281 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 65 | 36918 | 279700–699249 | 13.985–34.962 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 157 | 95347 | 655557–1638892 | 32.778–81.945 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
-| Medium | Display and audio services | 67 | 13496 | 91775–229436 | 4.589–11.472 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
+| Medium | Display and audio services | 67 | 13621 | 92694–231735 | 4.635–11.587 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
