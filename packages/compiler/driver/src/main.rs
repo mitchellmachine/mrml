@@ -3430,6 +3430,37 @@ mod tests {
     }
 
     #[test]
+    fn formats_incomplete_source_with_utf8_columns_and_crlf_lines() {
+        for (source, expected) in [
+            (
+                "// caf\u{e9}\r\n/* \u{3bb} */ /** unfinished",
+                "input.rs:2:9: unterminated block comment: expected a closing `*/` at bytes 19..33",
+            ),
+            (
+                "fn f() {\r\n    /* \u{3bb} */ (] }",
+                "input.rs:2:14: unexpected closing delimiter at bytes 24..25",
+            ),
+            (
+                "fn f() {\r\n    /* \u{3bb} */",
+                "input.rs:2:12: missing closing delimiter at bytes 22..22",
+            ),
+        ] {
+            let parsed = mrml_rustc::Parser::new(source)
+                .parse_module::<2, 2>()
+                .unwrap_err();
+            let diagnostic = format_compile_error(
+                "input.rs",
+                source,
+                CompileError {
+                    kind: CompileErrorKind::Parse(parsed.kind),
+                    span: Some(parsed.span),
+                },
+            );
+            assert_eq!(diagnostic.as_str(), expected);
+        }
+    }
+
+    #[test]
     fn formats_semantic_errors_with_utf8_columns_and_crlf_lines() {
         let source = "// caf\u{e9}\r\n\r\n/* \u{3bb} */ const VALUE: u16 = true;";
         let error = compile_source_function_with_options::<512, 128, 2, 1, 2, 8>(

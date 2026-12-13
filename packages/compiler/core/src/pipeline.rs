@@ -574,6 +574,16 @@ impl CompileError {
             CompileErrorKind::Parse(ParseErrorKind::UnsupportedForeignCDeclaration) => {
                 "expected one safe zero-argument function declaration in this C foreign block"
             }
+            CompileErrorKind::Parse(ParseErrorKind::Lexical(crate::LexError {
+                kind: crate::LexErrorKind::UnterminatedBlockComment,
+                ..
+            })) => "unterminated block comment: expected a closing `*/`",
+            CompileErrorKind::Parse(ParseErrorKind::UnexpectedClosingDelimiter) => {
+                "unexpected closing delimiter"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::UnterminatedDelimiter) => {
+                "missing closing delimiter"
+            }
             CompileErrorKind::Parse(kind) => match kind.aggregate_declaration_message() {
                 Some(message) => message,
                 None => "source parsing failed",
