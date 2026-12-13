@@ -1217,6 +1217,75 @@ fn status_exact_rename_fixture(stock: &Path, native: &Path, root: &Path, format:
     println!("{format}: 14 status byte comparisons and 9 empty-output refusals passed with unchanged metadata");
 }
 
+fn status_no_ahead_behind_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let repo = scope.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(scope.join("xdg/git")).unwrap();
+    let invoke = |exe: &Path, args: &[&str]| {
+        command(exe, &repo, &scope, args)
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("XDG_CONFIG_HOME", scope.join("xdg"))
+            .env("GIT_AUTHOR_NAME", "Disposable Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Disposable Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap()
+    };
+    let git = |args: &[&str]| checked(invoke(stock, args));
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    let snapshot = || ["index", "HEAD", "refs/heads/main", "refs/remotes/fixture/main", "config"]
+        .map(|name| match fs::read(repo.join(".git").join(name)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("{error}"),
+        });
+    let compare = |args: &[&str], ahead_behind: Option<&str>| {
+        let before = snapshot();
+        let expected = checked(invoke(stock, args));
+        let actual = invoke(native, args);
+        assert!(actual.status.success() && actual.stderr.is_empty(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, expected, "{format}: {args:?}");
+        assert_eq!(snapshot(), before);
+        let text = std::str::from_utf8(&actual.stdout).unwrap();
+        let separator = if args.contains(&"-z") { '\0' } else { '\n' };
+        assert_eq!(text.split(separator).find(|line| line.starts_with("# branch.ab ")), ahead_behind);
+    };
+    let opt_out = ["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-uno"];
+    let opt_out_nul = ["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-uno", "-z"];
+    let default = ["status", "--porcelain=v2", "--branch", "-uno"];
+    compare(&opt_out, None);
+    git(&["commit", "-qm", "Initial", "--allow-empty"]);
+    compare(&opt_out, None);
+    git(&["config", "--local", "remote.fixture.fetch", "+refs/heads/*:refs/remotes/fixture/*"]);
+    git(&["config", "--local", "branch.main.remote", "fixture"]);
+    git(&["config", "--local", "branch.main.merge", "refs/heads/main"]);
+    compare(&opt_out, None);
+    git(&["update-ref", "refs/remotes/fixture/main", "HEAD"]);
+    compare(&opt_out, Some("# branch.ab +0 -0"));
+    compare(&opt_out_nul, Some("# branch.ab +0 -0"));
+    git(&["commit", "-qm", "Advance local tip", "--allow-empty"]);
+    compare(&opt_out, Some("# branch.ab +? -?"));
+    compare(&opt_out_nul, Some("# branch.ab +? -?"));
+    compare(&default, Some("# branch.ab +1 -0"));
+    git(&["switch", "-q", "--orphan", "unborn"]);
+    git(&["config", "--local", "branch.unborn.remote", "fixture"]);
+    git(&["config", "--local", "branch.unborn.merge", "refs/heads/main"]);
+    compare(&opt_out, None);
+
+    for args in [
+        &["status", "--porcelain=v2", "--no-ahead-behind"][..],
+        &["status", "--short", "--branch", "--no-ahead-behind"][..],
+        &["status", "--porcelain=v2", "-z", "--branch", "--no-ahead-behind", "--no-renames"][..],
+    ] {
+        let before = snapshot();
+        let refused = invoke(native, args);
+        assert!(!refused.status.success() && refused.stdout.is_empty(), "{format}: {args:?}: {refused:?}");
+        assert_eq!(snapshot(), before);
+    }
+    println!("{format}: 9 branch byte comparisons and 3 empty-output refusals with unchanged metadata");
+}
+
 fn status_unmerged_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let repo = root.join(format);
     fs::create_dir(&repo).unwrap();
@@ -1339,6 +1408,15 @@ fn main() {
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
             status_unmerged_fixture(stock, native, root, format);
+        }
+        return;
+    }
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--status-no-ahead-behind" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            status_no_ahead_behind_fixture(stock, native, root, format);
         }
         return;
     }

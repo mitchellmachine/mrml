@@ -109,7 +109,7 @@ fn record(out: &mut Text, x: char, y: char, path: &str, prefix: &str, nul: bool)
 enum StatusOutput {
     ShortBranch,
     V1 { nul: bool },
-    V2 { branch: bool, nul: bool, renames: StatusRenames },
+    V2 { branch: bool, nul: bool, renames: StatusRenames, no_ahead_behind: bool },
 }
 
 enum StatusRenames {
@@ -390,7 +390,7 @@ impl Repository {
         branch: bool,
         nul: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul, renames: StatusRenames::Conservative })
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul, renames: StatusRenames::Conservative, no_ahead_behind: false })
     }
 
     pub fn release_porcelain_v2_exact_renames_at(
@@ -398,7 +398,7 @@ impl Repository {
         untracked: Option<StatusUntracked>,
         branch: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Exact })
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Exact, no_ahead_behind: false })
     }
 
     pub fn release_porcelain_v2_no_renames_at(
@@ -406,7 +406,17 @@ impl Repository {
         untracked: Option<StatusUntracked>,
         branch: bool,
     ) -> Result<Text, RepositoryError> {
-        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Disabled })
+        Self::status_rows_at(start, untracked, StatusOutput::V2 { branch, nul: true, renames: StatusRenames::Disabled, no_ahead_behind: false })
+    }
+
+    pub fn release_porcelain_v2_without_ahead_behind_at(
+        start: &str,
+        untracked: Option<StatusUntracked>,
+        nul: bool,
+    ) -> Result<Text, RepositoryError> {
+        Self::status_rows_at(start, untracked, StatusOutput::V2 {
+            branch: true, nul, renames: StatusRenames::Conservative, no_ahead_behind: true,
+        })
     }
 
     pub fn short_branch_status_at(start: &str) -> Result<Text, RepositoryError> {
@@ -488,11 +498,7 @@ impl Repository {
         Ok(Some((label, reference)))
     }
 
-    fn short_tracking_counts(
-        &self,
-        local: ObjectId,
-        upstream: Option<ObjectId>,
-    ) -> Result<Option<(usize, usize)>, RepositoryError> {
+    fn check_short_tracking_scope(&self) -> Result<(), RepositoryError> {
         for marker in ["shallow", "info/grafts", "objects/info/alternates", "objects/info/http-alternates", "refs/replace"] {
             if short_status_file(&self.git_dir, marker, MAX_INDEX_BYTES)?.is_some() {
                 return Err(RepositoryError::UnsupportedLayout);
@@ -504,6 +510,15 @@ impl Repository {
                 return Err(RepositoryError::UnsupportedLayout);
             }
         }
+        Ok(())
+    }
+
+    fn short_tracking_counts(
+        &self,
+        local: ObjectId,
+        upstream: Option<ObjectId>,
+    ) -> Result<Option<(usize, usize)>, RepositoryError> {
+        self.check_short_tracking_scope()?;
         const MAX_TRACKING_COMMITS: usize = 16_384;
         let mut left = self.reachable_commits_bounded(local, MAX_TRACKING_COMMITS)?;
         let Some(upstream) = upstream else { return Ok(None) };
@@ -719,7 +734,7 @@ impl Repository {
             super::diff_stat::pair_exact_renames(&mut rows)?;
         }
         let mut tracking = None;
-        let mut out = if let (StatusOutput::V2 { branch: true, .. }, Some((name, id))) = (&output, &branch) {
+        let mut out = if let (StatusOutput::V2 { branch: true, no_ahead_behind, .. }, Some((name, id))) = (&output, &branch) {
             let mut out = Text::new();
             let oid = id.map_or_else(|| Text::from("(initial)"), ObjectId::to_hex);
             let label = name.as_deref().unwrap_or("(detached)");
@@ -728,11 +743,23 @@ impl Repository {
             if let Some(name) = name
                 && let Some((upstream, reference)) = repo.short_tracking_ref(&config, name)?
             {
-                let local = id.ok_or(RepositoryError::UnsupportedLayout)?;
                 let target = repo.short_status_ref(&reference)?;
                 append_v2(&mut out, mrml_runtime::mrml_format!("# branch.upstream {upstream}"), nul)?;
-                if let Some((ahead, behind)) = repo.short_tracking_counts(local, target)? {
-                    append_v2(&mut out, mrml_runtime::mrml_format!("# branch.ab +{ahead} -{behind}"), nul)?;
+                if *no_ahead_behind {
+                    repo.check_short_tracking_scope()?;
+                    if let Some(target) = target {
+                        // The local tip was already verified when its tree was read.
+                        repo.read_commit(target)?;
+                        if let Some(local) = id {
+                            let summary = if *local == target { "# branch.ab +0 -0" } else { "# branch.ab +? -?" };
+                            append_v2(&mut out, Text::from(summary), nul)?;
+                        }
+                    }
+                } else {
+                    let local = id.ok_or(RepositoryError::UnsupportedLayout)?;
+                    if let Some((ahead, behind)) = repo.short_tracking_counts(local, target)? {
+                        append_v2(&mut out, mrml_runtime::mrml_format!("# branch.ab +{ahead} -{behind}"), nul)?;
+                    }
                 }
                 tracking = Some((reference, target));
             }

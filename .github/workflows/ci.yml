@@ -50,7 +50,7 @@ jobs:
       - id: bootstrap
         run: cargo build --locked
       - run: ./target/debug/mrml build --all --target linux --release --output structured --keep-going
-      - name: Compare porcelain v2 exact renames with stock Git
+      - name: Compare porcelain v2 status with stock Git
         shell: bash
         run: |
           scope="$(mktemp -d "$RUNNER_TEMP/mrml-status-exact.XXXXXX")"
@@ -58,6 +58,8 @@ jobs:
             packages/tools/git/tests/worktree-diff-stat.rs -o "$scope/fixture"
           "$scope/fixture" "$(command -v git)" \
             "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/repos" --status-exact-rename
+          "$scope/fixture" "$(command -v git)" \
+            "$PWD/target/mrml-native/linux/release/mrml-git" "$scope/branch-repos" --status-no-ahead-behind
       - if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         run: ./target/debug/mrml test --all --target linux --release --output structured --keep-going
       - run: ./target/debug/mrml build org.mrml.library.tensor --target linux --feature-profile cuda
@@ -83,7 +85,7 @@ jobs:
         run: cargo build --locked
       - run: cargo test --locked
       - run: ./target/debug/mrml.exe build --all --target windows --release --output structured --keep-going
-      - name: Compare porcelain v2 exact renames with stock Git
+      - name: Compare porcelain v2 status with stock Git
         shell: pwsh
         run: |
           $scope = Join-Path $env:RUNNER_TEMP ("mrml-status-exact-" + [Guid]::NewGuid().ToString("N"))
@@ -94,6 +96,8 @@ jobs:
           $stock = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
           $native = (Resolve-Path -LiteralPath "target/mrml-native/windows/release/mrml-git.exe").Path
           & $fixture $stock $native (Join-Path $scope "repos") --status-exact-rename
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $fixture $stock $native (Join-Path $scope "branch-repos") --status-no-ahead-behind
           exit $LASTEXITCODE
       - if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' }}
         env:
