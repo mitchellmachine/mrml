@@ -32,3 +32,11 @@ source = "packages/libraries/windows-compat/src/lib.rs"
 
 [[host_test]]
 targets = ["WINDOWS", "LINUX"]
+
+[[build_input]]
+fingerprint = "fnv1a64:7da6ecf7805148e3"
+id = "native-link.console-reference.kernel32"
+kind = "native-link"
+line = 13
+path = "packages/libraries/windows-compat/fixtures/console.rs"
+reason = "Link the test-only Windows x64 console reference to kernel32 through raw-dylib for GetStdHandle, WriteFile and ExitProcess."
