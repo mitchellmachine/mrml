@@ -605,11 +605,10 @@ impl FixturePlacementOwner {
             Err(crate::FixtureWorkloadError::BeforeRegistration { error, recovered }) => {
                 // Drop the original pair under its original fixture lock.
                 drop(recovered);
-                Err(io::Error::new(error.kind(), std::format!("{}: {error}",
-                    crate::FixtureRegistrationObservation::RefusedBeforeRegistration.canonical())))
+                Err(observed_error(crate::FixtureRegistrationObservation::RefusedBeforeRegistration, error))
             }
-            Err(crate::FixtureWorkloadError::Backend(error)) => Err(io::Error::new(error.kind(),
-                std::format!("{}: {error}", crate::FixtureRegistrationObservation::BackendCustodyUnresolved.canonical()))),
+            Err(crate::FixtureWorkloadError::Backend(error)) =>
+                Err(observed_error(crate::FixtureRegistrationObservation::BackendCustodyUnresolved, error)),
         }
     }
 
@@ -622,6 +621,24 @@ impl FixturePlacementOwner {
         let (_recovered, outcome) = run_pair(recovered, accounts, Operation::CheckRestored)
             .map_err(retirement_error)?;
         outcome
+    }
+}
+
+fn observed_error(observation: crate::FixtureRegistrationObservation, source: io::Error) -> io::Error {
+    let kind = source.kind();
+    io::Error::new(kind, std::format!("{}: {source}", observation.canonical()))
+}
+
+#[test]
+fn stopped_registration_error_retains_kind_and_canonical_boundary() {
+    let source = io::Error::from_raw_os_error(5);
+    for (observation, label) in [
+        (crate::FixtureRegistrationObservation::RefusedBeforeRegistration, "fixture:refused-before-registration"),
+        (crate::FixtureRegistrationObservation::BackendCustodyUnresolved, "fixture:backend-custody-unresolved"),
+    ] {
+        let error = observed_error(observation, io::Error::from_raw_os_error(source.raw_os_error().unwrap()));
+        assert_eq!(error.kind(), source.kind());
+        assert!(std::format!("{error}").starts_with(label));
     }
 }
 
