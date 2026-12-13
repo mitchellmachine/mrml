@@ -72,6 +72,48 @@ mod tests {
     }
 
     #[test]
+    fn feature_inspection_matches_decoded_string_operands() {
+        let target = crate::TargetLayout::X86_64;
+        for (source, enabled, count) in [
+            (r#"#[cfg(feature = "\x74rac\u{65}")] fn selected() {}"#, "trace", 1),
+            (r#"#[cfg(feature = "\u{03bb}")] fn selected() {}"#, "λ", 1),
+            (r#"#[cfg(feature = "trace\"")] fn selected() {}"#, "trace\"", 1),
+            (r#"#[cfg(feature = r"\x74race")] fn selected() {}"#, "trace", 0),
+            (r#"#[cfg(feature = "\x74race")] fn selected() {}"#, "trace-more", 0),
+            ("#[cfg(feature = \"tra\\\r\n \tce\")] fn selected() {}", "trace", 1),
+            ("#[cfg(feature = r\"a\r\nb\")] fn selected() {}", "a\nb", 1),
+        ] {
+            let names = [enabled];
+            let features = SourceFeatures::new(&names).unwrap();
+            assert_eq!(
+                Parser::new(source)
+                    .inspect_module_item_count::<1, 0>(target, features)
+                    .unwrap(),
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn feature_inspection_rejects_invalid_escapes_even_for_empty_sets() {
+        for (source, literal) in [
+            (r#"#[cfg(feature = "tr\q")] fn selected() {}"#, r#""tr\q""#),
+            (r#"#[cfg(feature = "\x80")] fn selected() {}"#, r#""\x80""#),
+            (r#"#[cfg(feature = "\u{d800}")] fn selected() {}"#, r#""\u{d800}""#),
+            (r#"#[cfg(feature = "\x7")] fn selected() {}"#, r#""\x7""#),
+        ] {
+            let error = Parser::new(source)
+                .inspect_module_item_count::<1, 0>(
+                    crate::TargetLayout::X86_64,
+                    SourceFeatures::new(&[]).unwrap(),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::InvalidConfigurationPredicate);
+            assert_eq!(&source[error.span.start..error.span.end], literal);
+        }
+    }
+
+    #[test]
     fn parses_function_signatures_without_allocation() {
         let source = "pub fn add(left: u32, right: &u32) -> core::primitive::u32 { left + *right }";
         let module: TestModule<'_> = Parser::new(source).parse_module().unwrap();

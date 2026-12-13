@@ -660,8 +660,8 @@ PE/COFF output and `--target-os linux` for ELF output. This selects
 from the output target. The predicates require an explicit OS selection.
 Source inspection via `Parser::parse_module_with_features` accepts a target
 layout and a caller-owned `SourceFeatures` set of up to 64 enabled names.
-Configuration attributes match `feature = "name"` against that set, including
-an explicitly empty set. Feature predicates remain outside the artifact
+Configuration attributes match the value of a raw or cooked Rust string in
+`feature = "name"` against that set, including an explicitly empty set. Feature predicates remain outside the artifact
 frontend, as do enabled module and external crate loading and test artifact
 compilation. Use `mrml-rustc --inspect-source INPUT --target-os linux|windows
 --features [NAME ...]` to parse a bounded source file and report the active

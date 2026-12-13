@@ -4518,6 +4518,83 @@ impl<'source> SourceFeatures<'source> {
             None
         }
     }
+
+    fn matches_literal(self, token: Token<'_>) -> Option<bool> {
+        if token.kind != TokenKind::String {
+            return None;
+        }
+        if let Some(name) = unescaped_string_literal(token)
+            && !name.contains('\r')
+        {
+            return Some(self.enabled.contains(&name));
+        }
+        let raw = token.text.starts_with('r');
+        let mut rest = if raw {
+            unescaped_string_literal(token)?
+        } else {
+            token.text.strip_prefix('"')?.strip_suffix('"')?
+        };
+        let mut candidates = [true; Self::MAX_NAMES];
+        let mut decoded_bytes = 0;
+        while let Some(character) = rest.chars().next() {
+            rest = rest.get(character.len_utf8()..)?;
+            let decoded = match character {
+                '\r' => {
+                    rest = rest.strip_prefix('\n')?;
+                    '\n'
+                }
+                '\\' if !raw => {
+                    let (escape, tail) = rest.split_at_checked(1)?;
+                    rest = tail;
+                    match escape {
+                        "'" => '\'',
+                        "\"" => '"',
+                        "\\" => '\\',
+                        "n" => '\n',
+                        "r" => '\r',
+                        "t" => '\t',
+                        "0" => '\0',
+                        "x" => {
+                            let (digits, tail) = rest.split_at_checked(2)?;
+                            let byte = crate::expression::decode_hex_byte(digits.as_bytes())?;
+                            if !byte.is_ascii() {
+                                return None;
+                            }
+                            rest = tail;
+                            char::from(byte)
+                        }
+                        "u" => {
+                            let (character, consumed) =
+                                crate::expression::decode_unicode_escape(rest.as_bytes())?;
+                            rest = rest.get(consumed..)?;
+                            character
+                        }
+                        "\n" | "\r" => {
+                            if escape == "\r" {
+                                rest = rest.strip_prefix('\n')?;
+                            }
+                            rest = rest.trim_start_matches([' ', '\t', '\n', '\r']);
+                            continue;
+                        }
+                        _ => return None,
+                    }
+                }
+                character => character,
+            };
+            for (candidate, name) in candidates.iter_mut().zip(self.enabled) {
+                *candidate &= name
+                    .get(decoded_bytes..)
+                    .is_some_and(|suffix| suffix.starts_with(decoded));
+            }
+            decoded_bytes += decoded.len_utf8();
+        }
+        Some(
+            candidates
+                .into_iter()
+                .zip(self.enabled)
+                .any(|(candidate, name)| candidate && name.len() == decoded_bytes),
+        )
+    }
 }
 
 pub struct Parser<'source> {
@@ -7340,16 +7417,13 @@ impl<'source> Parser<'source> {
         Ok(true)
     }
 
-    fn configuration_string_operand(&mut self) -> Result<&'source str, ParseError> {
+    fn configuration_operand(&mut self) -> Result<Token<'source>, ParseError> {
         let invalid = ParseErrorKind::InvalidConfigurationPredicate;
         let equals = self.take()?;
         if !equals.is_some_and(|token| token.text == "=") {
             return Err(self.error(invalid, equals));
         }
-        let value = self.take()?;
-        value
-            .and_then(unescaped_string_literal)
-            .ok_or_else(|| self.error(invalid, value))
+        self.take()?.ok_or_else(|| self.error(invalid, None))
     }
 
     fn configuration_predicate(&mut self, depth: usize) -> Result<bool, ParseError> {
@@ -7375,8 +7449,10 @@ impl<'source> Parser<'source> {
                         Some(name),
                     ));
                 };
-                let name = self.configuration_string_operand()?;
-                Ok(features.enabled.contains(&name))
+                let value = self.configuration_operand()?;
+                features
+                    .matches_literal(value)
+                    .ok_or_else(|| self.error(invalid, Some(value)))
             }
             "windows" | "unix" => {
                 let os = self
@@ -7392,7 +7468,9 @@ impl<'source> Parser<'source> {
             | "target_endian"
             | "target_os"
             | "target_family" => {
-                let actual = self.configuration_string_operand()?;
+                let value = self.configuration_operand()?;
+                let actual = unescaped_string_literal(value)
+                    .ok_or_else(|| self.error(invalid, Some(value)))?;
                 let expected = self
                     .configuration_target
                     .and_then(|target| match name.text {
@@ -10569,7 +10647,7 @@ impl<'source> Parser<'source> {
 
     /// Parses a module for source inspection with an explicit target and feature set.
     ///
-    /// Feature names match raw or unescaped string operands exactly. The returned
+    /// Feature names match the decoded value of a Rust string operand. The returned
     /// module borrows the set so later enum variant lookups use the same configuration.
     /// The feature set applies to configuration attributes during module parsing.
     pub fn parse_module_with_features<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
