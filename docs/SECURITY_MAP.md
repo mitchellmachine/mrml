@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision a939ffb34f3f040bc8280c2599f55e1addf72a55 (committed 2026-12-13T00:45:50-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 2c7fc4499424860670a6a7b65ef16a1d810a58d2 (committed 2026-12-13T00:54:02-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -32,9 +32,9 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | 599 | 482740 | 18292223 | 18292306 | 3658445–9146112 | 182.922–457.306 | Uncalibrated |
 | Medium | 208 | 107179 | 3815320 | 3815795 | 763064–1907660 | 38.153–95.383 | Uncalibrated |
 | Low | 6 | 1297 | 41576 | 41643 | 8316–20788 | 0.416–1.039 | Uncalibrated |
-| Very Low | 146 | 44977 | 1848943 | 1849040 | 369789–924472 | 18.489–46.224 | Uncalibrated |
+| Very Low | 147 | 45202 | 1856981 | 1857078 | 371397–928491 | 18.570–46.425 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1188 | 853286 | 31895166 | 31895892 | 6379034–15947583 | 318.952–797.379 | Uncalibrated |
+| **Total** | 1189 | 853511 | 31903204 | 31903930 | 6380641–15951602 | 319.032–797.580 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1297 | 8316–20788 | 0.416–1.039 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 143 | 44000 | 362698–906744 | 18.135–45.337 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 144 | 44225 | 364306–910763 | 18.215–45.538 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -65,7 +65,7 @@ Last verified review · Never verified. Coverage · Unknown.
 
 | Kind | Completion date | Revision | Exact Git scope | Coverage at report revision |
 | --- | --- | --- | --- | --- |
-| scan | 2026-12-07 | 637a7276c0a080ee1888443e13fa037ff7c8c4c1 | <code>.</code> | Unknown (recorded revision unavailable) |
+| scan | 2026-12-07 | 637a7276c0a080ee1888443e13fa037ff7c8c4c1 | <code>.</code> | Stale (scope changed) |
 
 Paths outside recorded scopes have unknown coverage.
 
@@ -154,6 +154,7 @@ None.
 - <code>packages/services/tor-metadata/src/installed.rs</code>
 - <code>packages/tests/gitd-offline-intake/src/lib.rs</code>
 - <code>packages/tests/gitd-offline-intake/src/reopen.rs</code>
+- <code>packages/tests/kernel-bench/src/linux_ipc/inline_analysis.rs</code>
 - <code>packages/tests/tls-rsa-cutover/src/lib.rs</code>
 - <code>packages/tests/tor-metadata-joined/src/joined.rs</code>
 - <code>packages/tests/tor-metadata-joined/src/lib.rs</code>
