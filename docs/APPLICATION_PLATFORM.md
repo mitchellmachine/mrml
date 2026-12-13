@@ -118,12 +118,11 @@ MRML OS placement.
 
 ## Planned Windows compatibility
 
-MRML is designing a first-party Rust compatibility layer for Windows
-applications in a gVisor-inspired microVM. Gigakernel supplies the isolation
-and MRML services broker only explicitly granted resources. See the
-[Windows compatibility design](WINE_MICROVM.md) for the proposed architecture
-and qualification gates. There is no Wine, gVisor, Windows or Linux runtime
-dependency and no change to native application admission.
+[MRML Doors](../packages/doors/README.md) is the first-party Rust
+compatibility project for Windows applications in an isolated guest.
+Gigakernel supplies isolation and MRML services broker explicitly granted
+resources. The console fixture has hosted qualification.
+See the [Doors architecture](WINE_MICROVM.md) for admission and runtime gates.
 
 ## WebAssembly and browser execution
 

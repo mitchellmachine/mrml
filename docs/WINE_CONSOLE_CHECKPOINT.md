@@ -45,8 +45,9 @@ linker for the specialized Windows control. The ordinary MRML hosted test
 entry point is `mrml test org.mrml.library.windows-compat --target windows --release`.
 
 ~~~powershell
-rustc --edition 2024 --target x86_64-pc-windows-gnullvm -D warnings -C panic=abort -C opt-level=2 -C default-linker-libraries=no -C link-arg=-nostartfiles -C link-arg=-Wl,--entry,fixture_entry -C link-arg=-Wl,--subsystem,console -C link-arg=-Wl,--no-insert-timestamp packages/libraries/windows-compat/fixtures/console.rs -o ../scratch/console.exe
-& "$env:MRML_ORACLE6_ROOT/llvm-mingw/bin/llvm-readobj.exe" --file-headers --coff-imports ../scratch/console.exe
+New-Item -ItemType Directory -Force target/doors/reference | Out-Null
+rustc --edition 2024 --target x86_64-pc-windows-gnullvm -D warnings -C panic=abort -C opt-level=2 -C default-linker-libraries=no -C link-arg=-nostartfiles -C link-arg=-Wl,--entry,fixture_entry -C link-arg=-Wl,--subsystem,console -C link-arg=-Wl,--no-insert-timestamp packages/doors/core/fixtures/console.rs -o target/doors/reference/console.exe
+& "$env:MRML_ORACLE6_ROOT/llvm-mingw/bin/llvm-readobj.exe" --file-headers --coff-imports target/doors/reference/console.exe
 ~~~
 
 Launch the new executable with stdout and stderr redirected and read each as

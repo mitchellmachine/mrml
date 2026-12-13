@@ -1,4 +1,6 @@
-# First-party Windows compatibility on Gigakernel
+# MRML Doors architecture
+
+[Project overview and source layout](../packages/doors/README.md)
 
 **Status: compatibility guest planned.** The first hosted checkpoint has an
 original Rust PE32+ console fixture and a guest-local console and exit model.

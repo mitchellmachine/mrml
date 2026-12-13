@@ -23,8 +23,8 @@ folder	+	packages/services/certificate/src/renewal_executor/tests
 folder	+	packages/services/gitd/src/identity
 folder	+	packages/tests/tls-rsa-cutover/src
 folder	+	packages/tests/gitd-offline-intake/src
-folder	+	packages/libraries/windows-compat/src
-folder	+	packages/libraries/windows-compat/fixtures
+folder	+	packages/doors/core/src
+folder	+	packages/doors/core/fixtures
 area	Boot trust and recovery	Critical	Early privileged boot, owner trust, recovery and authenticated artifact admission
 path	packages/libraries/uefi	Boot trust and recovery
 path	packages/system/bootloader	Boot trust and recovery
@@ -75,7 +75,7 @@ area	Runtime and host adapters	High	File and process capabilities, OS calls, run
 path	packages/libraries/runtime	Runtime and host adapters
 path	packages/libraries/linux	Runtime and host adapters
 path	packages/libraries/windows	Runtime and host adapters
-path	packages/libraries/windows-compat/src	Runtime and host adapters
+path	packages/doors/core/src	Runtime and host adapters
 path	packages/libraries/task-ipc	Runtime and host adapters
 path	packages/tools/host	Runtime and host adapters
 path	packages/tools/mrml	Runtime and host adapters
@@ -153,7 +153,7 @@ path	packages/libraries/error	Local command and utility logic
 area	Test fixtures	Very Low	Standalone development testing, probes, benchmarks and samples outside live authority
 path	packages/tools/mrml/src/tests.rs	Test fixtures
 path	packages/tests	Test fixtures
-path	packages/libraries/windows-compat/fixtures	Test fixtures
+path	packages/doors/core/fixtures	Test fixtures
 path	packages/services/certificate/src/rsa_signer/tests.rs	Test fixtures
 path	packages/services/certificate/src/renewal_executor/tests	Test fixtures
 path	packages/services/gitd/src/identity/rsa_fixture.rs	Test fixtures

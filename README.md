@@ -124,6 +124,10 @@ Support varies by component, feature, and host. See
 [platform test results](docs/PLATFORM_TESTS.md) for what has been verified.
 A hosted library or tool does not establish native MRML OS support.
 
+[MRML Doors](packages/doors/README.md) is MRML's first-party Windows
+application compatibility project. Its console fixture has hosted
+qualification. Shared guest execution remains pending.
+
 **Platform roadmap:** x86-64 remains the primary target for MRML OS and
 hardware bring-up. macOS host support and ARM64 (AArch64) support are planned;
 neither is currently a supported target.

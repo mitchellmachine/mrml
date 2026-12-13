@@ -779,7 +779,7 @@ system_release_bound = []
 
 [[package]]
 id = "org.mrml.library.windows-compat"
-path = "packages/libraries/windows-compat"
+path = "packages/doors/core"
 isolation_default = "in-process"
 isolation_minimum = "in-process"
 isolation_maximum = "in-process"
