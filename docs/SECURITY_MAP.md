@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision f3cce1038635131062d4ebdd96a51cf6ae785dc6 (committed 2026-12-13T01:00:32-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision f348b94982b3045f649adcb1c55c934b2baad9b0 (committed 2026-12-13T01:18:33-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -30,11 +30,11 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 229 | 217093 | 7897104 | 7897108 | 1579421–3948552 | 78.971–197.428 | Uncalibrated |
 | High | 599 | 482740 | 18292223 | 18292306 | 3658445–9146112 | 182.922–457.306 | Uncalibrated |
-| Medium | 209 | 107189 | 3815635 | 3816110 | 763127–1907818 | 38.156–95.391 | Uncalibrated |
-| Low | 6 | 1297 | 41576 | 41643 | 8316–20788 | 0.416–1.039 | Uncalibrated |
+| Medium | 211 | 107747 | 3838659 | 3839134 | 767732–1919330 | 38.387–95.966 | Uncalibrated |
+| Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 147 | 45202 | 1856981 | 1857078 | 371397–928491 | 18.570–46.425 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1190 | 853521 | 31903519 | 31904245 | 6380704–15951760 | 319.035–797.588 | Uncalibrated |
+| **Total** | 1192 | 854081 | 31926730 | 31927456 | 6385346–15963365 | 319.267–798.168 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -51,9 +51,9 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Session and user input | 65 | 36918 | 279700–699249 | 13.985–34.962 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 157 | 95347 | 655557–1638892 | 32.778–81.945 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 67 | 13496 | 91775–229436 | 4.589–11.472 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
-| Medium | Local model and accelerator execution | 60 | 25118 | 174835–437087 | 8.742–21.854 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
+| Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
-| Low | Local command and utility logic | 6 | 1297 | 8316–20788 | 0.416–1.039 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
+| Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
 | Very Low | Test fixtures | 144 | 44225 | 364306–910763 | 18.215–45.538 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
@@ -65,7 +65,7 @@ Last verified review · Never verified. Coverage · Unknown.
 
 | Kind | Completion date | Revision | Exact Git scope | Coverage at report revision |
 | --- | --- | --- | --- | --- |
-| scan | 2026-12-07 | 637a7276c0a080ee1888443e13fa037ff7c8c4c1 | <code>.</code> | Stale (scope changed) |
+| scan | 2026-12-07 | 637a7276c0a080ee1888443e13fa037ff7c8c4c1 | <code>.</code> | Unknown (recorded revision unavailable) |
 
 Paths outside recorded scopes have unknown coverage.
 
@@ -76,6 +76,8 @@ None.
 ## Rust paths added since the classification baseline
 
 - <code>packages/compiler/core/src/linker/archive.rs</code>
+- <code>packages/gpu/tensor/cuda_ptx/gpt_oss_int8.rs</code>
+- <code>packages/gpu/tensor/cuda_ptx/gpt_oss_int8_dense.rs</code>
 - <code>packages/gpu/tensor/src/cuda/gpt_oss.rs</code>
 - <code>packages/gpu/tensor/src/gpt_oss.rs</code>
 - <code>packages/gpu/tensor/src/gpt_oss/session.rs</code>
