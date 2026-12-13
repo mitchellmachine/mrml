@@ -27,3 +27,19 @@ DLLs and EXEs belong under `target/`. User applications and private guest
 volumes stay outside Git. The hosted test entry point is
 `mrml test org.mrml.library.windows-compat --target windows --release`.
 Use `--target linux` for the non-root Debian replay.
+
+## Synthetic command-line input
+
+The portable core accepts an exact NUL-terminated UTF-16 fixture buffer of
+at most 256 code units, including the terminator, and returns at most 16
+arguments, including the program-name token. It checks UTF-16 pairing and
+keeps the argument text as UTF-16. The parser follows the Microsoft C
+startup rules for space and tab separators, the special program-name
+token, and quotes and backslashes in later arguments. The fixture profile
+refuses an empty program token, leading separators, and unclosed quotes.
+[Microsoft C startup parsing rules](https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments?view=msvc-170)
+
+Synthetic text is supplied by the caller. The console fixture keeps its
+three named imports. Process command-line retrieval, Shell parsing and
+guest startup integration remain outside this checkpoint.
+[GetCommandLineW](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinew) · [CommandLineToArgvW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw)

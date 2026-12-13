@@ -5,6 +5,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+pub mod command_line;
 pub mod x64;
 
 pub const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
