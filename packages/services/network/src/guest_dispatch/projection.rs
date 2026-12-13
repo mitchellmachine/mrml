@@ -199,6 +199,10 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> Projection<'a, T, D,
         Ok(())
     }
 
+    pub(super) fn retirement_started(&self) -> bool {
+        self.driver.retirement_started()
+    }
+
     pub(super) fn released_binding(&self) -> Option<Binding> {
         self.released
     }

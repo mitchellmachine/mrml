@@ -290,6 +290,19 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo>
     }
 }
 
+/// Locally observed lifecycle of a joined packet and stream startup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketLifecycle {
+    /// Startup has issued the stream and has yet to observe retirement.
+    Running { delivery_pending: bool },
+    /// The stream has been fenced and Network still holds custody.
+    Stopping { delivery_pending: bool },
+    /// Local release completed and Launcher confirmation is outstanding.
+    AwaitingReleaseConfirmation,
+    /// Confirmation arrived and the caller can take the adapter back.
+    ReadyToReturn,
+}
+
 /// Owns the stream and its packet adapter until both can be released.
 pub struct PacketStartup<'a, T, D: IsolatedDuplex<T>, C, I, P> {
     startup: Startup<'a, T, D, C, I>,
@@ -300,6 +313,25 @@ pub struct PacketStartup<'a, T, D: IsolatedDuplex<T>, C, I, P> {
 impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo, P: InstalledPacketIo>
     PacketStartup<'a, T, D, C, I, P>
 {
+    /// Reads local state without checking the clock, polling transport or
+    /// requesting a Launcher receipt. A successful adapter return consumes
+    /// this owner, so route withdrawal is observed by the Launcher.
+    pub fn lifecycle(&self) -> PacketLifecycle {
+        if self.startup.release_confirmed {
+            return PacketLifecycle::ReadyToReturn;
+        }
+        if self.startup.projection.released_binding().is_some() {
+            return PacketLifecycle::AwaitingReleaseConfirmation;
+        }
+
+        let delivery_pending = self.packet.has_pending_delivery();
+        if self.startup.projection.retirement_started() {
+            PacketLifecycle::Stopping { delivery_pending }
+        } else {
+            PacketLifecycle::Running { delivery_pending }
+        }
+    }
+
     /// New sends require a live stream and startup route. An outstanding
     /// delivery still retires through the exact packet adapter.
     pub fn dispatch_packet(&mut self, frame: &[u8]) -> Result<PacketReply, DispatchError> {

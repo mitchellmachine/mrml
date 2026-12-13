@@ -513,7 +513,11 @@ mod bridge {
         use crate::guest_dispatch::driver::{DriverError, OwnerDriver, Progress};
 
         let clock = Cell::new(2);
-        let now = || clock.get();
+        let clock_reads = Cell::new(0);
+        let now = || {
+            clock_reads.set(clock_reads.get() + 1);
+            clock.get()
+        };
         let old = Inert::default();
         let next = Inert::default();
         // Identical numeric generation does not make the exact owner interchangeable.
@@ -542,7 +546,14 @@ mod bridge {
         assert_eq!(old.drain_polls.get(), 0);
         // No request delivery is necessary to observe the original deadline.
         clock.set(10);
+        let reads = clock_reads.get();
+        assert!(!driver.retirement_started());
+        assert_eq!(clock_reads.get(), reads);
+        assert_eq!((old.fences.get(), old.drain_polls.get()), (0, 0));
         assert_eq!(driver.poll(&handle), Ok(Progress::Draining));
+        let reads = clock_reads.get();
+        assert!(driver.retirement_started());
+        assert_eq!(clock_reads.get(), reads);
         assert_eq!((old.fences.get(), old.drain_polls.get()), (1, 1));
 
         let successor = Binding {
@@ -1866,8 +1877,8 @@ mod bridge {
         };
         use crate::guest_dispatch::projection::{Control, LeaseReadinessError, ProjectionError, Step};
         use crate::guest_dispatch::startup::{
-            BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, PacketStartupError,
-            ReleaseCompletion, Startup,
+            BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, PacketLifecycle,
+            PacketStartupError, ReleaseCompletion, Startup,
         };
         use mrml_kernel::arch::x86_64::UserContext;
         use mrml_kernel::{
@@ -2352,10 +2363,22 @@ mod bridge {
                 .with_packet_port(binding, &mut adapter)
                 .ok()
                 .unwrap();
+            assert_eq!(
+                service.lifecycle(),
+                PacketLifecycle::Running {
+                    delivery_pending: false,
+                }
+            );
             let send = [WIRE_VERSION, 1, 1, b'h', data];
             let PacketReply::Sent(delivery) = service.dispatch_packet(&send).unwrap() else {
                 panic!("authenticated packet was refused");
             };
+            assert_eq!(
+                service.lifecycle(),
+                PacketLifecycle::Running {
+                    delivery_pending: true,
+                }
+            );
             assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
             let retire_frame = |sequence: u64| {
                 let mut frame = [0; 18];
@@ -2395,6 +2418,12 @@ mod bridge {
             resume(network);
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(2, Status::Pending, binding);
+            assert_eq!(
+                service.lifecycle(),
+                PacketLifecycle::Stopping {
+                    delivery_pending: true,
+                }
+            );
             post(
                 launcher,
                 launcher_control,
@@ -2426,6 +2455,12 @@ mod bridge {
             resume(updater);
             assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Retired));
             assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Refused));
+            assert_eq!(
+                service.lifecycle(),
+                PacketLifecycle::Stopping {
+                    delivery_pending: false,
+                }
+            );
             resume(network);
             assert_eq!(service.dispatch_packet(&send), Ok(PacketReply::Refused));
 
@@ -2435,6 +2470,16 @@ mod bridge {
                 &Control::Release.encode(binding),
             );
             assert_eq!(service.serve_once(), Ok(Step::Released));
+            for _ in 0..2 {
+                assert_eq!(
+                    service.lifecycle(),
+                    PacketLifecycle::AwaitingReleaseConfirmation
+                );
+                assert!(matches!(
+                    runtime.borrow().peek_ipc_shape(launcher),
+                    Err(TaskRuntimeError::InboxEmpty)
+                ));
+            }
             assert!(!service.poll_release_completion());
             assert!(!service.poll_release_completion());
             let Err(mut service) = service.into_retired_io() else {
@@ -2443,6 +2488,7 @@ mod bridge {
             resume(launcher);
             assert!(service.poll_release_completion());
             assert!(service.poll_release_completion());
+            assert_eq!(service.lifecycle(), PacketLifecycle::ReadyToReturn);
             assert_eq!(inert.fences.get(), 1);
             let returned = service.into_retired_io().ok().unwrap();
             assert!(returned.authorizes(scope.guest, scope.updater));

@@ -161,6 +161,10 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> Provider<'a, T, D, C
         self.state == State::Issued && (self.now)() < self.selection.deadline
     }
 
+    pub(crate) fn retirement_started(&self) -> bool {
+        matches!(self.state, State::Revoking | State::Drained)
+    }
+
     pub(crate) fn generation(&self) -> NonZeroU64 {
         self.owner.generation
     }

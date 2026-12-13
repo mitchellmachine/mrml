@@ -116,6 +116,26 @@ complete. Text/GUI installers reuse the network API for optional online work
 rather than inventing a separate stack, except for explicitly transitional
 bootstrap constraints.
 
+### Hosted packet shutdown reporting
+
+The hosted Network owner can read `PacketStartup::lifecycle()` once startup has
+joined the stream and packet adapter. `Running` and `Stopping` report whether a
+packet delivery is pending. `Stopping` begins once the local owner observes the
+stream fence. `AwaitingReleaseConfirmation` means local release completed.
+`ReadyToReturn` means the matching Launcher confirmation arrived.
+
+The snapshot contains only a phase and, where applicable, a pending bit. Reading
+it does not wake the owner, check the clock or route, poll transport, or consume a
+receipt. An expired deadline appears in the report after the normal owner path
+observes it. The caller observes adapter return from a successful
+`into_retired_io()`. Launcher then withdraws the original fixed-peer route and
+recovers both directions from the kernel.
+
+An installed provider still needs an authenticated startup envelope, the exact
+kernel-owned fixed-peer route, an admitted duplex circuit with its original
+owner-local deadline, and release confirmation from the same activation. The
+hosted report describes local custody and carries no authorization.
+
 ## Verification and roadmap
 
 The initial typed CLI milestone covers Ethernet enumerate/enable/DHCP/static/DNS/

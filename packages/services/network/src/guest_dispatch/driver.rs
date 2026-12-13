@@ -173,6 +173,12 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> OwnerDriver<'a, T, D
         })
     }
 
+    pub(super) fn retirement_started(&self) -> bool {
+        self.slot
+            .as_ref()
+            .is_some_and(|(_, selected)| selected.provider.retirement_started())
+    }
+
     fn selected(
         &mut self,
         handle: &OwnerHandle<'a>,
