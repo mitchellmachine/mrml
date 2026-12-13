@@ -1863,9 +1863,13 @@ const fn wide_name() -> [u16; 18] {
 
 #[cfg(test)]
 mod tests {
+    mod checked_teardown;
+
     use super::*;
     use crate::MapPermissions;
     use mrml_runtime::{Instant, mrml_println};
+
+    mod gpa_range_ledger;
 
     #[test]
     fn vid_partition_collision_is_a_typed_fail_closed_error() {

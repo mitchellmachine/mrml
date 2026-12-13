@@ -2649,6 +2649,8 @@ impl<const N: usize> MmioWriteCompleter for KvmBackend<N> {
 
 #[cfg(test)]
 mod tests {
+    mod checked_teardown;
+
     use super::*;
     use mrml_runtime::{Instant, mrml_println};
 
