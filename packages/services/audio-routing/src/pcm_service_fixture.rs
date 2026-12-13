@@ -386,3 +386,128 @@ fn warning_periods_require_the_bound_output_even_after_mute_changes() {
     );
     assert!(observed.take().is_none());
 }
+
+// Scripted producer marks describe observations on one timeline. A bracket
+// spanning the deadline does not establish when the thread became runnable.
+#[derive(Clone, Copy)]
+enum WaitMarks {
+    Unmarked,
+    NoSleep { first_check: u64 },
+    Sleep { enter: u64, returned: u64 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SinkDeadline {
+    Met,
+    AlreadyLateAtCheck,
+    InsideSleepBracket,
+    AfterSleepReturn,
+    DuringService,
+    UnknownBeforeService,
+}
+
+fn sink_deadline(
+    deadline: u64,
+    marks: WaitMarks,
+    producer_start: u64,
+    sink_accepted: u64,
+) -> SinkDeadline {
+    if sink_accepted <= deadline {
+        return SinkDeadline::Met;
+    }
+    if producer_start <= deadline {
+        return SinkDeadline::DuringService;
+    }
+    match marks {
+        WaitMarks::NoSleep { first_check } if first_check > deadline => {
+            SinkDeadline::AlreadyLateAtCheck
+        }
+        WaitMarks::Sleep { enter, returned } if enter <= deadline && deadline < returned => {
+            SinkDeadline::InsideSleepBracket
+        }
+        WaitMarks::Sleep { returned, .. } if returned <= deadline => SinkDeadline::AfterSleepReturn,
+        _ => SinkDeadline::UnknownBeforeService,
+    }
+}
+
+#[test]
+fn scripted_producer_marks_classify_release_to_sink_deadlines() {
+    use SinkDeadline::*;
+    use WaitMarks::*;
+
+    // One or ten 1 ms wire packets per release. Use microseconds on a
+    // scripted timeline and the final packet as the fixture sink endpoint.
+    for packets in [1_u64, 10] {
+        let release = packets * 1_000;
+        let deadline = release + packets * 1_000;
+        let wake = Sleep {
+            enter: release - 20,
+            returned: deadline + 1,
+        };
+        let early_return = Sleep {
+            enter: release - 20,
+            returned: deadline,
+        };
+        for (marks, start, last_accept, expected) in [
+            (Unmarked, release, deadline, Met),
+            (Unmarked, release, deadline + 1, DuringService),
+            (Unmarked, deadline + 2, deadline + 12, UnknownBeforeService),
+            (wake, deadline + 2, deadline + 12, InsideSleepBracket),
+            (early_return, deadline + 2, deadline + 12, AfterSleepReturn),
+            (
+                NoSleep {
+                    first_check: deadline + 1,
+                },
+                deadline + 2,
+                deadline + 12,
+                AlreadyLateAtCheck,
+            ),
+        ] {
+            let mut client = Edge::new(7, 12, Direction::Output, 11);
+            let mut driver = Edge::new(8, 3, Direction::Output, 29);
+            let observed = Cell::new(None);
+            let mut usb = Playback::from_bound_pipe(Sink(&observed));
+            let mut sink_accepted = None;
+            for sequence in 1..=packets {
+                let seed = -300 + sequence as i16 * 71;
+                let request = output_request(sequence, &signal(seed));
+                client
+                    .port
+                    .playback(
+                        &mut client.directory,
+                        7,
+                        &request,
+                        &client.permission,
+                        |client_endpoint, period| {
+                            assert_eq!(client_endpoint, client.permission.endpoint);
+                            driver.port.playback(
+                                &mut driver.directory,
+                                8,
+                                &output_request(sequence, period),
+                                &driver.permission,
+                                |driver_endpoint, pcm| {
+                                    assert_eq!(driver_endpoint, driver.permission.endpoint);
+                                    if !usb.submit(pcm) {
+                                        return Err(Error::DriverUnavailable);
+                                    }
+                                    let stamp = last_accept - (packets - sequence);
+                                    assert!(stamp >= start);
+                                    sink_accepted = Some(stamp);
+                                    Ok(())
+                                },
+                            )
+                        },
+                    )
+                    .unwrap();
+                check(&observed.take().unwrap(), seed);
+            }
+            let accepted = sink_accepted.unwrap();
+            assert_eq!(accepted, last_accept);
+            assert_eq!(
+                sink_deadline(deadline, marks, start, accepted),
+                expected,
+                "{packets} packets"
+            );
+        }
+    }
+}
