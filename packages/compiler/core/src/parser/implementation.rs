@@ -3116,6 +3116,7 @@ pub struct EnumDeclaration<'source> {
     native_unit_variants: Option<u16>,
     variants: &'source str,
     configuration_target: Option<crate::TargetLayout>,
+    configuration_features: Option<SourceFeatures<'source>>,
 }
 
 pub(crate) struct NativeEnumVariant<'source> {
@@ -3128,6 +3129,7 @@ impl<'source> EnumDeclaration<'source> {
     fn variant_parser(&self) -> Parser<'source> {
         let mut parser = Parser::new(self.variants);
         parser.configuration_target = self.configuration_target;
+        parser.configuration_features = self.configuration_features;
         parser
     }
 
@@ -4499,11 +4501,31 @@ fn string_literal_name(token: Token<'_>) -> Option<&str> {
     (!name.is_empty() && !name.as_bytes().contains(&0)).then_some(name)
 }
 
+/// The enabled feature names supplied by the caller for source inspection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceFeatures<'source> {
+    enabled: &'source [&'source str],
+}
+
+impl<'source> SourceFeatures<'source> {
+    pub const MAX_NAMES: usize = 64;
+
+    /// Borrows at most `MAX_NAMES` names. An empty slice explicitly enables no features.
+    pub const fn new(enabled: &'source [&'source str]) -> Option<Self> {
+        if enabled.len() <= Self::MAX_NAMES {
+            Some(Self { enabled })
+        } else {
+            None
+        }
+    }
+}
+
 pub struct Parser<'source> {
     source: &'source str,
     lexer: Lexer<'source>,
     lookahead: Option<Token<'source>>,
     configuration_target: Option<crate::TargetLayout>,
+    configuration_features: Option<SourceFeatures<'source>>,
 }
 
 #[derive(Clone)]
@@ -6367,6 +6389,7 @@ impl<'source> Parser<'source> {
             lexer: Lexer::new(source),
             lookahead: None,
             configuration_target: None,
+            configuration_features: None,
         }
     }
 
@@ -7317,6 +7340,18 @@ impl<'source> Parser<'source> {
         Ok(true)
     }
 
+    fn configuration_string_operand(&mut self) -> Result<&'source str, ParseError> {
+        let invalid = ParseErrorKind::InvalidConfigurationPredicate;
+        let equals = self.take()?;
+        if !equals.is_some_and(|token| token.text == "=") {
+            return Err(self.error(invalid, equals));
+        }
+        let value = self.take()?;
+        value
+            .and_then(unescaped_string_literal)
+            .ok_or_else(|| self.error(invalid, value))
+    }
+
     fn configuration_predicate(&mut self, depth: usize) -> Result<bool, ParseError> {
         let token = self.take()?;
         if depth == MAX_DELIMITER_DEPTH {
@@ -7333,6 +7368,16 @@ impl<'source> Parser<'source> {
             .ok_or_else(|| self.error(invalid, token))?;
         match name.text {
             "test" => Ok(false),
+            "feature" => {
+                let Some(features) = self.configuration_features else {
+                    return Err(self.error(
+                        ParseErrorKind::UnsupportedConfigurationPredicate,
+                        Some(name),
+                    ));
+                };
+                let name = self.configuration_string_operand()?;
+                Ok(features.enabled.contains(&name))
+            }
             "windows" | "unix" => {
                 let os = self
                     .configuration_target
@@ -7347,14 +7392,7 @@ impl<'source> Parser<'source> {
             | "target_endian"
             | "target_os"
             | "target_family" => {
-                let equals = self.take()?;
-                if !equals.is_some_and(|token| token.text == "=") {
-                    return Err(self.error(invalid, equals));
-                }
-                let value = self.take()?;
-                let actual = value
-                    .and_then(unescaped_string_literal)
-                    .ok_or_else(|| self.error(invalid, value))?;
+                let actual = self.configuration_string_operand()?;
                 let expected = self
                     .configuration_target
                     .and_then(|target| match name.text {
@@ -10216,6 +10254,7 @@ impl<'source> Parser<'source> {
             native_unit_variants,
             variants: &self.source[opening.span.end..close.span.end],
             configuration_target: self.configuration_target,
+            configuration_features: self.configuration_features,
         })
     }
 
@@ -10521,6 +10560,21 @@ impl<'source> Parser<'source> {
         let mut module = Module::empty();
         self.parse_empty_module_into(&mut module)?;
         Ok(module)
+    }
+
+    /// Parses a module for source inspection with an explicit target and feature set.
+    ///
+    /// Feature names match raw or unescaped string operands exactly. The returned
+    /// module borrows the set so later enum variant lookups use the same configuration.
+    /// The feature set applies to configuration attributes during module parsing.
+    pub fn parse_module_with_features<const MAX_ITEMS: usize, const MAX_PARAMETERS: usize>(
+        mut self,
+        target: crate::TargetLayout,
+        features: SourceFeatures<'source>,
+    ) -> Result<Module<'source, MAX_ITEMS, MAX_PARAMETERS>, ParseError> {
+        self.configuration_target = Some(target);
+        self.configuration_features = Some(features);
+        self.parse_module()
     }
 
     // Keep the large module out of the parser's return value on the compile path.

@@ -5,6 +5,73 @@ mod tests {
     type TestModule<'source> = Module<'source, 4, 4>;
 
     #[test]
+    fn inspects_feature_attributes_with_caller_names_and_target() {
+        let source = concat!(
+            "#[cfg(all(feature = \"trace\", target_os = \"linux\"))] fn tracing() {} ",
+            "struct Options { #[cfg(feature = r\"trace\")] trace: bool, always: bool } ",
+            "impl Options {} ",
+            "#[repr(u8)] enum Mode { #[cfg(feature = \"trace\")] Trace, Plain }",
+        );
+        let enabled = ["trace"];
+        for (os, names, item_enabled, feature_enabled) in [
+            (crate::HostedTargetOs::Linux, enabled.as_slice(), true, true),
+            (crate::HostedTargetOs::Windows, enabled.as_slice(), false, true),
+            (crate::HostedTargetOs::Linux, &[][..], false, false),
+            (crate::HostedTargetOs::Linux, &["Trace"][..], false, false),
+        ] {
+            let features = SourceFeatures::new(names).unwrap();
+            let module: TestModule<'_> = Parser::new(source)
+                .parse_module_with_features(crate::TargetLayout::hosted_x86_64(os), features)
+                .unwrap();
+            let mut items = module.items().iter().flatten();
+            if item_enabled {
+                assert!(matches!(items.next(), Some(Item::Function(item)) if item.name == "tracing"));
+            }
+            let Some(Item::Struct(options)) = items.next() else {
+                panic!("expected Options");
+            };
+            let mut fields = options.fields().iter().flatten();
+            if feature_enabled {
+                assert_eq!(fields.next().unwrap().name, Some("trace"));
+            }
+            assert_eq!(fields.next().unwrap().name, Some("always"));
+            assert!(fields.next().is_none());
+            assert!(matches!(items.next(), Some(Item::InherentRecordImpl(_))));
+            let Some(Item::Enum(mode)) = items.next() else {
+                panic!("expected Mode");
+            };
+            assert_eq!(mode.variant_discriminant("Trace").is_some(), feature_enabled);
+            assert_eq!(
+                mode.variant_discriminant("Plain").unwrap().1,
+                u128::from(feature_enabled)
+            );
+            assert!(items.next().is_none());
+        }
+    }
+
+    #[test]
+    fn feature_inspection_preserves_refusal_and_operand_spans() {
+        let absent = "// caf\u{e9}\r\n/* \u{3bb} */ #[cfg(feature = \"trace\")] fn tracing() {}";
+        let error = Parser::new(absent)
+            .with_target_layout(crate::TargetLayout::X86_64)
+            .parse_module::<1, 0>()
+            .unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::UnsupportedConfigurationPredicate);
+        assert_eq!(error.span, Span { start: 25, end: 32 });
+
+        let malformed = "// caf\u{e9}\r\n/* \u{3bb} */ #[cfg(feature = 7)] fn tracing() {}";
+        let features = SourceFeatures::new(&[]).unwrap();
+        let error = Parser::new(malformed)
+            .parse_module_with_features::<1, 0>(crate::TargetLayout::X86_64, features)
+            .unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::InvalidConfigurationPredicate);
+        assert_eq!(error.span, Span { start: 35, end: 36 });
+
+        assert!(SourceFeatures::new(&["trace"; SourceFeatures::MAX_NAMES]).is_some());
+        assert!(SourceFeatures::new(&["trace"; SourceFeatures::MAX_NAMES + 1]).is_none());
+    }
+
+    #[test]
     fn parses_function_signatures_without_allocation() {
         let source = "pub fn add(left: u32, right: &u32) -> core::primitive::u32 { left + *right }";
         let module: TestModule<'_> = Parser::new(source).parse_module().unwrap();

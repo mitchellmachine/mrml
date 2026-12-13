@@ -123,7 +123,7 @@ pub use parser::{
     MAX_TRAIT_SUPERTRAITS, Module,
     NestedLoopBlock, NestedLoopControlTarget, NestedLoopUnconditionalControl, Parameter,
     EnumDeclaration, EnumRepresentation, ExternalRecord, ExternalUnitEnum, ExternalUsizeConstant, ParseError,
-    ParseErrorKind, Parser,
+    ParseErrorKind, Parser, SourceFeatures,
     StructDeclaration, StructField,
     TraitAssociatedTypeDeclaration,
     TraitAssociatedTypeImplementation, TraitDeclaration, TraitImplementation,

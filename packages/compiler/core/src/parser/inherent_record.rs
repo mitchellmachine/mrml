@@ -22,6 +22,7 @@ impl<'source> Parser<'source> {
             lexer: self.lexer.clone(),
             lookahead: self.lookahead,
             configuration_target: self.configuration_target,
+            configuration_features: self.configuration_features,
         };
         let Some(first) = probe.peek()? else { return Ok(None) };
         let last = if matches!(first.text, "self" | "crate") {

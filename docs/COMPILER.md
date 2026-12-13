@@ -658,8 +658,12 @@ The public hosted x86-64 frontend accepts `--target-os windows` for
 PE/COFF output and `--target-os linux` for ELF output. This selects
 `target_os`, `target_family`, and the named `windows` and `unix` predicates
 from the output target. The predicates require an explicit OS selection.
-Feature predicates, enabled module and external crate loading, and test
-artifact compilation remain outside this source subset.
+Source inspection via `Parser::parse_module_with_features` accepts a target
+layout and a caller-owned `SourceFeatures` set of up to 64 enabled names.
+Configuration attributes match `feature = "name"` against that set, including
+an explicitly empty set. Feature predicates remain outside the artifact
+frontend, as do enabled module and external crate loading and test artifact
+compilation.
 Scalar module initializers and module-resolved array lengths accept
 unqualified `cfg!` with one supported predicate and an optional trailing
 comma. It produces a Boolean with the same target configuration as the
