@@ -124,9 +124,14 @@ Support varies by component, feature, and host. See
 [platform test results](docs/PLATFORM_TESTS.md) for what has been verified.
 A hosted library or tool does not establish native MRML OS support.
 
-[MRML Doors](packages/doors/README.md) is MRML's first-party Windows
-application compatibility project. Its console fixture has hosted
-qualification. Shared guest execution remains pending.
+[MRML Doors](packages/doors/README.md) is MRML's first-party Rust project
+for running Windows applications in isolated guests on native Gigakernel,
+Linux KVM, and Windows WHPX. The sandbox will be shared by separate Windows
+and Linux ABI layers. The Windows layer targets
+[Proton-level](https://github.com/ValveSoftware/Proton) compatibility for
+Windows games on Steam. JIT compilation will be optional and controlled by
+the guest's policy. The console fixture has passed hosted tests; guest
+execution and Steam compatibility remain unverified.
 
 **Platform roadmap:** x86-64 remains the primary target for MRML OS and
 hardware bring-up. macOS host support and ARM64 (AArch64) support are planned;

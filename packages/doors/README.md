@@ -6,6 +6,22 @@ standalone Windows reference fixture have hosted qualification. Guest
 execution remains unverified on native Gigakernel, Linux KVM, and Windows
 WHPX. [Console evidence and replay commands](../../docs/WINE_CONSOLE_CHECKPOINT.md)
 
+## Compatibility roadmap
+
+The Windows layer targets [Proton-level](https://github.com/ValveSoftware/Proton)
+compatibility for Windows games on Steam. Proton is the compatibility
+benchmark, not a code dependency. Steam support and parity are not
+implemented or verified today; the first guest milestone is a headless
+Windows console application.
+
+Doors will provide separate Windows and Linux ABI layers over a shared
+sandbox. The Windows layer owns PE loading and Windows APIs; the
+Linux layer will own ELF loading and Linux user-space syscalls. Both will
+use the same launch, resource, console, and retirement interfaces. Neither
+ABI falls back to its host OS. JIT compilation will be optional, off by
+default, and enabled only for a guest policy that can enforce separation
+between writable and executable memory.
+
 ## Source layout
 
 | Component | Source home |

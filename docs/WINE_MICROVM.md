@@ -6,10 +6,14 @@
 original Rust PE32+ console fixture and a guest-local console and exit model.
 See the [checkpoint evidence and backend prerequisites](WINE_CONSOLE_CHECKPOINT.md).
 
-MRML is designing a Wine-like compatibility layer in first-party Rust. It will
-implement selected Windows interfaces directly in a gVisor-inspired Gigakernel
-microVM. It will not run or incorporate Wine, gVisor, a Windows or Linux guest
-kernel, or Windows system DLLs. Existing hosted Wine toolchain tests are separate.
+MRML is designing a compatibility system in first-party Rust. The first
+guest will implement selected Windows interfaces in a gVisor-inspired
+sandbox on native Gigakernel, Linux KVM, or Windows WHPX. The Windows layer
+targets [Proton-level](https://github.com/ValveSoftware/Proton) compatibility
+for Windows games on Steam. Proton serves as a compatibility benchmark only.
+Doors will not run or incorporate Proton, Wine, gVisor, a Windows or Linux
+guest kernel, or Windows system DLLs. Existing hosted Wine toolchain tests
+are separate. No Steam or game compatibility has been verified.
 
 ## Architecture
 
@@ -25,11 +29,14 @@ Gigakernel/VMM   -> isolates execution, controls mappings, and verifies teardown
 ```
 
 The analogy to [gVisor](https://gvisor.dev/docs/) is an application kernel
-between the program and real resources. MRML implements Windows userspace
-behavior instead of Linux syscalls. Neither Windows calls nor guest-provided
-handles, pointers, or paths are passed directly to a host OS. Gigakernel does
-not acquire a Win32 API or NT syscall implementation; the compatibility code
-stays in the microVM.
+between the program and real resources. The first ABI is Windows; a later
+Linux ABI will be a separate guest-side layer with its own ELF loader,
+syscall handlers, and process semantics. Both ABI layers will consume the
+same ABI-neutral interfaces for launch, resource grants, bounded console
+I/O, and verified retirement. Each reports the result promised by its own
+ABI. Guest calls, handles, pointers, and paths are never passed directly
+to a host OS. Gigakernel and the hosted VMMs supply isolation, not either
+ABI. The first Windows console milestone does not depend on the Linux layer.
 
 1. **PE admission and loading.** Reuse the applicable first-party PE32+ and
    application-launch mechanisms, not the trusted boot-image admission policy.
@@ -119,5 +126,17 @@ profiles and must not be treated as proof of strict policy.
 4. **Add desktop capability separately.** Start with a bounded CPU-rendered
    surface and focused input; qualify semantic accessibility independently
    of pixels. Networking, audio, GPU acceleration and 32-bit/WoW64-style
-   support are later milestones. Windows kernel drivers, privileged
-   anti-cheat, and arbitrary native/JIT execution are not part of this plan.
+   support are later milestones. Windows kernel drivers and privileged
+   anti-cheat remain outside the current plan.
+5. **Optional just-in-time compilation.** Keep JIT off by default. A later
+   guest profile may opt in where an application needs it and the backend
+   can enforce the profile. Generated code stays in guest-owned memory:
+   write and execute permissions must be mutually exclusive, including
+   across aliases. JIT grants no host execution, mappings, or device access.
+   Qualify the JIT profile separately on each backend; the first console
+   profile does not require it.
+6. **Steam compatibility.** After the headless and desktop milestones,
+   qualify the Steam workflows and individual Windows game titles against
+   a documented Proton baseline. Record tested titles, backend, and cases
+   that remain unsupported. The target does not imply universal support
+   or support for privileged anti-cheat.
