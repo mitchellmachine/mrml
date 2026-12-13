@@ -2,6 +2,7 @@
 //! https://spec.torproject.org/tor-spec/relay-cells.html
 
 pub mod auth_challenge;
+pub mod cell;
 pub mod certs;
 pub mod netinfo;
 pub mod padding_negotiate;
