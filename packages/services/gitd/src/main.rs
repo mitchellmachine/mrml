@@ -1,4 +1,5 @@
 mod mirror_ingest;
+mod mirror_observation;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
@@ -30,14 +31,27 @@ fn main() {
     let mut probe_args = std::env::args_os().skip(1);
     if probe_args.next().as_deref() == Some(OsStr::new("mirror-check"))
         && let Some(config) = probe_args.next()
-        && probe_args.next().as_deref() == Some(OsStr::new("--probe-v1"))
     {
-        let options: Vec<_> = probe_args.collect();
-        let status = mirror_probe_exit_code(Path::new(&config), &options);
-        if status != 0 {
-            std::process::exit(status);
+        let config = Path::new(&config);
+        let status = match probe_args.next().as_deref().and_then(OsStr::to_str) {
+            Some("--probe-v1") => {
+                let options: Vec<_> = probe_args.collect();
+                Some(mirror_probe_exit_code(config, &options))
+            }
+            Some("--compare-v1") => Some(mirror_compare_exit_code(
+                config,
+                probe_args.next().as_deref(),
+                probe_args.next().as_deref(),
+                probe_args.next().is_some(),
+            )),
+            _ => None,
+        };
+        if let Some(status) = status {
+            if status != 0 {
+                std::process::exit(status);
+            }
+            return;
         }
-        return;
     }
     if run().is_err() {
         eprintln!("mrml-gitd: health check failed closed");
@@ -98,6 +112,25 @@ fn mirror_probe_exit_code(config: &Path, options: &[std::ffi::OsString]) -> i32 
         selected.generation, selected.head.as_str(), selected.tip,
     );
     0
+}
+
+fn mirror_compare_exit_code(
+    config: &Path,
+    previous: Option<&OsStr>,
+    candidate: Option<&OsStr>,
+    extra_argument: bool,
+) -> i32 {
+    let expected = previous.zip(candidate).and_then(|(previous, candidate)| {
+        mirror_observation::ExpectedTransition::parse(previous, candidate)
+    });
+    let Some(expected) = expected.filter(|_| !extra_argument) else {
+        println!("mirror-compare-v1 result=usage");
+        return 64;
+    };
+    let observed = check_mirror_for_cli(config, |_| {}).ok().map(|selected| selected.generation);
+    let (report, status) = expected.report(observed);
+    println!("{report}");
+    status
 }
 
 fn run_arguments(arguments: Vec<String>) -> Result<(), ()> {

@@ -80,6 +80,36 @@ expectation outcome requires a successfully authenticated selection. Failure
 records contain only the result code. The probe checks the selection
 without changing the active pointer or its admission receipt.
 
+After an uncertain publication, use one
+`mrml-gitd mirror-check CONFIG --compare-v1 PREVIOUS CANDIDATE` invocation
+to compare two independently recorded, canonical nonzero generations.
+The candidate must be greater than the previous generation. This
+diagnostic uses the same admission check as `--probe-v1` and observes the
+configured repository once. `mirror-status` alone does not establish admission.
+
+| Exit | `mirror-compare-v1` result | Meaning |
+| --- | --- | --- |
+| 0 | `previous` | The authenticated observation matched PREVIOUS. |
+| 0 | `candidate` | The authenticated observation matched CANDIDATE. |
+| 2 | `other` | Another generation passed admission. |
+| 1 | `unavailable` | No authenticated observation was obtained. |
+| 64 | `usage` | Two valid ordered generations are required. |
+
+For `previous`, `candidate`, and `other`, the record includes the observed
+`generation`. Every observation record carries `durability=unknown` and
+`capacity-release=not-authorized`. Exit 0 means a match at the time of
+the read. Continue to use `--probe-v1 --expect GENERATION HEAD TIP` where
+the gate requires the full expected tuple.
+
+After a failed final directory sync, the storage owner must retain both
+possibly selected generations and their reserved bytes and inode slots
+until recovery is reconciled. The decision requires an authenticated
+reopen of the exact export and generation, owner evidence that the
+selected pointer and its directory are durably reconciled on the backing
+filesystem, and an owner-issued release covering the same export,
+generation, and reservation. The observation above supplies only the
+read result. It does not authorize a retry, deletion, or capacity release.
+
 The in-memory ref-scope fixture checks the local inventory boundary in both
 object formats. It feeds sorted literal `REFNAME FULL_OBJECT_ID` rows and a
 separate LF-terminated symbolic HEAD into Gitd's existing parser, then checks
