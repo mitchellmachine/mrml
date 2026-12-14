@@ -46,6 +46,30 @@ The [positional fixture](fixtures/read_positional_hosted.rs) checks a short
 read near the end, subsequent sequential cursor position, zero counts at
 and beyond EOF, and negative-offset rejection with an untouched buffer.
 
+## Seek a caller-owned input
+
+Use [FiniteInput::new_seekable](src/input.rs) when the hosted caller
+already has a seekable open file description backed by finite,
+immutable bytes. The same instance retains the position for both
+seek and sequential reads. The constructor for sequential-only
+input refuses seek.
+
+Start, current position, and end of input are the three supported
+origins. Seek returns the new signed 64-bit byte offset. A seek
+past EOF changes the offset without growing the source, and a
+subsequent read returns zero until the cursor is moved back into
+range. A negative resulting position or signed overflow leaves the
+cursor unchanged. The hosted API reports typed refusals. A future
+syscall adapter must resolve the granted open file description
+before selecting this profile or translating its result to an errno.
+
+The [seek fixture](fixtures/seek_hosted.rs) checks the three origins,
+the next ordinary read, refusal with the previous cursor, and reads
+at offsets past EOF. The model uses caller-supplied bytes and has
+no descriptor table or host file access.
+[Linux lseek](https://man7.org/linux/man-pages/man2/lseek.2.html)
+
+
 ## Run the hosted I/O example
 
 The [standalone example](fixtures/hosted_io_example.rs) starts a private
