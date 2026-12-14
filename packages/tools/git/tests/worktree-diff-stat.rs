@@ -1969,6 +1969,7 @@ enum WorktreeLocationScope {
     Shallow,
     GitPath,
     PackedRefsPath,
+    HeadLogPath,
 }
 
 fn worktree_location_fixture(
@@ -2012,7 +2013,8 @@ fn worktree_location_fixture(
     }
 
     if matches!(
-        test_scope, WorktreeLocationScope::All | WorktreeLocationScope::GitPath | WorktreeLocationScope::PackedRefsPath
+        test_scope, WorktreeLocationScope::All | WorktreeLocationScope::GitPath
+            | WorktreeLocationScope::PackedRefsPath | WorktreeLocationScope::HeadLogPath
     ) {
         let unborn = scope.join("unborn");
         fs::create_dir(&unborn).unwrap();
@@ -2062,6 +2064,29 @@ fn worktree_location_fixture(
             }
             assert_eq!(ref_inventory_snapshot(&scope), before);
             println!("{format}: 21 packed-refs path and 2 storage-format stock comparisons; 4 empty-output refusals; metadata unchanged");
+            return;
+        }
+        if matches!(test_scope, WorktreeLocationScope::HeadLogPath) {
+            assert!(!unborn.join(".git/logs/HEAD").exists());
+            compare(&unborn, &[], "logs/HEAD");
+            for cwd in [&primary, &primary_nested, &linked, &linked_nested] {
+                compare(cwd, &[], "logs/HEAD");
+                compare(cwd, &[], "objects");
+            }
+            compare(&primary, &["-C", linked_nested.to_str().unwrap()], "logs/HEAD");
+
+            let query = ["rev-parse", "--git-path", "logs/HEAD"];
+            for cwd in [&bare, &embedded_bare, &primary_git, admin] {
+                let actual = run(native, cwd, &scope, &query);
+                assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {cwd:?}: {actual:?}");
+            }
+            let object_args = ["rev-parse", "--git-path", "objects"];
+            let overridden = command(native, &linked, &scope, &object_args)
+                .env("GIT_OBJECT_DIRECTORY", primary_git.join("objects"))
+                .output().unwrap();
+            assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
+            assert_eq!(ref_inventory_snapshot(&scope), before);
+            println!("{format}: 18 HEAD-log path and 12 objects path stock comparisons; 5 empty-output refusals; metadata unchanged");
             return;
         }
         for name in ["HEAD", "index", "config", "objects", "refs"] {
@@ -3537,7 +3562,8 @@ fn main() {
         && (mode == "--rev-parse-location" || mode == "--rev-parse-layout-predicates"
             || mode == "--rev-parse-git-dir" || mode == "--rev-parse-repository-format"
             || mode == "--rev-parse-shallow" || mode == "--rev-parse-git-path"
-            || mode == "--rev-parse-packed-refs-path")
+            || mode == "--rev-parse-packed-refs-path"
+            || mode == "--rev-parse-head-log-path")
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -3555,6 +3581,8 @@ fn main() {
                 WorktreeLocationScope::GitPath
             } else if mode == "--rev-parse-packed-refs-path" {
                 WorktreeLocationScope::PackedRefsPath
+            } else if mode == "--rev-parse-head-log-path" {
+                WorktreeLocationScope::HeadLogPath
             } else {
                 WorktreeLocationScope::All
             };
