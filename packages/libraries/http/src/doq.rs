@@ -68,12 +68,33 @@ impl DoqResolver {
     /// "doq". This profile uses a fresh connection per query. Never use this
     /// direct API as fallback from a Tor or capability-scoped route.
     pub fn query(&self, question: &DnsQuestion) -> Result<DnsReply, DnsError> {
-        let mut connection = QuicClientConnection::connect_endpoint_with_protocol(
+        self.query_with_budget(question, None)
+    }
+
+    pub(crate) fn query_bounded(
+        &self,
+        question: &DnsQuestion,
+        budget: mrml_runtime::IoBudget,
+    ) -> Result<DnsReply, DnsError> {
+        self.query_with_budget(question, Some(budget))
+    }
+
+    fn query_with_budget(
+        &self,
+        question: &DnsQuestion,
+        budget: Option<mrml_runtime::IoBudget>,
+    ) -> Result<DnsReply, DnsError> {
+        let mut connection = match budget {
+            Some(budget) => QuicClientConnection::connect_endpoint_bounded(
+                &self.host, self.endpoint, self.version, QuicAlpn::Dns, budget,
+            ),
+            None => QuicClientConnection::connect_endpoint_with_protocol(
             &self.host,
             self.endpoint,
             self.version,
             QuicAlpn::Dns,
-        )
+            ),
+        }
         .map_err(DnsError::Quic)?;
         let result = exchange(&mut connection, question);
         let code = match &result {

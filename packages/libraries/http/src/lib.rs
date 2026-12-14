@@ -4,7 +4,9 @@ use core::fmt;
 use mrml_runtime::{Text, Vector};
 use mrml_tls::TlsClientStream;
 
+mod address_selection;
 mod crlset_update;
+pub mod happy_eyeballs;
 mod http2;
 mod http3;
 mod huffman;
@@ -648,8 +650,23 @@ impl Client {
         if !valid_value(&self.user_agent) || self.user_agent.len() > 1024 {
             return Err(HttpError::InvalidUrl);
         }
-        let mut stream = TlsClientStream::connect_endpoint(&url.host, endpoint, &[])
+        let stream = TlsClientStream::connect_endpoint(&url.host, endpoint, &[])
             .map_err(|_| HttpError::Tls)?;
+        self.request_on_stream(url, stream, method, headers, allow_sensitive, body)
+    }
+
+    fn request_on_stream(
+        &self,
+        url: &Url,
+        mut stream: TlsClientStream,
+        method: &str,
+        headers: &[(&str, &str)],
+        allow_sensitive: bool,
+        body: &[u8],
+    ) -> Result<Response, HttpError> {
+        if !valid_value(&self.user_agent) || self.user_agent.len() > 1024 {
+            return Err(HttpError::InvalidUrl);
+        }
         let mut request = mrml_runtime::mrml_format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nConnection: close\r\n",
             method,

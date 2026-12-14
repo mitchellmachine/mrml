@@ -13224,6 +13224,21 @@ non-entry or legal clearance.
   The protocol helper does not implement ECH or use its metadata to permit a
   clear-name fallback.
 
+### 2026-12-14 owner decision on direct HTTPS racing
+
+- **TRIGGERED / CONDITIONAL_PROCEED** for the opt-in, bounded direct HTTP
+  interoperability profile pinned to the v3-06 Internet-Draft. The owner
+  authorized implementation on December 14 after being directed to the
+  existing public CIPO site. The earlier searches and their limits above
+  remain the historical record. Current official disposition and claim
+  scope for CA3015486 remain unverified. This project decision supplies no
+  conclusion of non-entry, freedom to operate, or legal clearance.
+- Keep the existing configured encrypted resolver, direct route policy,
+  authenticated origin and revocation checks. The profile excludes device
+  performance scoring, cached ranking, active comparison probes, and
+  proxy-assisted transport negotiation. Keep existing updater, Tor and
+  capability-scoped routes outside this option.
+
 ### Hosted GPT-OSS paired attention launch tiling
 
 - **NOT_TRIGGERED** for a local CUDA graph rearrangement. The existing

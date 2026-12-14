@@ -10,7 +10,10 @@ mod discovery;
 pub use discovery::{
     DiscoveryAnswer, DiscoveryError, DnsDiscovery, DnsDiscoveryPoll, DnsObservation,
     EncryptedResolver,
+
 };
+
+pub(crate) use discovery::{answer_https_target, start_bounded_discovery};
 
 use crate::service_binding::ServiceBinding;
 use crate::{Client, HttpError, Url};
@@ -149,6 +152,10 @@ impl DnsQuestion {
         Self::new(&name, RecordType::Https)
     }
 
+    pub(crate) fn at_name(name: DnsName, record_type: RecordType) -> Self {
+        Self { name, record_type }
+    }
+
     fn encode(&self, output: &mut [u8; HEADER_LEN + MAX_NAME + 4]) -> usize {
         // The HTTP exchange or dedicated QUIC stream binds the reply: ID zero
         // is recommended for DoH and required for DoQ.
@@ -176,6 +183,7 @@ pub struct DnsReply {
     canonical_name: DnsName,
     record_type: RecordType,
     nonexistent: bool,
+    minimum_ttl: Option<u32>,
 }
 
 impl DnsReply {
@@ -185,6 +193,14 @@ impl DnsReply {
 
     pub fn is_nxdomain(&self) -> bool {
         self.nonexistent
+    }
+
+    pub(crate) fn minimum_ttl(&self) -> Option<u32> {
+        self.minimum_ttl
+    }
+
+    fn limit_ttl(&mut self, ttl: Option<u32>) {
+        self.minimum_ttl = min_ttl(self.minimum_ttl, ttl);
     }
 
     /// Only the requested RRset from the Answer section is exposed. Neither
@@ -273,6 +289,7 @@ impl DnsReply {
         // Walk the in-message CNAME chain without persisting or trusting any
         // unrelated names. Rescans are bounded by MAX_RECORDS * MAX_ALIASES.
         let mut current = question.name.clone();
+        let mut minimum_ttl = None;
         for depth in 0..=MAX_ALIASES {
             let mut alias = None;
             let mut records = Vector::new();
@@ -292,6 +309,7 @@ impl DnsReply {
                     {
                         return Err(MalformedReply);
                     }
+                    minimum_ttl = min_ttl(minimum_ttl, Some(rr.ttl));
                     alias = Some(target);
                 } else if rr.kind == question.record_type as u16 {
                     if code == 3
@@ -299,6 +317,7 @@ impl DnsReply {
                     {
                         return Err(MalformedReply);
                     }
+                    minimum_ttl = min_ttl(minimum_ttl, Some(rr.ttl));
                     records
                         .try_push(rr.data)
                         .map_err(|_| DnsError::Allocation)?;
@@ -312,6 +331,7 @@ impl DnsReply {
                         canonical_name: current,
                         record_type: question.record_type,
                         nonexistent: code == 3,
+                        minimum_ttl,
                     });
                 }
                 Some(_) if !records.is_empty() => return Err(MalformedReply),
@@ -344,18 +364,40 @@ impl DohResolver {
     /// Run one RFC 8484 POST over authenticated TLS. No redirects, plaintext
     /// fallback, resolver change, DNS cache, cookies or caller-supplied headers.
     pub fn query(&self, question: &DnsQuestion) -> Result<DnsReply, DnsError> {
+        self.query_with_transport(question, None)
+    }
+
+    pub(crate) fn query_bounded(
+        &self,
+        question: &DnsQuestion,
+        budget: mrml_runtime::IoBudget,
+    ) -> Result<DnsReply, DnsError> {
+        self.query_with_transport(question, Some(budget))
+    }
+
+    fn query_with_transport(
+        &self,
+        question: &DnsQuestion,
+        budget: Option<mrml_runtime::IoBudget>,
+    ) -> Result<DnsReply, DnsError> {
         let mut wire = [0; HEADER_LEN + MAX_NAME + 4];
         let end = question.encode(&mut wire);
-        let mut response = Client::new()
-            .request_endpoint(
-                &self.url,
-                self.endpoint,
-                "POST",
-                &[("Content-Type", DNS_MEDIA_TYPE), ("Accept", DNS_MEDIA_TYPE)],
-                false,
-                &wire[..end],
-            )
-            .map_err(DnsError::Transport)?;
+        let headers = [("Content-Type", DNS_MEDIA_TYPE), ("Accept", DNS_MEDIA_TYPE)];
+        let mut response = match budget {
+            None => Client::new().request_endpoint(
+                &self.url, self.endpoint, "POST", &headers, false, &wire[..end],
+            ),
+            Some(budget) => {
+                let stream = mrml_tls::TlsClientStream::connect_endpoint_bounded(
+                    &self.url.host, self.endpoint, &[], budget,
+                )
+                .map_err(|_| DnsError::Transport(HttpError::Tls))?;
+                Client::new().request_on_stream(
+                    &self.url, stream, "POST", &headers, false, &wire[..end],
+                )
+            }
+        }
+        .map_err(DnsError::Transport)?;
         if response.status != 200 || !valid_response_headers(&response.headers) {
             return Err(DnsError::HttpResponse);
         }
@@ -383,6 +425,14 @@ fn valid_response_headers(headers: &[crate::Header]) -> bool {
         }
     }
     seen_type
+}
+
+fn min_ttl(first: Option<u32>, second: Option<u32>) -> Option<u32> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (None, second) => second,
+        (first, None) => first,
+    }
 }
 
 fn decode_record(record_type: RecordType, data: &[u8]) -> Option<DnsRecord<'_>> {

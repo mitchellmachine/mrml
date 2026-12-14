@@ -815,6 +815,36 @@ impl TlsClientStream {
         Self::connect_endpoint_with_policy(host, endpoint, protocols, None)
     }
 
+    /// Authenticate an exact endpoint under the operation's existing budget.
+    /// Every call constructs a new TLS handshake with independent key shares.
+    pub fn connect_endpoint_bounded(
+        host: &str,
+        endpoint: core::net::SocketAddr,
+        protocols: &[&str],
+        budget: mrml_runtime::IoBudget,
+    ) -> Result<Self, TlsError> {
+        Self::connect_endpoint_bounded_with_progress(host, endpoint, protocols, budget, || {})
+    }
+
+    pub fn connect_endpoint_bounded_with_progress(
+        host: &str,
+        endpoint: core::net::SocketAddr,
+        protocols: &[&str],
+        budget: mrml_runtime::IoBudget,
+        connected: impl FnOnce(),
+    ) -> Result<Self, TlsError> {
+        let stream = TcpStream::connect_address_bounded(endpoint, budget).map_err(|_| TlsError::Io)?;
+        connected();
+        stream.set_no_delay(true).map_err(|_| TlsError::Io)?;
+        Self::handshake(stream, host, protocols, None, None)
+    }
+
+    /// Move the authenticated winner to ordinary application I/O.
+    pub fn finish_bounded_io(&mut self) -> Result<(), TlsError> {
+        self.set_application_io_timeout_millis(30_000)?;
+        self.stream.finish_bounded_io().map_err(|_| TlsError::Io)
+    }
+
     fn connect_endpoint_with_policy(
         host: &str,
         endpoint: core::net::SocketAddr,

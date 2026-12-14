@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision b55f95ad8723893d063c89162029a0d06149d412 (committed 2026-12-14T17:08:59-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision f3c2e18254b38fef7b95695552bc64183bedef5c (committed 2026-12-14T17:50:05-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 218934 | 7966522 | 7966526 | 1593305–3983261 | 79.665–199.163 | Uncalibrated |
-| High | 641 | 504331 | 19131118 | 19131298 | 3826224–9565559 | 191.311–478.278 | Uncalibrated |
+| High | 642 | 506687 | 19217458 | 19217640 | 3843492–9608729 | 192.175–480.436 | Uncalibrated |
 | Medium | 213 | 109153 | 3891300 | 3891775 | 778260–1945650 | 38.913–97.282 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 184 | 55825 | 2275147 | 2275443 | 455030–1137574 | 22.752–56.879 | Uncalibrated |
+| Very Low | 185 | 55939 | 2279870 | 2280166 | 455974–1139935 | 22.799–56.997 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1277 | 889542 | 33305850 | 33306872 | 6661170–16652925 | 333.059–832.646 | Uncalibrated |
+| **Total** | 1279 | 892012 | 33396913 | 33397937 | 6679383–16698457 | 333.969–834.923 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -45,9 +45,9 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Kernel privilege and isolation | 72 | 95118 | 674223–1685556 | 33.711–84.278 | Uncalibrated | Privileged memory, devices, capability issuance, IPC and execution isolation |
 | Critical | Signing and release authority | 94 | 54066 | 393681–984201 | 19.684–49.210 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164839 | 1376021–3440052 | 68.801–172.003 | Uncalibrated | Generated code and build inputs shared by trusted software |
-| High | Cryptographic and identity primitives | 82 | 39934 | 282958–707394 | 14.148–35.370 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 181 | 113863 | 853562–2133904 | 42.678–106.695 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 118 | 48018 | 335442–838605 | 16.772–41.930 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Cryptographic and identity primitives | 82 | 39964 | 283202–708005 | 14.160–35.400 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
+| High | Network and repository inputs | 182 | 115754 | 867625–2169063 | 43.381–108.453 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Runtime and host adapters | 118 | 48453 | 338402–846005 | 16.920–42.300 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38145 | 289170–722924 | 14.458–36.146 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 161 | 99532 | 689073–1722682 | 34.454–86.134 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 69 | 14902 | 102303–255757 | 5.115–12.788 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 181 | 54848 | 447939–1119846 | 22.397–55.992 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 182 | 54962 | 448883–1122208 | 22.444–56.110 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -144,10 +144,12 @@ None.
 - <code>packages/libraries/gitd-edge/src/gitd_edge.rs</code>
 - <code>packages/libraries/gitd-edge/src/gitd_resource.rs</code>
 - <code>packages/libraries/gitd-edge/src/lib.rs</code>
+- <code>packages/libraries/http/src/address_selection.rs</code>
 - <code>packages/libraries/http/src/dns.rs</code>
 - <code>packages/libraries/http/src/dns_discovery.rs</code>
 - <code>packages/libraries/http/src/dns_tests.rs</code>
 - <code>packages/libraries/http/src/doq.rs</code>
+- <code>packages/libraries/http/src/happy_eyeballs.rs</code>
 - <code>packages/libraries/http/src/ipv6_tests.rs</code>
 - <code>packages/libraries/http/src/service_binding.rs</code>
 - <code>packages/libraries/http/src/tor_h2.rs</code>

@@ -56,12 +56,69 @@ impl TcpListener {
     pub fn accept(&self) -> Result<TcpStream, NetError> {
         self.native
             .accept()
-            .map(|native| TcpStream { native })
+            .map(|native| TcpStream { native, budget: None })
             .ok_or(NetError::AcceptFailed)
     }
 }
 
+const CANCELLATION_POLL_MILLIS: u64 = 20;
+
+/// One owner-local monotonic time budget shared by all parts of an operation.
+#[derive(Clone)]
+pub struct IoBudget {
+    started: crate::Instant,
+    duration: core::time::Duration,
+    cancelled: crate::Shared<core::sync::atomic::AtomicBool>,
+}
+
+impl IoBudget {
+    pub fn new(duration: core::time::Duration) -> Self {
+        Self {
+            started: crate::Instant::now(),
+            duration,
+            cancelled: crate::Shared::new(core::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Limit one attempt without extending the original operation or losing cancellation.
+    pub fn capped(&self, duration: core::time::Duration) -> Self {
+        Self {
+            started: self.started,
+            duration: self.duration.min(self.elapsed().saturating_add(duration)),
+            cancelled: self.cancelled.clone(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    pub const fn duration(&self) -> core::time::Duration {
+        self.duration
+    }
+
+    pub fn elapsed(&self) -> core::time::Duration {
+        self.started.elapsed()
+    }
+
+    pub fn remaining_millis(&self) -> Option<u64> {
+        if self.cancelled.load(core::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let left = self.duration.checked_sub(self.elapsed())?;
+        if left.is_zero() {
+            return None;
+        }
+        Some(left.as_nanos().div_ceil(1_000_000).min(u64::MAX as u128) as u64)
+    }
+
+    pub(super) fn poll_millis(&self) -> Option<i32> {
+        Some(self.remaining_millis()?.min(CANCELLATION_POLL_MILLIS) as i32)
+    }
+}
+
 pub struct TcpStream {
+    pub(super) budget: Option<IoBudget>,
     #[cfg(windows)]
     pub(super) native: mrml_windows::NativeTcpStream,
     #[cfg(unix)]
@@ -210,12 +267,16 @@ impl TcpStream {
         #[cfg(unix)]
         let native = mrml_linux::NativeTcpStream::connect(ip, port);
         native
-            .map(|native| Self { native })
+            .map(|native| Self { native, budget: None })
             .ok_or(NetError::ConnectFailed)
     }
 
     pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize, NetError> {
-        self.native.read(buffer).ok_or(NetError::ReadFailed)
+        match &self.budget {
+            Some(budget) => self.native.read_bounded(buffer, || budget.poll_millis()),
+            None => self.native.read(buffer),
+        }
+        .ok_or(NetError::ReadFailed)
     }
 
     pub fn read_exact(&mut self, mut buffer: &mut [u8]) -> Result<(), NetError> {
@@ -231,7 +292,11 @@ impl TcpStream {
 
     pub fn write_all(&mut self, mut buffer: &[u8]) -> Result<(), NetError> {
         while !buffer.is_empty() {
-            let written = self.native.write(buffer).ok_or(NetError::WriteFailed)?;
+            let written = match &self.budget {
+                Some(budget) => self.native.write_bounded(buffer, || budget.poll_millis()),
+                None => self.native.write(buffer),
+            }
+            .ok_or(NetError::WriteFailed)?;
             if written == 0 {
                 return Err(NetError::WriteFailed);
             }

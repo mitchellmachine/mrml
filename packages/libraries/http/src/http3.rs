@@ -832,6 +832,20 @@ impl ResponseBodySink for LimitedBody {
     }
 }
 impl Http3ClientConnection {
+    pub(crate) fn from_authenticated_quic(mut connection: QuicConnection) -> Result<Self, HttpError> {
+        send_critical_streams(&mut connection)?;
+        Ok(Self {
+            connection,
+            protocol: Http3Client::new(),
+            state: Http3ConnectionState::new(),
+            unidirectional: Vector::new(),
+        })
+    }
+
+    pub(crate) fn finish_bounded_io(&mut self) -> Result<(), HttpError> {
+        self.connection.finish_bounded_io().map_err(quic_error)
+    }
+
     pub fn connect(host: &str, port: u16) -> Result<Self, HttpError> {
         Self::connect_version(host, port, QuicVersion::V1)
     }

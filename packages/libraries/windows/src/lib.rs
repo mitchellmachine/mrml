@@ -679,6 +679,9 @@ fn fill_system_random(output: &mut [u8]) -> bool {
 #[link(name = "ws2_32")]
 unsafe extern "system" {
     fn WSAGetLastError() -> i32;
+    fn ioctlsocket(socket: usize, command: i32, value: *mut u32) -> i32;
+    fn WSAPoll(sockets: *mut ipv6::PollSocket, count: u32, millis: i32) -> i32;
+    fn getsockopt(socket: usize, level: i32, name: i32, value: *mut c_void, length: *mut i32) -> i32;
     fn WSAStartup(version: u16, data: *mut WsaData) -> i32;
     fn socket(domain: i32, kind: i32, protocol: i32) -> usize;
     fn bind(socket: usize, address: *const SockAddr, length: i32) -> i32;

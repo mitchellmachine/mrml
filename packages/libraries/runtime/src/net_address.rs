@@ -1,6 +1,6 @@
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-use super::{NetError, SocketAddress, TcpListener, TcpStream, UdpSocket};
+use super::{IoBudget, NetError, SocketAddress, TcpListener, TcpStream, UdpSocket};
 
 const MAX_RESOLVER_ENDPOINTS: usize = 32;
 
@@ -75,10 +75,29 @@ impl TcpStream {
         match address {
             SocketAddr::V4(address) => Self::connect(address.ip().octets(), address.port()),
             SocketAddr::V6(address) => Ok(Self {
+                budget: None,
                 native: native::NativeTcpStream::connect_ipv6(address)
                     .ok_or(NetError::ConnectFailed)?,
             }),
         }
+    }
+
+    /// Connect and perform I/O under one externally cancellable time budget.
+    pub fn connect_address_bounded(address: SocketAddr, budget: IoBudget) -> Result<Self, NetError> {
+        let native = native::NativeTcpStream::connect_address_bounded(address, || budget.poll_millis())
+            .ok_or(NetError::ConnectFailed)?;
+        Ok(Self { native, budget: Some(budget) })
+    }
+
+    /// Transfer an established socket out of its attempt budget.
+    pub fn finish_bounded_io(&mut self) -> Result<(), NetError> {
+        if self.budget.as_ref().is_some_and(|budget| budget.remaining_millis().is_none())
+            || !self.native.restore_blocking()
+        {
+            return Err(NetError::TimeoutFailed);
+        }
+        self.budget = None;
+        Ok(())
     }
 
     pub fn peer_ip_address(&self) -> Result<SocketAddr, NetError> {
@@ -98,6 +117,30 @@ impl UdpSocket {
                 ipv6: true,
             }),
         }
+    }
+
+    pub fn receive_address_bounded(
+        &self,
+        buffer: &mut [u8],
+        budget: &IoBudget,
+    ) -> Result<(usize, SocketAddr), NetError> {
+        if !self.native.wait_readable(|| budget.poll_millis()) {
+            return Err(NetError::TimeoutFailed);
+        }
+        self.set_read_timeout_millis(u64::try_from(budget.poll_millis().ok_or(NetError::TimeoutFailed)?)
+            .map_err(|_| NetError::TimeoutFailed)?)?;
+        self.receive_from_address(buffer)
+    }
+
+    pub fn send_address_bounded(
+        &self,
+        buffer: &[u8],
+        peer: SocketAddr,
+        budget: &IoBudget,
+    ) -> Result<usize, NetError> {
+        let millis = budget.poll_millis().ok_or(NetError::TimeoutFailed)?;
+        self.set_write_timeout_millis(millis as u64)?;
+        self.send_to_address(buffer, peer)
     }
 
     pub fn receive_from_address(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
@@ -196,6 +239,40 @@ mod tests {
         server.write_all(b"world").unwrap();
         client.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"world");
+    }
+
+    #[test]
+    fn bounded_tcp_loopback_preserves_both_families_after_promotion() {
+        use core::time::Duration;
+
+        for address in [addr("[::1]:0"), addr("127.0.0.1:0")] {
+            let listener = TcpListener::bind_address(address).unwrap();
+            let endpoint = SocketAddr::new(address.ip(), listener.local_port().unwrap());
+
+            let expired = IoBudget::new(Duration::ZERO);
+            assert!(matches!(
+                TcpStream::connect_address_bounded(endpoint, expired),
+                Err(NetError::ConnectFailed)
+            ));
+
+            let budget = IoBudget::new(Duration::from_secs(3));
+            let mut client = TcpStream::connect_address_bounded(endpoint, budget.clone()).unwrap();
+            let mut server = listener.accept().unwrap();
+            server.set_read_timeout_millis(1_000).unwrap();
+            assert_eq!(client.peer_ip_address(), Ok(endpoint));
+            client.write_all(b"one").unwrap();
+            let mut bytes = [0; 3];
+            server.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"one");
+            client.finish_bounded_io().unwrap();
+            budget.cancel();
+            client.set_read_timeout_millis(1_000).unwrap();
+            server.write_all(b"two").unwrap();
+            client.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"two");
+            drop(client);
+            assert_eq!(server.read(&mut bytes), Ok(0));
+        }
     }
 
     #[test]

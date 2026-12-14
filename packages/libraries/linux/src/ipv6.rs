@@ -87,7 +87,139 @@ fn set_v6_only(handle: c_int) -> bool {
     }
 }
 
+fn errno() -> c_int {
+    // SAFETY: libc provides the live thread-local errno slot.
+    unsafe { *__errno_location() }
+}
+
+fn wait_ready(
+    socket_handle: c_int,
+    reading: bool,
+    wait: &mut impl FnMut() -> Option<i32>,
+) -> Option<()> {
+    loop {
+        let mut socket = crate::cancellable_receive::PollFd {
+            fd: socket_handle,
+            events: if reading { 1 } else { 4 },
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd remains writable during this finite poll.
+        let result = unsafe { poll(&mut socket, 1, wait()?.max(1)) };
+        if result > 0 {
+            wait()?;
+            return (socket.revents & 0x20 == 0).then_some(());
+        }
+        if result < 0 && errno() != 4 {
+            return None;
+        }
+    }
+}
+
 impl NativeTcpStream {
+    pub fn connect_address_bounded(
+        address: SocketAddr,
+        mut wait: impl FnMut() -> Option<i32>,
+    ) -> Option<Self> {
+        let (stream, result) = match address {
+            SocketAddr::V4(address) => {
+                // SAFETY: fixed IPv4 TCP flags request a nonblocking, close-on-exec descriptor.
+                let fd = unsafe {
+                    socket(i32::from(AF_INET), SOCK_STREAM | 0o2004000, IPPROTO_TCP)
+                };
+                if fd < 0 {
+                    return None;
+                }
+                let stream = Self(fd);
+                wait()?;
+                let address = socket_address(address.ip().octets(), address.port());
+                // SAFETY: the owned descriptor and typed IPv4 address remain live.
+                let result = unsafe { connect(fd, &address, size_of::<SockAddr>() as u32) };
+                (stream, result)
+            }
+            SocketAddr::V6(address) => {
+                let address = SockAddr6::checked(address)?;
+                let stream = Self(open_v6(SOCK_STREAM | 0o4000, IPPROTO_TCP)?);
+                wait()?;
+                // SAFETY: the owned descriptor and typed IPv6 address remain live.
+                let result = unsafe {
+                    connect(stream.0, address.native(), size_of::<SockAddr6>() as u32)
+                };
+                (stream, result)
+            }
+        };
+        if result != 0 {
+            // EINPROGRESS means the nonblocking connection is still pending.
+            if errno() != 115 {
+                return None;
+            }
+            wait_ready(stream.0, false, &mut wait)?;
+            let mut error = 0i32;
+            let mut len = size_of::<i32>() as u32;
+            // SAFETY: the owned socket and writable exact-sized SO_ERROR outputs remain live.
+            if unsafe { getsockopt(stream.0, 1, 4, (&mut error as *mut i32).cast(), &mut len) } != 0
+                || len != size_of::<i32>() as u32
+                || error != 0
+            {
+                return None;
+            }
+        }
+        wait()?;
+        Some(stream)
+    }
+
+    pub fn read_bounded(
+        &mut self,
+        output: &mut [u8],
+        mut wait: impl FnMut() -> Option<i32>,
+    ) -> Option<usize> {
+        loop {
+            wait_ready(self.0, true, &mut wait)?;
+            if let Some(read) = self.read(output) {
+                return Some(read);
+            }
+            if !matches!(errno(), 4 | 11) {
+                return None;
+            }
+        }
+    }
+
+    pub fn write_bounded(
+        &mut self,
+        input: &[u8],
+        mut wait: impl FnMut() -> Option<i32>,
+    ) -> Option<usize> {
+        loop {
+            wait_ready(self.0, false, &mut wait)?;
+            // SAFETY: the owned connected socket and slice are live. MSG_NOSIGNAL keeps peer close local.
+            let written = unsafe {
+                sendto(
+                    self.0,
+                    input.as_ptr().cast(),
+                    input.len(),
+                    0x4000,
+                    ptr::null(),
+                    0,
+                )
+            };
+            if written >= 0 {
+                return Some(written as usize);
+            }
+            if !matches!(errno(), 4 | 11) {
+                return None;
+            }
+        }
+    }
+
+    pub fn restore_blocking(&self) -> bool {
+        // SAFETY: this descriptor remains owned, and F_GETFL takes no third argument.
+        let flags = unsafe { fcntl(self.0, 3) };
+        if flags < 0 {
+            return false;
+        }
+        // SAFETY: F_SETFL takes a c_int. Clear O_NONBLOCK while retaining other flags.
+        (unsafe { fcntl(self.0, 4, flags & !0o4000) }) == 0
+    }
+
     pub fn connect_ipv6(address: SocketAddrV6) -> Option<Self> {
         let address = SockAddr6::checked(address)?;
         let stream = Self(open_v6(SOCK_STREAM, IPPROTO_TCP)?);
@@ -128,6 +260,10 @@ impl NativeTcpListener {
 }
 
 impl NativeUdpSocket {
+    pub fn wait_readable(&self, mut wait: impl FnMut() -> Option<i32>) -> bool {
+        wait_ready(self.0, true, &mut wait).is_some()
+    }
+
     pub fn bind_ipv6(address: SocketAddrV6) -> Option<Self> {
         let address = SockAddr6::checked(address)?;
         let socket = Self(open_v6(SOCK_DGRAM, IPPROTO_UDP)?);

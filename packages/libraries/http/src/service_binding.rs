@@ -206,6 +206,15 @@ impl<'a> ServiceBinding<'a> {
         origin_port: u16,
         supported: HttpsAlpnSupport,
     ) -> Result<HttpsServiceProtocols, HttpsServiceProtocolError> {
+        self.https_protocols(origin_port, supported, &[ALPN, NO_DEFAULT_ALPN, PORT])
+    }
+
+    pub(crate) fn https_protocols(
+        &self,
+        origin_port: u16,
+        supported: HttpsAlpnSupport,
+        supported_keys: &[u16],
+    ) -> Result<HttpsServiceProtocols, HttpsServiceProtocolError> {
         use HttpsServiceProtocolError::*;
 
         if self.mode() == ServiceBindingMode::Alias {
@@ -214,7 +223,7 @@ impl<'a> ServiceBinding<'a> {
         if self.parameter(ECH).is_some() {
             return Err(EchUnavailable);
         }
-        if !self.supports_mandatory_keys(&[ALPN, NO_DEFAULT_ALPN, PORT]) {
+        if !self.supports_mandatory_keys(supported_keys) {
             return Err(UnsupportedMandatoryKey);
         }
 

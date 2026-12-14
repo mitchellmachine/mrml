@@ -1,5 +1,5 @@
 use core::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
-use mrml_runtime::{Instant, Receiver, Shared, SocketAddress, TcpStream, UdpSocket, Vector};
+use mrml_runtime::{Instant, IoBudget, Receiver, Shared, SocketAddress, TcpStream, UdpSocket, Vector};
 use mrml_tls::{QuicAlpn, QuicTlsClientHandshake, QuicTlsServerHandshake, TlsError, TlsServerConfig};
 
 use crate::quic::{
@@ -165,6 +165,7 @@ pub(crate) struct QuicRoutedDatagram {
 
 enum QuicDatagramTransport {
     Direct(Shared<UdpSocket>),
+    DirectBounded(Shared<UdpSocket>, IoBudget),
     Routed {
         socket: Shared<UdpSocket>,
         inbound: Receiver<QuicRoutedDatagram>,
@@ -174,7 +175,7 @@ enum QuicDatagramTransport {
 impl QuicDatagramTransport {
     fn socket(&self) -> &UdpSocket {
         match self {
-            Self::Direct(socket) | Self::Routed { socket, .. } => socket,
+            Self::Direct(socket) | Self::DirectBounded(socket, _) | Self::Routed { socket, .. } => socket,
         }
     }
 
@@ -183,7 +184,10 @@ impl QuicDatagramTransport {
     }
 
     fn send_to(&self, bytes: &[u8], peer: SocketAddr) -> Result<usize, mrml_runtime::NetError> {
-        self.socket().send_to_address(bytes, peer)
+        match self {
+            Self::DirectBounded(socket, budget) => socket.send_address_bounded(bytes, peer, budget),
+            _ => self.socket().send_to_address(bytes, peer),
+        }
     }
 
     fn receive_from(
@@ -192,6 +196,7 @@ impl QuicDatagramTransport {
     ) -> Result<(usize, SocketAddr), mrml_runtime::NetError> {
         match self {
             Self::Direct(socket) => socket.receive_from_address(buffer),
+            Self::DirectBounded(socket, budget) => socket.receive_address_bounded(buffer, budget),
             Self::Routed { inbound, .. } => {
                 let datagram = inbound
                     .recv()
@@ -221,6 +226,7 @@ pub struct QuicConnection {
     sent: Vector<PendingPacket>,
     epoch: Instant,
     read_started: Option<Instant>,
+    peer_pinned: bool,
     protocol: QuicAlpn,
     candidate_peer: Option<SocketAddr>,
     peer_ack_delay_exponent: u8,
@@ -241,6 +247,17 @@ struct PendingPacket {
 
 impl QuicConnection {
     const MAX_PENDING_FRAMES: usize = 4096;
+    pub(crate) fn finish_bounded_io(&mut self) -> Result<(), QuicError> {
+        let QuicDatagramTransport::DirectBounded(socket, budget) = &self.socket else {
+            return Err(QuicError::ProtocolViolation);
+        };
+        budget.remaining_millis().ok_or(QuicError::SocketTimeout)?;
+        socket.set_read_timeout_millis(30_000).map_err(|_| QuicError::SocketTimeout)?;
+        socket.set_write_timeout_millis(30_000).map_err(|_| QuicError::SocketTimeout)?;
+        self.socket = QuicDatagramTransport::Direct(socket.clone());
+        Ok(())
+    }
+
     pub fn state(&self) -> &QuicConnectionState {
         &self.state
     }
@@ -436,7 +453,7 @@ impl QuicConnection {
             apply_read_budget(self.socket.socket(), self.read_started)?;
             match self.socket.receive_from(&mut datagram) {
                 Ok((amount, peer)) => {
-                    if self.protocol == QuicAlpn::Dns && peer != self.peer {
+                    if self.peer_pinned && peer != self.peer {
                         continue;
                     }
                     let packet = match ShortPacket::open(
@@ -680,8 +697,30 @@ impl QuicClientConnection {
         version: QuicVersion,
         protocol: QuicAlpn,
     ) -> Result<QuicConnection, QuicError> {
-        let pin_peer = protocol == QuicAlpn::Dns;
-        let read_started = pin_peer.then(Instant::now);
+        Self::connect_endpoint_inner(host, peer, version, protocol, None)
+    }
+
+    pub(crate) fn connect_endpoint_bounded(
+        host: &str,
+        peer: SocketAddr,
+        version: QuicVersion,
+        protocol: QuicAlpn,
+        budget: IoBudget,
+    ) -> Result<QuicConnection, QuicError> {
+        budget.remaining_millis().ok_or(QuicError::SocketTimeout)?;
+        Self::connect_endpoint_inner(host, peer, version, protocol, Some(budget))
+    }
+
+    fn connect_endpoint_inner(
+        host: &str,
+        peer: SocketAddr,
+        version: QuicVersion,
+        protocol: QuicAlpn,
+        budget: Option<IoBudget>,
+    ) -> Result<QuicConnection, QuicError> {
+        let dns = protocol == QuicAlpn::Dns;
+        let peer_pinned = dns || budget.is_some();
+        let read_started = (dns && budget.is_none()).then(Instant::now);
         if peer.port() == 0 {
             return Err(QuicError::SocketBind);
         }
@@ -702,12 +741,16 @@ impl QuicClientConnection {
         socket
             .set_write_timeout_millis(30_000)
             .map_err(|_| QuicError::SocketTimeout)?;
+        let socket = match budget {
+            Some(budget) => QuicDatagramTransport::DirectBounded(socket, budget),
+            None => QuicDatagramTransport::Direct(socket),
+        };
         let original_destination_id = random_connection_id()?;
         let mut destination_id = original_destination_id.clone();
         let source_id = random_connection_id()?;
         let mut local_parameters = QuicTransportParameters::default();
-        if pin_peer {
-            local_parameters.disable_active_migration = true;
+        local_parameters.disable_active_migration |= peer_pinned;
+        if dns {
             local_parameters.initial_max_streams_bidi = 0;
             local_parameters.initial_max_streams_uni = 0;
             local_parameters.initial_max_stream_data_bidi_local = u16::MAX as u64 + 2;
@@ -734,7 +777,7 @@ impl QuicClientConnection {
             }
             .seal_padded_for(version, &client_initial)?;
             socket
-                .send_to_address(&packet, peer)
+                .send_to(&packet, peer)
                 .map_err(|_| QuicError::SocketWrite)?;
         }
         let mut server_initial_crypto = QuicStreamAssembler::new(64 * 1024);
@@ -743,9 +786,9 @@ impl QuicClientConnection {
         let mut retry_received = false;
         let handshake_secrets = loop {
             let mut datagram = [0; 65_527];
-            apply_read_budget(&socket, read_started)?;
+            apply_read_budget(socket.socket(), read_started)?;
             let (amount, from) = socket
-                .receive_from_address(&mut datagram)
+                .receive_from(&mut datagram)
                 .map_err(|_| QuicError::SocketRead)?;
             if from != peer {
                 return Err(QuicError::UnexpectedPeer);
@@ -783,7 +826,7 @@ impl QuicClientConnection {
                         &retry.token,
                     )?;
                     socket
-                        .send_to_address(&packet, peer)
+                        .send_to(&packet, peer)
                         .map_err(|_| QuicError::SocketWrite)?;
                 }
                 retry_received = true;
@@ -820,9 +863,9 @@ impl QuicClientConnection {
         let mut server_handshake_packets = PacketReceiveState::new();
         let application = 'application: loop {
             let mut datagram = [0; 65_527];
-            apply_read_budget(&socket, read_started)?;
+            apply_read_budget(socket.socket(), read_started)?;
             let (amount, from) = socket
-                .receive_from_address(&mut datagram)
+                .receive_from(&mut datagram)
                 .map_err(|_| QuicError::SocketRead)?;
             if from != peer {
                 return Err(QuicError::UnexpectedPeer);
@@ -870,7 +913,7 @@ impl QuicClientConnection {
         }
         .seal_for(version, &write_handshake)?;
         socket
-            .send_to_address(&finished, peer)
+            .send_to(&finished, peer)
             .map_err(|_| QuicError::SocketWrite)?;
         // Confirm with an authenticated 1-RTT HANDSHAKE_DONE, not a
         // particular datagram ordering or a separate Handshake ACK.
@@ -878,7 +921,7 @@ impl QuicClientConnection {
             .with_local_stream_limits(&local_parameters);
         let recovery = QuicRecovery::new(peer_parameters.max_udp_payload_size)?;
         let mut connection = QuicConnection {
-            socket: QuicDatagramTransport::Direct(socket),
+            socket,
             peer,
             local_id: source_id,
             peer_id,
@@ -892,6 +935,7 @@ impl QuicClientConnection {
             sent: Vector::new(),
             epoch: Instant::now(),
             read_started,
+            peer_pinned,
             protocol,
             candidate_peer: None,
             peer_ack_delay_exponent: peer_parameters.ack_delay_exponent as u8,
@@ -1236,6 +1280,7 @@ impl QuicServerListener {
             sent: Vector::new(),
             epoch: Instant::now(),
             read_started: None,
+            peer_pinned: protocol == QuicAlpn::Dns,
             protocol,
             candidate_peer: None,
             peer_ack_delay_exponent: peer_parameters.ack_delay_exponent as u8,

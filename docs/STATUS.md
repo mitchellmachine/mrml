@@ -25,12 +25,12 @@
 
 | Measure | Current value |
 | --- | ---: |
-| Rust source files | 1277 |
-| Rust source lines | 889542 |
-| Static `#[test]` annotations | 6480 |
+| Rust source files | 1279 |
+| Rust source lines | 892012 |
+| Static `#[test]` annotations | 6496 |
 | Largest Rust source | `packages/compiler/core/src/codegen/tests.rs` (999752 bytes) |
 | Files containing admitted unsafe boundaries | 223 |
-| Unsafe blocks | 2902 |
+| Unsafe blocks | 2918 |
 | Unsafe functions | 475 |
 | Unsafe implementations | 291 |
 | Unsafe extern blocks | 400 |

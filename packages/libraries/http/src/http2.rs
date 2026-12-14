@@ -1007,6 +1007,16 @@ impl Http2ClientConnection {
         Self::establish_direct(stream)
     }
 
+    pub(crate) fn from_bounded_tls(stream: TlsClientStream) -> Result<Self, HttpError> {
+        Self::establish(stream, None)
+    }
+
+    pub(crate) fn finish_bounded_io(&mut self) -> Result<(), HttpError> {
+        self.stream.finish_bounded_io().map_err(map_tls_read_error)?;
+        self.stream.set_application_io_timeout_millis(ESTABLISHED_HTTP2_IO_TIMEOUT_MILLIS)
+            .map_err(map_tls_read_error)
+    }
+
     fn establish_direct(stream: TlsClientStream) -> Result<Self, HttpError> {
         let connection = Self::establish(stream, None)?;
         connection

@@ -111,7 +111,150 @@ fn set_v6_only(handle: usize) -> bool {
     }
 }
 
+#[repr(C)]
+pub(super) struct PollSocket {
+    socket: usize,
+    events: i16,
+    revents: i16,
+}
+
+fn wsa_error() -> i32 {
+    // SAFETY: this call reads only the invoking thread's error state.
+    unsafe { WSAGetLastError() }
+}
+
+fn wait_ready(
+    socket_handle: usize,
+    reading: bool,
+    wait: &mut impl FnMut() -> Option<i32>,
+) -> Option<()> {
+    loop {
+        let mut socket = PollSocket {
+            socket: socket_handle,
+            events: if reading { 0x100 } else { 0x10 },
+            revents: 0,
+        };
+        // SAFETY: one initialized WSAPOLLFD stays writable for this finite poll.
+        let result = unsafe { WSAPoll(&mut socket, 1, wait()?.max(1)) };
+        if result > 0 {
+            wait()?;
+            return (socket.revents & 0x04 == 0).then_some(());
+        }
+        if result < 0 {
+            return None;
+        }
+    }
+}
+
 impl NativeTcpStream {
+    pub fn connect_address_bounded(
+        address: SocketAddr,
+        mut wait: impl FnMut() -> Option<i32>,
+    ) -> Option<Self> {
+        if !initialize_winsock() {
+            return None;
+        }
+        let family = if address.is_ipv4() { AF_INET } else { AF_INET6 };
+        // SAFETY: Winsock is initialized and the fixed TCP parameters create a noninheritable socket.
+        let fd = unsafe {
+            WSASocketW(
+                i32::from(family),
+                SOCK_STREAM,
+                IPPROTO_TCP,
+                ptr::null_mut(),
+                0,
+                0x80,
+            )
+        };
+        if fd == usize::MAX {
+            return None;
+        }
+        let stream = Self(fd);
+        if !stream.nonblocking(true) {
+            return None;
+        }
+        wait()?;
+        let result = match address {
+            SocketAddr::V4(address) => {
+                let address = socket_address(address.ip().octets(), address.port());
+                // SAFETY: the owned socket and typed IPv4 address remain live.
+                unsafe { connect(fd, &address, size_of::<SockAddr>() as i32) }
+            }
+            SocketAddr::V6(address) => {
+                let address = SockAddr6::checked(address)?;
+                // SAFETY: the owned socket and typed IPv6 address remain live.
+                unsafe { connect(fd, address.native(), size_of::<SockAddr6>() as i32) }
+            }
+        };
+        if result != 0 {
+            // The initial nonblocking call reports WSAEWOULDBLOCK.
+            if wsa_error() != 10035 {
+                return None;
+            }
+            wait_ready(stream.0, false, &mut wait)?;
+            let mut error = 0i32;
+            let mut len = size_of::<i32>() as i32;
+            // SAFETY: the owned socket and writable exact-sized SO_ERROR outputs remain live.
+            if unsafe {
+                getsockopt(
+                    fd,
+                    0xffff,
+                    0x1007,
+                    (&mut error as *mut i32).cast(),
+                    &mut len,
+                )
+            } != 0
+                || len != size_of::<i32>() as i32
+                || error != 0
+            {
+                return None;
+            }
+        }
+        wait()?;
+        Some(stream)
+    }
+
+    fn nonblocking(&self, enabled: bool) -> bool {
+        let mut value = u32::from(enabled);
+        // SAFETY: FIONBIO takes a writable 32-bit mode and the socket remains owned.
+        (unsafe { ioctlsocket(self.0, 0x8004_667e_u32 as i32, &mut value) }) == 0
+    }
+
+    pub fn read_bounded(
+        &mut self,
+        output: &mut [u8],
+        mut wait: impl FnMut() -> Option<i32>,
+    ) -> Option<usize> {
+        loop {
+            wait_ready(self.0, true, &mut wait)?;
+            match self.read_classified(output) {
+                Ok(read) => return Some(read),
+                Err(TcpReceiveError::WouldBlock) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    pub fn write_bounded(
+        &mut self,
+        input: &[u8],
+        mut wait: impl FnMut() -> Option<i32>,
+    ) -> Option<usize> {
+        loop {
+            wait_ready(self.0, false, &mut wait)?;
+            if let Some(written) = self.write(input) {
+                return Some(written);
+            }
+            if wsa_error() != 10035 {
+                return None;
+            }
+        }
+    }
+
+    pub fn restore_blocking(&self) -> bool {
+        self.nonblocking(false)
+    }
+
     pub fn connect_ipv6(address: SocketAddrV6) -> Option<Self> {
         let address = SockAddr6::checked(address)?;
         let stream = Self(open_v6(SOCK_STREAM, IPPROTO_TCP)?);
@@ -152,6 +295,10 @@ impl NativeTcpListener {
 }
 
 impl NativeUdpSocket {
+    pub fn wait_readable(&self, mut wait: impl FnMut() -> Option<i32>) -> bool {
+        wait_ready(self.0, true, &mut wait).is_some()
+    }
+
     pub fn bind_ipv6(address: SocketAddrV6) -> Option<Self> {
         let address = SockAddr6::checked(address)?;
         let socket = Self(open_v6(SOCK_DGRAM, IPPROTO_UDP)?);

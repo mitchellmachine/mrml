@@ -1,0 +1,1343 @@
+//! Direct HTTPS connection selection from IETF Happy Eyeballs v3 draft-06.
+//! See sections 4–7 and 9. A DNS result is only a candidate for the caller's route.
+
+use crate::address_selection::DestinationPreference;
+pub use crate::address_selection::SelectedSource;
+use crate::dns::{
+    DiscoveryAnswer, DnsDiscoveryPoll, DnsError, DnsName, DnsObservation, DnsQuestion, DnsRecord,
+    DnsReply, EncryptedResolver, RecordType, answer_https_target, start_bounded_discovery,
+};
+use crate::service_binding::{
+    ALPN, ECH, HttpsAlpnSupport, IPV4_HINT, IPV6_HINT, NO_DEFAULT_ALPN, PORT, ServiceBinding,
+};
+use crate::{
+    Client, Http2ClientConnection, Http2Response, Http3ClientConnection, Http3Response, HttpError,
+    QuicClientConnection, QuicVersion, Response, Url, valid_header, valid_value,
+};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::time::Duration;
+use mrml_runtime::{
+    IoBudget, JoinHandle, Shared, Text, Vector, blocking_channel, sleep_millis, spawn_joinable,
+};
+use mrml_tls::{QuicAlpn, TlsClientStream};
+
+const RESOLUTION_DELAY: Duration = Duration::from_millis(25);
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(10);
+const TLS_PROGRESS_DELAY: Duration = Duration::from_millis(250);
+const MAX_ATTEMPTS: usize = 32;
+const MAX_ACTIVE: usize = 4;
+const MAX_SERVICES: usize = 8;
+const MAX_TARGETS: usize = MAX_SERVICES + 2;
+const MAX_ADDRESSES: usize = 32;
+const MAX_BUDGET: Duration = Duration::from_secs(30);
+const MAX_CALLER_HEADER_FIELDS: usize = 252;
+// Use one conservative size bound that fits the HTTP/2 encoder's single
+// HEADERS frame as well as the HTTP/1.1 and HTTP/3 serializers.
+const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
+
+/// An already authorized direct network selection. These callbacks do not
+/// create endpoint rights. Bind the answer to one network configuration.
+pub trait DirectRoutePolicy {
+    fn network_is_current(&mut self) -> bool;
+    fn permits_endpoint(
+        &mut self,
+        origin: &Url,
+        endpoint: SocketAddr,
+        transport: DirectTransport,
+    ) -> bool;
+
+    /// Which family discovery should wait for during the resolution delay.
+    fn prefer_ipv6(&self) -> bool;
+
+    /// Copy an already selected source from this network's route snapshot.
+    /// The endpoint is the unsynthesized destination used for ordering.
+    /// Return None if the source is unknown or the snapshot has no such input.
+    fn selected_source(
+        &self,
+        _endpoint: SocketAddr,
+        _transport: DirectTransport,
+    ) -> Option<SelectedSource> {
+        None
+    }
+
+    fn ipv4_route_available(&self, address: Ipv4Addr) -> bool;
+
+    /// The selected network's already discovered RFC 6052 prefix.
+    fn nat64_prefix(&self) -> Option<Nat64Prefix>;
+
+    /// Opt in to RFC 7050 on an IPv6-only network without a known prefix.
+    fn discover_nat64(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HappyEyeballsError {
+    Http(HttpError),
+    Deadline,
+    NetworkChanged,
+    Discovery,
+    UnsupportedService,
+    ServiceUnavailable,
+    NoUsableIpv4Route,
+    NoConnection,
+    Worker,
+    Limit,
+}
+
+impl From<HttpError> for HappyEyeballsError {
+    fn from(error: HttpError) -> Self {
+        Self::Http(error)
+    }
+}
+
+impl core::fmt::Display for HappyEyeballsError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Http(error) => error.fmt(formatter),
+            Self::Deadline => {
+                formatter.write_str("direct HTTPS connection budget expired or invalid")
+            }
+            Self::NetworkChanged => formatter.write_str("selected network has changed"),
+            Self::Discovery => formatter.write_str("protected DNS discovery failed"),
+            Self::UnsupportedService => {
+                formatter.write_str("HTTPS service requires an unavailable protocol or parameter")
+            }
+            Self::ServiceUnavailable => formatter.write_str("HTTPS service is unavailable"),
+            Self::NoUsableIpv4Route => {
+                formatter.write_str("IPv4 destination has no admitted route or NAT64 prefix")
+            }
+            Self::NoConnection => formatter.write_str("no admitted HTTPS endpoint authenticated"),
+            Self::Worker => formatter.write_str("connection worker could not start or retire"),
+            Self::Limit => formatter.write_str("HTTPS discovery or connection limit exceeded"),
+        }
+    }
+}
+
+impl core::error::Error for HappyEyeballsError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectTransport {
+    Tcp,
+    Quic,
+}
+
+/// An RFC 6052 prefix supplied by the current route owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Nat64Prefix {
+    network: [u8; 16],
+    length: u8,
+}
+
+const WELL_KNOWN_PREFIX: Nat64Prefix = Nat64Prefix {
+    network: [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    length: 96,
+};
+
+impl Nat64Prefix {
+    pub fn new(network: Ipv6Addr, length: u8) -> Option<Self> {
+        let bytes = network.octets();
+        (matches!(length, 32 | 40 | 48 | 56 | 64 | 96)
+            && bytes[usize::from(length / 8)..]
+                .iter()
+                .all(|byte| *byte == 0)
+            && bytes[8] == 0
+            && !network.is_multicast()
+            && network.to_ipv4_mapped().is_none())
+        .then_some(Self {
+            network: bytes,
+            length,
+        })
+    }
+
+    pub fn synthesize(&self, ip: Ipv4Addr) -> Ipv6Addr {
+        let mut bytes = self.network;
+        for (index, part) in ip.octets().into_iter().enumerate() {
+            bytes[self.index(index)] = part;
+        }
+        Ipv6Addr::from(bytes)
+    }
+
+    pub fn extract(&self, ip: Ipv6Addr) -> Option<Ipv4Addr> {
+        let bytes = ip.octets();
+        let ipv4 = Ipv4Addr::from(core::array::from_fn::<_, 4, _>(|index| {
+            bytes[self.index(index)]
+        }));
+        // This also checks the reserved octet and suffix.
+        (self.synthesize(ipv4) == ip).then_some(ipv4)
+    }
+
+    fn from_resolver_answers(answers: impl Iterator<Item = Ipv6Addr> + Clone) -> Option<Self> {
+        let first = Ipv4Addr::new(192, 0, 0, 170);
+        let second = Ipv4Addr::new(192, 0, 0, 171);
+        for address in answers.clone() {
+            for length in [96, 64, 56, 48, 40, 32] {
+                let mut network = address.octets();
+                network[usize::from(length / 8)..].fill(0);
+                let Some(prefix) = Self::new(network.into(), length) else {
+                    continue;
+                };
+                if prefix.extract(address) == Some(first)
+                    && answers
+                        .clone()
+                        .any(|other| prefix.extract(other) == Some(second))
+                {
+                    return Some(prefix);
+                }
+            }
+        }
+        None
+    }
+
+    fn index(&self, ipv4_octet: usize) -> usize {
+        let start = usize::from(self.length / 8);
+        let offset = start + ipv4_octet;
+        offset + usize::from(start <= 8 && offset >= 8)
+    }
+}
+
+/// Winning HTTP response. HTTP/1.1 streams its body. HTTP/2 and HTTP/3 use
+/// their already bounded buffered response paths.
+pub enum DirectResponse {
+    Http1(Response),
+    Http2(Http2Response),
+    Http3(Http3Response),
+}
+
+enum Connection {
+    Http1(TlsClientStream),
+    Http2(Http2ClientConnection),
+    Http3(Http3ClientConnection),
+}
+
+impl Connection {
+    fn establish(
+        origin: &str,
+        candidate: Candidate,
+        budget: IoBudget,
+        tcp_connected: impl FnOnce(),
+    ) -> Result<Self, HttpError> {
+        match candidate.transport {
+            DirectTransport::Tcp => {
+                let tls = TlsClientStream::connect_endpoint_bounded_with_progress(
+                    origin,
+                    candidate.endpoint,
+                    &["h2", "http/1.1"],
+                    budget,
+                    tcp_connected,
+                )
+                .map_err(|_| HttpError::Tls)?;
+                match tls.negotiated_protocol() {
+                    Some("h2") => Http2ClientConnection::from_bounded_tls(tls).map(Self::Http2),
+                    Some("http/1.1") => Ok(Self::Http1(tls)),
+                    None if !candidate.require_alpn => Ok(Self::Http1(tls)),
+                    _ => Err(HttpError::TlsHandshake),
+                }
+            }
+            DirectTransport::Quic => {
+                let quic = QuicClientConnection::connect_endpoint_bounded(
+                    origin,
+                    candidate.endpoint,
+                    QuicVersion::V1,
+                    QuicAlpn::Http3,
+                    budget,
+                )
+                .map_err(|_| HttpError::Tls)?;
+                Http3ClientConnection::from_authenticated_quic(quic).map(Self::Http3)
+            }
+        }
+    }
+
+    fn finish_bounded_io(&mut self) -> Result<(), HttpError> {
+        match self {
+            Self::Http1(tls) => tls.finish_bounded_io().map_err(|_| HttpError::TlsTransport),
+            Self::Http2(h2) => h2.finish_bounded_io(),
+            Self::Http3(h3) => h3.finish_bounded_io(),
+        }
+    }
+}
+
+impl Client {
+    /// Explicit direct HTTPS GET using one configured encrypted resolver and route.
+    /// The budget covers discovery and establishment. Application I/O uses
+    /// the selected HTTP transport's existing timeout and body behavior.
+    /// No redirects, cleartext, alternate resolver, or scoped-route fallback.
+    /// Caller header names must be lowercase. This method owns the authority,
+    /// connection controls, and framing of its bodyless GET.
+    pub fn get_happy_eyeballs(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        resolver: Shared<EncryptedResolver>,
+        route: &mut impl DirectRoutePolicy,
+        timeout: Duration,
+    ) -> Result<DirectResponse, HappyEyeballsError> {
+        let origin = Url::parse(url)?;
+        validate_request_head(&origin, &self.user_agent, headers)?;
+        if timeout.is_zero() || timeout > MAX_BUDGET {
+            return Err(HappyEyeballsError::Deadline);
+        }
+        let budget = IoBudget::new(timeout);
+        let (winner, connection) = connect(&origin, resolver, route, budget.clone())?;
+        if !route.network_is_current()
+            || !route.permits_endpoint(&origin, winner.endpoint, winner.transport)
+            || !route.network_is_current()
+        {
+            return Err(HappyEyeballsError::NetworkChanged);
+        }
+        // Cleanup cancels the workers' shared signal. Elapsed time still
+        // measures the original deadline, including the final route check.
+        if budget.elapsed() >= budget.duration() {
+            return Err(HappyEyeballsError::Deadline);
+        }
+        match connection {
+            Connection::Http1(tls) => self
+                .request_on_stream(&origin, tls, "GET", headers, true, &[])
+                .map(DirectResponse::Http1),
+            Connection::Http2(mut h2) => h2
+                .request("GET", &origin.authority(), &origin.target, headers)
+                .map(DirectResponse::Http2),
+            Connection::Http3(mut h3) => h3
+                .request("GET", &origin.authority(), &origin.target, headers)
+                .map(DirectResponse::Http3),
+        }
+        .map_err(Into::into)
+    }
+}
+
+fn validate_request_head(
+    origin: &Url,
+    user_agent: &str,
+    headers: &[(&str, &str)],
+) -> Result<(), HttpError> {
+    if headers.len() > MAX_CALLER_HEADER_FIELDS
+        || !valid_value(user_agent)
+        || user_agent.len() > 1024
+    {
+        return Err(HttpError::InvalidUrl);
+    }
+    // This allowance covers all generated parts of any one request head,
+    // including the field names, framing, and the default Accept field.
+    let mut bytes = 256 + origin.authority().len() + origin.target.len() + user_agent.len();
+    for &(name, value) in headers {
+        if !valid_header(name)
+            || name.bytes().any(|byte| byte.is_ascii_uppercase())
+            || !valid_value(value)
+            || matches!(
+                name,
+                "host"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "proxy-connection"
+                    | "keep-alive"
+                    | "upgrade"
+                    | "http2-settings"
+                    | "te"
+                    | "trailer"
+                    | "expect"
+                    | "proxy-authorization"
+            )
+        {
+            return Err(HttpError::InvalidUrl);
+        }
+        // 32 bytes per field upper-bounds overhead in all three encoders.
+        bytes = bytes
+            .checked_add(32)
+            .and_then(|size| size.checked_add(name.len()))
+            .and_then(|size| size.checked_add(value.len()))
+            .ok_or(HttpError::InvalidUrl)?;
+    }
+    if bytes > MAX_REQUEST_HEAD_BYTES {
+        return Err(HttpError::InvalidUrl);
+    }
+    Ok(())
+}
+
+type AddressLists = [Vector<IpAddr>; 2];
+
+fn empty_addresses() -> AddressLists {
+    [Vector::new(), Vector::new()]
+}
+
+struct AddressAnswer {
+    addresses: Vector<IpAddr>,
+    expires: Option<Duration>,
+}
+
+/// DNS TTL zero permits use within the current transaction and no reuse.
+fn single_operation_expiry(now: Duration, ttl: Option<u32>) -> Option<Duration> {
+    ttl.filter(|ttl| *ttl > 0)
+        .map(|ttl| now.saturating_add(Duration::from_secs(u64::from(ttl))))
+}
+
+struct Target {
+    name: DnsName,
+    answers: [Option<AddressAnswer>; 2],
+    answered: [bool; 2],
+}
+
+struct Service {
+    target: usize,
+    priority: u32,
+    port: u16,
+    require_alpn: bool,
+    hints: AddressLists,
+    tcp: bool,
+    quic: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Candidate {
+    service: usize,
+    endpoint: SocketAddr,
+    transport: DirectTransport,
+    require_alpn: bool,
+}
+
+struct Plan {
+    targets: Vector<Target>,
+    services: Vector<Service>,
+    first_address: Option<Duration>,
+    https: bool,
+    https_expires: Option<Duration>,
+    primary_family: usize,
+    nat64: Option<Nat64Prefix>,
+    started: Vector<Candidate>,
+    last_started_family: [Option<usize>; MAX_SERVICES + 2],
+}
+
+fn without_https(priority: u32, port: u16, target: usize) -> Service {
+    Service {
+        target,
+        priority,
+        port,
+        require_alpn: false,
+        hints: empty_addresses(),
+        tcp: true,
+        quic: false,
+    }
+}
+
+impl Plan {
+    fn new(
+        origin: DnsName,
+        prefer_ipv6: bool,
+        nat64: Option<Nat64Prefix>,
+    ) -> Result<Self, HappyEyeballsError> {
+        let mut plan = Self {
+            targets: Vector::new(),
+            services: Vector::new(),
+            first_address: None,
+            https: false,
+            https_expires: None,
+            primary_family: usize::from(!prefer_ipv6),
+            nat64,
+            started: Vector::new(),
+            last_started_family: [None; MAX_SERVICES + 2],
+        };
+        plan.target(origin)?;
+        Ok(plan)
+    }
+
+    fn target(&mut self, name: DnsName) -> Result<usize, HappyEyeballsError> {
+        if let Some(index) = self.targets.iter().position(|target| target.name == name) {
+            return Ok(index);
+        }
+        if self.targets.len() >= MAX_TARGETS {
+            return Err(HappyEyeballsError::Limit);
+        }
+        let index = self.targets.len();
+        self.targets
+            .try_push(Target {
+                name,
+                answers: [None, None],
+                answered: [false, false],
+            })
+            .map_err(|_| HappyEyeballsError::Limit)?;
+        Ok(index)
+    }
+
+    fn addresses(
+        &mut self,
+        target: usize,
+        kind: RecordType,
+        result: Result<DnsReply, DnsError>,
+        now: Duration,
+    ) -> Result<(), HappyEyeballsError> {
+        let family = usize::from(kind == RecordType::A);
+        self.targets[target].answered[family] = true;
+        let Ok(reply) = result else { return Ok(()) };
+        let mut addresses = Vector::new();
+        let expires = single_operation_expiry(now, reply.minimum_ttl());
+        for record in reply.records() {
+            match record {
+                DnsRecord::A(ip) => push_address(&mut addresses, ip.into())?,
+                DnsRecord::Aaaa(ip) => push_address(&mut addresses, self.normalize(ip))?,
+                DnsRecord::Https(_) => return Err(HappyEyeballsError::Discovery),
+            }
+        }
+        if !addresses.is_empty() {
+            self.first_address.get_or_insert(now);
+        }
+        self.targets[target].answers[family] = Some(AddressAnswer { addresses, expires });
+        Ok(())
+    }
+
+    fn set_nat64(&mut self, prefix: Option<Nat64Prefix>) {
+        let Some(prefix) = prefix else { return };
+        self.nat64 = Some(prefix);
+        let normalize = |addresses: &mut Vector<IpAddr>| {
+            for address in addresses.iter_mut() {
+                if let IpAddr::V6(ip) = address
+                    && let Some(extracted) = prefix.extract(*ip)
+                {
+                    *address = IpAddr::V4(extracted);
+                }
+            }
+        };
+        for target in &mut self.targets {
+            for answer in target.answers.iter_mut().flatten() {
+                normalize(&mut answer.addresses);
+            }
+        }
+        for service in &mut self.services {
+            for addresses in &mut service.hints {
+                normalize(addresses);
+            }
+        }
+    }
+
+    fn normalize(&self, address: Ipv6Addr) -> IpAddr {
+        self.nat64
+            .and_then(|prefix| prefix.extract(address))
+            .map_or(IpAddr::V6(address), IpAddr::V4)
+    }
+
+    fn https_answer(
+        &mut self,
+        origin: &Url,
+        lookup: &DnsQuestion,
+        final_question: &DnsQuestion,
+        reply: &DnsReply,
+        now: Duration,
+    ) -> Result<(), HappyEyeballsError> {
+        let mut service_records = false;
+        for record in reply.records() {
+            let DnsRecord::Https(binding) = record else {
+                return Err(HappyEyeballsError::Discovery);
+            };
+            service_records = true;
+            if binding.parameter(ECH).is_some() {
+                return Err(HappyEyeballsError::UnsupportedService);
+            }
+            let Ok(protocols) = binding.https_protocols(
+                origin.port,
+                HttpsAlpnSupport {
+                    http1: true,
+                    http2: true,
+                    http3: true,
+                },
+                &[ALPN, NO_DEFAULT_ALPN, PORT, IPV4_HINT, IPV6_HINT],
+            ) else {
+                continue;
+            };
+            if self.services.len() >= MAX_SERVICES {
+                return Err(HappyEyeballsError::Limit);
+            }
+            let name = if binding.target_is_root() {
+                reply.canonical_name().clone()
+            } else {
+                answer_https_target(binding).map_err(|_| HappyEyeballsError::Discovery)?
+            };
+            let target = self.target(name)?;
+            let hints = self.address_hints(binding)?;
+            if hints.iter().any(|family| !family.is_empty()) {
+                self.first_address.get_or_insert(now);
+            }
+            self.services
+                .try_push(Service {
+                    target,
+                    priority: u32::from(binding.priority()),
+                    port: protocols.port(),
+                    require_alpn: binding.parameter(NO_DEFAULT_ALPN).is_some(),
+                    hints,
+                    tcp: protocols.tcp_alpn().next().is_some(),
+                    quic: protocols.quic_alpn().next().is_some(),
+                })
+                .map_err(|_| HappyEyeballsError::Limit)?;
+        }
+        if self.services.is_empty() {
+            if service_records {
+                return Err(HappyEyeballsError::UnsupportedService);
+            }
+            if reply.is_nxdomain() && origin.port == 443 && final_question.name() == lookup.name() {
+                return Err(HappyEyeballsError::ServiceUnavailable);
+            }
+        }
+        if final_question.name() != lookup.name() {
+            let target = self.target(reply.canonical_name().clone())?;
+            self.services
+                .try_push(without_https(u32::MAX - 1, origin.port, target))
+                .map_err(|_| HappyEyeballsError::Limit)?;
+        }
+        self.services
+            .try_push(without_https(u32::MAX, origin.port, 0))
+            .map_err(|_| HappyEyeballsError::Limit)?;
+        self.https = true;
+        self.https_expires = single_operation_expiry(now, reply.minimum_ttl());
+        Ok(())
+    }
+
+    fn next(
+        &self,
+        now: Duration,
+        selected_source: impl Fn(Candidate) -> Option<SelectedSource>,
+    ) -> Option<Candidate> {
+        if !self.https || self.https_expires.is_some_and(|expiry| now >= expiry) {
+            return None;
+        }
+        let delay_elapsed = self
+            .first_address
+            .is_some_and(|first| now.saturating_sub(first) >= RESOLUTION_DELAY);
+        self.services
+            .iter()
+            .enumerate()
+            .filter_map(|(index, service)| {
+                let target = &self.targets[service.target];
+                let addresses = |family: usize| match &target.answers[family] {
+                    Some(answer) if answer.expires.is_some_and(|expiry| now >= expiry) => &[][..],
+                    Some(answer) => &answer.addresses[..],
+                    None => &service.hints[family][..],
+                };
+                if !target.answered[self.primary_family]
+                    && addresses(self.primary_family).is_empty()
+                    && !delay_elapsed
+                {
+                    return None;
+                }
+
+                let mut best_default = [None; 2];
+                let mut best_with_source = [None; 2];
+                // Drop source-dependent comparison for the whole group while any
+                // eligible candidate lacks that information. This keeps the order
+                // transitive and avoids promoting a partially observed path.
+                let mut sources_complete = true;
+                for ip in addresses(0).iter().chain(addresses(1).iter()).copied() {
+                    let endpoint = SocketAddr::new(ip, service.port);
+                    let family = usize::from(ip.is_ipv4());
+                    for transport in [
+                        service.quic.then_some(DirectTransport::Quic),
+                        service.tcp.then_some(DirectTransport::Tcp),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if self.started.iter().any(|attempt| {
+                            attempt.endpoint == endpoint && attempt.transport == transport
+                        }) {
+                            continue;
+                        }
+                        let candidate = Candidate {
+                            service: index,
+                            endpoint,
+                            transport,
+                            require_alpn: service.require_alpn,
+                        };
+                        let source =
+                            selected_source(candidate).and_then(|source| source.for_family(ip));
+                        sources_complete &= source.is_some();
+                        prefer(
+                            &mut best_default[family],
+                            candidate,
+                            DestinationPreference::of(ip, None),
+                        );
+                        prefer(
+                            &mut best_with_source[family],
+                            candidate,
+                            DestinationPreference::of(ip, source),
+                        );
+                    }
+                }
+                let best = if sources_complete {
+                    best_with_source
+                } else {
+                    best_default
+                };
+                let first = self.last_started_family[index].map_or_else(
+                    || match best {
+                        [Some((_, ipv6)), Some((_, ipv4))]
+                            if ipv4.for_family_comparison() > ipv6.for_family_comparison() =>
+                        {
+                            1
+                        }
+                        _ => 0,
+                    },
+                    |last| 1 - last,
+                );
+                best[first]
+                    .or(best[1 - first])
+                    .map(|(candidate, _)| (service.priority, candidate))
+            })
+            .min_by_key(|(priority, _)| *priority)
+            .map(|(_, candidate)| candidate)
+    }
+}
+
+fn prefer(
+    current: &mut Option<(Candidate, DestinationPreference)>,
+    candidate: Candidate,
+    preference: DestinationPreference,
+) {
+    if current.is_none_or(|(_, previous)| preference > previous) {
+        *current = Some((candidate, preference));
+    }
+}
+
+fn dial_endpoint(
+    endpoint: SocketAddr,
+    ipv4_route: bool,
+    prefix: Option<Nat64Prefix>,
+) -> Option<SocketAddr> {
+    match endpoint.ip() {
+        IpAddr::V4(ip) if !ipv4_route => prefix
+            .filter(|prefix| {
+                ip.octets()[0] != 0
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && (*prefix != WELL_KNOWN_PREFIX || well_known_prefix_destination(ip))
+            })
+            .map(|prefix| SocketAddr::new(prefix.synthesize(ip).into(), endpoint.port())),
+        IpAddr::V6(ip)
+            if WELL_KNOWN_PREFIX
+                .extract(ip)
+                .is_some_and(|ipv4| !well_known_prefix_destination(ipv4)) =>
+        {
+            None
+        }
+        _ => Some(endpoint),
+    }
+}
+
+fn well_known_prefix_destination(ip: Ipv4Addr) -> bool {
+    // RFC 6052 section 3.1. Use the globally reachable IPv4 unicast
+    // classification from the IANA special-purpose registry (2026-12-08).
+    match ip.octets() {
+        [192, 0, 0, 9 | 10] => true,
+        [0 | 10 | 127 | 224..=255, ..]
+        | [100, 64..=127, ..]
+        | [169, 254, ..]
+        | [172, 16..=31, ..]
+        | [192, 0, 0 | 2, _]
+        | [192, 88, 99, _]
+        | [192, 168, ..]
+        | [198, 18 | 19, ..]
+        | [198, 51, 100, _]
+        | [203, 0, 113, _] => false,
+        _ => true,
+    }
+}
+
+fn push_address(addresses: &mut Vector<IpAddr>, address: IpAddr) -> Result<(), HappyEyeballsError> {
+    if address.is_unspecified()
+        || address.is_multicast()
+        || matches!(address, IpAddr::V4(ip) if ip.is_broadcast())
+        || matches!(address, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
+        || addresses.contains(&address)
+    {
+        return Ok(());
+    }
+    if addresses.len() >= MAX_ADDRESSES {
+        return Err(HappyEyeballsError::Limit);
+    }
+    addresses
+        .try_push(address)
+        .map_err(|_| HappyEyeballsError::Limit)
+}
+
+impl Plan {
+    fn address_hints(
+        &self,
+        binding: ServiceBinding<'_>,
+    ) -> Result<AddressLists, HappyEyeballsError> {
+        let mut hints = empty_addresses();
+        for bytes in binding
+            .parameter(IPV6_HINT)
+            .unwrap_or_default()
+            .chunks_exact(16)
+        {
+            let octets: [u8; 16] = bytes
+                .try_into()
+                .map_err(|_| HappyEyeballsError::Discovery)?;
+            push_address(&mut hints[0], self.normalize(Ipv6Addr::from(octets)))?;
+        }
+        for bytes in binding
+            .parameter(IPV4_HINT)
+            .unwrap_or_default()
+            .chunks_exact(4)
+        {
+            let octets: [u8; 4] = bytes
+                .try_into()
+                .map_err(|_| HappyEyeballsError::Discovery)?;
+            push_address(&mut hints[1], Ipv4Addr::from(octets).into())?;
+        }
+        Ok(hints)
+    }
+}
+
+#[derive(Default)]
+struct Pacing {
+    newest: Option<(usize, Duration)>,
+    immediate: bool,
+    tls_until: Duration,
+}
+
+impl Pacing {
+    fn allows_start(&self, now: Duration) -> bool {
+        self.immediate
+            || self.newest.is_none_or(|(_, time)| {
+                now >= time
+                    .saturating_add(ATTEMPT_DELAY.max(MIN_ATTEMPT_DELAY))
+                    .max(self.tls_until)
+            })
+    }
+
+    fn started(&mut self, serial: usize, now: Duration) {
+        self.newest = Some((serial, now));
+        self.immediate = false;
+        self.tls_until = Duration::ZERO;
+    }
+
+    fn tcp_connected(&mut self, serial: usize, now: Duration) {
+        if self.newest.is_some_and(|(latest, _)| latest == serial) {
+            self.tls_until = now.saturating_add(TLS_PROGRESS_DELAY);
+        }
+    }
+
+    fn failed(&mut self, serial: usize) {
+        if self.newest.is_some_and(|(latest, _)| latest == serial) {
+            self.immediate = true;
+        }
+    }
+}
+
+enum AttemptEvent {
+    TcpConnected(usize, Duration),
+    Finished(usize, Candidate, Result<Connection, HttpError>),
+}
+
+struct Workers {
+    budget: IoBudget,
+    jobs: [Option<(usize, JoinHandle)>; MAX_ACTIVE],
+    address_jobs: Vector<JoinHandle>,
+    active: usize,
+}
+
+impl Workers {
+    fn join_attempt(&mut self, serial: usize) -> Result<(), HappyEyeballsError> {
+        let slot = self
+            .jobs
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(id, _)| *id == serial))
+            .ok_or(HappyEyeballsError::Worker)?;
+        let (_, worker) = slot.take().ok_or(HappyEyeballsError::Worker)?;
+        self.active -= 1;
+        if worker.join() {
+            Ok(())
+        } else {
+            Err(HappyEyeballsError::Worker)
+        }
+    }
+
+    fn drain(&mut self) -> Result<(), HappyEyeballsError> {
+        self.budget.cancel();
+        let mut clean = true;
+        for slot in &mut self.jobs {
+            if let Some((_, worker)) = slot.take() {
+                clean &= worker.join();
+            }
+        }
+        while let Some(worker) = self.address_jobs.pop() {
+            clean &= worker.join();
+        }
+        if clean {
+            Ok(())
+        } else {
+            Err(HappyEyeballsError::Worker)
+        }
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        let _ = self.drain();
+    }
+}
+
+fn connect(
+    origin: &Url,
+    resolver: Shared<EncryptedResolver>,
+    route: &mut impl DirectRoutePolicy,
+    budget: IoBudget,
+) -> Result<(Candidate, Connection), HappyEyeballsError> {
+    if !route.network_is_current() {
+        return Err(HappyEyeballsError::NetworkChanged);
+    }
+    let mut plan = Plan::new(
+        DnsName::parse(&origin.host).map_err(|_| HappyEyeballsError::Discovery)?,
+        route.prefer_ipv6(),
+        route.nat64_prefix(),
+    )?;
+    let https_lookup =
+        DnsQuestion::for_https_origin(origin).map_err(|_| HappyEyeballsError::Discovery)?;
+    let mut discovery = start_bounded_discovery(origin, resolver.clone(), budget.clone())
+        .map_err(|_| HappyEyeballsError::Discovery)?;
+    let timeout = budget.duration();
+    let (answer_tx, answers) = blocking_channel(2 * MAX_TARGETS);
+    let (attempt_tx, attempts) = blocking_channel::<AttemptEvent>(2 * MAX_ACTIVE);
+    let mut workers = Workers {
+        budget: budget.clone(),
+        jobs: [const { None }; MAX_ACTIVE],
+        address_jobs: Vector::with_capacity(2 * MAX_TARGETS + 1)
+            .map_err(|_| HappyEyeballsError::Limit)?,
+        active: 0,
+    };
+    let (prefix_tx, prefix_rx) = blocking_channel(1);
+    let mut prefix_pending = plan.nat64.is_none() && route.discover_nat64();
+    if prefix_pending {
+        let resolver = resolver.clone();
+        let budget = budget.clone();
+        let worker = spawn_joinable(move || {
+            let prefix = DnsQuestion::new("ipv4only.arpa", RecordType::Aaaa)
+                .ok()
+                .and_then(|question| resolver.query_bounded(&question, budget).ok())
+                .and_then(|reply| {
+                    let mut addresses = [None; MAX_ADDRESSES];
+                    for (slot, record) in addresses.iter_mut().zip(reply.records()) {
+                        if let DnsRecord::Aaaa(address) = record {
+                            *slot = Some(address);
+                        }
+                    }
+                    Nat64Prefix::from_resolver_answers(addresses.into_iter().flatten())
+                });
+            let _ = prefix_tx.try_send(prefix);
+        })
+        .map_err(|_| HappyEyeballsError::Worker)?;
+        workers.address_jobs.push(worker);
+    }
+    let mut pacing = Pacing::default();
+    let mut discovery_done = false;
+    let mut address_pending = 0;
+    let mut no_ipv4_route = false;
+    loop {
+        if budget.remaining_millis().is_none() {
+            return Err(HappyEyeballsError::Deadline);
+        }
+        if !route.network_is_current() {
+            return Err(HappyEyeballsError::NetworkChanged);
+        }
+        let now = budget.elapsed();
+        while !discovery_done {
+            match discovery
+                .poll_answer()
+                .map_err(|_| HappyEyeballsError::Discovery)?
+            {
+                DnsDiscoveryPoll::Finished => discovery_done = true,
+                DnsDiscoveryPoll::Pending => break,
+                DnsDiscoveryPoll::Answer(DnsObservation { question, answer }) => {
+                    let record_type = question.record_type();
+                    match answer {
+                        Ok(DiscoveryAnswer::Reply(reply)) if record_type == RecordType::Https => {
+                            plan.https_answer(origin, &https_lookup, &question, &reply, now)?;
+                            for index in 1..plan.targets.len() {
+                                for family in [RecordType::Aaaa, RecordType::A] {
+                                    let question = DnsQuestion::at_name(
+                                        plan.targets[index].name.clone(),
+                                        family,
+                                    );
+                                    let resolver = resolver.clone();
+                                    let budget = budget.capped(Duration::from_secs(3));
+                                    let output = answer_tx.clone();
+                                    let worker = spawn_joinable(move || {
+                                        let answer = resolver.query_bounded(&question, budget);
+                                        let _ = output.try_send((index, family, answer));
+                                    })
+                                    .map_err(|_| HappyEyeballsError::Worker)?;
+                                    workers.address_jobs.push(worker);
+                                    address_pending += 1;
+                                }
+                            }
+                        }
+                        Ok(DiscoveryAnswer::Reply(reply)) => {
+                            plan.addresses(0, record_type, Ok(reply), now)?
+                        }
+                        Ok(DiscoveryAnswer::ServiceUnavailable) => {
+                            return Err(HappyEyeballsError::ServiceUnavailable);
+                        }
+                        Err(_) if record_type == RecordType::Https => {
+                            return Err(HappyEyeballsError::Discovery);
+                        }
+                        Err(error) => plan.addresses(0, record_type, Err(error), now)?,
+                    }
+                }
+            }
+        }
+        while let Ok((index, family, answer)) = answers.try_recv() {
+            plan.addresses(index, family, answer, now)?;
+            address_pending -= 1;
+        }
+        while let Ok(event) = attempts.try_recv() {
+            let (serial, candidate, result) = match event {
+                AttemptEvent::TcpConnected(serial, when) => {
+                    pacing.tcp_connected(serial, when);
+                    continue;
+                }
+                AttemptEvent::Finished(serial, candidate, result) => (serial, candidate, result),
+            };
+            workers.join_attempt(serial)?;
+            if let Ok(mut stream) = result {
+                if budget.remaining_millis().is_none() {
+                    return Err(HappyEyeballsError::Deadline);
+                }
+                if !route.network_is_current() {
+                    return Err(HappyEyeballsError::NetworkChanged);
+                }
+                if route.permits_endpoint(origin, candidate.endpoint, candidate.transport)
+                    && stream.finish_bounded_io().is_ok()
+                {
+                    // Detach the authenticated winner before fencing all remaining I/O.
+                    discovery.request_stop();
+                    let race_drained = workers.drain();
+                    let discovery_drained = discovery.stop_and_join();
+                    // Finished losers may already be queued with their streams.
+                    drop(attempt_tx);
+                    drop(attempts);
+                    race_drained?;
+                    discovery_drained.map_err(|_| HappyEyeballsError::Worker)?;
+                    if !route.network_is_current() {
+                        return Err(HappyEyeballsError::NetworkChanged);
+                    }
+                    if budget.elapsed() >= timeout {
+                        return Err(HappyEyeballsError::Deadline);
+                    }
+                    return Ok((candidate, stream));
+                }
+            }
+            pacing.failed(serial);
+        }
+        if prefix_pending && let Ok(prefix) = prefix_rx.try_recv() {
+            plan.set_nat64(prefix);
+            prefix_pending = false;
+        }
+        let now = budget.elapsed();
+        let mut next = if prefix_pending {
+            None
+        } else {
+            plan.next(now, |candidate| {
+                route.selected_source(candidate.endpoint, candidate.transport)
+            })
+        };
+        if workers.active < MAX_ACTIVE && pacing.allows_start(now) {
+            while let Some(mut candidate) = next {
+                if plan.started.len() >= MAX_ATTEMPTS {
+                    return Err(HappyEyeballsError::Limit);
+                }
+                let serial = plan.started.len();
+                plan.started
+                    .try_push(candidate)
+                    .map_err(|_| HappyEyeballsError::Limit)?;
+                let logical_family = usize::from(candidate.endpoint.is_ipv4());
+                let ipv4_route = match candidate.endpoint.ip() {
+                    IpAddr::V4(ip) => route.ipv4_route_available(ip),
+                    IpAddr::V6(_) => true,
+                };
+                let Some(endpoint) = dial_endpoint(candidate.endpoint, ipv4_route, plan.nat64)
+                else {
+                    no_ipv4_route = true;
+                    next = plan.next(now, |candidate| {
+                        route.selected_source(candidate.endpoint, candidate.transport)
+                    });
+                    continue;
+                };
+                candidate.endpoint = endpoint;
+                if !route.permits_endpoint(origin, candidate.endpoint, candidate.transport) {
+                    next = plan.next(now, |candidate| {
+                        route.selected_source(candidate.endpoint, candidate.transport)
+                    });
+                    continue;
+                }
+                if !route.network_is_current() {
+                    return Err(HappyEyeballsError::NetworkChanged);
+                }
+                let tx = attempt_tx.clone();
+                let host =
+                    Text::try_from_str(&origin.host).map_err(|_| HappyEyeballsError::Limit)?;
+                let budget = budget.capped(Duration::from_secs(3));
+                let slot = workers
+                    .jobs
+                    .iter_mut()
+                    .find(|slot| slot.is_none())
+                    .ok_or(HappyEyeballsError::Worker)?;
+                let worker = spawn_joinable(move || {
+                    let result = Connection::establish(&host, candidate, budget.clone(), || {
+                        let _ = tx.try_send(AttemptEvent::TcpConnected(serial, budget.elapsed()));
+                    });
+                    let _ = tx.try_send(AttemptEvent::Finished(serial, candidate, result));
+                })
+                .map_err(|_| HappyEyeballsError::Worker)?;
+                *slot = Some((serial, worker));
+                workers.active += 1;
+                plan.last_started_family[candidate.service] = Some(logical_family);
+                pacing.started(serial, now);
+                break;
+            }
+        }
+        if next.is_none()
+            && !prefix_pending
+            && workers.active == 0
+            && discovery_done
+            && address_pending == 0
+        {
+            return Err(if no_ipv4_route {
+                HappyEyeballsError::NoUsableIpv4Route
+            } else {
+                HappyEyeballsError::NoConnection
+            });
+        }
+        sleep_millis(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shared_request_head_keeps_origin_and_framing_under_client_control() {
+        let origin = Url::parse("https://www.example:8443/resource").unwrap();
+        let allowed = [
+            ("accept", "application/json"),
+            ("if-none-match", "\"sample\""),
+        ];
+        assert!(validate_request_head(&origin, "mrml/test", &allowed).is_ok());
+        for name in ["host", "content-length", "connection", "te", ":authority"] {
+            assert!(validate_request_head(&origin, "mrml/test", &[(name, "sample")]).is_err());
+        }
+
+        let repeated = [("accept", "*/*"); MAX_CALLER_HEADER_FIELDS + 1];
+        assert!(validate_request_head(&origin, "mrml/test", &repeated).is_err());
+        let part = [b'a'; MAX_REQUEST_HEAD_BYTES / 2];
+        let part = core::str::from_utf8(&part).unwrap();
+        assert!(validate_request_head(&origin, "mrml/test", &[("x-tag", part)]).is_ok());
+        assert!(
+            validate_request_head(&origin, "mrml/test", &[("x-tag", part), ("x-label", part)])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn service_order_uses_source_rank_then_interleaves_from_the_first_family() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.first_address = Some(Duration::ZERO);
+        plan.targets[0].answered = [true, true];
+        let nearer: IpAddr = "2001:db8:1::a".parse().unwrap();
+        let farther: IpAddr = "2001:db8:2::a".parse().unwrap();
+        let ipv4: IpAddr = "192.0.2.4".parse().unwrap();
+
+        let mut service = without_https(1, 8443, 0);
+        service.hints = [[farther, nearer].into(), [ipv4].into()];
+        plan.services.push(service);
+        let mut lower_priority = without_https(2, 443, 0);
+        lower_priority.hints[0].push(Ipv6Addr::LOCALHOST.into());
+        plan.services.push(lower_priority);
+
+        let source = |candidate: Candidate| {
+            let (ip, prefix) = if candidate.endpoint.is_ipv6() {
+                ("2001:db8:1::1", 64)
+            } else {
+                ("192.0.2.2", 24)
+            };
+            SelectedSource::new(ip.parse().unwrap(), prefix, false)
+        };
+        let first = plan.next(Duration::ZERO, source).unwrap();
+        assert_eq!(first.endpoint, SocketAddr::new(nearer, 8443));
+        plan.started.push(first);
+        plan.last_started_family[0] = Some(0);
+        assert_eq!(
+            plan.next(Duration::ZERO, source).unwrap().endpoint,
+            SocketAddr::new(ipv4, 8443)
+        );
+    }
+
+    #[test]
+    fn partial_source_information_keeps_default_precedence_and_dns_ties() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        let original: IpAddr = "2001:db8:2::1".parse().unwrap();
+        let nearer: IpAddr = "2001:db8:1::a".parse().unwrap();
+        let mut service = without_https(1, 443, 0);
+        service.hints[0] = [original, nearer].into();
+        plan.services.push(service);
+        let source = |candidate: Candidate| {
+            (candidate.endpoint.ip() == nearer)
+                .then(|| SelectedSource::new("2001:db8:1::1".parse().unwrap(), 64, false).unwrap())
+        };
+        assert_eq!(
+            plan.next(Duration::ZERO, source).unwrap().endpoint.ip(),
+            original
+        );
+    }
+
+    #[test]
+    fn nat64_simulated_route_uses_the_prefix_only_when_ipv4_has_no_route() {
+        let prefix = Nat64Prefix::new("2001:db8:64::".parse().unwrap(), 96).unwrap();
+        let ipv4: SocketAddr = "192.0.2.33:8443".parse().unwrap();
+        let synthesized: SocketAddr = "[2001:db8:64::c000:221]:8443".parse().unwrap();
+        assert_eq!(dial_endpoint(ipv4, true, Some(prefix)), Some(ipv4));
+        assert_eq!(dial_endpoint(ipv4, false, Some(prefix)), Some(synthesized));
+        assert_eq!(dial_endpoint(ipv4, false, None), None);
+        assert_eq!(
+            dial_endpoint(synthesized, false, Some(prefix)),
+            Some(synthesized)
+        );
+        for local in ["127.0.0.1:8443", "169.254.0.2:8443", "0.0.0.2:8443"] {
+            assert_eq!(
+                dial_endpoint(local.parse().unwrap(), false, Some(prefix)),
+                None
+            );
+        }
+
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        let mut service = without_https(1, 8443, 0);
+        service.hints = [[synthesized.ip()].into(), [ipv4.ip()].into()];
+        plan.services.push(service);
+        plan.set_nat64(Some(prefix));
+        let candidate = plan.next(Duration::ZERO, |_| None).unwrap();
+        assert_eq!(candidate.endpoint, ipv4);
+        plan.started.push(candidate);
+        assert!(plan.next(Duration::ZERO, |_| None).is_none());
+    }
+
+    #[test]
+    fn well_known_prefix_only_represents_global_unicast() {
+        for ip in [
+            "0.0.0.2", "10.0.0.2", "100.64.0.2", "127.0.0.1", "169.254.0.2",
+            "172.31.0.2", "192.0.0.170", "192.0.2.2", "192.88.99.2", "192.168.0.2",
+            "198.19.0.2", "198.51.100.2", "203.0.113.2", "224.0.0.2", "240.0.0.2",
+            "255.255.255.255",
+        ] {
+            let ip = ip.parse().unwrap();
+            let endpoint = SocketAddr::new(IpAddr::V4(ip), 8443);
+            assert!(!well_known_prefix_destination(ip));
+            assert_eq!(dial_endpoint(endpoint, true, Some(WELL_KNOWN_PREFIX)), Some(endpoint));
+            assert_eq!(dial_endpoint(endpoint, false, Some(WELL_KNOWN_PREFIX)), None);
+            let embedded = SocketAddr::new(WELL_KNOWN_PREFIX.synthesize(ip).into(), 8443);
+            assert_eq!(dial_endpoint(embedded, false, None), None);
+        }
+
+        for ip in ["192.0.0.9", "192.0.0.10", "192.31.196.1"] {
+            let ip = ip.parse().unwrap();
+            let endpoint = SocketAddr::new(IpAddr::V4(ip), 8443);
+            let embedded = SocketAddr::new(WELL_KNOWN_PREFIX.synthesize(ip).into(), 8443);
+            assert!(well_known_prefix_destination(ip));
+            assert_eq!(dial_endpoint(endpoint, false, Some(WELL_KNOWN_PREFIX)), Some(embedded));
+            assert_eq!(dial_endpoint(embedded, false, None), Some(embedded));
+        }
+    }
+
+    #[test]
+    fn nat64_round_trips_all_rfc6052_prefix_lengths() {
+        use super::*;
+        let ip = Ipv4Addr::new(192, 0, 2, 33);
+        for len in [32, 40, 48, 56, 64, 96] {
+            let prefix = Nat64Prefix::new("2001:db8::".parse().unwrap(), len).unwrap();
+            let address = prefix.synthesize(ip);
+            assert_eq!(prefix.extract(address), Some(ip));
+            assert_eq!(prefix.extract("2001:db9::".parse().unwrap()), None);
+        }
+        let prefix = Nat64Prefix::new("64:ff9b::".parse().unwrap(), 96).unwrap();
+        assert_eq!(
+            prefix.synthesize(ip),
+            "64:ff9b::c000:221".parse::<Ipv6Addr>().unwrap()
+        );
+        let a = prefix.synthesize(Ipv4Addr::new(192, 0, 0, 170));
+        let b = prefix.synthesize(Ipv4Addr::new(192, 0, 0, 171));
+        assert_eq!(
+            Nat64Prefix::from_resolver_answers([a, b].into_iter()),
+            Some(prefix)
+        );
+        assert_eq!(Nat64Prefix::from_resolver_answers([a].into_iter()), None);
+    }
+    use super::*;
+
+    #[test]
+    fn newest_explicit_failure_advances_pacing_without_restarting_old_timer() {
+        let mut pacing = Pacing::default();
+        assert!(pacing.allows_start(Duration::ZERO));
+        pacing.started(0, Duration::ZERO);
+        assert!(!pacing.allows_start(Duration::from_millis(249)));
+        assert!(pacing.allows_start(Duration::from_millis(250)));
+        pacing.started(1, Duration::from_millis(250));
+        pacing.tcp_connected(1, Duration::from_millis(300));
+        assert!(!pacing.allows_start(Duration::from_millis(500)));
+        pacing.failed(0);
+        assert!(!pacing.allows_start(Duration::from_millis(251)));
+        pacing.failed(1);
+        assert!(pacing.allows_start(Duration::from_millis(251)));
+    }
+
+    #[test]
+    fn service_hints_survive_a_temporary_address_lookup_failure() {
+        let origin = DnsName::parse("fixture.example").unwrap();
+        let mut plan = Plan::new(origin, true, None).unwrap();
+        plan.https = true;
+        let mut service = without_https(1, 443, 0);
+        service.hints[0].push(Ipv6Addr::LOCALHOST.into());
+        plan.services.push(service);
+        plan.addresses(
+            0,
+            RecordType::Aaaa,
+            Err(DnsError::DnsFailure(2)),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(
+            plan.next(Duration::ZERO, |_| None)
+                .unwrap()
+                .endpoint
+                .is_ipv6()
+        );
+    }
+
+    #[test]
+    fn resolution_delay_and_late_preferred_addresses() {
+        let origin = DnsName::parse("fixture.example").unwrap();
+        let mut plan = Plan::new(origin, true, None).unwrap();
+        plan.https = true;
+        plan.services.push(without_https(u32::MAX, 443, 0));
+        plan.first_address = Some(Duration::ZERO);
+        plan.targets[0].answers[1] = Some(AddressAnswer {
+            addresses: [IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
+            expires: None,
+        });
+        assert!(plan.next(Duration::from_millis(24), |_| None).is_none());
+        let first = plan.next(Duration::from_millis(25), |_| None).unwrap();
+        assert!(first.endpoint.is_ipv4());
+        plan.started.push(first);
+        plan.targets[0].answers[0] = Some(AddressAnswer {
+            addresses: [IpAddr::V6(Ipv6Addr::LOCALHOST)].into(),
+            expires: None,
+        });
+        assert!(
+            plan.next(Duration::from_millis(26), |_| None)
+                .unwrap()
+                .endpoint
+                .is_ipv6()
+        );
+        plan.targets[0].answers[0].as_mut().unwrap().expires = Some(Duration::from_millis(27));
+        assert!(plan.next(Duration::from_millis(27), |_| None).is_none());
+    }
+}

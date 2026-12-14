@@ -24,6 +24,17 @@ pub enum EncryptedResolver {
 }
 
 impl EncryptedResolver {
+    pub(crate) fn query_bounded(
+        &self,
+        question: &DnsQuestion,
+        budget: mrml_runtime::IoBudget,
+    ) -> Result<DnsReply, DnsError> {
+        match self {
+            Self::Https(resolver) => resolver.query_bounded(question, budget),
+            Self::Quic(resolver) => resolver.query_bounded(question, budget),
+        }
+    }
+
     pub fn query(&self, question: &DnsQuestion) -> Result<DnsReply, DnsError> {
         match self {
             Self::Https(resolver) => resolver.query(question),
@@ -178,17 +189,35 @@ impl DnsDiscovery {
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
     }
+
+    pub(crate) fn stop_and_join(&mut self) -> Result<(), DiscoveryError> {
+        self.request_stop();
+        let mut clean = true;
+        for worker in &mut self.workers {
+            if let Some(worker) = worker.take() {
+                clean &= worker.join();
+            }
+        }
+        if clean {
+            Ok(())
+        } else {
+            Err(DiscoveryError::WorkerExited)
+        }
+    }
 }
 
 impl Drop for DnsDiscovery {
     fn drop(&mut self) {
-        self.request_stop();
-        for worker in &mut self.workers {
-            if let Some(worker) = worker.take() {
-                let _ = worker.join();
-            }
-        }
+        let _ = self.stop_and_join();
     }
+}
+
+pub(crate) fn start_bounded_discovery(
+    origin: &Url,
+    resolver: Shared<EncryptedResolver>,
+    budget: mrml_runtime::IoBudget,
+) -> Result<DnsDiscovery, DiscoveryError> {
+    DnsDiscovery::start_with(origin, move |question| resolver.query_bounded(question, budget.clone()))
 }
 
 fn find_answer<F>(
@@ -201,18 +230,21 @@ where
 {
     let mut seen = Vector::new();
     let mut hops = 0;
+    let mut alias_ttl = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return Err(DnsError::DiscoveryCancelled);
         }
-        let reply = query(question)?;
+        let mut reply = query(question)?;
         if question.record_type != RecordType::Https {
             return Ok(DiscoveryAnswer::Reply(reply));
         }
 
         let Some(alias) = select_alias(&reply)? else {
+            reply.limit_ttl(alias_ttl);
             return Ok(DiscoveryAnswer::Reply(reply));
         };
+        alias_ttl = super::min_ttl(alias_ttl, reply.minimum_ttl());
         if alias.target_is_root() {
             return Ok(DiscoveryAnswer::ServiceUnavailable);
         }
@@ -220,7 +252,7 @@ where
             return Err(DnsError::Limit);
         }
 
-        let target = alias_name(alias)?;
+        let target = answer_https_target(alias)?;
         if target == question.name
             || &target == reply.canonical_name()
             || seen.contains(&target)
@@ -268,7 +300,7 @@ fn select_alias(reply: &DnsReply) -> Result<Option<ServiceBinding<'_>>, DnsError
     Err(DnsError::Random)
 }
 
-fn alias_name(binding: ServiceBinding<'_>) -> Result<DnsName, DnsError> {
+pub(crate) fn answer_https_target(binding: ServiceBinding<'_>) -> Result<DnsName, DnsError> {
     let mut target = DnsName::empty();
     for label in binding.target_labels() {
         if !label
@@ -354,6 +386,8 @@ mod tests {
             discovery.poll_answer().unwrap(),
             DnsDiscoveryPoll::Finished
         ));
+        discovery.stop_and_join().unwrap();
+        assert!(discovery.workers.iter().all(Option::is_none));
     }
 
     #[test]

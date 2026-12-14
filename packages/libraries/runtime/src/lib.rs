@@ -51,7 +51,7 @@ pub use mrml_linux::write_stdout as write_stdout_bytes;
 pub use mrml_windows::{is_local_fixed_drive, write_stdout as write_stdout_bytes};
 #[cfg(target_os = "linux")]
 pub use net::UnixStream;
-pub use net::{NetError, SocketAddress, TcpListener, TcpStream, UdpSocket};
+pub use net::{IoBudget, NetError, SocketAddress, TcpListener, TcpStream, UdpSocket};
 pub use output::{write_stderr, write_stdout};
 pub use owned::Owned;
 pub use process::{
@@ -63,7 +63,7 @@ pub use stdin::{
 };
 pub use sync::{OnceCell, Shared, SpinMutex, SpinMutexGuard};
 pub use text::Text;
-pub use thread::{JoinHandle, available_parallelism, spawn_detached, spawn_joinable, yield_now};
+pub use thread::{JoinHandle, available_parallelism, spawn_detached, sleep_millis, spawn_joinable, yield_now};
 pub use time::{Instant, unix_time_seconds};
 pub use vector::{TryReserveError, Vector};
 

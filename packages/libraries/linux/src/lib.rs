@@ -555,9 +555,9 @@ pub mod cancellable_receive {
 
     #[repr(C)]
     pub(super) struct PollFd {
-        fd: c_int,
-        events: i16,
-        revents: i16,
+        pub(super) fd: c_int,
+        pub(super) events: i16,
+        pub(super) revents: i16,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

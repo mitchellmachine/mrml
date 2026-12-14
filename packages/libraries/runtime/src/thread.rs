@@ -8,6 +8,13 @@ pub fn available_parallelism() -> usize {
     return mrml_linux::processor_count();
 }
 
+pub fn sleep_millis(millis: u32) {
+    #[cfg(windows)]
+    mrml_windows::sleep_millis(u64::from(millis));
+    #[cfg(unix)]
+    mrml_linux::sleep_millis(u64::from(millis));
+}
+
 pub fn yield_now() {
     #[cfg(windows)]
     mrml_windows::yield_now();
