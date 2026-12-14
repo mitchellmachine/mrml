@@ -1730,7 +1730,9 @@ fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     println!("{format}: 4 absolute common-directory byte comparisons; 6 refusals; metadata unchanged");
 }
 
-fn worktree_location_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn worktree_location_fixture(
+    stock: &Path, native: &Path, root: &Path, format: &str, predicates_only: bool,
+) {
     let scope = root.join(format);
     let primary = scope.join("primary checkout");
     let linked = scope.join("linked checkout");
@@ -1759,6 +1761,61 @@ fn worktree_location_fixture(stock: &Path, native: &Path, root: &Path, format: &
     let admin_bytes = git(&linked, &["rev-parse", "--absolute-git-dir"]);
     let admin = Path::new(std::str::from_utf8(&admin_bytes).unwrap().trim_end());
     let primary_git = primary.join(".git");
+    let embedded_bare = primary.join("embedded-bare");
+    fs::create_dir(&embedded_bare).unwrap();
+    git(&embedded_bare, &["init", "--bare", "-q", &object_format]);
+    let primary_nested = primary.join("nested space/café");
+    let linked_nested = linked.join("nested space/café");
+    for path in [&primary_nested, &linked_nested] {
+        fs::create_dir_all(path).unwrap();
+    }
+
+    let metadata_before = ref_inventory_snapshot(&scope);
+    let predicates = ["--is-bare-repository", "--is-inside-git-dir"];
+    let compare_predicate = |cwd: &Path, args: &[&str]| {
+        let oracle = run(stock, cwd, &scope, args);
+        let actual = run(native, cwd, &scope, args);
+        assert_eq!(oracle.status.code(), Some(0), "{format}: {oracle:?}");
+        assert_eq!(actual.status.code(), oracle.status.code(), "{format}: {actual:?}");
+        assert_eq!(oracle.stdout, b"false\n", "{format}: {args:?}");
+        assert_eq!(actual.stdout, oracle.stdout, "{format}: {args:?}");
+        assert!(actual.stderr.is_empty() && oracle.stderr.is_empty(), "{format}: {actual:?}");
+    };
+    for path in [&primary, &primary_nested, &linked, &linked_nested] {
+        for flag in predicates {
+            compare_predicate(path, &["rev-parse", flag]);
+        }
+    }
+    for flag in predicates {
+        compare_predicate(&primary, &["-C", linked_nested.to_str().unwrap(), "rev-parse", flag]);
+    }
+
+    let object_dir = primary_git.join("objects");
+    for path in [&bare, &bare_nested, &embedded_bare, &primary_git, &object_dir, &admin.to_path_buf()] {
+        for flag in predicates {
+            let args = ["rev-parse", flag];
+            let oracle = run(stock, path, &scope, &args);
+            let actual = run(native, path, &scope, &args);
+            assert_eq!(oracle.status.code(), Some(0), "{format}: {path:?}: {oracle:?}");
+            assert!(oracle.stdout == b"true\n" || oracle.stdout == b"false\n", "{oracle:?}");
+            if flag == "--is-inside-git-dir" {
+                assert_eq!(oracle.stdout, b"true\n", "{format}: {path:?}");
+            }
+            assert!(oracle.stderr.is_empty(), "{oracle:?}");
+            assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {path:?}: {actual:?}");
+        }
+    }
+    for flag in predicates {
+        let actual = command(native, &linked, &scope, &["rev-parse", flag])
+            .env("GIT_COMMON_DIR", &primary_git).output().unwrap();
+        assert!(!actual.status.success() && actual.stdout.is_empty(), "{actual:?}");
+    }
+    assert_eq!(ref_inventory_snapshot(&scope), metadata_before);
+    println!("{format}: 10 worktree predicate stock comparisons; 14 empty-output refusals; metadata unchanged");
+    if predicates_only {
+        return;
+    }
+
     let protected = [
         primary_git.join("HEAD"), primary_git.join("config"), primary_git.join("index"),
         primary_git.join("refs/heads/main"), admin.join("HEAD"), admin.join("index"),
@@ -2482,12 +2539,14 @@ fn main() {
         }
         return;
     }
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--rev-parse-location" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && (mode == "--rev-parse-location" || mode == "--rev-parse-layout-predicates")
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            worktree_location_fixture(stock, native, root, format);
+            worktree_location_fixture(stock, native, root, format, mode == "--rev-parse-layout-predicates");
         }
         return;
     }

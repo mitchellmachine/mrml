@@ -620,6 +620,7 @@ fn help() {
         "[-C PATH] rev-parse --verify <full-object-id>^{}",
         "[-C PATH] rev-parse --path-format=absolute --git-common-dir",
         "[-C PATH] rev-parse <--show-prefix|--show-cdup|--is-inside-work-tree>",
+        "[-C PATH] rev-parse <--is-bare-repository|--is-inside-git-dir>",
         "[-C PATH] rev-parse [--verify] --short[=N] [--quiet|-q] [--end-of-options] <revision>",
         "[-C PATH] for-each-ref \"--format=%(refname) %(objectname)\" [refs/PREFIX ...]",
         "[-C PATH] show-ref --verify [--hash[=N]|-s[N]] [--abbrev[=N]] [--dereference|-d] [--quiet|-q] [--] <exact-local-ref>...",
@@ -3768,6 +3769,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
         "rev-parse" if matches!(tail, [flag] if matches!(
             flag.as_str(),
             "--show-prefix" | "--show-cdup" | "--is-inside-work-tree"
+                | "--is-bare-repository" | "--is-inside-git-dir"
                 | "--show-toplevel" | "--show-object-format" | "--show-object-format=storage"
                 | "--show-object-format=input" | "--show-object-format=output"
         )) || matches!(tail, [format, flag]
@@ -3784,7 +3786,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 #[cfg(windows)]
                 let path = path.replace("\\", "/");
                 println!("{}", path);
-            } else if matches!(tail[0].as_str(), "--show-prefix" | "--show-cdup" | "--is-inside-work-tree") {
+            } else if matches!(tail[0].as_str(),
+                "--show-prefix" | "--show-cdup" | "--is-inside-work-tree"
+                    | "--is-bare-repository" | "--is-inside-git-dir")
+            {
                 let prefix = Repository::worktree_prefix_at(start)
                     .map_err(|error| anyhow!("{}", error))?;
                 match tail[0].as_str() {
@@ -3796,7 +3801,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
                         }
                         println!("{}", up);
                     }
-                    _ => println!("true"),
+                    "--is-inside-work-tree" => println!("true"),
+                    _ => println!("false"),
                 }
             } else {
                 let format = Repository::worktree_object_format_at(start)

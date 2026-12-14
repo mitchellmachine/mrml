@@ -515,6 +515,19 @@ The selector uses the ordinary primary and registered linked checkout
 scope. Missing or unsupported objects, ref names, shortened IDs, and
 compound expressions are refused before stdout.
 
+## Querying the layout of an admitted worktree
+
+The single-option `rev-parse --is-bare-repository` and
+`rev-parse --is-inside-git-dir` forms print `false` followed by LF
+from an admitted primary or registered linked worktree, including nested
+directories. They use the same discovery and configuration checks as
+`rev-parse --show-prefix`.
+
+Bare repositories and direct metadata-directory queries, including
+linked worktree admin directories, remain outside the ordinary worktree
+discovery scope. These locations and repository environment overrides
+are refused before stdout, even where stock Git can answer `true`.
+
 ## Finding a unique exact local merge base
 
 Use two full IDs in the repository's SHA-1 or SHA-256 format with
