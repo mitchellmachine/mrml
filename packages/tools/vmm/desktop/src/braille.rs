@@ -141,6 +141,40 @@ fn dots(byte: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_diagnostics_starts_its_label_on_the_first_page() {
+        use mrml_desktop::semantics::{Reader, event_batch, read_events};
+
+        let mut desktop = mrml_desktop::Desktop::new(960, 520).unwrap();
+        let mut reader = Reader::default();
+        let initial = desktop.public_snapshot(None);
+        event_batch(&mut reader, initial, 1);
+        let mut display = Braille::new(20).unwrap();
+        display.update(initial, 1);
+        display.pan(initial, 1, true).unwrap();
+        assert_eq!(display.description(initial), " focused");
+
+        assert!(desktop.focus_node(Control::Diagnostics, 0));
+        let selected = desktop.public_snapshot(None);
+        let batch = event_batch(&mut reader, selected, 2);
+        assert_eq!(read_events(&batch, 2, |_| {}), Some(true));
+        let current = Snapshot::parse(*selected.bytes()).unwrap();
+        display.update(current, 2);
+        assert_eq!(display.description(current), "Diagnostics region f");
+        assert_eq!(
+            display.cells(),
+            &[25, 10, 1, 27, 29, 21, 14, 30, 10, 9, 14, 0, 23, 17, 27, 10, 21, 29, 0, 11]
+        );
+
+        display.pan(current, 2, true).unwrap();
+        assert_eq!(display.description(current), "ocused");
+        assert_eq!(
+            display.cells(),
+            &[21, 9, 37, 14, 17, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
     #[test]
     fn routing_tracks_review_and_rejects_padding_and_old_revisions() {
         let view = mrml_desktop::Desktop::new(480, 280)
