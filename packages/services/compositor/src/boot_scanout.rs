@@ -887,6 +887,55 @@ mod tests {
     }
 
     #[test]
+    fn reused_panel_reply_repaints_inline_then_semantic_on_the_same_output() {
+        use mrml_boot_frame::{BOOT_REPLY_BYTES, BootPanel, HEADER_BYTES, HEIGHT, TAG, WIDTH};
+        use mrml_kernel::{ObjectId, prepare_isolation_service_route};
+
+        let mut admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+            TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+        ).unwrap();
+        let route = prepare_isolation_service_route(&mut admission, spec).unwrap()
+            .commit(&mut admission, ()).unwrap();
+        let output = DisplayOutputIdentity::new(ObjectId(3), 1).unwrap();
+        let layout = FramebufferLayout::new(8, 2, 1, 2, PixelFormat::RedGreenBlueReserved).unwrap();
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(output.object(), Rights::CONTROL).unwrap();
+        let paint = |reply: &[u8; BOOT_REPLY_BYTES], screen: &mut [u8]| {
+            let prepared = prepare_total_guest_panel(
+                &admission, &route, spec, &caps, control, output, output, layout, reply,
+            ).unwrap();
+            let observation = prepared.observation();
+            prepared.paint(output, layout, screen).unwrap();
+            observation
+        };
+
+        let model = BootPanel { open: false, keys: 0, input: b"", output: b"" };
+        let mut reply = [0; BOOT_REPLY_BYTES];
+        model.encode_with_raster(&mut reply, |slot| {
+            let end = HEADER_BYTES + HEIGHT * 2;
+            slot[..4].copy_from_slice(&TAG);
+            slot[4..6].copy_from_slice(&(end as u16).to_le_bytes());
+            for row in slot[HEADER_BYTES..end].chunks_exact_mut(2) {
+                row.copy_from_slice(&[WIDTH as u8, 0]);
+            }
+            Ok(())
+        }).unwrap();
+        // At 2 by 1 the fitted raster occupies the left pixel; the right is background.
+        let mut screen = [0xa5; 8];
+        let first = paint(&reply, &mut screen);
+        assert_eq!(screen, [24, 32, 44, 0, 11, 59, 90, 0]);
+
+        model.encode(&mut reply).unwrap();
+        let second = paint(&reply, &mut screen);
+        assert_eq!(screen, [19, 22, 27, 0, 19, 22, 27, 0]);
+        assert_eq!(first, BootPanelObservation { output, layout, content: BootPanelContent::InlineRaster });
+        assert_eq!(second, BootPanelObservation { output, layout, content: BootPanelContent::SemanticPanel });
+    }
+
+    #[test]
     fn observation_distinguishes_panel_content_on_the_same_selected_output() {
         use mrml_boot_frame::{BOOT_REPLY_BYTES, BootPanel, HEADER_BYTES, HEIGHT, TAG, WIDTH};
         use mrml_kernel::{ObjectId, prepare_isolation_service_route};
