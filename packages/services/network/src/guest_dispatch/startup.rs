@@ -303,6 +303,16 @@ pub enum PacketLifecycle {
     ReadyToReturn,
 }
 
+/// Local lifecycle and stream retirement obligations observed by Network.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketLifecycleSnapshot {
+    pub lifecycle: PacketLifecycle,
+    /// Network has fenced the stream and still awaits the transport's drain.
+    pub transport_drain_pending: bool,
+    /// The updater still needs the final retirement reply from this owner.
+    pub updater_retirement_reply_pending: bool,
+}
+
 /// Owns the stream and its packet adapter until both can be released.
 pub struct PacketStartup<'a, T, D: IsolatedDuplex<T>, C, I, P> {
     startup: Startup<'a, T, D, C, I>,
@@ -329,6 +339,18 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T, I: BootstrapIo, P: I
             PacketLifecycle::Stopping { delivery_pending }
         } else {
             PacketLifecycle::Running { delivery_pending }
+        }
+    }
+
+    /// Copies the current owner's state. Receipt and transport custody stay
+    /// with the owner, and the clock and transport are left unpolled.
+    pub fn lifecycle_snapshot(&self) -> PacketLifecycleSnapshot {
+        let (transport_drain_pending, updater_retirement_reply_pending) =
+            self.startup.projection.pending_retirement();
+        PacketLifecycleSnapshot {
+            lifecycle: self.lifecycle(),
+            transport_drain_pending,
+            updater_retirement_reply_pending,
         }
     }
 

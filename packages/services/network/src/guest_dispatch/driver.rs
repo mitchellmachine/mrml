@@ -179,6 +179,16 @@ impl<'a, T: Copy + Ord, D: IsolatedDuplex<T>, C: Fn() -> T> OwnerDriver<'a, T, D
             .is_some_and(|(_, selected)| selected.provider.retirement_started())
     }
 
+    /// Outstanding transport drain and updater retirement reply, in that order.
+    pub(super) fn pending_retirement(&self) -> (bool, bool) {
+        self.slot.as_ref().map_or((false, false), |(_, selected)| {
+            (
+                selected.provider.retirement_started() && !selected.provider.is_drained(),
+                selected.retire_reply_pending,
+            )
+        })
+    }
+
     fn selected(
         &mut self,
         handle: &OwnerHandle<'a>,

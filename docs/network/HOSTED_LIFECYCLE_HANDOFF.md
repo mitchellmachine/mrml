@@ -47,6 +47,22 @@ confirmation. `AwaitingReleaseConfirmation` means local release completed.
 adapter consumes `PacketStartup`. The route owner handles actual withdrawal separately. The packet lifecycle readout supplies no withdrawn-route
 status.
 
+For a readiness inventory, borrow the same current owner and call
+`PacketStartup::lifecycle_snapshot()`. It returns the phase plus two independent
+stream obligations. The hosted text formatter continues to take the phase.
+
+| Observed state | Outstanding evidence or action | Custody |
+| --- | --- | --- |
+| `delivery_pending: true` | Exact packet retirement using the receiver's original kernel envelope and delivery identifiers | Receiver and installed packet adapter |
+| `transport_drain_pending: true` | Drain acknowledgement from the fenced stream | Stream owner in `OwnerDriver` |
+| `updater_retirement_reply_pending: true` | Final retirement reply, which can still be owed after drain | `OwnerDriver` and the authenticated updater reply route |
+| `AwaitingReleaseConfirmation` | Matching Launcher confirmation of local release | `Startup` and the Launcher route owner |
+| `ReadyToReturn` | Adapter return followed by route withdrawal | Network returns the adapter. The route owner performs withdrawal. |
+
+A snapshot copies flags already observed by the owner. It leaves the original
+receipts in their existing custody and performs no clock, IPC or transport
+operation. Packet retirement and transport drain can each finish first.
+
 ## Launcher handoff
 
 Expose one scoped read from the supervisor's current installed activation
@@ -70,5 +86,4 @@ The current hosted fixture supplies these inputs only in memory.
 Once the scoped read is available to an ordinary hosted operator entry, its
 first qualification can exercise a pending delivery, local release awaiting
 Launcher confirmation, confirmed readiness to return, and unavailable after
-owner removal or replacement. This review adds no collector, runtime interface
-or placement change.
+owner removal or replacement.

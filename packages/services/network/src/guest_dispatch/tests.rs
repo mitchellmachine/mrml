@@ -1890,7 +1890,7 @@ mod bridge {
         use crate::guest_dispatch::projection::{Control, LeaseReadinessError, ProjectionError, Step};
         use crate::guest_dispatch::startup::{
             BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, PacketLifecycle,
-            PacketStartupError, ReleaseCompletion, Startup,
+            PacketLifecycleSnapshot, PacketStartupError, ReleaseCompletion, Startup,
         };
         use mrml_kernel::arch::x86_64::UserContext;
         use mrml_kernel::{
@@ -2207,7 +2207,11 @@ mod bridge {
             let inert = Inert::default();
             let mut key = OwnerKey::new(binding.operation.provider_generation);
             let identity = Dispatcher::from_launch(updater.token()).unwrap().updater;
-            let (provider, admission) = Provider::bind(&mut key, identity, 10, &inert, || 2);
+            let clock_reads = Cell::new(0);
+            let (provider, admission) = Provider::bind(&mut key, identity, 10, &inert, || {
+                clock_reads.set(clock_reads.get() + 1);
+                2
+            });
             let selected = Selected::new(provider, admission)
                 .with_binding(binding)
                 .unwrap();
@@ -2434,12 +2438,35 @@ mod bridge {
             resume(network);
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(2, Status::Pending, binding);
-            assert_eq!(
-                service.lifecycle(),
-                PacketLifecycle::Stopping {
-                    delivery_pending: true,
+            let owner_counters = || {
+                (
+                    inert.calls.get(),
+                    inert.fences.get(),
+                    inert.drain_polls.get(),
+                    inert.ack.get(),
+                    clock_reads.get(),
+                )
+            };
+            {
+                let before = owner_counters();
+                let retained = consumed.borrow();
+                let envelope = retained.as_ref().unwrap();
+                for _ in 0..2 {
+                    assert_eq!(
+                        service.lifecycle_snapshot(),
+                        PacketLifecycleSnapshot {
+                            lifecycle: PacketLifecycle::Stopping {
+                                delivery_pending: true,
+                            },
+                            transport_drain_pending: true,
+                            updater_retirement_reply_pending: true,
+                        }
+                    );
                 }
-            );
+                assert_eq!(envelope.sequence(), delivery.sequence.get());
+                assert_eq!(envelope.message().payload(), &[b'h', data]);
+                assert_eq!(owner_counters(), before);
+            }
             post(
                 launcher,
                 launcher_control,
@@ -2456,9 +2483,13 @@ mod bridge {
                 assert_eq!(service.dispatch_packet(&exact), Ok(PacketReply::Retired));
                 assert!(consumed.borrow().is_none());
                 assert_eq!(
-                    service.lifecycle(),
-                    PacketLifecycle::Stopping {
-                        delivery_pending: false,
+                    service.lifecycle_snapshot(),
+                    PacketLifecycleSnapshot {
+                        lifecycle: PacketLifecycle::Stopping {
+                            delivery_pending: false,
+                        },
+                        transport_drain_pending: true,
+                        updater_retirement_reply_pending: true,
                     }
                 );
 
@@ -2486,9 +2517,28 @@ mod bridge {
             inert.ack.set(true);
             post(launcher, launcher_control, &Control::Drain.encode(binding));
             assert_eq!(service.serve_once(), Ok(Step::Owner(Progress::Drained)));
+            let stopping = PacketLifecycle::Stopping {
+                delivery_pending: !packet_retires_first,
+            };
+            assert_eq!(
+                service.lifecycle_snapshot(),
+                PacketLifecycleSnapshot {
+                    lifecycle: stopping,
+                    transport_drain_pending: false,
+                    updater_retirement_reply_pending: true,
+                }
+            );
             post(updater, updater_control, &frame_for(RETIRE, 3, 0, binding));
             assert_eq!(service.serve_once(), Ok(Step::UpdaterReply));
             expect_reply(3, Status::Ready, binding);
+            assert_eq!(
+                service.lifecycle_snapshot(),
+                PacketLifecycleSnapshot {
+                    lifecycle: stopping,
+                    transport_drain_pending: false,
+                    updater_retirement_reply_pending: false,
+                }
+            );
             if !packet_retires_first {
                 post(
                     launcher,
