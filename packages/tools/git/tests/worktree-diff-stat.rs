@@ -44,6 +44,68 @@ fn checked(result: Output) -> Vec<u8> {
     result.stdout
 }
 
+fn staged_numstat_text_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let repo = root.join("primary");
+    let oracle = root.join("temp/numstat-text.index");
+    let index = repo.join(".git/index");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| checked(run(stock, &repo, root, args));
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    git(&["config", "--local", "--no-includes", "core.autocrlf", "false"]);
+    fs::write(repo.join("binary-edited.bin"), b"\0old").unwrap();
+    fs::write(repo.join("binary-removed.bin"), b"\0removed").unwrap();
+    fs::write(repo.join("text edited.txt"), b"keep\nold\ntail\n").unwrap();
+    fs::write(repo.join("text removed.txt"), b"one\ntwo\n").unwrap();
+    git(&["add", "--", "."]);
+    checked(command(stock, &repo, root, &["commit", "-qm", "Staged numstat fixture"])
+        .env("GIT_AUTHOR_NAME", "Numstat Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Numstat Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("GIT_AUTHOR_DATE", "2001-02-03T04:05:06Z")
+        .env("GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z")
+        .output().unwrap());
+
+    let compare = |args: &[&str], expected: &[u8]| {
+        let before = ref_inventory_snapshot(&repo);
+        fs::copy(&index, &oracle).unwrap();
+        let stock_result = command(stock, &repo, root, args)
+            .env("GIT_INDEX_FILE", &oracle)
+            .output().unwrap();
+        let native_result = run(native, &repo, root, args);
+        for result in [stock_result, native_result] {
+            assert!(result.status.success(), "{format} {args:?}: {result:?}");
+            assert!(result.stderr.is_empty(), "{format} {args:?}: {result:?}");
+            assert_eq!(result.stdout, expected, "{format} {args:?}");
+        }
+        assert_eq!(ref_inventory_snapshot(&repo), before);
+    };
+    let args = ["diff", "--cached", "--numstat", "--no-renames"];
+    compare(&args, b"");
+
+    fs::write(repo.join("binary-added.bin"), b"\0added").unwrap();
+    fs::write(repo.join("binary-edited.bin"), b"\0new").unwrap();
+    fs::remove_file(repo.join("binary-removed.bin")).unwrap();
+    fs::write(repo.join("text added.txt"), b"one\ntwo\n").unwrap();
+    fs::write(repo.join("text edited.txt"), b"keep\nnew\nextra\ntail\n").unwrap();
+    fs::remove_file(repo.join("text removed.txt")).unwrap();
+    git(&["add", "-A"]);
+    let expected = b"-\t-\tbinary-added.bin\n-\t-\tbinary-edited.bin\n-\t-\tbinary-removed.bin\n2\t0\ttext added.txt\n2\t1\ttext edited.txt\n0\t2\ttext removed.txt\n";
+    compare(&args, expected);
+
+    fs::write(repo.join("text edited.txt"), b"\0unstaged binary").unwrap();
+    fs::write(repo.join("binary-edited.bin"), b"unstaged text\n").unwrap();
+    fs::write(repo.join("unstaged.txt"), b"untracked\n").unwrap();
+    compare(&args, expected);
+    compare(
+        &["diff", "--staged", "--numstat", "--no-renames", "--", "text edited.txt"],
+        b"2\t1\ttext edited.txt\n",
+    );
+    let nul: Vec<_> = expected.iter().map(|&byte| if byte == b'\n' { 0 } else { byte }).collect();
+    compare(&["diff", "--cached", "--numstat", "--no-renames", "-z"], &nul);
+    println!("{format}: staged numstat text matched stock Git in five comparisons; checkout unchanged");
+}
+
 fn staged_numstat_nul_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     let primary = root.join("primary checkout");
     let linked = root.join("linked checkout");
@@ -135,7 +197,7 @@ fn staged_numstat_nul_fixture(stock: &Path, native: &Path, root: &Path, format: 
     };
     refuse(&["diff", "--cached", "--numstat", "-z", "--no-renames", "--", "pick/*.txt"]);
     for args in [
-        &["diff", "--cached", "--numstat", "--no-renames"][..],
+        &["diff", "--cached", "--numstat"][..],
         &["diff", "--cached", "--numstat", "-z"][..],
         &["diff", "--numstat", "-z", "--no-renames"][..],
         &["diff", "--cached", "--numstat", "-z", "--no-renames", "--shortstat"][..],
@@ -675,7 +737,7 @@ fn staged_stat_rename_fixture(stock: &Path, native: &Path, root: &Path, format: 
         refuse(&args);
     }
     let exact = ["diff", "--cached", "--summary", "--stat", "--find-renames=100%"];
-    refuse(&["diff", "--cached", "--numstat", "--no-renames"]);
+    refuse(&["diff", "--cached", "--numstat", "--find-renames=100%", "--no-renames"]);
     refuse(&["diff", "--cached", "--numstat", "--find-renames=100%", "--no-renames", "-z"]);
     refuse(&["diff", "--cached", "--numstat", "--find-renames=80%"]);
     refuse(&["diff", "--cached", "--numstat", "--find-copies"]);
@@ -3982,6 +4044,7 @@ fn main() {
     let integrated = args.get(3).is_some_and(|arg| arg == "--staged-raw-unborn-exact");
     let staged_raw_exact = args.get(3).is_some_and(|arg| arg == "--staged-raw-exact");
     let staged_numstat_nul = args.get(3).is_some_and(|arg| arg == "--staged-numstat-nul");
+    let staged_numstat_text = args.get(3).is_some_and(|arg| arg == "--staged-numstat-text");
     let rename_report = args.get(3).is_some_and(|arg| arg == "--staged-stat-rename");
     let stat_summary = args.get(3).is_some_and(|arg| arg == "--staged-stat-summary");
     let staged_summary = args.get(3).is_some_and(|arg| arg == "--staged-summary");
@@ -3994,7 +4057,7 @@ fn main() {
     let path_detail = args.get(3).is_some_and(|arg| arg == "--path-detail");
     assert_eq!(
         args.len(),
-        if status_exact_rename || integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_raw || cached || detail || cached_detail || head_detail || path_detail {
+        if status_exact_rename || integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_numstat_text || staged_raw || cached || detail || cached_detail || head_detail || path_detail {
             4
         } else {
             3
@@ -4004,7 +4067,7 @@ fn main() {
     assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
     fs::create_dir(root).unwrap();
     for format in ["sha1", "sha256"] {
-        if status_exact_rename || integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_raw {
+        if status_exact_rename || integrated || staged_raw_exact || rename_report || stat_summary || staged_summary || staged_integration || staged_numstat_nul || staged_numstat_text || staged_raw {
             let scope = root.join(format);
             fs::create_dir_all(scope.join("temp")).unwrap();
             if status_exact_rename {
@@ -4013,6 +4076,8 @@ fn main() {
                 staged_stat_rename_fixture(stock, native, &scope, format);
             } else if stat_summary || staged_summary || staged_integration {
                 staged_summary_fixture(stock, native, &scope, format, staged_integration, stat_summary);
+            } else if staged_numstat_text {
+                staged_numstat_text_fixture(stock, native, &scope, format);
             } else if staged_numstat_nul {
                 staged_numstat_nul_fixture(stock, native, &scope, format);
             } else {

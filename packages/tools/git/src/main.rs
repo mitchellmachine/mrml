@@ -572,7 +572,7 @@ fn help() {
         "[-C PATH] diff --cached --name-only {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --name-status {--no-renames|--find-renames=100%} [-z] [-- PATH...]",
         "[-C PATH] diff --cached --shortstat {--no-renames|--find-renames=100%} [-- PATH...]",
-        "[-C PATH] diff --cached --numstat -z --no-renames [-- PATH...]",
+        "[-C PATH] diff --cached --numstat [-z] --no-renames [-- PATH...]",
         "[-C PATH] diff --cached --numstat [-z] --find-renames=100% [-- PATH...]",
         "[-C PATH] diff --cached --summary {--no-renames|--find-renames=100%} [-- PATH...]",
         "[-C PATH] diff --cached --stat --summary {--no-renames|--find-renames=100%} [--stat-width=N] [--stat-name-width=N] [--stat-count=N] [-- PATH...]",
@@ -2793,8 +2793,8 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     _ => return Err(anyhow!("unsupported staged numstat option: {}", option)),
                 }
             }
-            if !staged || no_renames == exact_renames || (no_renames && !nul) {
-                return Err(anyhow!("expected staged numstat with --find-renames=100% or -z --no-renames"));
+            if !staged || no_renames == exact_renames {
+                return Err(anyhow!("expected staged numstat with exactly one explicit rename mode"));
             }
             let output = Repository::staged_diff_numstat_at(
                 repository.unwrap_or("."), selection.get(1..).unwrap_or(&[]), nul, exact_renames,

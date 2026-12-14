@@ -273,6 +273,18 @@ revision arguments and selections containing both additions and deletions,
 which can require rename detection. Run the Rust fixture with a fourth
 argument of `--cached` for the staged comparison cases.
 
+For machine-readable staged counts in an admitted checkout, use
+`mrml-git diff --cached --numstat --no-renames`. Each text record contains
+additions, deletions and the path, separated by tabs and terminated by LF.
+Binary additions, changes and deletions emit `-` in both count fields.
+The comparison uses the selected checkout's HEAD tree and staged blob
+bytes. Later worktree edits do not affect those counts. The bounded
+profile requires an explicit rename mode. Use `--no-renames` for separate
+add and delete records, or `--find-renames=100%` for exact matches.
+Add `-z` for NUL-delimited records, or `--` and literal relative paths to
+select entries. The fixture selector `--staged-numstat-text` checks these
+counts against stock Git for SHA-1 and SHA-256 repositories.
+
 On native Windows, the host can also run its literal `git diff` detail
 command in a registered linked checkout. It uses that checkout's private
 index and emits the existing MRML display format, with bounded output and
