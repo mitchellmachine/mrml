@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision c7fa369bd0dc3db91be4cefbf6e229824fefd708 (committed 2026-12-14T15:59:41Z). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision ebd13d68c9665b2f84d7db4e55eaefd63f230ada (committed 2026-12-14T16:15:01Z). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 218576 | 7949725 | 7949729 | 1589945–3974863 | 79.497–198.743 | Uncalibrated |
-| High | 634 | 501929 | 19029201 | 19029379 | 3805841–9514601 | 190.292–475.730 | Uncalibrated |
+| High | 634 | 502189 | 19040108 | 19040286 | 3808022–9520054 | 190.401–476.003 | Uncalibrated |
 | Medium | 212 | 108581 | 3870738 | 3871213 | 774148–1935369 | 38.707–96.768 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
 | Very Low | 170 | 53644 | 2189907 | 2190201 | 437982–1094954 | 21.899–54.748 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1255 | 884029 | 33081334 | 33082352 | 6616267–16540667 | 330.813–827.033 | Uncalibrated |
+| **Total** | 1255 | 884289 | 33092241 | 33093259 | 6618449–16546121 | 330.922–827.306 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -46,10 +46,10 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Signing and release authority | 94 | 54066 | 393681–984201 | 19.684–49.210 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164839 | 1376021–3440052 | 68.801–172.003 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 39934 | 282958–707394 | 14.148–35.370 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 180 | 112875 | 844976–2112438 | 42.249–105.622 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Network and repository inputs | 180 | 113061 | 846554–2116385 | 42.328–105.819 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 112 | 47547 | 332168–830420 | 16.608–41.521 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38145 | 289170–722924 | 14.458–36.146 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
-| High | Storage and devices | 161 | 98589 | 680550–1701374 | 34.027–85.069 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
+| High | Storage and devices | 161 | 98663 | 681152–1702880 | 34.058–85.144 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
 | Medium | Display and audio services | 68 | 14330 | 98191–245476 | 4.910–12.274 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
