@@ -2,13 +2,17 @@ use core::net::SocketAddr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
-use mrml_runtime::{Instant, Sender, Shared, UdpSocket, Vector, blocking_channel, spawn_joinable};
+use mrml_runtime::{
+    Instant, IoBudget, NetError, Sender, Shared, TcpStream, UdpSocket, Vector, blocking_channel,
+    spawn_joinable,
+};
 use mrml_tls::{QuicAlpn, TlsServerConfig};
 
 use crate::dns::{DnsQuestion, DoqResolver, EncryptedResolver, RecordType};
 use crate::happy_eyeballs::{
-    DirectNetworkOwner, DirectNetworkSnapshot, DirectResponse, DirectRoutePolicy, DirectTransport,
-    Nat64Prefix, PathTransport, SelectedSource,
+    DirectNetworkOwner, DirectNetworkSnapshot, DirectResponse, DirectRoutePolicy,
+    DirectSocketProvider, DirectSocketPurpose, DirectTransport, HappyEyeballsError, Nat64Prefix,
+    PathTransport, SelectedSource,
 };
 use crate::{
     Client, Http3ServerConnection, QuicConnectionHandle, QuicEndpointRoute, QuicError, QuicFrame,
@@ -223,11 +227,92 @@ fn serve_doq(socket: UdpSocket, config: TlsServerConfig, resolver: Shared<Loopba
     }
 }
 
+struct FixtureSockets {
+    resolver: SocketAddr,
+    destination: SocketAddr,
+    live: AtomicBool,
+    retire_after_udp_bind: bool,
+    resolver_opens: AtomicUsize,
+    destination_opens: AtomicUsize,
+}
+
+impl FixtureSockets {
+    fn new(resolver: SocketAddr, destination: SocketAddr) -> Self {
+        Self {
+            resolver,
+            destination,
+            live: AtomicBool::new(true),
+            retire_after_udp_bind: false,
+            resolver_opens: AtomicUsize::new(0),
+            destination_opens: AtomicUsize::new(0),
+        }
+    }
+
+    fn admit(
+        &self,
+        purpose: DirectSocketPurpose,
+        endpoint: SocketAddr,
+    ) -> Result<&AtomicUsize, NetError> {
+        let (expected, opens) = match purpose {
+            DirectSocketPurpose::Resolver => (self.resolver, &self.resolver_opens),
+            DirectSocketPurpose::Destination => (self.destination, &self.destination_opens),
+        };
+        if !self.is_current() || !endpoint.ip().is_loopback() || endpoint != expected {
+            return Err(NetError::InvalidAddress);
+        }
+        Ok(opens)
+    }
+
+    fn assert_service_exchange(&self) {
+        assert_eq!(self.resolver_opens.load(Ordering::Acquire), 3);
+        assert_eq!(self.destination_opens.load(Ordering::Acquire), 1);
+    }
+}
+
+impl DirectSocketProvider for FixtureSockets {
+    fn is_current(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+
+    fn connect_tcp(
+        &self,
+        purpose: DirectSocketPurpose,
+        endpoint: SocketAddr,
+        budget: IoBudget,
+    ) -> Result<TcpStream, NetError> {
+        let opens = self.admit(purpose, endpoint)?;
+        let stream = TcpStream::connect_address_bounded(endpoint, budget)?;
+        assert!(stream.observe_endpoints().unwrap().concrete_local().unwrap().ip().is_loopback());
+        opens.fetch_add(1, Ordering::Release);
+        Ok(stream)
+    }
+
+    fn bind_udp(
+        &self,
+        purpose: DirectSocketPurpose,
+        mut endpoint: SocketAddr,
+        budget: &IoBudget,
+    ) -> Result<UdpSocket, NetError> {
+        let opens = self.admit(purpose, endpoint)?;
+        budget.remaining_millis().ok_or(NetError::TimeoutFailed)?;
+        endpoint.set_port(0);
+        let socket = UdpSocket::bind_address(endpoint)?;
+        assert_eq!(socket.observe_endpoints().unwrap().local().ip(), endpoint.ip());
+        opens.fetch_add(1, Ordering::Release);
+        if self.retire_after_udp_bind {
+            self.live.store(false, Ordering::Release);
+        }
+        Ok(socket)
+    }
+}
+
 struct ExactServiceRoute {
     origin_port: u16,
     service: SocketAddr,
+    transport: DirectTransport,
     approved: usize,
     resolver: Shared<EncryptedResolver>,
+    sockets: Option<Shared<FixtureSockets>>,
 }
 
 impl DirectNetworkOwner for ExactServiceRoute {
@@ -244,6 +329,14 @@ impl DirectNetworkOwner for ExactServiceRoute {
     ) -> Option<Shared<EncryptedResolver>> {
         (generation == 1).then(|| self.resolver.clone())
     }
+
+    fn sockets_for_generation(&self, generation: u64) -> Option<Shared<dyn DirectSocketProvider>> {
+        if generation != 1 {
+            return None;
+        }
+        let sockets: Shared<dyn DirectSocketProvider> = self.sockets.as_ref()?.clone();
+        Some(sockets)
+    }
 }
 
 impl DirectRoutePolicy for ExactServiceRoute {
@@ -259,13 +352,13 @@ impl DirectRoutePolicy for ExactServiceRoute {
     ) -> bool {
         assert_eq!(origin.host, "localhost");
         assert_eq!(origin.port, self.origin_port);
-        let allowed = endpoint == self.service && transport == DirectTransport::Quic;
+        let allowed = endpoint == self.service && transport == self.transport;
         self.approved += usize::from(allowed);
         allowed
     }
 
     fn prefer_ipv6(&self) -> bool {
-        false
+        self.service.is_ipv6()
     }
 
     fn selected_source(
@@ -273,7 +366,7 @@ impl DirectRoutePolicy for ExactServiceRoute {
         endpoint: SocketAddr,
         transport: DirectTransport,
     ) -> Option<SelectedSource> {
-        if endpoint != self.service || transport != DirectTransport::Quic {
+        if self.sockets.is_some() || endpoint != self.service || transport != DirectTransport::Quic {
             return None;
         }
         SelectedSource::new(self.service.ip(), 8, false)
@@ -291,6 +384,15 @@ impl DirectRoutePolicy for ExactServiceRoute {
 
 #[test]
 fn direct_happy_eyeballs_uses_doq_and_preserves_http3_origin() {
+    exercise_routed_doq(false);
+}
+
+#[test]
+fn owner_sockets_route_ipv4_doq_and_http3() {
+    exercise_routed_doq(true);
+}
+
+fn exercise_routed_doq(owned: bool) {
     let dns_config = super::fixture().expect("disposable localhost fixture");
     let h3_config = super::fixture()
         .expect("disposable localhost fixture")
@@ -334,21 +436,28 @@ fn direct_happy_eyeballs_uses_doq_and_preserves_http3_origin() {
             .unwrap()
     };
 
-    let doq = DoqResolver::new("localhost", SocketAddr::from((LOOPBACK, resolver_port))).unwrap();
+    let resolver_endpoint = SocketAddr::from((LOOPBACK, resolver_port));
+    let service_endpoint = SocketAddr::from((LOOPBACK, service_port));
+    let doq = DoqResolver::new("localhost", resolver_endpoint).unwrap();
     let mut route = ExactServiceRoute {
         origin_port,
-        service: SocketAddr::from((LOOPBACK, service_port)),
+        service: service_endpoint,
+        transport: DirectTransport::Quic,
         approved: 0,
         resolver: Shared::new(EncryptedResolver::Quic(doq)),
+        sockets: owned.then(|| Shared::new(FixtureSockets::new(resolver_endpoint, service_endpoint))),
     };
     let response = {
         let mut snapshot = DirectNetworkSnapshot::capture(&mut route).unwrap();
-        Client::new().get_happy_eyeballs_on_snapshot(
-            &url,
-            &[],
-            &mut snapshot,
-            Duration::from_secs(6),
-        )
+        if owned {
+            Client::new().get_happy_eyeballs_on_owned_sockets(
+                &url, &[], &mut snapshot, Duration::from_secs(6),
+            )
+        } else {
+            Client::new().get_happy_eyeballs_on_snapshot(
+                &url, &[], &mut snapshot, Duration::from_secs(6),
+            )
+        }
     };
     if response.is_err() {
         resolver.stop.store(true, Ordering::Release);
@@ -359,7 +468,131 @@ fn direct_happy_eyeballs_uses_doq_and_preserves_http3_origin() {
     assert_eq!(response.status, 200);
     assert_eq!(&response.body[..], b"routed-doq");
     assert!(route.approved > 0);
+    if let Some(sockets) = &route.sockets {
+        sockets.assert_service_exchange();
+    }
     assert!(resolver_job.join());
     assert!(service_job.join());
     drop(origin_guard);
+}
+
+#[test]
+fn owner_sockets_route_ipv6_doh_and_https() {
+    use mrml_runtime::TcpListener;
+    use mrml_tls::TlsServerStream;
+
+    let service = TcpListener::bind_address(super::loopback(0)).unwrap();
+    let origin_port = service.local_port().unwrap();
+    let service_endpoint = super::loopback(origin_port);
+    let dns = TcpListener::bind_address(super::loopback(0)).unwrap();
+    let resolver_endpoint = super::loopback(dns.local_port().unwrap());
+    let (resolver, dns_job) = super::race_resolver_on_listener(
+        dns,
+        super::fixture().expect("disposable localhost fixture"),
+        b"http/1.1",
+        super::RaceDnsFixture::Ordinary,
+    );
+    let config = super::fixture().expect("disposable localhost fixture")
+        .with_protocols(&["http/1.1"]).unwrap();
+    let service_job = spawn_joinable(move || {
+        let stream = service.accept().unwrap();
+        assert_eq!(stream.peer_ip_address().unwrap().ip(), service_endpoint.ip());
+        let mut tls = TlsServerStream::accept(stream, &config).unwrap();
+        let mut request = [0; 1024];
+        let n = tls.read(&mut request).unwrap();
+        assert!(request[..n].starts_with(b"GET /owned-tcp HTTP/1.1\r\nHost: localhost:"));
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+    }).ok().unwrap();
+    let mut route = ExactServiceRoute {
+        origin_port,
+        service: service_endpoint,
+        transport: DirectTransport::Tcp,
+        approved: 0,
+        resolver,
+        sockets: Some(Shared::new(FixtureSockets::new(resolver_endpoint, service_endpoint))),
+    };
+    let url = mrml_runtime::mrml_format!("https://localhost:{origin_port}/owned-tcp");
+    let mut snapshot = DirectNetworkSnapshot::capture(&mut route).unwrap();
+    let response = Client::new().get_happy_eyeballs_on_owned_sockets(
+        &url, &[], &mut snapshot, Duration::from_secs(6),
+    ).unwrap();
+    let DirectResponse::Http1(mut response) = response else { panic!("expected HTTP/1.1") };
+    assert_eq!(&response.read_to_end(2).unwrap()[..], b"ok");
+    route.sockets.as_ref().unwrap().assert_service_exchange();
+    assert!(dns_job.join());
+    assert!(service_job.join());
+}
+
+#[test]
+fn retired_owner_socket_provider_refuses_without_runtime_fallback() {
+    let resolver_socket = UdpSocket::bind(LOOPBACK, 0).unwrap();
+    let resolver_endpoint = resolver_socket.observe_endpoints().unwrap().local();
+    let service = SocketAddr::from((LOOPBACK, 8443));
+    let mut sockets = FixtureSockets::new(resolver_endpoint, service);
+    sockets.retire_after_udp_bind = true;
+    let sockets = Shared::new(sockets);
+    let mut route = ExactServiceRoute {
+        origin_port: service.port(),
+        service,
+        transport: DirectTransport::Quic,
+        approved: 0,
+        resolver: Shared::new(EncryptedResolver::Quic(
+            DoqResolver::new("localhost", resolver_endpoint).unwrap(),
+        )),
+        sockets: Some(sockets.clone()),
+    };
+    {
+        let mut snapshot = DirectNetworkSnapshot::capture(&mut route).unwrap();
+        assert!(matches!(
+            Client::new().get_happy_eyeballs_on_owned_sockets(
+                "https://localhost:8443/",
+                &[],
+                &mut snapshot,
+                Duration::from_secs(2),
+            ),
+            Err(HappyEyeballsError::NetworkChanged)
+        ));
+    }
+    assert!(sockets.resolver_opens.load(Ordering::Acquire) > 0);
+    assert_eq!(sockets.destination_opens.load(Ordering::Acquire), 0);
+    assert_eq!(route.approved, 0);
+
+    route.sockets = None;
+    let mut snapshot = DirectNetworkSnapshot::capture(&mut route).unwrap();
+    assert!(matches!(
+        Client::new().get_happy_eyeballs_on_owned_sockets(
+            "https://localhost:8443/",
+            &[],
+            &mut snapshot,
+            Duration::from_secs(2),
+        ),
+        Err(HappyEyeballsError::NoConnection)
+    ));
+    let idle = IoBudget::new(Duration::from_millis(100));
+    assert!(matches!(
+        resolver_socket.receive_address_bounded(&mut [0; 1], &idle),
+        Err(NetError::TimeoutFailed)
+    ));
+}
+
+#[test]
+fn owned_tcp_stream_requires_the_original_operation_budget_before_tls() {
+    let listener = mrml_runtime::TcpListener::bind_address(super::loopback(0)).unwrap();
+    let peer = super::loopback(listener.local_port().unwrap());
+    let operation = IoBudget::new(Duration::from_secs(2));
+    let unrelated = IoBudget::new(Duration::from_secs(2));
+    let stream = TcpStream::connect_address_bounded(peer, unrelated).unwrap();
+    let mut server = listener.accept().unwrap();
+    server.set_read_timeout_millis(250).unwrap();
+    let result = mrml_tls::TlsClientStream::authenticate_bounded_stream(
+        "localhost",
+        peer,
+        &["http/1.1"],
+        stream,
+        &operation,
+        || panic!("stream with unrelated budget reached TLS"),
+    );
+    assert!(matches!(result, Err(mrml_tls::TlsError::Io)));
+    assert_eq!(server.read(&mut [0; 1]), Ok(0));
 }

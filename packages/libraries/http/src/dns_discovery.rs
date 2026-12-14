@@ -4,6 +4,7 @@ use super::{
     DnsError, DnsName, DnsQuestion, DnsRecord, DnsReply, DohResolver, DoqResolver, RecordType,
 };
 use crate::Url;
+use crate::direct_socket::SocketRoute;
 use crate::service_binding::{ServiceBinding, ServiceBindingMode};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -29,10 +30,11 @@ impl EncryptedResolver {
         &self,
         question: &DnsQuestion,
         budget: mrml_runtime::IoBudget,
+        sockets: &SocketRoute,
     ) -> Result<DnsReply, DnsError> {
         match self {
-            Self::Https(resolver) => resolver.query_bounded(question, budget),
-            Self::Quic(resolver) => resolver.query_bounded(question, budget),
+            Self::Https(resolver) => resolver.query_bounded(question, budget, sockets),
+            Self::Quic(resolver) => resolver.query_bounded(question, budget, sockets),
         }
     }
 
@@ -223,9 +225,10 @@ pub(crate) fn start_bounded_discovery(
     origin: &Url,
     resolver: Shared<EncryptedResolver>,
     budget: IoBudget,
+    sockets: SocketRoute,
 ) -> Result<DnsDiscovery, DiscoveryError> {
     DnsDiscovery::start_with(origin, Some(budget.clone()), move |question| {
-        resolver.query_bounded(question, budget.clone())
+        resolver.query_bounded(question, budget.clone(), &sockets)
     })
 }
 

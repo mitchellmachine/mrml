@@ -420,8 +420,20 @@ fn race_resolver_with(
     mrml_runtime::Shared<crate::dns::EncryptedResolver>,
     mrml_runtime::JoinHandle,
 ) {
-    use core::sync::atomic::{AtomicUsize, Ordering};
     let listener = TcpListener::bind_address(loopback(0)).unwrap();
+    race_resolver_on_listener(listener, config, alpn, fixture)
+}
+
+fn race_resolver_on_listener(
+    listener: TcpListener,
+    config: TlsServerConfig,
+    alpn: &'static [u8],
+    fixture: RaceDnsFixture,
+) -> (
+    mrml_runtime::Shared<crate::dns::EncryptedResolver>,
+    mrml_runtime::JoinHandle,
+) {
+    use core::sync::atomic::{AtomicUsize, Ordering};
     let port = listener.local_port().unwrap();
     let worker = spawn_joinable(move || {
         let config = mrml_runtime::Shared::new(config);

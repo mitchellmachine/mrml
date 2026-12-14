@@ -697,7 +697,7 @@ impl QuicClientConnection {
         version: QuicVersion,
         protocol: QuicAlpn,
     ) -> Result<QuicConnection, QuicError> {
-        Self::connect_endpoint_inner(host, peer, version, protocol, None)
+        Self::connect_endpoint_inner(host, peer, version, protocol, None, None)
     }
 
     pub(crate) fn connect_endpoint_bounded(
@@ -708,7 +708,18 @@ impl QuicClientConnection {
         budget: IoBudget,
     ) -> Result<QuicConnection, QuicError> {
         budget.remaining_millis().ok_or(QuicError::SocketTimeout)?;
-        Self::connect_endpoint_inner(host, peer, version, protocol, Some(budget))
+        Self::connect_endpoint_inner(host, peer, version, protocol, Some(budget), None)
+    }
+
+    pub(crate) fn connect_endpoint_on_socket(
+        host: &str,
+        peer: SocketAddr,
+        version: QuicVersion,
+        protocol: QuicAlpn,
+        budget: IoBudget,
+        socket: UdpSocket,
+    ) -> Result<QuicConnection, QuicError> {
+        Self::connect_endpoint_inner(host, peer, version, protocol, Some(budget), Some(socket))
     }
 
     fn connect_endpoint_inner(
@@ -717,6 +728,7 @@ impl QuicClientConnection {
         version: QuicVersion,
         protocol: QuicAlpn,
         budget: Option<IoBudget>,
+        socket: Option<UdpSocket>,
     ) -> Result<QuicConnection, QuicError> {
         let dns = protocol == QuicAlpn::Dns;
         let peer_pinned = dns || budget.is_some();
@@ -724,17 +736,40 @@ impl QuicClientConnection {
         if peer.port() == 0 {
             return Err(QuicError::SocketBind);
         }
-        let bind_address = match peer {
-            SocketAddr::V4(address) => {
-                let ip = if address.ip().is_loopback() { [127, 0, 0, 1] } else { [0; 4] };
-                SocketAddr::from((ip, 0))
+        let socket = match socket {
+            Some(socket) => {
+                let local = socket
+                    .observe_endpoints()
+                    .ok()
+                    .and_then(|observed| observed.concrete_local());
+                if !local.is_some_and(|local| local.is_ipv4() == peer.is_ipv4()) {
+                    return Err(QuicError::SocketBind);
+                }
+                socket
             }
-            SocketAddr::V6(address) => {
-                let ip = if address.ip().is_loopback() { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
-                SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 0))
+            None => {
+                let bind_address = match peer {
+                    SocketAddr::V4(address) => {
+                        let ip = if address.ip().is_loopback() {
+                            [127, 0, 0, 1]
+                        } else {
+                            [0; 4]
+                        };
+                        SocketAddr::from((ip, 0))
+                    }
+                    SocketAddr::V6(address) => {
+                        let ip = if address.ip().is_loopback() {
+                            Ipv6Addr::LOCALHOST
+                        } else {
+                            Ipv6Addr::UNSPECIFIED
+                        };
+                        SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 0))
+                    }
+                };
+                UdpSocket::bind_address(bind_address).map_err(|_| QuicError::SocketBind)?
             }
         };
-        let socket = Shared::new(UdpSocket::bind_address(bind_address).map_err(|_| QuicError::SocketBind)?);
+        let socket = Shared::new(socket);
         socket
             .set_read_timeout_millis(30_000)
             .map_err(|_| QuicError::SocketTimeout)?;

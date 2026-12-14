@@ -75,18 +75,24 @@ impl DoqResolver {
         &self,
         question: &DnsQuestion,
         budget: mrml_runtime::IoBudget,
+        sockets: &crate::direct_socket::SocketRoute,
     ) -> Result<DnsReply, DnsError> {
-        self.query_with_budget(question, Some(budget))
+        self.query_with_budget(question, Some((budget, sockets)))
     }
 
     fn query_with_budget(
         &self,
         question: &DnsQuestion,
-        budget: Option<mrml_runtime::IoBudget>,
+        budget: Option<(mrml_runtime::IoBudget, &crate::direct_socket::SocketRoute)>,
     ) -> Result<DnsReply, DnsError> {
         let mut connection = match budget {
-            Some(budget) => QuicClientConnection::connect_endpoint_bounded(
-                &self.host, self.endpoint, self.version, QuicAlpn::Dns, budget,
+            Some((budget, sockets)) => sockets.quic(
+                crate::direct_socket::DirectSocketPurpose::Resolver,
+                &self.host,
+                self.endpoint,
+                self.version,
+                QuicAlpn::Dns,
+                budget,
             ),
             None => QuicClientConnection::connect_endpoint_with_protocol(
             &self.host,

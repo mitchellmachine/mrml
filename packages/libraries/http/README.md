@@ -237,6 +237,16 @@ snapshot. Loss of observation or subscription shutdown retires that source, so a
 new subscription must collect fresh state. The client checks both the owner's
 generation and the observation revision through request dispatch.
 
+`Client::get_happy_eyeballs_on_owned_sockets` requires the owner to supply a
+`DirectSocketProvider` for the captured generation. The provider opens fresh
+authorized TCP streams or concretely bound UDP sockets for the exact resolver
+or service endpoint. The provider remains responsible for the network
+binding and reports retirement to worker threads. TCP checks the connected
+peer and operation budget before TLS. UDP checks the concrete local bind and
+address family before sending QUIC Initial packets. The captured resolver
+and existing TLS hostname checks still govern authentication. A missing
+provider or a retired generation stops this path.
+
 A caller can subscribe a read-only runtime `RouteChangeMonitor` before invoking
 `DirectNetworkChanges::observe_with_host_routes`. On Windows this covers route,
 interface and unicast-address notifications. On x86-64 Linux it watches

@@ -2,6 +2,8 @@
 //! See sections 4–7 and 9. A DNS result is only a candidate for the caller's route.
 
 use crate::address_selection::DestinationPreference;
+pub use crate::direct_socket::{DirectSocketProvider, DirectSocketPurpose};
+use crate::direct_socket::SocketRoute;
 pub use crate::address_selection::{PathTransport, SelectedSource};
 #[path = "direct_network_snapshot.rs"]
 mod direct_network_snapshot;
@@ -18,7 +20,7 @@ use crate::service_binding::{
 };
 use crate::{
     Client, Http2ClientConnection, Http2Response, Http3ClientConnection, Http3Response, HttpError,
-    QuicClientConnection, QuicVersion, Response, Url, valid_header, valid_value,
+    QuicVersion, Response, Url, valid_header, valid_value,
 };
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::time::Duration;
@@ -226,17 +228,20 @@ impl Connection {
         candidate: Candidate,
         budget: IoBudget,
         tcp_connected: impl FnOnce(),
+        sockets: &SocketRoute,
     ) -> Result<Self, HttpError> {
         match candidate.transport {
             DirectTransport::Tcp => {
-                let tls = TlsClientStream::connect_endpoint_bounded_with_progress(
-                    origin,
-                    candidate.endpoint,
-                    &["h2", "http/1.1"],
-                    budget,
-                    tcp_connected,
-                )
-                .map_err(|_| HttpError::Tls)?;
+                let tls = sockets
+                    .tls(
+                        DirectSocketPurpose::Destination,
+                        origin,
+                        candidate.endpoint,
+                        &["h2", "http/1.1"],
+                        budget,
+                        tcp_connected,
+                    )
+                    .map_err(|_| HttpError::Tls)?;
                 match tls.negotiated_protocol() {
                     Some("h2") => Http2ClientConnection::from_bounded_tls(tls).map(Self::Http2),
                     Some("http/1.1") => Ok(Self::Http1(tls)),
@@ -245,14 +250,16 @@ impl Connection {
                 }
             }
             DirectTransport::Quic => {
-                let quic = QuicClientConnection::connect_endpoint_bounded(
-                    origin,
-                    candidate.endpoint,
-                    QuicVersion::V1,
-                    QuicAlpn::Http3,
-                    budget,
-                )
-                .map_err(|_| HttpError::Tls)?;
+                let quic = sockets
+                    .quic(
+                        DirectSocketPurpose::Destination,
+                        origin,
+                        candidate.endpoint,
+                        QuicVersion::V1,
+                        QuicAlpn::Http3,
+                        budget,
+                    )
+                    .map_err(|_| HttpError::Tls)?;
                 Http3ClientConnection::from_authenticated_quic(quic).map(Self::Http3)
             }
         }
@@ -282,16 +289,35 @@ impl Client {
         route: &mut impl DirectRoutePolicy,
         timeout: Duration,
     ) -> Result<DirectResponse, HappyEyeballsError> {
+        self.get_happy_eyeballs_via(url, headers, resolver, route, timeout, SocketRoute::Runtime)
+    }
+
+    pub(crate) fn get_happy_eyeballs_via(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        resolver: Shared<EncryptedResolver>,
+        route: &mut impl DirectRoutePolicy,
+        timeout: Duration,
+        sockets: SocketRoute,
+    ) -> Result<DirectResponse, HappyEyeballsError> {
         let origin = Url::parse(url)?;
         validate_request_head(&origin, &self.user_agent, headers)?;
         if timeout.is_zero() || timeout > MAX_BUDGET {
             return Err(HappyEyeballsError::Deadline);
         }
         let budget = IoBudget::new(timeout);
-        let (winner, connection) = connect(&origin, resolver, route, budget.clone())?;
+        let result = connect(&origin, resolver, route, budget.clone(), &sockets);
+        if matches!(&sockets, SocketRoute::Owner(_))
+            && (!route.network_is_current() || !sockets.is_current())
+        {
+            return Err(HappyEyeballsError::NetworkChanged);
+        }
+        let (winner, connection) = result?;
         if !route.network_is_current()
             || !route.permits_endpoint(&origin, winner.endpoint, winner.transport)
             || !route.network_is_current()
+            || !sockets.is_current()
         {
             return Err(HappyEyeballsError::NetworkChanged);
         }
@@ -982,8 +1008,9 @@ fn connect<R: DirectRoutePolicy>(
     resolver: Shared<EncryptedResolver>,
     route: &mut R,
     budget: IoBudget,
+    sockets: &SocketRoute,
 ) -> Result<(Candidate, Connection), HappyEyeballsError> {
-    if !route.network_is_current() {
+    if !route.network_is_current() || !sockets.is_current() {
         return Err(HappyEyeballsError::NetworkChanged);
     }
     let mut plan = Plan::new(
@@ -993,8 +1020,9 @@ fn connect<R: DirectRoutePolicy>(
     )?;
     let https_lookup =
         DnsQuestion::for_https_origin(origin).map_err(|_| HappyEyeballsError::Discovery)?;
-    let mut discovery = start_bounded_discovery(origin, resolver.clone(), budget.clone())
-        .map_err(|_| HappyEyeballsError::Discovery)?;
+    let mut discovery =
+        start_bounded_discovery(origin, resolver.clone(), budget.clone(), sockets.clone())
+            .map_err(|_| HappyEyeballsError::Discovery)?;
     let timeout = budget.duration();
     let (answer_tx, answers) = blocking_channel(2 * MAX_TARGETS);
     let (attempt_tx, attempts) = blocking_channel::<AttemptEvent>(2 * MAX_ACTIVE);
@@ -1009,12 +1037,13 @@ fn connect<R: DirectRoutePolicy>(
     let mut prefix_deadline = None;
     if plan.nat64.is_none() && route.discover_nat64() {
         let resolver = resolver.clone();
+        let sockets = sockets.clone();
         let budget = budget.capped(PREF64_TIMEOUT);
         prefix_deadline = Some(budget.duration());
         let worker = spawn_joinable(move || {
             let prefix = DnsQuestion::new("ipv4only.arpa", RecordType::Aaaa)
                 .ok()
-                .and_then(|question| resolver.query_bounded(&question, budget.clone()).ok())
+                .and_then(|question| resolver.query_bounded(&question, budget.clone(), &sockets).ok())
                 .and_then(|reply| {
                     let mut addresses = [None; MAX_ADDRESSES];
                     for (slot, record) in addresses.iter_mut().zip(reply.records()) {
@@ -1037,7 +1066,7 @@ fn connect<R: DirectRoutePolicy>(
         if budget.remaining_millis().is_none() {
             return Err(HappyEyeballsError::Deadline);
         }
-        if !route.network_is_current() {
+        if !route.network_is_current() || !sockets.is_current() {
             return Err(HappyEyeballsError::NetworkChanged);
         }
         let now = budget.elapsed();
@@ -1060,10 +1089,11 @@ fn connect<R: DirectRoutePolicy>(
                                         family,
                                     );
                                     let resolver = resolver.clone();
+                                    let sockets = sockets.clone();
                                     let budget = budget.capped(Duration::from_secs(3));
                                     let output = answer_tx.clone();
                                     let worker = spawn_joinable(move || {
-                                        let answer = resolver.query_bounded(&question, budget.clone()).map(|mut reply| {
+                                        let answer = resolver.query_bounded(&question, budget.clone(), &sockets).map(|mut reply| {
                                             reply.stamp_discovery_receipt(budget.elapsed());
                                             reply
                                         });
@@ -1197,10 +1227,13 @@ fn connect<R: DirectRoutePolicy>(
                     .iter_mut()
                     .find(|slot| slot.is_none())
                     .ok_or(HappyEyeballsError::Worker)?;
+                let sockets = sockets.clone();
                 let worker = spawn_joinable(move || {
-                    let result = Connection::establish(&host, candidate, budget.clone(), || {
+                    let tcp_connected = || {
                         let _ = tx.try_send(AttemptEvent::TcpConnected(serial, budget.elapsed()));
-                    });
+                    };
+                    let result =
+                        Connection::establish(&host, candidate, budget.clone(), tcp_connected, &sockets);
                     let _ = tx.try_send(AttemptEvent::Finished(serial, candidate, result));
                 })
                 .map_err(|_| HappyEyeballsError::Worker)?;

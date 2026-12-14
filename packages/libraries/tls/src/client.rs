@@ -834,6 +834,31 @@ impl TlsClientStream {
         connected: impl FnOnce(),
     ) -> Result<Self, TlsError> {
         let stream = TcpStream::connect_address_bounded(endpoint, budget).map_err(|_| TlsError::Io)?;
+        Self::authenticate_connected_stream(host, protocols, stream, connected)
+    }
+
+    /// Authenticate the original host over an existing, owner-supplied TCP
+    /// stream. Verify its peer and operation budget before sending TLS bytes.
+    pub fn authenticate_bounded_stream(
+        host: &str,
+        endpoint: core::net::SocketAddr,
+        protocols: &[&str],
+        stream: TcpStream,
+        budget: &mrml_runtime::IoBudget,
+        connected: impl FnOnce(),
+    ) -> Result<Self, TlsError> {
+        if !stream.is_bounded_by(budget) || stream.peer_ip_address().ok() != Some(endpoint) {
+            return Err(TlsError::Io);
+        }
+        Self::authenticate_connected_stream(host, protocols, stream, connected)
+    }
+
+    fn authenticate_connected_stream(
+        host: &str,
+        protocols: &[&str],
+        stream: TcpStream,
+        connected: impl FnOnce(),
+    ) -> Result<Self, TlsError> {
         connected();
         stream.set_no_delay(true).map_err(|_| TlsError::Io)?;
         Self::handshake(stream, host, protocols, None, None)

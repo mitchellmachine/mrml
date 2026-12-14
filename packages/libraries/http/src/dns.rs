@@ -392,14 +392,15 @@ impl DohResolver {
         &self,
         question: &DnsQuestion,
         budget: mrml_runtime::IoBudget,
+        sockets: &crate::direct_socket::SocketRoute,
     ) -> Result<DnsReply, DnsError> {
-        self.query_with_transport(question, Some(budget))
+        self.query_with_transport(question, Some((budget, sockets)))
     }
 
     fn query_with_transport(
         &self,
         question: &DnsQuestion,
-        budget: Option<mrml_runtime::IoBudget>,
+        budget: Option<(mrml_runtime::IoBudget, &crate::direct_socket::SocketRoute)>,
     ) -> Result<DnsReply, DnsError> {
         let mut wire = [0; HEADER_LEN + MAX_NAME + 4];
         let end = question.encode(&mut wire);
@@ -408,11 +409,17 @@ impl DohResolver {
             None => Client::new().request_endpoint(
                 &self.url, self.endpoint, "POST", &headers, false, &wire[..end],
             ),
-            Some(budget) => {
-                let stream = mrml_tls::TlsClientStream::connect_endpoint_bounded(
-                    &self.url.host, self.endpoint, &[], budget,
-                )
-                .map_err(|_| DnsError::Transport(HttpError::Tls))?;
+            Some((budget, sockets)) => {
+                let stream = sockets
+                    .tls(
+                        crate::direct_socket::DirectSocketPurpose::Resolver,
+                        &self.url.host,
+                        self.endpoint,
+                        &[],
+                        budget,
+                        || {},
+                    )
+                    .map_err(|_| DnsError::Transport(HttpError::Tls))?;
                 Client::new().request_on_stream(
                     &self.url, stream, "POST", &headers, false, &wire[..end],
                 )

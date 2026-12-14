@@ -7,6 +7,7 @@ use mrml_tls::TlsClientStream;
 mod address_selection;
 mod crlset_update;
 pub mod happy_eyeballs;
+mod direct_socket;
 mod http2;
 mod http3;
 mod huffman;

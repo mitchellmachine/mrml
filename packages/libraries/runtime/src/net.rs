@@ -305,6 +305,16 @@ impl TcpStream {
         Ok(())
     }
 
+    /// Check whether a transferred stream still uses this operation's
+    /// cancellation signal and a deadline no later than its deadline.
+    pub fn is_bounded_by(&self, operation: &IoBudget) -> bool {
+        self.budget.as_ref().is_some_and(|budget| {
+            core::ptr::eq(&*budget.cancelled, &*operation.cancelled)
+                && budget.duration <= operation.duration
+                && budget.remaining_millis().is_some()
+        })
+    }
+
     pub fn peer_address(&self) -> Result<SocketAddress, NetError> {
         self.native
             .peer_address()

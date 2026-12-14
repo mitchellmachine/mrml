@@ -5,6 +5,7 @@ use core::time::Duration;
 use mrml_runtime::{RouteChangeMonitor, Shared};
 
 use crate::{Client, Url, dns::EncryptedResolver};
+use crate::direct_socket::{DirectSocketProvider, SocketRoute};
 
 use super::{
     DirectResponse, DirectRoutePolicy, DirectTransport, HappyEyeballsError, Nat64Prefix,
@@ -26,6 +27,16 @@ pub trait DirectNetworkOwner: DirectRoutePolicy {
         &self,
         generation: Self::Generation,
     ) -> Option<Shared<EncryptedResolver>>;
+
+    /// Return a provider confined to the same generation as the resolver.
+    /// The provider must report retirement from the worker threads as well.
+    /// A missing provider makes the owned-socket entry point unavailable.
+    fn sockets_for_generation(
+        &self,
+        _generation: Self::Generation,
+    ) -> Option<Shared<dyn DirectSocketProvider>> {
+        None
+    }
 }
 
 /// Tracks notifications from one existing platform route observation scope.
@@ -286,6 +297,30 @@ impl Client {
             snapshot.resolver.clone(),
             &mut snapshot.route,
             timeout,
+        )
+    }
+
+    /// Use the same generation's resolver, admission and socket provider for
+    /// every DNS query and destination attempt. A retired or absent provider
+    /// never falls back to runtime socket creation.
+    pub fn get_happy_eyeballs_on_owned_sockets<O: DirectNetworkOwner>(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        snapshot: &mut DirectNetworkSnapshot<'_, O>,
+        timeout: Duration,
+    ) -> Result<DirectResponse, HappyEyeballsError> {
+        let provider = snapshot
+            .route
+            .observe(|owner| owner.sockets_for_generation(snapshot.route.generation))?
+            .ok_or(HappyEyeballsError::NoConnection)?;
+        self.get_happy_eyeballs_via(
+            url,
+            headers,
+            snapshot.resolver.clone(),
+            &mut snapshot.route,
+            timeout,
+            SocketRoute::Owner(provider),
         )
     }
 }
