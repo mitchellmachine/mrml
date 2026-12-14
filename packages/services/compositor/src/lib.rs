@@ -1,5 +1,8 @@
 #![no_std]
 
+#[cfg(test)]
+mod hosted_readout;
+
 mod boot_panel;
 mod boot_scanout;
 pub use boot_scanout::{
