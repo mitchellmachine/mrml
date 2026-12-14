@@ -51,6 +51,29 @@ pub struct FixedPeerRouteId {
     generation: u64,
 }
 
+/// Instantaneous readback from the owning runtime and binding. These values
+/// carry no endpoint, capability, release confirmation, or right to send.
+/// A caller must repeat the owner check before using a route after a state
+/// transition; a saved snapshot cannot keep the binding admitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FixedPeerRouteSnapshot {
+    route: FixedPeerRouteId,
+    owner: TaskId,
+    directions: [(TaskId, ObjectId); 2],
+}
+
+impl FixedPeerRouteSnapshot {
+    pub const fn route_id(self) -> FixedPeerRouteId {
+        self.route
+    }
+    pub const fn owner(self) -> TaskId {
+        self.owner
+    }
+    pub const fn directions(self) -> [(TaskId, ObjectId); 2] {
+        self.directions
+    }
+}
+
 impl FixedPeerBinding {
     pub const fn route_id(&self) -> FixedPeerRouteId {
         FixedPeerRouteId {
@@ -97,6 +120,24 @@ pub enum FixedPeerError {
 }
 
 impl<const TASKS: usize, const CAPS: usize> TaskRuntime<TASKS, CAPS> {
+    /// Inspect only an existing binding's exact task and endpoint identities.
+    /// The same runtime must still own both task-local SIGNAL rights and the
+    /// owner's CONTROL rights. This readback does not retain those rights.
+    pub fn snapshot_fixed_peer(
+        &self,
+        binding: &FixedPeerBinding,
+    ) -> Result<FixedPeerRouteSnapshot, FixedPeerError> {
+        self.authorize_fixed_peer(binding)?;
+        Ok(FixedPeerRouteSnapshot {
+            route: binding.route_id(),
+            owner: binding.owner,
+            directions: binding
+                .directions
+                .each_ref()
+                .map(|direction| (direction.sender, direction.endpoint.object())),
+        })
+    }
+
     /// Called by trusted owner installation with two already-issued endpoint
     /// objects and task-local handles. Both CONTROL handles must resolve in
     /// the same owner's capability space. No capability is created or copied.
@@ -351,19 +392,28 @@ impl<'a> LauncherReceiptRoute<'a> {
         reply_object: ObjectId,
         expected: &'a [u8],
     ) -> Result<Self, FixedPeerError> {
-        runtime.authorize_fixed_peer(binding)?;
+        let snapshot = runtime.snapshot_fixed_peer(binding)?;
         if launcher == network
-            || !binding.directions.iter().any(|direction|
-                direction.sender == launcher && direction.endpoint.object() == control_object)
-            || !binding.directions.iter().any(|direction|
-                direction.sender == network && direction.endpoint.object() == reply_object)
+            || !snapshot
+                .directions()
+                .iter()
+                .any(|&(sender, object)| sender == launcher && object == control_object)
+            || !snapshot
+                .directions()
+                .iter()
+                .any(|&(sender, object)| sender == network && object == reply_object)
         {
             return Err(FixedPeerError::Unauthorized);
         }
         if expected.is_empty() || expected.len() > MAX_HEADER + MAX_DATA {
             return Err(FixedPeerError::PacketSize);
         }
-        Ok(Self { binding, launcher, network, expected })
+        Ok(Self {
+            binding,
+            launcher,
+            network,
+            expected,
+        })
     }
 
     pub fn confirm<const TASKS: usize, const CAPS: usize>(
@@ -394,11 +444,11 @@ impl<'a> NetworkPacketDispatcher<'a> {
         installed: Option<&'a mut FixedPeerBinding>,
     ) -> Result<Self, FixedPeerError> {
         if let Some(binding) = installed.as_deref() {
-            runtime.authorize_fixed_peer(binding)?;
-            if !binding
-                .directions
+            let snapshot = runtime.snapshot_fixed_peer(binding)?;
+            if !snapshot
+                .directions()
                 .iter()
-                .any(|direction| direction.sender == network)
+                .any(|&(sender, _)| sender == network)
             {
                 return Err(FixedPeerError::Unauthorized);
             }
@@ -482,11 +532,12 @@ impl<'a> NetworkPacketDispatcher<'a> {
         self.network == Some(network)
             && self.binding.as_deref().is_some_and(|binding| {
                 network != peer
-                    && binding
-                        .directions
-                        .iter()
-                        .any(|direction| direction.sender == peer)
-                    && runtime.authorize_fixed_peer(binding).is_ok()
+                    && runtime.snapshot_fixed_peer(binding).is_ok_and(|snapshot| {
+                        snapshot
+                            .directions()
+                            .iter()
+                            .any(|&(sender, _)| sender == peer)
+                    })
             })
     }
 }
@@ -504,6 +555,51 @@ mod tests {
                 UserContext::new(PhysAddr::new(root).unwrap(), 0x40_0000, 0x70_0000).unwrap(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn route_snapshot_comes_from_the_current_runtime_and_live_capabilities() {
+        let mut runtime = TaskRuntime::<3, 2>::new(1000, 1).unwrap();
+        let owner = task(&mut runtime, 0x20_0000);
+        let launcher = task(&mut runtime, 0x30_0000);
+        let network = task(&mut runtime, 0x40_0000);
+        let control = ObjectId(91);
+        let reply = ObjectId(92);
+        let [forward, reverse] = [(launcher, control), (network, reply)].map(|(sender, object)| {
+            let owner_control = runtime
+                .capabilities_mut(owner)
+                .unwrap()
+                .insert(object, Rights::CONTROL)
+                .unwrap();
+            let sender_signal = runtime
+                .capabilities_mut(sender)
+                .unwrap()
+                .insert(object, Rights::SIGNAL)
+                .unwrap();
+            FixedPeerDirection::new(sender, Endpoint::new(object), sender_signal, owner_control)
+        });
+        let revoke = forward.signal;
+        let binding = runtime.install_fixed_peer(owner, forward, reverse).unwrap();
+        let snapshot = runtime.snapshot_fixed_peer(&binding).unwrap();
+        assert_eq!(snapshot.route_id(), binding.route_id());
+        assert_eq!(snapshot.owner(), owner);
+        assert_eq!(
+            snapshot.directions(),
+            [(launcher, control), (network, reply)]
+        );
+
+        let other = TaskRuntime::<3, 2>::new(1000, 1).unwrap();
+        assert_eq!(
+            other.snapshot_fixed_peer(&binding),
+            Err(FixedPeerError::Unauthorized)
+        );
+        runtime.revoke_capability(launcher, revoke).unwrap();
+        assert_eq!(
+            runtime.snapshot_fixed_peer(&binding),
+            Err(FixedPeerError::Unauthorized)
+        );
+        // The saved value has not changed, but it cannot renew a revoked route.
+        assert_eq!(snapshot.route_id(), binding.route_id());
     }
 
     #[test]
