@@ -217,28 +217,29 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
     ///
     /// The visitor runs synchronously under this immutable model borrow.
     /// A valid empty parent makes no calls. Parent validation precedes visits.
-    /// The walk uses four temporary rows and reuses the paging scratch of up
-    /// to N entry references, scanning and sorting at most N entries per page.
+    /// Uses N reference slots, scans each occupied entry position once and
+    /// sorts the live references once before calling the visitor.
     pub fn visit_children(
         &self,
         parent: StorageObjectId,
+        visit: impl FnMut(StorageName, StorageObjectId, StorageObjectKind),
+    ) -> Result<(), GigaFsModelError> {
+        self.visit_children_with_probe(parent, visit, || {})
+    }
+
+    fn visit_children_with_probe(
+        &self,
+        parent: StorageObjectId,
         mut visit: impl FnMut(StorageName, StorageObjectId, StorageObjectKind),
+        probe: impl FnMut(),
     ) -> Result<(), GigaFsModelError> {
         let directory = self.directory(parent)?;
-        let mut page = [None; 4];
-        let mut cursor = None;
-        loop {
-            let (written, next) = directory.enumerate_live_page_as(cursor, &mut page, |entry| {
-                Some((entry.name(), entry.object(), entry.kind()))
-            })?;
-            for &(name, id, kind) in page[..written].iter().flatten() {
-                visit(name, id, kind);
-            }
-            let Some(next) = next else {
-                return Ok(());
-            };
-            cursor = Some(next);
+        let mut entries = [None; N];
+        let count = directory.collect_page_candidates(None, &mut entries, probe);
+        for entry in entries[..count].iter().flatten() {
+            visit(entry.name(), entry.object(), entry.kind());
         }
+        Ok(())
     }
 
     /// Writes the current directory bindings from ancestor (excluded) to target
@@ -1059,27 +1060,39 @@ mod tests {
 
     #[test]
     fn borrowed_visit_matches_typed_listing_across_pages() {
-        let mut model = GigaFsNestedModel::<2, 6>::new(volume()).unwrap();
+        let mut model = GigaFsNestedModel::<2, 10>::new(volume()).unwrap();
         let root = model.root();
-        for label in ["z", "a", "\u{e9}", "e\u{301}", "a0"] {
-            model.create(root, name(label), StorageObjectKind::File).unwrap();
-        }
         model.create(root, name("inner"), StorageObjectKind::Directory).unwrap();
+        let labels = ["z", "a", "\u{e9}", "e\u{301}", "a0", "b", "q", "A", "aa"];
         let sentinel = (name("unused"), root, StorageObjectKind::File);
-        let mut expected = [sentinel; 6];
-        let written = model.enumerate_typed(root, &mut expected).unwrap();
-        let mut visited = 0;
-
-        model
-            .visit_children(root, |label, object, kind| {
+        let mut inserted = 0;
+        for size in [1, 4, 5, 10] {
+            for &label in &labels[inserted..size - 1] {
+                model.create(root, name(label), StorageObjectKind::File).unwrap();
+            }
+            inserted = size - 1;
+            let mut expected = [sentinel; 10];
+            assert_eq!(model.enumerate_typed(root, &mut expected), Ok(size));
+            let mut visited = 0;
+            let mut probes = 0;
+            let mut observe = |label, object, kind| {
                 assert_eq!((label, object, kind), expected[visited]);
                 assert_eq!(model.resolve_typed(root, &[label]), Ok((object, kind)));
                 visited += 1;
-            })
-            .unwrap();
+            };
+            model.visit_children(root, &mut observe).unwrap();
+            assert_eq!(visited, size);
 
-        assert_eq!(visited, written);
-        assert_eq!(visited, 6);
+            let mut visited = 0;
+            model
+                .visit_children_with_probe(root, |label, object, kind| {
+                    assert_eq!((label, object, kind), expected[visited]);
+                    visited += 1;
+                }, || probes += 1)
+                .unwrap();
+            assert_eq!(visited, size);
+            assert_eq!(probes, size);
+        }
     }
 
     #[test]

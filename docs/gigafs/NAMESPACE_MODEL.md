@@ -59,6 +59,16 @@ ID. Retirement releases its directory slot, keeps the old ID retired,
 and invalidates that parent's continuation. The root and nonempty
 directories are ineligible.
 
+The nested model's visit_children method calls a synchronous visitor for each
+immediate child, in exact UTF-8 byte order, under one immutable model borrow.
+It first checks the supplied parent, then scans the occupied positions once
+and sorts the live references once in scratch sized for N references, where
+N is the configured per-directory capacity. An empty directory makes no
+callbacks. The former four-row traversal scanned 30 positions for ten live
+entries over three pages. The single-pass traversal scans ten. Callback work
+has its own resource cost. The method returns when the traversal completes
+and exposes no snapshot or suspended cursor.
+
 Nested inspection reads a child's native name, kind, and stable ID under
 an explicit parent. An optional expected ID rejects a stale name binding.
 Inspection leaves the directory generation and outstanding continuations

@@ -219,7 +219,7 @@ impl<const N: usize> DirectoryState<N> {
         Ok((written, continuation))
     }
 
-    fn collect_page_candidates<'a>(
+    pub(super) fn collect_page_candidates<'a>(
         &'a self,
         after: Option<StorageName>,
         candidates: &mut [Option<&'a DirectoryEntry>; N],
