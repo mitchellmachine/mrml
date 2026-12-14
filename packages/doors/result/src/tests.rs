@@ -762,6 +762,45 @@ mod stderr {
     }
 
     #[test]
+    fn two_instances_keep_interleaved_stdout_and_stderr_order_independent() {
+        let mut left = Instance::new(b"left ok\n".len());
+        let mut right = Instance::new(b"R ok\n".len());
+        let left_endpoint = left.collector.endpoint();
+        let right_endpoint = right.collector.endpoint();
+        assert_ne!(left_endpoint, right_endpoint);
+        let mut left_stderr =
+            StderrGrant::new(left_endpoint, ConsoleBudget::new(b"L note\n".len()).unwrap());
+        let mut right_stderr =
+            StderrGrant::new(right_endpoint, ConsoleBudget::new(b"right note\n".len()).unwrap());
+
+        left.record(0, GuestResultEvent::Stdout(b"left ")).unwrap();
+        right_stderr.record(&mut right, 0, b"right ").unwrap();
+        left_stderr.record(&mut left, 1, b"L ").unwrap();
+        right.record(1, GuestResultEvent::Stdout(b"R ")).unwrap();
+        right_stderr.record(&mut right, 2, b"note\n").unwrap();
+        left.record(2, GuestResultEvent::Stdout(b"ok\n")).unwrap();
+        right.record(3, GuestResultEvent::Stdout(b"ok\n")).unwrap();
+        left_stderr.record(&mut left, 3, b"note\n").unwrap();
+
+        right.record(4, GuestResultEvent::Exit(WIDE_EXIT)).unwrap();
+        let retired_right = right.retire();
+        let (right_result, right_errors) = right_stderr.validate(&mut right, &retired_right).unwrap();
+        assert_eq!(right_result.endpoint(), right_endpoint);
+        assert_eq!(right_result.stdout(), b"R ok\n");
+        assert_eq!(right_errors, b"right note\n");
+        assert_eq!(right_result.guest_exit_code(), WIDE_EXIT);
+        assert_eq!(left.collector.state(), ResultState::Receiving);
+
+        left.record(4, GuestResultEvent::Exit(0)).unwrap();
+        let retired_left = left.retire();
+        let (left_result, left_errors) = left_stderr.validate(&mut left, &retired_left).unwrap();
+        assert_eq!(left_result.endpoint(), left_endpoint);
+        assert_eq!(left_result.stdout(), b"left ok\n");
+        assert_eq!(left_errors, b"L note\n");
+        assert_eq!(left_result.guest_exit_code(), 0);
+    }
+
+    #[test]
     fn independent_stderr_grant_works_with_a_zero_stdout_budget() {
         let mut instance = Instance::new(0);
         let mut stderr =
