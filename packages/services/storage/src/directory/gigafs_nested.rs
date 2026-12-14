@@ -50,6 +50,13 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         self.root
     }
 
+    /// Counts vacant directory records across the synthetic model.
+    /// The root occupies a slot. Files occupy only a parent entry.
+    /// This count covers one capacity limit and does not predict creation success.
+    pub fn remaining_directory_slots(&self) -> usize {
+        self.directories.iter().filter(|slot| slot.is_none()).count()
+    }
+
     pub fn lookup(
         &self,
         parent: StorageObjectId,
@@ -88,6 +95,32 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
             let entry = directory.entry(index).ok_or(DirectoryError::InvalidState)?;
             if entry.object() == child {
                 return Ok((entry.name(), entry.kind()));
+            }
+        }
+        Err(DirectoryError::NotFound.into())
+    }
+
+    /// Finds the current parent, native name and kind for a stable object ID.
+    /// The root has no binding and returns None. A missing local ID returns
+    /// NotFound. This synthetic read visits at most D directory slots and
+    /// D times N entry slots, using constant scratch.
+    pub fn locate_binding(
+        &self,
+        object: StorageObjectId,
+    ) -> Result<Option<(StorageObjectId, StorageName, StorageObjectKind)>, GigaFsModelError> {
+        if object.volume() != self.root.volume() {
+            return Err(DirectoryError::WrongVolume.into());
+        }
+        if object == self.root {
+            return Ok(None);
+        }
+        for parent in self.directories.iter().flatten() {
+            if let Some(entry) = parent.entries[..parent.len()]
+                .iter()
+                .flatten()
+                .find(|entry| entry.object() == object)
+            {
+                return Ok(Some((parent.object(), entry.name(), entry.kind())));
             }
         }
         Err(DirectoryError::NotFound.into())
@@ -824,6 +857,85 @@ mod tests {
         assert_eq!(path, expected);
     }
 
+    #[test]
+    fn locate_binding_follows_rename_and_move_without_invalidating_a_page() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let left = model.create(root, name("left"), StorageObjectKind::Directory).unwrap();
+        let right = model.create(root, name("right"), StorageObjectKind::Directory).unwrap();
+        let file = model.create(left, name("old"), StorageObjectKind::File).unwrap();
+        let tail = model.create(right, name("tail"), StorageObjectKind::File).unwrap();
+        assert_eq!(model.locate_binding(root), Ok(None));
+        assert_eq!(
+            model.locate_binding(left),
+            Ok(Some((root, name("left"), StorageObjectKind::Directory)))
+        );
+        assert_eq!(
+            model.locate_binding(file),
+            Ok(Some((left, name("old"), StorageObjectKind::File)))
+        );
+        model.rename(left, name("old"), file, name("renamed")).unwrap();
+        assert_eq!(
+            model.locate_binding(file),
+            Ok(Some((left, name("renamed"), StorageObjectKind::File)))
+        );
+        model.move_empty_file(left, name("renamed"), file, right, name("moved")).unwrap();
+        let mut page = [(name("unused"), root)];
+        let (_, cursor) = model.enumerate_page(right, None, &mut page).unwrap();
+        assert!(cursor.is_some());
+        let next_id = model.allocator.peek();
+        assert_eq!(
+            model.locate_binding(file),
+            Ok(Some((right, name("moved"), StorageObjectKind::File)))
+        );
+        let foreign = GigaFsNestedModel::<1, 1>::new(VolumeId::new([8; 16]).unwrap()).unwrap();
+        assert_eq!(
+            model.locate_binding(foreign.root()),
+            Err(DirectoryError::WrongVolume.into())
+        );
+        assert_eq!(model.allocator.peek(), next_id);
+        assert_eq!(model.enumerate_page(right, cursor, &mut page), Ok((1, None)));
+        assert_eq!(page, [(name("tail"), tail)]);
+        model.remove_empty_file(right, name("moved"), file).unwrap();
+        assert_eq!(model.locate_binding(file), Err(DirectoryError::NotFound.into()));
+    }
+
+    #[test]
+    fn remaining_directory_slots_track_retirement_independently_of_parent_entries() {
+        let mut model = GigaFsNestedModel::<2, 3>::new(volume()).unwrap();
+        let root = model.root();
+        assert_eq!(model.remaining_directory_slots(), 1);
+        let directory = model
+            .create(root, name("dir"), StorageObjectKind::Directory)
+            .unwrap();
+        assert_eq!(model.remaining_directory_slots(), 0);
+        let file = model
+            .create(root, name("file"), StorageObjectKind::File)
+            .unwrap();
+        assert_eq!(model.child_summary(root).unwrap().remaining_slots, 1);
+        assert_eq!(
+            model.create(root, name("other"), StorageObjectKind::Directory),
+            Err(DirectoryError::Capacity.into())
+        );
+
+        let mut output = [(name("unused"), root)];
+        let (_, cursor) = model.enumerate_page(root, None, &mut output).unwrap();
+        assert!(cursor.is_some());
+        let next_id = model.allocator.peek();
+        assert_eq!(model.remaining_directory_slots(), 0);
+        assert_eq!(model.allocator.peek(), next_id);
+        assert_eq!(model.enumerate_page(root, cursor, &mut output), Ok((1, None)));
+        assert_eq!(output, [(name("file"), file)]);
+
+        model.retire_empty_directory(root, name("dir"), directory).unwrap();
+        assert_eq!(model.remaining_directory_slots(), 1);
+        let recreated = model
+            .create(root, name("dir"), StorageObjectKind::Directory)
+            .unwrap();
+        assert_ne!(recreated, directory);
+        assert_eq!(model.remaining_directory_slots(), 0);
+    }
+
     fn volume() -> VolumeId {
         VolumeId::new([7; 16]).unwrap()
     }
@@ -848,7 +960,7 @@ mod tests {
             .create(right, name("A"), StorageObjectKind::File)
             .unwrap();
         let composed = model
-            .create(left, name("é"), StorageObjectKind::File)
+            .create(left, name("├⌐"), StorageObjectKind::File)
             .unwrap();
         let decomposed = model
             .create(left, name("e\u{301}"), StorageObjectKind::File)
@@ -856,7 +968,7 @@ mod tests {
         assert_eq!(model.resolve(root, &[name("left"), name("A")]), Ok(upper));
         assert_eq!(model.lookup(left, name("a")), Ok(lower));
         assert_eq!(model.lookup(right, name("A")), Ok(other));
-        assert_eq!(model.lookup(left, name("é")), Ok(composed));
+        assert_eq!(model.lookup(left, name("├⌐")), Ok(composed));
         assert_eq!(model.lookup(left, name("e\u{301}")), Ok(decomposed));
         assert_ne!(composed, decomposed);
         assert_eq!(
@@ -932,7 +1044,7 @@ mod tests {
             .create(root, name("empty"), StorageObjectKind::Directory)
             .unwrap();
         let last = model
-            .create(left, name("é"), StorageObjectKind::File)
+            .create(left, name("├⌐"), StorageObjectKind::File)
             .unwrap();
         let first = model
             .create(left, name("A"), StorageObjectKind::File)
@@ -947,7 +1059,7 @@ mod tests {
 
         let mut whole = [sentinel; 3];
         assert_eq!(model.enumerate(left, &mut whole), Ok(2));
-        assert_eq!(whole, [(name("A"), first), (name("é"), last), sentinel]);
+        assert_eq!(whole, [(name("A"), first), (name("├⌐"), last), sentinel]);
         assert_eq!(model.enumerate(right, &mut whole[..2]), Ok(2));
         assert_eq!(whole[0], (name("A"), other));
         assert_eq!(model.enumerate(left, &mut whole), Ok(2));
@@ -983,7 +1095,7 @@ mod tests {
             Ok((1, None))
         );
         assert_eq!(page, whole[1..2]);
-        model.rename(left, name("é"), last, name("B")).unwrap();
+        model.rename(left, name("├⌐"), last, name("B")).unwrap();
         page.fill(sentinel);
         assert_eq!(
             model.enumerate_page(left, Some(cursor), &mut page),
@@ -1221,7 +1333,7 @@ mod tests {
             .create(root, name("third"), StorageObjectKind::Directory)
             .unwrap();
         let moved = model
-            .create(src, name("é"), StorageObjectKind::File)
+            .create(src, name("├⌐"), StorageObjectKind::File)
             .unwrap();
         let stays = model
             .create(src, name("a"), StorageObjectKind::File)
@@ -1267,10 +1379,10 @@ mod tests {
                 "m",
                 DirectoryError::NotFound.into(),
             ),
-            (src, "é", stays, dst, "m", GigaFsModelError::StaleObject),
+            (src, "├⌐", stays, dst, "m", GigaFsModelError::StaleObject),
             (
                 src,
-                "é",
+                "├⌐",
                 foreign,
                 dst,
                 "m",
@@ -1278,7 +1390,7 @@ mod tests {
             ),
             (
                 src,
-                "é",
+                "├⌐",
                 moved,
                 foreign,
                 "m",
@@ -1286,7 +1398,7 @@ mod tests {
             ),
             (
                 src,
-                "é",
+                "├⌐",
                 moved,
                 dst,
                 "A",
@@ -1302,7 +1414,7 @@ mod tests {
             ),
             (
                 src,
-                "é",
+                "├⌐",
                 moved,
                 src,
                 "m",
@@ -1316,7 +1428,7 @@ mod tests {
         }
         let mut whole = [sentinel; 3];
         assert_eq!(model.enumerate(src, &mut whole), Ok(2));
-        assert_eq!(whole, [(name("a"), stays), (name("é"), moved), sentinel]);
+        assert_eq!(whole, [(name("a"), stays), (name("├⌐"), moved), sentinel]);
         assert_eq!(model.enumerate(dst, &mut whole), Ok(2));
         assert_eq!(whole[..2], [(name("A"), first), (name("z"), last)]);
         for (parent, cursor, expected) in [
@@ -1336,10 +1448,10 @@ mod tests {
         let generation = model.directory(dst).unwrap().generation();
         model.directories[dst_index].as_mut().unwrap().generation = u64::MAX;
         assert_eq!(
-            model.move_empty_file(src, name("é"), moved, dst, name("m")),
+            model.move_empty_file(src, name("├⌐"), moved, dst, name("m")),
             Err(DirectoryError::GenerationExhausted.into())
         );
-        assert_eq!(model.lookup(src, name("é")), Ok(moved));
+        assert_eq!(model.lookup(src, name("├⌐")), Ok(moved));
         assert_eq!(
             model.lookup(dst, name("m")),
             Err(DirectoryError::NotFound.into())
@@ -1347,10 +1459,10 @@ mod tests {
         model.directories[dst_index].as_mut().unwrap().generation = generation;
 
         model
-            .move_empty_file(src, name("é"), moved, dst, name("m"))
+            .move_empty_file(src, name("├⌐"), moved, dst, name("m"))
             .unwrap();
         assert_eq!(
-            model.lookup(src, name("é")),
+            model.lookup(src, name("├⌐")),
             Err(DirectoryError::NotFound.into())
         );
         assert_eq!(model.enumerate(src, &mut page), Ok(1));

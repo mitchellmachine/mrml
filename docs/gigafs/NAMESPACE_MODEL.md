@@ -1,6 +1,6 @@
 # Native namespace checkpoint
 
-[Design index](README.md) ┬╖ [Offline acceptance](ACCEPTANCE.md)
+[Design index](README.md) Γö¼Γòû [Offline acceptance](ACCEPTANCE.md)
 
 The Rust model owns a single empty root and a fixed number of live file
 entries. It uses Storage's name, identity, directory and allocation
@@ -141,6 +141,17 @@ entry and 112 for six eligible entries returned in one page. The same
 fixtures now probe one and eight slots, respectively. These counts exclude
 sorting comparisons and the lookup of the parent, which depends on model
 capacity. Ancestor depth adds no entry probes to the page.
+
+A binding lookup by stable ID returns the current parent, native name,
+and kind after rename or move. The root has no parent binding. A missing
+local ID or a foreign ID is refused. This synthetic read scans the live
+directory bindings with constant scratch and preserves continuations.
+
+The remaining directory slot count covers the entire model, including
+the slot already occupied by the root. A parent can have free entry slots
+while the model has no directory records left. Files use parent entries
+without consuming directory records. The query counts vacant records
+with constant scratch and leaves outstanding continuations valid.
 
 Run the synthetic cases through the Storage host suite:
 
