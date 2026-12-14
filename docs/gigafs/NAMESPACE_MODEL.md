@@ -53,7 +53,10 @@ modified parent's continuation. Recreating the name gets a new ID.
 An empty file can also move between distinct parents using both exact
 parent IDs, both names, and the expected file ID. The move preserves the
 file ID and invalidates only the two changed parents' continuations.
-Directory moves and removal are outside this checkpoint.
+An empty synthetic directory can be retired by exact parent, name, and
+ID. Retirement releases its directory slot, keeps the old ID retired,
+and invalidates that parent's continuation. The root and nonempty
+directories are ineligible.
 
 Nested inspection reads a child's native name, kind, and stable ID under
 an explicit parent. An optional expected ID rejects a stale name binding.

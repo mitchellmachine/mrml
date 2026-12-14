@@ -224,6 +224,50 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         Ok(())
     }
 
+    /// Retires an empty synthetic directory and releases its directory slot.
+    /// The stable ID remains retired for the life of the model.
+    pub fn retire_empty_directory(
+        &mut self,
+        parent: StorageObjectId,
+        name: StorageName,
+        expected: StorageObjectId,
+    ) -> Result<(), GigaFsModelError> {
+        let parent_index = self.directory_index(parent)?;
+        if expected.volume() != self.root.volume() {
+            return Err(DirectoryError::WrongVolume.into());
+        }
+        if expected == self.root || expected == parent {
+            return Err(DirectoryError::InvalidKind.into());
+        }
+        let directory = self.directories[parent_index]
+            .as_ref()
+            .ok_or(DirectoryError::InvalidState)?;
+        let slot = directory.find_name(name).ok_or(DirectoryError::NotFound)?;
+        let entry = directory.entry(slot).ok_or(DirectoryError::InvalidState)?;
+        if entry.object() != expected {
+            return Err(GigaFsModelError::StaleObject);
+        }
+        if entry.kind() != StorageObjectKind::Directory {
+            return Err(DirectoryError::InvalidKind.into());
+        }
+        let child_index = self.directory_index(expected)?;
+        let [parent, child] = self
+            .directories
+            .get_disjoint_mut([parent_index, child_index])
+            .map_err(|_| DirectoryError::InvalidState)?;
+        if !child
+            .as_ref()
+            .ok_or(DirectoryError::InvalidState)?
+            .is_empty()
+        {
+            return Err(DirectoryError::InvalidState.into());
+        }
+        let parent = parent.as_mut().ok_or(DirectoryError::InvalidState)?;
+        parent.remove_and_advance(slot)?;
+        *child = None;
+        Ok(())
+    }
+
     fn directory(&self, object: StorageObjectId) -> Result<&DirectoryState<N>, DirectoryError> {
         let index = self.directory_index(object)?;
         Ok(self.directories[index].as_ref().expect("live directory"))
@@ -817,5 +861,127 @@ mod tests {
             cursor = next;
         }
         assert!(cursor.is_none());
+    }
+
+    #[test]
+    fn retirement_reuses_a_directory_slot_without_reviving_its_identity() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let child = model
+            .create(root, name("child"), StorageObjectKind::Directory)
+            .unwrap();
+        let other = model
+            .create(root, name("other"), StorageObjectKind::Directory)
+            .unwrap();
+        let file = model
+            .create(child, name("leaf"), StorageObjectKind::File)
+            .unwrap();
+        model
+            .create(other, name("a"), StorageObjectKind::File)
+            .unwrap();
+        let last = model
+            .create(other, name("z"), StorageObjectKind::File)
+            .unwrap();
+        let dummy = (name("unused"), root);
+        let mut page = [dummy];
+        let root_cursor = model
+            .enumerate_page(root, None, &mut page)
+            .unwrap()
+            .1
+            .unwrap();
+        let other_cursor = model
+            .enumerate_page(other, None, &mut page)
+            .unwrap()
+            .1
+            .unwrap();
+        let next_id = model.allocator.peek();
+        let root_generation = model.directory(root).unwrap().generation();
+        let child_generation = model.directory(child).unwrap().generation();
+
+        assert_eq!(
+            model.retire_empty_directory(root, name("child"), root),
+            Err(DirectoryError::InvalidKind.into())
+        );
+        assert_eq!(
+            model.retire_empty_directory(root, name("child"), other),
+            Err(GigaFsModelError::StaleObject)
+        );
+        assert_eq!(
+            model.retire_empty_directory(child, name("leaf"), file),
+            Err(DirectoryError::InvalidKind.into())
+        );
+        assert_eq!(
+            model.retire_empty_directory(root, name("child"), child),
+            Err(DirectoryError::InvalidState.into())
+        );
+        assert_eq!(model.allocator.peek(), next_id);
+        assert_eq!(model.directory(root).unwrap().generation(), root_generation);
+        assert_eq!(
+            model.directory(child).unwrap().generation(),
+            child_generation
+        );
+        assert_eq!(model.lookup(root, name("child")), Ok(child));
+        assert_eq!(model.lookup(child, name("leaf")), Ok(file));
+        assert_eq!(
+            model.enumerate_page(root, Some(root_cursor), &mut page),
+            Ok((1, None))
+        );
+        assert_eq!(page, [(name("other"), other)]);
+
+        model.remove_empty_file(child, name("leaf"), file).unwrap();
+        assert_eq!(
+            model.create(child, name("extra"), StorageObjectKind::Directory),
+            Err(DirectoryError::Capacity.into())
+        );
+        let old_slot = model.directory_index(child).unwrap();
+        let root_slot = model.directory_index(root).unwrap();
+        model.directories[root_slot].as_mut().unwrap().generation = u64::MAX;
+        assert_eq!(
+            model.retire_empty_directory(root, name("child"), child),
+            Err(DirectoryError::GenerationExhausted.into())
+        );
+        assert_eq!(model.directory_index(child), Ok(old_slot));
+        assert_eq!(model.lookup(root, name("child")), Ok(child));
+        assert_eq!(model.allocator.peek(), next_id);
+        model.directories[root_slot].as_mut().unwrap().generation = root_generation;
+
+        assert_eq!(
+            model.retire_empty_directory(root, name("child"), child),
+            Ok(())
+        );
+        assert!(model.directories[old_slot].is_none());
+        assert_eq!(model.directory(root).unwrap().len(), 1);
+        assert_eq!(model.allocator.peek(), next_id);
+        page.fill(dummy);
+        assert_eq!(
+            model.enumerate_page(root, Some(root_cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(page, [dummy]);
+        assert_eq!(
+            model.enumerate_page(other, Some(other_cursor), &mut page),
+            Ok((1, None))
+        );
+        assert_eq!(page, [(name("z"), last)]);
+
+        let replacement = model
+            .create(root, name("child"), StorageObjectKind::Directory)
+            .unwrap();
+        assert_eq!(Ok(replacement), next_id);
+        assert_ne!(replacement, child);
+        assert_eq!(model.directory_index(replacement), Ok(old_slot));
+        assert_eq!(
+            model.inspect(root, name("child"), Some(child)),
+            Err(GigaFsModelError::StaleObject)
+        );
+        assert_eq!(
+            model.inspect(child, name("leaf"), None),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        assert_eq!(
+            model.enumerate(child, &mut page),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        assert_eq!(model.enumerate(replacement, &mut page), Ok(0));
     }
 }
