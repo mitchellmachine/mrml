@@ -45,3 +45,19 @@ kind = "native-link"
 line = 16
 path = "packages/libraries/windows/src/ipv6.rs"
 reason = "Use WSASocketW to open Windows IPv6 sockets without inheritable handles."
+
+[[build_input]]
+fingerprint = "fnv1a64:75d8d5a0ba5e6f33"
+id = "native-link.route-change.kernel32"
+kind = "native-link"
+line = 13
+path = "packages/libraries/windows/src/route_change.rs"
+reason = "Own the private manual-reset event used by read-only host route notifications."
+
+[[build_input]]
+fingerprint = "fnv1a64:e02717a3f6ef98dc"
+id = "native-link.route-change.iphlpapi"
+kind = "native-link"
+line = 24
+path = "packages/libraries/windows/src/route_change.rs"
+reason = "Register and cancel read-only Windows route, interface, and unicast address change notifications."

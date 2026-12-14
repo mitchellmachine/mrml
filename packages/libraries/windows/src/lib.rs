@@ -2929,3 +2929,8 @@ pub fn is_local_fixed_drive(letter: u8) -> bool {
     // SAFETY: root is a live NUL-terminated drive root for this call.
     (unsafe { GetDriveTypeW(root.as_ptr()) }) == 3
 }
+
+#[cfg(windows)]
+mod route_change;
+#[cfg(windows)]
+pub use route_change::RouteChangeMonitor;
