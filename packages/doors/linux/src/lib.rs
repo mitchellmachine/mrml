@@ -5,6 +5,7 @@
 
 pub mod auxiliary;
 pub mod startup;
+pub mod time;
 
 /// A nonzero, normalized x86-64 Linux kernel signal number.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

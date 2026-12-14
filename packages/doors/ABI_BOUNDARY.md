@@ -11,6 +11,19 @@ resources, and retirement. [Architecture](../../docs/WINE_MICROVM.md#architectur
 | Windows startup and exit | [Windows Core](core/src/lib.rs) re-exports the Common modules and owns Win32 handles, accepted UTF-16 parameters, and the full unsigned Windows exit value. The existing offline fixture selects stdout using STD_OUTPUT_HANDLE and checks a separate buffer grant. A caller preparing a fixture can limit that borrow to the smaller of the logical stdout budget and the available owner-lent storage. An absent budget or grant leaves stdout unavailable in this model. A granted zero-length window permits selection with zero byte capacity. An accepted command line carries no right to open a path or device. [Command-line intake](core/src/command_line.rs#L57) · [Hosted replay](core/fixtures/replay_x64_calls.rs#L176) |
 | Linux termination | [Doors Linux](linux/src/lib.rs) owns wait-facing termination values for x86-64. Normal completion carries an eight-bit exit value. Signal termination carries a distinct signal number. The ordinary child wait decoder also distinguishes a stop and a continuation without converting them into terminal results. Linux consumers can opt into Common separately for layout and bytes. ELF validation, entry conventions and syscall decoding remain planned. [Linux wait semantics](https://man7.org/linux/man-pages/man2/wait.2.html) |
 
+## Linux timespec values
+
+[Doors Linux](linux/src/time.rs) accepts supplied x86-64 Linux timespec
+fields as signed 64-bit seconds and fractional nanoseconds. The fractional
+field must be within `0..=999_999_999`. A normalized value can retain
+negative seconds. `as_duration` accepts only nonnegative values and uses
+`core::time::Duration` to preserve seconds and fractional nanoseconds
+without normalization or rounding. [Linux v6.12 time types](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/time_types.h) ┬╖ [Linux timespec fields](https://man7.org/linux/man-pages/man3/timespec.3type.html)
+
+This is a Rust value contract. A future time-service owner must select the
+clock domain, authorize each operation and supply the actual observation.
+Conversion gives no clock reading, timer, or syscall authority.
+
 ## Linux startup argument tables
 
 [Doors Linux](linux/src/startup.rs) describes the argument and environment
@@ -73,6 +86,7 @@ The standard compiler sysroot supplies core.
 | Common-only consumer | Compile Common's src/lib.rs with no project externs. Compile a small no_std consumer with only mrml_doors_common as an external crate. Construct or receive an ApplicationLaunchLayout and use console_bytes::append on caller-supplied storage. The consumer can borrow just the resulting prefix. |
 | Linux terminal values | Compile linux/src/lib.rs as mrml_doors_linux with no project externs. Compile [the fixture](linux/fixtures/termination.rs) with --extern mrml_doors_linux pointing to that metadata. Its compile-time assertions keep a normal exit of 143 distinct from termination by signal 15 and check the signal-number bounds. Additional assertions decode ordinary exit, signal, stop, and continuation words. |
 | Windows startup and bounded stdout | Compile Windows Core with Common and build a consumer using those two metadata files. Accept an existing ConsoleCommandLine and ApplicationLaunchLayout alongside a separate optional plan budget and lent buffer. Check both capacity limits, absent grants, zero capacity, and the documented stdout selector. A Windows exit value retains every bit independently of the Linux model. |
+| Linux timespec values | Compile [the fixture](linux/fixtures/timespec.rs) against Doors Linux metadata. It checks zero, a positive fractional duration, and the normalized signed value boundary. |
 | Linux startup argument tables | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/startup_arguments.rs) against that metadata. It checks table bounds, empty and one-argument shapes, and an aligned multiword prefix. |
 | Linux auxiliary vector | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/auxiliary_vector.rs) against that metadata. It checks explicit termination, entry ordering, the optional program-header pair, and composition with the argument layout. |
 | Composed Linux startup layout | Compile [the fixture](linux/fixtures/startup_layout.rs) against Doors Linux metadata. Both layouts check continuity between the argument and auxiliary blocks, including an interior aligned start. |
