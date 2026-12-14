@@ -1,9 +1,10 @@
-//! Child wait observations for the x86-64 Linux personality.
+//! Value contracts for the x86-64 Linux personality.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod auxiliary;
+pub mod descriptor;
 pub mod startup;
 pub mod time;
 

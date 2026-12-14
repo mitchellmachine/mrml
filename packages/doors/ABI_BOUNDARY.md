@@ -105,6 +105,7 @@ The standard compiler sysroot supplies core.
 | Check | Inputs and expected compile-time observation |
 | --- | --- |
 | Common-only consumer | Compile Common's src/lib.rs with no project externs. Compile a small no_std consumer with only mrml_doors_common as an external crate. Construct or receive an ApplicationLaunchLayout and use console_bytes::append on caller-supplied storage. The consumer can borrow just the resulting prefix. |
+| Linux descriptor number | Compile [the fixture](linux/fixtures/descriptor_number.rs) against Doors Linux metadata. It checks the four-byte size and alignment, the stdout number and exact scalar round trips. |
 | Linux terminal values | Compile linux/src/lib.rs as mrml_doors_linux with no project externs. Compile [the fixture](linux/fixtures/termination.rs) with --extern mrml_doors_linux pointing to that metadata. Its compile-time assertions keep a normal exit of 143 distinct from termination by signal 15 and check the signal-number bounds. Additional assertions decode ordinary exit, signal, stop, and continuation words. |
 | Windows startup and bounded stdout | Compile Windows Core with Common and build a consumer using those two metadata files. Accept an existing ConsoleCommandLine and ApplicationLaunchLayout alongside a separate optional plan budget and lent buffer. Check both capacity limits, absent grants, zero capacity, and the documented stdout selector. A Windows exit value retains every bit independently of the Linux model. |
 | Linux timespec values | Compile [the fixture](linux/fixtures/timespec.rs) against Doors Linux metadata. It checks zero, a positive fractional duration, and the normalized signed value boundary. |
@@ -195,6 +196,22 @@ an empty environment. The auxiliary view includes the planned `AT_NULL`
 slot. The byte views leave content validation and ownership with the caller.
 An installed launcher still needs a complete ABI vector with verified
 address-bearing entries and owner-bound backing for the exact launch.
+
+## First headless Linux console profile
+
+The proposed first image is a single-threaded x86-64 Linux console sample
+that writes a fixed message to standard output and exits. The ABI work for
+that profile has distinct owners.
+
+| Interface | Existing description or next dependency |
+| --- | --- |
+| ELF image | Admission needs the ELF64 class, little-endian encoding, machine, entry and loadable segment metadata. The image owner checks file and memory extents, permissions and generation before it lends an image. The current Doors scalar program-header pair describes only entry width and count. No Doors reader for this profile consumes a note header. [ELF program headers](https://gabi.xinuos.com/elf/07-pheader.html) |
+| Process entry | The startup module describes argument and environment counts and relative ranges. The launcher still supplies the admitted entry, actual stack, and a complete auxiliary vector. |
+| Console output | A write takes a descriptor number, buffer and byte count and reports the count actually written or a failure. [DescriptorNumber](linux/src/descriptor.rs) describes the signed 32-bit nonnegative number and the conventional stdout value of 1. The launch owner binds stdout to its own bounded sink. The number itself supplies no buffer, permission, or lookup. [POSIX write](https://pubs.opengroup.org/onlinepubs/9799919799/functions/write.html) · [POSIX standard descriptors](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/unistd.h.html) · [AMD64 psABI scalar sizes](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/e1ce098331da5dbd66e1ffc74162380bcc213236/x86-64-ABI/low-level-sys-info.tex) |
+| Exit | The Linux termination result already models an eight-bit normal exit separately from a signal. Authentic terminal delivery and same-launch retirement remain launcher and backend responsibilities. |
+
+The descriptor type has the size and alignment of a signed 32-bit integer
+on AMD64. It carries no host handle, guest address, or syscall execution.
 
 ## Installed owner checklist
 
