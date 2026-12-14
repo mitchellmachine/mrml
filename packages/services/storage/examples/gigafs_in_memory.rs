@@ -382,6 +382,38 @@ mod tests {
     }
 
     #[test]
+    fn picker_refinds_renamed_selection_on_a_later_page() {
+        let mut model = GigaFsNestedModel::<2, 2>::new(VolumeId::new([90; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let directory = StorageObjectKind::Directory;
+        let file = StorageObjectKind::File;
+        let view = model.create(root, name("view"), directory).unwrap();
+        let selected = model.create(view, name("Draft"), file).unwrap();
+        let notes = model.create(view, name("Notes"), file).unwrap();
+        let mut page = [(name("unused"), root, directory)];
+
+        let (written, _) = model.enumerate_page_typed(view, None, &mut page).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(page, [(name("Draft"), selected, file)]);
+        assert_eq!(focus_in_displayed_page(&model, view, selected, &page), Ok(Some(selected)));
+
+        model.rename(view, name("Draft"), selected, name("Revised")).unwrap();
+        let (written, cursor) = model.enumerate_page_typed(view, None, &mut page).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(page, [(name("Notes"), notes, file)]);
+        assert_eq!(focus_in_displayed_page(&model, view, selected, &page), Ok(None));
+        assert_eq!(
+            model.locate_binding_in_view(view, selected),
+            Ok(Some((view, name("Revised"), file)))
+        );
+
+        let cursor = cursor.unwrap();
+        assert_eq!(model.enumerate_page_typed(view, Some(cursor), &mut page), Ok((1, None)));
+        assert_eq!(page, [(name("Revised"), selected, file)]);
+        assert_eq!(focus_in_displayed_page(&model, view, selected, &page), Ok(Some(selected)));
+    }
+
+    #[test]
     fn picker_focus_requires_a_current_row_in_the_displayed_page() {
         let mut model = GigaFsNestedModel::<2, 2>::new(VolumeId::new([79; 16]).unwrap()).unwrap();
         let root = model.root();
