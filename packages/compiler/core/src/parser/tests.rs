@@ -300,6 +300,49 @@ mod tests {
     }
 
     #[test]
+    fn source_inspection_reports_unexpected_crate_flag_values() {
+        let inspect = |source: &str| {
+            Parser::new(source).inspect_module_item_count::<1, 0>(
+                crate::TargetLayout::X86_64,
+                SourceFeatures::new(&[]).unwrap(),
+            )
+        };
+        let header = "// caf\u{e9}\r\n/* \u{3bb} */ ";
+        for name in ["no_std", "no_main", "r#no_main"] {
+            let prefix = [header, "#![", name, " "].concat();
+            let source = [prefix.as_str(), "= \"off\"] fn selected() {}"].concat();
+            let error = inspect(&source).unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::UnexpectedCrateFlagValue);
+            assert_eq!(
+                error.span,
+                Span {
+                    start: prefix.len(),
+                    end: prefix.len() + "=".len(),
+                },
+            );
+            let diagnostic = crate::CompileError {
+                kind: crate::CompileErrorKind::Parse(error.kind),
+                span: Some(error.span),
+            };
+            assert_eq!(
+                diagnostic.message(),
+                "`no_std` and `no_main` do not take a value",
+            );
+        }
+        let incomplete = [header, "#![no_main"].concat();
+        let error = inspect(&incomplete).unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::ExpectedAttributeDelimiter);
+        assert_eq!(
+            error.span,
+            Span {
+                start: incomplete.len(),
+                end: incomplete.len(),
+            },
+        );
+        assert_eq!(inspect("#![no_std]\n#![no_main]\nfn selected() {}").unwrap(), 1);
+    }
+
+    #[test]
     fn leading_no_std_preserves_the_remaining_attribute_checks() {
         for (source, kind, token) in [
             (
@@ -323,6 +366,46 @@ mod tests {
             assert_eq!(error.kind, kind);
             assert_eq!(&source[error.span.start..error.span.end], token);
         }
+    }
+
+    #[test]
+    fn source_inspection_reports_unclosed_inline_attribute() {
+        let inspect = |source: &str| {
+            Parser::new(source).inspect_module_item_count::<1, 0>(
+                crate::TargetLayout::X86_64,
+                SourceFeatures::new(&[]).unwrap(),
+            )
+        };
+        let header = "// caf\u{e9}\r\n/* \u{3bb} */ ";
+        for (prefix, tail, token) in [
+            ("#[inline ", "fn selected() {}", "fn"),
+            ("#[inline(always) ", "fn selected() {}", "fn"),
+            ("#[inline(never)", "", ""),
+        ] {
+            let source = [header, prefix, tail].concat();
+            let start = header.len() + prefix.len();
+            let error = inspect(&source).unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::ExpectedInlineAttributeClose);
+            assert_eq!(
+                error.span,
+                Span {
+                    start,
+                    end: start + token.len(),
+                },
+            );
+            let diagnostic = crate::CompileError {
+                kind: crate::CompileErrorKind::Parse(error.kind),
+                span: Some(error.span),
+            };
+            assert_eq!(
+                diagnostic.message(),
+                "expected `]` to close the `inline` attribute",
+            );
+        }
+        assert_eq!(
+            inspect("#[inline(always)] fn selected() {}").unwrap(),
+            1,
+        );
     }
 
     #[test]
@@ -373,6 +456,47 @@ mod tests {
             assert_eq!(error.kind, kind);
             assert_eq!(&source[error.span.start..error.span.end], token);
         }
+    }
+
+    #[test]
+    fn source_inspection_reports_missing_inline_mode_parenthesis() {
+        let inspect = |source: &str| {
+            Parser::new(source).inspect_module_item_count::<1, 0>(
+                crate::TargetLayout::X86_64,
+                SourceFeatures::new(&[]).unwrap(),
+            )
+        };
+        let header = "// caf\u{e9}\r\n/* \u{3bb} */ ";
+        for (prefix, tail, token) in [
+            ("#[inline(always", "] fn selected() {}", "]"),
+            ("#[inline(never,", "] fn selected() {}", "]"),
+            ("#[inline(never", "", ""),
+        ] {
+            let source = [header, prefix, tail].concat();
+            let start = header.len() + prefix.len();
+            let error = inspect(&source).unwrap_err();
+            assert_eq!(error.kind, ParseErrorKind::ExpectedInlineModeClose);
+            assert_eq!(
+                error.span,
+                Span {
+                    start,
+                    end: start + token.len(),
+                },
+            );
+            let diagnostic = crate::CompileError {
+                kind: crate::CompileErrorKind::Parse(error.kind),
+                span: Some(error.span),
+            };
+            assert_eq!(
+                diagnostic.message(),
+                "expected `)` after the `inline` mode",
+            );
+        }
+        assert_eq!(
+            inspect("#[inline(always, never)] fn selected() {}").unwrap_err().kind,
+            ParseErrorKind::InvalidInlineMode,
+        );
+        assert_eq!(inspect("#[inline(never,)] fn selected() {}").unwrap(), 1);
     }
 
     #[test]

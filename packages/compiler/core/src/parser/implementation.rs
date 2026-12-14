@@ -4277,10 +4277,12 @@ pub enum ParseErrorKind {
     ConfigurationTargetRequired,
     InvalidConditionalAttribute,
     InvalidInlineMode,
+    ExpectedInlineAttributeClose,
     InlineRequiresFunction,
     InlineOnNakedFunction,
     InvalidColdHint,
     ColdRequiresFunction,
+    ExpectedInlineModeClose,
     OptimizationHintRequiresMethodBody,
     InvalidExportName,
     ExportNameRequiresFunction,
@@ -4288,6 +4290,7 @@ pub enum ParseErrorKind {
     UnsupportedAbi,
     UnsupportedForeignCDeclaration,
     ExpectedAttributeDelimiter,
+    UnexpectedCrateFlagValue,
     ExpectedIdentifier,
     ExpectedAssignmentTarget,
     ExpectedParameterSeparator,
@@ -7253,10 +7256,18 @@ impl<'source> Parser<'source> {
             )?;
             let attribute = self.named_identifier()?;
             self.freestanding_crate_attribute(attribute, 0)?;
-            self.expect_kind(
-                TokenKind::CloseBracket,
-                ParseErrorKind::ExpectedAttributeDelimiter,
-            )?;
+            let closing = self.take()?;
+            match closing {
+                Some(token) if token.kind == TokenKind::CloseBracket => {}
+                Some(token)
+                    if matches!(attribute.text, "no_std" | "no_main") && token.text == "=" =>
+                {
+                    return Err(self.error(ParseErrorKind::UnexpectedCrateFlagValue, Some(token)));
+                }
+                _ => {
+                    return Err(self.error(ParseErrorKind::ExpectedAttributeDelimiter, closing));
+                }
+            }
         }
         Ok(())
     }
@@ -7397,7 +7408,17 @@ impl<'source> Parser<'source> {
                         return Err(self.error(ParseErrorKind::InvalidInlineMode, mode));
                     }
                     self.take_text(",")?;
-                    self.expect_kind(TokenKind::CloseParen, ParseErrorKind::InvalidInlineMode)?;
+                    let close = self.take()?;
+                    if !close.is_some_and(|token| token.kind == TokenKind::CloseParen) {
+                        let kind = if !in_attribute_list
+                            && close.is_none_or(|token| token.kind == TokenKind::CloseBracket)
+                        {
+                            ParseErrorKind::ExpectedInlineModeClose
+                        } else {
+                            ParseErrorKind::InvalidInlineMode
+                        };
+                        return Err(self.error(kind, close));
+                    }
                 }
             }
             "cold" => {
@@ -7779,10 +7800,12 @@ impl<'source> Parser<'source> {
                     ParseErrorKind::ExpectedAttributeDelimiter,
                 )?;
             }
-            self.expect_kind(
-                TokenKind::CloseBracket,
-                ParseErrorKind::ExpectedAttributeDelimiter,
-            )?;
+            let closing_error = if namespace.text == "inline" {
+                ParseErrorKind::ExpectedInlineAttributeClose
+            } else {
+                ParseErrorKind::ExpectedAttributeDelimiter
+            };
+            self.expect_kind(TokenKind::CloseBracket, closing_error)?;
         }
         if attributes.naked
             && let Some(hint) = attributes.inline_hint

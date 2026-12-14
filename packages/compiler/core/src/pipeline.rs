@@ -497,8 +497,14 @@ impl CompileError {
             )) => {
                 "this configuration predicate requires an explicit target with the requested property"
             }
+            CompileErrorKind::Parse(ParseErrorKind::UnexpectedCrateFlagValue) => {
+                "`no_std` and `no_main` do not take a value"
+            }
             CompileErrorKind::Parse(ParseErrorKind::InvalidConditionalAttribute) => {
                 "expected `cfg_attr(predicate, attributes...)`"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedInlineAttributeClose) => {
+                "expected `]` to close the `inline` attribute"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidInlineMode) => {
                 "expected one inline mode, `always` or `never`"
@@ -508,6 +514,9 @@ impl CompileError {
             }
             CompileErrorKind::Parse(ParseErrorKind::InlineOnNakedFunction) => {
                 "`#[inline]` is incompatible with `#[unsafe(naked)]`"
+            }
+            CompileErrorKind::Parse(ParseErrorKind::ExpectedInlineModeClose) => {
+                "expected `)` after the `inline` mode"
             }
             CompileErrorKind::Parse(ParseErrorKind::InvalidColdHint) => {
                 "use `#[cold]` without arguments"
