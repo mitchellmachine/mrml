@@ -175,4 +175,87 @@ mod tests {
         cell[11] = 252;
         assert!(matches!(inspect(&cell), Err(Error::Record)));
     }
+
+    // Restrict the fixture input to host bits within documentation prefixes.
+    // No caller can pass a discovered or arbitrary endpoint address.
+    enum FixturePeer {
+        V4(u8),
+        V6(u16),
+    }
+
+    fn client_fixture(peer: FixturePeer) -> [u8; 5 + CELL_BODY_LEN] {
+        let mut cell = [0; 5 + CELL_BODY_LEN];
+        cell[4] = NETINFO;
+        // A client reports zero TIME and zero sender addresses. The latter
+        // follows OTHERADDR and, like the fixed-cell padding, stays zero.
+        let other = &mut cell[9..];
+        match peer {
+            FixturePeer::V4(host) => other[..6].copy_from_slice(&[4, 4, 192, 0, 2, host]),
+            FixturePeer::V6(host) => {
+                other[..6].copy_from_slice(&[6, 16, 0x20, 0x01, 0x0d, 0xb8]);
+                other[16..18].copy_from_slice(&host.to_be_bytes());
+            }
+        }
+        cell
+    }
+
+    fn assert_client_round_trip(
+        cell: &[u8; 5 + CELL_BODY_LEN],
+        expected_other_record: &[u8],
+        expected_address: IpAddr,
+    ) {
+        use crate::wire::{cell::Framing, cell_feed::CellFeed, versions::Negotiated};
+
+        assert_eq!(cell.len(), 514);
+        assert_eq!(&cell[..9], &[0, 0, 0, 0, 8, 0, 0, 0, 0]);
+        let (other, count_and_padding) = cell[9..].split_at(expected_other_record.len());
+        assert_eq!(other, expected_other_record);
+        assert_eq!(count_and_padding[0], 0);
+        assert!(count_and_padding[1..].iter().all(|&byte| byte == 0));
+
+        for version in [4, 5] {
+            let link = Negotiated::from_initial(&[0, 0, 7, 0, 2, 0, version]).unwrap();
+            assert_eq!(link.version(), u16::from(version));
+            // Split inside the address value, or supply the whole cell.
+            for split in [13, cell.len()] {
+                let mut storage = [0; 5 + CELL_BODY_LEN];
+                let mut feed = CellFeed::new(&link, &mut storage);
+                feed.append(&cell[..split]).unwrap();
+                if split < cell.len() {
+                    assert!(feed.next_cell().unwrap().is_none());
+                    assert_eq!(feed.unread(), &cell[..split]);
+                    feed.append(&cell[split..]).unwrap();
+                }
+                let fed = feed.next_cell().unwrap().unwrap();
+                assert_eq!(fed.encoded, cell);
+                assert_eq!(fed.frame.framing, Framing::Fixed);
+                assert_eq!(fed.frame.body.len(), CELL_BODY_LEN);
+                let parsed = inspect(fed.encoded).unwrap();
+                assert_eq!(parsed.timestamp, 0);
+                assert_eq!(parsed.other_address, Some(expected_address));
+                assert_eq!(parsed.my_addresses().next(), None);
+                assert!(feed.next_cell().unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn client_fixture_ipv4_round_trip() {
+        assert_client_round_trip(
+            &client_fixture(FixturePeer::V4(7)),
+            &[4, 4, 192, 0, 2, 7],
+            Ipv4Addr::new(192, 0, 2, 7).into(),
+        );
+    }
+
+    #[test]
+    fn client_fixture_ipv6_round_trip() {
+        assert_client_round_trip(
+            &client_fixture(FixturePeer::V6(0x1234)),
+            &[
+                6, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34,
+            ],
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x1234).into(),
+        );
+    }
 }
