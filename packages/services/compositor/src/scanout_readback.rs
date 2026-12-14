@@ -368,4 +368,102 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn identical_pixels_across_output_selections_require_a_current_readback() {
+        use crate::{BootProjection, publish_total_guest_scanout};
+        use core::cell::Cell;
+
+        let mut admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1),
+            ObjectId(2),
+            1,
+            1,
+            1,
+            1,
+            TotalMicrovmClass::MicrovmEligible,
+            IsolationPlacement::Microvm,
+        )
+        .unwrap();
+        let frames = [[3, 5, 7, 0, 11, 13, 17, 0]; 3];
+        let route = prepare_isolation_service_route(&mut admission, spec)
+            .unwrap()
+            .commit(&mut admission, Cell::new(None::<&[u8]>))
+            .unwrap();
+        let object = ObjectId(3);
+        let mut caps = CapabilitySpace::<1>::new();
+        let grant = caps.insert(object, Rights::CONTROL).unwrap();
+        let format = PixelFormat::RedGreenBlueReserved;
+        let wide = FramebufferLayout::new(8, 2, 1, 2, format).unwrap();
+        let tall = FramebufferLayout::new(8, 1, 2, 1, format).unwrap();
+        let mut previous: Option<PreparedScanoutReadback<'_>> = None;
+        let mut pixels = [0; 8];
+        for ((generation, mode), frame) in
+            [(1, wide), (2, wide), (3, tall)].into_iter().zip(&frames)
+        {
+            let selected = DisplayOutputIdentity::new(object, generation).unwrap();
+            let prepare = || {
+                prepare_scanout_readback(
+                    &admission,
+                    &route,
+                    spec,
+                    &caps,
+                    grant,
+                    selected,
+                    selected,
+                    mode,
+                    mode,
+                    Cell::get,
+                )
+            };
+            let publish = |out: &mut [u8]| {
+                publish_total_guest_scanout(
+                    &admission,
+                    &route,
+                    spec,
+                    &caps,
+                    grant,
+                    selected,
+                    selected,
+                    mode,
+                    mode,
+                    BootProjection::ExactTopLeft,
+                    Cell::get,
+                    out,
+                )
+            };
+
+            // The fixture supplies the selection and explicitly reports no current capture.
+            route.endpoint().set(None);
+            if let Some(old) = previous.take() {
+                assert_eq!(&pixels, frame);
+                assert_eq!(
+                    old.matches(selected, mode, &pixels),
+                    Err(BootScanoutError::StaleOutput)
+                );
+            }
+            let retained = pixels;
+            assert!(matches!(
+                prepare(),
+                Err(BootScanoutError::CaptureUnavailable)
+            ));
+            assert_eq!(
+                publish(&mut pixels),
+                Err(BootScanoutError::CaptureUnavailable)
+            );
+            assert_eq!(pixels, retained);
+
+            route.endpoint().set(Some(frame));
+            pixels.fill(0xff);
+            publish(&mut pixels).unwrap();
+            assert_eq!(&pixels, frame);
+            assert_eq!(
+                prepare().unwrap().matches(selected, mode, &pixels),
+                Ok(true)
+            );
+            previous = Some(prepare().unwrap());
+        }
+    }
 }
