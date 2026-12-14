@@ -436,6 +436,22 @@ extension. It refuses index overrides, other index layouts, pathspecs,
 and direct bare or administrative paths before output. The existing CI
 suffix-filtered NUL and EOL queries remain separate forms.
 
+## Listing a single tree as NUL-delimited records
+
+From an ordinary primary checkout root, use
+`mrml-git ls-tree -z FULL_TREE_ID` with the full SHA-1 or SHA-256 ID
+of a checked local tree. The listing emits one record per direct entry
+in stored tree order. Each header contains the six-digit octal mode,
+type and full ID. A tab precedes the literal UTF-8 name and a NUL ends
+the record. Regular files, executable files and direct subtree rows
+are supported. Types describe the recorded modes. The query does not
+open any listed child object or working-tree file.
+
+The form accepts trees up to 1 MiB. Commit and tag IDs, abbreviated
+IDs, ref names, links, submodules, nested working directories, pathspecs
+and recursive combinations are outside this profile. Existing text
+and recursive review forms are separate.
+
 ## Reporting fixed Git metadata paths
 
 Use `mrml-git rev-parse --git-path` with one of `HEAD`, `index`,

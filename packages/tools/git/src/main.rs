@@ -633,6 +633,7 @@ fn help() {
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
         "[-C PATH] show-ref [--branches] [--tags]",
+        "[-C PATH] ls-tree -z <full-tree-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
     ] {
@@ -2335,6 +2336,54 @@ fn check_worktree_query_environment() -> Result<()> {
     Ok(())
 }
 
+fn list_exact_tree_nul(start: &str, name: &str) -> Result<()> {
+    check_exact_graph_query_environment()?;
+    let repo = native_repository(Some(start))?;
+    let directory = mrml_runtime::canonical_path(start)
+        .map_err(|error| anyhow!("{}", error))?;
+    if directory != repo.worktree {
+        return Err(anyhow!("ls-tree -z requires a primary checkout root"));
+    }
+    let id = mrml_git::ObjectId::parse_for(repo.object_format(), name)
+        .filter(|id| !id.is_zero())
+        .ok_or_else(|| anyhow!("ls-tree -z requires a full tree ID"))?;
+    Repository::verified_exact_object_at(&directory, name)
+        .map_err(|error| anyhow!("{}", error))?;
+    let object = repo.read_object(id).map_err(|error| anyhow!("{}", error))?;
+    if object.kind != mrml_git::ObjectKind::Tree {
+        return Err(anyhow!("ls-tree -z requires a tree object"));
+    }
+    if object.contents.len() > 1 << 20 {
+        return Err(anyhow!("tree exceeds ls-tree listing bounds"));
+    }
+    let entries = parse_tree_with_format(&object.contents, repo.object_format())
+        .map_err(|error| anyhow!("{}", error))?;
+    let mut output = Text::new();
+    for entry in &entries {
+        let kind = match entry.mode {
+            0o40000 => "tree",
+            0o100644 | 0o100755 => "blob",
+            _ => return Err(anyhow!("unsupported ls-tree entry mode")),
+        };
+        if entry.name.eq_ignore_ascii_case(".git") || entry.id.is_zero() {
+            return Err(anyhow!("unsupported ls-tree entry"));
+        }
+        let header = format!("{:06o} {kind} {}\t", entry.mode, entry.id);
+        if header.len() + entry.name.len() + 1
+            > mrml_git::MAX_DIFF_OUTPUT.saturating_sub(output.len())
+        {
+            return Err(anyhow!("ls-tree output exceeds listing bounds"));
+        }
+        output.try_push_str(&header).map_err(|_| anyhow!("ls-tree output allocation failed"))?;
+        output.try_push_str(&entry.name).map_err(|_| anyhow!("ls-tree output allocation failed"))?;
+        output.try_push('\0').map_err(|_| anyhow!("ls-tree output allocation failed"))?;
+    }
+    if !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+        return Err(anyhow!("ls-tree output incomplete"));
+    }
+    Ok(())
+}
+
 fn dispatch(cli: &Cli) -> Result<()> {
     let repository = cli.repository.as_deref();
     let tail: &[Text] = &cli.arguments;
@@ -3995,6 +4044,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 );
             }
             Ok(())
+        }
+        "ls-tree" if matches!(tail, [flag, _] if flag == "-z") => {
+            list_exact_tree_nul(repository.unwrap_or("."), &tail[1])
         }
         "cat-file" if tail.len() == 2 && tail[0] == "-t" => {
             let kind = Repository::object_kind_at(repository.unwrap_or("."), &tail[1])

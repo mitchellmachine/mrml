@@ -2252,6 +2252,102 @@ fn worktree_location_fixture(
 
 
 
+fn exact_tree_nul_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    use std::process::Stdio;
+
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    let nested = primary.join("dir");
+    let bare = scope.join("bare");
+    for path in [&nested, &bare] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let git = |cwd: &Path, args: &[&str]| {
+        checked(command(stock, cwd, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    let git_id = |args: &[&str]| {
+        String::from_utf8(git(&primary, args)).unwrap().trim_end().to_owned()
+    };
+    let object_format = format!("--object-format={format}");
+    git(&primary, &["init", "-q", "-b", "main", &object_format]);
+    git(&bare, &["init", "-q", "--bare", &object_format]);
+    for (path, bytes) in [
+        ("a space.txt", &b"regular\n"[..]),
+        ("café.txt", &b"utf8\n"[..]),
+        ("dir/child", &b"subtree\n"[..]),
+        ("dir.txt", &b"before directory\n"[..]),
+        ("executable", &b"program\n"[..]),
+    ] {
+        fs::write(primary.join(path), bytes).unwrap();
+    }
+    git(&primary, &["add", "--", "."]);
+    git(&primary, &["update-index", "--chmod=+x", "--", "executable"]);
+    git(&primary, &["commit", "-qm", "Fixture"]);
+    git(&primary, &["tag", "-a", "fixture-tag", "-m", "Fixture tag"]);
+    let tree = git_id(&["rev-parse", "HEAD^{tree}"]);
+    let child = git_id(&["rev-parse", "HEAD:dir"]);
+    let blob = git_id(&["rev-parse", "HEAD:café.txt"]);
+    let commit = git_id(&["rev-parse", "HEAD"]);
+    let tag = git_id(&["rev-parse", "fixture-tag"]);
+    let empty = checked(command(stock, &primary, &scope, &["mktree"])
+        .stdin(Stdio::null()).output().unwrap());
+    let empty = std::str::from_utf8(&empty).unwrap().trim_end();
+    let gitlink = format!("160000,{commit},module");
+    git(&primary, &["update-index", "--add", "--cacheinfo", &gitlink]);
+    let unsupported_tree = git_id(&["write-tree"]);
+
+    let before = ref_inventory_snapshot(&scope);
+    let compare = |cwd: &Path, args: &[&str]| {
+        let oracle = run(stock, cwd, &scope, args);
+        let actual = run(native, cwd, &scope, args);
+        assert_eq!(oracle.status.code(), Some(0), "{format}: {args:?}: {oracle:?}");
+        assert_eq!(actual.status.code(), oracle.status.code(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, oracle.stdout, "{format}: {args:?}");
+        assert!(actual.stderr.is_empty() && oracle.stderr.is_empty(), "{actual:?} {oracle:?}");
+        actual.stdout
+    };
+    let listing = compare(&primary, &["ls-tree", "-z", &tree]);
+    let names: Vec<_> = listing.strip_suffix(b"\0").unwrap().split(|&byte| byte == 0)
+        .filter_map(|record| record.splitn(2, |&byte| byte == b'\t').nth(1))
+        .collect();
+    assert_eq!(names, [b"a space.txt".as_slice(), "café.txt".as_bytes(), b"dir.txt", b"dir", b"executable"]);
+    compare(&primary, &["ls-tree", "-z", &child]);
+    assert!(compare(&primary, &["ls-tree", "-z", empty]).is_empty());
+    compare(&scope, &["-C", "primary", "ls-tree", "-z", &tree]);
+    compare(&primary, &["ls-tree", &child]);
+
+    let refuses = |cwd: &Path, args: &[&str]| {
+        let actual = run(native, cwd, &scope, args);
+        assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {cwd:?}: {args:?}: {actual:?}");
+    };
+    let wrong_width = "a".repeat(if format == "sha1" { 64 } else { 40 });
+    let missing = "f".repeat(tree.len());
+    for operand in [&blob, &commit, &tag, "HEAD", &tree[..12], &wrong_width, &missing, &unsupported_tree] {
+        refuses(&primary, &["ls-tree", "-z", operand]);
+    }
+    for args in [
+        &["ls-tree", "-z", &tree, "--", "dir"][..],
+        &["ls-tree", "-r", "-z", &tree],
+        &["ls-tree", "-z", "--name-only", &tree],
+        &["ls-tree", "-z"],
+    ] {
+        refuses(&primary, args);
+    }
+    for cwd in [&nested, &primary.join(".git"), &bare] {
+        refuses(cwd, &["ls-tree", "-z", &tree]);
+    }
+    let overridden = command(native, &primary, &scope, &["ls-tree", "-z", &tree])
+        .env("GIT_OBJECT_DIRECTORY", primary.join(".git/objects")).output().unwrap();
+    assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 5 exact tree stock comparisons; 16 empty-output refusals; metadata unchanged");
+}
+
 fn symbolic_head_fixture(stock: &Path, native: &Path, root: &Path, format: &str, abbrev: bool) {
     let scope = root.join(format);
     let primary = scope.join("primary checkout");
@@ -2860,6 +2956,16 @@ fn exact_object_fixture(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--ls-tree-exact-nul" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            exact_tree_nul_fixture(stock, native, root, format);
+        }
+        return;
+    }
+
     if let [stock, native, root, mode] = args.as_slice()
         && (mode == "--exact-tree-peel" || mode == "--exact-object-verify" || mode == "--exact-nontag-peel")
     {
