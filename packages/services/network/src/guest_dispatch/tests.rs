@@ -2012,7 +2012,7 @@ mod bridge {
         use crate::guest_dispatch::projection::{Control, LeaseReadinessError, ProjectionError, Step};
         use crate::guest_dispatch::startup::{
             BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, PacketLifecycle,
-            PacketLifecycleSnapshot, PacketStartupError, ReleaseCompletion, Startup,
+            PacketLifecycleSnapshot, PacketStartup, PacketStartupError, ReleaseCompletion, Startup,
         };
         use mrml_kernel::arch::x86_64::UserContext;
         use mrml_kernel::{
@@ -2695,32 +2695,42 @@ mod bridge {
                 &Control::Release.encode(binding),
             );
             assert_eq!(service.serve_once(), Ok(Step::Released));
-            let awaiting = PacketLifecycleReport::from_observation(Some(service.lifecycle()));
+            let observe = |owner: Option<&PacketStartup<'_, _, _, _, _, _>>| {
+                PacketLifecycleReport::from_observation(owner.map(PacketStartup::lifecycle))
+            };
+            let mut owner = Some(service);
+            let before = owner_counters();
+            let awaiting = observe(owner.as_ref());
             for _ in 0..2 {
+                assert_eq!(observe(owner.as_ref()), awaiting);
                 assert_eq!(
                     awaiting.to_string(),
                     "phase=awaiting-launcher-confirmation pending_delivery=false"
-                );
-                assert_eq!(
-                    service.lifecycle(),
-                    PacketLifecycle::AwaitingReleaseConfirmation
                 );
                 assert!(matches!(
                     runtime.borrow().peek_ipc_shape(launcher),
                     Err(TaskRuntimeError::InboxEmpty)
                 ));
             }
+            assert_eq!(owner_counters(), before);
+
+            let service = owner.as_mut().unwrap();
             assert!(!service.poll_release_completion());
             assert!(!service.poll_release_completion());
-            let Err(mut service) = service.into_retired_io() else {
+            let Err(service) = owner.take().unwrap().into_retired_io() else {
                 panic!("an unconfirmed release returned its adapter");
             };
+            owner = Some(service);
+            assert_eq!(observe(owner.as_ref()), awaiting);
+
             resume(launcher);
+            let service = owner.as_mut().unwrap();
             assert!(service.poll_release_completion());
             assert!(service.poll_release_completion());
             assert_eq!(service.lifecycle(), PacketLifecycle::ReadyToReturn);
+            let before = owner_counters();
             assert_eq!(
-                PacketLifecycleReport::from_observation(Some(service.lifecycle())).to_string(),
+                observe(owner.as_ref()).to_string(),
                 "phase=ready-to-return pending_delivery=false"
             );
             assert_eq!(
@@ -2728,8 +2738,15 @@ mod bridge {
                 "phase=awaiting-launcher-confirmation pending_delivery=false"
             );
             assert_eq!(inert.fences.get(), 1);
-            let returned = service.into_retired_io().ok().unwrap();
+            let returned = owner.take().unwrap().into_retired_io().ok().unwrap();
             assert!(returned.authorizes(scope.guest, scope.updater));
+            for _ in 0..2 {
+                assert_eq!(
+                    observe(owner.as_ref()).to_string(),
+                    "phase=unavailable pending_delivery=unknown"
+                );
+            }
+            assert_eq!(owner_counters(), before);
 
             for (task, handle) in [
                 (launcher, packet_control),
