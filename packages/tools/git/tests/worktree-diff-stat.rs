@@ -2567,7 +2567,9 @@ fn quoted_tree_name_fixture(stock: &Path, native: &Path, root: &Path, format: &s
     println!("{format}: quoted text and literal NUL tree listings match stock; metadata unchanged");
 }
 
-fn exact_tree_nul_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn exact_tree_nul_fixture(
+    stock: &Path, native: &Path, root: &Path, format: &str, names_only: bool,
+) {
     use std::process::Stdio;
 
     let scope = root.join(format);
@@ -2626,6 +2628,30 @@ fn exact_tree_nul_fixture(stock: &Path, native: &Path, root: &Path, format: &str
         assert!(actual.stderr.is_empty() && oracle.stderr.is_empty(), "{actual:?} {oracle:?}");
         actual.stdout
     };
+    let expected_names = "a space.txt\0café.txt\0dir.txt\0dir\0executable\0".as_bytes();
+    assert_eq!(compare(&primary, &["ls-tree", "--name-only", "-z", &tree]), expected_names);
+    assert_eq!(compare(&primary, &["ls-tree", "--name-only", "-z", &child]), b"child\0");
+    assert!(compare(&primary, &["ls-tree", "--name-only", "-z", empty]).is_empty());
+    assert_eq!(
+        compare(&scope, &["-C", "primary", "ls-tree", "--name-only", "-z", &tree]),
+        expected_names,
+    );
+    for (cwd, args) in [
+        (&primary, &["ls-tree", "--name-only", "-z", &commit][..]),
+        (&primary, &["ls-tree", "--name-only", "-z", &unsupported_tree][..]),
+        (&primary, &["ls-tree", "--name-only", "-z", &tree, "--", "dir"][..]),
+        (&primary, &["ls-tree", "-r", "--name-only", "-z", &tree][..]),
+        (&nested, &["ls-tree", "--name-only", "-z", &tree][..]),
+    ] {
+        let actual = run(native, cwd, &scope, args);
+        assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {args:?}: {actual:?}");
+    }
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 4 names-only NUL stock comparisons; 5 empty-output refusals; metadata unchanged");
+    if names_only {
+        return;
+    }
+
     let listing = compare(&primary, &["ls-tree", "-z", &tree]);
     let names: Vec<_> = listing.strip_suffix(b"\0").unwrap().split(|&byte| byte == 0)
         .filter_map(|record| record.splitn(2, |&byte| byte == b'\t').nth(1))
@@ -3292,7 +3318,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-quoted-text"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -3301,7 +3327,7 @@ fn main() {
             if mode == "--ls-tree-quoted-text" {
                 quoted_tree_name_fixture(stock, native, root, format);
             } else {
-                exact_tree_nul_fixture(stock, native, root, format);
+                exact_tree_nul_fixture(stock, native, root, format, mode == "--ls-tree-names-nul");
             }
         }
         return;

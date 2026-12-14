@@ -483,7 +483,10 @@ the record. Regular files, executable files and direct subtree rows
 are supported. Types describe the recorded modes. The query does not
 open any listed child object or working-tree file.
 
-The form accepts trees up to 1 MiB. Commit and tag IDs, abbreviated
+Use `mrml-git ls-tree --name-only -z FULL_TREE_ID` for just the literal
+UTF-8 names, in the same order and with a NUL after each name.
+
+Both forms accept trees up to 1 MiB. Commit and tag IDs, abbreviated
 IDs, ref names, links, submodules, nested working directories, pathspecs
 and recursive combinations are outside this profile. Existing text
 and recursive review forms are separate.
