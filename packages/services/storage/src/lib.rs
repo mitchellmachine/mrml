@@ -110,7 +110,7 @@ pub use directory::{
     DirectoryMoveSuccessorPlan, DirectoryMutationProof, DirectoryMutationSuccessorPlan,
     DirectoryState, DirectorySuccessorBackend, DirectorySuccessorClosure, DirectorySuccessorError,
     DirectorySuccessorLayout, DirectoryUpdateError, DirectoryWriteBackend,
-    GigaFsModel, GigaFsModelError, PreparedDirectoryMovePlan, PreparedDirectoryUpdate,
+    GigaFsModel, GigaFsModelError, GigaFsPageCursor, PreparedDirectoryMovePlan, PreparedDirectoryUpdate,
     PreparedInitialDirectory,
     StorageObjectAllocator, prepare_initial_directory, prove_directory_move_ancestry,
     prove_directory_mutation_ancestry,

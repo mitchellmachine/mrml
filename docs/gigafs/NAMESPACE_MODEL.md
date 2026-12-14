@@ -25,6 +25,18 @@ An empty model writes nothing. A rename changes the entry's position when
 its new name sorts differently and preserves its ID. Removing and recreating
 a name causes enumeration to report the new ID.
 
+Paged enumeration follows the same ordering and writes only as many
+entries as fit in the caller's slice. A continuation is returned only when
+more entries remain. An empty namespace returns zero entries and no
+continuation, even with an empty slice. For a nonempty namespace an empty
+slice is a capacity error. Each cursor carries the model's volume ID,
+mutation generation and last returned name. A foreign volume or a changed
+generation is refused before the output is touched. The caller can restart
+the listing after a mutation. Each synthetic model lifetime requires its
+own unique volume ID. A continuation scans only the current model's
+in-memory entries. It carries no permission, guest identity or durable
+snapshot.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text

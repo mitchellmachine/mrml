@@ -5,12 +5,21 @@ use crate::{DirectoryEntry, StorageName, StorageObjectId, StorageObjectKind, Vol
 pub enum GigaFsModelError {
     Directory(DirectoryError),
     StaleObject,
+    StaleCursor,
 }
 
 impl From<DirectoryError> for GigaFsModelError {
     fn from(error: DirectoryError) -> Self {
         Self::Directory(error)
     }
+}
+
+/// Continuation within one unchanged synthetic namespace lifetime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GigaFsPageCursor {
+    volume: VolumeId,
+    generation: u64,
+    last_name: StorageName,
 }
 
 /// A single-root, fixed-capacity namespace that owns only its private memory.
@@ -62,6 +71,59 @@ impl<const N: usize> GigaFsModel<N> {
         entries.sort_unstable_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
         Ok(count)
     }
+    /// Copies the next page in ascending, bytewise UTF-8 name order.
+    ///
+    /// Pass `None` to start. The result gives the written prefix length and a
+    /// continuation only when more entries remain. A zero-length buffer is
+    /// accepted for an empty namespace. All errors leave the output intact.
+    /// Successful mutations invalidate outstanding continuations.
+    pub fn enumerate_page(
+        &self,
+        cursor: Option<GigaFsPageCursor>,
+        output: &mut [(StorageName, StorageObjectId)],
+    ) -> Result<(usize, Option<GigaFsPageCursor>), GigaFsModelError> {
+        let volume = self.root.object().volume();
+        let generation = self.root.generation();
+        if let Some(cursor) = cursor {
+            if cursor.volume != volume {
+                return Err(DirectoryError::WrongVolume.into());
+            }
+            if cursor.generation != generation {
+                return Err(GigaFsModelError::StaleCursor);
+            }
+        }
+        if output.is_empty() && !self.is_empty() {
+            return Err(DirectoryError::Capacity.into());
+        }
+
+        let mut last_name = cursor.map(|cursor| cursor.last_name);
+        let mut written = 0;
+        loop {
+            let next = self
+                .root
+                .entries
+                .iter()
+                .flatten()
+                .filter(|entry| last_name.is_none_or(|last| entry.name().as_str() > last.as_str()))
+                .min_by(|left, right| left.name().as_str().cmp(right.name().as_str()));
+            let Some(entry) = next else {
+                return Ok((written, None));
+            };
+            let Some(slot) = output.get_mut(written) else {
+                let continuation = last_name.map(|last_name| GigaFsPageCursor {
+                    volume,
+                    generation,
+                    last_name,
+                });
+                return Ok((written, continuation));
+            };
+            let name = entry.name();
+            *slot = (name, entry.object());
+            last_name = Some(name);
+            written += 1;
+        }
+    }
+
     /// Creates an empty file entry. Capacity counts live entries in the root.
     pub fn create(&mut self, name: StorageName) -> Result<StorageObjectId, GigaFsModelError> {
         let object = self.allocator.peek()?;
@@ -259,6 +321,106 @@ mod tests {
         );
     }
     #[test]
+    fn pages_follow_whole_list_order_and_finish_with_an_untouched_tail() {
+        let mut model = GigaFsModel::<5>::new(VolumeId::new([7; 16]).unwrap()).unwrap();
+        let accented = model.create(name("é")).unwrap();
+        let lower = model.create(name("a")).unwrap();
+        let upper = model.create(name("A")).unwrap();
+        let longer = model.create(name("aa")).unwrap();
+        let sentinel = (name("sentinel"), lower);
+        let mut page = [sentinel; 3];
+        let (count, cursor) = model.enumerate_page(None, &mut page[..1]).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(page, [(name("A"), upper), sentinel, sentinel]);
+        let first = cursor.unwrap();
+
+        let (count, cursor) = model.enumerate_page(Some(first), &mut page[..2]).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(page, [(name("a"), lower), (name("aa"), longer), sentinel]);
+        let second = cursor.unwrap();
+
+        page.fill(sentinel);
+        assert_eq!(model.enumerate_page(Some(second), &mut page), Ok((1, None)));
+        assert_eq!(page, [(name("é"), accented), sentinel, sentinel]);
+        assert_eq!(
+            model.enumerate_page(Some(second), &mut page[..1]),
+            Ok((1, None))
+        );
+
+        let mut whole = [sentinel; 4];
+        assert_eq!(model.enumerate(&mut whole), Ok(4));
+        assert_eq!(
+            whole,
+            [
+                (name("A"), upper),
+                (name("a"), lower),
+                (name("aa"), longer),
+                (name("é"), accented)
+            ]
+        );
+    }
+
+    #[test]
+    fn stale_and_foreign_pages_refuse_without_writing() {
+        let mut model = GigaFsModel::<3>::new(VolumeId::new([8; 16]).unwrap()).unwrap();
+        let mut foreign = GigaFsModel::<3>::new(VolumeId::new([9; 16]).unwrap()).unwrap();
+        let a = model.create(name("a")).unwrap();
+        let b = model.create(name("b")).unwrap();
+        foreign.create(name("a")).unwrap();
+        foreign.create(name("b")).unwrap();
+        let untouched = (name("sentinel"), b);
+        let mut page = [untouched];
+        let cursor = model.enumerate_page(None, &mut page).unwrap().1.unwrap();
+
+        page.fill(untouched);
+        assert_eq!(
+            foreign.enumerate_page(Some(cursor), &mut page),
+            Err(DirectoryError::WrongVolume.into())
+        );
+        assert_eq!(page, [untouched]);
+        assert_eq!(
+            model.enumerate_page(Some(cursor), &mut []),
+            Err(DirectoryError::Capacity.into())
+        );
+
+        assert_eq!(
+            model.rename(name("a"), a, name("b")),
+            Err(DirectoryError::AlreadyExists.into())
+        );
+        assert_eq!(model.enumerate_page(Some(cursor), &mut page), Ok((1, None)));
+        assert_eq!(page, [(name("b"), b)]);
+
+        model.rename(name("a"), a, name("c")).unwrap();
+        page.fill(untouched);
+        assert_eq!(
+            model.enumerate_page(Some(cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(page, [untouched]);
+
+        let cursor = model.enumerate_page(None, &mut page).unwrap().1.unwrap();
+        model.remove(name("b"), b).unwrap();
+        page.fill(untouched);
+        assert_eq!(
+            model.enumerate_page(Some(cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(page, [untouched]);
+
+        let replacement = model.create(name("b")).unwrap();
+        assert_ne!(replacement, b);
+        let cursor = model.enumerate_page(None, &mut page).unwrap().1.unwrap();
+        assert_eq!(page, [(name("b"), replacement)]);
+        model.create(name("d")).unwrap();
+        page.fill(untouched);
+        assert_eq!(
+            model.enumerate_page(Some(cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(page, [untouched]);
+    }
+
+    #[test]
     fn zero_capacity_refuses_create() {
         let volume = VolumeId::new([4; 16]).unwrap();
         let mut model = GigaFsModel::<0>::new(volume).unwrap();
@@ -270,5 +432,6 @@ mod tests {
         assert_eq!(model.lookup(name("a")), None);
         assert!(model.is_empty());
         assert_eq!(model.enumerate(&mut []), Ok(0));
+        assert_eq!(model.enumerate_page(None, &mut []), Ok((0, None)));
     }
 }
