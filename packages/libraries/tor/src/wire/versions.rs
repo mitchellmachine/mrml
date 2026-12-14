@@ -7,6 +7,8 @@ const VERSIONS: u8 = 7;
 const OFFER: [u8; 9] = [0, 0, VERSIONS, 0, 4, 0, 4, 0, 5];
 // Fixture resource policy: accept up to 32 peer versions.
 const MAX_BODY: usize = 64;
+const INITIAL_CIRCUIT_ID_LEN: usize = 2;
+const INITIAL_HEADER_LEN: usize = INITIAL_CIRCUIT_ID_LEN + 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -45,7 +47,7 @@ pub struct Negotiated(u16);
 
 impl Negotiated {
     pub fn from_initial(cell: &[u8]) -> Result<Self, Error> {
-        body(cell, 2)?
+        body(cell, INITIAL_CIRCUIT_ID_LEN)?
             .chunks_exact(2)
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .filter(|version| matches!(version, 4 | 5))
@@ -61,6 +63,59 @@ impl Negotiated {
     /// Both modeled versions use four-byte circuit IDs from here onward.
     pub fn discard_later_versions(&self, cell: &[u8]) -> Result<(), Error> {
         body(cell, 4).map(|_| ())
+    }
+}
+
+/// Caller storage for the five-byte initial header and at most 64 offer bytes.
+pub const INITIAL_OFFER_CAPACITY: usize = INITIAL_HEADER_LEN + MAX_BODY;
+
+/// Incrementally buffers one initial VERSIONS cell in caller-owned storage.
+///
+/// The caller retains any bytes that follow the offer. The selected version
+/// determines framing for those bytes. Authentication and circuit admission
+/// remain with the transport owner.
+pub struct InitialOffer<'a> {
+    storage: &'a mut [u8; INITIAL_OFFER_CAPACITY],
+    received: usize,
+}
+
+impl<'a> InitialOffer<'a> {
+    pub fn new(storage: &'a mut [u8; INITIAL_OFFER_CAPACITY]) -> Self {
+        Self {
+            storage,
+            received: 0,
+        }
+    }
+
+    /// On `Ok(None)`, the chunk has been consumed into the incomplete offer.
+    /// On `Ok(Some(_))`, `input` begins at the first byte after the offer.
+    /// Stop using this instance after completion or an error.
+    pub fn receive(&mut self, input: &mut &[u8]) -> Result<Option<Negotiated>, Error> {
+        self.fill_through(INITIAL_HEADER_LEN, input);
+        if self.received < INITIAL_HEADER_LEN {
+            return Ok(None);
+        }
+
+        // Read only the length for buffering. The codec validates the cell.
+        let body_len = u16::from_be_bytes([self.storage[3], self.storage[4]]);
+        let end = INITIAL_HEADER_LEN + usize::from(body_len);
+        if end > self.storage.len() {
+            return Err(Error::OfferTooLarge);
+        }
+        self.fill_through(end, input);
+        if self.received < end {
+            return Ok(None);
+        }
+        Negotiated::from_initial(&self.storage[..end]).map(Some)
+    }
+
+    fn fill_through(&mut self, end: usize, input: &mut &[u8]) {
+        let count = end.saturating_sub(self.received).min(input.len());
+        let (prefix, remainder) = input.split_at(count);
+        let next = self.received + count;
+        self.storage[self.received..next].copy_from_slice(prefix);
+        self.received = next;
+        *input = remainder;
     }
 }
 
