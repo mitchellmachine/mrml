@@ -120,6 +120,21 @@ It visits bindings under the selected root and leaves directory
 generations intact. View selection and authorization remain the caller's
 responsibility under the existing Storage boundary.
 
+When a caller needs to decide whether to offer **More results**, the
+completion variant returns the number written and a has_more flag.
+Offer the control when that flag is true. The visitor stops at the
+first additional exact match and stores only the requested prefix.
+An exact fit and an empty result both have has_more set to false.
+With a zero-length buffer, the variant checks whether any match
+exists within the supplied depth and view. A same-name sibling outside
+that view does not affect the flag.
+
+The flag describes this bounded in-memory search. To show more rows,
+the caller can repeat the search with a larger bounded buffer. Each
+search uses the current model, with no saved traversal position.
+Confirming an exact fit can require walking the remainder of the view.
+The existing result order, case comparison and stable IDs apply.
+
 Nested inspection reads a child's native name, kind, and stable ID under
 an explicit parent. An optional expected ID rejects a stale name binding.
 Inspection leaves the directory generation and outstanding continuations
