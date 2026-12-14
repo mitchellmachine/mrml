@@ -729,3 +729,100 @@ fn command_line_refuses_missing_and_mismatched_memory_without_rebinding() {
     assert_eq!(other_stack, before);
     assert_eq!(mismatch_stack, before);
 }
+
+#[test]
+fn ansi_command_line_binds_separately_from_the_wide_and_console_views() {
+    let units: [u16; 8] = [0x70, 0x20, 0x22, 0xe9, 0xd83d, 0xde42, 0x22, 0];
+    let ansi = b"p \"\xc3\xa9\xf0\x9f\x99\x82\"\0";
+    let mut backing = [0; 32];
+    let wide_len = size_of_val(&units);
+    for (slot, unit) in backing[..wide_len].as_chunks_mut::<2>().0.iter_mut().zip(units) {
+        *slot = unit.to_le_bytes();
+    }
+    let ansi_offset = wide_len + 1;
+    backing[ansi_offset..ansi_offset + ansi.len()].copy_from_slice(ansi);
+    let original = backing;
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, &backing))).unwrap();
+    let fixture = ConsoleFixture::with_command_line(None, &units)
+        .unwrap()
+        .with_output_code_page(ConsoleOutputCodePage::Utf8);
+    let mut abi = ConsoleX64::new(fixture);
+    assert_eq!(
+        abi.get_console_output_cp(frame(), &view),
+        Ok(CallOutcome::Returned { rax: 65001, stdout: None }),
+    );
+    assert_eq!(
+        abi.get_command_line_a(frame(), &view),
+        Err(CallRefusal { reason: RefusalReason::CommandLineUnavailable, rax: None }),
+    );
+
+    abi.bind_process_command_line(&view, DATA_BASE).unwrap();
+    let page = ProcessAnsiCodePage::from_id(65001).unwrap();
+    assert_eq!(
+        abi.bind_process_ansi_command_line(&view, DATA_BASE, page),
+        Err(RefusalReason::InvalidCommandLineWindow),
+    );
+    let address = DATA_BASE + ansi_offset as u64;
+    abi.bind_process_ansi_command_line(&view, address, page).unwrap();
+    for _ in 0..2 {
+        let answer = abi.get_command_line_a(frame(), &view).unwrap();
+        assert_eq!(answer, CallOutcome::Returned { rax: address, stdout: None });
+        assert_eq!(answer.event(), None);
+    }
+    assert_eq!(
+        abi.get_command_line_w(frame(), &view),
+        Ok(CallOutcome::Returned { rax: DATA_BASE, stdout: None }),
+    );
+    assert_eq!(view.read(GuestSpan::new(address, ansi.len()).unwrap()), Some(ansi.as_slice()));
+    assert_eq!(
+        abi.bind_process_ansi_command_line(&view, address, page),
+        Err(RefusalReason::CommandLineAlreadyBound),
+    );
+    assert_eq!(stack, before);
+    assert_eq!(backing, original);
+}
+
+#[test]
+fn ansi_command_line_refuses_wrong_byte_ranges_and_substituted_backing() {
+    let page = ProcessAnsiCodePage::Utf8;
+    let bytes = b"p\0";
+    let copied = *bytes;
+    let truncated = b"p";
+    let wrong = b"q\0";
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut short_stack = before;
+    let mut wrong_stack = before;
+    let mut copied_stack = before;
+    let mut view =
+        ConsoleGuestBytes::new(STACK_BASE, &mut stack, Some((DATA_BASE, bytes))).unwrap();
+    let short =
+        ConsoleGuestBytes::new(STACK_BASE, &mut short_stack, Some((DATA_BASE, truncated))).unwrap();
+    let mismatch =
+        ConsoleGuestBytes::new(STACK_BASE, &mut wrong_stack, Some((DATA_BASE, wrong))).unwrap();
+    let replacement =
+        ConsoleGuestBytes::new(STACK_BASE, &mut copied_stack, Some((DATA_BASE, &copied))).unwrap();
+    let mut abi = ConsoleX64::new(ConsoleFixture::with_command_line(None, &[0x70, 0]).unwrap());
+    for (memory, address) in [(&short, DATA_BASE), (&mismatch, DATA_BASE), (&view, ENTRY_RSP)] {
+        assert_eq!(
+            abi.bind_process_ansi_command_line(memory, address, page),
+            Err(RefusalReason::InvalidCommandLineWindow),
+        );
+    }
+    abi.bind_process_ansi_command_line(&view, DATA_BASE, page).unwrap();
+    assert_eq!(
+        abi.get_command_line_a(frame(), &replacement),
+        Err(CallRefusal { reason: RefusalReason::InvalidCommandLineWindow, rax: None }),
+    );
+    abi.dispatch(ConsoleImport::ExitProcess, frame(), &mut view).unwrap();
+    assert_eq!(
+        abi.get_command_line_a(frame(), &view),
+        Err(CallRefusal { reason: RefusalReason::Fixture(FixtureError::Exited), rax: None }),
+    );
+    assert_eq!(stack, before);
+    assert_eq!(short_stack, before);
+    assert_eq!(wrong_stack, before);
+    assert_eq!(copied_stack, before);
+}

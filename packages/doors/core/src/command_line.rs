@@ -4,6 +4,7 @@ use core::iter::Peekable;
 
 pub const MAX_COMMAND_LINE_UNITS: usize = 256;
 pub const MAX_ARGUMENTS: usize = 16;
+const MAX_UTF8_COMMAND_LINE_BYTES: usize = 3 * (MAX_COMMAND_LINE_UNITS - 1) + 1;
 
 const QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
@@ -20,6 +21,35 @@ pub enum CommandLineError {
     MissingProgramName,
     UnclosedQuote,
     TooManyArguments,
+}
+
+/// Explicit process ANSI page for the offline command-line fixture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum ProcessAnsiCodePage {
+    Utf8 = 65001,
+}
+
+impl ProcessAnsiCodePage {
+    /// Selects a supported process page from its Windows identifier.
+    pub const fn from_id(id: u32) -> Option<Self> {
+        match id {
+            65001 => Some(Self::Utf8),
+            _ => None,
+        }
+    }
+}
+
+/// Caller-owned encoding of the original process string.
+pub struct ProcessAnsiCommandLine {
+    bytes: [u8; MAX_UTF8_COMMAND_LINE_BYTES],
+    len: usize,
+}
+
+impl ProcessAnsiCommandLine {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 /// Parsed arguments for the fixture's Microsoft C startup grammar subset.
@@ -94,6 +124,33 @@ impl ConsoleCommandLine {
     /// Returns the original code units, including the final NUL.
     pub fn raw_units(&self) -> &[u16] {
         &self.raw[..self.raw_len]
+    }
+
+    /// Encodes the exact raw string, including the final NUL, for the selected
+    /// process ANSI page. The UTF-16 source and parsed arguments stay intact.
+    pub fn encode_process_ansi(
+        &self,
+        code_page: ProcessAnsiCodePage,
+    ) -> Result<ProcessAnsiCommandLine, CommandLineError> {
+        let mut result = ProcessAnsiCommandLine {
+            bytes: [0; MAX_UTF8_COMMAND_LINE_BYTES],
+            len: 0,
+        };
+        match code_page {
+            ProcessAnsiCodePage::Utf8 => {
+                for scalar in core::char::decode_utf16(self.raw_units().iter().copied()) {
+                    let scalar = scalar.map_err(|_| CommandLineError::InvalidUtf16)?;
+                    let end = result.len + scalar.len_utf8();
+                    let slot = result
+                        .bytes
+                        .get_mut(result.len..end)
+                        .ok_or(CommandLineError::TooLong)?;
+                    scalar.encode_utf8(slot);
+                    result.len = end;
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Iterates the UTF-16 arguments without their terminators, starting at argv[0].
@@ -232,6 +289,37 @@ mod tests {
                 Some(CommandLineError::UnclosedQuote)
             );
         }
+    }
+
+    #[test]
+    fn process_utf8_page_encodes_the_raw_string_and_terminator() {
+        let text = "p\t\"\u{e9}\u{1f642}\" ";
+        let parsed = parse_text(text).unwrap();
+        let page = ProcessAnsiCodePage::from_id(65001).unwrap();
+        let encoded = parsed.encode_process_ansi(page).unwrap();
+        let (nul, bytes) = encoded.bytes().split_last().unwrap();
+        assert_eq!(*nul, 0);
+        assert_eq!(bytes, text.as_bytes());
+        assert!(parsed.raw_units().iter().copied().eq(text.encode_utf16().chain([0])));
+        assert!(parsed.args().nth(1).unwrap().iter().copied().eq("\u{e9}\u{1f642}".encode_utf16()));
+    }
+
+    #[test]
+    fn process_ansi_refuses_unsupported_pages_and_invalid_utf16_and_bounds_expansion() {
+        assert_eq!(ProcessAnsiCodePage::from_id(1252), None);
+        assert_eq!(ProcessAnsiCodePage::from_id(0), None);
+        assert_eq!(
+            ConsoleCommandLine::parse(&[0x70, 0xd800, 0]).err(),
+            Some(CommandLineError::InvalidUtf16),
+        );
+        let mut raw = [0x0800; MAX_COMMAND_LINE_UNITS];
+        raw[MAX_COMMAND_LINE_UNITS - 1] = 0;
+        let parsed = ConsoleCommandLine::parse(&raw).unwrap();
+        let encoded = parsed.encode_process_ansi(ProcessAnsiCodePage::Utf8).unwrap();
+        assert_eq!(encoded.bytes().len(), MAX_UTF8_COMMAND_LINE_BYTES);
+        let (nul, text) = encoded.bytes().split_last().unwrap();
+        assert_eq!(*nul, 0);
+        assert!(text.as_chunks::<3>().0.iter().all(|unit| *unit == [0xe0, 0xa0, 0x80]));
     }
 
     #[test]

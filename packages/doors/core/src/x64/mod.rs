@@ -2,6 +2,8 @@
 
 use core::ops::Range;
 
+use crate::command_line::ProcessAnsiCodePage;
+
 use super::{
     ConsoleFixture, ConsoleImport, FixtureError, GuestResultEvent, MAX_CONSOLE_BYTES, StdoutHandle,
 };
@@ -262,6 +264,7 @@ enum ConsoleOutput {
 pub struct ConsoleX64<'a> {
     console: ConsoleFixture<'a>,
     command_line: Option<(GuestSpan, &'a [u8])>,
+    ansi_command_line: Option<(GuestSpan, &'a [u8])>,
     stdout: Option<StdoutHandle>,
     output: ConsoleOutput,
 }
@@ -271,6 +274,7 @@ impl<'a> ConsoleX64<'a> {
         Self {
             console,
             command_line: None,
+            ansi_command_line: None,
             stdout: None,
             output: ConsoleOutput::Stream,
         }
@@ -415,12 +419,13 @@ impl<'a> ConsoleX64<'a> {
             .command_line()
             .ok_or(RefusalReason::CommandLineUnavailable)?
             .raw_units();
-        let span = GuestSpan::new(address, size_of_val(units))
-            .filter(|span| span.start % 2 == 0 && span.end <= GUEST_USER_END)
-            .ok_or(RefusalReason::InvalidCommandLineWindow)?;
-        let bytes = memory
-            .readonly_bytes(span)
-            .ok_or(RefusalReason::InvalidCommandLineWindow)?;
+        let (span, bytes) = Self::command_line_window(
+            memory,
+            address,
+            size_of_val(units),
+            2,
+            self.ansi_command_line,
+        )?;
         if !units
             .iter()
             .zip(bytes.as_chunks::<2>().0)
@@ -432,6 +437,50 @@ impl<'a> ConsoleX64<'a> {
         Ok(())
     }
 
+    /// Binds the separately provisioned bytes for one explicit process ANSI page.
+    /// Console session metadata cannot supply this selection.
+    pub fn bind_process_ansi_command_line(
+        &mut self,
+        memory: &ConsoleGuestBytes<'a>,
+        address: u64,
+        page: ProcessAnsiCodePage,
+    ) -> Result<(), RefusalReason> {
+        self.console.require_running().map_err(RefusalReason::Fixture)?;
+        if self.ansi_command_line.is_some() {
+            return Err(RefusalReason::CommandLineAlreadyBound);
+        }
+        let encoded = self
+            .console
+            .command_line()
+            .ok_or(RefusalReason::CommandLineUnavailable)?
+            .encode_process_ansi(page)
+            .map_err(|_| RefusalReason::InvalidCommandLineWindow)?;
+        let (span, bytes) =
+            Self::command_line_window(memory, address, encoded.bytes().len(), 1, self.command_line)?;
+        if bytes != encoded.bytes() {
+            return Err(RefusalReason::InvalidCommandLineWindow);
+        }
+        self.ansi_command_line = Some((span, bytes));
+        Ok(())
+    }
+
+    fn command_line_window(
+        memory: &ConsoleGuestBytes<'a>,
+        address: u64,
+        len: usize,
+        alignment: u64,
+        other: Option<(GuestSpan, &'a [u8])>,
+    ) -> Result<(GuestSpan, &'a [u8]), RefusalReason> {
+        let span = GuestSpan::new(address, len)
+            .filter(|span| span.start % alignment == 0 && span.end <= GUEST_USER_END)
+            .filter(|span| !other.is_some_and(|(other, _)| span.overlaps(other)))
+            .ok_or(RefusalReason::InvalidCommandLineWindow)?;
+        let bytes = memory
+            .readonly_bytes(span)
+            .ok_or(RefusalReason::InvalidCommandLineWindow)?;
+        Ok((span, bytes))
+    }
+
     /// Returns the bound process string's guest address in RAX.
     /// The zero-argument call requires the current view to retain the binding.
     pub fn get_command_line_w(
@@ -439,11 +488,29 @@ impl<'a> ConsoleX64<'a> {
         frame: CallFrame,
         memory: &ConsoleGuestBytes<'_>,
     ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.get_bound_command_line(frame, memory, self.command_line)
+    }
+
+    /// Returns the bound process ANSI string's guest address in RAX.
+    pub fn get_command_line_a(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.get_bound_command_line(frame, memory, self.ansi_command_line)
+    }
+
+    fn get_bound_command_line(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+        binding: Option<(GuestSpan, &[u8])>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
         self.require_running()?;
         memory
             .call_stack(frame.rsp, STACK_PREFIX)
             .ok_or_else(CallRefusal::invalid_stack)?;
-        let (span, bound) = self.command_line.ok_or(CallRefusal {
+        let (span, bound) = binding.ok_or(CallRefusal {
             reason: RefusalReason::CommandLineUnavailable,
             rax: None,
         })?;

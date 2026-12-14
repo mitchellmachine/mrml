@@ -137,6 +137,32 @@ the import.
 
 [Microsoft GetCommandLineW](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinew)
 
+## Synthetic GetCommandLineA
+
+Windows' `GetCommandLineA(void)` converts the original Unicode command
+line using the calling process's ANSI code page. Supported Windows
+versions can select UTF-8 as the process code page with `activeCodePage`.
+The console output code page applies to console output.
+
+This fixture accepts only an explicit `ProcessAnsiCodePage::Utf8`
+(65001). It encodes the original validated UTF-16 sequence, including
+the terminating NUL, without changing quotes, separators, or parsed
+arguments. The 256-unit input ceiling bounds the encoded view to 766
+bytes. Other page identifiers are unsupported. Invalid UTF-16 is
+refused at startup. The fixture has no legacy conversion, substitution,
+manifest parsing, or host locale lookup.
+
+The fixture caller supplies a separate, read-only byte range containing
+that exact encoding. The adapter binds it once, refuses overlap with
+the wide view, and returns its guest address in RAX only while the
+current memory view retains the same backing. Truncated, mismatched,
+or substituted backing stops the synthetic call without a write or a
+result event. The default PE resolver refuses the import.
+
+[Microsoft GetCommandLineA](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinea) ·
+[Windows UTF-8 process code page](https://learn.microsoft.com/en-us/windows/apps/design/globalizing/use-utf8-code-page) ·
+[Microsoft GetConsoleOutputCP](https://learn.microsoft.com/en-us/windows/console/getconsoleoutputcp)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.
