@@ -322,3 +322,49 @@ fn absent_then_reselected_output_retains_only_the_historical_match() {
     assert_eq!(compared.last_local_match, Some(next));
     assert_eq!(awaiting.last_local_match, Some(old));
 }
+
+#[test]
+fn granted_bgr_rows_publish_and_match_a_shorter_padded_rgb_stride() {
+    use crate::{BootProjection, prepare_scanout_readback, publish_total_guest_scanout};
+    use mrml_kernel::{
+        CapabilitySpace, IsolationAdmissionTable, IsolationMode, IsolationPlacement,
+        IsolationServiceSpec, ObjectId, PixelFormat, Rights, TotalMicrovmClass,
+        prepare_isolation_service_route,
+    };
+
+    let pixels: [u8; 32] = [
+        3, 2, 1, 0x91, 6, 5, 4, 0x92, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5,
+        9, 8, 7, 0x93, 12, 11, 10, 0x94, 0xb6, 0xb6, 0xb6, 0xb6, 0xb6, 0xb6, 0xb6, 0xb6,
+    ];
+    let expected = [
+        1, 2, 3, 0, 4, 5, 6, 0, 0x5a, 0x5a, 0x5a, 0x5a,
+        7, 8, 9, 0, 10, 11, 12, 0, 0x5a, 0x5a, 0x5a, 0x5a,
+    ];
+    let source = FramebufferLayout::new(32, 2, 2, 4, PixelFormat::BlueGreenRedReserved).unwrap();
+    let output = FramebufferLayout::new(24, 2, 2, 3, PixelFormat::RedGreenBlueReserved).unwrap();
+    let mut admission =
+        IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+    let spec = IsolationServiceSpec::new(
+        ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+        TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+    ).unwrap();
+    let route = prepare_isolation_service_route(&mut admission, spec)
+        .unwrap()
+        .commit(&mut admission, &pixels)
+        .unwrap();
+    let selected = DisplayOutputIdentity::new(ObjectId(3), 1).unwrap();
+    let mut caps = CapabilitySpace::<1>::new();
+    let control = caps.insert(selected.object(), Rights::CONTROL).unwrap();
+    let mut observed = [0x5a; 24];
+    publish_total_guest_scanout(
+        &admission, &route, spec, &caps, control, selected, selected, source, output,
+        BootProjection::ExactTopLeft, |endpoint| Some(endpoint.as_slice()), &mut observed,
+    ).unwrap();
+    assert_eq!(observed, expected);
+
+    let prepared = prepare_scanout_readback(
+        &admission, &route, spec, &caps, control, selected, selected, source, output,
+        |endpoint| Some(endpoint.as_slice()),
+    ).unwrap();
+    assert_eq!(prepared.matches(selected, output, &observed), Ok(true));
+}
