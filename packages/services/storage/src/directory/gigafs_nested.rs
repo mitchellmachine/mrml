@@ -261,6 +261,64 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// Visits bindings below an explicit directory under one immutable borrow.
+    ///
+    /// Direct children have depth one. Visits are breadth-first: parents at
+    /// the same depth are expanded in discovery order and siblings in exact
+    /// UTF-8 byte order. The starting directory itself is excluded. A zero
+    /// bound validates the directory without visiting rows. Bounds above D
+    /// are refused before lookup. A break ends traversal immediately.
+    ///
+    /// Uses D queued directory IDs/depths and N entry references as scratch.
+    /// Each expanded directory is looked up, scanned and sorted once.
+    pub fn visit_subtree_until<B>(
+        &self,
+        start: StorageObjectId,
+        max_depth: usize,
+        mut visit: impl FnMut(
+            usize,
+            StorageObjectId,
+            StorageName,
+            StorageObjectId,
+            StorageObjectKind,
+        ) -> ControlFlow<B>,
+    ) -> Result<ControlFlow<B>, GigaFsModelError> {
+        if max_depth > D {
+            return Err(DirectoryError::Capacity.into());
+        }
+        if max_depth == 0 {
+            self.directory(start)?;
+            return Ok(ControlFlow::Continue(()));
+        }
+
+        // A live directory has one binding, and the model forbids cycles.
+        // The queue therefore holds at most one record per directory slot.
+        let mut pending = [(start, 1); D];
+        let mut head = 0;
+        let mut tail = 1;
+        while head < tail {
+            let (parent, depth) = pending[head];
+            head += 1;
+            let result = self.visit_children_until(parent, |name, child, kind| {
+                if let ControlFlow::Break(value) = visit(depth, parent, name, child, kind) {
+                    return ControlFlow::Break(Ok(value));
+                }
+                if kind == StorageObjectKind::Directory && depth < max_depth {
+                    let Some(slot) = pending.get_mut(tail) else {
+                        return ControlFlow::Break(Err(DirectoryError::InvalidState));
+                    };
+                    *slot = (child, depth + 1);
+                    tail += 1;
+                }
+                ControlFlow::Continue(())
+            })?;
+            if let ControlFlow::Break(outcome) = result {
+                return outcome.map(ControlFlow::Break).map_err(Into::into);
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     /// Writes the current directory bindings from ancestor (excluded) to target
     /// (included). Equal live IDs produce an empty path. A live non-ancestor
     /// returns NotFound. Errors and the unused output tail leave output intact.
