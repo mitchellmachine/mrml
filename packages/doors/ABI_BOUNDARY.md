@@ -31,6 +31,20 @@ This is a Rust value contract. A future time-service owner must select the
 clock domain, authorize each operation and supply the actual observation.
 Conversion gives no clock reading, timer, or syscall authority.
 
+### Linux timeval values
+
+`Timeval` accepts supplied signed seconds and microseconds. It carries whole
+seconds into the signed seconds field, checks that addition, and keeps the
+fraction in `0..=999_999`. A `Timeval` converts exactly to `Timespec`.
+The inverse requires the nanosecond fraction to be divisible by 1,000.
+A sub-microsecond remainder causes refusal.
+
+The x86-64 little-endian value has two signed eight-byte fields, seconds
+followed by normalized microseconds. The decoder requires a normalized
+fraction. This contract supplies arithmetic and value bytes. A future
+time owner still selects the timestamp source and clock domain and owns
+any timer service or syscall operation. [Linux v6.12 time types](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/time_types.h) · [Linux timeval fields](https://man7.org/linux/man-pages/man3/timeval.3type.html)
+
 ## Linux startup argument tables
 
 [Doors Linux](linux/src/startup.rs) describes the argument and environment
@@ -95,6 +109,7 @@ The standard compiler sysroot supplies core.
 | Windows startup and bounded stdout | Compile Windows Core with Common and build a consumer using those two metadata files. Accept an existing ConsoleCommandLine and ApplicationLaunchLayout alongside a separate optional plan budget and lent buffer. Check both capacity limits, absent grants, zero capacity, and the documented stdout selector. A Windows exit value retains every bit independently of the Linux model. |
 | Linux timespec values | Compile [the fixture](linux/fixtures/timespec.rs) against Doors Linux metadata. It checks zero, a positive fractional duration, and the normalized signed value boundary. |
 | Linux timespec bytes | Compile [the fixture](linux/fixtures/timespec_bytes.rs) against Doors Linux metadata. It checks a positive fractional value and the largest representable duration through both conversions. |
+| Linux timeval values | Compile [the fixture](linux/fixtures/timeval.rs) against Doors Linux metadata. It checks normalized microseconds, exact timespec conversion, and the little-endian value at representable boundaries. |
 | Linux startup argument tables | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/startup_arguments.rs) against that metadata. It checks table bounds, empty and one-argument shapes, and an aligned multiword prefix. |
 | Linux auxiliary vector | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/auxiliary_vector.rs) against that metadata. It checks explicit termination, entry ordering, the optional program-header pair, and composition with the argument layout. |
 | Composed Linux startup layout | Compile [the fixture](linux/fixtures/startup_layout.rs) against Doors Linux metadata. Both layouts check continuity between the argument and auxiliary blocks, including an interior aligned start. |
