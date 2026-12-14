@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision 4dfa873b815d10bbcea1eda09e3b5ac5a0f832ce (committed 2026-12-14T01:36:50-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision e6962c4697b7cd8f6f1aebd9f05038f046cc71aa (committed 2026-12-14T01:46:06-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 232 | 217912 | 7926289 | 7926293 | 1585258–3963145 | 79.263–198.157 | Uncalibrated |
-| High | 632 | 498394 | 18880604 | 18880726 | 3776121–9440302 | 188.806–472.015 | Uncalibrated |
+| High | 633 | 498738 | 18895417 | 18895539 | 3779084–9447709 | 188.954–472.385 | Uncalibrated |
 | Medium | 211 | 107872 | 3843257 | 3843732 | 768652–1921629 | 38.433–96.081 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 167 | 52090 | 2121889 | 2122173 | 424378–1060945 | 21.219–53.047 | Uncalibrated |
+| Very Low | 167 | 52227 | 2128110 | 2128395 | 425622–1064055 | 21.281–53.203 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1248 | 877567 | 32813802 | 32814754 | 6562761–16406901 | 328.138–820.345 | Uncalibrated |
+| **Total** | 1249 | 878048 | 32834836 | 32835789 | 6566968–16417418 | 328.348–820.871 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -46,7 +46,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Critical | Signing and release authority | 94 | 53857 | 392132–980329 | 19.607–49.016 | Uncalibrated | Owner signing keys, protected repository decisions, deployment and trusted boot images |
 | High | Compiler and build integrity | 33 | 164683 | 1374767–3436916 | 68.738–171.846 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 39934 | 282958–707394 | 14.148–35.370 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
-| High | Network and repository inputs | 179 | 111172 | 830012–2075030 | 41.501–103.751 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
+| High | Network and repository inputs | 180 | 111516 | 832975–2082436 | 41.649–104.122 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
 | High | Runtime and host adapters | 112 | 47037 | 328203–820506 | 16.410–41.025 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38025 | 288272–720678 | 14.414–36.034 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 160 | 97543 | 671912–1679780 | 33.596–83.989 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
@@ -55,7 +55,7 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 164 | 51113 | 417287–1043217 | 20.864–52.161 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 164 | 51250 | 418531–1046328 | 20.927–52.316 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -182,6 +182,7 @@ None.
 - <code>packages/services/gitd/src/mirror_commit_policy.rs</code>
 - <code>packages/services/gitd/src/mirror_ingest.rs</code>
 - <code>packages/services/gitd/src/mirror_intake_limits.rs</code>
+- <code>packages/services/gitd/src/mirror_inventory.rs</code>
 - <code>packages/services/gitd/src/mirror_inventory_tests.rs</code>
 - <code>packages/services/gitd/src/mirror_observation.rs</code>
 - <code>packages/services/gitd/src/mirror_read.rs</code>
