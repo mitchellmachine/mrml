@@ -487,6 +487,15 @@ the record. Regular files, executable files and direct subtree rows
 are supported. Types describe the recorded modes. The query does not
 open any listed child object or working-tree file.
 
+Use `mrml-git ls-tree -z FULL_TREE_ID -- NAME...` to select 1 to 64
+direct entries by exact name. Each name is case-sensitive, at most
+255 UTF-8 bytes, and uses letters, numbers, spaces, dots, hyphens or
+underscores. Records follow stored tree order, regardless of argument
+order. A repeated name emits one record, and absent names emit none.
+A selected directory produces one tree record without listing its
+contents. Nested paths, glob patterns, pathspec modifiers and pathspec
+environment overrides are outside this NUL record form.
+
 Use `mrml-git ls-tree --name-only -z FULL_TREE_ID` for just the literal
 UTF-8 names, in the same order and with a NUL after each name.
 

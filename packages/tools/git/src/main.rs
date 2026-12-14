@@ -636,7 +636,7 @@ fn help() {
         "[-C PATH] show-ref --exists [--] <exact-local-ref>",
         "[-C PATH] show-ref --exclude-existing[=<prefix>]",
         "[-C PATH] show-ref [--branches] [--tags]",
-        "[-C PATH] ls-tree -z <full-tree-id>",
+        "[-C PATH] ls-tree -z <full-tree-id> [-- NAME...]",
         "[-C PATH] ls-tree --name-only -z <full-tree-id>",
         "[-C PATH] ls-tree --object-only <full-tree-id>",
         "[-C PATH] ls-tree {--long|-l} [-z] <full-tree-id>",
@@ -2350,7 +2350,27 @@ enum ExactTreeOutput {
     Long { nul: bool },
 }
 
-fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput) -> Result<()> {
+fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput, selected: &[Text]) -> Result<()> {
+    const MAX_DIRECT_SELECTIONS: usize = 64;
+    if selected.len() > MAX_DIRECT_SELECTIONS {
+        return Err(anyhow!("ls-tree accepts at most {MAX_DIRECT_SELECTIONS} direct entry names"));
+    }
+    for entry in selected {
+        let entry = entry.as_str();
+        if entry.is_empty() || entry.len() > 255 || matches!(entry, "." | "..")
+            || entry.eq_ignore_ascii_case(".git")
+            || !entry.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
+        {
+            return Err(anyhow!("ls-tree requires literal direct entry names"));
+        }
+    }
+    if !selected.is_empty() {
+        for key in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+            if mrml_runtime::environment_variable(key).is_some() {
+                return Err(anyhow!("unsupported Git pathspec override"));
+            }
+        }
+    }
     let form = match mode {
         ExactTreeOutput::RecordsNul | ExactTreeOutput::NamesNul => "ls-tree -z",
         ExactTreeOutput::ObjectIds => "ls-tree --object-only",
@@ -2387,6 +2407,9 @@ fn list_exact_tree(start: &str, name: &str, mode: ExactTreeOutput) -> Result<()>
         };
         if entry.name.eq_ignore_ascii_case(".git") || entry.id.is_zero() {
             return Err(anyhow!("unsupported ls-tree entry"));
+        }
+        if !selected.is_empty() && !selected.contains(&entry.name) {
+            continue;
         }
         let (prefix, name, terminator) = match mode {
             ExactTreeOutput::RecordsNul => (
@@ -4134,11 +4157,18 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        "ls-tree" if matches!(tail, [flag, _] if flag == "-z") => {
-            list_exact_tree(repository.unwrap_or("."), &tail[1], ExactTreeOutput::RecordsNul)
+        "ls-tree" if matches!(tail, [flag, _] if flag == "-z")
+            || matches!(tail, [flag, _, separator, _, ..] if flag == "-z" && separator == "--") =>
+        {
+            let (id, selected) = match tail {
+                [_, id] => (id, &[][..]),
+                [_, id, separator, names @ ..] if separator == "--" && !names.is_empty() => (id, names),
+                _ => return Err(anyhow!("expected ls-tree -z FULL_TREE_ID [-- NAME...]")),
+            };
+            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::RecordsNul, selected)
         }
         "ls-tree" if matches!(tail, [names, nul, _] if names == "--name-only" && nul == "-z") => {
-            list_exact_tree(repository.unwrap_or("."), &tail[2], ExactTreeOutput::NamesNul)
+            list_exact_tree(repository.unwrap_or("."), &tail[2], ExactTreeOutput::NamesNul, &[])
         }
         "ls-tree" if matches!(tail,
             [long, _] | [long, _, _] if matches!(long.as_str(), "--long" | "-l")
@@ -4148,10 +4178,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 [first, second, id] if first == "-z" || second == "-z" => (id, true),
                 _ => return Err(anyhow!("expected ls-tree --long [-z] FULL_TREE_ID")),
             };
-            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Long { nul })
+            list_exact_tree(repository.unwrap_or("."), id, ExactTreeOutput::Long { nul }, &[])
         }
         "ls-tree" if matches!(tail, [flag, _] if flag == "--object-only") => {
-            list_exact_tree(repository.unwrap_or("."), &tail[1], ExactTreeOutput::ObjectIds)
+            list_exact_tree(repository.unwrap_or("."), &tail[1], ExactTreeOutput::ObjectIds, &[])
         }
         "cat-file" if tail.len() == 2 && tail[0] == "-t" => {
             let kind = Repository::object_kind_at(repository.unwrap_or("."), &tail[1])

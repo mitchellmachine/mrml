@@ -2786,6 +2786,47 @@ fn exact_tree_nul_fixture(
     let tree = git_id(&["rev-parse", "HEAD^{tree}"]);
     let child = git_id(&["rev-parse", "HEAD:dir"]);
     let blob = git_id(&["rev-parse", "HEAD:café.txt"]);
+    if mode == "--ls-tree-direct-entry" {
+        let ordinary = git_id(&["rev-parse", "HEAD:a space.txt"]);
+        let sibling = git_id(&["rev-parse", "HEAD:dir.txt"]);
+        let exe = git_id(&["rev-parse", "HEAD:executable"]);
+        let child_blob = git_id(&["rev-parse", "HEAD:dir/child"]);
+        let before = ref_inventory_snapshot(&scope);
+        for (cwd, args, expected) in [
+            (&primary, &["ls-tree", "-z", &tree, "--", "a space.txt"][..],
+                format!("100644 blob {ordinary}\ta space.txt\0")),
+            (&primary, &["ls-tree", "-z", &tree, "--", "caf\u{e9}.txt"][..],
+                format!("100644 blob {blob}\tcaf\u{e9}.txt\0")),
+            (&primary, &["ls-tree", "-z", &tree, "--", "dir"][..],
+                format!("040000 tree {child}\tdir\0")),
+            (&primary, &["ls-tree", "-z", &tree, "--", "dir.txt"][..],
+                format!("100644 blob {sibling}\tdir.txt\0")),
+            (&primary, &["ls-tree", "-z", &tree, "--", "executable"][..],
+                format!("100755 blob {exe}\texecutable\0")),
+            (&primary, &["ls-tree", "-z", &tree, "--", "missing"][..], String::new()),
+            (&primary, &["ls-tree", "-z", &tree, "--", "dir", "dir.txt"][..],
+                format!("100644 blob {sibling}\tdir.txt\x00040000 tree {child}\tdir\0")),
+            (&primary, &["ls-tree", "-z", &tree, "--", "dir.txt", "dir"][..],
+                format!("100644 blob {sibling}\tdir.txt\x00040000 tree {child}\tdir\0")),
+            (&primary, &["ls-tree", "-z", &tree, "--", "dir", "dir.txt", "dir"][..],
+                format!("100644 blob {sibling}\tdir.txt\x00040000 tree {child}\tdir\0")),
+            (&primary, &["ls-tree", "-z", &tree, "--", "missing", "caf\u{e9}.txt", "a space.txt"][..],
+                format!("100644 blob {ordinary}\ta space.txt\x00100644 blob {blob}\tcaf\u{e9}.txt\0")),
+            (&primary, &["ls-tree", "-z", &tree, "--", "missing", "absent"][..], String::new()),
+            (&scope, &["-C", "primary", "ls-tree", "-z", &child, "--", "child"][..],
+                format!("100644 blob {child_blob}\tchild\0")),
+        ] {
+            for binary in [stock, native] {
+                let result = run(binary, cwd, &scope, args);
+                assert_eq!(result.status.code(), Some(0), "{format}: {args:?}: {result:?}");
+                assert_eq!(result.stdout, expected.as_bytes(), "{format}: {args:?}");
+                assert!(result.stderr.is_empty(), "{result:?}");
+            }
+        }
+        assert_eq!(ref_inventory_snapshot(&scope), before);
+        println!("{format}: 12 direct-entry tree stock comparisons; metadata unchanged");
+        return;
+    }
     let commit = git_id(&["rev-parse", "HEAD"]);
     let tag = git_id(&["rev-parse", "fixture-tag"]);
     let empty = checked(command(stock, &primary, &scope, &["mktree"])
@@ -3562,7 +3603,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
