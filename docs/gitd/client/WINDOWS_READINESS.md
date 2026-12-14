@@ -482,6 +482,25 @@ tag. Success returns status 0 with empty stdout. The command verifies
 the object itself, including an annotated tag's own ID. Branch names,
 abbreviations and revision expressions are outside this form.
 
+Use `mrml-git cat-file --batch-check` in an ordinary primary checkout
+with a loose-only local object store and no replacement refs. Provide
+one full native SHA-1 or SHA-256 hexadecimal ID per LF-terminated stdin
+record, then close stdin. Results preserve order and repetitions. A
+verified object gives `<object-id> <type> <size>` with a decimal decoded
+byte count. Found IDs use lowercase, and an absent ID gives the input
+spelling followed by ` missing`. Each output record ends with LF. An
+incomplete inventory or an unreadable or unverifiable requested object
+fails the batch before any output.
+Annotated tags are checked as objects without dereferencing.
+
+The command accepts up to 64 records, each at most 64 ID bytes, with
+4,160 input bytes and 6,144 output bytes per call. Inventory scans allow
+at most 4,096 entries per directory. Loose files retain the 256 MiB
+encoded-file read limit, and decoding has a shared 64 MiB expansion
+limit per call. Bare and linked repositories, packs, revision and ref
+expressions, batch format strings, filters and mailmap are outside
+this profile.
+
 ## Listing direct entries of a single tree
 
 From an ordinary primary checkout root, use

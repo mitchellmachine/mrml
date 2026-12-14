@@ -641,6 +641,8 @@ fn help() {
         "[-C PATH] ls-tree --object-only <full-tree-id>",
         "[-C PATH] ls-tree {--long|-l} [-z] <full-tree-id>",
         "[-C PATH] cat-file -e <full-object-id>",
+        #[cfg(any(windows, target_os = "linux"))]
+        "[-C PATH] cat-file --batch-check  (full loose object IDs on stdin)",
         "[-C PATH] cat-file blob <full-blob-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
@@ -875,6 +877,46 @@ fn show_ref_exclude_existing(repository: Option<&str>, prefix: &str) -> Result<(
         if !exists {
             println!("{}", line);
         }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn cat_file_batch_check(repository: Option<&str>) -> Result<()> {
+    const MAX_ID_BYTES: usize = 64;
+    const MAX_RECORDS: usize = Repository::EXACT_LOOSE_BATCH_LIMIT;
+    const MAX_OUTPUT: usize = MAX_RECORDS * 96;
+
+    check_exact_graph_query_environment()?;
+    let input = mrml_runtime::read_stdin_to_end_bounded(MAX_RECORDS * (MAX_ID_BYTES + 1))
+        .map_err(|error| anyhow!("could not read bounded cat-file batch stdin: {:?}", error))?;
+    if !input.is_empty() && !input.ends_with('\n') {
+        return Err(anyhow!("cat-file --batch-check requires LF-terminated object IDs"));
+    }
+    let mut lines = Vector::new();
+    for line in input.split_terminator('\n') {
+        if lines.len() == MAX_RECORDS || line.is_empty() || line.len() > MAX_ID_BYTES {
+            return Err(anyhow!("cat-file --batch-check input exceeds its record limits"));
+        }
+        lines.push(line);
+    }
+
+    let rows = Repository::exact_loose_object_metadata_at(repository.unwrap_or("."), &lines)
+        .map_err(|error| anyhow!("{}", error))?;
+    let mut output = Text::new();
+    for (line, (id, metadata)) in lines.into_iter().zip(rows) {
+        let row = match metadata {
+            Some((kind, size)) => format!("{id} {} {size}\n", kind.name()),
+            None => format!("{line} missing\n"),
+        };
+        if row.len() > MAX_OUTPUT.saturating_sub(output.len()) {
+            return Err(anyhow!("cat-file --batch-check output exceeds its byte limit"));
+        }
+        output.try_push_str(&row)
+            .map_err(|_| anyhow!("cat-file --batch-check output allocation failed"))?;
+    }
+    if !output.is_empty() && !mrml_runtime::write_stdout_bytes(output.as_bytes()) {
+        return Err(anyhow!("cat-file --batch-check output incomplete"));
     }
     Ok(())
 }
@@ -4183,6 +4225,15 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         "ls-tree" if matches!(tail, [flag, _] if flag == "--object-only") => {
             list_exact_tree(repository.unwrap_or("."), &tail[1], ExactTreeOutput::ObjectIds, &[])
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        "cat-file" if tail.first().is_some_and(|arg|
+            arg == "--batch-check" || arg.starts_with("--batch-check=")
+        ) => {
+            if !matches!(tail, [flag] if flag == "--batch-check") {
+                return Err(anyhow!("expected cat-file --batch-check with no additional arguments"));
+            }
+            cat_file_batch_check(repository)
         }
         "cat-file" if matches!(tail, [flag, _] if flag == "-e") => {
             check_exact_graph_query_environment()?;

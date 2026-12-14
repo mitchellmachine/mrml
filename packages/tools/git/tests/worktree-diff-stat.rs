@@ -2744,6 +2744,66 @@ fn exact_tree_long_fixture(stock: &Path, native: &Path, root: &Path, format: &st
     println!("{format}: 7 long ls-tree stock comparisons; metadata unchanged");
 }
 
+fn cat_file_batch_check_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    use std::{io::Write, process::Stdio};
+
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    fs::create_dir_all(&primary).unwrap();
+    let git = |args: &[&str]| {
+        checked(command(stock, &primary, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Batch Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Batch Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2001-02-03T04:05:06Z")
+            .env("GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z")
+            .output().unwrap())
+    };
+    let id = |args: &[&str]| String::from_utf8(git(args)).unwrap().trim_end().to_owned();
+    git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
+    fs::write(primary.join("fixture.txt"), b"batch fixture\n").unwrap();
+    fs::write(primary.join("unstored.txt"), b"not in the object store\n").unwrap();
+    git(&["add", "--", "fixture.txt"]);
+    git(&["commit", "-qm", "Batch fixture"]);
+    git(&["tag", "-a", "fixture-tag", "-m", "Batch tag"]);
+    let blob = id(&["rev-parse", "HEAD:fixture.txt"]);
+    let tree = id(&["rev-parse", "HEAD^{tree}"]);
+    let commit = id(&["rev-parse", "HEAD"]);
+    let tag = id(&["rev-parse", "fixture-tag"]);
+    let absent = id(&["hash-object", "unstored.txt"]).to_ascii_uppercase();
+    let uppercase = blob.to_ascii_uppercase();
+    let input = format!("{blob}\n{tree}\n{commit}\n{tag}\n{absent}\n{blob}\n{uppercase}\n");
+    let snapshot = ref_inventory_snapshot(&scope);
+    let batch = |exe: &Path| {
+        let mut child = command(exe, &primary, &scope, &["cat-file", "--batch-check"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{format}: {output:?}");
+        assert!(output.stderr.is_empty(), "{format}: {output:?}");
+        assert_eq!(ref_inventory_snapshot(&scope), snapshot);
+        output.stdout
+    };
+    let expected = batch(stock);
+    let output = std::str::from_utf8(&expected).unwrap();
+    assert!(output.ends_with('\n'));
+    let rows: Vec<_> = output.lines().collect();
+    assert_eq!(rows.len(), 7);
+    for (row, (id, kind)) in rows.iter().zip([
+        (&blob, "blob"), (&tree, "tree"), (&commit, "commit"), (&tag, "tag")
+    ]) {
+        let size = row.strip_prefix(&format!("{id} {kind} ")).unwrap();
+        assert!(size.parse::<usize>().is_ok(), "{row}");
+    }
+    assert_eq!(rows[4], format!("{absent} missing"));
+    assert_eq!(rows[5], rows[0]);
+    assert_eq!(rows[6], rows[0]);
+    assert_eq!(batch(native), expected, "{format}: exact batch stdout");
+    println!("{format}: one batch-check stock comparison, seven ordered rows; repository contents unchanged");
+}
+
 fn exact_tree_nul_fixture(
     stock: &Path, native: &Path, root: &Path, format: &str, mode: &str,
 ) {
@@ -3621,7 +3681,7 @@ fn main() {
     }
 
     if let [stock, native, root, mode] = args.as_slice()
-        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists"))
+        && matches!(mode.to_str(), Some("--ls-tree-exact-nul" | "--ls-tree-names-nul" | "--ls-tree-quoted-text" | "--ls-tree-object-only" | "--ls-tree-long" | "--ls-tree-direct-entry" | "--cat-file-exists" | "--cat-file-batch-check"))
     {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
@@ -3629,6 +3689,8 @@ fn main() {
         for format in ["sha1", "sha256"] {
             if mode == "--ls-tree-quoted-text" {
                 quoted_tree_name_fixture(stock, native, root, format);
+            } else if mode == "--cat-file-batch-check" {
+                cat_file_batch_check_fixture(stock, native, root, format);
             } else {
                 if mode == "--ls-tree-long" {
                     exact_tree_long_fixture(stock, native, root, format);

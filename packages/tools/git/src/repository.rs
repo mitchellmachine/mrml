@@ -1158,6 +1158,49 @@ impl Repository {
         Ok(id)
     }
 
+    /// Maximum number of requested rows in an exact loose-object metadata batch.
+    pub const EXACT_LOOSE_BATCH_LIMIT: usize = 64;
+
+    /// Verify loose objects by full ID in request order. Only inventory absence
+    /// yields None. An inventoried object that fails to open or verify is an error.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn exact_loose_object_metadata_at(
+        start: &str,
+        revisions: &[&str],
+    ) -> Result<Vector<(ObjectId, Option<(ObjectKind, usize)>)>, RepositoryError> {
+        if revisions.len() > Self::EXACT_LOOSE_BATCH_LIMIT {
+            return Err(RepositoryError::TooManyFiles);
+        }
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        if repo.linked_admin.is_some() || repo.physical_ref_records(true)?.iter()
+            .any(|(name, _)| name.starts_with("refs/replace/"))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let ids = revisions.iter()
+            .map(|revision| ObjectId::parse_for(repo.object_format, revision)
+                .ok_or(RepositoryError::InvalidReference))
+            .collect::<Result<Vector<_>, _>>()?;
+        let read_complete = |path: &str| mrml_runtime::read_directory_complete(path, 4096);
+        let names = repo.storage_names_with_reader(false, false, read_complete)?;
+        let root = join_path(&repo.git_dir, "objects");
+        let mut remaining = 64 * 1024 * 1024;
+        let mut rows = Vector::new();
+        for id in ids {
+            let metadata = if names.0.binary_search_by(|entry| entry.as_bytes().cmp(id.as_bytes())).is_ok() {
+                let object = repo.read_verified_loose_bounded(&root, id, &mut remaining)?;
+                Some((object.kind, object.contents.len()))
+            } else {
+                None
+            };
+            rows.push((id, metadata));
+        }
+        if repo.storage_names_with_reader(false, false, read_complete)? != names {
+            return Err(RepositoryError::CheckpointChanged);
+        }
+        Ok(rows)
+    }
+
     /// Verify a full local object ID and follow annotated tags to a non-tag.
     pub fn verified_exact_nontag_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
         let (repo, id) = Self::exact_peel_repository(start, revision)?;
@@ -2420,8 +2463,17 @@ impl Repository {
     fn storage_names_with_pack_metadata(
         &self, include_packs: bool, allow_pack_metadata: bool,
     ) -> Result<(Vector<ObjectId>, Vector<ObjectId>), RepositoryError> {
+        self.storage_names_with_reader(include_packs, allow_pack_metadata, read_directory)
+    }
+
+    fn storage_names_with_reader(
+        &self,
+        include_packs: bool,
+        allow_pack_metadata: bool,
+        mut read_entries: impl FnMut(&str) -> Result<Vector<mrml_runtime::DirectoryEntry>, FileError>,
+    ) -> Result<(Vector<ObjectId>, Vector<ObjectId>), RepositoryError> {
         let root = join_path(&self.git_dir, "objects");
-        if !read_directory(&self.git_dir)?.iter().any(|e| e.name == "objects" && e.is_directory && !e.is_symlink) {
+        if !read_entries(&self.git_dir)?.iter().any(|e| e.name == "objects" && e.is_directory && !e.is_symlink) {
             return Err(RepositoryError::UnsupportedLayout);
         }
         let lower_hex = |name: &str| name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
@@ -2429,7 +2481,7 @@ impl Repository {
         let mut packs = Vector::new();
         let mut indexes = Vector::new();
         let mut reverse_indexes = Vector::new();
-        for prefix in read_directory(&root)? {
+        for prefix in read_entries(&root)? {
             if prefix.is_symlink || !prefix.is_directory { return Err(RepositoryError::UnsupportedLayout); }
             let dir = join_path(&root, &prefix.name);
             {
@@ -2437,7 +2489,7 @@ impl Repository {
                     return Err(RepositoryError::InvalidReference);
                 }
             }
-            for entry in read_directory(&dir)? {
+            for entry in read_entries(&dir)? {
                 if entry.is_symlink || entry.is_directory {
                     return Err(RepositoryError::UnsupportedLayout);
                 }
@@ -2492,14 +2544,7 @@ impl Repository {
         let root = join_path(&self.git_dir, "objects");
         let mut remaining = self.fsck_remaining.get().unwrap_or(MAX_FSCK_EXPANSION);
         for id in &names.0 {
-            let hex = id.to_hex();
-            let path = join_path(&join_path(&root,&hex[..2]),&hex[2..]);
-            let encoded = read_open_file_bounded(File::open_regular(&path)?, MAX_WORKTREE_FILE)?;
-            let (object, expanded) = mrml_git_core::decode_loose_object_bounded(&encoded, remaining)?;
-            remaining -= expanded;
-            if mrml_git_core::hash_object(self.object_format, object.kind, &object.contents) != *id {
-                return Err(RepositoryError::InvalidHead);
-            }
+            self.read_verified_loose_bounded(&root, *id, &mut remaining)?;
         }
         for id in &names.1 {
             self.verify_named_pack_bounded(*id, &mut remaining)?;
@@ -2511,6 +2556,23 @@ impl Repository {
             return Err(RepositoryError::CheckpointChanged);
         }
         Ok((names.0.len(),names.1.len()))
+    }
+
+    fn read_verified_loose_bounded(
+        &self,
+        root: &str,
+        id: ObjectId,
+        remaining: &mut usize,
+    ) -> Result<Object, RepositoryError> {
+        let hex = id.to_hex();
+        let path = join_path(&join_path(root, &hex[..2]), &hex[2..]);
+        let encoded = read_open_file_bounded(File::open_regular(&path)?, MAX_WORKTREE_FILE)?;
+        let (object, expanded) = mrml_git_core::decode_loose_object_bounded(&encoded, *remaining)?;
+        *remaining -= expanded;
+        if mrml_git_core::hash_object(self.object_format, object.kind, &object.contents) != id {
+            return Err(RepositoryError::InvalidHead);
+        }
+        Ok(object)
     }
 
     pub fn check_loose_hashes(&self) -> Result<usize, RepositoryError> {
