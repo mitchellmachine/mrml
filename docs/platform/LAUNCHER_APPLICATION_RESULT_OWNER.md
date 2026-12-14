@@ -12,7 +12,7 @@ console/exit ABI. Doors owns its command-line and hosted collector work.
 | Current application endpoint | [`PreparedMicrovmApplicationBackend`](../../packages/system/kernel/src/application_microvm.rs) retains the guest with an `ApplicationMicrovmEndpoint` containing an owner-issued launch generation and the complete `IsolationApplicationSpec`. The spec contains application identity and artifact digest, application/system/policy generations, domain and placement. [`RoutedIsolationApplication::is_live_in`](../../packages/system/kernel/src/isolation.rs) rechecks the current admission slot and its generation. | A copied endpoint or spec is descriptive; the retained backend, route and admission table are the owner state. Neither value authenticates a terminal payload alone. |
 | KVM and WHPX launch | The [KVM runner](../../packages/tools/vmm/kvm-run/src/main.rs) retains `KvmGuestOwner::Application { launcher, route, admission, projection }`; the [WHPX runner](../../packages/tools/vmm/whp-run/src/main.rs) retains the corresponding `WhpGuestOwner`. Both check staged application identity and activate the exact projection. | Both runners accept the signed-kernel application's I/O completion marker with value `1`, after ordered probe stages. The [kernel exit dispatcher](../../packages/system/bootloader/src/main.rs) emits that value after clearing its probe task. It contains no Windows `ExitProcess(u32)` result or console bytes. Neither runner constructs an `ApplicationResultCollector`. |
 | Kernel message primitives | [`TaskRuntime::receive_ipc_envelope_bounded`](../../packages/system/kernel/src/task_runtime.rs) preserves a kernel-recorded sender, endpoint and sequence in `ReceivedMessage`; [`confirm_fixed_peer_receipt`](../../packages/system/kernel/src/fixed_peer.rs) retires an exact pending delivery under the owning binding. | No installed Doors adapter currently connects these primitives to this application launch, verifies the projected console/exit source, or converts an authenticated terminal delivery into `GuestResultEvent::Exit(u32)`. A payload or fixed marker cannot issue that authority. |
-| Guest retirement | The retained backend's `retire_guest` issues `RetiredApplicationMicrovm` after guest destruction. KVM/WHPX projection owners consume it and compare the active endpoint in their `finish` methods. | `finish` returns `Result<()>`; it does not issue a typed, same-launch confirmation that projected descriptors, mappings, RAM, vCPUs and private backing are observably retired for Doors publication. [Doors lifecycle inventory](../../packages/doors/LIFECYCLE.md) and [result boundary](../WINE_APPLICATION_RESULT.md) keep this separate. |
+| Guest retirement | The retained backend's `retire_guest` issues `RetiredApplicationMicrovm` after its factory's `destroy` returns. KVM/WHPX projection owners consume it and compare the active endpoint in their `finish` methods. | The current `AdmittedApplicationGuestFactory::destroy` is a no-op, so this token does not confirm native guest destruction. `finish` returns `Result<()>`; it does not issue a typed, same-launch confirmation that projected descriptors, mappings, RAM, vCPUs and private backing are observably retired for Doors publication. [Doors lifecycle inventory](../../packages/doors/LIFECYCLE.md) and [result boundary](../WINE_APPLICATION_RESULT.md) keep this separate. |
 
 ## Required owner sequence
 
@@ -49,3 +49,72 @@ Static coverage for this inventory is the [Doors result tests](../../packages/do
 [kernel application lifecycle tests](../../packages/system/kernel/src/application_microvm.rs),
 and the [projection retirement reference](../../packages/system/kernel/src/microvm_projection/tests/retirement_reference.rs).
 None executes the missing installed adapter or establishes native custody.
+
+## Failure retention before a release result
+
+This is the maintainer handoff for a future backend owner, not an installed
+cleanup API or a receipt. The [KVM runner](../../packages/tools/vmm/kvm-run/src/main.rs)
+and [WHPX runner](../../packages/tools/vmm/whp-run/src/main.rs) each keep
+`launcher`, `route`, `admission` and `projection` in their application
+`*GuestOwner`. Before `finish`, the projection's `active` field still owns
+the exact endpoint and `ActiveMicrovmProjectionPlan`. Today both outer
+`*GuestOwner::finish(mut self)` methods consume that owner. Both
+`*ApplicationProjection::finish` methods take `active` before descriptor
+revocation, RAM release and vCPU release can fail. The
+[projection plan](../../packages/system/kernel/src/microvm_projection.rs)
+can yield the non-copy `MicrovmGuestRam` only through unsafe `retire`, whose
+precondition is confirmed native guest and mapping/queue destruction. The
+existing [RAM release](../../packages/system/kernel/src/component_memory.rs)
+consumes that reservation even when the ledger refuses release.
+
+The missing producer is the backend that owns the **actual** guest, not the
+generic endpoint or a caller-supplied completion flag. In KVM,
+`PreparedKvmGuest` holds `KvmBackend`; in WHPX, `PreparedWhpGuest` holds
+`PreparedWhpPartition`. The current
+[application factory](../../packages/system/kernel/src/application_microvm.rs)
+returns success from `AdmittedApplicationGuestFactory::destroy` without
+checking native destruction. KVM's ordinary `OwnedFd`, `KvmVcpu` and
+`HostRegion` drops discard close/unmap results. WHPX's partition drop
+discards unmap, virtual-processor deletion and partition deletion results.
+Each backend has checked individual mapping-revocation operations, but
+neither current application finish path supplies a complete checked native
+teardown result. The
+[KVM](../../packages/system/vmm/kvm/src/native/tests/checked_teardown.rs)
+and [WHPX](../../packages/system/vmm/whp/src/native/tests/checked_teardown.rs)
+checked-teardown fixtures model the required order with inert records; they
+contain no native handles or owner authority.
+
+A future owner-side cleanup transition must preserve these distinctions:
+
+1. **Reported refusal or unknown completion:** keep the original guest,
+   endpoint, route/admission custody, projection and all not-yet-confirmed
+   backing together in a private stopped or quarantined owner state. Report
+   the failed operation and what remains unconfirmed. Do not invoke unsafe
+   projection retirement, publish a terminal result, release RAM or declare
+   the backing reusable. An unknown KVM descriptor close must not be retried
+   by its numeric descriptor, which may have been reused.
+2. **Confirmed native release but refused ledger release:** retain the same
+   original `MicrovmGuestRam`, capability, remaining descriptors and vCPU
+   reservation under that owner. Only that owner may resolve the refusal and
+   decide whether another checked release step is valid. The existing
+   consuming RAM function cannot return this state on error; a separately
+   reviewed retaining error result on that *same unsafe entry point* would
+   avoid adding a second unsafe surface. It must preserve its native-teardown
+   caller precondition and must not turn a refused release into a new grant.
+3. **Externally verified release:** only the original backend owner can
+   report a consuming same-launch completion after every native guest,
+   mapping and queue operation has a checked outcome, private backing is
+   retired, and the exact ledger descriptors, RAM and vCPUs are released.
+   A successful `RetiredApplicationMicrovm`, `Result<()>`, copied endpoint
+   or hosted fixture observation alone does not establish this state.
+
+For a future separately authorized run, acceptance evidence must identify
+the original backend owner and launch generation, the owned native resources
+and exact release order, each backend operation's observed outcome, any
+retained/quarantined resources after a refusal, and the ledger's matching
+post-release state. KVM needs checked vCPU run unmapping, one-time descriptor
+closure, VM retirement and private slot unmapping; WHPX needs checked VP
+deletion, GPA unmapping, partition deletion and owned allocation release.
+The evidence must show that uncertainty prevents result publication and
+resource reuse, while a complete result belongs to that same launch. The
+hosted models and synthetic retirement token cannot supply these observations.
