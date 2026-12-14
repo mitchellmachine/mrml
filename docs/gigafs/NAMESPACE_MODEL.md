@@ -43,7 +43,11 @@ or directory entries and resolves exact native names under a supplied
 parent ID. A bounded walk can follow up to one name component per directory
 slot. Same-parent rename verifies the expected child ID and preserves the
 subtree and its IDs. Refusals leave the namespace and allocation frontier
-intact. The nested model has no cross-parent moves, removal, or listing API.
+intact. The nested model lists a supplied parent's children with the same whole
+list and page ordering and buffer rules as the flat model. A continuation
+checks the exact parent ID and that directory's mutation generation. Changes
+to a different parent's children leave the continuation valid. The nested
+model has no cross-parent moves or removal.
 
 Run the synthetic cases through the Storage host suite:
 

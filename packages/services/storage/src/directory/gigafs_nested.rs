@@ -1,4 +1,6 @@
-use super::{DirectoryError, DirectoryState, GigaFsModelError, StorageObjectAllocator};
+use super::{
+    DirectoryError, DirectoryState, GigaFsModelError, GigaFsPageCursor, StorageObjectAllocator,
+};
 use crate::{DirectoryEntry, StorageName, StorageObjectId, StorageObjectKind, VolumeId};
 
 /// A synthetic volume with D directory slots (including root) and N entries per directory.
@@ -52,6 +54,27 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         components
             .iter()
             .try_fold(parent, |parent, &name| self.lookup(parent, name))
+    }
+
+    /// Lists this parent's live children in bytewise UTF-8 order.
+    /// A short output buffer is refused before writing.
+    pub fn enumerate(
+        &self,
+        parent: StorageObjectId,
+        output: &mut [(StorageName, StorageObjectId)],
+    ) -> Result<usize, GigaFsModelError> {
+        self.directory(parent)?.enumerate_live(output)
+    }
+
+    /// Lists one page of this parent's live children.
+    /// Continuations are bound to the exact parent and its generation.
+    pub fn enumerate_page(
+        &self,
+        parent: StorageObjectId,
+        cursor: Option<GigaFsPageCursor>,
+        output: &mut [(StorageName, StorageObjectId)],
+    ) -> Result<(usize, Option<GigaFsPageCursor>), GigaFsModelError> {
+        self.directory(parent)?.enumerate_live_page(cursor, output)
     }
 
     pub fn create(
@@ -233,6 +256,80 @@ mod tests {
         model
             .rename(root, name("old"), replacement, name("free"))
             .unwrap();
+    }
+
+    #[test]
+    fn parent_pages_match_whole_listing_and_track_only_their_parent() {
+        let mut model = GigaFsNestedModel::<4, 3>::new(volume()).unwrap();
+        let root = model.root();
+        let left = model
+            .create(root, name("left"), StorageObjectKind::Directory)
+            .unwrap();
+        let right = model
+            .create(root, name("right"), StorageObjectKind::Directory)
+            .unwrap();
+        let empty = model
+            .create(root, name("empty"), StorageObjectKind::Directory)
+            .unwrap();
+        let last = model
+            .create(left, name("é"), StorageObjectKind::File)
+            .unwrap();
+        let first = model
+            .create(left, name("A"), StorageObjectKind::File)
+            .unwrap();
+        let other = model
+            .create(right, name("A"), StorageObjectKind::File)
+            .unwrap();
+        model
+            .create(right, name("z"), StorageObjectKind::File)
+            .unwrap();
+        let sentinel = (name("sentinel"), root);
+
+        let mut whole = [sentinel; 3];
+        assert_eq!(model.enumerate(left, &mut whole), Ok(2));
+        assert_eq!(whole, [(name("A"), first), (name("é"), last), sentinel]);
+        assert_eq!(model.enumerate(right, &mut whole[..2]), Ok(2));
+        assert_eq!(whole[0], (name("A"), other));
+        assert_eq!(model.enumerate(left, &mut whole), Ok(2));
+
+        let mut page = [sentinel; 1];
+        assert_eq!(
+            model.enumerate(left, &mut page),
+            Err(DirectoryError::Capacity.into())
+        );
+        assert_eq!(page, [sentinel]);
+        assert_eq!(
+            model.enumerate_page(left, None, &mut []),
+            Err(DirectoryError::Capacity.into())
+        );
+        assert_eq!(model.enumerate_page(empty, None, &mut []), Ok((0, None)));
+        assert_eq!(model.enumerate(empty, &mut page), Ok(0));
+        assert_eq!(page, [sentinel]);
+
+        let (written, cursor) = model.enumerate_page(left, None, &mut page).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(page, whole[..1]);
+        let cursor = cursor.unwrap();
+        page.fill(sentinel);
+        assert_eq!(
+            model.enumerate_page(right, Some(cursor), &mut page),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        assert_eq!(page, [sentinel]);
+
+        model.rename(right, name("A"), other, name("B")).unwrap();
+        assert_eq!(
+            model.enumerate_page(left, Some(cursor), &mut page),
+            Ok((1, None))
+        );
+        assert_eq!(page, whole[1..2]);
+        model.rename(left, name("é"), last, name("B")).unwrap();
+        page.fill(sentinel);
+        assert_eq!(
+            model.enumerate_page(left, Some(cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(page, [sentinel]);
     }
 
     #[test]

@@ -17,7 +17,7 @@ impl From<DirectoryError> for GigaFsModelError {
 /// Continuation within one unchanged synthetic namespace lifetime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GigaFsPageCursor {
-    volume: VolumeId,
+    parent: StorageObjectId,
     generation: u64,
     last_name: StorageName,
 }
@@ -63,13 +63,7 @@ impl<const N: usize> GigaFsModel<N> {
         &self,
         output: &mut [(StorageName, StorageObjectId)],
     ) -> Result<usize, GigaFsModelError> {
-        let count = self.root.len();
-        let entries = output.get_mut(..count).ok_or(DirectoryError::Capacity)?;
-        for (slot, entry) in entries.iter_mut().zip(self.root.entries.iter().flatten()) {
-            *slot = (entry.name(), entry.object());
-        }
-        entries.sort_unstable_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
-        Ok(count)
+        self.root.enumerate_live(output)
     }
     /// Copies the next page in ascending, bytewise UTF-8 name order.
     ///
@@ -82,46 +76,7 @@ impl<const N: usize> GigaFsModel<N> {
         cursor: Option<GigaFsPageCursor>,
         output: &mut [(StorageName, StorageObjectId)],
     ) -> Result<(usize, Option<GigaFsPageCursor>), GigaFsModelError> {
-        let volume = self.root.object().volume();
-        let generation = self.root.generation();
-        if let Some(cursor) = cursor {
-            if cursor.volume != volume {
-                return Err(DirectoryError::WrongVolume.into());
-            }
-            if cursor.generation != generation {
-                return Err(GigaFsModelError::StaleCursor);
-            }
-        }
-        if output.is_empty() && !self.is_empty() {
-            return Err(DirectoryError::Capacity.into());
-        }
-
-        let mut last_name = cursor.map(|cursor| cursor.last_name);
-        let mut written = 0;
-        loop {
-            let next = self
-                .root
-                .entries
-                .iter()
-                .flatten()
-                .filter(|entry| last_name.is_none_or(|last| entry.name().as_str() > last.as_str()))
-                .min_by(|left, right| left.name().as_str().cmp(right.name().as_str()));
-            let Some(entry) = next else {
-                return Ok((written, None));
-            };
-            let Some(slot) = output.get_mut(written) else {
-                let continuation = last_name.map(|last_name| GigaFsPageCursor {
-                    volume,
-                    generation,
-                    last_name,
-                });
-                return Ok((written, continuation));
-            };
-            let name = entry.name();
-            *slot = (name, entry.object());
-            last_name = Some(name);
-            written += 1;
-        }
+        self.root.enumerate_live_page(cursor, output)
     }
 
     /// Creates an empty file entry. Capacity counts live entries in the root.
@@ -172,6 +127,80 @@ impl<const N: usize> GigaFsModel<N> {
             return Err(GigaFsModelError::StaleObject);
         }
         Ok(index)
+    }
+}
+
+impl<const N: usize> DirectoryState<N> {
+    /// Copies the live entries in ascending, bytewise UTF-8 name order.
+    ///
+    /// Returns the number written and leaves the unused tail intact. If the
+    /// output cannot hold every live entry, returns `DirectoryError::Capacity`
+    /// without writing anything.
+    pub(super) fn enumerate_live(
+        &self,
+        output: &mut [(StorageName, StorageObjectId)],
+    ) -> Result<usize, GigaFsModelError> {
+        let count = self.len();
+        let entries = output.get_mut(..count).ok_or(DirectoryError::Capacity)?;
+        for (slot, entry) in entries.iter_mut().zip(self.entries.iter().flatten()) {
+            *slot = (entry.name(), entry.object());
+        }
+        entries.sort_unstable_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+        Ok(count)
+    }
+    /// Copies the next page in ascending, bytewise UTF-8 name order.
+    ///
+    /// Pass `None` to start. The result gives the written prefix length and a
+    /// continuation only when more entries remain. A zero-length buffer is
+    /// accepted for an empty namespace. All errors leave the output intact.
+    /// Successful mutations invalidate outstanding continuations.
+    pub(super) fn enumerate_live_page(
+        &self,
+        cursor: Option<GigaFsPageCursor>,
+        output: &mut [(StorageName, StorageObjectId)],
+    ) -> Result<(usize, Option<GigaFsPageCursor>), GigaFsModelError> {
+        let parent = self.object();
+        let generation = self.generation();
+        if let Some(cursor) = cursor {
+            if cursor.parent.volume() != parent.volume() {
+                return Err(DirectoryError::WrongVolume.into());
+            }
+            if cursor.parent != parent {
+                return Err(DirectoryError::WrongDirectory.into());
+            }
+            if cursor.generation != generation {
+                return Err(GigaFsModelError::StaleCursor);
+            }
+        }
+        if output.is_empty() && !self.is_empty() {
+            return Err(DirectoryError::Capacity.into());
+        }
+
+        let mut last_name = cursor.map(|cursor| cursor.last_name);
+        let mut written = 0;
+        loop {
+            let next = self
+                .entries
+                .iter()
+                .flatten()
+                .filter(|entry| last_name.is_none_or(|last| entry.name().as_str() > last.as_str()))
+                .min_by(|left, right| left.name().as_str().cmp(right.name().as_str()));
+            let Some(entry) = next else {
+                return Ok((written, None));
+            };
+            let Some(slot) = output.get_mut(written) else {
+                let continuation = last_name.map(|last_name| GigaFsPageCursor {
+                    parent,
+                    generation,
+                    last_name,
+                });
+                return Ok((written, continuation));
+            };
+            let name = entry.name();
+            *slot = (name, entry.object());
+            last_name = Some(name);
+            written += 1;
+        }
     }
 }
 
