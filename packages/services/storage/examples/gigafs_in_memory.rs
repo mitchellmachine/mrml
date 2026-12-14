@@ -414,6 +414,41 @@ mod tests {
     }
 
     #[test]
+    fn typed_pages_continue_after_the_output_buffer_shrinks() {
+        let mut model = GigaFsNestedModel::<1, 5>::new(VolumeId::new([91; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let file = StorageObjectKind::File;
+        let mut expected = [
+            (name("A"), root, file),
+            (name("B"), root, file),
+            (name("C"), root, file),
+            (name("D"), root, file),
+            (name("E"), root, file),
+        ];
+        for (label, id, kind) in expected.iter_mut().rev() {
+            *id = model.create(root, *label, *kind).unwrap();
+        }
+
+        let sentinel = (name("unused"), root, StorageObjectKind::Directory);
+        let mut page = [sentinel; 3];
+        let mut observed = [sentinel; 5];
+        let mut cursor = None;
+        let mut total = 0;
+        for (index, width) in [2, 1, 1, 1].into_iter().enumerate() {
+            page.fill(sentinel);
+            let (written, next) = model.enumerate_page_typed(root, cursor, &mut page[..width]).unwrap();
+            assert_eq!(written, width);
+            assert_eq!(next.is_some(), index < 3);
+            assert!(page[written..].iter().all(|row| *row == sentinel));
+            observed[total..total + written].copy_from_slice(&page[..written]);
+            total += written;
+            cursor = next;
+        }
+        assert_eq!(total, expected.len());
+        assert_eq!(observed, expected);
+    }
+
+    #[test]
     fn picker_focus_requires_a_current_row_in_the_displayed_page() {
         let mut model = GigaFsNestedModel::<2, 2>::new(VolumeId::new([79; 16]).unwrap()).unwrap();
         let root = model.root();
