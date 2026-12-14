@@ -92,6 +92,107 @@ mod tests {
     };
 
     #[test]
+    fn readback_after_readmission_waits_for_the_successors_frame_and_repaint() {
+        use crate::{BootProjection, publish_total_guest_scanout};
+        use core::cell::Cell;
+
+        const PREVIOUS: &[u8] = &[1, 2, 3, 0, 4, 5, 6, 0];
+        const FIRST: &[u8] = &[1, 2, 3, 0, 7, 8, 9, 0];
+        const REPAINT: &[u8] = &[9, 8, 7, 0, 7, 8, 9, 0];
+        type Capture<'a> = Cell<Option<&'a [u8]>>;
+
+        let mut table =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1),
+            ObjectId(2),
+            1,
+            1,
+            1,
+            1,
+            TotalMicrovmClass::MicrovmEligible,
+            IsolationPlacement::Microvm,
+        )
+        .unwrap();
+        let output = DisplayOutputIdentity::new(ObjectId(3), 1).unwrap();
+        let mut caps = CapabilitySpace::<1>::new();
+        let grant = caps.insert(output.object(), Rights::CONTROL).unwrap();
+        let mode = FramebufferLayout::new(8, 2, 1, 2, PixelFormat::RedGreenBlueReserved).unwrap();
+        let publish = |table: &IsolationAdmissionTable<1>,
+                       route: &RoutedIsolationService<Capture<'_>>,
+                       pixels: &mut [u8]| {
+            publish_total_guest_scanout(
+                table,
+                route,
+                spec,
+                &caps,
+                grant,
+                output,
+                output,
+                mode,
+                mode,
+                BootProjection::ExactTopLeft,
+                Cell::get,
+                pixels,
+            )
+        };
+
+        let old = prepare_isolation_service_route(&mut table, spec)
+            .unwrap()
+            .commit(&mut table, Capture::new(Some(PREVIOUS)))
+            .unwrap();
+        let mut observed = [0; 8];
+        publish(&table, &old, &mut observed).unwrap();
+        assert_eq!(observed, PREVIOUS);
+
+        table.retire(old.domain()).unwrap();
+        let successor = prepare_isolation_service_route(&mut table, spec)
+            .unwrap()
+            .commit(&mut table, Capture::new(None))
+            .unwrap();
+        assert!(!old.is_live_in(&table));
+        assert!(successor.is_live_in(&table));
+        let prepare = || {
+            prepare_scanout_readback(
+                &table,
+                &successor,
+                spec,
+                &caps,
+                grant,
+                output,
+                output,
+                mode,
+                mode,
+                Cell::get,
+            )
+        };
+        assert!(matches!(
+            prepare(),
+            Err(BootScanoutError::CaptureUnavailable)
+        ));
+        assert_eq!(
+            publish(&table, &successor, &mut observed),
+            Err(BootScanoutError::CaptureUnavailable)
+        );
+        assert_eq!(observed, PREVIOUS);
+
+        // The selected mode and output stay fixed. Only the new endpoint supplies frames.
+        for image in [FIRST, REPAINT] {
+            successor.endpoint().set(Some(image));
+            assert_eq!(
+                prepare().unwrap().matches(output, mode, &observed),
+                Ok(false)
+            );
+            publish(&table, &successor, &mut observed).unwrap();
+            assert_eq!(observed, image);
+            assert_eq!(
+                prepare().unwrap().matches(output, mode, &observed),
+                Ok(true)
+            );
+        }
+    }
+
+    #[test]
     fn admitted_snapshot_checks_each_visible_pixel_for_the_selected_mode() {
         let mut table =
             IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
