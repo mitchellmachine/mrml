@@ -216,6 +216,72 @@ mod tests {
         assert_eq!(selections_in_displayed_page(&model, view, &requested, &page[..1]), Ok(None));
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum DisplayChange {
+        LabelChanged(StorageObjectId),
+        LeftDisplay(StorageObjectId),
+        EnteredDisplay(StorageObjectId),
+    }
+
+    // The caller supplies two displayed lists with unique IDs from the same
+    // model lifetime. Rows carry the caller's shown labels, which may coincide.
+    // Report changes in old row order, followed by arrivals in new row order.
+    fn displayed_changes(
+        before: &[(StorageObjectId, &str)],
+        after: &[(StorageObjectId, &str)],
+        output: &mut [DisplayChange],
+    ) -> Result<usize, usize> {
+        let changes = before.iter().filter_map(|&(id, label)| {
+            match after.iter().find(|row| row.0 == id) {
+                Some(row) if row.1 != label => Some(DisplayChange::LabelChanged(id)),
+                Some(_) => None,
+                None => Some(DisplayChange::LeftDisplay(id)),
+            }
+        }).chain(after.iter().filter_map(|&(id, _)| {
+            (!before.iter().any(|row| row.0 == id)).then_some(DisplayChange::EnteredDisplay(id))
+        }));
+
+        let needed = changes.clone().count();
+        if output.len() < needed {
+            return Err(needed);
+        }
+        for (slot, change) in output.iter_mut().zip(changes) {
+            *slot = change;
+        }
+        Ok(needed)
+    }
+
+    #[test]
+    fn displayed_rows_report_changes_by_stable_id() {
+        use DisplayChange::{EnteredDisplay, LabelChanged, LeftDisplay};
+        let mut model = GigaFsNestedModel::<3, 4>::new(VolumeId::new([89; 16]).unwrap()).unwrap();
+        let root = model.root();
+        let view = model.create(root, name("View"), StorageObjectKind::Directory).unwrap();
+        let other = model.create(root, name("Other"), StorageObjectKind::Directory).unwrap();
+        let kind = StorageObjectKind::File;
+        let retained = model.create(view, name("Draft"), kind).unwrap();
+        let left = model.create(view, name("Notes"), kind).unwrap();
+        let unchanged = model.create(view, name("Outline"), kind).unwrap();
+
+        let mut rows = [(name("unused"), root, kind); 4];
+        assert_eq!(model.enumerate_page_typed(view, None, &mut rows), Ok((3, None)));
+        let before = [(rows[0].1, "Draft"), (rows[1].1, "Notes"), (rows[2].1, "Outline")];
+
+        model.rename(view, name("Draft"), retained, name("Revised")).unwrap();
+        model.move_empty_file(view, name("Notes"), left, other, name("Notes")).unwrap();
+        let arrival = model.create(view, name("Notes"), kind).unwrap();
+        assert_eq!(model.enumerate_page_typed(view, None, &mut rows), Ok((3, None)));
+        let after = [(rows[0].1, "Notes"), (rows[1].1, "Outline"), (rows[2].1, "Revised")];
+        assert_eq!(after, [(arrival, "Notes"), (unchanged, "Outline"), (retained, "Revised")]);
+
+        let sentinel = EnteredDisplay(root);
+        let mut output = [sentinel; 4];
+        assert_eq!(displayed_changes(&before, &after, &mut output[..2]), Err(3));
+        assert_eq!(output, [sentinel; 4]);
+        assert_eq!(displayed_changes(&before, &after, &mut output), Ok(3));
+        assert_eq!(output, [LabelChanged(retained), LeftDisplay(left), EnteredDisplay(arrival), sentinel]);
+    }
+
     #[test]
     fn picker_rejects_cached_selection_after_view_retirement() {
         let mut model = GigaFsNestedModel::<2, 1>::new(VolumeId::new([88; 16]).unwrap()).unwrap();
