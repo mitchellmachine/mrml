@@ -1984,6 +1984,7 @@ mod bridge {
         Restart,
         ReplyInboxFull,
         LauncherReleaseInboxFull,
+        PacketJoinPaused,
         PacketRetiresFirst,
     }
 
@@ -2005,6 +2006,11 @@ mod bridge {
     #[test]
     fn hosted_release_waits_for_launcher_inbox_capacity() {
         exercise_hosted_kernel_startup(HostedKernelStartup::LauncherReleaseInboxFull);
+    }
+
+    #[test]
+    fn hosted_startup_resumes_paused_packet_join_with_same_offer() {
+        exercise_hosted_kernel_startup(HostedKernelStartup::PacketJoinPaused);
     }
 
     fn exercise_hosted_kernel_startup(scenario: HostedKernelStartup) {
@@ -2424,6 +2430,38 @@ mod bridge {
                 expect_reply(1, Status::Refused, BINDING);
             }
             let acquire = frame_for(ACQUIRE_BOUND, 1, 0, binding);
+            if matches!(scenario, HostedKernelStartup::PacketJoinPaused) {
+                let Err((mut startup, error)) = service.with_packet_port(binding, &mut adapter)
+                else {
+                    panic!("the installed startup joined before the updater acquired its lease");
+                };
+                assert_eq!(
+                    error,
+                    PacketStartupError::Lease(LeaseReadinessError::Unavailable)
+                );
+                assert_eq!(adapter.as_ref().map(|offer| offer.binding), Some(binding));
+                assert!(matches!(
+                    runtime.borrow().peek_ipc_shape(updater),
+                    Err(TaskRuntimeError::InboxEmpty)
+                ));
+
+                post(updater, updater_control, &acquire);
+                assert_eq!(startup.serve_once(), Ok(Step::UpdaterReply));
+                expect_reply(1, Status::Ready, binding);
+                let owner = startup
+                    .with_packet_port(binding, &mut adapter)
+                    .ok()
+                    .unwrap();
+                assert!(adapter.is_none());
+                assert_eq!(
+                    owner.lifecycle(),
+                    PacketLifecycle::Running {
+                        delivery_pending: false,
+                    }
+                );
+                assert_eq!((inert.calls.get(), inert.fences.get()), (0, 0));
+                return;
+            }
             if matches!(scenario, HostedKernelStartup::ReplyInboxFull) {
                 // Reuse the installed reply capability. Only the real kernel
                 // inbox capacity prevents delivery of the acquire response.
