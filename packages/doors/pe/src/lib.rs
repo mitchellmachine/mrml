@@ -9,7 +9,7 @@ use mrml_windows_compat::{ConsoleImport, resolve_named_import};
 mod launch;
 mod layout;
 mod page_references;
-pub use launch::{ConsoleLaunchError, ConsoleLaunchImage, ConsoleMainImageQuery};
+pub use launch::{ConsoleLaunchError, ConsoleLaunchImage, ConsoleMainImageQuery, MAX_MODULE_FILE_NAME_UNITS};
 pub use layout::{
     ConsoleCoverageKind, ConsolePageCoverageSpan, ConsolePageIntent, ConsolePeLayout,
     ConsoleSectionLayout,

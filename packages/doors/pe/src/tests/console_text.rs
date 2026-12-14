@@ -710,3 +710,238 @@ fn main_image_query_rejects_absent_and_former_views_at_the_same_base() {
     assert_eq!(other_stack, before);
     assert_eq!(launch_stack, [0; 128]);
 }
+
+const MODULE_FILE_NAME: &[u16] = &[
+    0x43, 0x3a, 0x5c, 0xe9, 0xd83d, 0xde03, 0x2e, 0x65, 0x78, 0x65, 0,
+];
+const MODULE_FILE_NAME_BYTES: &[u8] = &[
+    0x43, 0, 0x3a, 0, 0x5c, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde, 0x2e, 0, 0x65, 0, 0x78, 0, 0x65, 0,
+    0, 0,
+];
+const FILE_NAME_OFFSET: usize = 16;
+
+#[test]
+fn main_image_file_name_writes_exact_utf16_prefix_and_counts_units() {
+    let named_import = console_image(
+        MODULE,
+        [b"GetStdHandle", b"GetModuleFileNameW", b"ExitProcess"],
+    );
+    PeFileInspection::parse(&named_import, MAX_CONSOLE_PE_BYTES).unwrap();
+    assert_eq!(
+        ConsolePePlan::from_bytes(&named_import).err(),
+        Some(ConsolePeError::UnsupportedImport),
+    );
+
+    let bytes = console_image(MODULE, [b"GetStdHandle", b"WriteFile", b"ExitProcess"]);
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    for (module, capacity) in [
+        (0, MODULE_FILE_NAME.len() as u64),
+        (MAIN_IMAGE_BASE, 0xfedc_ba98_0000_0040),
+    ] {
+        let mut stack = [0xa5; 128];
+        stack[88..].fill(0);
+        let mut expected = stack;
+        expected[FILE_NAME_OFFSET..FILE_NAME_OFFSET + MODULE_FILE_NAME_BYTES.len()]
+            .copy_from_slice(MODULE_FILE_NAME_BYTES);
+        let mut view = ConsoleGuestBytes::new(
+            STACK_BASE,
+            &mut stack,
+            Some((MAIN_IMAGE_BASE, plan.main_image_headers())),
+        )
+        .unwrap();
+        let frame = CallFrame {
+            rcx: module,
+            rdx: STACK_BASE + FILE_NAME_OFFSET as u64,
+            r8: capacity,
+            r9: u64::MAX,
+            rsp: MAIN_IMAGE_RSP,
+        };
+        let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+        let seeded = CallFrame {
+            rcx: 0x2000_0067,
+            ..frame
+        };
+        abi.set_last_error(seeded, &view).unwrap();
+        let query = plan
+            .bind_main_image_query(
+                &abi,
+                &view,
+                MAIN_IMAGE_BASE,
+                MAIN_IMAGE_ENTRY,
+                MAIN_IMAGE_RSP,
+            )
+            .unwrap()
+            .with_module_file_name(MODULE_FILE_NAME)
+            .unwrap();
+        let outcome = query.get_module_file_name_w(frame, &mut view).unwrap();
+        assert_eq!(
+            outcome,
+            CallOutcome::Returned {
+                rax: (MODULE_FILE_NAME.len() - 1) as u64,
+                stdout: None
+            },
+        );
+        assert_eq!(outcome.event(), None);
+        assert_eq!(
+            abi.get_last_error(frame, &view),
+            Ok(CallOutcome::Returned {
+                rax: seeded.rcx,
+                stdout: None
+            }),
+        );
+        assert_eq!(stack, expected);
+    }
+}
+
+#[test]
+fn main_image_file_name_refuses_invalid_names_and_calls_without_writing() {
+    let imports = [b"GetStdHandle".as_slice(), b"WriteFile", b"ExitProcess"];
+    let bytes = console_image(MODULE, imports);
+    let former_bytes = console_image(MODULE, imports);
+    let plan = ConsolePePlan::from_bytes(&bytes).unwrap();
+    let former = ConsolePePlan::from_bytes(&former_bytes).unwrap();
+
+    let mut stack = [0xa5; 128];
+    stack[88..].fill(0);
+    let before = stack;
+    let mut view = ConsoleGuestBytes::new(
+        STACK_BASE,
+        &mut stack,
+        Some((MAIN_IMAGE_BASE, plan.main_image_headers())),
+    )
+    .unwrap();
+    let frame = CallFrame {
+        rcx: 0,
+        rdx: STACK_BASE + FILE_NAME_OFFSET as u64,
+        r8: MODULE_FILE_NAME.len() as u64,
+        r9: u64::MAX,
+        rsp: MAIN_IMAGE_RSP,
+    };
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let seeded = CallFrame {
+        rcx: 0x2000_4321,
+        ..frame
+    };
+    abi.set_last_error(seeded, &view).unwrap();
+    let bind = |memory: &ConsoleGuestBytes<'_>| {
+        plan.bind_main_image_query(
+            &abi,
+            memory,
+            MAIN_IMAGE_BASE,
+            MAIN_IMAGE_ENTRY,
+            MAIN_IMAGE_RSP,
+        )
+        .unwrap()
+    };
+    let refusal = |reason| {
+        Err(CallRefusal {
+            reason,
+            rax: Some(0),
+        })
+    };
+    assert_eq!(
+        bind(&view).get_module_file_name_w(frame, &mut view),
+        refusal(RefusalReason::ModuleFileNameUnavailable),
+    );
+    let mut too_long = [0x61; MAX_MODULE_FILE_NAME_UNITS + 1];
+    too_long[MAX_MODULE_FILE_NAME_UNITS] = 0;
+    for name in [
+        &[][..],
+        &[0],
+        &[0x61],
+        &[0x61, 0, 0x62, 0],
+        &[0xd83d, 0],
+        &[0xde03, 0],
+        &too_long,
+    ] {
+        assert_eq!(
+            bind(&view).with_module_file_name(name).err(),
+            Some(ConsoleLaunchError::InvalidModuleFileName),
+        );
+    }
+
+    let query = bind(&view).with_module_file_name(MODULE_FILE_NAME).unwrap();
+    for (call, reason) in [
+        (
+            CallFrame {
+                rcx: MAIN_IMAGE_BASE + 1,
+                ..frame
+            },
+            RefusalReason::ModuleHandleUnsupported,
+        ),
+        (
+            CallFrame {
+                rcx: MAIN_IMAGE_BASE as u32 as u64,
+                ..frame
+            },
+            RefusalReason::ModuleHandleUnsupported,
+        ),
+        (
+            CallFrame { r8: 0, ..frame },
+            RefusalReason::InsufficientModuleFileNameCapacity,
+        ),
+        (
+            CallFrame {
+                r8: frame.r8 - 1,
+                ..frame
+            },
+            RefusalReason::InsufficientModuleFileNameCapacity,
+        ),
+        (
+            CallFrame { rdx: 0, ..frame },
+            RefusalReason::InvalidModuleFileNameOutput,
+        ),
+        (
+            CallFrame {
+                rdx: MAIN_IMAGE_BASE,
+                ..frame
+            },
+            RefusalReason::InvalidModuleFileNameOutput,
+        ),
+        (
+            CallFrame {
+                rdx: STACK_BASE + 120,
+                ..frame
+            },
+            RefusalReason::InvalidModuleFileNameOutput,
+        ),
+        (
+            CallFrame {
+                rdx: MAIN_IMAGE_RSP - 1,
+                ..frame
+            },
+            RefusalReason::OverlappingOutput,
+        ),
+    ] {
+        assert_eq!(
+            query.get_module_file_name_w(call, &mut view),
+            refusal(reason)
+        );
+    }
+    assert_eq!(
+        query.get_module_file_name_w(CallFrame { rsp: 0, ..frame }, &mut view),
+        Err(CallRefusal {
+            reason: RefusalReason::InvalidStack,
+            rax: None
+        }),
+    );
+
+    let mut other_stack = [0xa5; 128];
+    let other_before = other_stack;
+    for readonly in [None, Some((MAIN_IMAGE_BASE, former.main_image_headers()))] {
+        let mut other = ConsoleGuestBytes::new(STACK_BASE, &mut other_stack, readonly).unwrap();
+        assert_eq!(
+            query.get_module_file_name_w(frame, &mut other),
+            refusal(RefusalReason::InvalidMainImageView),
+        );
+        assert_eq!(other_stack, other_before);
+    }
+    assert_eq!(
+        abi.get_last_error(frame, &view),
+        Ok(CallOutcome::Returned {
+            rax: seeded.rcx,
+            stdout: None
+        }),
+    );
+    assert_eq!(stack, before);
+}

@@ -277,6 +277,33 @@ this fixture. The default PE resolver refuses the import.
 [Microsoft GetModuleHandleW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulehandlew) ·
 [Microsoft Windows data types](https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types)
 
+## Synthetic main-image file name
+
+Win32's `GetModuleFileNameW` uses a `DWORD` capacity in `WCHAR` units.
+On full-fit success, it includes a UTF-16 NUL in the buffer and returns
+the code-unit count excluding that terminator.
+
+The offline fixture accepts an explicit nonempty startup name of up to
+260 UTF-16 code units including NUL. It rejects an embedded NUL, a missing
+terminator or ill-formed UTF-16. It preserves the supplied name as data
+and does no path lookup or normalization.
+
+RCX selects the same admitted main image through NULL or the exact
+synthetic handle. RDX selects a checked writable destination, and the
+low 32 bits of R8 give capacity. The call checks the running fixture,
+callee frame and exact admitted image view before copying. It checks and
+writes only the prefix needed for the complete name and NUL. The prefix
+cannot overlap the active return or home slots. Extra buffer bytes stay
+intact, and a surrogate pair counts as two units.
+
+The fixture implements only full-fit output. Native truncation and its
+last-error behavior are outside this profile. Refusals on checked frames
+return modeled zero before writing. The fixture preserves last-error
+state and emits no result event. The default PE resolver refuses the
+import.
+
+[Microsoft GetModuleFileNameW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamew)
+
 ## Initial fixture stack
 
 The first-party no-CRT entry uses the Windows x64 calling convention.

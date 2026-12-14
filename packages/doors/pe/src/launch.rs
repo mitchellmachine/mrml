@@ -11,6 +11,9 @@ use super::{ConsolePageIntent, ConsolePeError, ConsolePePlan, ConsoleSectionInte
 const IMAGE_BASE_ALIGNMENT: u64 = 64 * 1024;
 const LOW_ADDRESS_LIMIT: u64 = 1 << 47;
 
+/// Fixture name bound in UTF-16 code units, including the terminator.
+pub const MAX_MODULE_FILE_NAME_UNITS: usize = 260;
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum ConsoleLaunchError {
     Inspection(ConsolePeError),
@@ -20,16 +23,18 @@ pub enum ConsoleLaunchError {
     StackAddress,
     StackOverlapsImage,
     MainImageView,
+    InvalidModuleFileName,
 }
 
-/// A read-only main-image query admitted for one borrowed offline fixture.
+/// Main-image metadata queries admitted for one borrowed offline fixture.
 pub struct ConsoleMainImageQuery<'a> {
     fixture: &'a ConsoleX64<'a>,
     layout: ConsoleLaunchImage,
     headers: &'a [u8],
+    file_name: Option<&'a [u16]>,
 }
 
-impl ConsoleMainImageQuery<'_> {
+impl<'a> ConsoleMainImageQuery<'a> {
     /// Models the NULL-name case against the exact admitted image header view.
     pub fn get_module_handle_w(
         &self,
@@ -43,16 +48,69 @@ impl ConsoleMainImageQuery<'_> {
                 rax: Some(0),
             });
         }
+        self.check_view(memory)?;
+        Ok(CallOutcome::Returned {
+            rax: self.layout.image.start,
+            stdout: None,
+        })
+    }
+
+    /// Supplies an exact, bounded NUL-terminated name at synthetic startup.
+    pub fn with_module_file_name(
+        mut self,
+        terminated: &'a [u16],
+    ) -> Result<Self, ConsoleLaunchError> {
+        let Some((&0, name)) = terminated.split_last() else {
+            return Err(ConsoleLaunchError::InvalidModuleFileName);
+        };
+        if terminated.len() > MAX_MODULE_FILE_NAME_UNITS
+            || name.is_empty()
+            || name.contains(&0)
+            || core::char::decode_utf16(name.iter().copied()).any(|unit| unit.is_err())
+        {
+            return Err(ConsoleLaunchError::InvalidModuleFileName);
+        }
+        self.file_name = Some(terminated);
+        Ok(self)
+    }
+
+    /// Copies the admitted main-image name only when the whole name fits.
+    pub fn get_module_file_name_w(
+        &self,
+        frame: CallFrame,
+        memory: &mut ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.fixture.check_read_only_call(frame, memory)?;
+        let refused = |reason| CallRefusal {
+            reason,
+            rax: Some(0),
+        };
+        if frame.rcx != 0 && frame.rcx != self.layout.image.start {
+            return Err(refused(RefusalReason::ModuleHandleUnsupported));
+        }
+        self.check_view(memory)?;
+        let terminated = self
+            .file_name
+            .ok_or_else(|| refused(RefusalReason::ModuleFileNameUnavailable))?;
+        let count = terminated.len() as u32;
+        if (frame.r8 as u32) < count {
+            return Err(refused(RefusalReason::InsufficientModuleFileNameCapacity));
+        }
+        memory.write_utf16_prefix(frame.rsp, frame.rdx, terminated)?;
+        Ok(CallOutcome::Returned {
+            rax: u64::from(count - 1),
+            stdout: None,
+        })
+    }
+
+    fn check_view(&self, memory: &ConsoleGuestBytes<'_>) -> Result<(), CallRefusal> {
         if !memory.matches_launch_view(&self.layout, self.headers) {
             return Err(CallRefusal {
                 reason: RefusalReason::InvalidMainImageView,
                 rax: Some(0),
             });
         }
-        Ok(CallOutcome::Returned {
-            rax: self.layout.image.start,
-            stdout: None,
-        })
+        Ok(())
     }
 }
 
@@ -84,6 +142,7 @@ impl ConsolePePlan<'_> {
             fixture,
             layout,
             headers,
+            file_name: None,
         })
     }
 

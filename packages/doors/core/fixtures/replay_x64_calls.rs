@@ -370,30 +370,57 @@ fn replay(
 
 fn check_main_image_query(plan: &ConsolePePlan<'_>) -> Result<(), String> {
     let mut stack = [0; 128];
-    let memory = ConsoleGuestBytes::new(
+    let mut memory = ConsoleGuestBytes::new(
         STACK_BASE,
         &mut stack,
         Some((IMAGE_BASE, plan.main_image_headers())),
     )
     .ok_or("invalid main-image fixture windows")?;
     let fixture = ConsoleX64::new(ConsoleFixture::new(None).map_err(|error| format!("{error:?}"))?);
+    let name: Vec<_> = "C:\\fixture\\caf├⌐≡ƒÿâ.exe"
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let query = plan
         .bind_main_image_query(&fixture, &memory, IMAGE_BASE, IMAGE_ENTRY, INITIAL_RSP)
+        .and_then(|query| query.with_module_file_name(&name))
         .map_err(|error| format!("main-image query binding: {error:?}"))?;
     let frame = CallFrame {
         rcx: 0,
-        rdx: 0,
-        r8: 0,
+        rdx: STACK_BASE,
+        r8: name.len() as u64,
         r9: 0,
         rsp: INITIAL_RSP,
     };
-    match query.get_module_handle_w(frame, &memory) {
-        Ok(CallOutcome::Returned {
+    let outcome = query.get_module_handle_w(frame, &memory);
+    if outcome
+        != Ok(CallOutcome::Returned {
             rax: IMAGE_BASE,
             stdout: None,
-        }) => Ok(()),
-        outcome => Err(format!("main-image query: {outcome:?}")),
+        })
+    {
+        return Err(format!("main-image query: {outcome:?}"));
     }
+
+    let name_frame = CallFrame {
+        rcx: IMAGE_BASE,
+        ..frame
+    };
+    let outcome = query.get_module_file_name_w(name_frame, &mut memory);
+    if outcome
+        != Ok(CallOutcome::Returned {
+            rax: (name.len() - 1) as u64,
+            stdout: None,
+        })
+    {
+        return Err(format!("main-image file name query: {outcome:?}"));
+    }
+    let expected: Vec<_> = name.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    if stack[..expected.len()] != expected || stack[expected.len()..].iter().any(|&byte| byte != 0)
+    {
+        return Err("main-image query wrote unexpected name bytes".into());
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), String> {

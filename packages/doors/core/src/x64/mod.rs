@@ -68,6 +68,10 @@ pub enum RefusalReason {
     ThreadIdUnavailable,
     ModuleNameUnsupported,
     InvalidMainImageView,
+    ModuleHandleUnsupported,
+    ModuleFileNameUnavailable,
+    InsufficientModuleFileNameCapacity,
+    InvalidModuleFileNameOutput,
     ReservedConsoleParameter,
     InvalidUtf16,
     Fixture(FixtureError),
@@ -239,8 +243,18 @@ impl<'a> ConsoleGuestBytes<'a> {
         stack: GuestSpan,
         invalid: RefusalReason,
     ) -> Result<(GuestSpan, Range<usize>), CallRefusal> {
-        let span = GuestSpan::new(address, size_of::<u32>())
-            .ok_or_else(|| CallRefusal::write_failed(invalid))?;
+        self.output_span(address, size_of::<u32>(), stack, invalid)
+    }
+
+    fn output_span(
+        &self,
+        address: u64,
+        len: usize,
+        stack: GuestSpan,
+        invalid: RefusalReason,
+    ) -> Result<(GuestSpan, Range<usize>), CallRefusal> {
+        let span =
+            GuestSpan::new(address, len).ok_or_else(|| CallRefusal::write_failed(invalid))?;
         let offsets = self
             .writable_span
             .offsets(span)
@@ -249,6 +263,33 @@ impl<'a> ConsoleGuestBytes<'a> {
             return Err(CallRefusal::write_failed(RefusalReason::OverlappingOutput));
         }
         Ok((span, offsets))
+    }
+
+    /// Copies an admitted UTF-16 prefix into the checked writable fixture window.
+    pub fn write_utf16_prefix(
+        &mut self,
+        rsp: u64,
+        address: u64,
+        units: &[u16],
+    ) -> Result<(), CallRefusal> {
+        let stack = self
+            .call_stack(rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        let (_, output) = self.output_span(
+            address,
+            size_of_val(units),
+            stack,
+            RefusalReason::InvalidModuleFileNameOutput,
+        )?;
+        for (bytes, unit) in self.writable[output]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(units)
+        {
+            *bytes = unit.to_le_bytes();
+        }
+        Ok(())
     }
 
     fn read(&self, requested: GuestSpan) -> Option<&[u8]> {
