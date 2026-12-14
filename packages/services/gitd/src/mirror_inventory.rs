@@ -260,6 +260,52 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn reports_tip_advance_with_unchanged_symbolic_head() {
+        let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
+        for (format, stock) in [ObjectFormat::Sha1, ObjectFormat::Sha256]
+            .into_iter()
+            .zip(stock_ref_fixtures::inventories())
+        {
+            assert_eq!(format.name(), stock.format);
+            let previous_tip = stock.previous.lines()
+                .find_map(|row| row.strip_prefix("refs/heads/main ")).unwrap();
+            let candidate_tip = stock.candidate.lines()
+                .find_map(|row| row.strip_prefix("refs/heads/early ")).unwrap();
+            let previous = format!(
+                "refs/heads/main {previous_tip}\nrefs/tags/release {previous_tip}\n"
+            );
+            let candidate = format!(
+                "refs/heads/main {candidate_tip}\nrefs/tags/release {previous_tip}\n"
+            );
+            let transition = expected(&repository, format);
+            let head = stock_ref_fixtures::PREVIOUS_HEAD;
+            let delta = compare_snapshot_inventories(
+                transition,
+                inventory(transition, 7, &previous, head),
+                inventory(transition, 9, &candidate, head),
+            ).unwrap();
+
+            assert_eq!(delta.previous_head.as_str(), "refs/heads/main");
+            assert_eq!(delta.candidate_head, delta.previous_head);
+            assert_eq!(
+                delta.counts.to_string(),
+                "previous_refs=2 candidate_refs=2 added=0 moved=1 removed=0 unchanged=1",
+            );
+            assert_eq!(
+                delta.changes,
+                [RefDelta {
+                    name: FullRefName::parse("refs/heads/main").unwrap(),
+                    change: RefChange::Moved {
+                        previous: ObjectId::parse_for(format, previous_tip).unwrap(),
+                        candidate: ObjectId::parse_for(format, candidate_tip).unwrap(),
+                    },
+                }],
+            );
+        }
+    }
+
     #[test]
     fn reports_no_ref_changes_and_keeps_head_observable() {
         let repository = RepositoryIdentity::parse("owner/fixture").unwrap();
