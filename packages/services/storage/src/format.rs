@@ -78,6 +78,10 @@ impl DirectoryEntry {
         self.object
     }
 
+    pub(crate) fn native_name_bytes(&self) -> &[u8] {
+        self.name.as_str().as_bytes()
+    }
+
     pub const fn name(self) -> StorageName {
         self.name
     }

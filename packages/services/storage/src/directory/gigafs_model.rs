@@ -223,24 +223,17 @@ impl<const N: usize> DirectoryState<N> {
         &'a self,
         after: Option<StorageName>,
         candidates: &mut [Option<&'a DirectoryEntry>; N],
-        mut probe: impl FnMut(),
+        probe: impl FnMut(),
     ) -> usize {
-        let mut count = 0;
-        for slot in &self.entries[..self.len()] {
-            probe();
-            if let Some(entry) = slot {
-                if after.is_none_or(|last| entry.name().as_str() > last.as_str()) {
-                    candidates[count] = Some(entry);
-                    count += 1;
-                }
-            }
-        }
-        candidates[..count].sort_unstable_by(|left, right| {
-            let left = left.expect("populated page candidate").name();
-            let right = right.expect("populated page candidate").name();
-            left.as_str().cmp(right.as_str())
-        });
-        count
+        mrml_gigafs_namespace_order::collect_after(
+            &self.entries,
+            self.len(),
+            after.as_ref().map(|name| name.as_str().as_bytes()),
+            candidates,
+            DirectoryEntry::native_name_bytes,
+            probe,
+        )
+        .expect("live prefix fits directory capacity")
     }
 }
 

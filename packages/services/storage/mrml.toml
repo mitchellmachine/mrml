@@ -61,6 +61,12 @@ provider_profile = "core"
 scope = "compile"
 
 [[dependency]]
+alias = "mrml_gigafs_namespace_order"
+compile_name = "mrml-gigafs-namespace-order"
+package = "org.mrml.library.gigafs-namespace-order"
+scope = "compile"
+
+[[dependency]]
 alias = "mrml_kernel"
 compile_name = "mrml-kernel"
 package = "org.mrml.system.kernel"

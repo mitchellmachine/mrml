@@ -1,0 +1,38 @@
+[manifest]
+format = "mrml"
+version = 2
+
+[package]
+default = false
+id = "org.mrml.library.gigafs-namespace-order"
+kind = "library"
+name = "mrml-gigafs-namespace-order"
+profile = "library"
+
+[[target]]
+arch = "x86_64"
+environment = "mrml"
+
+[[target]]
+arch = "x86_64"
+environment = "uefi"
+
+[[target]]
+arch = "x86_64"
+environment = "windows"
+
+[[target]]
+arch = "x86_64"
+environment = "linux"
+
+[[artifact]]
+kind = "lib"
+name = "mrml_gigafs_namespace_order"
+
+[rust]
+crate_name = "mrml_gigafs_namespace_order"
+crate_type = "lib"
+source = "packages/libraries/gigafs-namespace-order/src/lib.rs"
+
+[[host_test]]
+targets = ["WINDOWS", "LINUX"]

@@ -454,5 +454,24 @@ guest transport, and on-disk behavior are outside this checkpoint. Its
 typed operations give a future admitted provider a narrow call surface.
 Storage retains all authority and provider admission decisions.
 
+### Portable namespace ordering
+
+The flat and nested synthetic views share the dependency-free
+Gigafs namespace ordering library.
+It orders exact native UTF-8 bytes and keeps the adapter's row identity
+attached to each result. The Storage callers continue to validate their
+own parent and generation, then project the ordered rows into the caller's
+typed output as before. Future adapters would own those boundary checks
+and supply rows from a view they already selected.
+
+The ordering core takes a fixed-capacity row array and a caller-provided
+array of the same capacity for borrowed references. It scans the occupied
+prefix and sorts the candidates in place. This operation has no global
+allocator, process, thread, host path, or boot-services dependency.
+The caller must supply the row storage and scratch, and budget stack
+for the sort and its own wrapper. The current Storage wrappers may put
+their fixed arrays on the stack. Integrations that choose larger
+capacities must provision memory explicitly.
+
 This checkpoint implements no on-disk mechanism. The design decisions are
 tracked separately in the [review log](../patents/REVIEW_LOG.md).
