@@ -511,3 +511,45 @@ read only the bounded source supplied by its owner. This design has no
 firmware boot path from a raw GigaFS partition. A later post-ExitBootServices
 consumer would need explicitly retained rows with a valid lifetime and
 separate admission.
+
+## Reusable in-memory picker read vector
+
+Reuse the namespace setup from
+[exact_subtree_matches_preserve_distinct_bindings_and_page_state](../../packages/services/storage/examples/gigafs_in_memory.rs#L815).
+It already demonstrates that an exact name can match distinct bindings
+inside the selected view while omitting a same-name binding outside it.
+The [private read fixture](../../packages/services/storage/src/filesystem_open/application_read_tests.rs#L125)
+separately exercises the exact open snapshot and live recipient boundary.
+Neither fixture executes the combined byte-read vector below.
+
+Use a fabricated principal and a read-only grant for the synthetic
+`view` subtree. Use the existing distinct stable IDs from the fixture,
+with the symbols below standing for those typed IDs. Supply the byte
+arrays from an in-memory read source scoped to this test.
+
+| Fixture binding | Stable ID | Expected bytes |
+| --- | --- | --- |
+| `view/left/Draft` | L | `[0x4C, 0x01]` |
+| `view/right/Draft` | R | `[0x52, 0x02]` |
+| `outside/Draft` | X | `[0x58, 0x03]` |
+
+1. Enumerate the selected view. Check that both visible rows have the
+   native name `Draft` and distinct parent and child IDs. The caller can
+   show parent context for equal labels and keep selection by stable ID.
+   The outside row must be absent.
+2. Submit each visible parent, exact name and matching expected ID to the
+   adapter. Record successful admission and binding checks first. Then
+   verify exactly two written bytes for each read, matching its row above.
+3. Request `outside/Draft` with X under the original grant. Require
+   refusal without a read, a destination disclosure or any changed
+   output bytes.
+4. Request `view/left/Draft` with expected ID R. Both files are in view
+   and the basename is valid. Require identity-mismatch refusal before
+   entering the byte provider. Initialize the output with sentinels and
+   verify both zero provider calls and unchanged output.
+
+Capture adapter decisions and provider-call counts independently of
+payload equality. This is a proposed portable acceptance vector for a
+read-only consumer. The current namespace fixture stores identities and
+names, so it needs no payload storage or native access policy to continue
+covering its part of the vector.
