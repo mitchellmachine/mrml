@@ -45,6 +45,23 @@ impl<const N: usize> GigaFsModel<N> {
         self.root.entry(index).map(DirectoryEntry::object)
     }
 
+    /// Copies the live entries in ascending, bytewise UTF-8 name order.
+    ///
+    /// Returns the number written and leaves the unused tail intact. If the
+    /// output cannot hold every live entry, returns `DirectoryError::Capacity`
+    /// without writing anything.
+    pub fn enumerate(
+        &self,
+        output: &mut [(StorageName, StorageObjectId)],
+    ) -> Result<usize, GigaFsModelError> {
+        let count = self.root.len();
+        let entries = output.get_mut(..count).ok_or(DirectoryError::Capacity)?;
+        for (slot, entry) in entries.iter_mut().zip(self.root.entries.iter().flatten()) {
+            *slot = (entry.name(), entry.object());
+        }
+        entries.sort_unstable_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+        Ok(count)
+    }
     /// Creates an empty file entry. Capacity counts live entries in the root.
     pub fn create(&mut self, name: StorageName) -> Result<StorageObjectId, GigaFsModelError> {
         let object = self.allocator.peek()?;
@@ -175,6 +192,73 @@ mod tests {
     }
 
     #[test]
+    fn enumeration_orders_live_names_and_reports_current_identities() {
+        let volume = VolumeId::new([5; 16]).unwrap();
+        let mut model = GigaFsModel::<4>::new(volume).unwrap();
+        let lower = model.create(name("a")).unwrap();
+        let upper = model.create(name("A")).unwrap();
+        let accented = model.create(name("é")).unwrap();
+        let long = model.create(name("aa")).unwrap();
+        let untouched = (name("sentinel"), lower);
+        let mut output = [untouched; 5];
+
+        assert_eq!(model.enumerate(&mut output), Ok(4));
+        assert_eq!(
+            output,
+            [
+                (name("A"), upper),
+                (name("a"), lower),
+                (name("aa"), long),
+                (name("é"), accented),
+                untouched,
+            ]
+        );
+
+        model.rename(name("é"), accented, name("0")).unwrap();
+        model.remove(name("A"), upper).unwrap();
+        assert_eq!(model.enumerate(&mut output[..4]), Ok(3));
+        assert_eq!(
+            output[..3],
+            [
+                (name("0"), accented),
+                (name("a"), lower),
+                (name("aa"), long)
+            ]
+        );
+        let replacement = model.create(name("A")).unwrap();
+        assert_ne!(replacement, upper);
+        assert_eq!(model.enumerate(&mut output[..4]), Ok(4));
+        assert_eq!(
+            output[..4],
+            [
+                (name("0"), accented),
+                (name("A"), replacement),
+                (name("a"), lower),
+                (name("aa"), long),
+            ]
+        );
+    }
+
+    #[test]
+    fn enumeration_refuses_short_output_without_writing() {
+        let volume = VolumeId::new([6; 16]).unwrap();
+        let mut model = GigaFsModel::<2>::new(volume).unwrap();
+        let first = model.create(name("z")).unwrap();
+        model.create(name("a")).unwrap();
+        let untouched = (name("sentinel"), first);
+        let mut output = [untouched];
+
+        assert_eq!(
+            model.enumerate(&mut output),
+            Err(DirectoryError::Capacity.into())
+        );
+        assert_eq!(output, [untouched]);
+        assert_eq!(
+            model.enumerate(&mut []),
+            Err(DirectoryError::Capacity.into())
+        );
+    }
+    #[test]
     fn zero_capacity_refuses_create() {
         let volume = VolumeId::new([4; 16]).unwrap();
         let mut model = GigaFsModel::<0>::new(volume).unwrap();
@@ -185,5 +269,6 @@ mod tests {
         );
         assert_eq!(model.lookup(name("a")), None);
         assert!(model.is_empty());
+        assert_eq!(model.enumerate(&mut []), Ok(0));
     }
 }

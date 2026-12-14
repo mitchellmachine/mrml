@@ -17,6 +17,14 @@ The new ID is 4, and a rename or remove using ID 2 must leave the replacement
 and the other entry intact. Separately, a successful rename at capacity
 preserves the original ID and uses exact case-sensitive lookup.
 
+Enumeration copies the current live name and ID pairs into a caller-provided
+slice in ascending UTF-8 byte order. Case stays significant and the model
+performs no normalization. The returned count identifies the written prefix.
+A short slice returns a capacity error and leaves the entire slice intact.
+An empty model writes nothing. A rename changes the entry's position when
+its new name sorts differently and preserves its ID. Removing and recreating
+a name causes enumeration to report the new ID.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text
