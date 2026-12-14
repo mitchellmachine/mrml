@@ -1094,3 +1094,124 @@ fn current_thread_id_is_value_only_and_scoped_to_each_running_fixture() {
     );
     assert_eq!(view.writable, &before);
 }
+
+#[test]
+fn last_error_round_trips_dwords_in_independent_fixture_instances() {
+    let id = NonZeroU32::new(7).unwrap();
+    let make_fixture =
+        || ConsoleX64::with_process_and_thread_ids(ConsoleFixture::new(None).unwrap(), id, id);
+    let mut fixture = make_fixture();
+    let mut sibling = make_fixture();
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let query = CallFrame {
+        rcx: u64::MAX,
+        rdx: u64::MAX,
+        r8: u64::MAX,
+        r9: u64::MAX,
+        ..frame()
+    };
+    let returned = |value| {
+        Ok(CallOutcome::Returned {
+            rax: value,
+            stdout: None,
+        })
+    };
+    assert_eq!(fixture.get_last_error(query, &view), returned(0));
+    assert_eq!(sibling.get_last_error(query, &view), returned(0));
+
+    let set = fixture.set_last_error(query, &view).unwrap();
+    assert_eq!(set, CallOutcome::ReturnedVoid);
+    assert_eq!(set.event(), None);
+    assert_eq!(
+        fixture.get_last_error(query, &view),
+        returned(u64::from(u32::MAX))
+    );
+    assert_eq!(sibling.get_last_error(query, &view), returned(0));
+
+    let code = 0x2000_1234;
+    let set_sibling = CallFrame { rcx: code, ..query };
+    assert_eq!(
+        sibling.set_last_error(set_sibling, &view),
+        Ok(CallOutcome::ReturnedVoid)
+    );
+    assert_eq!(
+        fixture.get_last_error(query, &view),
+        returned(u64::from(u32::MAX))
+    );
+    assert_eq!(sibling.get_last_error(query, &view), returned(code));
+
+    assert_eq!(
+        fixture.set_last_error(frame(), &view),
+        Ok(CallOutcome::ReturnedVoid)
+    );
+    assert_eq!(fixture.get_last_error(query, &view), returned(0));
+    assert_eq!(sibling.get_last_error(query, &view), returned(code));
+    assert_eq!(view.writable, &before);
+}
+
+#[test]
+fn last_error_survives_unrelated_calls_invalid_frames_and_exit() {
+    let id = NonZeroU32::new(7).unwrap();
+    let mut abi =
+        ConsoleX64::with_process_and_thread_ids(ConsoleFixture::new(None).unwrap(), id, id);
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let code = 0x2000_4321_u32;
+    let call = CallFrame {
+        rcx: u64::from(code),
+        ..frame()
+    };
+    abi.set_last_error(call, &view).unwrap();
+
+    let invalid = CallFrame {
+        rcx: 0,
+        rsp: 0,
+        ..frame()
+    };
+    assert_eq!(
+        abi.set_last_error(invalid, &view),
+        Err(CallRefusal::invalid_stack())
+    );
+    assert_eq!(
+        abi.get_last_error(invalid, &view),
+        Err(CallRefusal::invalid_stack())
+    );
+    let tid = abi.get_current_thread_id(frame(), &view).unwrap();
+    assert_eq!(
+        tid,
+        CallOutcome::Returned {
+            rax: u64::from(id.get()),
+            stdout: None
+        }
+    );
+    assert_eq!(
+        abi.dispatch(ConsoleImport::GetStdHandle, frame(), &mut view),
+        Err(CallRefusal {
+            reason: RefusalReason::Fixture(FixtureError::UnsupportedSelector),
+            rax: Some(INVALID_HANDLE_VALUE),
+        }),
+    );
+    assert_eq!(
+        abi.get_last_error(frame(), &view),
+        Ok(CallOutcome::Returned {
+            rax: u64::from(code),
+            stdout: None
+        }),
+    );
+
+    let exit = abi
+        .dispatch(ConsoleImport::ExitProcess, frame(), &mut view)
+        .unwrap();
+    assert_eq!(exit.event(), Some(GuestResultEvent::Exit(0)));
+    let exited = CallRefusal {
+        reason: RefusalReason::Fixture(FixtureError::Exited),
+        rax: None,
+    };
+    assert_eq!(abi.set_last_error(frame(), &view), Err(exited));
+    assert_eq!(abi.get_last_error(frame(), &view), Err(exited));
+    assert_eq!(abi.last_error, code);
+    assert_eq!(view.writable, &before);
+}

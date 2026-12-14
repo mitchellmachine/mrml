@@ -31,6 +31,8 @@ pub struct CallFrame {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CallOutcome<'a> {
     Returned { rax: u64, stdout: Option<&'a [u8]> },
+    /// A completed call with no modeled return register value.
+    ReturnedVoid,
     Terminated(u32),
 }
 
@@ -41,7 +43,7 @@ impl<'a> CallOutcome<'a> {
                 stdout: Some(bytes),
                 ..
             } => Some(GuestResultEvent::Stdout(bytes)),
-            Self::Returned { stdout: None, .. } => None,
+            Self::Returned { stdout: None, .. } | Self::ReturnedVoid => None,
             Self::Terminated(code) => Some(GuestResultEvent::Exit(code)),
         }
     }
@@ -276,6 +278,7 @@ pub struct ConsoleX64<'a> {
     stdout: Option<StdoutHandle>,
     process_id: Option<NonZeroU32>,
     current_thread_id: Option<NonZeroU32>,
+    last_error: u32,
     process_query: Option<ProcessQueryHandle>,
     output: ConsoleOutput,
 }
@@ -289,6 +292,7 @@ impl<'a> ConsoleX64<'a> {
             stdout: None,
             process_id: None,
             current_thread_id: None,
+            last_error: 0,
             process_query: None,
             output: ConsoleOutput::Stream,
         }
@@ -615,6 +619,36 @@ impl<'a> ConsoleX64<'a> {
             rax: u64::from(id.get()),
             stdout: None,
         })
+    }
+
+    /// Reads the last-error value of the running synthetic thread.
+    pub fn get_last_error(
+        &self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.require_running()?;
+        memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        Ok(CallOutcome::Returned {
+            rax: u64::from(self.last_error),
+            stdout: None,
+        })
+    }
+
+    /// Sets the last-error value of the running synthetic thread from ECX.
+    pub fn set_last_error(
+        &mut self,
+        frame: CallFrame,
+        memory: &ConsoleGuestBytes<'_>,
+    ) -> Result<CallOutcome<'static>, CallRefusal> {
+        self.require_running()?;
+        memory
+            .call_stack(frame.rsp, STACK_PREFIX)
+            .ok_or_else(CallRefusal::invalid_stack)?;
+        self.last_error = frame.rcx as u32;
+        Ok(CallOutcome::ReturnedVoid)
     }
 
     /// Reads the identifier through an issued query token, including for a

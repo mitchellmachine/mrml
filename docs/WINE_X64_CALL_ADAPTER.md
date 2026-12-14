@@ -27,9 +27,10 @@ register value. The writable stack window must cover every inspected
 stack slot. The input may be wholly inside that window or inside a
 separate read-only image window. The count slot cannot overlap the input
 or the active return, home or fifth-argument slots. Zero bytes require no
-input dereference. File handles, asynchronous I/O and last-error
-interfaces remain outside this profile. On refusal the unchanged count is
-a fixture guarantee. The native WriteFile documentation describes setting
+input dereference. File handles and asynchronous I/O remain outside this
+profile. These operations preserve the fixture's last-error value. The
+fixture preserves the count on refusal. The native WriteFile documentation
+describes setting
 a supplied count to zero before processing. [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle),
 [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile),
 [ExitProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess)
@@ -74,9 +75,9 @@ insufficient UTF-8 budget refuses the entire write and preserves the
 count slot. A zero-length write produces no stdout event.
 
 The scope covers value-only text in a synthetic screen buffer. Redirected
-output, `WriteConsoleA`, cursor behavior, native rendering, and last-error
-semantics remain unsupported. The original PE profile still admits its
-original three imports. The explicit fixture entry is exercised by
+output, `WriteConsoleA`, cursor behavior and native rendering remain outside
+this profile. Modeled writes preserve the fixture's last-error value. The
+original PE profile admits three imports. The explicit fixture entry is exercised by
 `--console-text` in the [data-only replay](WINE_X64_OFFLINE_REPLAY.md).
 [Microsoft WriteConsole](https://learn.microsoft.com/en-us/windows/console/writeconsole) ·
 [Microsoft UTF-16 surrogate guidance](https://learn.microsoft.com/en-us/windows/win32/intl/surrogates-and-supplementary-characters)
@@ -110,9 +111,10 @@ The offline fixture can supply read-only output-code-page metadata at
 session startup. The explicit UTF-8 profile reports `CP_UTF8` (65001) in EAX.
 The query reads no argument registers, writes no guest memory, and emits
 no result event. A session without this grant returns zero. Stdout and
-screen-buffer mode use independent grants. The fixture has no host
-locale lookup, code-page setter, or last-error store. Its `WriteConsoleW`
-transport still encodes UTF-16 to UTF-8 independently of this query.
+screen-buffer mode use independent grants. The fixture has no host locale
+lookup or code-page setter. The query preserves the fixture's last-error
+value. Its `WriteConsoleW` transport encodes UTF-16 to UTF-8 independently
+of this query.
 The default PE resolver refuses the import.
 
 [Microsoft GetConsoleOutputCP](https://learn.microsoft.com/en-us/windows/console/getconsoleoutputcp) ·
@@ -205,9 +207,9 @@ token after the fixture exits, as with the exit-status query.
 Both calls return the identifier in EAX, write no guest memory, and emit no
 result event. The fixture token allocator stays above the full `DWORD` range.
 Numeric fixture identifiers may repeat in independent fixtures and carry no
-query rights. Scope follows the issued token. There is no host PID lookup or
-last-error store. Only the test resolver selects these imports. The default
-PE resolver refuses both.
+query rights. Scope follows the issued token. Both calls preserve the
+fixture's last-error value and use synthetic identity metadata. The test
+resolver can select both imports. The default PE resolver refuses both.
 
 [Microsoft GetCurrentProcessId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocessid) ·
 [Microsoft GetProcessId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocessid)
@@ -228,6 +230,27 @@ host thread lookup. The test-only PE resolver selects the import. The
 default resolver refuses it.
 
 [Microsoft GetCurrentThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentthreadid)
+
+## Synthetic last-error value
+
+Win32's `GetLastError()` reads the calling thread's `DWORD` last-error
+value. `SetLastError(DWORD)` stores a value for that thread and returns
+`VOID`.
+
+The offline adapter initializes the synthetic thread's value to zero
+when constructing the fixture. `GetLastError` ignores argument registers
+and returns the stored value in EAX. `SetLastError` takes the low 32 bits
+of RCX and returns without a modeled RAX value. Both calls require a
+running fixture and a checked callee stack. Neither call writes guest
+memory, emits a result event, or uses host thread-local storage.
+
+Only an accepted setter changes the slot. Unrelated modeled operations
+preserve it, including refusals without a defined Win32 error mapping.
+The test-only PE resolver selects both imports. The default resolver
+refuses them.
+
+[Microsoft GetLastError](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-getlasterror) ·
+[Microsoft SetLastError](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setlasterror)
 
 ## Initial fixture stack
 

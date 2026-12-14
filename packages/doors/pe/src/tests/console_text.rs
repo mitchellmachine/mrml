@@ -16,6 +16,8 @@ const PROCESS_EXIT_CODE: &[u8] = b"GetExitCodeProcess";
 const CURRENT_PROCESS_ID: &[u8] = b"GetCurrentProcessId";
 const CURRENT_THREAD_ID: &[u8] = b"GetCurrentThreadId";
 const PROCESS_ID: &[u8] = b"GetProcessId";
+const GET_LAST_ERROR: &[u8] = b"GetLastError";
+const SET_LAST_ERROR: &[u8] = b"SetLastError";
 const IAT: u32 = DATA_RVA + 0x60;
 const TEXT_RVA: u32 = DATA_RVA + 0x140;
 const UTF16_TEXT: &[u8] = &[0x41, 0, 0xe9, 0, 0x3d, 0xd8, 0x03, 0xde];
@@ -35,6 +37,8 @@ enum SyntheticConsoleCall {
     CurrentProcessId,
     CurrentThreadId,
     ProcessId,
+    GetLastError,
+    SetLastError,
 }
 
 impl SyntheticConsoleCall {
@@ -49,6 +53,8 @@ impl SyntheticConsoleCall {
             Self::CurrentProcessId => CURRENT_PROCESS_ID,
             Self::CurrentThreadId => CURRENT_THREAD_ID,
             Self::ProcessId => PROCESS_ID,
+            Self::GetLastError => GET_LAST_ERROR,
+            Self::SetLastError => SET_LAST_ERROR,
         }
     }
 }
@@ -116,6 +122,12 @@ fn dispatch_slot<'a>(
         }
         FixtureImport::Synthetic(SyntheticConsoleCall::ProcessId) => {
             abi.get_process_id(frame, memory)
+        }
+        FixtureImport::Synthetic(SyntheticConsoleCall::GetLastError) => {
+            abi.get_last_error(frame, memory)
+        }
+        FixtureImport::Synthetic(SyntheticConsoleCall::SetLastError) => {
+            abi.set_last_error(frame, memory)
         }
     }
     .unwrap()
@@ -449,4 +461,58 @@ fn fixture_selects_identity_queries_only_through_test_imports() {
         assert_eq!(outcome.event(), None);
         assert_eq!(stack, before);
     }
+}
+
+#[test]
+fn fixture_selects_last_error_calls_only_through_test_imports() {
+    let [get, set] = [
+        SyntheticConsoleCall::GetLastError,
+        SyntheticConsoleCall::SetLastError,
+    ]
+    .map(|operation| {
+        let mut bytes = console_image(MODULE, [b"ExitProcess", operation.name(), b"GetStdHandle"]);
+        bytes[TEXT_RAW..TEXT_RAW + 0x200].fill(0);
+        assert_eq!(
+            ConsolePePlan::from_bytes(&bytes).err(),
+            Some(ConsolePeError::UnsupportedImport),
+        );
+        let image = PeFileInspection::parse(&bytes, MAX_CONSOLE_PE_BYTES).unwrap();
+        let bindings = bind_console_fixture(&image, operation).unwrap();
+        assert_eq!(bindings.map(|(rva, _)| rva), [IAT + 16, IAT + 8, IAT]);
+        bindings
+    });
+
+    let mut stack = [0xa5; 128];
+    let before = stack;
+    let mut view = ConsoleGuestBytes::new(STACK_BASE, &mut stack, None).unwrap();
+    let mut abi = ConsoleX64::new(ConsoleFixture::new(None).unwrap());
+    let code = 0xf123_4567;
+    let frame = CallFrame {
+        rcx: code,
+        rdx: u64::MAX,
+        r8: u64::MAX,
+        r9: u64::MAX,
+        rsp: STACK_BASE + 8,
+    };
+    let initial = dispatch_slot(&get, IAT + 8, &mut abi, frame, &mut view);
+    assert_eq!(
+        initial,
+        CallOutcome::Returned {
+            rax: 0,
+            stdout: None
+        }
+    );
+    let write = dispatch_slot(&set, IAT + 8, &mut abi, frame, &mut view);
+    assert_eq!(write, CallOutcome::ReturnedVoid);
+    assert_eq!(write.event(), None);
+    let read = dispatch_slot(&get, IAT + 8, &mut abi, frame, &mut view);
+    assert_eq!(
+        read,
+        CallOutcome::Returned {
+            rax: code,
+            stdout: None
+        }
+    );
+    assert_eq!(read.event(), None);
+    assert_eq!(stack, before);
 }
