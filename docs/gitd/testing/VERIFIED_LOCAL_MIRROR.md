@@ -207,6 +207,128 @@ cleanup. In a future integration, acquire the lease before the first write in
 lease under the publisher lock before creating the candidate. Stop writes
 before expiry. Neither the comparison nor the CLI acquires or consumes a lease.
 
+### Mirror lifecycle evidence
+
+The hosted comparison authenticates the selected snapshot at the time of
+the read. `check_active_snapshot` checks the signed statement, configured
+key pin, canonical refs and HEAD, object graph, and optional P-521 frontier
+receipt. It rechecks the active generation and snapshot directory identity
+before returning. The signed pack digest describes the input to publication.
+The read verifies the installed ref graph. `check_configured_mirror` returns the
+generation, HEAD and tip. The frontier receipt records commit admission
+under the configured policy. [Snapshot reader](../../../packages/services/gitd/src/mirror_read.rs)
+and [commit policy](../../../packages/services/gitd/src/mirror_commit_policy.rs).
+
+Keep the existing CLI outcomes distinct. `mirror-status` reads the pointer
+and checks structural provenance. `--probe-v1` exit 0 reports a verified
+selection, and exit 2 reports a verified selection that failed an exact
+tuple expectation. `--compare-v1` exit 0 means the previous or candidate
+generation matched, and exit 2 means another authenticated generation was
+observed. Exit 1 from either option means the check obtained no authenticated
+observation. It supplies no evidence of absence, prior selection, rollback
+or cleanup. Exit 64 rejects the arguments before the read. The comparison
+reports unknown durability for each observation outcome. The separate
+`recovery-status` command checks mirror configuration separately and excludes
+the mirror from its writable repository receive-transaction journal counts.
+[Hosted entry point](../../../packages/services/gitd/src/main.rs)
+and [repository recovery inspection](../../../packages/services/gitd/src/startup.rs).
+
+The demand model is `OwnerRequest`, `PublicationBinding` and
+`ResourceRecord`. `compare_record` evaluates request equality, a claimed
+issuer, a time window, allocation rounding and independent byte and inode
+limits. It provides consistency arithmetic. The held development prototype
+at `850e3eeae6ad730c6454c1d0fd31bccba767ccb9` uses
+`packages/tests/gitd-offline-intake/src/reservation.rs`.
+`ReservationOwner::authenticated_uid` reports the owner UID and
+`ReservationOwner::observe(DirectoryIdentity)` returns
+`Observation::Advisory` or `Observation::Held(HeldReservation)`.
+`HeldReservation` carries the export scope, byte and inode capacity,
+allocation unit, and start and expiry instants. The prototype checks a
+claim within a live window. It has no persisted publication ID, authenticated
+reconciliation receipt or reader for owner history. The released mirror
+publisher has no deployed owner provider. The storage service's
+`StorageAuthorityReservation` reserves a handle table entry and its
+`FilesystemOpenReservation` prepares an open. Those interfaces supply no
+capacity or recovery record for a hosted mirror export.
+[Resource comparison](../../../packages/services/gitd/tests/mirror_intake_resources.rs),
+[storage authority](../../../packages/services/storage/src/authority.rs),
+and [filesystem open](../../../packages/services/storage/src/filesystem_open.rs).
+
+In `mirror_ingest::publish`, opening or creating `publisher.lock` is
+already a write. The publisher syncs the prepared snapshot and its published
+directory entry, then syncs the pending pointer before replacing `active`.
+Failure of the final directory sync can leave the candidate visible with
+durability unresolved. The publisher returns an error annotated with this
+boundary. Its return and the optional admission receipt leave no durable
+record of the storage owner's reconciliation. A later authenticated read
+can observe either expected generation, or a later generation. The read
+does not establish where the previous operation stopped.
+[Publication sequence](../../../packages/services/gitd/src/mirror_ingest.rs).
+
+#### Smallest read-only consumer
+
+Add this view only when a storage owner supplies authenticated publication
+history. Reuse one result from the existing authenticated selection check.
+Bind the result to the repository, object format, held export identity,
+selected generation and exact verified statement digest. Take the identity
+from the same retained export directory capability used for the check.
+HEAD and tip can remain diagnostic fields. Present the observation as an
+authenticated selection or unavailable. Present owner reconciliation
+separately as **settled for that selection**, **pending** when the owner
+authenticates an unresolved publication, or **history unavailable**. The
+last state includes a missing, stale, mismatched, or unverifiable owner
+record.
+
+The view reports **settled for that selection** only when fresh authenticated
+history binds the same export, publication attempt, reservation, selected
+generation and statement, and names a completed durability boundary on the
+owner's backing filesystem. A verified observation is required for that
+label. If the owner revision or selected generation changes during
+correlation, the read supplies no settled result. Use the owner's
+publication sequence or an equivalent freshness boundary to avoid joining
+an older completion to a newer observation. Report the state as of the
+successful check. The view carries no lease handle, storage capability,
+recovery action, or capacity-release authorization. Keep both existing
+probe formats unchanged.
+
+#### Migration gates
+
+1. **Establish the backing and the owner record.** The actual owner must
+   authenticate its principal and the exact export capability, identify
+   the backing filesystem and its supported synchronization guarantees,
+   and provide enforceable, independently accounted bytes and inodes.
+   Bind the request to the prior selection (including explicit genesis),
+   candidate generation, and exact snapshot statement digest. Record a
+   distinct reservation/publication identity and freshness boundary.
+   Account for staged input, decoded work files, published objects and
+   metadata, and the simultaneous retention and recovery obligations.
+   Plain caller fields, free-space observations and advisory quotas fail
+   this gate. The owner must specify how a recovery hold survives the
+   write lease deadline and restart.
+2. **Persist the uncertain boundary under owner control.** Before the
+   first publisher write, bind the lease to the export capability. Under
+   the publisher lock, recheck the authenticated previous selection,
+   statement binding, capacity and window. Before pointer replacement,
+   the owner must be able to recover the attempt and both retention
+   obligations even if a terminal update is lost. After ambiguity the
+   owner supplies an authenticated record of the observed selection,
+   the completed durability boundary, and the retained obligations
+   still covered. Keep pending and unavailable outcomes distinct.
+   An observed rename, a completed admission receipt, an expired write
+   window or absence of a publisher process is insufficient.
+3. **Connect a read-only consumer after those gates.** Qualify bounded
+   synthetic records on pinned Windows and non-root Debian. A matched
+   authenticated observation and fresh settled record can describe
+   settled durability. Check previous and candidate selections, explicit
+   pending, unknown selection, missing history, stale or replayed
+   history, a different export or backing epoch, and a wrong generation,
+   statement or reservation. Verify that an observation/owner sequence
+   change prevents correlation, and that no record grants a write or
+   release. Verify existing probe compatibility with the same inputs.
+   Owner storage qualification and any actual release procedure require
+   separate authorization and evidence. The reporting view cannot make
+   that decision.
+
 ## Optional SHA-256 commit-signature policy
 
 ### Staged onboarding
