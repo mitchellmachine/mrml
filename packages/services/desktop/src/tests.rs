@@ -192,3 +192,47 @@ fn launch_failure_and_retired_routes_cannot_send_keys_or_show_a_fake_tile() {
             .any(|node| node.control == Control::Workspace(1) && node.selected)
     );
 }
+
+#[test]
+fn focused_terminal_retains_submitted_echo_across_layout_breakpoint() {
+    for (width, monitor_width) in [(719, 144), (720, 252)] {
+        let mut shell = Desktop::new(width, 612).unwrap();
+        let mut fixture = Fixture::default();
+        assert!(
+            shell
+                .nodes()
+                .any(|n| n.control == Control::OpenTerminal && n.focused)
+        );
+        shell.event(Event::SuperEnter, &mut fixture).unwrap();
+        let terminal = shell
+            .nodes()
+            .find(|n| n.control == Control::Terminal)
+            .unwrap();
+        assert!(terminal.focused);
+        let diagnostics = shell
+            .nodes()
+            .find(|n| n.control == Control::Diagnostics)
+            .unwrap();
+        assert_eq!(diagnostics.bounds.2, monitor_width);
+        assert!(terminal.bounds.0 + terminal.bounds.2 < diagnostics.bounds.0);
+
+        let token = ['f', 'e', 'r', 'n'];
+        for ch in token {
+            shell
+                .event(Event::TerminalKey(Key::Text(ch)), &mut fixture)
+                .unwrap();
+        }
+        let terminal = &fixture.current.as_ref().unwrap().1;
+        assert!(terminal.rows().eq([token.as_slice()]));
+        shell
+            .event(Event::TerminalKey(Key::Enter), &mut fixture)
+            .unwrap();
+        let terminal = &fixture.current.as_ref().unwrap().1;
+        assert!(terminal.rows().eq([token.as_slice(), &[]]));
+        assert!(
+            shell
+                .nodes()
+                .any(|n| n.control == Control::Terminal && n.focused)
+        );
+    }
+}
