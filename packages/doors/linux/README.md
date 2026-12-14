@@ -69,6 +69,23 @@ at offsets past EOF. The model uses caller-supplied bytes and has
 no descriptor table or host file access.
 [Linux lseek](https://man7.org/linux/man-pages/man2/lseek.2.html)
 
+## Borrow aliases of one input description
+
+An [OpenInputDescription](src/input.rs) takes ownership of a hosted
+caller's already-admitted FiniteInput and keeps its current cursor.
+Borrowed aliases of that description share the cursor and its seek
+policy. A separately constructed description starts with its own
+cursor even when its input borrows the same bytes. Each alias is
+bound to the lifetime of its description, which remains responsible
+for the cursor after the alias borrow ends.
+
+The [alias fixture](fixtures/open_description_alias_hosted.rs) shows a
+read through one alias advancing the second, a seek through the second
+changing the first alias's next read, and a separate description
+reading in its own order. The contract covers single-threaded hosted
+borrows. Descriptor allocation, native duplication and revocation belong
+to the future runtime owner.
+[Linux dup and shared offsets](https://man7.org/linux/man-pages/man2/dup.2.html)
 
 ## Run the hosted I/O example
 

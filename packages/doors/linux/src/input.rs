@@ -1,5 +1,7 @@
 //! Bounded input values for the x86-64 Linux personality.
 
+use core::cell::RefCell;
+
 /// The nonnegative signed 64-bit byte count of one successful read.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +92,42 @@ impl<'a> FiniteInput<'a> {
         }
         self.position = next;
         Ok(next)
+    }
+}
+
+/// A caller-owned hosted description with one cursor shared by borrowed aliases.
+pub struct OpenInputDescription<'a> {
+    input: RefCell<FiniteInput<'a>>,
+}
+
+impl<'a> OpenInputDescription<'a> {
+    /// Takes ownership of an already-admitted input with its current cursor.
+    pub const fn new(input: FiniteInput<'a>) -> Self {
+        Self {
+            input: RefCell::new(input),
+        }
+    }
+
+    /// Lends access to this description for the duration of the borrow.
+    pub const fn alias(&self) -> InputAlias<'_, 'a> {
+        InputAlias { description: self }
+    }
+}
+
+/// A single-threaded hosted alias borrowing its open input description.
+pub struct InputAlias<'description, 'a> {
+    description: &'description OpenInputDescription<'a>,
+}
+
+impl InputAlias<'_, '_> {
+    /// Reads and advances the cursor of the borrowed description.
+    pub fn read_into(&self, destination: &mut [u8]) -> ReadByteCount {
+        self.description.input.borrow_mut().read_into(destination)
+    }
+
+    /// Seeks on the borrowed description using its existing seek policy.
+    pub fn seek(&self, from: SeekFrom) -> Result<i64, SeekError> {
+        self.description.input.borrow_mut().seek(from)
     }
 }
 
