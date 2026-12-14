@@ -66,6 +66,25 @@ The executable is `target/debug/mrml` on Unix-like hosts and
 `target\debug\mrml.exe` on Windows. Normal repository operations should use
 this frontend rather than treating Cargo as a second public build system.
 
+Use top-level `--help` to see the frontend's usage without loading the workspace.
+On Linux:
+
+```sh
+./target/debug/mrml --help
+```
+
+On Windows, use PowerShell:
+
+```powershell
+.\target\debug\mrml.exe --help
+```
+
+For hosted `build` and `test` commands, place the component ID immediately
+after the command to select one component. Without a component selector,
+`--all` selects all target-compatible components. Omit both to use the
+target's default selection. If you omit `--target`, the frontend uses the current host family,
+as it does with `--target host`.
+
 To inspect the configured workspace, run:
 
 ```sh
