@@ -132,7 +132,8 @@ pub(super) mod tests {
     use core::num::NonZeroU64;
     use mrml_network_lease::circuit::{CircuitRoute, CircuitScope};
 
-    enum Reply {
+    enum Reply<'a> {
+        Echo(&'a Cell<Option<[u8; 4]>>),
         AtDeadline,
         Pending,
         DataThenEof { data_sent: bool },
@@ -144,7 +145,7 @@ pub(super) mod tests {
         now: &'a Cell<u64>,
         connected: bool,
         fenced: bool,
-        reply: Reply,
+        reply: Reply<'a>,
         fence_calls: &'a Cell<usize>,
         drain_error: &'a Cell<bool>,
         drain_calls: &'a Cell<usize>,
@@ -186,6 +187,14 @@ pub(super) mod tests {
             assert!(!self.fenced);
             assert_eq!(deadline, self.request.deadline);
             if self.connected {
+                if let Reply::Echo(mailbox) = self.reply {
+                    assert_eq!((message.command, message.stream), (2, 1));
+                    if mailbox.get().is_some() {
+                        return Ok(Poll::Pending);
+                    }
+                    mailbox.set(Some(message.data.try_into().unwrap()));
+                    return Ok(Poll::Ready(()));
+                }
                 assert_eq!(
                     (message.command, message.stream, message.data),
                     (2, 1, &b"request"[..])
@@ -203,6 +212,7 @@ pub(super) mod tests {
         ) -> Result<Poll<()>, Error> {
             assert!(!self.fenced);
             assert_eq!(deadline, self.request.deadline);
+            let echo;
             let (command, data): (u8, &[u8]) = if self.connected {
                 match &mut self.reply {
                     Reply::AtDeadline => {
@@ -210,6 +220,13 @@ pub(super) mod tests {
                         (2, b"late reply")
                     }
                     Reply::Pending => return Ok(Poll::Pending),
+                    Reply::Echo(mailbox) => {
+                        let Some(queued) = mailbox.take() else {
+                            return Ok(Poll::Pending);
+                        };
+                        echo = queued;
+                        (2, &echo)
+                    }
                     Reply::DataThenEof { data_sent } if !*data_sent => {
                         *data_sent = true;
                         (2, b"reply")
@@ -245,6 +262,9 @@ pub(super) mod tests {
             } else if self.drain_error.get() {
                 Err(Error::Transport)
             } else {
+                if let Reply::Echo(mailbox) = self.reply {
+                    mailbox.take();
+                }
                 Ok(Poll::Ready(()))
             }
         }
@@ -394,6 +414,88 @@ pub(super) mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn local_cancel_discards_unread_data_and_keeps_the_slot_until_owner_drain() {
+        let request = Connect {
+            destination: Destination::new("offline.example", core::num::NonZeroU16::MIN).unwrap(),
+            isolation: Isolation(NonZeroU64::MIN),
+            deadline: 5,
+        };
+        let slot = ConsumerSlot::new(request.destination, request.isolation);
+        let mailbox = Cell::new(None);
+        let now = Cell::new(1);
+        let fence_calls = Cell::new(0);
+        let drain_calls = Cell::new(0);
+        let drain_error = Cell::new(false);
+        let allocate = |request| {
+            Ok(FixtureOwner {
+                owner_scope: None,
+                request,
+                now: &now,
+                connected: false,
+                fenced: false,
+                reply: Reply::Echo(&mailbox),
+                fence_calls: &fence_calls,
+                drain_error: &drain_error,
+                drain_calls: &drain_calls,
+            })
+        };
+        let refused = |_| -> Result<FixtureOwner<'_>, Error> {
+            panic!("the occupied slot must refuse before allocation")
+        };
+        let mut stream = slot.connect(request, allocate).unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(stream.poll_write(b"abcd"), Ok(Poll::Ready(4)));
+        let mut output = [0xa5; 2];
+        assert_eq!(stream.poll_read(&mut output), Ok(Poll::Ready(2)));
+        assert_eq!(&output, b"ab");
+        assert_eq!(mailbox.get(), None);
+
+        // The stream still holds "cd". The owner holds a second, independent reply.
+        assert_eq!(stream.poll_write(b"efgh"), Ok(Poll::Ready(4)));
+        assert_eq!(stream.poll_write(b"full"), Ok(Poll::Pending));
+        assert_eq!(mailbox.get(), Some(*b"efgh"));
+        output.fill(0xa5);
+        stream.cancel();
+        stream.cancel();
+
+        // This owner never sends END in echo mode. Local close is cancellation.
+        assert_eq!(stream.poll_read(&mut output), Err(Error::Cancelled));
+        assert_eq!(output, [0xa5; 2]);
+        assert_eq!(stream.poll_write(b"late"), Err(Error::Cancelled));
+        assert_eq!(fence_calls.get(), 1);
+        assert_eq!(drain_calls.get(), 0);
+        assert!(matches!(
+            slot.connect(request, refused),
+            Err(Error::Unavailable)
+        ));
+
+        assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+        assert_eq!(mailbox.get(), Some(*b"efgh"));
+        assert!(matches!(
+            slot.connect(request, refused),
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+        assert_eq!(mailbox.get(), None);
+
+        // The old stream is still held. Its next retirement poll cannot free its successor.
+        let mut successor = slot.connect(request, allocate).unwrap();
+        assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+        assert_eq!(drain_calls.get(), 2);
+        assert_eq!(fence_calls.get(), 1);
+        assert!(matches!(
+            slot.connect(request, refused),
+            Err(Error::Unavailable)
+        ));
+        assert_eq!(successor.poll_open(), Ok(Poll::Pending));
+        assert_eq!(successor.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(successor.poll_read(&mut output), Ok(Poll::Pending));
+        assert_eq!(output, [0xa5; 2]);
+        assert_eq!(successor.poll_retire(), Ok(Poll::Ready(())));
     }
 
     #[test]
