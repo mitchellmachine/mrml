@@ -308,8 +308,26 @@ one allocation unit minus one byte for each staged, scratch, or candidate
 file slot, with no extra inodes. The already-accounted metadata, retained,
 and recovery allowances add directly to the total.
 
-For example, with an eight-byte allocation unit, the following declarations
-have six file slots eligible for alignment headroom:
+To see a logical shortfall with small declared values, run:
+
+    mirror-intake-preflight sha256 80 40 2 30 200 unused 41 1
+
+Exit 2 reports `exceeded=scratch-bytes`, `required=42` and `limit=41`.
+The same record reports two required scratch file slots and one declared slot.
+An estimate with both scratch declarations set to the required values (42 and
+2) is within the logical limits.
+
+Build `mirror_intake_reservation_example.rs` from the same development test
+directory using the pinned compiler, native flags and two `--extern` libraries
+used for the preflight CLI. Run the resulting command without arguments:
+
+    mirror-intake-reservation-example
+
+It uses the same 80-byte staged pack and 42-byte scratch declarations, with
+fixed synthetic publication identifiers and added allowances. The output starts
+with `input=synthetic` and `backing=unverified` on the versioned header and
+prints the component rows below. An eight-byte allocation unit and six
+eligible file slots contribute 42 bytes of alignment headroom.
 
 | Component | Bytes | Inodes |
 | --- | ---: | ---: |
@@ -322,8 +340,10 @@ have six file slots eligible for alignment headroom:
 | Recovery | 9 | 1 |
 | Total | 258 | 10 |
 
-This breakdown explains the declarations. The storage owner must still
-authenticate the export, verify backing and enforce any reservation.
+The component totals explain the declared estimate. The storage owner must
+supply evidence for the actual export, capacity in both units, retention and
+recovery scope, and reservation window. The example opens no export and makes
+no reservation.
 
 An abandoned candidate's hold stays in the declared recovery allowance while
 it remains outstanding. When the declaration removes that hold, the next
