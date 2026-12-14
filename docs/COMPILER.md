@@ -667,6 +667,18 @@ compilation. Use `mrml-rustc --inspect-source INPUT --target-os linux|windows
 --features [NAME ...]` to parse a bounded source file and report the active
 item count. A bare `--features` explicitly selects an empty set. Inspection
 uses configuration attributes and produces no compiled artifact.
+
+Source inspection displays parse errors with a source location as
+`path:line:column: message at bytes start..end`. The one-based line
+and column point to the start of the span. Lines advance at LF, so CRLF
+advances the line once. Columns count Unicode scalar values from the start
+of the line, with a tab counting as one.
+The byte range uses zero-based offsets in the original UTF-8 input. It
+includes the start and excludes the end. Both CRLF bytes count toward the
+offsets.
+A missing token at end of input can have an empty span at the input's byte
+length.
+
 Scalar module initializers and module-resolved array lengths accept
 unqualified `cfg!` with one supported predicate and an optional trailing
 comma. It produces a Boolean with the same target configuration as the
