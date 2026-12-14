@@ -812,6 +812,27 @@ mod tests {
     }
 
     #[test]
+    fn changing_source_shape_repaints_both_margins_in_one_output_mode() {
+        let rgb = PixelFormat::RedGreenBlueReserved;
+        let output = FramebufferLayout::new(64, 4, 4, 4, rgb).unwrap();
+        let wide = FramebufferLayout::new(8, 2, 1, 2, rgb).unwrap();
+        let tall = FramebufferLayout::new(8, 1, 2, 1, rgb).unwrap();
+        let a = [1, 2, 3, 0];
+        let b = [4, 5, 6, 0];
+        let bg = [0x0b, 0x3b, 0x5a, 0];
+        let frame = [a, b];
+        let mut pixels = [0xa5; 64];
+
+        // Reuse the same backing so the second fit must clear pixels that now fall in the margins.
+        let horizontal = [[bg; 4], [a, a, b, b], [a, a, b, b], [bg; 4]];
+        let vertical = [[bg, a, a, bg], [bg, a, a, bg], [bg, b, b, bg], [bg, b, b, bg]];
+        for (source, expected) in [(wide, horizontal), (tall, vertical)] {
+            fit_visible_pixels(source, frame.as_flattened(), output, &mut pixels).unwrap();
+            assert_eq!(pixels.as_slice(), expected.as_flattened().as_flattened());
+        }
+    }
+
+    #[test]
     fn fit_centers_converts_and_preserves_padding() {
         let source =
             FramebufferLayout::new(12, 2, 1, 3, PixelFormat::BlueGreenRedReserved).unwrap();
