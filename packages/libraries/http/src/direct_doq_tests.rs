@@ -6,7 +6,9 @@ use mrml_runtime::{Instant, Sender, Shared, UdpSocket, Vector, blocking_channel,
 use mrml_tls::{QuicAlpn, TlsServerConfig};
 
 use crate::dns::{DnsQuestion, DoqResolver, EncryptedResolver, RecordType};
-use crate::happy_eyeballs::{DirectResponse, DirectRoutePolicy, DirectTransport, Nat64Prefix};
+use crate::happy_eyeballs::{
+    DirectResponse, DirectRoutePolicy, DirectTransport, Nat64Prefix, PathTransport, SelectedSource,
+};
 use crate::{
     Client, Http3ServerConnection, QuicConnectionHandle, QuicEndpointRoute, QuicError, QuicFrame,
     QuicServerEndpoint, QuicServerListener, QuicStreamAssembler, Url,
@@ -246,6 +248,18 @@ impl DirectRoutePolicy for ExactServiceRoute {
 
     fn prefer_ipv6(&self) -> bool {
         false
+    }
+
+    fn selected_source(
+        &self,
+        endpoint: SocketAddr,
+        transport: DirectTransport,
+    ) -> Option<SelectedSource> {
+        if endpoint != self.service || transport != DirectTransport::Quic {
+            return None;
+        }
+        SelectedSource::new(self.service.ip(), 8, false)
+            .map(|source| source.with_path_transport(PathTransport::Native))
     }
 
     fn ipv4_route_available(&self, address: core::net::Ipv4Addr) -> bool {

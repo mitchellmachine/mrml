@@ -2,7 +2,7 @@
 //! See sections 4–7 and 9. A DNS result is only a candidate for the caller's route.
 
 use crate::address_selection::DestinationPreference;
-pub use crate::address_selection::SelectedSource;
+pub use crate::address_selection::{PathTransport, SelectedSource};
 use crate::dns::{
     DiscoveryAnswer, DnsDiscoveryPoll, DnsError, DnsName, DnsObservation, DnsQuestion, DnsRecord,
     DnsReply, EncryptedResolver, RecordType, answer_https_target, start_bounded_discovery,
@@ -55,6 +55,7 @@ pub trait DirectRoutePolicy {
     /// Copy an already selected source from this network's route snapshot.
     /// The endpoint is the unsynthesized destination used for ordering.
     /// Return None if the source is unknown or the snapshot has no such input.
+    /// Include the path type only when the current owner observed it.
     fn selected_source(
         &self,
         _endpoint: SocketAddr,
@@ -656,10 +657,12 @@ impl Plan {
 
                 let mut best_default = [None; 2];
                 let mut best_with_source = [None; 2];
+                let mut best_with_path = [None; 2];
                 // Drop source-dependent comparison for the whole group while any
                 // eligible candidate lacks that information. This keeps the order
                 // transitive and avoids promoting a partially observed path.
                 let mut sources_complete = true;
+                let mut paths_complete = true;
                 let addresses_with_expiry = (0..2).flat_map(|family| {
                     let expiry = target.answers[family].as_ref().and_then(|answer| answer.expires);
                     addresses(family).iter().copied().map(move |ip| (ip, expiry))
@@ -692,6 +695,8 @@ impl Plan {
                         let source =
                             selected_source(candidate).and_then(|source| source.for_family(ip));
                         sources_complete &= source.is_some();
+                        paths_complete &= source.is_some_and(SelectedSource::has_path_transport);
+                        let observed = DestinationPreference::of(ip, source);
                         prefer(
                             &mut best_default[family],
                             candidate,
@@ -700,11 +705,14 @@ impl Plan {
                         prefer(
                             &mut best_with_source[family],
                             candidate,
-                            DestinationPreference::of(ip, source),
+                            observed.without_path_transport(),
                         );
+                        prefer(&mut best_with_path[family], candidate, observed);
                     }
                 }
-                let best = if sources_complete {
+                let best = if paths_complete {
+                    best_with_path
+                } else if sources_complete {
                     best_with_source
                 } else {
                     best_default
@@ -1199,6 +1207,43 @@ fn connect<R: DirectRoutePolicy>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_path_preference_requires_observations_for_the_service_group() {
+        let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), true, None).unwrap();
+        plan.https = true;
+        plan.targets[0].answered = [true, true];
+        let near = "2001:db8:1::2".parse::<IpAddr>().unwrap();
+        let far = "2001:db8:2::2".parse::<IpAddr>().unwrap();
+        let source = SelectedSource::new("2001:db8:1::1".parse().unwrap(), 64, false).unwrap();
+        let mut service = without_https(1, 443, 0);
+        service.hints[0] = [near, far].into();
+        plan.services.push(service);
+
+        let native = |candidate: Candidate| {
+            let path = if candidate.endpoint.ip() == near {
+                PathTransport::Encapsulated
+            } else {
+                PathTransport::Native
+            };
+            Some(source.with_path_transport(path))
+        };
+        let partial = |candidate: Candidate| {
+            Some(if candidate.endpoint.ip() == near {
+                source
+            } else {
+                source.with_path_transport(PathTransport::Native)
+            })
+        };
+        assert_eq!(
+            plan.next(Duration::ZERO, native, |_| true).unwrap().endpoint.ip(),
+            far
+        );
+        assert_eq!(
+            plan.next(Duration::ZERO, partial, |_| true).unwrap().endpoint.ip(),
+            near
+        );
+    }
+
     #[test]
     fn elapsed_address_ttl_retires_only_unstarted_candidates() {
         let mut plan = Plan::new(DnsName::parse("fixture.example").unwrap(), false, None).unwrap();

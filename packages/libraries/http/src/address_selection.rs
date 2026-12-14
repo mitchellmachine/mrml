@@ -4,6 +4,13 @@
 use core::cmp::Reverse;
 use core::net::{IpAddr, Ipv6Addr};
 
+/// Transport reported by the owner for the selected path to a destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathTransport {
+    Native,
+    Encapsulated,
+}
+
 /// The source the route owner already selected for a destination. This
 /// observation affects ordering only. It neither binds a socket nor admits
 /// a route, and is never inferred from DNS.
@@ -12,6 +19,7 @@ pub struct SelectedSource {
     address: IpAddr,
     prefix_len: u8,
     deprecated: bool,
+    path_transport: Option<PathTransport>,
 }
 
 impl SelectedSource {
@@ -29,7 +37,19 @@ impl SelectedSource {
             address,
             prefix_len,
             deprecated: deprecated && address.is_ipv6() && !address.is_loopback(),
+            path_transport: None,
         })
+    }
+
+    /// Include an already observed path type in RFC 6724 destination ordering.
+    /// The observation is specific to this destination and route generation.
+    pub fn with_path_transport(mut self, transport: PathTransport) -> Self {
+        self.path_transport = Some(transport);
+        self
+    }
+
+    pub(super) fn has_path_transport(self) -> bool {
+        self.path_transport.is_some()
     }
 
     pub(super) fn for_family(self, destination: IpAddr) -> Option<Self> {
@@ -45,6 +65,7 @@ pub(super) struct DestinationPreference {
     preferred_source: bool,
     label_matches: bool,
     precedence: u8,
+    native_transport: bool,
     scope: Reverse<u8>,
     common_prefix: u8,
 }
@@ -59,10 +80,20 @@ impl DestinationPreference {
             preferred_source: source.is_some_and(|source| !source.deprecated),
             label_matches: source.is_some_and(|source| policy(source.address).1 == label),
             precedence,
+            native_transport: source.is_some_and(|source| {
+                source.path_transport == Some(PathTransport::Native)
+            }),
             scope: Reverse(destination_scope),
             common_prefix: source.map_or(0, |source| {
                 common_prefix(source.address, destination).min(source.prefix_len)
             }),
+        }
+    }
+
+    pub(super) fn without_path_transport(self) -> Self {
+        Self {
+            native_transport: false,
+            ..self
         }
     }
 
