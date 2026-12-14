@@ -181,6 +181,49 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         Ok(())
     }
 
+    /// Moves one empty synthetic file binding between distinct parents.
+    /// Both parents are preflighted before the source binding is removed.
+    pub fn move_empty_file(
+        &mut self,
+        source_parent: StorageObjectId,
+        old_name: StorageName,
+        expected: StorageObjectId,
+        destination_parent: StorageObjectId,
+        new_name: StorageName,
+    ) -> Result<(), GigaFsModelError> {
+        let source = self.directory_index(source_parent)?;
+        let destination = self.directory_index(destination_parent)?;
+        if source == destination {
+            return Err(DirectoryError::SameDirectory.into());
+        }
+        if expected.volume() != self.root.volume() {
+            return Err(DirectoryError::WrongVolume.into());
+        }
+        let [source, destination] = self
+            .directories
+            .get_disjoint_mut([source, destination])
+            .map_err(|_| DirectoryError::InvalidState)?;
+        let source = source.as_mut().ok_or(DirectoryError::InvalidState)?;
+        let destination = destination.as_mut().ok_or(DirectoryError::InvalidState)?;
+        let index = source.find_name(old_name).ok_or(DirectoryError::NotFound)?;
+        let old = source.entry(index).ok_or(DirectoryError::InvalidState)?;
+        if old.object() != expected {
+            return Err(GigaFsModelError::StaleObject);
+        }
+        if old.kind() != StorageObjectKind::File {
+            return Err(DirectoryError::InvalidKind.into());
+        }
+        let slot = destination.preflight_insert(new_name, expected)?;
+        source.next_generation()?;
+        destination.next_generation()?;
+        let entry = DirectoryEntry::new(new_name, expected, old.kind(), old.metadata_generation())
+            .map_err(|_| DirectoryError::InvalidState)?;
+
+        source.remove_and_advance(index)?;
+        destination.insert_preflighted(slot, entry);
+        Ok(())
+    }
+
     fn directory(&self, object: StorageObjectId) -> Result<&DirectoryState<N>, DirectoryError> {
         let index = self.directory_index(object)?;
         Ok(self.directories[index].as_ref().expect("live directory"))
@@ -589,5 +632,190 @@ mod tests {
             Err(GigaFsModelError::StaleObject)
         );
         assert_eq!(model.lookup(left, name("same")), Ok(replacement));
+    }
+
+    #[test]
+    fn moving_an_empty_file_preserves_identity_and_scopes_cursor_invalidation() {
+        let mut model = GigaFsNestedModel::<4, 3>::new(volume()).unwrap();
+        let root = model.root();
+        let src = model
+            .create(root, name("src"), StorageObjectKind::Directory)
+            .unwrap();
+        let dst = model
+            .create(root, name("dst"), StorageObjectKind::Directory)
+            .unwrap();
+        let third = model
+            .create(root, name("third"), StorageObjectKind::Directory)
+            .unwrap();
+        let moved = model
+            .create(src, name("é"), StorageObjectKind::File)
+            .unwrap();
+        let stays = model
+            .create(src, name("a"), StorageObjectKind::File)
+            .unwrap();
+        let first = model
+            .create(dst, name("A"), StorageObjectKind::File)
+            .unwrap();
+        let last = model
+            .create(dst, name("z"), StorageObjectKind::File)
+            .unwrap();
+        model
+            .create(third, name("a"), StorageObjectKind::File)
+            .unwrap();
+        let third_last = model
+            .create(third, name("z"), StorageObjectKind::File)
+            .unwrap();
+        let sentinel = (name("unused"), root);
+        let mut page = [sentinel];
+        let src_cursor = model
+            .enumerate_page(src, None, &mut page)
+            .unwrap()
+            .1
+            .unwrap();
+        let dst_cursor = model
+            .enumerate_page(dst, None, &mut page)
+            .unwrap()
+            .1
+            .unwrap();
+        let third_cursor = model
+            .enumerate_page(third, None, &mut page)
+            .unwrap()
+            .1
+            .unwrap();
+        let next_id = model.allocator.peek();
+        let foreign = StorageObjectId::new(VolumeId::new([8; 16]).unwrap(), 1).unwrap();
+
+        for (parent, old, id, target, new, error) in [
+            (
+                src,
+                "e\u{301}",
+                moved,
+                dst,
+                "m",
+                DirectoryError::NotFound.into(),
+            ),
+            (src, "é", stays, dst, "m", GigaFsModelError::StaleObject),
+            (
+                src,
+                "é",
+                foreign,
+                dst,
+                "m",
+                DirectoryError::WrongVolume.into(),
+            ),
+            (
+                src,
+                "é",
+                moved,
+                foreign,
+                "m",
+                DirectoryError::WrongVolume.into(),
+            ),
+            (
+                src,
+                "é",
+                moved,
+                dst,
+                "A",
+                DirectoryError::AlreadyExists.into(),
+            ),
+            (
+                root,
+                "src",
+                src,
+                dst,
+                "m",
+                DirectoryError::InvalidKind.into(),
+            ),
+            (
+                src,
+                "é",
+                moved,
+                src,
+                "m",
+                DirectoryError::SameDirectory.into(),
+            ),
+        ] {
+            assert_eq!(
+                model.move_empty_file(parent, name(old), id, target, name(new)),
+                Err(error)
+            );
+        }
+        let mut whole = [sentinel; 3];
+        assert_eq!(model.enumerate(src, &mut whole), Ok(2));
+        assert_eq!(whole, [(name("a"), stays), (name("é"), moved), sentinel]);
+        assert_eq!(model.enumerate(dst, &mut whole), Ok(2));
+        assert_eq!(whole[..2], [(name("A"), first), (name("z"), last)]);
+        for (parent, cursor, expected) in [
+            (src, src_cursor, moved),
+            (dst, dst_cursor, last),
+            (third, third_cursor, third_last),
+        ] {
+            assert_eq!(
+                model.enumerate_page(parent, Some(cursor), &mut page),
+                Ok((1, None))
+            );
+            assert_eq!(page[0].1, expected);
+        }
+        assert_eq!(model.allocator.peek(), next_id);
+
+        let dst_index = model.directory_index(dst).unwrap();
+        let generation = model.directory(dst).unwrap().generation();
+        model.directories[dst_index].as_mut().unwrap().generation = u64::MAX;
+        assert_eq!(
+            model.move_empty_file(src, name("é"), moved, dst, name("m")),
+            Err(DirectoryError::GenerationExhausted.into())
+        );
+        assert_eq!(model.lookup(src, name("é")), Ok(moved));
+        assert_eq!(
+            model.lookup(dst, name("m")),
+            Err(DirectoryError::NotFound.into())
+        );
+        model.directories[dst_index].as_mut().unwrap().generation = generation;
+
+        model
+            .move_empty_file(src, name("é"), moved, dst, name("m"))
+            .unwrap();
+        assert_eq!(
+            model.lookup(src, name("é")),
+            Err(DirectoryError::NotFound.into())
+        );
+        assert_eq!(model.enumerate(src, &mut page), Ok(1));
+        assert_eq!(page, [(name("a"), stays)]);
+        assert_eq!(model.enumerate(dst, &mut whole), Ok(3));
+        assert_eq!(
+            whole,
+            [(name("A"), first), (name("m"), moved), (name("z"), last)]
+        );
+        assert_eq!(
+            model.move_empty_file(src, name("a"), stays, dst, name("a")),
+            Err(DirectoryError::Capacity.into())
+        );
+        assert_eq!(model.lookup(src, name("a")), Ok(stays));
+        assert_eq!(model.allocator.peek(), next_id);
+        page.fill(sentinel);
+        assert_eq!(
+            model.enumerate_page(src, Some(src_cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(
+            model.enumerate_page(dst, Some(dst_cursor), &mut page),
+            Err(GigaFsModelError::StaleCursor)
+        );
+        assert_eq!(page, [sentinel]);
+        assert_eq!(
+            model.enumerate_page(third, Some(third_cursor), &mut page),
+            Ok((1, None))
+        );
+        assert_eq!(page, [(name("z"), third_last)]);
+
+        let mut cursor = None;
+        for entry in whole {
+            let (count, next) = model.enumerate_page(dst, cursor, &mut page).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(page, [entry]);
+            cursor = next;
+        }
+        assert!(cursor.is_none());
     }
 }
