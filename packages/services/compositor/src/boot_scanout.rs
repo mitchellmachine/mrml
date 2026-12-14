@@ -736,6 +736,68 @@ mod tests {
     }
 
     #[test]
+    fn centered_inline_panel_matches_a_literal_padded_mode() {
+        use mrml_boot_frame::{BOOT_REPLY_BYTES, BootPanel, HEADER_BYTES, HEIGHT, TAG};
+        use mrml_kernel::{ObjectId, prepare_isolation_service_route};
+
+        let mut reply = [0; BOOT_REPLY_BYTES];
+        BootPanel { open: false, keys: 0, input: b"", output: b"" }
+            .encode_with_raster(&mut reply, |slot| {
+                // Two 60-pixel runs per row encode four quadrants in a 120x70 panel.
+                let end = HEADER_BYTES + HEIGHT * 4;
+                slot[..4].copy_from_slice(&TAG);
+                slot[4..6].copy_from_slice(&(end as u16).to_le_bytes());
+                for (y, row) in slot[HEADER_BYTES..end].chunks_exact_mut(4).enumerate() {
+                    let left = if y < 35 { 0 } else { 2 };
+                    row.copy_from_slice(&[60, left, 60, left + 1]);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Packed RGB reference in screen coordinates, independent of the projector.
+        let background = [11, 59, 90, 0];
+        let (a, b, c, d) = ([24, 32, 44, 0], [14, 21, 31, 0], [36, 60, 82, 0], [16, 23, 34, 0]);
+        let rows: [[[u8; 4]; 4]; 5] = [
+            [background; 4], [a, a, b, b], [c, c, d, d], [background; 4], [background; 4],
+        ];
+        let reference = rows.as_flattened().as_flattened();
+        let mut admission =
+            IsolationAdmissionTable::<1>::new(IsolationMode::TotalMicrovm, 1, 1).unwrap();
+        let spec = IsolationServiceSpec::new(
+            ObjectId(1), ObjectId(2), 1, 1, 1, 1,
+            TotalMicrovmClass::MicrovmEligible, IsolationPlacement::Microvm,
+        ).unwrap();
+        let route = prepare_isolation_service_route(&mut admission, spec).unwrap()
+            .commit(&mut admission, reference).unwrap();
+        let output = DisplayOutputIdentity::new(ObjectId(3), 1).unwrap();
+        let mut caps = CapabilitySpace::<1>::new();
+        let control = caps.insert(output.object(), Rights::CONTROL).unwrap();
+        let format = PixelFormat::RedGreenBlueReserved;
+        let packed = FramebufferLayout::new(80, 4, 5, 4, format).unwrap();
+        let padded = FramebufferLayout::new(124, 4, 5, 6, format).unwrap();
+        let mut storage = [0xa5; 132];
+        let screen = &mut storage[4..128];
+        let panel = prepare_total_guest_panel(
+            &admission, &route, spec, &caps, control, output, output, padded, &reply,
+        ).unwrap();
+        panel.paint(output, padded, screen).unwrap();
+        for (row, expected) in screen[..120].chunks_exact(24).zip(&rows) {
+            assert_eq!(&row[..16], expected.as_flattened());
+            assert_eq!(&row[16..], &[0xa5; 8]);
+        }
+        assert_eq!(&screen[120..], &[0xa5; 4]);
+
+        let prepared = prepare_scanout_readback(
+            &admission, &route, spec, &caps, control, output, output, packed, padded,
+            |endpoint| Some(*endpoint),
+        ).unwrap();
+        assert_eq!(prepared.matches(output, padded, screen), Ok(true));
+        assert_eq!(&storage[..4], &[0xa5; 4]);
+        assert_eq!(&storage[128..], &[0xa5; 4]);
+    }
+
+    #[test]
     fn viewport_fits_standard_hidpi_portrait_and_small_modes() {
         for (w, h, expected) in [
             (1024, 768, (32, 104, 960, 560)),
