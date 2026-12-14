@@ -1,6 +1,6 @@
 # Native namespace checkpoint
 
-[Design index](README.md) Γö¼Γòû [Offline acceptance](ACCEPTANCE.md)
+[Design index](README.md) | [Offline acceptance](ACCEPTANCE.md)
 
 The Rust model owns a single empty root and a fixed number of live file
 entries. It uses Storage's name, identity, directory and allocation
@@ -146,6 +146,21 @@ A binding lookup by stable ID returns the current parent, native name,
 and kind after rename or move. The root has no parent binding. A missing
 local ID or a foreign ID is refused. This synthetic read scans the live
 directory bindings with constant scratch and preserves continuations.
+
+For example, a caller that already has an authorized view rooted at
+`left` can retain the stable ID of a focused file under `left/branch`.
+After a rename within that view, `locate_binding` can still identify the
+same file and its current parent and native name. The caller uses the ID
+only to match a binding visible in its current view.
+
+If `branch` moves under `right`, the IDs are unchanged and `left` still
+exists, but `left` is no longer an ancestor of the file's parent.
+`ancestry_path(left, parent, output)` returns `NotFound` and leaves
+`output` unchanged. The caller treats the item as unavailable in the
+current view and discloses no destination. A same-name replacement has
+a different ID. The model supplies identity and ancestry information, and
+the caller's authorized view is established separately under the
+[Storage authority boundary](BOUNDARIES.md).
 
 The remaining directory slot count covers the entire model, including
 the slot already occupied by the root. A parent can have free entry slots
