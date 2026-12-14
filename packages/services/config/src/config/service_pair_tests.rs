@@ -1566,6 +1566,27 @@ mod network_owning_fixture {
                     .withdraw_fixed_peer(&mut fixture.binding, route)
                     .unwrap();
                 assert!(fixture.binding.is_none());
+                // Retiring both directed endpoints is not a constructed-task
+                // admission receipt. The original supervisor plan and charge
+                // remain held, and the task still cannot be published.
+                let after_route = fixture
+                    .supervisor
+                    .plan_registration_in_runtime(
+                        network_object,
+                        network,
+                        RestartPolicy::ONCE_IMMEDIATE,
+                        &fixture.runtime,
+                    )
+                    .unwrap();
+                assert_eq!(after_route, fixture.pending_service);
+                assert_eq!(
+                    fixture
+                        .supervisor
+                        .commit_registration_with_runtime(after_route, &fixture.runtime),
+                    Err(ServiceError::Runtime(
+                        TaskRuntimeError::ConstructionPending,
+                    )),
+                );
                 assert_eq!(fixture.runtime.construction_pending(network), Ok(true));
                 assert_eq!(fixture.runtime.current(), Some(fixture.launcher));
                 assert!(fixture.original.charges_are_live());
