@@ -87,31 +87,39 @@ impl RouteChangeMonitor {
             NotifyIpInterfaceChange,
             NotifyUnicastIpAddressChange,
         ];
-        for (register, owned) in registrations.into_iter().zip(&mut monitor.subscriptions) {
-            let mut handle = ptr::null_mut();
-            // SAFETY: the context is a live event, the callback ABI exactly
-            // matches the selected API, and handle is live output storage.
-            let result = unsafe {
-                register(
-                    AF_UNSPEC,
-                    invalidate,
-                    event,
-                    initial_notification,
-                    &mut handle,
-                )
+        monitor
+            .install(|index| {
+                let mut handle = ptr::null_mut();
+                // SAFETY: the context is a live event, the callback ABI
+                // matches the API, and handle is live output storage.
+                let result = unsafe {
+                    registrations[index](
+                        AF_UNSPEC,
+                        invalidate,
+                        event,
+                        initial_notification,
+                        &mut handle,
+                    )
+                };
+                (result == 0).then_some(handle)
+            })
+            .then_some(monitor)
+    }
+
+    fn install(&mut self, mut register: impl FnMut(usize) -> Option<*mut c_void>) -> bool {
+        for (index, owned) in self.subscriptions.iter_mut().enumerate() {
+            let Some(handle) = register(index) else {
+                return false;
             };
-            if result != 0 {
-                return None;
-            }
             if handle.is_null() {
                 // A successful call must supply a cancellation handle. Keep
                 // the event live if cancellation cannot be established.
-                monitor.release_event = false;
-                return None;
+                self.release_event = false;
+                return false;
             }
             *owned = handle;
         }
-        Some(monitor)
+        true
     }
 
     /// Retain the observation only while no event or wait error is visible.
@@ -127,39 +135,115 @@ impl RouteChangeMonitor {
         !self.invalidated.load(Ordering::Acquire)
     }
 
-    fn cancel(&mut self) {
+    fn shutdown(&mut self) {
+        self.shutdown_with(
+            |handle| {
+                // SAFETY: a successful registration donated this handle.
+                // Shutdown occurs from the owner, outside callbacks.
+                unsafe { CancelMibChangeNotify2(handle) == 0 }
+            },
+            |event| {
+                // SAFETY: the private event is no longer used by any callback.
+                let _ = unsafe { CloseHandle(event) };
+            },
+        );
+    }
+
+    fn shutdown_with(
+        &mut self,
+        mut cancel: impl FnMut(*mut c_void) -> bool,
+        close: impl FnOnce(*mut c_void),
+    ) {
+        self.invalidated.store(true, Ordering::Release);
         for subscription in &mut self.subscriptions {
-            if !subscription.is_null() {
-                let handle = core::mem::replace(subscription, ptr::null_mut());
-                // SAFETY: each successful registration donated one handle.
-                // Cancellation occurs from the owner, outside callbacks.
-                if unsafe { CancelMibChangeNotify2(handle) } != 0 {
-                    self.release_event = false;
-                }
+            let handle = core::mem::replace(subscription, ptr::null_mut());
+            if !handle.is_null() && !cancel(handle) {
+                self.release_event = false;
             }
+        }
+        let event = core::mem::replace(&mut self.event, ptr::null_mut());
+        if self.release_event && !event.is_null() {
+            close(event);
         }
     }
 }
 
 impl Drop for RouteChangeMonitor {
     fn drop(&mut self) {
-        self.cancel();
-        if self.release_event {
-            // SAFETY: the private event is no longer used by any callback.
-            let _ = unsafe { CloseHandle(self.event) };
-        }
+        self.shutdown();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
+    use core::mem::ManuallyDrop;
+
+    fn mock_monitor() -> ManuallyDrop<RouteChangeMonitor> {
+        ManuallyDrop::new(RouteChangeMonitor {
+            event: ptr::without_provenance_mut(4),
+            subscriptions: [ptr::null_mut(); 3],
+            release_event: true,
+            invalidated: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn partial_registration_releases_only_acquired_handles_before_event() {
+        let mut monitor = mock_monitor();
+        assert!(
+            !monitor
+                .install(|index| { (index < 2).then(|| ptr::without_provenance_mut(index + 1)) })
+        );
+        let step = Cell::new(0);
+        monitor.shutdown_with(
+            |handle| {
+                step.set(step.get() + 1);
+                assert_eq!(handle.addr(), step.get());
+                true
+            },
+            |event| {
+                assert_eq!(step.get(), 2);
+                assert_eq!(event.addr(), 4);
+                step.set(3);
+            },
+        );
+        assert_eq!(step.get(), 3);
+        assert!(!monitor.is_current());
+        monitor.shutdown_with(
+            |_| panic!("duplicate cancellation"),
+            |_| panic!("duplicate close"),
+        );
+    }
+
+    #[test]
+    fn failed_mock_cancellation_keeps_event_and_attempts_remaining_handles() {
+        let mut monitor = mock_monitor();
+        assert!(monitor.install(|index| Some(ptr::without_provenance_mut(index + 1))));
+        let mut attempts = 0;
+        monitor.shutdown_with(
+            |handle| {
+                attempts += 1;
+                assert_eq!(handle.addr(), attempts);
+                attempts != 2
+            },
+            |_| panic!("event must outlive the unresolved callback"),
+        );
+        assert_eq!(attempts, 3);
+        assert!(!monitor.release_event);
+        assert!(!monitor.is_current());
+        monitor.shutdown_with(
+            |_| panic!("duplicate cancellation"),
+            |_| panic!("duplicate close"),
+        );
+    }
 
     #[test]
     fn local_routing_registration_can_cancel_all_native_handles() {
         let mut monitor = RouteChangeMonitor::subscribe().expect("local notifications");
         assert!(monitor.subscriptions.iter().all(|handle| !handle.is_null()));
-        monitor.cancel();
+        monitor.shutdown();
         assert!(monitor.release_event);
         assert!(monitor.subscriptions.iter().all(|handle| handle.is_null()));
     }
@@ -171,7 +255,7 @@ mod tests {
         // delivered without changing a route or using a network interface.
         assert_eq!(unsafe { WaitForSingleObject(monitor.event, 2_000) }, 0);
         assert!(!monitor.is_current());
-        monitor.cancel();
+        monitor.shutdown();
         assert!(monitor.release_event);
         assert!(!monitor.is_current());
     }
