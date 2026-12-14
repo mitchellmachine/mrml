@@ -369,7 +369,7 @@ fn signed_synthetic_release_binds_sender_grant_and_receiving_launch_until_commit
     let other = new_task(&mut tasks, 0x50_0000);
     let header = b"\xde\x10\x05\x2c\0\0\x03\0synthetic-pair-v1";
     let mut retired: Option<Delivery> = None;
-    for (index, loss) in ["grant", "sender", "receiver", "corrupt", "success"]
+    for (index, loss) in ["grant", "sender", "receiver", "corrupt", "oversized", "success"]
         .into_iter()
         .enumerate()
     {
@@ -412,7 +412,11 @@ fn signed_synthetic_release_binds_sender_grant_and_receiving_launch_until_commit
                 assert_eq!(ack, Some(false));
             }
         }
-        if loss != "corrupt" {
+        if loss == "oversized" {
+            assert!(!session.submit(&total, &mut tasks, sender, session.signal, &[0; 65]));
+            assert!(!session.submit(&total, &mut tasks, sender, session.signal, b"DONE"));
+            assert_eq!(session.receive(&total, &mut tasks), None);
+        } else if loss != "corrupt" {
             assert!(session.submit(&total, &mut tasks, sender, session.signal, b"DONE"));
             match loss {
                 "grant" => {
