@@ -452,6 +452,16 @@ for binary content, object-store overrides and larger binary outputs
 are refused before stdout. Other object types keep their existing
 display behavior.
 
+In the same primary checkout, use
+`mrml-git cat-file -s --exact-blob FULL_BLOB_ID` to print the verified
+blob's decoded length as one decimal line without printing the bytes.
+The opt-in form reads and verifies the local blob before reporting a
+length. It accepts full SHA-1 or SHA-256 blob IDs up to 16 MiB and
+refuses refs, abbreviated IDs, other object types, and linked checkouts.
+The existing `mrml-git cat-file -s OBJECT` keeps its ordinary behavior,
+including `-s HEAD`. For an accepted blob, the opt-in form's output
+matches stock `git cat-file -s FULL_BLOB_ID`.
+
 ## Listing a single tree as NUL-delimited records
 
 From an ordinary primary checkout root, use

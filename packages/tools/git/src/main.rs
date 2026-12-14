@@ -4054,6 +4054,20 @@ fn dispatch(cli: &Cli) -> Result<()> {
             println!("{}", kind.name());
             Ok(())
         }
+        "cat-file" if tail.first().is_some_and(|flag| flag == "-s")
+            && tail.iter().skip(1).any(|arg| arg == "--exact-blob" || arg.starts_with("--exact-blob=")) =>
+        {
+            let id = match tail {
+                [_, option, id] if option == "--exact-blob" => id,
+                _ => return Err(anyhow!("expected cat-file -s --exact-blob FULL_BLOB_ID")),
+            };
+            check_exact_graph_query_environment()?;
+            let size = Repository::verified_primary_blob_size_at(repository.unwrap_or("."), id)
+                .map_err(|error| anyhow!("{}", error))?;
+            mrml_runtime::write_stdout(format_args!("{size}\n"))
+                .map_err(|error| anyhow!("{}", error))?;
+            Ok(())
+        }
         "cat-file" if tail.len() == 2 => {
             let repo = native_repository(repository)?;
             let id = repo

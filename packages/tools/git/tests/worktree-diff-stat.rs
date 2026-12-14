@@ -2252,6 +2252,105 @@ fn worktree_location_fixture(
 
 
 
+fn staged_blob_size_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    use std::io::Write;
+
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    let linked = scope.join("linked");
+    let bare = scope.join("bare");
+    for cwd in [&primary, &bare] {
+        fs::create_dir_all(cwd).unwrap();
+    }
+    let git = |cwd: &Path, args: &[&str]| {
+        checked(command(stock, cwd, &scope, args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    let git_id = |args: &[&str]| {
+        String::from_utf8(git(&primary, args)).unwrap().trim_end().to_owned()
+    };
+    let object_format = format!("--object-format={format}");
+    git(&primary, &["init", "-q", "-b", "main", &object_format]);
+    git(&bare, &["init", "-q", "--bare", &object_format]);
+    git(&primary, &["commit", "--allow-empty", "-qm", "Fixture"]);
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+
+    let files = [
+        ("data.bin", &b"\0\xff\x80A\r\n\0Z"[..]),
+        ("café.txt", "café without a newline".as_bytes()),
+        ("empty", &b""[..]),
+    ];
+    for (path, bytes) in files {
+        fs::write(primary.join(path), bytes).unwrap();
+    }
+    git(&primary, &["add", "--", "data.bin", "café.txt", "empty"]);
+    let blob_ids = files.map(|(path, _)| git_id(&["rev-parse", &format!(":{path}")]));
+    for (path, _) in files {
+        fs::write(primary.join(path), b"the working copy has a different length\n").unwrap();
+    }
+
+    git(&primary, &["tag", "-a", "binary-tag", "-m", "tag", &blob_ids[0]]);
+    let tag = git_id(&["rev-parse", "binary-tag"]);
+    let commit = git_id(&["rev-parse", "HEAD"]);
+    let tree = git_id(&["rev-parse", "HEAD^{tree}"]);
+    let oversize = primary.join("oversize.bin");
+    let mut file = fs::File::create(oversize).unwrap();
+    file.write_all(b"\xff").unwrap();
+    file.set_len((16 << 20) + 1).unwrap();
+    drop(file);
+    let too_large = git_id(&["hash-object", "-w", "--", "oversize.bin"]);
+
+    let before = ref_inventory_snapshot(&scope);
+    let compare = |cwd: &Path, args: &[&str], expected: Option<&[u8]>| {
+        let stock_args: Vec<_> = args.iter().copied().filter(|arg| *arg != "--exact-blob").collect();
+        let oracle = run(stock, cwd, &scope, &stock_args);
+        let actual = run(native, cwd, &scope, args);
+        assert_eq!(oracle.status.code(), Some(0), "{format}: {args:?}: {oracle:?}");
+        assert_eq!(actual.status.code(), oracle.status.code(), "{format}: {args:?}: {actual:?}");
+        if let Some(expected) = expected {
+            assert_eq!(oracle.stdout, expected, "{format}: {args:?}");
+        }
+        assert_eq!(actual.stdout, oracle.stdout, "{format}: {args:?}");
+        assert!(actual.stderr.is_empty() && oracle.stderr.is_empty(), "{actual:?} {oracle:?}");
+    };
+    for ((_, bytes), id) in files.iter().zip(&blob_ids) {
+        compare(&primary, &["cat-file", "-s", "--exact-blob", id], Some(format!("{}\n", bytes.len()).as_bytes()));
+    }
+    compare(&scope, &["-C", "primary", "cat-file", "-s", "--exact-blob", &blob_ids[2]], Some(b"0\n"));
+    compare(&primary, &["cat-file", "-s", "HEAD"], None);
+
+    let refuses = |cwd: &Path, args: &[&str]| {
+        let actual = run(native, cwd, &scope, args);
+        assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {cwd:?}: {args:?}: {actual:?}");
+    };
+    let binary_id = &blob_ids[0];
+    let missing = "f".repeat(binary_id.len());
+    let wrong_width = "a".repeat(if format == "sha1" { 64 } else { 40 });
+    for operand in [
+        "HEAD", "binary-tag", &binary_id[..12], &missing, &wrong_width,
+        &commit, &tree, &tag, &too_large,
+    ] {
+        refuses(&primary, &["cat-file", "-s", "--exact-blob", operand]);
+    }
+    for cwd in [&linked, &bare, &primary.join(".git")] {
+        refuses(cwd, &["cat-file", "-s", "--exact-blob", binary_id]);
+    }
+    refuses(&primary, &["cat-file", "-s", "--exact-blob", binary_id, "--filters"]);
+    refuses(&primary, &["cat-file", "-s", "--exact-blob"]);
+    refuses(&primary, &["cat-file", "-s", "--exact-blob", "--exact-blob", binary_id]);
+    refuses(&primary, &["cat-file", "-s", binary_id, "--exact-blob"]);
+    refuses(&primary, &["cat-file", "-s", &format!("--exact-blob={binary_id}")]);
+    let overridden = command(native, &primary, &scope, &["cat-file", "-s", "--exact-blob", binary_id])
+        .env("GIT_OBJECT_DIRECTORY", primary.join(".git/objects")).output().unwrap();
+    assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 5 staged blob size stock comparisons; 18 empty-output refusals; metadata unchanged");
+}
+
 fn staged_blob_bytes_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     use std::io::Write;
 
@@ -3020,6 +3119,16 @@ fn exact_object_fixture(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--staged-blob-size" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            staged_blob_size_fixture(stock, native, root, format);
+        }
+        return;
+    }
+
     if let [stock, native, root, mode] = args.as_slice() && mode == "--staged-blob-bytes" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());

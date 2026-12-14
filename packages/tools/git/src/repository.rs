@@ -1130,6 +1130,22 @@ impl Repository {
         Ok(id)
     }
 
+    /// Report the decoded size of an exact blob in an admitted primary checkout.
+    pub fn verified_primary_blob_size_at(start: &str, revision: &str) -> Result<usize, RepositoryError> {
+        let (repo, id) = Self::exact_peel_repository(start, revision)?;
+        if repo.linked_admin.is_some() || id.is_zero() {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let object = repo.read_object(id)?;
+        if object.kind != ObjectKind::Blob {
+            return Err(RepositoryError::InvalidReference);
+        }
+        if object.contents.len() > crate::diff::MAX_DIFF_OUTPUT {
+            return Err(RepositoryError::FileTooLarge);
+        }
+        Ok(object.contents.len())
+    }
+
     /// Verify one full local object ID without following an annotated tag.
     pub fn verified_exact_object_at(start: &str, revision: &str) -> Result<ObjectId, RepositoryError> {
         let (repo, id) = Self::exact_peel_repository(start, revision)?;
