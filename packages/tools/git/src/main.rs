@@ -642,7 +642,7 @@ fn help() {
         "[-C PATH] ls-tree {--long|-l} [-z] <full-tree-id>",
         "[-C PATH] cat-file -e <full-object-id>",
         #[cfg(any(windows, target_os = "linux"))]
-        "[-C PATH] cat-file --batch-check  (full loose object IDs on stdin)",
+        "[-C PATH] cat-file --batch-check  (full local object IDs on stdin)",
         "[-C PATH] cat-file blob <full-blob-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
@@ -884,7 +884,7 @@ fn show_ref_exclude_existing(repository: Option<&str>, prefix: &str) -> Result<(
 #[cfg(any(windows, target_os = "linux"))]
 fn cat_file_batch_check(repository: Option<&str>) -> Result<()> {
     const MAX_ID_BYTES: usize = 64;
-    const MAX_RECORDS: usize = Repository::EXACT_LOOSE_BATCH_LIMIT;
+    const MAX_RECORDS: usize = Repository::EXACT_OBJECT_BATCH_LIMIT;
     const MAX_OUTPUT: usize = MAX_RECORDS * 96;
 
     check_exact_graph_query_environment()?;
@@ -901,7 +901,7 @@ fn cat_file_batch_check(repository: Option<&str>) -> Result<()> {
         lines.push(line);
     }
 
-    let rows = Repository::exact_loose_object_metadata_at(repository.unwrap_or("."), &lines)
+    let rows = Repository::exact_object_metadata_at(repository.unwrap_or("."), &lines)
         .map_err(|error| anyhow!("{}", error))?;
     let mut output = Text::new();
     for (line, (id, metadata)) in lines.into_iter().zip(rows) {

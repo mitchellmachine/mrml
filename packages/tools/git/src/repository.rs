@@ -1158,17 +1158,17 @@ impl Repository {
         Ok(id)
     }
 
-    /// Maximum number of requested rows in an exact loose-object metadata batch.
-    pub const EXACT_LOOSE_BATCH_LIMIT: usize = 64;
+    /// Maximum number of requested rows in an exact object metadata batch.
+    pub const EXACT_OBJECT_BATCH_LIMIT: usize = 64;
 
-    /// Verify loose objects by full ID in request order. Only inventory absence
-    /// yields None. An inventoried object that fails to open or verify is an error.
+    /// Verify objects by full ID in request order. Only absence from the complete
+    /// loose inventory and all verified pack/index pairs yields None.
     #[cfg(any(windows, target_os = "linux"))]
-    pub fn exact_loose_object_metadata_at(
+    pub fn exact_object_metadata_at(
         start: &str,
         revisions: &[&str],
     ) -> Result<Vector<(ObjectId, Option<(ObjectKind, usize)>)>, RepositoryError> {
-        if revisions.len() > Self::EXACT_LOOSE_BATCH_LIMIT {
+        if revisions.len() > Self::EXACT_OBJECT_BATCH_LIMIT {
             return Err(RepositoryError::TooManyFiles);
         }
         let (repo, _) = Self::inspect_worktree_at(start, true)?;
@@ -1182,7 +1182,7 @@ impl Repository {
                 .ok_or(RepositoryError::InvalidReference))
             .collect::<Result<Vector<_>, _>>()?;
         let read_complete = |path: &str| mrml_runtime::read_directory_complete(path, 4096);
-        let names = repo.storage_names_with_reader(false, false, read_complete)?;
+        let names = repo.storage_names_with_reader(true, true, read_complete)?;
         let root = join_path(&repo.git_dir, "objects");
         let mut remaining = 64 * 1024 * 1024;
         let mut rows = Vector::new();
@@ -1195,7 +1195,18 @@ impl Repository {
             };
             rows.push((id, metadata));
         }
-        if repo.storage_names_with_reader(false, false, read_complete)? != names {
+        // A missing answer requires checking every admitted pack, even if all
+        // requested IDs were found before the final pack.
+        for &checksum in &names.1 {
+            let (objects, _) = repo.verified_named_pack_contents(checksum, &mut remaining)?;
+            for (id, metadata) in &mut rows {
+                if metadata.is_none() {
+                    *metadata = objects.iter().find(|object| object.id == *id)
+                        .map(|object| (object.kind, object.contents.len()));
+                }
+            }
+        }
+        if repo.storage_names_with_reader(true, true, read_complete)? != names {
             return Err(RepositoryError::CheckpointChanged);
         }
         Ok(rows)
@@ -2404,19 +2415,27 @@ impl Repository {
         checksum: ObjectId,
         remaining: &mut usize,
     ) -> Result<Vector<mrml_git_core::PackIndexEntry>, RepositoryError> {
+        self.verified_named_pack_contents(checksum, remaining).map(|(_, entries)| entries)
+    }
+
+    fn verified_named_pack_contents(
+        &self,
+        checksum: ObjectId,
+        remaining: &mut usize,
+    ) -> Result<(Vector<PackObject>, Vector<mrml_git_core::PackIndexEntry>), RepositoryError> {
         let stem = mrml_runtime::mrml_format!("objects/pack/pack-{}", checksum.to_hex());
         let open = |suffix: &str| -> Result<Vector<u8>, RepositoryError> {
             let path = join_path(&self.git_dir, &mrml_runtime::mrml_format!("{stem}.{suffix}"));
             Ok(read_open_file_bounded(File::open_regular(&path)?, 64 * 1024 * 1024)?)
         };
         let pack = open("pack")?;
-        let (_, entries) =
+        let (objects, entries) =
             mrml_git_core::parse_pack_with_index_bounded(&pack, self.object_format, remaining)?;
         if !pack.ends_with(checksum.as_bytes()) { return Err(RepositoryError::InvalidReference); }
         let expected = crate::build_pack_index_v2(self.object_format, &entries, checksum)
             .map_err(|_| RepositoryError::InvalidReference)?;
         if open("idx")? != expected { return Err(RepositoryError::InvalidReference); }
-        Ok(entries)
+        Ok((objects, entries))
     }
 
     /// Default revision order selects the newest pending committer time, retaining
