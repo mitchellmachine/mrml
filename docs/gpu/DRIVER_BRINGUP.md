@@ -164,4 +164,12 @@ The compositor can compare a stable capture from an admitted route with a second
 
 The hosted fixture uses Rust arrays for both snapshots. A match gives the caller no output capability or evidence of a hardware present. GOP remains the display owner. The installed Launcher must still bind the admitted driver activation to exclusive device custody and independently observed first-frame completion before a physical handoff.
 
+### Interpreting an output generation change
+
+A prepared readback retains the selected `DisplayOutputIdentity` (output object and generation), the source and destination `FramebufferLayout`, and the immutable bytes returned by the caller-supplied capture callback for the admitted endpoint. Its one-use `matches` operation checks the caller’s current output identity and full destination layout before comparing visible pixels. The output owner supplies the current selection on each call. Readback neither advances the generation nor polls the owner for changes.
+
+A hosted control supplies three successive selections for one output object. The first two select the same mode and the third changes its geometry at the same allocation length. All three complete captures contain identical bytes. A prior comparison reports `StaleOutput` against the successor selection. While the fixture reports no current capture, preparation and publication return `CaptureUnavailable`, even with a full previous image still in private memory. A capture supplied for the current selection can be published to a private buffer and compared there.
+
+Output generation describes a selection. Surface attachment metadata separately identifies the surface, output, buffer and commit serial. The capture callback returns only an optional byte slice, so readback cannot establish which commit or activation produced byte-identical content. The installed boot-panel path currently supplies generation 1. Live attribution still requires the output owner to report the current selection and the producer to bind a completed frame to it. GOP keeps display ownership throughout this hosted work.
+
 Patent review: NOT_TRIGGERED. The host utility combines the existing SHA-256 implementation, the OS archive reader and ordinary filesystem publication. [Review log](../patents/REVIEW_LOG.md)
