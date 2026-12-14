@@ -54,6 +54,25 @@ pub enum ServiceState {
     Faulted,
 }
 
+/// A single supervisor observation. A cleared cleanup ticket does not by
+/// itself prove that any separate backing or device owner has retired its
+/// resources.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceStatusSnapshot {
+    state: ServiceState,
+    cleanup_pending: bool,
+}
+
+impl ServiceStatusSnapshot {
+    pub const fn state(self) -> ServiceState {
+        self.state
+    }
+
+    pub const fn cleanup_pending(self) -> bool {
+        self.cleanup_pending
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServiceError {
     Full,
@@ -1293,6 +1312,17 @@ impl<const SERVICES: usize> ServiceSupervisor<SERVICES> {
         management: &CapabilitySpace<MANAGEMENT_CAPS>,
         authority: Capability,
     ) -> Result<ServiceState, ServiceError> {
+        Ok(self.status_authorized(service, management, authority)?.state())
+    }
+
+    /// Observes state and pending supervisor cleanup in one exact-READ query.
+    /// This reports the supervisor's own ticket, not resource reuse authority.
+    pub fn status_authorized<const MANAGEMENT_CAPS: usize>(
+        &self,
+        service: ServiceId,
+        management: &CapabilitySpace<MANAGEMENT_CAPS>,
+        authority: Capability,
+    ) -> Result<ServiceStatusSnapshot, ServiceError> {
         let entry = self.slot(service)?;
         let object = management
             .authorize_exact(authority, crate::Rights::READ)
@@ -1302,7 +1332,10 @@ impl<const SERVICES: usize> ServiceSupervisor<SERVICES> {
                 CapabilityError::PermissionDenied,
             ));
         }
-        Ok(entry.state)
+        Ok(ServiceStatusSnapshot {
+            state: entry.state,
+            cleanup_pending: entry.cleanup.is_some(),
+        })
     }
 
     pub fn task(&self, service: ServiceId) -> Result<Option<TaskId>, ServiceError> {
@@ -4367,8 +4400,16 @@ mod tests {
         runtime.start();
         let mut supervisor = ServiceSupervisor::<1>::new();
         let service = supervisor.register_in_runtime(object, task, &runtime).unwrap();
-        let mut management = CapabilitySpace::<1>::new();
+        let mut management = CapabilitySpace::<2>::new();
         let control = management.insert(object, Rights::CONTROL).unwrap();
+        let read = management.insert(object, Rights::READ).unwrap();
+        assert_eq!(
+            supervisor.status_authorized(service, &management, read),
+            Ok(ServiceStatusSnapshot {
+                state: ServiceState::Running,
+                cleanup_pending: false,
+            })
+        );
         let mut eraser = TestEraser {
             fail: true,
             erased: None,
@@ -4398,6 +4439,13 @@ mod tests {
         };
         assert_eq!(failed_service, service);
         assert_eq!(supervisor.state(service), Ok(ServiceState::Faulted));
+        assert_eq!(
+            supervisor.status_authorized(service, &management, read),
+            Ok(ServiceStatusSnapshot {
+                state: ServiceState::Faulted,
+                cleanup_pending: true,
+            })
+        );
         let cleanup = supervisor.pending_cleanup(service).unwrap().unwrap();
         assert_eq!(
             supervisor.restart(
@@ -4413,17 +4461,33 @@ mod tests {
 
         eraser.fail = false;
         supervisor.complete_cleanup(cleanup, &mut eraser).unwrap();
-        assert!(
-            supervisor
-                .restart(
-                    service,
-                    &management,
-                    control,
-                    &mut runtime,
-                    Priority::NORMAL,
-                    cleanup.context(),
-                )
-                .is_ok()
+        assert_eq!(
+            supervisor.status_authorized(service, &management, read),
+            Ok(ServiceStatusSnapshot {
+                state: ServiceState::Faulted,
+                cleanup_pending: false,
+            })
+        );
+        let replacement = supervisor
+            .restart(
+                service,
+                &management,
+                control,
+                &mut runtime,
+                Priority::NORMAL,
+                cleanup.context(),
+            )
+            .unwrap();
+        assert_eq!(
+            supervisor.status_authorized(service, &management, read),
+            Err(ServiceError::InvalidService)
+        );
+        assert_eq!(
+            supervisor.status_authorized(replacement, &management, read),
+            Ok(ServiceStatusSnapshot {
+                state: ServiceState::Running,
+                cleanup_pending: false,
+            })
         );
     }
 
@@ -4521,6 +4585,21 @@ mod tests {
             Ok(ServiceState::Running)
         );
         assert_eq!(
+            supervisor.status_authorized(service, &management, read),
+            Ok(ServiceStatusSnapshot {
+                state: ServiceState::Running,
+                cleanup_pending: false,
+            })
+        );
+        for authority in [wrong, control_only, overbroad] {
+            assert_eq!(
+                supervisor.status_authorized(service, &management, authority),
+                Err(ServiceError::Unauthorized(
+                    CapabilityError::PermissionDenied
+                ))
+            );
+        }
+        assert_eq!(
             supervisor.state_authorized(service, &management, wrong),
             Err(ServiceError::Unauthorized(
                 CapabilityError::PermissionDenied
@@ -4539,6 +4618,10 @@ mod tests {
             ))
         );
         management.revoke(read).unwrap();
+        assert_eq!(
+            supervisor.status_authorized(service, &management, read),
+            Err(ServiceError::Unauthorized(CapabilityError::Invalid))
+        );
         assert_eq!(
             supervisor.state_authorized(service, &management, read),
             Err(ServiceError::Unauthorized(CapabilityError::Invalid))
