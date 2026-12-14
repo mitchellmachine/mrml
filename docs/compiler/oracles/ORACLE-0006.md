@@ -57,9 +57,10 @@ from the checkout using that frontend.
 
 Both archives include the AMD64 UEFI, freestanding x86-64, and NVPTX
 sysroots. Windows uses the bundled LLVM-MinGW. Linux uses the host's native
-linking tools. Compiling EFI and PTX fixtures establishes linker and code
-generation coverage. Firmware boot, runtime CET enforcement, UEFI KCFI,
-and GPU execution require separate validation.
+linking tools. Building the EFI image exercises code generation and linking for
+UEFI. The SM100 and SM120 checks emit PTX assembly and exercise NVPTX code
+generation. Firmware boot, runtime CET enforcement, UEFI KCFI, and GPU
+execution require separate validation.
 
 ## Hosted CI qualification
 
