@@ -256,6 +256,40 @@ mod tests {
     }
 
     #[test]
+    fn replacement_estimate_counts_only_still_declared_holds() {
+        let abandoned = request();
+        let replacement_binding = PublicationBinding {
+            generation: 9,
+            statement_sha256: [43; 32],
+            ..abandoned.binding()
+        };
+        let extra = abandoned.additional_space();
+        let with_hold = AdditionalSpace {
+            recovery: extra.recovery.checked_add(Space { bytes: 24, inodes: 2 }).unwrap(),
+            ..extra
+        };
+        let pending = OwnerRequest::new(replacement_binding, abandoned.logical, with_hold).unwrap();
+        let mut pending_record = record(pending);
+        assert_eq!(compare_record(pending, &pending_record, 12, 20), Err(Refusal::Bytes));
+        pending_record.capacity.bytes = 282;
+        assert_eq!(compare_record(pending, &pending_record, 12, 20), Err(Refusal::Inodes));
+        pending_record.capacity.inodes = 12;
+        assert_eq!(
+            compare_record(pending, &pending_record, 12, 20),
+            Ok(Space { bytes: 282, inodes: 12 }),
+        );
+
+        // The new declaration drops only the abandoned candidate's hold.
+        let replacement = OwnerRequest::new(replacement_binding, abandoned.logical, extra).unwrap();
+        assert_eq!(replacement.additional_space().retained, with_hold.retained);
+        assert_eq!(compare_record(replacement, &pending_record, 12, 20), Err(Refusal::RequestChanged));
+        assert_eq!(
+            compare_record(replacement, &record(replacement), 12, 20),
+            Ok(Space { bytes: 258, inodes: 10 }),
+        );
+    }
+
+    #[test]
     fn stale_record_cannot_follow_changed_publication_or_lease_window() {
         let initial = request();
         let observed = record(initial);

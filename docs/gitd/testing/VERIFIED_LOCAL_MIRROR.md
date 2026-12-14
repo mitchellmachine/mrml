@@ -194,6 +194,12 @@ are separate already-accounted bytes and inode allowances. Include files
 that coexist through staging, pointer replacement and recovery. The owner
 must verify those allowances against the actual backing and retention state.
 
+An abandoned candidate's hold stays in the declared recovery allowance while
+it remains outstanding. When the declaration removes that hold, the next
+estimate still counts retained generations and other recovery allowances.
+A new comparison reflects the changed declaration and provides no evidence
+about actual backing or whether capacity can be released.
+
 An `owner::ResourceRecord` is plain comparison input. `compare_record` checks
 the exact request, claimed owner, validity window, allocation unit, and both
 capacities. It returns the computed requirement. A match proves consistency
