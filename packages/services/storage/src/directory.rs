@@ -1354,6 +1354,29 @@ impl<const N: usize> DirectoryState<N> {
             .ok_or(DirectoryError::NotFound)
     }
 
+    /// Read a typed page from this directory with an existing ENUMERATE grant.
+    ///
+    /// Each call checks the grant before inspecting the cursor or directory entries.
+    /// A continuation applies to the same live directory and generation. Restart
+    /// with no cursor after a generation change. The cursor grants no rights.
+    ///
+    /// Rows are ordered by native UTF-8 bytes. Only the written prefix changes.
+    /// A zero-length buffer for a nonempty directory returns Capacity. Temporary
+    /// ordering scratch holds up to N entry references.
+    pub fn enumerate_page_typed<const A: usize>(
+        &self,
+        authority: &StorageAuthorityTable<A>,
+        directory: StorageHandle,
+        principal: StoragePrincipal,
+        cursor: Option<GigaFsPageCursor>,
+        output: &mut [(StorageName, StorageObjectId, StorageObjectKind)],
+    ) -> Result<(usize, Option<GigaFsPageCursor>), GigaFsModelError> {
+        self.authorize(authority, directory, principal, StorageRights::ENUMERATE)?;
+        self.enumerate_live_page_as(cursor, output, |entry| {
+            (entry.name(), entry.object(), entry.kind())
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create<const A: usize>(
         &mut self,
@@ -2580,6 +2603,66 @@ mod tests {
             proof.construct_create_successors::<3, 3, _>(created, &mut stale),
             Err(DirectorySuccessorError::InvalidProof)
         ));
+    }
+
+    #[test]
+    fn authorized_typed_pages_check_grant_before_reading() {
+        let mut authority = StorageAuthorityTable::<2>::new();
+        let enumerate = authority
+            .insert(
+                object(1),
+                StorageObjectKind::Directory,
+                StorageRights::ENUMERATE,
+                principal(),
+            )
+            .unwrap();
+        let lookup = authority
+            .insert(
+                object(1),
+                StorageObjectKind::Directory,
+                StorageRights::LOOKUP,
+                principal(),
+            )
+            .unwrap();
+        let entries = [
+            DirectoryEntry::new(name("é"), object(2), StorageObjectKind::Directory, 1).unwrap(),
+            DirectoryEntry::new(name("z"), object(3), StorageObjectKind::File, 1).unwrap(),
+        ];
+        let directory = DirectoryState::<2>::new(object(1), 1, &entries).unwrap();
+        let sentinel = (name("unused"), object(4), StorageObjectKind::File);
+        let mut rows = [sentinel; 2];
+        let (written, next) = directory
+            .enumerate_page_typed(&authority, enumerate, principal(), None, &mut rows[..1])
+            .unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(rows, [(name("z"), object(3), StorageObjectKind::File), sentinel]);
+        let cursor = Some(next.unwrap());
+
+        rows.fill(sentinel);
+        let denied = Err(GigaFsModelError::Directory(DirectoryError::Authority(
+            StorageAuthorityError::Denied,
+        )));
+        assert_eq!(
+            directory.enumerate_page_typed(&authority, lookup, principal(), cursor, &mut rows),
+            denied
+        );
+        assert_eq!(
+            directory.enumerate_page_typed(&authority, lookup, principal(), cursor, &mut rows[..0]),
+            denied
+        );
+        assert_eq!(
+            directory.enumerate_page_typed(
+                &authority, enumerate, principal(), cursor, &mut rows[..0],
+            ),
+            Err(GigaFsModelError::Directory(DirectoryError::Capacity))
+        );
+        assert_eq!(rows, [sentinel; 2]);
+        assert_eq!((directory.len(), directory.generation()), (2, 1));
+        assert_eq!(
+            directory.enumerate_page_typed(&authority, enumerate, principal(), cursor, &mut rows),
+            Ok((1, None))
+        );
+        assert_eq!(rows, [(name("é"), object(2), StorageObjectKind::Directory), sentinel]);
     }
 
     #[test]
