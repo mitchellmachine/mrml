@@ -1983,6 +1983,7 @@ mod bridge {
     enum HostedKernelStartup {
         Restart,
         ReplyInboxFull,
+        LauncherReleaseInboxFull,
         PacketRetiresFirst,
     }
 
@@ -1999,6 +2000,11 @@ mod bridge {
     #[test]
     fn hosted_kernel_inbox_keeps_adapter_after_packet_retires_before_drain() {
         exercise_hosted_kernel_startup(HostedKernelStartup::PacketRetiresFirst);
+    }
+
+    #[test]
+    fn hosted_release_waits_for_launcher_inbox_capacity() {
+        exercise_hosted_kernel_startup(HostedKernelStartup::LauncherReleaseInboxFull);
     }
 
     fn exercise_hosted_kernel_startup(scenario: HostedKernelStartup) {
@@ -2033,6 +2039,7 @@ mod bridge {
             release_route: FixedPeerBinding,
             expected: ReleaseCompletion,
             pending_release: Option<FixedPeerDelivery>,
+            release_publication: &'a Cell<Option<Result<FixedPeerDelivery, FixedPeerError>>>,
         }
 
         impl BootstrapIo for Bootstrap<'_> {
@@ -2130,11 +2137,10 @@ mod bridge {
                 let launcher = TaskId::from_token(routes.launcher.task_token());
                 let mut runtime = self.runtime.borrow_mut();
                 if runtime.current() == Some(network) && self.pending_release.is_none() {
-                    self.pending_release = Some(
-                        runtime
-                            .deliver_fixed_peer(&mut self.release_route, network, &bytes, 0)
-                            .ok()?,
-                    );
+                    let published =
+                        runtime.deliver_fixed_peer(&mut self.release_route, network, &bytes, 0);
+                    self.release_publication.set(Some(published));
+                    self.pending_release = Some(published.ok()?);
                     return None;
                 }
                 if runtime.current() != Some(launcher) {
@@ -2338,6 +2344,7 @@ mod bridge {
             let selected = Selected::new(provider, admission)
                 .with_binding(binding)
                 .unwrap();
+            let release_publication = Cell::new(None);
             let bootstrap = Bootstrap {
                 runtime: &runtime,
                 scope,
@@ -2354,6 +2361,7 @@ mod bridge {
                     reply_object: scope.reply_object,
                 },
                 pending_release: None,
+                release_publication: &release_publication,
             };
             let mut offer = Some(LaunchHandoff::from_installed(
                 scope,
@@ -2737,9 +2745,51 @@ mod bridge {
             }
             assert_eq!(owner_counters(), before);
 
+            let release_backpressure = generation == ID.get()
+                && matches!(scenario, HostedKernelStartup::LauncherReleaseInboxFull);
+            if release_backpressure {
+                let filler = [0xa5];
+                let mut endpoint = Endpoint::new(reply_object);
+                for _ in 0..TASK_INBOX_MESSAGES {
+                    runtime
+                        .borrow_mut()
+                        .deliver_ipc(network, launcher, &mut endpoint, reply, &filler, &[])
+                        .unwrap();
+                }
+                assert!(!owner.as_mut().unwrap().poll_release_completion());
+                assert_eq!(
+                    release_publication.get(),
+                    Some(Err(FixedPeerError::Runtime(TaskRuntimeError::InboxFull)))
+                );
+                assert_eq!(observe(activation, owner.as_ref()), awaiting);
+                let Err(service) = owner.take().unwrap().into_retired_io() else {
+                    panic!("a full Launcher inbox released the adapter");
+                };
+                owner = Some(service);
+
+                resume(launcher);
+                for _ in 0..TASK_INBOX_MESSAGES {
+                    let queued = runtime
+                        .borrow_mut()
+                        .receive_ipc_envelope_bounded(launcher, filler.len(), 0)
+                        .unwrap();
+                    assert_eq!((queued.sender(), queued.endpoint()), (network, reply_object));
+                    assert_eq!(queued.message().payload(), &filler);
+                }
+                assert!(matches!(
+                    runtime.borrow().peek_ipc_shape(launcher),
+                    Err(TaskRuntimeError::InboxEmpty)
+                ));
+                resume(network);
+            }
+
             let service = owner.as_mut().unwrap();
             assert!(!service.poll_release_completion());
             assert!(!service.poll_release_completion());
+            let publication = release_publication.get();
+            if release_backpressure {
+                assert!(matches!(publication, Some(Ok(_))));
+            }
             let Err(service) = owner.take().unwrap().into_retired_io() else {
                 panic!("an unconfirmed release returned its adapter");
             };
@@ -2750,6 +2800,13 @@ mod bridge {
             let service = owner.as_mut().unwrap();
             assert!(service.poll_release_completion());
             assert!(service.poll_release_completion());
+            if release_backpressure {
+                assert_eq!(release_publication.get(), publication);
+                assert!(matches!(
+                    runtime.borrow().peek_ipc_shape(launcher),
+                    Err(TaskRuntimeError::InboxEmpty)
+                ));
+            }
             assert_eq!(service.lifecycle(), PacketLifecycle::ReadyToReturn);
             let before = owner_counters();
             let ready = observe(activation, owner.as_ref());
