@@ -180,6 +180,59 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         })
     }
 
+    /// Writes the current directory bindings from ancestor (excluded) to target
+    /// (included). Equal live IDs produce an empty path. A live non-ancestor
+    /// returns NotFound. Errors and the unused output tail leave output intact.
+    pub fn ancestry_path(
+        &self,
+        ancestor: StorageObjectId,
+        target: StorageObjectId,
+        output: &mut [(StorageName, StorageObjectId)],
+    ) -> Result<usize, GigaFsModelError> {
+        self.directory(ancestor)?;
+        self.directory(target)?;
+        if ancestor == target {
+            return Ok(0);
+        }
+
+        let mut edges = [(self.root, self.root, None); D];
+        let mut count = 0;
+        for parent in self.directories.iter().flatten() {
+            for entry in parent.entries.iter().flatten() {
+                if entry.kind() == StorageObjectKind::Directory {
+                    *edges.get_mut(count).ok_or(DirectoryError::InvalidState)? =
+                        (entry.object(), parent.object(), Some(entry));
+                    count += 1;
+                }
+            }
+        }
+        let edges = &mut edges[..count];
+        edges.sort_unstable_by_key(|edge| edge.0);
+
+        let mut path = [None; D];
+        let mut current = target;
+        for (depth, step) in path.iter_mut().enumerate() {
+            if current == self.root {
+                return Err(DirectoryError::NotFound.into());
+            }
+            let index = edges
+                .binary_search_by_key(&current, |edge| edge.0)
+                .map_err(|_| DirectoryError::InvalidState)?;
+            let (_, parent, entry) = edges[index];
+            *step = Some(entry.ok_or(DirectoryError::InvalidState)?);
+            current = parent;
+            if current == ancestor {
+                let count = depth + 1;
+                let output = output.get_mut(..count).ok_or(DirectoryError::Capacity)?;
+                for (slot, entry) in output.iter_mut().zip(path[..count].iter().rev().flatten()) {
+                    *slot = (entry.name(), entry.object());
+                }
+                return Ok(count);
+            }
+        }
+        Err(DirectoryError::InvalidState.into())
+    }
+
     /// Counts direct children and unused entry slots under a live parent.
     /// Uses constant scratch and probes at most D directory slots and N entries.
     pub fn child_summary(
@@ -721,6 +774,45 @@ mod tests {
             model.child_summary(foreign.root()),
             Err(DirectoryError::WrongVolume.into())
         );
+    }
+
+    #[test]
+    fn ancestry_path_is_current_relative_bounded_and_read_only() {
+        let mut model = GigaFsNestedModel::<4, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let a = model.create(root, name("a"), StorageObjectKind::Directory).unwrap();
+        let b = model.create(a, name("\u{e9}"), StorageObjectKind::Directory).unwrap();
+        let c = model.create(b, name("c"), StorageObjectKind::Directory).unwrap();
+        model.create(a, name("file"), StorageObjectKind::File).unwrap();
+
+        let sentinel = (name("unused"), root);
+        let mut path = [sentinel; 4];
+        assert_eq!(model.ancestry_path(root, root, &mut []), Ok(0));
+        assert_eq!(model.ancestry_path(root, c, &mut path[..2]), Err(DirectoryError::Capacity.into()));
+        assert_eq!(path, [sentinel; 4]);
+        assert_eq!(model.ancestry_path(root, c, &mut path), Ok(3));
+        assert_eq!(path, [(name("a"), a), (name("\u{e9}"), b), (name("c"), c), sentinel]);
+
+        model.rename(a, name("\u{e9}"), b, name("B")).unwrap();
+        let mut page = [sentinel];
+        let (_, cursor) = model.enumerate_page(a, None, &mut page).unwrap();
+        assert!(cursor.is_some());
+        path.fill(sentinel);
+        assert_eq!(model.ancestry_path(a, c, &mut path), Ok(2));
+        let expected = [(name("B"), b), (name("c"), c), sentinel, sentinel];
+        assert_eq!(path, expected);
+        assert_eq!(model.ancestry_path(c, b, &mut path), Err(DirectoryError::NotFound.into()));
+        let foreign = GigaFsNestedModel::<1, 1>::new(VolumeId::new([8; 16]).unwrap()).unwrap();
+        assert_eq!(
+            model.ancestry_path(root, foreign.root(), &mut path),
+            Err(DirectoryError::WrongVolume.into())
+        );
+        assert_eq!(path, expected);
+        assert_eq!(model.enumerate_page(a, cursor, &mut page), Ok((1, None)));
+
+        model.retire_empty_directory(b, name("c"), c).unwrap();
+        assert_eq!(model.ancestry_path(root, c, &mut path), Err(DirectoryError::WrongDirectory.into()));
+        assert_eq!(path, expected);
     }
 
     fn volume() -> VolumeId {

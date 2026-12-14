@@ -125,6 +125,14 @@ parent and reports its unused modeled entry slots. It uses constant scratch,
 skips descendants, and preserves listing continuations. The slot count
 describes the parent entry array, independently of other model limits.
 
+Ancestry paths copy current directory names and IDs into a caller slice in
+ancestor-to-target order. The ancestor is excluded. The query validates
+both endpoints, visits at most D directory slots and D times N entries,
+then sorts at most D edges and performs at most D binary searches. Two
+fixed arrays sized by D hold the edges and path. A short slice or another
+refusal leaves the slice unchanged. Only the returned prefix is written,
+and listing continuations remain valid.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text
