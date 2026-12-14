@@ -12,7 +12,9 @@
 //! [OutboundStream::poll_retire] before attempting a new connection on the
 //! same slot. To defer delivery of a completed application result, move it
 //! and the stream into [OutboundStream::retire_with], then poll
-//! [RetiringStream::poll_complete]. Peer EOF can end reads before retirement.
+//! [RetiringStream::poll_complete]. [RetiringStream::status] observes whether
+//! the result is pending, delivered, or discarded after a drain error. Peer
+//! EOF can end reads before retirement.
 //! Report confirmed close only after retirement is ready, even if the original
 //! request deadline elapsed during teardown. [OutboundStream::status] reports
 //! the last observed stream phase without driving I/O or retirement. Before a
@@ -41,5 +43,5 @@ pub use admission::{OwnerAdmission, OwnerCircuit, ScopedCircuitTransport};
 pub use consumer::{ConsumerSlot, OwnedCircuit};
 pub use stream::{
     CircuitTransport, Connect, Destination, Error, ExitAddressFamily, Isolation, OutboundStream,
-    RetiringStream, StreamStatus,
+    RetirementStatus, RetiringStream, StreamStatus,
 };

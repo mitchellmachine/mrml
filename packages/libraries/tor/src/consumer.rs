@@ -564,6 +564,7 @@ pub(super) mod tests {
 
     #[test]
     fn generic_consumer_keeps_reply_through_eof_and_expired_deadline() {
+        use crate::RetirementStatus;
         use core::num::{NonZeroU16, NonZeroU64};
 
         let request = Connect {
@@ -603,7 +604,11 @@ pub(super) mod tests {
         assert_eq!(drain_calls.get(), 0);
 
         let mut retiring = stream.retire_with(reply);
+        assert_eq!(retiring.status(), RetirementStatus::Pending);
+        assert_eq!(drain_calls.get(), 0);
         assert_eq!(retiring.poll_complete(), Ok(Poll::Pending));
+        assert_eq!(retiring.status(), RetirementStatus::Pending);
+        assert_eq!(drain_calls.get(), 1);
         now.set(request.deadline + 1);
         assert!(matches!(
             slot.connect(request, |_| -> Result<FixtureOwner<'_>, Error> {
@@ -612,13 +617,16 @@ pub(super) mod tests {
             Err(Error::Unavailable)
         ));
         assert_eq!(retiring.poll_complete(), Ok(Poll::Ready(*b"reply")));
+        assert_eq!(retiring.status(), RetirementStatus::Delivered);
         assert_eq!(retiring.poll_complete(), Err(Error::Cancelled));
+        assert_eq!(retiring.status(), RetirementStatus::Delivered);
         assert_eq!(drain_calls.get(), 2);
         assert_eq!(fence_calls.get(), 1);
     }
 
     #[test]
     fn failed_or_abandoned_retirement_discards_the_application_result() {
+        use crate::RetirementStatus;
         use core::num::{NonZeroU16, NonZeroU64};
 
         struct TrackedResult<'a>(&'a Cell<usize>);
@@ -658,14 +666,19 @@ pub(super) mod tests {
             assert_eq!(stream.poll_open(), Ok(Poll::Pending));
             assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
             let mut retiring = stream.retire_with(TrackedResult(&discarded));
+            assert_eq!(retiring.status(), RetirementStatus::Pending);
+            assert_eq!(drain_calls.get(), 0);
             assert_eq!(fence_calls.get(), 1);
             assert!(matches!(retiring.poll_complete(), Ok(Poll::Pending)));
+            assert_eq!(retiring.status(), RetirementStatus::Pending);
             assert_eq!(discarded.get(), 0);
 
             if fail_drain {
                 assert!(matches!(retiring.poll_complete(), Err(Error::Transport)));
+                assert_eq!(retiring.status(), RetirementStatus::Failed);
                 assert_eq!(discarded.get(), 1);
                 assert!(matches!(retiring.poll_complete(), Err(Error::Cancelled)));
+                assert_eq!(retiring.status(), RetirementStatus::Failed);
             }
             drop(retiring);
             assert_eq!(discarded.get(), 1);

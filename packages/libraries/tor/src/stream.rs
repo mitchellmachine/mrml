@@ -262,26 +262,54 @@ pub struct OutboundStream<'a, T: CircuitTransport> {
 /// Dropping this value discards the result and abandons an undrained stream.
 #[must_use = "keep polling retirement to receive the result and release the consumer slot"]
 pub struct RetiringStream<'a, T: CircuitTransport, R> {
-    pending: Option<(OutboundStream<'a, T>, R)>,
+    state: RetirementState<'a, T, R>,
+}
+
+enum RetirementState<'a, T: CircuitTransport, R> {
+    Pending(OutboundStream<'a, T>, R),
+    Delivered,
+    Failed,
+}
+
+/// Status of application-result delivery through a [RetiringStream].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetirementStatus {
+    /// The wrapper still holds the result while awaiting owner drain.
+    Pending,
+    /// [RetiringStream::poll_complete] returned the result after owner drain.
+    Delivered,
+    /// A drain error ended the operation and discarded the result.
+    Failed,
 }
 
 impl<T: CircuitTransport, R> RetiringStream<'_, T, R> {
+    /// Observe result delivery without advancing drain or taking the result.
+    pub fn status(&self) -> RetirementStatus {
+        match &self.state {
+            RetirementState::Pending(..) => RetirementStatus::Pending,
+            RetirementState::Delivered => RetirementStatus::Delivered,
+            RetirementState::Failed => RetirementStatus::Failed,
+        }
+    }
+
     /// Returns the result once, after the owner confirms drain. A drain error
     /// discards the result and ends this operation. Polling after a terminal
-    /// result returns [Error::Cancelled].
+    /// result returns [Error::Cancelled] and preserves [Self::status].
     pub fn poll_complete(&mut self) -> Result<Poll<R>, Error> {
-        let Some((stream, _)) = &mut self.pending else {
+        let RetirementState::Pending(stream, _) = &mut self.state else {
             return Err(Error::Cancelled);
         };
         match stream.poll_retire() {
             Ok(Poll::Pending) => Ok(Poll::Pending),
-            Ok(Poll::Ready(())) => self
-                .pending
-                .take()
-                .map(|(_, result)| Poll::Ready(result))
-                .ok_or(Error::Cancelled),
+            Ok(Poll::Ready(())) => {
+                let state = core::mem::replace(&mut self.state, RetirementState::Delivered);
+                match state {
+                    RetirementState::Pending(_, result) => Ok(Poll::Ready(result)),
+                    _ => Err(Error::Cancelled),
+                }
+            }
             Err(error) => {
-                self.pending = None;
+                self.state = RetirementState::Failed;
                 Err(error)
             }
         }
@@ -447,7 +475,7 @@ impl<'a, T: CircuitTransport> OutboundStream<'a, T> {
     pub fn retire_with<R>(mut self, result: R) -> RetiringStream<'a, T, R> {
         self.cancel();
         RetiringStream {
-            pending: Some((self, result)),
+            state: RetirementState::Pending(self, result),
         }
     }
 
