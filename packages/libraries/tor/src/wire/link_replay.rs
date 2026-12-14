@@ -15,9 +15,18 @@ enum Error {
     IncompleteOffer,
     Offer(versions::Error),
     Cell(cell_feed::Error),
+    Netinfo(netinfo::Error),
     IncompleteCell(usize),
 }
 
+/// Syntactic receive-side milestones in an authored fixture. A milestone grants
+/// no channel authority and carries no claimed identity or address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupProgress {
+    AwaitingVersions,
+    FramingNegotiated(u16),
+    NetinfoObserved(u16),
+}
 #[derive(Debug, PartialEq, Eq)]
 struct Replay {
     version: u16,
@@ -32,8 +41,10 @@ fn replay<'a>(
     mut reads: impl Iterator<Item = &'a [u8]>,
     offer_storage: &mut [u8],
     cell_storage: &mut [u8],
+    mut observe: impl FnMut(SetupProgress),
     mut visit: impl FnMut(&Negotiated, FedCell<'_>),
 ) -> Result<Replay, Error> {
+    observe(SetupProgress::AwaitingVersions);
     let mut offer_tail = &mut *offer_storage;
     let mut unread = &[][..];
     while !offer_tail.is_empty() {
@@ -49,6 +60,8 @@ fn replay<'a>(
     }
 
     let link = Negotiated::from_initial(offer_storage).map_err(Error::Offer)?;
+    observe(SetupProgress::FramingNegotiated(link.version()));
+    let mut netinfo_seen = false;
     let mut feed = CellFeed::new(&link, cell_storage);
     let mut report = Replay {
         version: link.version(),
@@ -69,6 +82,11 @@ fn replay<'a>(
             while let Some(cell) = feed.next_cell().map_err(Error::Cell)? {
                 report.consumed += cell.encoded.len();
                 report.cells += 1;
+                if !netinfo_seen && cell.frame.command == 8 {
+                    netinfo::inspect(cell.encoded).map_err(Error::Netinfo)?;
+                    netinfo_seen = true;
+                    observe(SetupProgress::NetinfoObserved(link.version()));
+                }
                 visit(&link, cell);
             }
         }
@@ -122,6 +140,7 @@ fn ordinary_link_transcripts_keep_exact_order_across_chunkings() {
                 reads,
                 &mut offer_buffer[..offer.len()],
                 &mut storage,
+                |_| {},
                 |link, cell| {
                     assert_eq!(cell.encoded, expected[seen]);
                     assert_eq!(cell.frame.circuit_id, 0);
@@ -184,6 +203,7 @@ fn replay_distinguishes_incomplete_offer_cell_and_storage_limit() {
             [&offer[..8]].into_iter(),
             &mut initial,
             &mut storage,
+            |_| {},
             |_, _| { panic!("incomplete offer exposed a negotiated cell") }
         ),
         Err(Error::IncompleteOffer),
@@ -196,6 +216,7 @@ fn replay_distinguishes_incomplete_offer_cell_and_storage_limit() {
             [&offer[..], &netinfo[..], &VPADDING[..8]].into_iter(),
             &mut initial,
             &mut storage,
+            |_| {},
             |_, cell| {
                 assert_eq!(cell.encoded, &netinfo);
                 count += 1;
@@ -210,8 +231,96 @@ fn replay_distinguishes_incomplete_offer_cell_and_storage_limit() {
             [&offer[..], &netinfo[..]].into_iter(),
             &mut initial,
             &mut storage[..FIXED_LEN - 1],
+            |_| {},
             |_, _| panic!("limited storage exposed a partial cell"),
         ),
         Err(Error::Cell(cell_feed::Error::ReadLimit)),
     );
+}
+
+#[test]
+fn setup_progress_tracks_partial_and_coalesced_reads() {
+    use core::cell::Cell;
+
+    let v4 = [0, 0, 7, 0, 2, 0, 4];
+    let v5 = versions::initial_offer();
+    let netinfo = netinfo_frame();
+    let later_versions = [0, 0, 0, 0, 7, 0, 2, 0, 5];
+    let netinfo_split = 13;
+    for (version, offer) in [(4, &v4[..]), (5, &v5[..])] {
+        let (first, last) = offer.split_at(offer.len() - 1);
+        let mut combined = [0; 1 + VPADDING.len() + 9 + 13];
+        combined[0] = last[0];
+        combined[1..10].copy_from_slice(&VPADDING);
+        combined[10..19].copy_from_slice(&later_versions);
+        combined[19..].copy_from_slice(&netinfo[..netinfo_split]);
+
+        let current = Cell::new(None);
+        let events = Cell::new(0);
+        let checkpoints = [
+            SetupProgress::AwaitingVersions,
+            SetupProgress::AwaitingVersions,
+            SetupProgress::FramingNegotiated(version),
+        ];
+        let reads = [first, &combined, &netinfo[netinfo_split..]]
+            .into_iter()
+            .enumerate()
+            .map(|(index, read)| {
+                assert_eq!(current.get(), Some(checkpoints[index]));
+                read
+            });
+        let mut offer_buffer = [0; 9];
+        let mut storage = [0; FIXED_LEN];
+        let mut commands = [0; 3];
+        let mut cells = 0;
+        let report = replay(
+            reads,
+            &mut offer_buffer[..offer.len()],
+            &mut storage,
+            |progress| {
+                assert_eq!(
+                    progress,
+                    [
+                        SetupProgress::AwaitingVersions,
+                        SetupProgress::FramingNegotiated(version),
+                        SetupProgress::NetinfoObserved(version),
+                    ][events.get()]
+                );
+                events.set(events.get() + 1);
+                current.set(Some(progress));
+            },
+            |link, cell| {
+                assert_eq!(link.version(), version);
+                commands[cells] = cell.frame.command;
+                cells += 1;
+            },
+        )
+        .unwrap();
+        assert_eq!(report.cells, 3);
+        assert_eq!(commands, [128, 7, 8]);
+        assert_eq!(events.get(), 3);
+        assert_eq!(current.get(), Some(SetupProgress::NetinfoObserved(version)));
+    }
+}
+
+#[test]
+fn netinfo_cannot_precede_versions_in_setup_progress() {
+    let netinfo = netinfo_frame();
+    let mut offer_buffer = [0; 7];
+    let mut storage = [0; FIXED_LEN];
+    let mut count = 0;
+    assert_eq!(
+        replay(
+            [&netinfo[..]].into_iter(),
+            &mut offer_buffer,
+            &mut storage,
+            |progress| {
+                assert_eq!(progress, SetupProgress::AwaitingVersions);
+                count += 1;
+            },
+            |_, _| panic!("NETINFO was delivered before link framing was selected"),
+        ),
+        Err(Error::Offer(versions::Error::Malformed)),
+    );
+    assert_eq!(count, 1);
 }
