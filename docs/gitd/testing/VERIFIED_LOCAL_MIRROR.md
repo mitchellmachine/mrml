@@ -212,7 +212,8 @@ Keep both artifacts outside the Gitd release bundle.
 
 Run the CLI with:
 
-    mirror-intake-preflight [--output structured] [--generations EXPECTED_ACTIVE PROPOSED] \
+    mirror-intake-preflight [--output structured] [--all-deficits] \
+      [--generations EXPECTED_ACTIVE PROPOSED] \
       FORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT \
       DECODER_WORK_UPPER STATIC_INDEX_EXPANDED_UPPER [SCRATCH_BYTES SCRATCH_FILE_SLOTS]
 
@@ -260,6 +261,21 @@ as the default text report. Split each field at its first equals sign and
 read it by name. For this estimate the record includes
 scratch_bytes=68 and scratch_file_slots=4, the declared generations 41 and
 44, and backing=unverified. The default text output is unchanged.
+
+To see every known logical deficit in one report, put `--all-deficits` after
+`--output structured` if supplied and before the generation and budget
+arguments. For example:
+
+    mirror-intake-preflight --all-deficits sha256 128 64 4 32 320 unused 67 3
+
+This adds `deficits=scratch-bytes:68:67,scratch-slots:4:3`. Each entry gives
+`budget:required:limit` in that budget's units and follows the first-blocker
+order. A decoder deficit with `decoder_work_upper=unknown` means the computed
+floor alone exceeds the limit. `deficits=none` means none can be shown from
+the declarations. Unknown bounds remain unknown, so the result can still be
+indeterminate. The first exceeded budget and exit codes stay the same.
+The report remains a logical estimate with `backing=unverified`. A storage
+owner must separately establish backing capacity and reservation authority.
 
 ### Storage-owner handoff
 

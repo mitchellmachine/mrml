@@ -72,7 +72,12 @@ fn parse(args: &[String]) -> Option<Declared> {
     })
 }
 
-fn report(input: Declared, transition: Option<DeclaredTransition>, separator: &str) -> Option<ExitCode> {
+fn report(
+    input: Declared,
+    transition: Option<DeclaredTransition>,
+    separator: &str,
+    all_deficits: bool,
+) -> Option<ExitCode> {
     let computed = assess(&input)?;
     let limits = computed.limits;
     let scratch_bytes = computed.scratch_bytes;
@@ -124,18 +129,33 @@ fn report(input: Declared, transition: Option<DeclaredTransition>, separator: &s
              {separator}proposed_generation={proposed}"
         );
     }
+    if all_deficits {
+        let mut deficits = computed.deficits().peekable();
+        print!("{separator}deficits=");
+        if deficits.peek().is_none() {
+            print!("none");
+        }
+        for (i, deficit) in deficits.enumerate() {
+            let delimiter = if i == 0 { "" } else { "," };
+            print!("{delimiter}{}:{}:{}", deficit.budget, deficit.required, deficit.limit);
+        }
+    }
     println!();
     Some(status)
 }
 
 fn run(args: &[String], separator: &str) -> Option<ExitCode> {
+    let (all_deficits, args) = match args {
+        [flag, rest @ ..] if flag == "--all-deficits" => (true, rest),
+        _ => (false, args),
+    };
     let (transition, budgets) = match args {
         [flag, expected, proposed, budgets @ ..] if flag == "--generations" => {
             (Some(DeclaredTransition::parse(expected, proposed)?), budgets)
         }
         _ => (None, args),
     };
-    report(parse(budgets)?, transition, separator)
+    report(parse(budgets)?, transition, separator, all_deficits)
 }
 
 fn main() -> ExitCode {

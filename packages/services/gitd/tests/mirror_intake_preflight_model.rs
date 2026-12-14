@@ -55,12 +55,33 @@ pub enum Outcome {
     Indeterminate,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deficit {
+    pub budget: &'static str,
+    pub required: u64,
+    pub limit: u64,
+}
+
+impl Deficit {
+    fn exceeded(budget: &'static str, required: u64, limit: u64) -> Option<Self> {
+        (required > limit).then_some(Self { budget, required, limit })
+    }
+}
+
 pub struct Assessment {
     pub limits: FetchPackLimits,
     pub scratch_bytes: u64,
     pub decoder_floor: u64,
     pub index_limit: u64,
     pub outcome: Outcome,
+    deficits: [Option<Deficit>; 9],
+}
+
+impl Assessment {
+    /// Known deficits in the same order as the default first-blocker result.
+    pub fn deficits(&self) -> impl Iterator<Item = &Deficit> {
+        self.deficits.iter().flatten()
+    }
 }
 
 pub fn assess(input: &Declared) -> Option<Assessment> {
@@ -85,30 +106,32 @@ pub fn assess(input: &Declared) -> Option<Assessment> {
         _ => return None,
     };
     let index_checked = match input.index {
-        Bound::Upper(upper) if upper >= input.decoded => upper,
+        Bound::Upper(upper) if upper >= input.decoded => Some(upper),
         Bound::Upper(_) => return None,
-        _ => 0,
+        _ => None,
     };
     let index_limit = SHA1_STATIC_INDEX_EXPANDED_BYTES as u64;
-    let checks = [
-        ("pack", input.pack, limits.max_pack_bytes),
-        ("decoded", input.decoded, limits.max_expanded_bytes),
-        ("objects", input.objects, u64::from(limits.max_objects)),
-        ("individual", input.largest, limits.max_individual_bytes),
-        ("logical-scratch", scratch_bytes, limits.max_expanded_bytes),
-        ("decoder", decoder_checked, limits.max_work_units),
-        ("static-index", index_checked, index_limit),
+    let (scratch_bytes_deficit, scratch_slots_deficit) = match input.scratch_capacity {
+        Some((bytes, slots)) => (
+            Deficit::exceeded("scratch-bytes", scratch_bytes, bytes),
+            Deficit::exceeded("scratch-slots", input.objects, slots),
+        ),
+        None => (None, None),
+    };
+    let deficits = [
+        Deficit::exceeded("pack", input.pack, limits.max_pack_bytes),
+        Deficit::exceeded("decoded", input.decoded, limits.max_expanded_bytes),
+        Deficit::exceeded("objects", input.objects, u64::from(limits.max_objects)),
+        Deficit::exceeded("individual", input.largest, limits.max_individual_bytes),
+        Deficit::exceeded("logical-scratch", scratch_bytes, limits.max_expanded_bytes),
+        Deficit::exceeded("decoder", decoder_checked, limits.max_work_units),
+        index_checked.and_then(|upper| Deficit::exceeded("static-index", upper, index_limit)),
+        scratch_bytes_deficit,
+        scratch_slots_deficit,
     ];
-    let declared_scratch = input.scratch_capacity.map(|(bytes, slots)| {
-        [("scratch-bytes", scratch_bytes, bytes), ("scratch-slots", input.objects, slots)]
-    });
-    let over = checks
-        .into_iter()
-        .chain(declared_scratch.into_iter().flatten())
-        .find(|&(_, used, limit)| used > limit);
 
-    let outcome = if let Some((budget, used, limit)) = over {
-        Outcome::Over(budget, used, limit)
+    let outcome = if let Some(&Deficit { budget, required, limit }) = deficits.iter().flatten().next() {
+        Outcome::Over(budget, required, limit)
     } else if input.decoder == Bound::Unknown || input.index == Bound::Unknown {
         Outcome::Indeterminate
     } else {
@@ -121,5 +144,71 @@ pub fn assess(input: &Declared) -> Option<Assessment> {
             static_index_expanded_upper: input.index,
         })
     };
-    Some(Assessment { limits, scratch_bytes, decoder_floor, index_limit, outcome })
+    Some(Assessment { limits, scratch_bytes, decoder_floor, index_limit, outcome, deficits })
+}
+
+#[cfg(test)]
+mod deficit_tests {
+    use super::*;
+
+    fn sample() -> Declared {
+        Declared {
+            format: ObjectFormat::Sha256,
+            pack: 128,
+            decoded: 64,
+            objects: 4,
+            largest: 32,
+            decoder: Bound::Upper(320),
+            index: Bound::Unused,
+            scratch_capacity: Some((68, 4)),
+        }
+    }
+
+    #[test]
+    fn reports_both_declared_scratch_deficits_in_first_blocker_order() {
+        let input = Declared { scratch_capacity: Some((67, 3)), ..sample() };
+        let result = assess(&input).unwrap();
+        assert!(matches!(result.outcome, Outcome::Over("scratch-bytes", 68, 67)));
+        assert_eq!(
+            result.deficits().copied().collect::<Vec<_>>(),
+            [
+                Deficit { budget: "scratch-bytes", required: 68, limit: 67 },
+                Deficit { budget: "scratch-slots", required: 4, limit: 3 },
+            ]
+        );
+        assert_eq!(assess(&sample()).unwrap().deficits().count(), 0);
+    }
+
+    #[test]
+    fn keeps_unknown_bounds_and_reports_only_proven_deficits() {
+        let input = Declared {
+            format: ObjectFormat::Sha1,
+            decoder: Bound::Unknown,
+            index: Bound::Unknown,
+            ..sample()
+        };
+        let result = assess(&input).unwrap();
+        assert!(matches!(result.outcome, Outcome::Indeterminate));
+        assert_eq!(result.deficits().count(), 0);
+
+        let input = Declared {
+            pack: MAX_PACK_BYTES + 15,
+            decoded: 64 << 20,
+            scratch_capacity: None,
+            ..input
+        };
+        let result = assess(&input).unwrap();
+        assert!(matches!(result.outcome, Outcome::Over("pack", _, _)));
+        assert_eq!(
+            result.deficits().map(|deficit| deficit.budget).collect::<Vec<_>>(),
+            ["pack", "logical-scratch", "decoder"]
+        );
+        assert_eq!(result.deficits().last().unwrap().required, result.decoder_floor);
+    }
+
+    #[test]
+    fn refuses_a_declared_work_upper_below_the_computed_floor() {
+        let input = Declared { decoder: Bound::Upper(287), ..sample() };
+        assert!(assess(&input).is_none());
+    }
 }
