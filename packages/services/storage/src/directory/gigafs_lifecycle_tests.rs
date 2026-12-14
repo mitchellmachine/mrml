@@ -1,6 +1,6 @@
 extern crate std;
 
-use super::{DirectoryError, GigaFsModelError, GigaFsNestedModel};
+use super::{DirectoryError, GigaFsDepthCounts, GigaFsInventory, GigaFsModelError, GigaFsNestedModel};
 use crate::{StorageName, StorageObjectId, StorageObjectKind, VolumeId};
 use std::collections::BTreeMap;
 use std::vec::Vec;
@@ -136,7 +136,59 @@ fn compare_paths(model: &Model, reference: &Namespace, parent: u64, path: &mut V
     }
 }
 
+fn compare_inventory_and_ancestry(model: &Model, reference: &Namespace) {
+    fn visit(
+        model: &Model,
+        reference: &Namespace,
+        ancestor: u64,
+        parent: u64,
+        path: &mut Vec<(StorageName, StorageObjectId)>,
+        counts: &mut [GigaFsDepthCounts; 4],
+    ) {
+        for (&label, &(child, kind)) in &reference[&parent] {
+            let entry = (name(label), id(child));
+            assert_eq!(model.lookup(id(parent), entry.0), Ok(entry.1));
+            let row = &mut counts[path.len()];
+            match kind {
+                File => row.files += 1,
+                StorageObjectKind::Volume => panic!("a volume cannot be a child entry"),
+                Directory => {
+                    row.directories += 1;
+                    path.push(entry);
+                    let mut actual = [(name("unused"), id(1)); 4];
+                    assert_eq!(
+                        model.ancestry_path(id(ancestor), entry.1, &mut actual),
+                        Ok(path.len())
+                    );
+                    assert_eq!(&actual[..path.len()], path.as_slice());
+                    visit(model, reference, ancestor, child, path, counts);
+                    path.pop();
+                }
+            }
+        }
+    }
+
+    let empty = GigaFsDepthCounts { directories: 0, files: 0 };
+    for &parent in reference.keys() {
+        // The same reference drives the whole-list and one-row page checks.
+        let mut expected = [empty; 4];
+        visit(model, reference, parent, parent, &mut Vec::new(), &mut expected);
+        let depth = expected.iter().rposition(|row| *row != empty).map_or(0, |index| index + 1);
+        let mut actual = [empty; 4];
+        assert_eq!(
+            model.inventory(id(parent), &mut actual),
+            Ok(GigaFsInventory::Written(depth)),
+            "inventory below directory {parent}"
+        );
+        assert_eq!(actual, expected);
+    }
+}
+
 fn run(trace: &[(Op, Outcome)]) {
+    run_observed(trace, |_, _| {});
+}
+
+fn run_observed(trace: &[(Op, Outcome)], observe: impl Fn(&Model, &Namespace)) {
     let mut model = Model::new(id(1).volume()).unwrap();
     let mut reference = Reference {
         directories: [(1, Children::new())].into(),
@@ -239,10 +291,29 @@ fn run(trace: &[(Op, Outcome)]) {
                 );
             }
         }
+        observe(&model, &reference.directories);
     }
 }
 
 use Op::*;
+
+#[test]
+fn public_namespace_views_agree_through_moves_and_directory_reuse() {
+    run_observed(
+        &[
+            (Create(1, "left", Directory), Ok(())),
+            (Create(1, "right", Directory), Ok(())),
+            (Create(2, "branch", Directory), Ok(())),
+            (Create(4, "leaf", File), Ok(())),
+            (MoveDirectory(2, "branch", 4, 3, "branch"), Ok(())),
+            (Move(4, "leaf", 5, 2, "leaf"), Ok(())),
+            (Retire(3, "branch", 4), Ok(())),
+            (Create(2, "branch", Directory), Ok(())),
+            (Move(2, "leaf", 5, 6, "leaf"), Ok(())),
+        ],
+        compare_inventory_and_ancestry,
+    );
+}
 
 #[test]
 fn moves_exact_names_between_live_parents() {
