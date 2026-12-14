@@ -1784,12 +1784,21 @@ fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str
         assert_eq!(expected, primary_common);
         assert_eq!(checked(command(native, cwd, &scope, &args).output().unwrap()), expected);
     }
+    // The location profile also admits explicitly relative common-directory paths.
+    let relative = ["rev-parse", "--path-format=relative", "--git-common-dir"];
+    let expected = run(stock, &linked, &scope, &relative);
+    let actual = run(native, &linked, &scope, &relative);
+    assert_eq!(expected.status.code(), Some(0), "{format}: {expected:?}");
+    assert_eq!(actual.status.code(), expected.status.code(), "{format}: {actual:?}");
+    assert_eq!(expected.stdout, b"../main checkout/.git\n");
+    assert_eq!(actual.stdout, expected.stdout);
+    assert!(actual.stderr.is_empty() && expected.stderr.is_empty());
+
     for (cwd, args) in [
         (&bare, args.as_slice()),
         (&bare_nested, args.as_slice()),
         (&outside, args.as_slice()),
         (&linked, &["rev-parse", "--git-common-dir"][..]),
-        (&linked, &["rev-parse", "--path-format=relative", "--git-common-dir"][..]),
     ] {
         let result = command(native, cwd, &scope, args).output().unwrap();
         assert!(!result.status.success() && result.stdout.is_empty(), "{result:?}");
@@ -1798,7 +1807,7 @@ fn git_common_dir_fixture(stock: &Path, native: &Path, root: &Path, format: &str
         .env("GIT_COMMON_DIR", primary.join(".git")).output().unwrap();
     assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
     assert_eq!(snapshot(), before);
-    println!("{format}: 4 absolute common-directory byte comparisons; 6 refusals; metadata unchanged");
+    println!("{format}: 5 explicit common-directory byte comparisons; 5 refusals; metadata unchanged");
 }
 
 fn ls_files_index_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
