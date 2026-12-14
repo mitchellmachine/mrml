@@ -60,9 +60,26 @@
 //! under the current scope. [`OutboundStream::new`] takes an already owned
 //! circuit directly, without reserving a slot.
 //!
-//! See `examples/echo_exchange.rs` for a Tor-only consumer that handles
-//! partial writes, short reads, and pending operations. The localhost fixture
-//! builds and drives that module with a bounded scratch buffer.
+//! See `examples/in_memory_client.rs` for two separate
+//! flows. Inspect ordinary link cells with [wire::versions::Negotiated] and
+//! [wire::cell_feed::CellFeed]. Then prepare a typed DNS request, open an
+//! admitted stream with a fixture owner, and release its echo result only
+//! after drain. It reuses the bounded echo exchange from
+//! `examples/echo_exchange.rs`, which the localhost fixture also drives.
+//!
+//! Windows, Linux, and Gigakernel callers can use the same stream API. An
+//! installed adapter must supply the authorized requester, directed endpoints,
+//! operation, route, and fresh circuit from the retained owner handoff. It also
+//! supplies the monotonic clock, entropy, authenticated relay bodies, and
+//! confirmed retirement for that circuit. Use one original deadline throughout.
+//! Schedule pending I/O and keep the owner through retirement on success,
+//! cancellation, and error. A missing owner leaves the request unavailable.
+//!
+//! Git and other HTTPS callers can share the HTTP library's
+//! `run_admitted_tor_h2` on the open stream. Pass the same [Destination] to
+//! its authority policy and let that adapter handle TLS verification, HTTP/2,
+//! and deferred result delivery. The Git caller supplies its upload-pack
+//! exchange. This keeps transport selection and retirement on the same stream.
 
 #[cfg(test)]
 extern crate std;
