@@ -248,17 +248,23 @@ and scan up to D times N entry slots, with one lookup and sort per
 expanded parent. The caller selects and authorizes the view separately
 under the [Storage authority boundary](BOUNDARIES.md).
 
-For a multi-selection refresh, locate_bindings_in_view accepts at most
-D times N requested IDs and exactly one writable result slot per ID.
-The results follow request order, including duplicate requests.
-Unreachable IDs yield None without a destination. Shape and invalid
-root errors preserve the supplied buffer. The batch does one bounded
-walk and compares each emitted binding against at most the request
-count. It needs only the visitor scratch and constant additional
-scratch beyond caller output. The example fixture compares three
-individual walks emitting eleven rows with one complete walk emitting
-four rows. The extra per-row ID comparisons mean the batch can trade
-comparison work for fewer parent scans and sorts.
+Use locate_binding_in_view for one saved ID, such as the focused file.
+For several saved selections, pass the IDs in request order to
+locate_bindings_in_view and provide one result slot per ID. For example,
+a request for Notes followed by Draft returns their current bindings in
+that order, even if the displayed rows are sorted Draft then Notes.
+Repeated requests keep their own slots. The selected view and current
+displayed rows still come from the caller.
+
+For M requests, the batch accepts M at most D times N, and shape or
+invalid-root errors preserve the supplied buffer. Unreachable IDs yield
+None without a destination. One bounded walk compares each emitted
+binding with at most M requests, for at most D times N times M ID
+comparisons. Scratch is the existing visitor space plus constant extra
+state beyond caller output. In the synthetic fixture, three individual
+lookups emit eleven rows in total and a complete batch walk emits four.
+This counts rows visited. The batch trades per-row comparisons for
+shared parent scans and sorts.
 
 For a paged picker, start with the preselected directory of the caller's
 authorized view. Save the focused row's ID and append only the returned
@@ -294,6 +300,13 @@ the slot already occupied by the root. A parent can have free entry slots
 while the model has no directory records left. Files use parent entries
 without consuming directory records. The query counts vacant records
 with constant scratch and leaves outstanding continuations valid.
+
+The external example's hosted selectors separately check the batch
+lookup and its displayed-row filter. The compile-only example object
+covers the caller recipe, including code in main that the hosted
+selectors do not execute. These fixtures use supplied in-memory rows
+and views. A real application chooses its displayed rows and fallback
+under its existing policy.
 
 Run the synthetic cases through the Storage host suite:
 
