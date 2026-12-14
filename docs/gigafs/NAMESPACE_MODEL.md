@@ -1,6 +1,6 @@
 # Native namespace checkpoint
 
-[Design index](README.md) · [Offline acceptance](ACCEPTANCE.md)
+[Design index](README.md) ┬╖ [Offline acceptance](ACCEPTANCE.md)
 
 The Rust model owns a single empty root and a fixed number of live file
 entries. It uses Storage's name, identity, directory and allocation
@@ -31,8 +31,9 @@ more entries remain. An empty namespace returns zero entries and no
 continuation, even with an empty slice. For a nonempty namespace an empty
 slice is a capacity error. Each cursor carries the model's volume ID,
 mutation generation and last returned name. A foreign volume or a changed
-generation is refused before the output is touched. The caller can restart
-the listing after a mutation. Each synthetic model lifetime requires its
+generation is refused before the output is touched. After a stale
+continuation is refused, restart that directory from its first page.
+Each synthetic model lifetime requires its
 own unique volume ID. A continuation scans only the current model's
 in-memory entries. It carries no permission, guest identity or durable
 snapshot.
@@ -132,6 +133,14 @@ then sorts at most D edges and performs at most D binary searches. Two
 fixed arrays sized by D hold the edges and path. A short slice or another
 refusal leaves the slice unchanged. Only the returned prefix is written,
 and listing continuations remain valid.
+
+Paged listing scans the parent's occupied prefix once and sorts eligible
+entry references in temporary scratch with N slots. An empty parent probes
+zero slots. With 16 slots, the previous scan probed 32 slots for one live
+entry and 112 for six eligible entries returned in one page. The same
+fixtures now probe one and eight slots, respectively. These counts exclude
+sorting comparisons and the lookup of the parent, which depends on model
+capacity. Ancestor depth adds no entry probes to the page.
 
 Run the synthetic cases through the Storage host suite:
 

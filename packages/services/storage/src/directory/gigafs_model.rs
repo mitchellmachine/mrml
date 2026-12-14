@@ -194,31 +194,53 @@ impl<const N: usize> DirectoryState<N> {
             return Err(DirectoryError::Capacity.into());
         }
 
-        let mut last_name = cursor.map(|cursor| cursor.last_name);
-        let mut written = 0;
-        loop {
-            let next = self
-                .entries
-                .iter()
-                .flatten()
-                .filter(|entry| last_name.is_none_or(|last| entry.name().as_str() > last.as_str()))
-                .min_by(|left, right| left.name().as_str().cmp(right.name().as_str()));
-            let Some(entry) = next else {
-                return Ok((written, None));
-            };
-            let Some(slot) = output.get_mut(written) else {
-                let continuation = last_name.map(|last_name| GigaFsPageCursor {
-                    parent,
-                    generation,
-                    last_name,
-                });
-                return Ok((written, continuation));
-            };
-            let name = entry.name();
+        let mut candidates = [None; N];
+        let count = self.collect_page_candidates(
+            cursor.map(|cursor| cursor.last_name),
+            &mut candidates,
+            || {},
+        );
+        let written = count.min(output.len());
+        let mut last_name = None;
+        for (slot, entry) in output[..written]
+            .iter_mut()
+            .zip(candidates[..written].iter().flatten())
+        {
             *slot = project(entry);
-            last_name = Some(name);
-            written += 1;
+            last_name = Some(entry.name());
         }
+        let continuation = last_name.filter(|_| written < count).map(|last_name| {
+            GigaFsPageCursor {
+                parent,
+                generation,
+                last_name,
+            }
+        });
+        Ok((written, continuation))
+    }
+
+    fn collect_page_candidates<'a>(
+        &'a self,
+        after: Option<StorageName>,
+        candidates: &mut [Option<&'a DirectoryEntry>; N],
+        mut probe: impl FnMut(),
+    ) -> usize {
+        let mut count = 0;
+        for slot in &self.entries[..self.len()] {
+            probe();
+            if let Some(entry) = slot {
+                if after.is_none_or(|last| entry.name().as_str() > last.as_str()) {
+                    candidates[count] = Some(entry);
+                    count += 1;
+                }
+            }
+        }
+        candidates[..count].sort_unstable_by(|left, right| {
+            let left = left.expect("populated page candidate").name();
+            let right = right.expect("populated page candidate").name();
+            left.as_str().cmp(right.as_str())
+        });
+        count
     }
 }
 
@@ -228,6 +250,34 @@ mod tests {
 
     fn name(value: &str) -> StorageName {
         StorageName::new(value).unwrap()
+    }
+
+    #[test]
+    fn paged_listing_collects_each_live_slot_once() {
+        let mut model = GigaFsModel::<16>::new(VolumeId::new([23; 16]).unwrap()).unwrap();
+        let mut candidates = [None; 16];
+        let mut probes = 0;
+        assert_eq!(model.root.collect_page_candidates(None, &mut candidates, || probes += 1), 0);
+        assert_eq!(probes, 0);
+        model.create(name("z")).unwrap();
+        let mut candidates = [None; 16];
+        let mut probes = 0;
+        assert_eq!(model.root.collect_page_candidates(None, &mut candidates, || probes += 1), 1);
+        assert_eq!(probes, 1);
+        for label in ["y", "x", "w", "v", "u", "t", "s"] {
+            model.create(name(label)).unwrap();
+        }
+        let mut candidates = [None; 16];
+        let mut probes = 0;
+        assert_eq!(
+            model.root.collect_page_candidates(Some(name("t")), &mut candidates, || probes += 1),
+            6
+        );
+        assert_eq!(probes, 8);
+        assert_eq!(
+            core::array::from_fn(|index| candidates[index].unwrap().name()),
+            [name("u"), name("v"), name("w"), name("x"), name("y"), name("z")]
+        );
     }
 
     #[test]
