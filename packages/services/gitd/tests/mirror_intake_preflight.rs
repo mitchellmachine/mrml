@@ -72,7 +72,7 @@ fn parse(args: &[String]) -> Option<Declared> {
     })
 }
 
-fn report(input: Declared, transition: Option<DeclaredTransition>) -> Option<ExitCode> {
+fn report(input: Declared, transition: Option<DeclaredTransition>, separator: &str) -> Option<ExitCode> {
     let computed = assess(&input)?;
     let limits = computed.limits;
     let scratch_bytes = computed.scratch_bytes;
@@ -90,13 +90,15 @@ fn report(input: Declared, transition: Option<DeclaredTransition>) -> Option<Exi
         None => (Bound::Unknown, Bound::Unknown),
     };
     print!(
-        "mirror-intake-preflight-v1 result={result} backing=unverified format={} \
-         pack_bytes={} pack_limit={} decoded_bytes={} decoded_limit={} objects={} object_limit={} \
-         largest_object={} individual_limit={} scratch_bytes={scratch_bytes} scratch_limit={} \
-         scratch_file_slots={} declared_scratch_bytes={declared_bytes} \
-         declared_scratch_slots={declared_slots} decoder_work_floor={decoder_floor} \
-         decoder_work_upper={} decoder_work_limit={} static_index_expanded_upper={} \
-         static_index_expanded_limit={index_limit}",
+        "mirror-intake-preflight-v1{separator}result={result}{separator}backing=unverified\
+         {separator}format={}{separator}pack_bytes={}{separator}pack_limit={}\
+         {separator}decoded_bytes={}{separator}decoded_limit={}{separator}objects={}\
+         {separator}object_limit={}{separator}largest_object={}{separator}individual_limit={}\
+         {separator}scratch_bytes={scratch_bytes}{separator}scratch_limit={}\
+         {separator}scratch_file_slots={}{separator}declared_scratch_bytes={declared_bytes}\
+         {separator}declared_scratch_slots={declared_slots}{separator}decoder_work_floor={decoder_floor}\
+         {separator}decoder_work_upper={}{separator}decoder_work_limit={}\
+         {separator}static_index_expanded_upper={}{separator}static_index_expanded_limit={index_limit}",
         input.format.name(),
         input.pack,
         limits.max_pack_bytes,
@@ -113,27 +115,27 @@ fn report(input: Declared, transition: Option<DeclaredTransition>) -> Option<Exi
         input.index,
     );
     if let Some((budget, required, limit)) = over {
-        print!(" exceeded={budget} required={required} limit={limit}");
+        print!("{separator}exceeded={budget}{separator}required={required}{separator}limit={limit}");
     }
     if let Some(DeclaredTransition { expected_active, proposed }) = transition {
         let expected = expected_active.map_or_else(|| "none".to_owned(), |value| value.to_string());
         print!(
-            " generations=declared expected_active_generation={expected} \
-             proposed_generation={proposed}"
+            "{separator}generations=declared{separator}expected_active_generation={expected}\
+             {separator}proposed_generation={proposed}"
         );
     }
     println!();
     Some(status)
 }
 
-fn run(args: &[String]) -> Option<ExitCode> {
+fn run(args: &[String], separator: &str) -> Option<ExitCode> {
     let (transition, budgets) = match args {
         [flag, expected, proposed, budgets @ ..] if flag == "--generations" => {
             (Some(DeclaredTransition::parse(expected, proposed)?), budgets)
         }
         _ => (None, args),
     };
-    report(parse(budgets)?, transition)
+    report(parse(budgets)?, transition, separator)
 }
 
 fn main() -> ExitCode {
@@ -141,9 +143,16 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.into_string().ok())
         .collect::<Option<Vec<_>>>();
-    if let Some(exit) = args.as_deref().and_then(run) {
+    let (separator, args) = match args.as_deref() {
+        Some([flag, format, rest @ ..]) if flag == "--output" && format == "structured" => {
+            ("|", rest)
+        }
+        Some(args) => (" ", args),
+        None => (" ", &[][..]),
+    };
+    if let Some(exit) = run(args, separator) {
         return exit;
     }
-    println!("mirror-intake-preflight-v1 result=usage backing=unverified");
+    println!("mirror-intake-preflight-v1{separator}result=usage{separator}backing=unverified");
     ExitCode::from(64)
 }

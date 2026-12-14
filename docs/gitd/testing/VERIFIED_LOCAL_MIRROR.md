@@ -212,7 +212,7 @@ Keep both artifacts outside the Gitd release bundle.
 
 Run the CLI with:
 
-    mirror-intake-preflight [--generations EXPECTED_ACTIVE PROPOSED] \
+    mirror-intake-preflight [--output structured] [--generations EXPECTED_ACTIVE PROPOSED] \
       FORMAT PACK_BYTES DECODED_BYTES OBJECTS LARGEST_OBJECT \
       DECODER_WORK_UPPER STATIC_INDEX_EXPANDED_UPPER [SCRATCH_BYTES SCRATCH_FILE_SLOTS]
 
@@ -248,6 +248,18 @@ proposed generation of 44:
 
 The report includes generations=declared, expected_active_generation=41,
 proposed_generation=44, and backing=unverified.
+
+For automation, put --output structured before the other arguments:
+
+    mirror-intake-preflight --output structured --generations 41 44 \
+      sha256 128 64 4 32 320 unused 68 4
+
+The record starts with mirror-intake-preflight-v1, followed by pipe-delimited
+name=value fields. It carries the same field names, values, and exit status
+as the default text report. Split each field at its first equals sign and
+read it by name. For this estimate the record includes
+scratch_bytes=68 and scratch_file_slots=4, the declared generations 41 and
+44, and backing=unverified. The default text output is unchanged.
 
 ### Storage-owner handoff
 
