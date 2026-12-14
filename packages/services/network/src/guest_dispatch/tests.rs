@@ -63,6 +63,7 @@ fn header(opcode: u8, sequence: u64, size: u16) -> [u8; HEADER_BYTES] {
 
 #[derive(Default)]
 struct Inert {
+    circuit: Option<NonZeroU64>,
     calls: Cell<usize>,
     fences: Cell<usize>,
     drain_polls: Cell<usize>,
@@ -71,7 +72,7 @@ struct Inert {
 
 impl IsolatedDuplex<u64> for &Inert {
     fn circuit(&self) -> NonZeroU64 {
-        ID
+        self.circuit.unwrap_or(ID)
     }
     fn poll_read(
         &mut self,
@@ -2018,6 +2019,191 @@ mod bridge {
     #[test]
     fn hosted_startup_observes_release_without_a_packet_port() {
         exercise_hosted_kernel_startup(HostedKernelStartup::ReleaseWithoutPacketPort);
+    }
+
+    #[test]
+    fn hosted_sibling_stream_stays_ready_after_other_activation_closes() {
+        use core::cell::RefCell;
+
+        use crate::guest_dispatch::driver::Progress;
+        use crate::guest_dispatch::projection::{Control, Step};
+        use crate::guest_dispatch::startup::{
+            BootstrapIo, ControlReceipt, InstalledRoutes, LaunchHandoff, ReleaseCompletion,
+            Startup, StartupReleaseStatus,
+        };
+
+        struct Route<'a, 'frame> {
+            scope: InstalledRoutes,
+            event: &'a RefCell<Delivery<'frame>>,
+            confirmation: &'a Cell<Option<ReleaseCompletion>>,
+        }
+
+        impl BootstrapIo for Route<'_, '_> {
+            fn authorizes(&self, routes: &InstalledRoutes) -> bool {
+                *routes == self.scope
+            }
+
+            fn receive_control(
+                &mut self,
+                routes: &InstalledRoutes,
+                frame: &mut [u8],
+            ) -> Option<ControlReceipt> {
+                assert!(self.authorizes(routes));
+                Some(ControlReceipt {
+                    endpoint: self.scope.control_object,
+                    receipt: self.event.borrow_mut().receive(frame)?,
+                })
+            }
+
+            fn reply(&mut self, routes: &InstalledRoutes, frame: &[u8]) -> bool {
+                assert!(self.authorizes(routes));
+                self.event.borrow_mut().reply(frame)
+            }
+
+            fn poll_release_confirmation(
+                &mut self,
+                routes: &InstalledRoutes,
+                completion: ReleaseCompletion,
+            ) -> Option<ReleaseCompletion> {
+                assert!(self.authorizes(routes));
+                assert_eq!(self.confirmation.get(), Some(completion));
+                self.confirmation.take()
+            }
+        }
+
+        let nz = |value| NonZeroU64::new(value).unwrap();
+        let peer = |generation: u64, slot| {
+            Peer::from_task_token((generation << 32) | slot).unwrap()
+        };
+        let scopes = [0u64, 1].map(|index| InstalledRoutes {
+            guest: peer(7, 2 + index),
+            launcher: peer(11, 5 + index),
+            updater: peer(3, index),
+            control_object: nz(17 + 2 * index),
+            reply_object: nz(18 + 2 * index),
+            reply_token: nz((5 << 32) + index),
+        });
+        let bindings = [1, 2].map(|generation| Binding {
+            operation: StreamOperation {
+                provider_generation: nz(generation),
+                stream: nz(3 + generation),
+                ..BINDING.operation
+            },
+            circuit: nz(generation),
+        });
+        let transports = bindings.map(|binding| Inert {
+            circuit: Some(binding.circuit),
+            ..Inert::default()
+        });
+        let mut owners =
+            bindings.map(|binding| OwnerKey::new(binding.operation.provider_generation));
+        let install = bindings.map(|binding| Control::Install.encode(binding));
+        let acquire = bindings.map(|binding| frame_for(ACQUIRE_BOUND, 1, 0, binding));
+        let [first_scope, sibling_scope] = scopes;
+        let [first_binding, sibling_binding] = bindings;
+        let retire = frame_for(RETIRE, 2, 0, first_binding);
+        let finish_retire = frame_for(RETIRE, 3, 0, first_binding);
+        let drain = Control::Drain.encode(first_binding);
+        let release = Control::Release.encode(first_binding);
+        let read_sibling = frame_for(2, 2, 1, sibling_binding);
+        let events = core::array::from_fn::<_, 2, _>(|index| {
+            RefCell::new(Delivery::new(
+                scopes[index].launcher.task_token(),
+                &install[index],
+            ))
+        });
+        let confirmations = [Cell::new(None), Cell::new(None)];
+        let mut activations = owners
+            .each_mut()
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let scope = scopes[index];
+                let updater = Dispatcher::from_launch(scope.updater.task_token())
+                    .unwrap()
+                    .updater;
+                let (provider, admission) =
+                    Provider::bind(key, updater, 10, &transports[index], || 2);
+                let selected = Selected::new(provider, admission)
+                    .with_binding(bindings[index])
+                    .unwrap();
+                let route = Route {
+                    scope,
+                    event: &events[index],
+                    confirmation: &confirmations[index],
+                };
+                let mut offer = Some(LaunchHandoff::from_installed(scope, Some(selected), route));
+                let mut startup = Startup::take_handoff(scope.guest, &mut offer).unwrap();
+                assert_eq!(startup.serve_once(), Ok(Step::Owner(Progress::Armed(10))));
+                *events[index].borrow_mut() =
+                    Delivery::new(scope.updater.task_token(), &acquire[index]);
+                assert_eq!(startup.serve_once(), Ok(Step::UpdaterReply));
+                events[index]
+                    .borrow()
+                    .assert_reply(1, Status::Ready, 0, &bindings[index].encode());
+                startup
+            });
+        let mut first = activations.next().unwrap();
+        let mut sibling = activations.next().unwrap();
+
+        assert_eq!(sibling.release_status(), StartupReleaseStatus::NotReleased);
+        *events[0].borrow_mut() = Delivery::new(first_scope.updater.task_token(), &retire);
+        assert_eq!(first.serve_once(), Ok(Step::UpdaterReply));
+        events[0]
+            .borrow()
+            .assert_reply(2, Status::Pending, 0, &first_binding.encode());
+
+        transports[0].ack.set(true);
+        *events[0].borrow_mut() = Delivery::new(first_scope.launcher.task_token(), &drain);
+        assert_eq!(first.serve_once(), Ok(Step::Owner(Progress::Drained)));
+        *events[0].borrow_mut() = Delivery::new(first_scope.updater.task_token(), &finish_retire);
+        assert_eq!(first.serve_once(), Ok(Step::UpdaterReply));
+        events[0]
+            .borrow()
+            .assert_reply(3, Status::Ready, 0, &first_binding.encode());
+
+        *events[0].borrow_mut() = Delivery::new(first_scope.launcher.task_token(), &release);
+        assert_eq!(first.serve_once(), Ok(Step::Released));
+        assert_eq!(
+            first.release_status(),
+            StartupReleaseStatus::AwaitingLauncherConfirmation
+        );
+        confirmations[0].set(Some(ReleaseCompletion {
+            binding: first_binding,
+            network: first_scope.guest,
+            launcher: first_scope.launcher,
+            updater: first_scope.updater,
+            control_object: first_scope.control_object,
+            reply_object: first_scope.reply_object,
+        }));
+        assert!(first.poll_release_completion());
+        assert!(confirmations[0].get().is_none());
+
+        for _ in 0..2 {
+            assert_eq!(first.release_status(), StartupReleaseStatus::Confirmed);
+            assert_eq!(sibling.release_status(), StartupReleaseStatus::NotReleased);
+        }
+        assert_eq!(
+            (transports[0].fences.get(), transports[0].drain_polls.get()),
+            (1, 2)
+        );
+        assert_eq!(
+            (transports[1].fences.get(), transports[1].drain_polls.get()),
+            (0, 0)
+        );
+        assert_eq!(transports[1].calls.get(), 0);
+
+        *events[1].borrow_mut() = Delivery::new(sibling_scope.updater.task_token(), &read_sibling);
+        assert_eq!(sibling.serve_once(), Ok(Step::UpdaterReply));
+        let mut payload = sibling_binding.encode().to_vec();
+        payload.push(17);
+        events[1]
+            .borrow()
+            .assert_reply(2, Status::Ready, 1, &payload);
+        assert_eq!(
+            (transports[0].calls.get(), transports[1].calls.get()),
+            (0, 1)
+        );
     }
 
     #[test]
