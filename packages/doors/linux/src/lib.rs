@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod startup;
+
 /// A nonzero, normalized x86-64 Linux kernel signal number.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SignalNumber(u8);

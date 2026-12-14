@@ -11,6 +11,29 @@ resources, and retirement. [Architecture](../../docs/WINE_MICROVM.md#architectur
 | Windows startup and exit | [Windows Core](core/src/lib.rs) re-exports the Common modules and owns Win32 handles, accepted UTF-16 parameters, and the full unsigned Windows exit value. The existing offline fixture selects stdout using STD_OUTPUT_HANDLE and checks a separate buffer grant. A caller preparing a fixture can limit that borrow to the smaller of the logical stdout budget and the available owner-lent storage. An absent budget or grant leaves stdout unavailable in this model. A granted zero-length window permits selection with zero byte capacity. An accepted command line carries no right to open a path or device. [Command-line intake](core/src/command_line.rs#L57) · [Hosted replay](core/fixtures/replay_x64_calls.rs#L176) |
 | Linux termination | [Doors Linux](linux/src/lib.rs) owns wait-facing termination values for x86-64. Normal completion carries an eight-bit exit value. Signal termination carries a distinct signal number. The ordinary child wait decoder also distinguishes a stop and a continuation without converting them into terminal results. Linux consumers can opt into Common separately for layout and bytes. ELF validation, entry conventions and syscall decoding remain planned. [Linux wait semantics](https://man7.org/linux/man-pages/man2/wait.2.html) |
 
+## Linux startup argument tables
+
+[Doors Linux](linux/src/startup.rs) describes the argument and environment
+prefix inside a slice the caller already owns. Supply a byte offset from a
+logically 16-byte-aligned origin and the two entry counts. The first
+eight-byte word is the argument count. Each following table is a contiguous
+range of eight-byte slots. Its exclusive end names the null word that
+terminates that table. Both null words occupy space even for empty tables.
+The helper uses only the slice length and bounds both counts before
+calculating byte offsets.
+
+The AMD64 entry alignment applies to the count word. The prefix ends
+immediately after the environment null word, with no padding before the
+future auxiliary vector. The helper reserves no bytes for auxiliary entries,
+their `AT_NULL` terminator, or the argument and environment strings. An
+empty table is a value-level test case. Linux v6.12 normalizes an empty
+argument list on the ordinary exec path. [AMD64 psABI, Process Initialization](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/e1ce098331da5dbd66e1ffc74162380bcc213236/x86-64-ABI/low-level-sys-info.tex) · [Linux v6.12 ELF table ordering](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c) · [Linux v6.12 exec argument normalization](https://github.com/torvalds/linux/blob/v6.12/fs/exec.c)
+
+The future installed owner must validate actual entry alignment, admission
+and backing separately. This contract returns only offsets. ELF loading,
+slot values, stack placement, syscall execution, and runtime qualification
+remain outside this checkpoint.
+
 ## Compile-only checks
 
 Use the pinned Oracle compiler for non-elevated Windows and non-root Debian.
@@ -24,6 +47,7 @@ The standard compiler sysroot supplies core.
 | Common-only consumer | Compile Common's src/lib.rs with no project externs. Compile a small no_std consumer with only mrml_doors_common as an external crate. Construct or receive an ApplicationLaunchLayout and use console_bytes::append on caller-supplied storage. The consumer can borrow just the resulting prefix. |
 | Linux terminal values | Compile linux/src/lib.rs as mrml_doors_linux with no project externs. Compile [the fixture](linux/fixtures/termination.rs) with --extern mrml_doors_linux pointing to that metadata. Its compile-time assertions keep a normal exit of 143 distinct from termination by signal 15 and check the signal-number bounds. Additional assertions decode ordinary exit, signal, stop, and continuation words. |
 | Windows startup and bounded stdout | Compile Windows Core with Common and build a consumer using those two metadata files. Accept an existing ConsoleCommandLine and ApplicationLaunchLayout alongside a separate optional plan budget and lent buffer. Check both capacity limits, absent grants, zero capacity, and the documented stdout selector. A Windows exit value retains every bit independently of the Linux model. |
+| Linux startup argument tables | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/startup_arguments.rs) against that metadata. It checks table bounds, empty and one-argument shapes, and an aligned multiword prefix. |
 
 These checks type-check data and policy boundaries without starting a guest or
 loading an application. Existing Windows callers can continue to use Core's
