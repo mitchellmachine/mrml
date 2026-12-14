@@ -472,6 +472,10 @@ The existing `mrml-git cat-file -s OBJECT` keeps its ordinary behavior,
 including `-s HEAD`. For an accepted blob, the opt-in form's output
 matches stock `git cat-file -s FULL_BLOB_ID`.
 
+Use `mrml-git cat-file blob FULL_BLOB_ID` to emit the verified blob's
+exact bytes without adding a newline. This form uses the same primary
+checkout, exact-ID, object-type and 16 MiB limits as the opt-in size query.
+
 ## Listing direct entries of a single tree
 
 From an ordinary primary checkout root, use

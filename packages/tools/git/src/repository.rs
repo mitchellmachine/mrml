@@ -1132,6 +1132,11 @@ impl Repository {
 
     /// Report the decoded size of an exact blob in an admitted primary checkout.
     pub fn verified_primary_blob_size_at(start: &str, revision: &str) -> Result<usize, RepositoryError> {
+        Self::verified_primary_blob_bytes_at(start, revision).map(|bytes| bytes.len())
+    }
+
+    /// Read a bounded exact blob from the verified store of an admitted primary checkout.
+    pub fn verified_primary_blob_bytes_at(start: &str, revision: &str) -> Result<Vector<u8>, RepositoryError> {
         let (repo, id) = Self::exact_peel_repository(start, revision)?;
         if repo.linked_admin.is_some() || id.is_zero() {
             return Err(RepositoryError::UnsupportedLayout);
@@ -1143,7 +1148,7 @@ impl Repository {
         if object.contents.len() > crate::diff::MAX_DIFF_OUTPUT {
             return Err(RepositoryError::FileTooLarge);
         }
-        Ok(object.contents.len())
+        Ok(object.contents)
     }
 
     /// Verify one full local object ID without following an annotated tag.

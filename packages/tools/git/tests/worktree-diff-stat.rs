@@ -2357,7 +2357,9 @@ fn worktree_location_fixture(
 
 
 
-fn staged_blob_size_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+fn staged_blob_size_fixture(
+    stock: &Path, native: &Path, root: &Path, format: &str, typed_only: bool,
+) {
     use std::io::Write;
 
     let scope = root.join(format);
@@ -2402,12 +2404,6 @@ fn staged_blob_size_fixture(stock: &Path, native: &Path, root: &Path, format: &s
     let tag = git_id(&["rev-parse", "binary-tag"]);
     let commit = git_id(&["rev-parse", "HEAD"]);
     let tree = git_id(&["rev-parse", "HEAD^{tree}"]);
-    let oversize = primary.join("oversize.bin");
-    let mut file = fs::File::create(oversize).unwrap();
-    file.write_all(b"\xff").unwrap();
-    file.set_len((16 << 20) + 1).unwrap();
-    drop(file);
-    let too_large = git_id(&["hash-object", "-w", "--", "oversize.bin"]);
 
     let before = ref_inventory_snapshot(&scope);
     let compare = |cwd: &Path, args: &[&str], expected: Option<&[u8]>| {
@@ -2432,6 +2428,29 @@ fn staged_blob_size_fixture(stock: &Path, native: &Path, root: &Path, format: &s
         let actual = run(native, cwd, &scope, args);
         assert!(!actual.status.success() && actual.stdout.is_empty(), "{format}: {cwd:?}: {args:?}: {actual:?}");
     };
+    for ((_, bytes), id) in files.iter().zip(&blob_ids) {
+        compare(&primary, &["cat-file", "blob", id], Some(bytes));
+        let size = format!("{}\n", bytes.len());
+        compare(&primary, &["cat-file", "-s", id], Some(size.as_bytes()));
+    }
+    compare(&scope, &["-C", "primary", "cat-file", "blob", &blob_ids[0]], Some(files[0].1));
+    for operand in ["HEAD", &commit, &tree, &tag] {
+        refuses(&primary, &["cat-file", "blob", operand]);
+    }
+    refuses(&linked, &["cat-file", "blob", &blob_ids[0]]);
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 4 typed blob and 3 ordinary size stock comparisons; 5 typed refusals; metadata unchanged");
+    if typed_only {
+        return;
+    }
+
+    let oversize = primary.join("oversize.bin");
+    let mut file = fs::File::create(oversize).unwrap();
+    file.write_all(b"\xff").unwrap();
+    file.set_len((16 << 20) + 1).unwrap();
+    drop(file);
+    let too_large = git_id(&["hash-object", "-w", "--", "oversize.bin"]);
+    let before = ref_inventory_snapshot(&scope);
     let binary_id = &blob_ids[0];
     let missing = "f".repeat(binary_id.len());
     let wrong_width = "a".repeat(if format == "sha1" { 64 } else { 40 });
@@ -3362,12 +3381,14 @@ fn exact_object_fixture(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [stock, native, root, mode] = args.as_slice() && mode == "--staged-blob-size" {
+    if let [stock, native, root, mode] = args.as_slice()
+        && matches!(mode.to_str(), Some("--staged-blob-size" | "--typed-blob-bytes"))
+    {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
         fs::create_dir(root).unwrap();
         for format in ["sha1", "sha256"] {
-            staged_blob_size_fixture(stock, native, root, format);
+            staged_blob_size_fixture(stock, native, root, format, mode == "--typed-blob-bytes");
         }
         return;
     }

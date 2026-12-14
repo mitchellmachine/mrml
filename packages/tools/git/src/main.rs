@@ -639,6 +639,7 @@ fn help() {
         "[-C PATH] ls-tree -z <full-tree-id>",
         "[-C PATH] ls-tree --name-only -z <full-tree-id>",
         "[-C PATH] ls-tree --object-only <full-tree-id>",
+        "[-C PATH] cat-file blob <full-blob-id>",
         "[-C PATH] tag-sign <name> <message>",
         "[-C PATH] stash [list|push [message]|pop]",
     ] {
@@ -4135,6 +4136,15 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 .map_err(|error| anyhow!("{}", error))?;
             mrml_runtime::write_stdout(format_args!("{size}\n"))
                 .map_err(|error| anyhow!("{}", error))?;
+            Ok(())
+        }
+        "cat-file" if matches!(tail, [kind, _] if kind == "blob") => {
+            check_exact_graph_query_environment()?;
+            let bytes = Repository::verified_primary_blob_bytes_at(repository.unwrap_or("."), &tail[1])
+                .map_err(|error| anyhow!("{}", error))?;
+            if !mrml_runtime::write_stdout_bytes(&bytes) {
+                return Err(anyhow!("cat-file output incomplete"));
+            }
             Ok(())
         }
         "cat-file" if tail.len() == 2 => {
