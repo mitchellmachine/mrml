@@ -20,6 +20,7 @@ pub use mrml_tor::wire::versions::{INITIAL_OFFER_CAPACITY, InitialOffer};
 mod tests {
     use super::*;
     use mrml_tor::wire::{RELAY_BODY_LEN, cell::Framing, cell_feed::CellFeed};
+    use mrml_tor::wire::versions::InitialOfferError;
 
     const V4: &[u8] = &[0, 0, 7, 0, 2, 0, 4];
     const V5: &[u8] = &[0, 0, 7, 0, 4, 0, 4, 0, 5];
@@ -40,6 +41,35 @@ mod tests {
             assert_eq!(link.version(), version);
             assert!(tail.is_empty());
         }
+    }
+
+    #[test]
+    fn completed_offer_returns_once_and_leaves_cell_bytes_untouched() {
+        let padding = [0; 5 + RELAY_BODY_LEN];
+        let mut coalesced = [0; V5.len() + 5 + RELAY_BODY_LEN];
+        coalesced[..V5.len()].copy_from_slice(V5);
+        coalesced[V5.len()..].copy_from_slice(&padding);
+
+        let mut storage = [0; INITIAL_OFFER_CAPACITY];
+        let mut initial = InitialOffer::new(&mut storage);
+        let mut chunk = &coalesced[..];
+        let link = initial.receive(&mut chunk).unwrap().unwrap();
+        assert_eq!(link.version(), 5);
+        let suffix = &coalesced[V5.len()..];
+
+        assert_eq!(chunk, suffix);
+        assert_eq!(
+            initial.receive(&mut chunk),
+            Err(InitialOfferError::AlreadyFinished)
+        );
+        assert_eq!(chunk, suffix);
+        assert_eq!(chunk.as_ptr(), suffix.as_ptr());
+
+        let mut cell_storage = [0; 5 + RELAY_BODY_LEN];
+        let mut feed = CellFeed::new(&link, &mut cell_storage);
+        feed.append(chunk).unwrap();
+        assert_eq!(feed.next_cell().unwrap().unwrap().encoded, padding);
+        assert!(feed.unread().is_empty());
     }
 
     #[test]

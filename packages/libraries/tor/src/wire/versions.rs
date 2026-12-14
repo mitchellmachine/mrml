@@ -69,6 +69,15 @@ impl Negotiated {
 /// Caller storage for the five-byte initial header and at most 64 offer bytes.
 pub const INITIAL_OFFER_CAPACITY: usize = INITIAL_HEADER_LEN + MAX_BODY;
 
+/// Failure while collecting a single initial VERSIONS offer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitialOfferError {
+    /// This reader already completed or returned an offer error.
+    AlreadyFinished,
+    /// The first offer failed validation or exceeded the buffer limit.
+    Offer(Error),
+}
+
 /// Incrementally buffers one initial VERSIONS cell in caller-owned storage.
 ///
 /// The caller retains any bytes that follow the offer. The selected version
@@ -77,6 +86,7 @@ pub const INITIAL_OFFER_CAPACITY: usize = INITIAL_HEADER_LEN + MAX_BODY;
 pub struct InitialOffer<'a> {
     storage: &'a mut [u8; INITIAL_OFFER_CAPACITY],
     received: usize,
+    finished: bool,
 }
 
 impl<'a> InitialOffer<'a> {
@@ -84,13 +94,19 @@ impl<'a> InitialOffer<'a> {
         Self {
             storage,
             received: 0,
+            finished: false,
         }
     }
 
     /// On `Ok(None)`, the chunk has been consumed into the incomplete offer.
     /// On `Ok(Some(_))`, `input` begins at the first byte after the offer.
-    /// Stop using this instance after completion or an error.
-    pub fn receive(&mut self, input: &mut &[u8]) -> Result<Option<Negotiated>, Error> {
+    /// Once this method completes or returns an offer error, later calls
+    /// return [InitialOfferError::AlreadyFinished] and leave input untouched.
+    pub fn receive(&mut self, input: &mut &[u8]) -> Result<Option<Negotiated>, InitialOfferError> {
+        if self.finished {
+            return Err(InitialOfferError::AlreadyFinished);
+        }
+
         self.fill_through(INITIAL_HEADER_LEN, input);
         if self.received < INITIAL_HEADER_LEN {
             return Ok(None);
@@ -100,13 +116,17 @@ impl<'a> InitialOffer<'a> {
         let body_len = u16::from_be_bytes([self.storage[3], self.storage[4]]);
         let end = INITIAL_HEADER_LEN + usize::from(body_len);
         if end > self.storage.len() {
-            return Err(Error::OfferTooLarge);
+            self.finished = true;
+            return Err(InitialOfferError::Offer(Error::OfferTooLarge));
         }
         self.fill_through(end, input);
         if self.received < end {
             return Ok(None);
         }
-        Negotiated::from_initial(&self.storage[..end]).map(Some)
+        self.finished = true;
+        Negotiated::from_initial(&self.storage[..end])
+            .map(Some)
+            .map_err(InitialOfferError::Offer)
     }
 
     fn fill_through(&mut self, end: usize, input: &mut &[u8]) {
