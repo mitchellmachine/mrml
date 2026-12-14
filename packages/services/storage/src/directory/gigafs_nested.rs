@@ -33,12 +33,32 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         parent: StorageObjectId,
         name: StorageName,
     ) -> Result<StorageObjectId, GigaFsModelError> {
+        Ok(self.entry(parent, name)?.object())
+    }
+
+    /// Reads the native name, kind and stable ID under an explicit parent.
+    /// An expected ID binds the read to that exact child.
+    pub fn inspect(
+        &self,
+        parent: StorageObjectId,
+        name: StorageName,
+        expected: Option<StorageObjectId>,
+    ) -> Result<(StorageName, StorageObjectKind, StorageObjectId), GigaFsModelError> {
+        let entry = self.entry(parent, name)?;
+        if expected.is_some_and(|id| id != entry.object()) {
+            return Err(GigaFsModelError::StaleObject);
+        }
+        Ok((entry.name(), entry.kind(), entry.object()))
+    }
+
+    fn entry(
+        &self,
+        parent: StorageObjectId,
+        name: StorageName,
+    ) -> Result<DirectoryEntry, DirectoryError> {
         let directory = self.directory(parent)?;
         let index = directory.find_name(name).ok_or(DirectoryError::NotFound)?;
-        Ok(directory
-            .entry(index)
-            .ok_or(DirectoryError::InvalidState)?
-            .object())
+        directory.entry(index).ok_or(DirectoryError::InvalidState)
     }
 
     /// Resolves at most D exact native components from an explicit directory.
@@ -367,5 +387,77 @@ mod tests {
             .unwrap();
         assert_eq!(file, StorageObjectId::new(volume(), 3).unwrap());
         assert_eq!(model.lookup(child, name("file")), Ok(file));
+    }
+
+    #[test]
+    fn inspection_is_exact_and_keeps_the_parent_cursor_valid() {
+        let mut model = GigaFsNestedModel::<4, 3>::new(volume()).unwrap();
+        let root = model.root();
+        let left = model
+            .create(root, name("left"), StorageObjectKind::Directory)
+            .unwrap();
+        let right = model
+            .create(root, name("right"), StorageObjectKind::Directory)
+            .unwrap();
+        let file = model
+            .create(left, name("old"), StorageObjectKind::File)
+            .unwrap();
+        let child = model
+            .create(right, name("old"), StorageObjectKind::Directory)
+            .unwrap();
+        assert_eq!(
+            model.inspect(left, name("old"), Some(file)),
+            Ok((name("old"), StorageObjectKind::File, file))
+        );
+        assert_eq!(
+            model.inspect(right, name("old"), None),
+            Ok((name("old"), StorageObjectKind::Directory, child))
+        );
+
+        model.rename(left, name("old"), file, name("new")).unwrap();
+        let replacement = model
+            .create(left, name("old"), StorageObjectKind::File)
+            .unwrap();
+        let mut page = [(name("sentinel"), root)];
+        let cursor = model
+            .enumerate_page(left, None, &mut page)
+            .unwrap()
+            .1
+            .unwrap();
+        let dir = model.directory(left).unwrap();
+        let before = (dir.len(), dir.generation());
+
+        assert_eq!(
+            model.inspect(left, name("new"), Some(file)),
+            Ok((name("new"), StorageObjectKind::File, file))
+        );
+        assert_eq!(
+            model.inspect(left, name("old"), Some(file)),
+            Err(GigaFsModelError::StaleObject)
+        );
+        assert_eq!(
+            model.inspect(right, name("old"), Some(file)),
+            Err(GigaFsModelError::StaleObject)
+        );
+        assert_eq!(
+            model.inspect(left, name("New"), None),
+            Err(DirectoryError::NotFound.into())
+        );
+        assert_eq!(
+            model.inspect(file, name("old"), None),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        let missing = StorageObjectId::new(volume(), 99).unwrap();
+        assert_eq!(
+            model.inspect(missing, name("old"), None),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        let dir = model.directory(left).unwrap();
+        assert_eq!((dir.len(), dir.generation()), before);
+        assert_eq!(
+            model.enumerate_page(left, Some(cursor), &mut page),
+            Ok((1, None))
+        );
+        assert_eq!(page, [(name("old"), replacement)]);
     }
 }

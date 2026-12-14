@@ -49,6 +49,11 @@ checks the exact parent ID and that directory's mutation generation. Changes
 to a different parent's children leave the continuation valid. The nested
 model has no cross-parent moves or removal.
 
+Nested inspection reads a child's native name, kind, and stable ID under
+an explicit parent. An optional expected ID rejects a stale name binding.
+Inspection leaves the directory generation and outstanding continuations
+intact.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text
