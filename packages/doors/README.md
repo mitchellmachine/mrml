@@ -22,10 +22,13 @@ ABI falls back to its host OS. JIT compilation will be optional, off by
 default, and enabled only for a guest policy that can enforce separation
 between writable and executable memory.
 
+[Windows and Linux dependency boundaries](ABI_BOUNDARY.md)
+
 ## Source layout
 
 | Component | Source home |
 | --- | --- |
+| Shared Doors values | [common](common/mrml.toml) provides bounded console byte storage and value-only entry and stack ranges. |
 | Portable Windows-facing core | [core](core/mrml.toml) owns named imports, guest-local console state and exit semantics. Its Rust tests and reference fixture live beside the core. |
 | Offline PE inspection and import planning | [pe](pe/mrml.toml) owns the console profile and import rules. [Inspect the fixture](../../docs/WINE_PE_INSPECTION.md). |
 | Windows ABI and API families | The [x64 console adapter](core/src/x64/mod.rs) translates checked callee frames into guest-local typed operations. [ABI and replay](../../docs/WINE_X64_CALL_ADAPTER.md). |
@@ -59,6 +62,7 @@ refuses an empty program token, leading separators, and unclosed quotes.
 before creating a fixture and retains the parsed arguments for Rust callers.
 The caller supplies any stdout grant separately. Fixtures created without
 startup input still have no command-line value. The console fixture keeps
-its three named imports. Process command-line retrieval, Shell parsing and
-guest startup integration remain outside this checkpoint.
+its three named imports. The separate hosted x64 model can bind and read
+the accepted process command line from an exact read-only fixture view.
+The default import profile retains its original three operations.
 [GetCommandLineW](https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-getcommandlinew) · [CommandLineToArgvW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw)
