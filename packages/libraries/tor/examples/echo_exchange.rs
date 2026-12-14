@@ -1,11 +1,16 @@
-//! Example module for a byte protocol that echoes input. Uses only
-//! `mrml_tor` and `core` and is exercised by the localhost Tor fixture.
+//! Bounded echo exchange over an already admitted outbound Tor stream.
+//! This module uses only `mrml_tor` and `core`. The localhost test fixture
+//! supplies its own stream when it exercises the exchange.
 //!
-//! Pass in a stream obtained through `ConsumerSlot::connect` with a trusted
-//! allocator. Drive `poll_open` before calling `EchoExchange::poll`. When
-//! a poll is pending, resume it through the application's scheduler.
-//! Use nonempty scratch space. On completion or error, cancel the stream
-//! and poll retirement before trying to reuse that consumer's slot.
+//! Obtain the stream through `mrml_tor::ConsumerSlot::connect` with a trusted
+//! allocator that authorizes the exact request. Drive `OutboundStream::poll_open`
+//! until it returns `Poll::Ready(())`, then call `EchoExchange::poll` with
+//! nonempty scratch space. Resume pending operations through the caller's
+//! scheduler.
+//!
+//! On completion or error, call `OutboundStream::cancel` and drive
+//! `OutboundStream::poll_retire` until the owner confirms drain before
+//! reusing the slot. A failed drain leaves the slot unavailable.
 
 use core::task::Poll;
 use mrml_tor::{CircuitTransport, Error, OutboundStream};
