@@ -646,7 +646,9 @@ markers are reports, not automated legal conclusions. Do not claim supply-chain
 provenance before implementation.
 
 Build semantics are equivalent on Windows and Linux despite host-specific tools
-beneath `mrml`. Cross-compilation is normal. Manifests never encode shell-specific
+beneath `mrml`. The frontend can cross-compile for MRML native and x86-64 UEFI.
+An explicit `--target windows` requires a Windows host, and `--target linux`
+requires a Linux host. Manifests never encode shell-specific
 PowerShell-versus-Bash behavior as package meaning.
 
 ## Results, tests, and roadmap
