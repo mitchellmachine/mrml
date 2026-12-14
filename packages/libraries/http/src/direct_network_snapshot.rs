@@ -1,4 +1,5 @@
 use core::net::{Ipv4Addr, SocketAddr};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 
 use mrml_runtime::Shared;
@@ -27,6 +28,101 @@ pub trait DirectNetworkOwner: DirectRoutePolicy {
     ) -> Option<Shared<EncryptedResolver>>;
 }
 
+/// Tracks notifications from one existing platform route observation scope.
+/// Register that scope's notifications before collecting owner state. Also
+/// invalidate on changes to the resolver or admission that the scope covers.
+/// Notifications can only invalidate. They do not establish socket binding
+/// or guarantee that the OS has delivered every event.
+pub struct DirectNetworkChanges {
+    revision: AtomicUsize,
+}
+
+impl Default for DirectNetworkChanges {
+    fn default() -> Self {
+        Self {
+            revision: AtomicUsize::new(1),
+        }
+    }
+}
+
+impl DirectNetworkChanges {
+    /// Invalidate previously observed owner state after a reported change.
+    pub fn invalidate(&self) {
+        let mut revision = self.revision.load(Ordering::Acquire);
+        while revision != 0 {
+            let next = revision.checked_add(1).unwrap_or(0);
+            match self.revision.compare_exchange_weak(
+                revision,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(current) => revision = current,
+            }
+        }
+    }
+
+    /// Stop using this event source after shutdown or a gap in observation.
+    /// Start a new subscription and collect fresh owner state to recover.
+    pub fn retire(&self) {
+        self.revision.store(0, Ordering::Release);
+    }
+
+    /// Sample the existing owner within a single observation revision.
+    /// Collect current, already admitted state from the same platform scope
+    /// that feeds these notifications.
+    pub fn observe<O: DirectNetworkOwner>(
+        &self,
+        collect: impl FnOnce() -> Result<O, HappyEyeballsError>,
+    ) -> Result<ObservedDirectNetwork<'_, O>, HappyEyeballsError> {
+        let stamp = ObservationStamp {
+            changes: self,
+            revision: self.revision.load(Ordering::Acquire),
+        };
+        if stamp.revision == 0 {
+            return Err(HappyEyeballsError::NetworkChanged);
+        }
+        let owner = collect();
+        if !stamp.is_current() {
+            return Err(HappyEyeballsError::NetworkChanged);
+        }
+        Ok(ObservedDirectNetwork {
+            owner: owner?,
+            stamp,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ObservationStamp<'a> {
+    changes: &'a DirectNetworkChanges,
+    revision: usize,
+}
+
+impl ObservationStamp<'_> {
+    fn is_current(self) -> bool {
+        self.changes.revision.load(Ordering::Acquire) == self.revision
+    }
+}
+
+/// An existing owner sampled under a platform notification revision.
+pub struct ObservedDirectNetwork<'a, O: DirectNetworkOwner> {
+    owner: O,
+    stamp: ObservationStamp<'a>,
+}
+
+impl<O: DirectNetworkOwner> ObservedDirectNetwork<'_, O> {
+    /// Capture the owner generation and keep checking the observation
+    /// revision throughout the request.
+    pub fn snapshot(&mut self) -> Result<DirectNetworkSnapshot<'_, O>, HappyEyeballsError> {
+        if !self.stamp.is_current() {
+            return Err(HappyEyeballsError::NetworkChanged);
+        }
+        DirectNetworkSnapshot::capture_with_observation(&mut self.owner, Some(self.stamp))
+    }
+}
+
 /// A borrowed view of one existing policy and its generation's resolver.
 /// Capture conveys no socket rights. The owner remains responsible for
 /// binding actual resolver and destination sockets to its network.
@@ -37,10 +133,21 @@ pub struct DirectNetworkSnapshot<'a, O: DirectNetworkOwner> {
 
 impl<'a, O: DirectNetworkOwner> DirectNetworkSnapshot<'a, O> {
     pub fn capture(owner: &'a mut O) -> Result<Self, HappyEyeballsError> {
+        Self::capture_with_observation(owner, None)
+    }
+
+    fn capture_with_observation(
+        owner: &'a mut O,
+        observation: Option<ObservationStamp<'a>>,
+    ) -> Result<Self, HappyEyeballsError> {
         let generation = owner
             .active_generation()
             .ok_or(HappyEyeballsError::NetworkChanged)?;
-        let mut route = SnapshotRoute { owner, generation };
+        let mut route = SnapshotRoute {
+            owner,
+            generation,
+            observation,
+        };
         if !route.network_is_current() {
             return Err(HappyEyeballsError::NetworkChanged);
         }
@@ -72,11 +179,13 @@ impl<'a, O: DirectNetworkOwner> DirectNetworkSnapshot<'a, O> {
 struct SnapshotRoute<'a, O: DirectNetworkOwner> {
     owner: &'a mut O,
     generation: O::Generation,
+    observation: Option<ObservationStamp<'a>>,
 }
 
 impl<O: DirectNetworkOwner> SnapshotRoute<'_, O> {
     fn generation_is_current(&self) -> bool {
         self.owner.active_generation() == Some(self.generation)
+            && self.observation.is_none_or(ObservationStamp::is_current)
     }
 
     fn observe<T>(&self, read: impl FnOnce(&O) -> T) -> Result<T, HappyEyeballsError> {
@@ -262,6 +371,97 @@ mod tests {
             }
             self.replace_on(ReplaceOn::Resolver);
             self.resolver.clone()
+        }
+    }
+
+    #[test]
+    fn platform_change_invalidates_snapshot_and_requires_fresh_observation() {
+        let changes = DirectNetworkChanges::default();
+        let generation = Cell::new(Some(1));
+        let mut observed = changes.observe(|| Ok(Owner::new(&generation))).unwrap();
+        {
+            let mut snapshot = observed.snapshot().unwrap();
+            assert_eq!(
+                snapshot.selected_source(ENDPOINT, DirectTransport::Quic),
+                Ok(snapshot.route.owner.source)
+            );
+
+            changes.invalidate();
+            assert_eq!(generation.get(), Some(1));
+            assert!(matches!(
+                Client::new().get_happy_eyeballs_on_snapshot(
+                    "https://localhost/",
+                    &[],
+                    &mut snapshot,
+                    Duration::from_secs(1)
+                ),
+                Err(HappyEyeballsError::NetworkChanged)
+            ));
+            assert_eq!(
+                snapshot.selected_source(ENDPOINT, DirectTransport::Quic),
+                Err(HappyEyeballsError::NetworkChanged)
+            );
+        }
+        assert!(matches!(
+            observed.snapshot(),
+            Err(HappyEyeballsError::NetworkChanged)
+        ));
+
+        generation.set(Some(2));
+        let mut observed = changes.observe(|| Ok(Owner::new(&generation))).unwrap();
+        let snapshot = observed.snapshot().unwrap();
+        assert_eq!(snapshot.generation(), 2);
+        assert!(
+            snapshot
+                .selected_source(ENDPOINT, DirectTransport::Quic)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn platform_change_during_collection_discards_the_observation() {
+        let changes = DirectNetworkChanges::default();
+        let generation = Cell::new(Some(1));
+        assert!(matches!(
+            changes.observe(|| {
+                let owner = Owner::new(&generation);
+                changes.invalidate();
+                Ok(owner)
+            }),
+            Err(HappyEyeballsError::NetworkChanged)
+        ));
+    }
+
+    #[test]
+    fn retired_platform_observation_source_cannot_be_reused() {
+        let generation = Cell::new(Some(1));
+        for changes in [
+            DirectNetworkChanges::default(),
+            DirectNetworkChanges {
+                revision: AtomicUsize::new(usize::MAX),
+            },
+        ] {
+            let mut observed = changes.observe(|| Ok(Owner::new(&generation))).unwrap();
+            if observed.stamp.revision == usize::MAX {
+                changes.invalidate();
+            } else {
+                changes.retire();
+            }
+            changes.invalidate();
+            assert!(matches!(
+                observed.snapshot(),
+                Err(HappyEyeballsError::NetworkChanged)
+            ));
+            let collected = Cell::new(false);
+            assert!(matches!(
+                changes.observe(|| {
+                    collected.set(true);
+                    Ok(Owner::new(&generation))
+                }),
+                Err(HappyEyeballsError::NetworkChanged)
+            ));
+            assert!(!collected.get());
         }
     }
 

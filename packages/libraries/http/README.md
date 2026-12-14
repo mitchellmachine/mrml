@@ -231,10 +231,16 @@ response.
 `DirectNetworkSnapshot` captured from one `DirectNetworkOwner`. The owner
 supplies the configured resolver for its active network and admission
 generation. Source and path observations are checked against that generation.
-Socket binding and generation changes still need a platform owner. The
-existing Windows and Linux host adapters do not publish that snapshot.
-The client checks the generation through request dispatch. A returned
-response uses the existing transport's application I/O lifetime.
+A platform owner can collect its existing state with `DirectNetworkChanges::observe`
+after registering scoped notifications. Reported changes invalidate the observed
+snapshot. Loss of observation or subscription shutdown retires that source, so a
+new subscription must collect fresh state. The client checks both the owner's
+generation and the observation revision through request dispatch.
+
+The existing Windows and Linux adapters still need platform owners to supply
+these notifications and bind actual sockets. Event delivery alone cannot
+guarantee the socket follows the observed route. A returned response uses the
+existing transport's application I/O lifetime.
 
 | Area | Hosted behavior |
 | --- | --- |

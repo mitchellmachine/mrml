@@ -5,7 +5,9 @@ use crate::address_selection::DestinationPreference;
 pub use crate::address_selection::{PathTransport, SelectedSource};
 #[path = "direct_network_snapshot.rs"]
 mod direct_network_snapshot;
-pub use direct_network_snapshot::{DirectNetworkOwner, DirectNetworkSnapshot};
+pub use direct_network_snapshot::{
+    DirectNetworkChanges, DirectNetworkOwner, DirectNetworkSnapshot, ObservedDirectNetwork,
+};
 use crate::dns::{
     DiscoveryAnswer, DnsDiscoveryPoll, DnsError, DnsName, DnsObservation, DnsQuestion, DnsRecord,
     DnsReply, EncryptedResolver, RecordType, answer_https_target, sample_record_index,
