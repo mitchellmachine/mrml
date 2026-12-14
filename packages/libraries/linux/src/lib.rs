@@ -2268,3 +2268,8 @@ mod tests {
         assert!(super::delete_file(path));
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod route_change;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use route_change::RouteChangeMonitor;
