@@ -468,6 +468,22 @@ The walk uses the existing local object decoder and a cumulative
 relationship. Publication and signer verification require separate
 evidence.
 
+## Finding a unique exact local merge base
+
+Use two full IDs in the repository's SHA-1 or SHA-256 format with
+`mrml-git merge-base A B` from a primary or registered linked checkout.
+The command verifies the complete histories of both commits. If there is
+one best common ancestor, it prints its full ID followed by LF and exits
+0. Disjoint histories exit 1 with empty stdout and stderr. Multiple best
+common ancestors, unresolved operands and incomplete or shallow histories
+exit 128 before stdout. Symbolic revisions, abbreviated IDs, grafts,
+replacement refs, alternate stores and bare discovery are outside this
+profile.
+
+Each walk is bounded to 16,384 visited commits and pending IDs. The two
+walks share a 32 MiB decoded commit budget, including loose objects.
+Storage decoding remains bounded by the existing 64 MiB capped-count limit.
+
 ## Counting exact local history up to a limit
 
 Use `mrml-git rev-list --count --max-count=N FULL-COMMIT-ID` from a

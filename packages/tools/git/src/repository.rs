@@ -472,6 +472,8 @@ pub enum RepositoryError {
     WorktreeDirty,
     NoChanges,
     MergeRequired,
+    MultipleMergeBases,
+    GraphByteBudgetExceeded,
     Signing,
     UnsupportedObjectFormat,
 }
@@ -2987,9 +2989,21 @@ impl Repository {
     }
 
     pub fn read_commit(&self, id: ObjectId) -> Result<Commit, RepositoryError> {
+        self.read_commit_with_budget(id, None)
+    }
+
+    fn read_commit_with_budget(
+        &self,
+        id: ObjectId,
+        remaining: Option<&mut usize>,
+    ) -> Result<Commit, RepositoryError> {
         let object = self.read_object(id)?;
         if object.kind != ObjectKind::Commit {
             return Err(RepositoryError::InvalidReference);
+        }
+        if let Some(remaining) = remaining {
+            *remaining = remaining.checked_sub(object.contents.len())
+                .ok_or(RepositoryError::GraphByteBudgetExceeded)?;
         }
         Ok(Commit::parse_with_format(
             &object.contents,
@@ -4721,25 +4735,7 @@ impl Repository {
             .ok_or(RepositoryError::InvalidReference)?;
         let descendant = ObjectId::parse_for(repo.object_format, descendant)
             .ok_or(RepositoryError::InvalidReference)?;
-        if repo.is_shallow()? {
-            return Err(RepositoryError::UnsupportedLayout);
-        }
-        let admin = read_directory(&repo.git_dir)?;
-        if let Some(info) = admin.iter().find(|entry| entry.name.eq_ignore_ascii_case("info")) {
-            if info.name != "info" || info.is_symlink || !info.is_directory
-                || read_directory(&join_path(&repo.git_dir, "info"))?
-                    .iter().any(|entry| entry.name.eq_ignore_ascii_case("grafts"))
-            {
-                return Err(RepositoryError::UnsupportedLayout);
-            }
-        }
-        repo.storage_names_with_pack_metadata(true, true)?;
-        repo.fsck_remaining.set(Some(MAX_FSCK_EXPANSION));
-        if repo.physical_ref_records(true)?.iter()
-            .any(|(name, _)| name.starts_with("refs/replace/"))
-        {
-            return Err(RepositoryError::UnsupportedLayout);
-        }
+        repo.prepare_exact_graph(MAX_FSCK_EXPANSION)?;
 
         // Validate both explicit operands and read the entire descendant walk.
         // Finding the requested ID must not hide an incomplete merge parent.
@@ -4748,6 +4744,74 @@ impl Repository {
             descendant, MAX_WORKTREE_ENTRIES, MAX_WORKTREE_ENTRIES,
         )?;
         Ok(reachable.contains(&ancestor))
+    }
+
+    fn prepare_exact_graph(&self, max_expanded: usize) -> Result<(), RepositoryError> {
+        if self.is_shallow()? {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+        let admin = read_directory(&self.git_dir)?;
+        if let Some(info) = admin.iter().find(|entry| entry.name.eq_ignore_ascii_case("info")) {
+            if info.name != "info" || info.is_symlink || !info.is_directory
+                || read_directory(&join_path(&self.git_dir, "info"))?
+                    .iter().any(|entry| entry.name.eq_ignore_ascii_case("grafts"))
+            {
+                return Err(RepositoryError::UnsupportedLayout);
+            }
+        }
+        self.storage_names_with_pack_metadata(true, true)?;
+        self.fsck_remaining.set(Some(max_expanded));
+        if self.physical_ref_records(true)?.iter()
+            .any(|(name, _)| name.starts_with("refs/replace/"))
+        {
+            return Err(RepositoryError::UnsupportedLayout);
+        }
+
+        Ok(())
+    }
+
+    /// Return the single proven best common ancestor of two full commit IDs.
+    pub fn exact_merge_base_at(
+        start: &str,
+        left: &str,
+        right: &str,
+    ) -> Result<Option<ObjectId>, RepositoryError> {
+        const WALK_LIMIT: usize = 16_384;
+        const EXPANSION_LIMIT: usize = 32 * 1024 * 1024;
+        let (repo, _) = Self::inspect_worktree_at(start, true)?;
+        let left = ObjectId::parse_for(repo.object_format, left)
+            .ok_or(RepositoryError::InvalidReference)?;
+        let right = ObjectId::parse_for(repo.object_format, right)
+            .ok_or(RepositoryError::InvalidReference)?;
+        // Keep storage decoding under the existing capped-count limit.
+        repo.prepare_exact_graph(64 * 1024 * 1024)?;
+        // Charge decoded bytes across both walks, including loose commits.
+        let mut remaining = EXPANSION_LIMIT;
+        let left_ids = Self::walk_reachable_commits(left, WALK_LIMIT, WALK_LIMIT, |id| {
+            Ok(repo.read_commit_with_budget(id, Some(&mut remaining))?.parents)
+        })?;
+        let mut common = Vector::new();
+        let mut dominated = mrml_git_core::ObjectIdSet::new(WALK_LIMIT)
+            .map_err(|_| RepositoryError::TooManyFiles)?;
+        Self::walk_reachable_commits(right, WALK_LIMIT, WALK_LIMIT, |id| {
+            let parents = repo.read_commit_with_budget(id, Some(&mut remaining))?.parents;
+            if left_ids.contains(&id) {
+                common.push(id);
+                // Common ancestry is closed over parents. Every non-best
+                // common ancestor has a common child on a path to a better one.
+                for parent in &parents {
+                    dominated.try_insert(*parent).map_err(|_| RepositoryError::TooManyFiles)?;
+                }
+            }
+            Ok(parents)
+        })?;
+
+        let mut best = common.into_iter().filter(|id| !dominated.contains(id));
+        let base = best.next();
+        if best.next().is_some() {
+            return Err(RepositoryError::MultipleMergeBases);
+        }
+        Ok(base)
     }
 
     /// Count commits from a revision in the selected checkout, including a
@@ -4776,25 +4840,7 @@ impl Repository {
         let (repo, _) = Self::inspect_worktree_at(start, true)?;
         let id = ObjectId::parse_for(repo.object_format, revision)
             .ok_or(RepositoryError::InvalidReference)?;
-        if repo.is_shallow()? {
-            return Err(RepositoryError::UnsupportedLayout);
-        }
-        let admin = read_directory(&repo.git_dir)?;
-        if let Some(info) = admin.iter().find(|entry| entry.name.eq_ignore_ascii_case("info")) {
-            if info.name != "info" || info.is_symlink || !info.is_directory
-                || read_directory(&join_path(&repo.git_dir, "info"))?
-                    .iter().any(|entry| entry.name.eq_ignore_ascii_case("grafts"))
-            {
-                return Err(RepositoryError::UnsupportedLayout);
-            }
-        }
-        repo.storage_names_with_pack_metadata(true, true)?;
-        repo.fsck_remaining.set(Some(64 * 1024 * 1024));
-        if repo.physical_ref_records(true)?.iter()
-            .any(|(name, _)| name.starts_with("refs/replace/"))
-        {
-            return Err(RepositoryError::UnsupportedLayout);
-        }
+        repo.prepare_exact_graph(64 * 1024 * 1024)?;
 
         // A display cap is not permission to stop before proving completeness.
         let count = repo.reachable_commits_bounded(id, MAX_WORKTREE_ENTRIES)?.len();
@@ -4823,22 +4869,35 @@ impl Repository {
         max_commits: usize,
         max_pending: usize,
     ) -> Result<Vector<ObjectId>, RepositoryError> {
+        let mut commits = Vector::new();
+        Self::walk_reachable_commits(start, max_commits, max_pending, |id| {
+            let parents = self.read_commit(id)?.parents;
+            commits.push(id);
+            Ok(parents)
+        })?;
+        Ok(commits)
+    }
+
+    fn walk_reachable_commits(
+        start: ObjectId,
+        max_commits: usize,
+        max_pending: usize,
+        mut read_parents: impl FnMut(ObjectId) -> Result<Vector<ObjectId>, RepositoryError>,
+    ) -> Result<mrml_git_core::ObjectIdSet, RepositoryError> {
         let mut pending = Vector::from([start]);
         let mut seen = mrml_git_core::ObjectIdSet::new(max_commits)
             .map_err(|_| RepositoryError::TooManyFiles)?;
-        let mut commits = Vector::new();
         while let Some(id) = pending.pop() {
             if !seen.try_insert(id).map_err(|_| RepositoryError::TooManyFiles)? {
                 continue;
             }
-            let commit = self.read_commit(id)?;
-            if commit.parents.len() > max_pending.saturating_sub(pending.len()) {
+            let parents = read_parents(id)?;
+            if parents.len() > max_pending.saturating_sub(pending.len()) {
                 return Err(RepositoryError::TooManyFiles);
             }
-            commits.push(id);
-            pending.extend(commit.parents.iter().copied());
+            pending.extend(parents);
         }
-        Ok(commits)
+        Ok(seen)
     }
 
     pub fn stage(&self, paths: &[Text]) -> Result<(), RepositoryError> {
@@ -6576,6 +6635,8 @@ impl fmt::Display for RepositoryError {
             Self::MergeRequired => {
                 formatter.write_str("non-fast-forward merge requires native three-way merge")
             }
+            Self::MultipleMergeBases => formatter.write_str("multiple best common ancestors"),
+            Self::GraphByteBudgetExceeded => formatter.write_str("commit graph exceeds the decoded byte budget"),
             Self::Signing => formatter.write_str("Git signature is missing or invalid"),
             Self::UnsupportedObjectFormat => {
                 formatter.write_str("unsupported or inconsistent Git repository object format")

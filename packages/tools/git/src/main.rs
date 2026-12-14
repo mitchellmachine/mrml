@@ -611,6 +611,7 @@ fn help() {
         "[-C PATH] signing <configure|auto|status|off|verify|verify-tag> ...",
         "[-C PATH] notes --ref=mrml-ml-dsa-65-v1 list <exact-commit-id>",
         "[-C PATH] tag [name] | tag --list [pattern...]",
+        "[-C PATH] merge-base <full-commit-id> <full-commit-id>",
         "[-C PATH] merge-base --is-ancestor <full-commit-id> <full-commit-id>",
         "[-C PATH] rev-list --count --max-count=N <full-commit-id>",
         "[-C PATH] symbolic-ref [--short] [-q] HEAD",
@@ -2301,6 +2302,16 @@ fn rev_parse_abbreviated_head(repository: Option<&str>, args: &[Text]) -> Result
     Ok(())
 }
 
+fn check_exact_graph_query_environment() -> Result<()> {
+    check_worktree_query_environment()?;
+    for key in ["GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"] {
+        if mrml_runtime::environment_variable(key).is_some() {
+            return Err(anyhow!("unsupported Git ancestry environment override"));
+        }
+    }
+    Ok(())
+}
+
 fn check_worktree_query_environment() -> Result<()> {
     for key in [
         "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES",
@@ -2749,6 +2760,23 @@ fn dispatch(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
+        "merge-base" if tail.len() == 2 => {
+            let result = check_exact_graph_query_environment().and_then(|()| {
+                Repository::exact_merge_base_at(repository.unwrap_or("."), &tail[0], &tail[1])
+                    .map_err(|error| anyhow!("{}", error))
+            });
+            match result {
+                Ok(Some(base)) => {
+                    mrml_runtime::write_stdout(format_args!("{base}\n")).map_err(|error| anyhow!("{}", error))?;
+                    Ok(())
+                }
+                Ok(None) => mrml_runtime::exit_process(1),
+                Err(error) => {
+                    let _ = mrml_runtime::write_stderr(format_args!("fatal: merge-base query refused: {error}\n"));
+                    mrml_runtime::exit_process(128);
+                }
+            }
+        }
         "merge-base" => {
             let result = (|| {
                 let [option, ancestor, descendant] = tail else {
@@ -2757,12 +2785,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 if option != "--is-ancestor" {
                     return Err(anyhow!("merge-base requires --is-ancestor and two full commit IDs"));
                 }
-                check_worktree_query_environment()?;
-                for key in ["GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"] {
-                    if mrml_runtime::environment_variable(key).is_some() {
-                        return Err(anyhow!("unsupported Git ancestry environment override"));
-                    }
-                }
+                check_exact_graph_query_environment()?;
                 Repository::exact_ancestry_at(repository.unwrap_or("."), ancestor, descendant)
                     .map_err(|error| anyhow!("{}", error))
             })();

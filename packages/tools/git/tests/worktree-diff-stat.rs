@@ -2015,7 +2015,7 @@ fn exact_ancestry_fixture(stock: &Path, native: &Path, root: &Path, format: &str
     for first in ["HEAD", &root_id[..8], &absent, &blob] {
         refuse(&primary, &["merge-base", "--is-ancestor", first, &merge_id]);
     }
-    refuse(&primary, &["merge-base", &root_id, &merge_id]);
+    refuse(&primary, &["merge-base", "--all", &root_id, &merge_id]);
     fs::write(primary.join(".git/shallow"), format!("{main_id}\n")).unwrap();
     refuse(&primary, &valid);
     println!("{format}: 10 ancestry status/stream comparisons; 11 refusals; metadata unchanged");
@@ -2105,8 +2105,139 @@ fn limited_history_count_fixture(stock: &Path, native: &Path, root: &Path, forma
 }
 
 
+fn exact_merge_base_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    let scope = root.join(format);
+    let primary = scope.join("primary");
+    let linked = scope.join("linked");
+    let incomplete = scope.join("incomplete");
+    for directory in [&primary, &incomplete] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let git = |cwd: &Path, args: &[&str]| {
+        checked(command(stock, cwd, &scope, args)
+            .env("TEMP", &scope).env("TMP", &scope).env("TMPDIR", &scope)
+            .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output().unwrap())
+    };
+    let output_id = |bytes| String::from_utf8(bytes).unwrap().trim_end().to_owned();
+    let object_format = format!("--object-format={format}");
+    for directory in [&primary, &incomplete] {
+        git(directory, &["init", "-q", "-b", "main", &object_format]);
+    }
+    fs::write(primary.join("tracked"), b"fixture\n").unwrap();
+    git(&primary, &["add", "--", "tracked"]);
+    git(&primary, &["commit", "-qm", "root"]);
+    let root_id = output_id(git(&primary, &["rev-parse", "HEAD"]));
+    let tree = output_id(git(&primary, &["rev-parse", "HEAD^{tree}"]));
+    let blob = output_id(git(&primary, &["rev-parse", "HEAD:tracked"]));
+    let make = |message, parents: &[&str]| {
+        let mut args = vec!["-c", "core.compression=0", "commit-tree", &tree, "-m", message];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        output_id(git(&primary, &args))
+    };
+    let left = make("left", &[&root_id]);
+    let right = make("right", &[&root_id]);
+    let merge = make("merge", &[&left, &right]);
+    let criss_cross = make("cross", &[&right, &left]);
+    let after = make("after merge", &[&merge]);
+    let unrelated = make("unrelated root", &[]);
+    git(&primary, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+
+    for id in [&root_id, &left, &merge] {
+        let object = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+        let target = incomplete.join(&object);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(primary.join(object), target).unwrap();
+    }
+    let message = scope.join("long-message");
+    fs::write(&message, vec![b'x'; 11 * 1024 * 1024]).unwrap();
+    let big_parent = output_id(git(&primary, &[
+        "commit-tree", &tree, "-p", &root_id, "-F", message.to_str().unwrap(),
+    ]));
+    let big_tip = output_id(git(&primary, &[
+        "commit-tree", &tree, "-p", &big_parent, "-F", message.to_str().unwrap(),
+    ]));
+
+    let before = ref_inventory_snapshot(&scope);
+    let compare = |cwd: &Path, a: &str, b: &str, base: Option<&str>| {
+        let args = ["merge-base", a, b];
+        let oracle = run(stock, cwd, &scope, &args);
+        let actual = run(native, cwd, &scope, &args);
+        let expected = base.map_or_else(Vec::new, |id| format!("{id}\n").into_bytes());
+        assert_eq!(oracle.status.code(), Some(if base.is_some() { 0 } else { 1 }), "{oracle:?}");
+        assert_eq!(oracle.stdout, expected, "{format}: {args:?}");
+        assert!(oracle.stderr.is_empty(), "{oracle:?}");
+        assert_eq!(actual.status.code(), oracle.status.code(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, oracle.stdout, "{format}: {args:?}");
+        assert!(actual.stderr.is_empty(), "{actual:?}");
+    };
+    for (a, b, base) in [
+        (&root_id, &root_id, Some(root_id.as_str())),
+        (&root_id, &left, Some(root_id.as_str())),
+        (&left, &root_id, Some(root_id.as_str())),
+        (&left, &right, Some(root_id.as_str())),
+        (&right, &left, Some(root_id.as_str())),
+        (&left, &merge, Some(left.as_str())),
+        (&after, &merge, Some(merge.as_str())),
+        (&after, &right, Some(right.as_str())),
+        (&left, &unrelated, None),
+        (&unrelated, &left, None),
+        (&big_tip, &root_id, Some(root_id.as_str())),
+    ] {
+        compare(&primary, a, b, base);
+    }
+    compare(&linked, &after, &right, Some(&right));
+
+    let refuse = |cwd: &Path, args: &[&str], reason: &str| {
+        let actual = run(native, cwd, &scope, args);
+        assert_eq!(actual.status.code(), Some(128), "{format}: {args:?}: {actual:?}");
+        assert!(actual.stdout.is_empty() && !actual.stderr.is_empty(), "{actual:?}");
+        assert!(String::from_utf8_lossy(&actual.stderr).contains(reason), "{format}: {args:?}: expected {reason:?}: {actual:?}");
+    };
+    let both = run(stock, &primary, &scope, &["merge-base", "--all", &merge, &criss_cross]);
+    assert!(both.status.success() && both.stderr.is_empty(), "{both:?}");
+    let text = String::from_utf8(both.stdout).unwrap();
+    assert_eq!(text.lines().collect::<std::collections::BTreeSet<_>>(),
+        [left.as_str(), right.as_str()].into_iter().collect());
+    for (a, b) in [(&merge, &criss_cross), (&criss_cross, &merge)] {
+        refuse(&primary, &["merge-base", a, b], "multiple best common ancestors");
+    }
+
+    let ordinary = run(stock, &primary, &scope, &["merge-base", &big_tip, &big_tip]);
+    assert_eq!(ordinary.status.code(), Some(0), "{ordinary:?}");
+    assert_eq!(ordinary.stdout, format!("{big_tip}\n").into_bytes());
+    assert!(ordinary.stderr.is_empty(), "{ordinary:?}");
+    refuse(&primary, &["merge-base", &big_tip, &big_tip], "decoded byte budget");
+    refuse(&incomplete, &["merge-base", &left, &merge], "");
+    refuse(&incomplete, &["merge-base", &merge, &merge], "");
+    let missing = "0".repeat(root_id.len());
+    for first in ["HEAD", &root_id[..8], &missing, &blob] {
+        refuse(&primary, &["merge-base", first, &merge], "");
+    }
+    refuse(&primary, &["merge-base", "--all", &left, &merge], "");
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+
+    fs::write(primary.join(".git/shallow"), format!("{left}\n")).unwrap();
+    let shallow = ref_inventory_snapshot(&scope);
+    refuse(&primary, &["merge-base", &left, &merge], "");
+    assert_eq!(ref_inventory_snapshot(&scope), shallow);
+    println!("{format}: 12 merge-base stock comparisons; 11 refusals; metadata unchanged");
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--exact-merge-base" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            exact_merge_base_fixture(stock, native, root, format);
+        }
+        return;
+    }
     if let [stock, native, root, mode] = args.as_slice() && mode == "--limited-history-count" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
