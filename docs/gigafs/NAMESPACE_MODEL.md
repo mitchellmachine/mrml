@@ -110,6 +110,13 @@ directory when it is live. A missing name or an intermediate file refuses
 the walk. The walk uses constant scratch and at most one bounded directory
 and name lookup per component, plus validation of the starting directory.
 
+Reverse inspection takes a live parent directory ID and a child ID. It
+returns the current native name and kind for a direct child, including
+after rename. A stale child or a child under a different live parent is
+missing. A foreign ID is refused. The operation uses constant scratch,
+probes at most D directory slots and N child entries, and leaves listing
+continuations valid.
+
 Run the synthetic cases through the Storage host suite:
 
 ```text

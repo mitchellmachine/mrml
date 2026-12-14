@@ -65,6 +65,26 @@ impl<const D: usize, const N: usize> GigaFsNestedModel<D, N> {
         Ok((entry.name(), entry.kind(), entry.object()))
     }
 
+    /// Reads a live child's current native name and kind within the explicit parent.
+    /// Probes at most D directory slots and N child entries with constant scratch.
+    pub fn inspect_by_id(
+        &self,
+        parent: StorageObjectId,
+        child: StorageObjectId,
+    ) -> Result<(StorageName, StorageObjectKind), GigaFsModelError> {
+        let directory = self.directory(parent)?;
+        if child.volume() != parent.volume() {
+            return Err(DirectoryError::WrongVolume.into());
+        }
+        for index in 0..directory.len() {
+            let entry = directory.entry(index).ok_or(DirectoryError::InvalidState)?;
+            if entry.object() == child {
+                return Ok((entry.name(), entry.kind()));
+            }
+        }
+        Err(DirectoryError::NotFound.into())
+    }
+
     fn entry(
         &self,
         parent: StorageObjectId,
@@ -473,6 +493,82 @@ mod tests {
 
     fn name(value: &str) -> StorageName {
         StorageName::new(value).unwrap()
+    }
+
+    #[test]
+    fn reverse_inspection_tracks_live_bindings_without_advancing_the_cursor() {
+        let mut model = GigaFsNestedModel::<3, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let parent = model
+            .create(root, name("parent"), StorageObjectKind::Directory)
+            .unwrap();
+        let file = model
+            .create(parent, name("old"), StorageObjectKind::File)
+            .unwrap();
+        let retired = model
+            .create(parent, name("child"), StorageObjectKind::Directory)
+            .unwrap();
+        let slot = model.directory_index(retired).unwrap();
+        assert_eq!(
+            model.inspect_by_id(parent, file),
+            Ok((name("old"), StorageObjectKind::File))
+        );
+        model.rename(parent, name("old"), file, name("New")).unwrap();
+        model
+            .retire_empty_directory(parent, name("child"), retired)
+            .unwrap();
+        let replacement = model
+            .create(parent, name("child"), StorageObjectKind::Directory)
+            .unwrap();
+        assert_eq!(model.directory_index(replacement), Ok(slot));
+        assert_ne!(replacement, retired);
+
+        let mut page = [(name("unused"), root)];
+        let (1, Some(cursor)) = model.enumerate_page(parent, None, &mut page).unwrap() else {
+            panic!("expected a continuation");
+        };
+        assert_eq!(page, [(name("New"), file)]);
+        assert_eq!(
+            model.inspect_by_id(parent, file),
+            Ok((name("New"), StorageObjectKind::File))
+        );
+        assert_eq!(
+            model.inspect_by_id(parent, replacement),
+            Ok((name("child"), StorageObjectKind::Directory))
+        );
+        for (directory, child) in [(parent, retired), (root, file), (root, root)] {
+            assert_eq!(
+                model.inspect_by_id(directory, child),
+                Err(DirectoryError::NotFound.into())
+            );
+        }
+        assert_eq!(
+            model.inspect_by_id(retired, replacement),
+            Err(DirectoryError::WrongDirectory.into())
+        );
+        assert_eq!(
+            model.enumerate_page(parent, Some(cursor), &mut page),
+            Ok((1, None))
+        );
+        assert_eq!(page, [(name("child"), replacement)]);
+    }
+
+    #[test]
+    fn reverse_inspection_rejects_foreign_child_and_parent() {
+        let mut local = GigaFsNestedModel::<1, 1>::new(volume()).unwrap();
+        let mut foreign = GigaFsNestedModel::<1, 1>::new(VolumeId::new([8; 16]).unwrap()).unwrap();
+        let local_child = local
+            .create(local.root(), name("local"), StorageObjectKind::File)
+            .unwrap();
+        let foreign_child = foreign
+            .create(foreign.root(), name("foreign"), StorageObjectKind::File)
+            .unwrap();
+        for (parent, child) in [(local.root(), foreign_child), (foreign.root(), local_child)] {
+            assert_eq!(
+                local.inspect_by_id(parent, child),
+                Err(DirectoryError::WrongVolume.into())
+            );
+        }
     }
 
     fn volume() -> VolumeId {
