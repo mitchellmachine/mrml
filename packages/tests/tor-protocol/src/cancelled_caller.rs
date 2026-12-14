@@ -1,0 +1,215 @@
+//! Socket-free caller cancellation, retirement, and successful continuation.
+//! The synthetic owner stages one reply per circuit. The caller controls
+//! reply readiness and drain acknowledgments independently.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::{
+    cell::Cell,
+    num::{NonZeroU16, NonZeroU64},
+    task::Poll,
+};
+use mrml_tor::{
+    CircuitTransport, Connect, ConsumerSlot, Destination, Error, Isolation, RetirementStatus,
+    StreamStatus,
+    wire::{RELAY_BODY_LEN, RelayMessage},
+};
+
+const BEGIN: u8 = 1;
+const DATA: u8 = 2;
+const CONNECTED: u8 = 4;
+
+#[derive(Default)]
+struct Signals {
+    reply: Cell<Option<u16>>,
+    fenced: Cell<Option<u16>>,
+    drained: Cell<Option<u16>>,
+}
+
+struct MemoryOwner {
+    requests: [Connect<'static, u64>; 2],
+    now: u64,
+    issued: usize,
+    retired: usize,
+}
+
+impl MemoryOwner {
+    fn allocate<'a>(
+        &'a mut self,
+        request: Connect<'_, u64>,
+        signals: &'a Signals,
+    ) -> Result<Circuit<'a>, Error> {
+        if self.issued != self.retired {
+            return Err(Error::Unavailable);
+        }
+        let expected = *self.requests.get(self.issued).ok_or(Error::Unavailable)?;
+        if expected != request {
+            return Err(Error::Unauthorized);
+        }
+        let id = [11, 12][self.issued];
+        self.issued += 1;
+        Ok(Circuit {
+            owner: self,
+            request: expected,
+            signals,
+            id,
+            stage: Stage::Begin,
+        })
+    }
+}
+
+enum Stage {
+    Begin,
+    Connected,
+    Open,
+    Reply([u8; 4]),
+    Fenced,
+}
+
+struct Circuit<'a> {
+    owner: &'a mut MemoryOwner,
+    request: Connect<'static, u64>,
+    signals: &'a Signals,
+    id: u16,
+    stage: Stage,
+}
+
+impl CircuitTransport for Circuit<'_> {
+    type Time = u64;
+
+    fn authorizes(&self, request: &Connect<'_, u64>) -> bool {
+        self.request == *request
+    }
+
+    fn now(&mut self) -> Result<u64, Error> {
+        Ok(self.owner.now)
+    }
+
+    fn fill_entropy(&mut self, out: &mut [u8]) -> Result<(), Error> {
+        let out: &mut [u8; 2] = out.try_into().map_err(|_| Error::Entropy)?;
+        *out = self.id.to_be_bytes();
+        Ok(())
+    }
+
+    fn poll_send(&mut self, deadline: u64, message: RelayMessage<'_>) -> Result<Poll<()>, Error> {
+        assert_eq!(deadline, self.request.deadline);
+        assert_eq!(message.stream, self.id);
+        self.stage = match (&self.stage, message.command) {
+            (Stage::Begin, BEGIN) => Stage::Connected,
+            (Stage::Open, DATA) => {
+                Stage::Reply(message.data.try_into().map_err(|_| Error::Protocol)?)
+            }
+            _ => return Err(Error::Protocol),
+        };
+        Ok(Poll::Ready(()))
+    }
+
+    fn poll_receive(
+        &mut self,
+        deadline: u64,
+        out: &mut [u8; RELAY_BODY_LEN],
+    ) -> Result<Poll<()>, Error> {
+        assert_eq!(deadline, self.request.deadline);
+        let (command, data): (u8, &[u8]) = match &self.stage {
+            Stage::Connected => (CONNECTED, &[]),
+            Stage::Reply(data) if self.signals.reply.get() == Some(self.id) => (DATA, data),
+            Stage::Open | Stage::Reply(_) => return Ok(Poll::Pending),
+            _ => return Err(Error::Protocol),
+        };
+        RelayMessage {
+            command,
+            stream: self.id,
+            data,
+        }
+        .encode(out)
+        .map_err(|_| Error::Protocol)?;
+        self.stage = Stage::Open;
+        Ok(Poll::Ready(()))
+    }
+
+    fn fence(&mut self) {
+        self.stage = Stage::Fenced;
+        self.signals.fenced.set(Some(self.id));
+    }
+
+    fn poll_drain(&mut self) -> Result<Poll<()>, Error> {
+        assert!(matches!(self.stage, Stage::Fenced));
+        if self.signals.drained.get() == Some(self.id) {
+            self.owner.retired += 1;
+            Ok(Poll::Ready(()))
+        } else {
+            Ok(Poll::Pending)
+        }
+    }
+}
+
+/// Cancel while waiting for a reply. Keep driving retirement on the original
+/// stream, then borrow a fresh circuit from the same fixture owner and slot.
+pub fn run() {
+    let destination = Destination::new("cancel.example", NonZeroU16::new(443).unwrap()).unwrap();
+    let first = Connect {
+        destination,
+        isolation: Isolation(NonZeroU64::MIN),
+        deadline: 10,
+    };
+    let next = Connect {
+        deadline: 20,
+        ..first
+    };
+    let slot = ConsumerSlot::new(destination, first.isolation);
+    let signals = Signals::default();
+    let mut owner = MemoryOwner {
+        requests: [first, next],
+        now: 1,
+        issued: 0,
+        retired: 0,
+    };
+
+    {
+        let mut stream = slot
+            .connect(first, |request| owner.allocate(request, &signals))
+            .unwrap();
+        assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+        assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+        assert_eq!(stream.poll_write(b"stop"), Ok(Poll::Ready(4)));
+        let mut interested = [0; 4];
+        assert_eq!(stream.poll_read(&mut interested), Ok(Poll::Pending));
+        assert_eq!(interested, [0; 4]);
+
+        stream.cancel();
+        assert_eq!(signals.fenced.get(), Some(11));
+        assert_eq!(stream.status(), StreamStatus::Draining);
+        assert_eq!(stream.poll_retire(), Ok(Poll::Pending));
+        signals.drained.set(Some(11));
+        assert_eq!(stream.poll_retire(), Ok(Poll::Ready(())));
+        assert_eq!(stream.status(), StreamStatus::Retired);
+    }
+    assert_eq!((owner.issued, owner.retired), (1, 1));
+
+    owner.now = 11;
+    let mut stream = slot
+        .connect(next, |request| owner.allocate(request, &signals))
+        .unwrap();
+    assert_eq!(stream.poll_open(), Ok(Poll::Pending));
+    assert_eq!(stream.poll_open(), Ok(Poll::Ready(())));
+    assert_eq!(stream.poll_write(b"next"), Ok(Poll::Ready(4)));
+    signals.reply.set(Some(12));
+    let mut response = [0; 4];
+    assert_eq!(stream.poll_read(&mut response), Ok(Poll::Ready(4)));
+
+    let mut retirement = stream.retire_with(response);
+    assert_eq!(retirement.poll_complete(), Ok(Poll::Pending));
+    assert_eq!(signals.fenced.get(), Some(12));
+    signals.drained.set(Some(12));
+    assert_eq!(retirement.poll_complete(), Ok(Poll::Ready(*b"next")));
+    assert_eq!(retirement.status(), RetirementStatus::Delivered);
+    drop(retirement);
+    assert_eq!((owner.issued, owner.retired), (2, 2));
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_request_drains_before_the_same_owner_serves_the_next() {
+    run();
+}
