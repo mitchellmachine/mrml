@@ -39,6 +39,21 @@ impl WriteByteCount {
         Some(Self(count))
     }
 
+    /// Reports growth from one completed write to the same retained output prefix.
+    ///
+    /// The caller supplies the before and after lengths for that operation in
+    /// bytes. The count must fit the request and the signed Linux return field.
+    /// These lengths carry no proof of delivery or output authority.
+    pub const fn from_prefix_growth(requested: u64, before: u64, after: u64) -> Option<Self> {
+        let Some(written) = after.checked_sub(before) else {
+            return None;
+        };
+        if written > requested || written > i64::MAX as u64 {
+            return None;
+        }
+        Some(Self(written as i64))
+    }
+
     /// Returns the number of bytes for this write.
     pub const fn get(self) -> i64 {
         self.0

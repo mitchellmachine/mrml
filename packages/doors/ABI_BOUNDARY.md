@@ -223,6 +223,26 @@ length, which can include bytes from previous operations. Normal process
 exit remains a separate eight-bit status carried by LinuxTermination.
 [POSIX write](https://pubs.opengroup.org/onlinepubs/9799919799/functions/write.html) · [Linux v6.12 ssize_t definition](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/posix_types.h)
 
+### Linux hosted write-progress handoff
+
+A hosted sink adapter can use [WriteByteCount](linux/src/descriptor.rs)
+after one successful operation. Pass the request length and the before and
+after byte lengths of the same retained prefix. The guest-visible count is
+the growth for that operation. For example, appending 17 bytes to an
+eight-byte prefix reports 17, even if the request was 20. The helper
+rejects a shrinking prefix and growth beyond the request or the signed
+return range. The output owner supplies the lengths from its own retained
+state and still authenticates delivery for that exact launch.
+
+The normal hosted Windows test entry point exercises the Windows adapter's
+count slot through [inline tests](core/src/x64/tests.rs), including exact
+writes, zero-byte success, and refusal without touching the count.
+The [offline replay](../../docs/WINE_X64_OFFLINE_REPLAY.md) checks separate
+eight- and seventeen-byte counts. The Windows entry point never calls the
+Linux helper. The Linux [write-count fixture](linux/fixtures/write_byte_count.rs)
+checks the numeric handoff when compiled to metadata. It opens no sink and
+provides no evidence of a live write.
+
 ### First-console admission evidence
 
 For the single-write fixture, record the exact expected output bytes and
