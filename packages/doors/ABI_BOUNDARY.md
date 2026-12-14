@@ -37,13 +37,22 @@ remain outside this checkpoint.
 ## Linux auxiliary-vector subset
 
 The [scalar auxiliary-vector description](linux/src/auxiliary.rs) accepts up
-to three typed entries, including one explicit `AT_NULL` at the end. The two
-optional entries describe a 4096-byte page size (`AT_PAGESZ`) and a positive
-clock-tick frequency (`AT_CLKTCK`). Each may appear once, in either order.
+to five typed entries, including one explicit `AT_NULL` at the end.
+`AT_PAGESZ` models a 4096-byte page size and `AT_CLKTCK` a positive clock-tick
+frequency. Each may appear once, in either order.
 Both are synthetic profile values supplied by the caller. The description
 retains order and reports sixteen bytes per entry, including the terminator.
 A vector with only `AT_NULL` can describe the empty scalar subset.
 [AMD64 psABI, Auxiliary Vector](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/e1ce098331da5dbd66e1ffc74162380bcc213236/x86-64-ABI/low-level-sys-info.tex) · [Linux v6.12 auxvec definitions](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/auxvec.h)
+
+The optional program-header pair carries `AT_PHENT` and `AT_PHNUM` together.
+The caller supplies the width and count from already validated, immutable
+loader metadata. This subset checks a 56-byte ELF64 entry width and a
+positive ordinary count below `PN_XNUM`. It does not resolve extended
+numbering. Both fields are scalar descriptions. The loader retains the
+table's identity, byte coverage and address. The scalar checks do not
+validate `AT_PHDR`, `AT_ENTRY`, backing, capabilities, identities, or
+process privileges. [Linux v6.12 ELF definitions](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/elf.h)
 
 A future launcher must establish the actual ABI profile and validate a
 complete auxiliary vector, including any address-bearing entries it needs.
@@ -65,7 +74,7 @@ The standard compiler sysroot supplies core.
 | Linux terminal values | Compile linux/src/lib.rs as mrml_doors_linux with no project externs. Compile [the fixture](linux/fixtures/termination.rs) with --extern mrml_doors_linux pointing to that metadata. Its compile-time assertions keep a normal exit of 143 distinct from termination by signal 15 and check the signal-number bounds. Additional assertions decode ordinary exit, signal, stop, and continuation words. |
 | Windows startup and bounded stdout | Compile Windows Core with Common and build a consumer using those two metadata files. Accept an existing ConsoleCommandLine and ApplicationLaunchLayout alongside a separate optional plan budget and lent buffer. Check both capacity limits, absent grants, zero capacity, and the documented stdout selector. A Windows exit value retains every bit independently of the Linux model. |
 | Linux startup argument tables | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/startup_arguments.rs) against that metadata. It checks table bounds, empty and one-argument shapes, and an aligned multiword prefix. |
-| Linux auxiliary vector | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/auxiliary_vector.rs) against that metadata. It checks explicit termination, counts, and preserved entry ordering. |
+| Linux auxiliary vector | Compile linux/src/lib.rs with no project externs, then compile [the fixture](linux/fixtures/auxiliary_vector.rs) against that metadata. It checks explicit termination, entry ordering, the optional program-header pair, and composition with the argument layout. |
 | Composed Linux startup layout | Compile [the fixture](linux/fixtures/startup_layout.rs) against Doors Linux metadata. Both layouts check continuity between the argument and auxiliary blocks, including an interior aligned start. |
 | Borrowed Linux startup blocks | Compile [the fixture](linux/fixtures/startup_view.rs) against Doors Linux metadata. Two consumers compare ranges and bytes for populated tables and an empty environment. |
 
