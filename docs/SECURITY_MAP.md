@@ -1,6 +1,6 @@
 # MRML codebase security impact map
 
-Source revision f70175e1aeea5c122c77562e9278e1058b5243e2 (committed 2026-12-14T20:04:26-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
+Source revision 2062b070ee1f9552080e6617d7f51630ce09ecb9 (committed 2026-12-14T20:17:06-03:30). Classification path baseline 2db41a5e8c44deac97654d8b810fc4168431b824.
 
 This inventory measures tracked regular Rust blobs at the selected commit. Physical LOC includes blank lines and comments, with one line for a nonempty final segment without LF. Exact characters are Unicode scalar values from the tracked UTF-8 bytes. Inline tests count with their source. Standalone tests have their own area. Other languages, manifests, docs, submodule contents, untracked files, and build outputs are outside the LOC scope.
 
@@ -29,12 +29,12 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | Impact | Rust files | Physical LOC | Characters | Bytes | One-read tokens | Purchased credits | Pro 500 weekly pp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Critical | 233 | 218934 | 7966522 | 7966526 | 1593305–3983261 | 79.665–199.163 | Uncalibrated |
-| High | 648 | 510188 | 19349614 | 19349798 | 3869923–9674807 | 193.496–483.740 | Uncalibrated |
-| Medium | 213 | 109215 | 3894450 | 3894925 | 778890–1947225 | 38.944–97.361 | Uncalibrated |
+| High | 649 | 510338 | 19354713 | 19354897 | 3870943–9677357 | 193.547–483.868 | Uncalibrated |
+| Medium | 213 | 109334 | 3900285 | 3900760 | 780057–1950143 | 39.003–97.507 | Uncalibrated |
 | Low | 6 | 1299 | 41763 | 41830 | 8353–20882 | 0.418–1.044 | Uncalibrated |
-| Very Low | 187 | 56063 | 2284404 | 2284700 | 456881–1142202 | 22.844–57.110 | Uncalibrated |
+| Very Low | 192 | 56323 | 2292338 | 2292634 | 458468–1146169 | 22.923–57.308 | Uncalibrated |
 | Unmapped | 0 | 0 | 0 | 0 | 0–0 | 0.000–0.000 | Uncalibrated |
-| **Total** | 1287 | 895699 | 33536753 | 33537779 | 6707351–16768377 | 335.368–838.419 | Uncalibrated |
+| **Total** | 1293 | 896228 | 33555621 | 33556647 | 6711125–16777811 | 335.556–838.891 | Uncalibrated |
 
 ## Trust boundaries
 
@@ -47,15 +47,15 @@ Enter one line with five space-separated values: total input tokens, cached inpu
 | High | Compiler and build integrity | 33 | 164839 | 1376021–3440052 | 68.801–172.003 | Uncalibrated | Generated code and build inputs shared by trusted software |
 | High | Cryptographic and identity primitives | 82 | 39989 | 283386–708464 | 14.169–35.423 | Uncalibrated | Authentication, confidential data, signature and identity verification across trust boundaries |
 | High | Network and repository inputs | 185 | 117858 | 883165–2207913 | 44.158–110.396 | Uncalibrated | Externally reachable parsing, encrypted DNS, repository objects, and session or routing policy |
-| High | Runtime and host adapters | 120 | 49097 | 342961–857401 | 17.148–42.870 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
+| High | Runtime and host adapters | 121 | 49247 | 343981–859951 | 17.199–42.998 | Uncalibrated | File and process capabilities, OS calls, runtime memory and service message boundaries |
 | High | Session and user input | 66 | 38302 | 290449–726123 | 14.522–36.306 | Uncalibrated | Trusted interaction, clipboard or keyboard boundaries, and local configuration authority |
 | High | Storage and devices | 162 | 100103 | 693943–1734856 | 34.697–86.743 | Uncalibrated | Raw devices, persistent user data and shared storage ownership |
-| Medium | Display and audio services | 69 | 14964 | 102933–257332 | 5.147–12.867 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
+| Medium | Display and audio services | 69 | 15083 | 104100–260249 | 5.205–13.012 | Uncalibrated | Display, rendering, accessibility and audio data crossing service interfaces |
 | Medium | Local model and accelerator execution | 62 | 25676 | 179440–448599 | 8.972–22.430 | Uncalibrated | Model inputs, local inference and native GPU computation within application authority |
 | Medium | Package and data parsing | 82 | 68575 | 496518–1241295 | 24.826–62.065 | Uncalibrated | Structured untrusted data parsed within the caller's authority |
 | Low | Local command and utility logic | 6 | 1299 | 8353–20882 | 0.418–1.044 | Uncalibrated | Local application control, presentation, and generic math or encoding helpers |
 | Very Low | Repository inventory tooling | 3 | 977 | 7091–17728 | 0.355–0.886 | Uncalibrated | Read-only source inventory and arithmetic; report accuracy is the primary concern |
-| Very Low | Test fixtures | 184 | 55086 | 449790–1124475 | 22.489–56.224 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
+| Very Low | Test fixtures | 189 | 55346 | 451377–1128442 | 22.569–56.422 | Uncalibrated | Standalone development testing, probes, benchmarks and samples outside live authority |
 
 ## Completed scan and review evidence
 
@@ -88,6 +88,11 @@ None.
 - <code>packages/doors/core/src/x64/tests.rs</code>
 - <code>packages/doors/linux/fixtures/auxiliary_vector.rs</code>
 - <code>packages/doors/linux/fixtures/descriptor_number.rs</code>
+- <code>packages/doors/linux/fixtures/hosted_io_example.rs</code>
+- <code>packages/doors/linux/fixtures/open_description_alias_hosted.rs</code>
+- <code>packages/doors/linux/fixtures/read_positional_hosted.rs</code>
+- <code>packages/doors/linux/fixtures/read_sequential_hosted.rs</code>
+- <code>packages/doors/linux/fixtures/seek_hosted.rs</code>
 - <code>packages/doors/linux/fixtures/startup_arguments.rs</code>
 - <code>packages/doors/linux/fixtures/startup_layout.rs</code>
 - <code>packages/doors/linux/fixtures/startup_view.rs</code>
@@ -99,6 +104,7 @@ None.
 - <code>packages/doors/linux/fixtures/write_progress_hosted.rs</code>
 - <code>packages/doors/linux/src/auxiliary.rs</code>
 - <code>packages/doors/linux/src/descriptor.rs</code>
+- <code>packages/doors/linux/src/input.rs</code>
 - <code>packages/doors/linux/src/lib.rs</code>
 - <code>packages/doors/linux/src/startup.rs</code>
 - <code>packages/doors/linux/src/time.rs</code>
