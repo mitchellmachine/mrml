@@ -436,6 +436,22 @@ extension. It refuses index overrides, other index layouts, pathspecs,
 and direct bare or administrative paths before output. The existing CI
 suffix-filtered NUL and EOL queries remain separate forms.
 
+## Reading an exact staged blob
+
+Use `mrml-git ls-files --stage -z` at the checkout root to find the
+full object ID recorded for a staged path, then run
+`mrml-git cat-file -p FULL_BLOB_ID` in the primary checkout to read the
+blob's original bytes. This reads the selected object from the local
+store even if the working file was edited after staging or the branch
+has no commits. It preserves NUL bytes, invalid UTF-8 and the absence
+of a final newline.
+
+For blobs containing invalid UTF-8 the query requires an exact full ID,
+the checked local object store and a 16 MiB output limit. Ref selectors
+for binary content, object-store overrides and larger binary outputs
+are refused before stdout. Other object types keep their existing
+display behavior.
+
 ## Listing a single tree as NUL-delimited records
 
 From an ordinary primary checkout root, use

@@ -4080,6 +4080,25 @@ fn dispatch(cli: &Cli) -> Result<()> {
                             );
                         }
                     }
+                    mrml_git::ObjectKind::Blob => {
+                        if core::str::from_utf8(&object.contents).is_err() {
+                            check_exact_graph_query_environment()?;
+                            if mrml_git::ObjectId::parse_for(repo.object_format(), &tail[1]) != Some(id)
+                                || object.contents.len() > mrml_git::MAX_DIFF_OUTPUT
+                            {
+                                return Err(anyhow!("binary cat-file -p requires a full blob ID within the output bound"));
+                            }
+                            let verified = Repository::verified_exact_object_at(
+                                repository.unwrap_or("."), &tail[1],
+                            ).map_err(|error| anyhow!("{}", error))?;
+                            if verified != id {
+                                return Err(anyhow!("cat-file blob identity changed"));
+                            }
+                        }
+                        if !mrml_runtime::write_stdout_bytes(&object.contents) {
+                            return Err(anyhow!("cat-file output incomplete"));
+                        }
+                    }
                     _ => {
                         let text = core::str::from_utf8(&object.contents)
                             .map_err(|_| anyhow!("cat-file -p cannot emit a binary object"))?;

@@ -2252,6 +2252,70 @@ fn worktree_location_fixture(
 
 
 
+fn staged_blob_bytes_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
+    use std::io::Write;
+
+    let scope = root.join(format);
+    fs::create_dir(&scope).unwrap();
+    let git = |args: &[&str]| checked(run(stock, &scope, &scope, args));
+    let object_format = format!("--object-format={format}");
+    git(&["init", "-q", "-b", "main", &object_format]);
+    let binary = b"\0\xff\x80A\r\n\0Z";
+    let text = "café without a newline".as_bytes();
+    for (name, contents) in [("staged.bin", &binary[..]), ("text.txt", text), ("empty", &b""[..])] {
+        fs::write(scope.join(name), contents).unwrap();
+    }
+    git(&["add", "--", "staged.bin", "text.txt", "empty"]);
+    let binary_id = String::from_utf8(git(&["rev-parse", ":staged.bin"])).unwrap();
+    let binary_id = binary_id.trim_end();
+    git(&["tag", "binary-object", binary_id]);
+    fs::write(scope.join("staged.bin"), b"working file differs").unwrap();
+
+    let jumbo = scope.join("oversize.bin");
+    let mut file = fs::File::create(&jumbo).unwrap();
+    file.write_all(b"\xff").unwrap();
+    file.set_len((16 << 20) + 1).unwrap();
+    drop(file);
+    let large_id = String::from_utf8(git(&["hash-object", "-w", "--", "oversize.bin"])).unwrap();
+    let large_id = large_id.trim_end();
+
+    let before = ref_inventory_snapshot(&scope);
+    let compare = |args: &[&str]| {
+        let oracle = run(stock, &scope, &scope, args);
+        let actual = run(native, &scope, &scope, args);
+        assert_eq!(oracle.status.code(), Some(0), "{format}: {args:?}: {oracle:?}");
+        assert_eq!(actual.status.code(), oracle.status.code(), "{format}: {args:?}: {actual:?}");
+        assert_eq!(actual.stdout, oracle.stdout, "{format}: {args:?}");
+        assert!(oracle.stderr.is_empty() && actual.stderr.is_empty(), "{oracle:?} {actual:?}");
+        actual.stdout
+    };
+    let refuses = |args: &[&str]| {
+        let result = run(native, &scope, &scope, args);
+        assert!(!result.status.success() && result.stdout.is_empty(), "{format}: {args:?}: {result:?}");
+    };
+    let listing = compare(&["ls-files", "--stage", "-z"]);
+    for (name, expected) in [("staged.bin", &binary[..]), ("text.txt", text), ("empty", &b""[..])] {
+        let header = listing.split(|&byte| byte == 0)
+            .find_map(|record| {
+                let tab = record.iter().position(|&byte| byte == b'\t')?;
+                (&record[tab + 1..] == name.as_bytes()).then_some(&record[..tab])
+            }).unwrap();
+        let id = std::str::from_utf8(header).unwrap().split_ascii_whitespace().nth(1).unwrap();
+        assert_eq!(id.len(), if format == "sha1" { 40 } else { 64 });
+        assert_eq!(compare(&["cat-file", "-p", id]), expected);
+    }
+    let missing = "f".repeat(binary_id.len());
+    for selector in ["binary-object", &binary_id[..12], &missing, large_id] {
+        refuses(&["cat-file", "-p", selector]);
+    }
+    assert_eq!(git(&["cat-file", "-s", large_id]), b"16777217\n");
+    let overridden = command(native, &scope, &scope, &["cat-file", "-p", binary_id])
+        .env("GIT_OBJECT_DIRECTORY", scope.join(".git/objects")).output().unwrap();
+    assert!(!overridden.status.success() && overridden.stdout.is_empty(), "{overridden:?}");
+    assert_eq!(ref_inventory_snapshot(&scope), before);
+    println!("{format}: 4 staged blob stock comparisons; 5 empty-output refusals; metadata unchanged");
+}
+
 fn exact_tree_nul_fixture(stock: &Path, native: &Path, root: &Path, format: &str) {
     use std::process::Stdio;
 
@@ -2956,6 +3020,16 @@ fn exact_object_fixture(
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [stock, native, root, mode] = args.as_slice() && mode == "--staged-blob-bytes" {
+        let [stock, native, root] = [stock, native, root].map(Path::new);
+        assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
+        fs::create_dir(root).unwrap();
+        for format in ["sha1", "sha256"] {
+            staged_blob_bytes_fixture(stock, native, root, format);
+        }
+        return;
+    }
+
     if let [stock, native, root, mode] = args.as_slice() && mode == "--ls-tree-exact-nul" {
         let [stock, native, root] = [stock, native, root].map(Path::new);
         assert!(stock.is_absolute() && native.is_absolute() && root.is_absolute());
