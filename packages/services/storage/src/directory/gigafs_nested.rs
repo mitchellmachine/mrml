@@ -969,6 +969,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ancestry_path_follows_a_moved_subtree_from_its_new_ancestor() {
+        let mut model = GigaFsNestedModel::<5, 2>::new(volume()).unwrap();
+        let root = model.root();
+        let left = model
+            .create(root, name("left"), StorageObjectKind::Directory)
+            .unwrap();
+        let right = model
+            .create(root, name("right"), StorageObjectKind::Directory)
+            .unwrap();
+        let branch = model
+            .create(left, name("branch"), StorageObjectKind::Directory)
+            .unwrap();
+        let leaf = model
+            .create(branch, name("leaf"), StorageObjectKind::Directory)
+            .unwrap();
+        model
+            .move_directory(left, name("branch"), branch, right, name("moved"))
+            .unwrap();
+
+        let sentinel = (name("unused"), root);
+        let mut output = [sentinel; 3];
+        assert_eq!(
+            model.ancestry_path(left, leaf, &mut output),
+            Err(DirectoryError::NotFound.into())
+        );
+        assert_eq!(output, [sentinel; 3]);
+        assert_eq!(model.ancestry_path(right, leaf, &mut output), Ok(2));
+        assert_eq!(output, [(name("moved"), branch), (name("leaf"), leaf), sentinel]);
+    }
+
     fn volume() -> VolumeId {
         VolumeId::new([7; 16]).unwrap()
     }
