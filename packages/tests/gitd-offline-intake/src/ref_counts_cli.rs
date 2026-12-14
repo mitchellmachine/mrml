@@ -56,8 +56,12 @@ fn assert_case(
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let [cli] = args.as_slice() else {
-        return Err("usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH".into());
+    let (cli, help_only) = match args.as_slice() {
+        [cli] => (cli, false),
+        [cli, selector] if selector == "--help-only" => (cli, true),
+        _ => return Err(
+            "usage: mrml-gitd-ref-counts-fixture ABSOLUTE_MRML_GITD_PATH [--help-only]".into(),
+        ),
     };
     let cli = Path::new(cli);
     if !cli.is_absolute() || cli.file_name().and_then(|name| name.to_str()) != Some("mrml-gitd") {
@@ -72,6 +76,28 @@ fn main() -> Result<()> {
         .join(format!("mrml-gitd-ref-counts-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     let scratch = Scratch(path);
+    if help_only {
+        assert_case(
+            &cli,
+            &scratch.0,
+            "offline-help",
+            &[COMMAND, "--help"],
+            0,
+            concat!(
+                "usage: mrml-gitd mirror-ref-counts-v1 REPOSITORY FORMAT PREVIOUS CANDIDATE ",
+                "PREVIOUS_REFS PREVIOUS_HEAD CANDIDATE_REFS CANDIDATE_HEAD\n",
+                "Compare two unverified local inventories for one repository (sha1 or sha256).\n",
+                "Each inventory must contain its symbolic HEAD branch. Empty inventories are invalid.\n",
+                "Identical ref rows can still yield head_changed=true.\n",
+                "This report grants no publication or storage authority. For an authenticated ",
+                "selection observation, use mirror-check CONFIG --compare-v1 PREVIOUS CANDIDATE.",
+            ),
+        )?;
+        if fs::read_dir(&scratch.0)?.next().is_some() {
+            return Err("Gitd help created unexpected private fixture state".into());
+        }
+        return Ok(());
+    }
 
     let [sha1, sha256] = stock::inventories();
     let files = [

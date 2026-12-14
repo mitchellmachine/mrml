@@ -32,6 +32,20 @@ fn main() {
     let command = probe_args.next();
     if command.as_deref() == Some(OsStr::new("mirror-ref-counts-v1")) {
         let options: Vec<_> = probe_args.collect();
+        if let [option] = options.as_slice()
+            && option == "--help"
+        {
+            println!(
+                "usage: mrml-gitd mirror-ref-counts-v1 REPOSITORY FORMAT PREVIOUS CANDIDATE \
+                 PREVIOUS_REFS PREVIOUS_HEAD CANDIDATE_REFS CANDIDATE_HEAD\n\
+                 Compare two unverified local inventories for one repository (sha1 or sha256).\n\
+                 Each inventory must contain its symbolic HEAD branch. Empty inventories are invalid.\n\
+                 Identical ref rows can still yield head_changed=true.\n\
+                 This report grants no publication or storage authority. For an authenticated \
+                 selection observation, use mirror-check CONFIG --compare-v1 PREVIOUS CANDIDATE."
+            );
+            return;
+        }
         let (report, status) = match mirror_ref_counts(&options) {
             Ok(report) => (report, 0),
             Err((result, status)) => (format!("result={result}"), status),

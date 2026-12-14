@@ -150,10 +150,12 @@ Use the same repository label and object format for both exports. Formats are
 `sha1` and `sha256`. Generations are positive canonical decimals in ascending
 order. Use the canonical sorted `refs.txt` and LF-terminated symbolic HEAD files
 from each export. Each supplied file must be a regular file. Each refs file is
-limited to 1 MiB and each HEAD file to 1 KiB.
+limited to 1 MiB and each HEAD file to 1 KiB. Run
+`mrml-gitd mirror-ref-counts-v1 --help` for a local summary without opening
+inventory files. An empty file is invalid because it lacks the HEAD branch.
 
-On exit 0, the command prints one `mirror-ref-counts-v1` line with `result=ok`,
-the format and generations, accepted row totals `previous_refs` and
+On a successful comparison, the command prints one `mirror-ref-counts-v1` line
+with `result=ok`, the format and generations, accepted row totals `previous_refs` and
 `candidate_refs`, `added`, `moved`, `removed`, `unchanged`, and
 `head_changed`. Identical refs can still report a symbolic HEAD change.
 Exit 2 reports `invalid-previous` or `invalid-candidate` for unreadable or
