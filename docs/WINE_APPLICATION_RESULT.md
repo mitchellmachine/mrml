@@ -41,6 +41,49 @@ adapter still needs to connect a Doors application route to that lifecycle.
 The current collector yields validation data only. Live custody and
 publication remain pending on all three backends.
 
+## Hosted runner exit-status boundary
+
+The [x64 fixture](../packages/doors/core/src/x64/mod.rs#L42-L50) emits
+`GuestResultEvent::Exit(u32)`. The collector
+[stages that value](../packages/doors/result/src/lib.rs#L120-L146) and
+[returns it after local teardown validation](../packages/doors/result/src/lib.rs#L197-L223).
+This is a typed in-memory handoff. It has no shared serialized application
+result format. The [existing collector test](../packages/doors/result/src/tests.rs#L66-L101)
+checks both `0x01020325` and `u32::MAX`.
+
+The [KVM I/O decoder](../packages/system/vmm/kvm/src/abi.rs#L193-L213)
+reads all four bytes of a four-byte write into
+[`VmExit::Io.value: u32`](../packages/system/kernel/src/vm.rs#L859-L864).
+The [WHPX I/O decoder](../packages/system/vmm/whp/src/abi.rs#L235-L269)
+keeps all 32 low bits of RAX for that width. Each decoder reports a vCPU
+stop. Neither supplies a Doors application result.
+
+- **KVM.** The [application probe](../packages/tools/vmm/kvm-run/src/main.rs#L4118-L4152)
+  checks six ordered markers and requires a final four-byte write with
+  value `1`. It replaces that event with `VmExit::Halted`. The
+  [guest owner's finish method](../packages/tools/vmm/kvm-run/src/main.rs#L871-L892)
+  retires the route and passes the guest receipt to projection cleanup,
+  returning `Result<()>`.
+- **WHPX.** The [application probe](../packages/tools/vmm/whp-run/src/main.rs#L3868-L3918)
+  checks the same six markers and final value `1`, checks the framebuffer
+  marker, calls [the guest owner's finish method](../packages/tools/vmm/whp-run/src/main.rs#L813-L834),
+  and returns `Ok(())`. That finish method also uses the guest receipt for
+  projection cleanup and returns `Result<()>`.
+
+The final marker validates probe completion. It carries no application
+exit status to the collector. Both runners use the
+[MRML process entry point](../packages/libraries/runtime/src/lib.rs#L134-L144),
+which maps normal runner completion to host status `0` and runner errors
+to `1`. The replay below separately demonstrates the Unix child-status
+limit without deriving the guest value from a wait status.
+
+Launcher needs an authenticated terminal record from the owner of the
+exact admitted endpoint and launch generation, carrying the unchanged
+`u32` to the collector before ingress closes. Live publication still
+depends on the matching projection retirement described above. The
+source interfaces and hosted replay establish no live Doors result
+transport.
+
 ## Hosted replay
 
 Use Oracle 6 r2 at `725c06fe9f32c87125361fadd06faa19be82ee0a`. Run
