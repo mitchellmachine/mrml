@@ -140,6 +140,16 @@ the current owner's snapshot. It produces one line with `phase` and
 A host collector still needs the current owner's observation. Report text
 does not serve as an input to Network or Launcher custody operations.
 
+For shutdown diagnostics, the same owner can copy
+`PacketStartup::lifecycle_snapshot()` and pass it to
+`PacketLifecycleSnapshotReport::from_observation`. This report adds
+`transport_drain_pending` and `updater_retirement_reply_pending` to the phase
+and packet delivery bit. Each added field reports an independent obligation
+already recorded by the owner. If no current observation is available, all
+three pending fields are `unknown`. During
+`awaiting-launcher-confirmation`, the pending fields are false and the phase
+shows the remaining Launcher confirmation. Route withdrawal remains separate.
+
 An installed provider still needs an authenticated startup envelope, the exact
 kernel-owned fixed-peer route, an admitted duplex circuit with its original
 owner-local deadline, and release confirmation from the same activation. The

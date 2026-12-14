@@ -49,7 +49,10 @@ status.
 
 For a readiness inventory, borrow the same current owner and call
 `PacketStartup::lifecycle_snapshot()`. It returns the phase plus two independent
-stream obligations. The hosted text formatter continues to take the phase.
+stream obligations. Use `PacketLifecycleReport` for the phase and packet bit.
+`PacketLifecycleSnapshotReport` accepts the complete optional snapshot and also
+reports `transport_drain_pending` and `updater_retirement_reply_pending`. Both are
+unknown when no current observation is available.
 
 | Observed state | Outstanding evidence or action | Custody |
 | --- | --- | --- |

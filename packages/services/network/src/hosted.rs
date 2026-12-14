@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use crate::guest_dispatch::startup::PacketLifecycle;
+use crate::guest_dispatch::startup::{PacketLifecycle, PacketLifecycleSnapshot};
 
 #[cfg(test)]
 #[path = "socket_poll_fixture.rs"]
@@ -51,6 +51,36 @@ impl fmt::Display for PacketLifecycleReport {
             None => "unknown",
         };
         write!(f, "phase={phase} pending_delivery={pending}")
+    }
+}
+
+/// A hosted report of the packet lifecycle and its recorded stream obligations.
+///
+/// Supply a snapshot from the current owner or pass `None` if it is unavailable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketLifecycleSnapshotReport(Option<PacketLifecycleSnapshot>);
+
+impl PacketLifecycleSnapshotReport {
+    pub const fn from_observation(observation: Option<PacketLifecycleSnapshot>) -> Self {
+        Self(observation)
+    }
+}
+
+impl fmt::Display for PacketLifecycleSnapshotReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let phase =
+            PacketLifecycleReport::from_observation(self.0.map(|snapshot| snapshot.lifecycle));
+        match self.0 {
+            Some(snapshot) => write!(
+                f,
+                "{phase} transport_drain_pending={} updater_retirement_reply_pending={}",
+                snapshot.transport_drain_pending, snapshot.updater_retirement_reply_pending
+            ),
+            None => write!(
+                f,
+                "{phase} transport_drain_pending=unknown updater_retirement_reply_pending=unknown"
+            ),
+        }
     }
 }
 
@@ -305,6 +335,61 @@ mod tests {
         for (observation, expected) in cases {
             assert_eq!(
                 PacketLifecycleReport::from_observation(observation).to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn packet_lifecycle_snapshot_report_preserves_independent_obligations() {
+        let snapshot = |lifecycle, transport_drain_pending, updater_retirement_reply_pending| {
+            Some(PacketLifecycleSnapshot {
+                lifecycle,
+                transport_drain_pending,
+                updater_retirement_reply_pending,
+            })
+        };
+        let cases = [
+            (
+                None,
+                "phase=unavailable pending_delivery=unknown transport_drain_pending=unknown updater_retirement_reply_pending=unknown",
+            ),
+            (
+                snapshot(
+                    PacketLifecycle::Running { delivery_pending: true },
+                    false,
+                    false,
+                ),
+                "phase=running pending_delivery=true transport_drain_pending=false updater_retirement_reply_pending=false",
+            ),
+            (
+                snapshot(
+                    PacketLifecycle::Stopping { delivery_pending: false },
+                    true,
+                    false,
+                ),
+                "phase=stopping pending_delivery=false transport_drain_pending=true updater_retirement_reply_pending=false",
+            ),
+            (
+                snapshot(
+                    PacketLifecycle::Stopping { delivery_pending: false },
+                    false,
+                    true,
+                ),
+                "phase=stopping pending_delivery=false transport_drain_pending=false updater_retirement_reply_pending=true",
+            ),
+            (
+                snapshot(PacketLifecycle::AwaitingReleaseConfirmation, false, false),
+                "phase=awaiting-launcher-confirmation pending_delivery=false transport_drain_pending=false updater_retirement_reply_pending=false",
+            ),
+            (
+                snapshot(PacketLifecycle::ReadyToReturn, false, false),
+                "phase=ready-to-return pending_delivery=false transport_drain_pending=false updater_retirement_reply_pending=false",
+            ),
+        ];
+        for (observation, expected) in cases {
+            assert_eq!(
+                PacketLifecycleSnapshotReport::from_observation(observation).to_string(),
                 expected
             );
         }
