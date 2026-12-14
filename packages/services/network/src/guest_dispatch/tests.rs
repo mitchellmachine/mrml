@@ -733,6 +733,128 @@ mod bridge {
     }
 
     #[test]
+    fn queued_retirement_reply_preserves_custody_across_activations() {
+        use crate::guest_dispatch::driver::{DriverError, Progress};
+        use crate::guest_dispatch::projection::{Control, Projection, ProjectionError, Step};
+
+        struct ReplySlot<'a, 'b> {
+            delivery: Delivery<'a>,
+            queued: &'b mut Option<[u8; BOUND_HEADER_BYTES]>,
+        }
+
+        impl GuestIo for ReplySlot<'_, '_> {
+            fn receive(&mut self, frame: &mut [u8]) -> Option<Receipt> {
+                self.delivery.receive(frame)
+            }
+
+            fn reply(&mut self, frame: &[u8]) -> bool {
+                if self.queued.is_some() {
+                    return false;
+                }
+                *self.queued = Some(frame.try_into().unwrap());
+                true
+            }
+        }
+
+        let successor = Binding {
+            operation: StreamOperation {
+                provider_generation: NonZeroU64::new(ID.get() + 1).unwrap(),
+                ..BINDING.operation
+            },
+            ..BINDING
+        };
+        let updater = Peer::from_task_token(UPDATER).unwrap();
+        let launcher = Peer::from_task_token((11 << 32) + 5).unwrap();
+        let identity = Dispatcher::from_launch(UPDATER).unwrap().updater;
+        let mut queued = None;
+
+        for binding in [BINDING, successor] {
+            let inert = Inert::default();
+            let mut key = OwnerKey::new(binding.operation.provider_generation);
+            let (provider, admission) = Provider::bind(&mut key, identity, 10, &inert, || 2);
+            let mut offer = Some(
+                Selected::new(provider, admission)
+                    .with_binding(binding)
+                    .unwrap(),
+            );
+            let mut projection = Projection::from_launch(updater, launcher, &mut offer).unwrap();
+            let install = Control::Install.encode(binding);
+            let mut control = Delivery::new(launcher.task_token(), &install);
+            assert_eq!(
+                projection.serve_once(&mut control),
+                Ok(Step::Owner(Progress::Armed(10)))
+            );
+            let acquire = frame_for(ACQUIRE_BOUND, 1, 0, binding);
+            let mut delivery = Delivery::new(UPDATER, &acquire);
+            assert_eq!(projection.serve_once(&mut delivery), Ok(Step::UpdaterReply));
+            delivery.assert_reply(1, Status::Ready, 0, &binding.encode());
+
+            // Model the packet slot with a local value. Only the retirement
+            // reply uses the bounded queue, which survives the projection.
+            let mut retained_packet = Some(binding);
+            let previous_reply = queued;
+            if let Some(previous) = previous_reply {
+                assert_eq!(previous, frame_for(Status::Ready as u8, 2, 0, BINDING));
+                let stale_release = Control::Release.encode(BINDING);
+                let mut control = Delivery::new(launcher.task_token(), &stale_release);
+                assert_eq!(
+                    projection.serve_with_packet_custody(&mut control, retained_packet.is_some()),
+                    Err(ProjectionError::StaleNotification)
+                );
+                assert_eq!(projection.check_live_binding(binding), Ok(()));
+                assert_eq!(queued, Some(previous));
+            }
+
+            inert.ack.set(true);
+            let retire = frame_for(RETIRE, 2, 0, binding);
+            let mut reply = ReplySlot {
+                delivery: Delivery::new(UPDATER, &retire),
+                queued: &mut queued,
+            };
+            let outcome =
+                projection.serve_with_packet_custody(&mut reply, retained_packet.is_some());
+            if let Some(previous) = previous_reply {
+                assert_eq!(
+                    outcome,
+                    Err(ProjectionError::Dispatch(DispatchError::ReplyUncertain))
+                );
+                assert_eq!(queued, Some(previous));
+                assert_eq!(projection.pending_retirement(), (false, true));
+            } else {
+                assert_eq!(outcome, Ok(Step::UpdaterReply));
+                assert_eq!(queued, Some(frame_for(Status::Ready as u8, 2, 0, binding)));
+            }
+
+            let release = Control::Release.encode(binding);
+            let mut control = Delivery::new(launcher.task_token(), &release);
+            assert_eq!(
+                projection.serve_with_packet_custody(&mut control, retained_packet.is_some()),
+                Err(ProjectionError::PacketRetirementPending)
+            );
+            assert_eq!(retained_packet.take(), Some(binding));
+
+            if let Some(previous) = previous_reply {
+                assert_eq!(
+                    projection.serve_once(&mut control),
+                    Err(ProjectionError::Driver(DriverError::RetirementReplyPending))
+                );
+                assert_eq!(queued.take(), Some(previous));
+                let retry = frame_for(RETIRE, 3, 0, binding);
+                let mut reply = ReplySlot {
+                    delivery: Delivery::new(UPDATER, &retry),
+                    queued: &mut queued,
+                };
+                assert_eq!(projection.serve_once(&mut reply), Ok(Step::UpdaterReply));
+                assert_eq!(queued, Some(frame_for(Status::Ready as u8, 3, 0, binding)));
+            }
+            assert_eq!(projection.pending_retirement(), (false, false));
+            assert_eq!(projection.serve_once(&mut control), Ok(Step::Released));
+            assert_eq!(projection.released_binding(), Some(binding));
+            assert_eq!((inert.calls.get(), inert.fences.get()), (0, 1));
+        }
+    }
+
+    #[test]
     fn projection_decodes_inert_startup_io_and_retirement_on_delivered_routes() {
         use crate::guest_dispatch::driver::{DriverError, Progress};
         use crate::guest_dispatch::projection::{Control, Projection, ProjectionError, Step};
